@@ -96,18 +96,21 @@ def _stock_tokenize_rows(
 # ---------------- Direct PyArrow Parquet loading ----------------
 
 
-def test_direct_parquet_load_reads_in_memory_with_deterministic_footer_fingerprint(tmp_path):
-    table = pa.table({"id": ["d0", "d1", "d2"], "text": ["alpha beta", "gamma", "delta omega"]})
+def test_direct_parquet_load_reads_in_memory_with_collision_free_fingerprint(tmp_path):
+    # Include >64 KiB of rows so an equal-length interior edit tests full-file hashing (not just head/footer).
+    rows = [f"row-{i:05d} " + ("alpha beta gamma " * 4) for i in range(1_200)]
+    rows_swapped = list(rows)
+    rows_swapped[600], rows_swapped[601] = rows_swapped[601], rows_swapped[600]
     path_a = tmp_path / "node0" / "sample.parquet"
     path_b = tmp_path / "node1" / "copy.parquet"
     path_c = tmp_path / "node0" / "edited.parquet"
     path_a.parent.mkdir()
     path_b.parent.mkdir()
-    pq.write_table(table, path_a)
+    pq.write_table(pa.table({"text": rows}), path_a)
     path_b.write_bytes(path_a.read_bytes())
     os.utime(path_a, (1_000_000, 1_000_000))
     os.utime(path_b, (2_000_000, 2_000_000))
-    pq.write_table(pa.table({"id": ["d0", "d1", "d2"], "text": ["alpha beta", "sigma", "delta omega"]}), path_c)
+    pq.write_table(pa.table({"text": rows_swapped}), path_c)
 
     loaded_a = load_dataset_from_source(str(path_a))
     loaded_b = load_dataset_from_source(str(path_b))
@@ -115,10 +118,25 @@ def test_direct_parquet_load_reads_in_memory_with_deterministic_footer_fingerpri
 
     assert isinstance(loaded_a, DatasetDict) and "train" in loaded_a
     assert isinstance(loaded_a["train"]._data, InMemoryTable)
-    assert loaded_a["train"]["text"] == ["alpha beta", "gamma", "delta omega"]
+    assert loaded_a["train"]["text"][:3] == rows[:3]
     assert loaded_a["train"]._fingerprint == loaded_b["train"]._fingerprint
     assert 0 < len(loaded_a["train"]._fingerprint) <= 64
     assert loaded_c["train"]._fingerprint != loaded_a["train"]._fingerprint
+
+
+def test_direct_parquet_load_accounts_for_uncompressed_size_and_cgroup_limit(tmp_path, monkeypatch):
+    # Distinct highly compressible rows (avoiding dictionary dedup): tiny on disk under zstd, >2 MiB uncompressed.
+    path = tmp_path / "compressed.parquet"
+    pq.write_table(pa.table({"text": [f"row-{i:05d}-" + ("a" * 4096) for i in range(500)]}), path, compression="zstd")
+    disk_bytes = os.path.getsize(path)
+    uncompressed = loading._parquet_uncompressed_bytes(str(path))
+    assert uncompressed is not None and uncompressed > disk_bytes * 20
+
+    # Host RAM looks large, but cgroup headroom is below uncompressed * headroom -> must fall back.
+    monkeypatch.setattr(loading, "available_host_ram_bytes", lambda: 64 << 30)
+    monkeypatch.setattr(loading, "cgroup_available_ram_bytes", lambda: uncompressed * 2)
+    use_direct, estimated = loading._supports_direct_parquet_load(str(path))
+    assert not use_direct and estimated >= uncompressed
 
 
 @pytest.mark.parametrize("payload", [b"not a parquet file", b""], ids=["corrupt-bytes", "empty-file"])
@@ -209,6 +227,7 @@ def test_fast_text_tokenization_matches_stock_row_processor_bit_for_bit(bpe_toke
     ).type == pa.list_(pa.int32())
     assert fast["input_ids"] == [row["input_ids"] for row in ref]
     assert "attention_mask" in fast.column_names
+    assert fast.data.schema.field("attention_mask").type == pa.list_(pa.int8())
     assert fast["attention_mask"] == [row["attention_mask"] for row in ref]
 
     fast_no_mask = tokenize_dataset(
@@ -365,6 +384,10 @@ def test_fast_text_dataset_rejects_string_view_and_oversized_disk_table(tmp_path
     assert isinstance(disk_ds._data, MemoryMappedTable)
     monkeypatch.setattr(text_batch, "available_host_ram_bytes", lambda: 1)
     assert not supports_fast_text_dataset(disk_ds, text_cfg)
+    # InMemoryTable also honors the host/cgroup RAM guard.
+    in_mem_ds = Dataset.from_dict({"text": ["alpha beta", "gamma delta"]})
+    assert isinstance(in_mem_ds._data, InMemoryTable)
+    assert not supports_fast_text_dataset(in_mem_ds, text_cfg)
 
 
 def test_fast_text_tokenization_emits_operation_clock_logs(bpe_tokenizer, caplog):
@@ -475,12 +498,19 @@ def test_in_memory_coordinated_pack_handles_all_empty_batch_and_int32_collator_r
     tmp_path, bpe_tokenizer, monkeypatch
 ):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
-    # First 1,000-row batch is all oversized (> seq_length=8) so bfd drops every row in batch 0.
-    ids = [[1] * 20] * 1_000 + [[2, 3, 4], [5, 6]]
+    # First 1,000-row batch is all empty documents so wrapped packing produces a 0-row chunk for batch 0.
+    ids = [[]] * 1_000 + [[2, 3, 4], [5, 6]]
     features = Features({"input_ids": Sequence(Value("int32"))})
     documents = Dataset.from_dict({"input_ids": ids}, features=features)
-    packed = coordinated_pack(documents, seq_length=8, strategy="bfd", split="train", num_proc=2)
+    packed = coordinated_pack(documents, seq_length=8, strategy="wrapped", split="train", num_proc=2)
     assert packed["input_ids"] == [[2, 3, 4, 5, 6]]
+    assert packed["seq_lengths"] == [[3, 2]]
+
+    # Also verify bfd matches TRL's on_seq_length_overflow="truncate" semantics on oversized rows.
+    bfd_docs = Dataset.from_dict({"input_ids": [[1] * 20, [2, 3, 4], [5, 6]]}, features=features)
+    bfd_packed = coordinated_pack(bfd_docs, seq_length=8, strategy="bfd", split="train", num_proc=2)
+    bfd_ref = pack_dataset(bfd_docs, 8, "bfd", map_kwargs={"keep_in_memory": True})
+    assert bfd_packed["input_ids"] == bfd_ref["input_ids"]
 
     saved_dir = tmp_path / "saved_packed"
     packed.save_to_disk(str(saved_dir))

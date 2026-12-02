@@ -61,14 +61,12 @@ _DEFAULT_DATA_SEED = 42
 # Separates the ``conversation`` fallback from a declared column, the only one worth failing on.
 _UNDECLARED = object()
 
-# Direct in-memory Parquet load limits: avoids HF's arrow-conversion rewrite and xxhash scan when host RAM allows.
+# Direct in-memory Parquet load limits: avoids HF's arrow-conversion rewrite and xxhash scan when RAM allows.
 _MAX_DIRECT_PARQUET_BYTES = 2 << 30
-_DIRECT_PARQUET_RAM_HEADROOM = 8
-_PARQUET_MAGIC = b"PAR1"
-_PARQUET_TRAILER_BYTES = 8
-_PARQUET_MIN_BYTES = 12
-_PARQUET_FINGERPRINT_HEAD_BYTES = 4096
-_PARQUET_FINGERPRINT_SAMPLE_COUNT = 3
+_DIRECT_PARQUET_RAM_HEADROOM = 6
+_CGROUP_ROOT = "/sys/fs/cgroup"
+_PROC_SELF_CGROUP = "/proc/self/cgroup"
+_CGROUP_UNLIMITED_BYTES = 1 << 60
 
 
 def _clamp_pyarrow_threads() -> None:
@@ -80,47 +78,101 @@ def _clamp_pyarrow_threads() -> None:
         pa.set_io_thread_count(cpus)
 
 
-def _parquet_footer_fingerprint(path: str, file_size: int) -> str:
-    """O(1), path-independent content fingerprint from size, head, interior samples and the Parquet footer."""
-    hasher = hashlib.sha256()
-    hasher.update(file_size.to_bytes(8, "little"))
-    with open(path, "rb") as fh:
-        hasher.update(fh.read(min(file_size, _PARQUET_FINGERPRINT_HEAD_BYTES)))
-        if file_size > _PARQUET_FINGERPRINT_HEAD_BYTES * 3:
-            step = file_size // (_PARQUET_FINGERPRINT_SAMPLE_COUNT + 1)
-            for idx in range(1, _PARQUET_FINGERPRINT_SAMPLE_COUNT + 1):
-                fh.seek(idx * step)
-                hasher.update(fh.read(_PARQUET_FINGERPRINT_HEAD_BYTES))
-        if file_size >= _PARQUET_MIN_BYTES:
-            fh.seek(file_size - _PARQUET_TRAILER_BYTES)
-            trailer = fh.read(_PARQUET_TRAILER_BYTES)
-            footer_len = int.from_bytes(trailer[:4], "little")
-            if trailer[4:] == _PARQUET_MAGIC and 0 <= footer_len <= file_size - _PARQUET_MIN_BYTES:
-                fh.seek(file_size - _PARQUET_TRAILER_BYTES - footer_len)
-                hasher.update(fh.read(footer_len + _PARQUET_TRAILER_BYTES))
+def _read_cgroup_int(path: str) -> int | None:
+    try:
+        with open(path) as fh:
+            raw = fh.read().strip()
+    except OSError:
+        return None
+    if not raw or raw == "max":
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return None if value < 0 or value >= _CGROUP_UNLIMITED_BYTES else value
+
+
+def cgroup_available_ram_bytes() -> int | None:
+    """Tightest remaining memory headroom across cgroup v2 and v1 memory ancestors, or ``None`` if unconstrained."""
+    try:
+        with open(_PROC_SELF_CGROUP) as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return None
+    headrooms: list[int] = []
+    for line in lines:
+        fields = line.split(":", 2)
+        if len(fields) != 3:
+            continue
+        _, controllers, rel_path = fields
+        if controllers and "memory" not in controllers.split(","):
+            continue
+        is_v2 = not controllers
+        mount = _CGROUP_ROOT if is_v2 else os.path.join(_CGROUP_ROOT, "memory")
+        segs = [seg for seg in rel_path.split("/") if seg]
+        for depth in range(len(segs) + 1):
+            directory = os.path.join(mount, *segs[:depth])
+            if is_v2:
+                limit = _read_cgroup_int(os.path.join(directory, "memory.max"))
+                used = _read_cgroup_int(os.path.join(directory, "memory.current"))
             else:
-                hasher.update(trailer)
-    return hasher.hexdigest()[:32]
+                limit = _read_cgroup_int(os.path.join(directory, "memory.limit_in_bytes"))
+                used = _read_cgroup_int(os.path.join(directory, "memory.usage_in_bytes"))
+            if limit is not None and used is not None:
+                headrooms.append(max(0, limit - used))
+    return min(headrooms) if headrooms else None
+
+
+def effective_available_ram_bytes(host_avail: int | None) -> int | None:
+    """Minimum of host ``MemAvailable`` and the tightest container cgroup memory headroom."""
+    cgroup_avail = cgroup_available_ram_bytes()
+    if host_avail is None:
+        return cgroup_avail
+    if cgroup_avail is None:
+        return host_avail
+    return min(host_avail, cgroup_avail)
+
+
+def _parquet_uncompressed_bytes(path: str) -> int | None:
+    """Exact uncompressed byte size from the Parquet footer metadata, or ``None`` if unreadable."""
+    try:
+        metadata = pq.ParquetFile(path).metadata
+        return sum(metadata.row_group(i).total_byte_size for i in range(metadata.num_row_groups))
+    except (OSError, ValueError, pa.ArrowException):
+        return None
+
+
+def _parquet_content_fingerprint(path: str) -> str:
+    """Path- and mtime-independent SHA-256 content fingerprint over the bounded Parquet file."""
+    with open(path, "rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()[:32]
 
 
 def _supports_direct_parquet_load(path: str) -> tuple[bool, int]:
-    """Whether ``path`` is a single-rank local Parquet file small enough to read into an in-memory Arrow table."""
+    """Whether ``path`` is a single-rank local Parquet file small enough (uncompressed) for an in-memory Arrow table."""
     if is_multi_rank_run() or not os.path.isfile(path):
         return False, 0
     file_size = os.path.getsize(path)
     if file_size > _MAX_DIRECT_PARQUET_BYTES:
         return False, file_size
-    avail_ram = available_host_ram_bytes()
-    if avail_ram is not None and file_size * _DIRECT_PARQUET_RAM_HEADROOM >= avail_ram:
+    uncompressed = _parquet_uncompressed_bytes(path)
+    if uncompressed is None:
         return False, file_size
-    return True, file_size
+    estimated_bytes = max(file_size, uncompressed)
+    if estimated_bytes > _MAX_DIRECT_PARQUET_BYTES:
+        return False, estimated_bytes
+    avail_ram = effective_available_ram_bytes(available_host_ram_bytes())
+    if avail_ram is not None and estimated_bytes * _DIRECT_PARQUET_RAM_HEADROOM >= avail_ram:
+        return False, estimated_bytes
+    return True, estimated_bytes
 
 
-def _load_local_parquet(path: str, file_size: int) -> DatasetDict:
-    """Read a local Parquet file via PyArrow with an O(1) footer fingerprint, skipping HF's Arrow rewrite."""
+def _load_local_parquet(path: str) -> DatasetDict:
+    """Read a local Parquet file via PyArrow with a SHA-256 content fingerprint, skipping HF's Arrow rewrite."""
     _clamp_pyarrow_threads()
     table = pq.read_table(path, use_threads=True)
-    fingerprint = _parquet_footer_fingerprint(path, file_size)
+    fingerprint = _parquet_content_fingerprint(path)
     return DatasetDict({"train": Dataset(InMemoryTable(table), split=NamedSplit("train"), fingerprint=fingerprint)})
 
 
@@ -157,9 +209,9 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
             if builder == "parquet":
-                use_direct, file_size = _supports_direct_parquet_load(key)
+                use_direct, _ = _supports_direct_parquet_load(key)
                 if use_direct:
-                    return _load_local_parquet(key, file_size)
+                    return _load_local_parquet(key)
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)

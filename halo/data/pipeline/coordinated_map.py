@@ -5,7 +5,6 @@ import contextlib
 import functools
 import hashlib
 import inspect
-import itertools
 import logging
 import os
 import shutil
@@ -436,6 +435,8 @@ def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strate
 
 # Preserves test monkeypatching of ``_pack_batches``: the in-memory path runs only while it is unmodified.
 _DEFAULT_PACK_BATCHES = _pack_batches
+# Cap threaded packing below Python GIL futex saturation (benchmarks plateau at 4 threads).
+_MAX_IN_MEMORY_PACK_WORKERS = 4
 
 
 def _pack_in_memory(
@@ -452,13 +453,17 @@ def _pack_in_memory(
         raise ValueError(f"Cannot pack the {split} split: it has no rows.")
     packer = _TRL_PACKERS[strategy]
     arrow_rows = documents.with_format("arrow")
-    batches = [arrow_rows[start : start + _PACK_BATCH_ROWS] for start in range(0, total_rows, _PACK_BATCH_ROWS)]
-    workers = max(1, min(num_proc, len(batches)))
-    if _maps_in_workers(workers) and len(batches) > 1:
+    starts = range(0, total_rows, _PACK_BATCH_ROWS)
+
+    def _pack_one(start: int) -> pa.Table:
+        return packer(arrow_rows[start : start + _PACK_BATCH_ROWS], seq_length)
+
+    workers = max(1, min(_MAX_IN_MEMORY_PACK_WORKERS, num_proc, len(starts)))
+    if _maps_in_workers(workers) and len(starts) > 1:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            packed_chunks = list(pool.map(packer, batches, itertools.repeat(seq_length)))
+            packed_chunks = list(pool.map(_pack_one, starts))
     else:
-        packed_chunks = [packer(batch, seq_length) for batch in batches]
+        packed_chunks = [_pack_one(start) for start in starts]
     non_empty = [chunk for chunk in packed_chunks if chunk.num_rows > 0]
     packed_table = pa.concat_tables(non_empty) if non_empty else packed_chunks[0]
     fingerprint = hashlib.md5(cache_file_name.encode()).hexdigest()
