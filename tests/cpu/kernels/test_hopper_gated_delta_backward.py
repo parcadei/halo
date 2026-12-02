@@ -644,12 +644,14 @@ def _assert_zero_ptxas_spills(ptx: str, *, sm: int) -> None:
         ptxas = shutil.which("ptxas")
     if not ptxas:
         return
+    target_match = re.search(r"\.target\s+(sm_\w+)", ptx)
+    arch = target_match.group(1) if target_match else f"sm_{sm}"
     with tempfile.TemporaryDirectory() as tmp:
         ptx_path = Path(tmp) / "kernel.ptx"
         cubin_path = Path(tmp) / "kernel.cubin"
         ptx_path.write_text(ptx, encoding="utf-8")
         proc = subprocess.run(
-            [ptxas, "-v", f"--gpu-name=sm_{sm}", str(ptx_path), "-o", str(cubin_path)],
+            [ptxas, "-v", f"--gpu-name={arch}", str(ptx_path), "-o", str(cubin_path)],
             capture_output=True,
             text=True,
             check=True,

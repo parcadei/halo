@@ -125,6 +125,7 @@ def fused_fp32_kernel_mismatches(device: str) -> list[str]:
             group = {"lr": LR, "betas": BETAS, "eps": EPS, "weight_decay": wd}
             state = {"step": step, "exp_avg": fused[2][i], "exp_avg_sq": fused[3][i]}
             p_f = fused[0][i]
+            p_f.grad_dtype = None
             p_f.grad = fused[1][i]
             update = _fused_fp32_update(p_f, state, group)
             if n:
