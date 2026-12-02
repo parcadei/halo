@@ -89,6 +89,9 @@ _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
 _HALF_LORA_DTYPES = (torch.bfloat16, torch.float16)
 _FAST_LORA_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+# Materializing ``position_bias`` ``[B, H, Q, E]`` is faster via cuBLAS + compiled FlexAttention until it exceeds 2 GiB,
+# above which the factored relative-bias Triton kernel avoids OOM.
+_FACTORED_REL_BIAS_THRESHOLD_BYTES = 2 * 1024 * 1024 * 1024
 
 
 def _has_hooks(module: nn.Module) -> bool:
@@ -779,8 +782,16 @@ def _relative_position_bias_forward(upstream):
             return upstream(self, hidden_states, relative_distance, position_ids)
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         relative_states = self.norm(relative_states, position_ids)
+        materialized_bytes = (
+            relative_states.shape[0]
+            * relative_states.shape[1]
+            * self.num_heads
+            * self.rel_extent
+            * relative_states.element_size()
+        )
         if (
-            supports_inkling2_relative_attn()
+            materialized_bytes > _FACTORED_REL_BIAS_THRESHOLD_BYTES
+            and supports_inkling2_relative_attn()
             and relative_states.is_cuda
             and self.proj.is_cuda
             and relative_states.device == self.proj.device
