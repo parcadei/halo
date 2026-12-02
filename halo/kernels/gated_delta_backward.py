@@ -13,10 +13,10 @@ from fla.ops.common.backends.tilelang import CommonTileLangBackend
 
 # Chunks per slice: bounds the fp32 transients (per value head, two [K, V] states and four [BT, K|V] tiles a chunk).
 _CHUNKS_PER_SLICE = 64
-# Hopper-safe tiling: 2 warps (64 threads) prevent 128-thread WGMMA lowering, and BV=32 keeps peak live registers
-# under 255/thread across all sequential tile lifetimes for both bf16 and fp32 inputs.
+# Hopper-safe tiling: 2 warps (64 threads) prevent 128-thread WGMMA lowering, and BK=32, BV=32 keeps peak live
+# registers under 255/thread with zero ptxas local-memory spills across both bf16 and fp32 inputs.
 _HOPPER_BT = 64
-_HOPPER_BK = 64
+_HOPPER_BK = 32
 _HOPPER_BV = 32
 _HOPPER_NUM_WARPS = 2
 _HOPPER_NUM_STAGES = 1

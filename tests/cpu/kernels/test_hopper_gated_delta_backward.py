@@ -53,9 +53,11 @@ from halo.kernels.gated_delta_backward import chunk_bwd_dqkwg_hopper_triton, chu
 
 findings = []
 cases = [
-    ("dense_dw_bf16", 2, 65, 2, 4, 96, 48, None, True, False, torch.bfloat16, 1.0),
+    # Triton 3.6's CPU interpreter misreads bf16 tl.dot operands as uint16; exercise every branch (dense/varlen,
+    # USE_DW, STATE_V_FIRST, grouped heads, non-multiple K/V, extreme decay) in fp32 here (bf16 runs on CUDA).
+    ("dense_dw_fp32", 2, 65, 2, 4, 96, 48, None, True, False, torch.float32, 1.0),
     ("dense_nodw_fp32", 1, 37, 2, 2, 128, 64, None, False, True, torch.float32, 1.0),
-    ("varlen_dw_bf16", 1, 130, 2, 4, 80, 50, [0, 5, 5, 70, 130], True, False, torch.bfloat16, 1.0),
+    ("varlen_dw_fp32", 1, 130, 2, 4, 80, 50, [0, 5, 5, 70, 130], True, False, torch.float32, 1.0),
     ("extreme_decay", 1, 100, 1, 2, 64, 64, None, True, False, torch.float32, 40.0),
 ]
 for label, b, t, h, hv, k_dim, v_dim, bounds, use_dw, v_first, dtype, g_scale in cases:
@@ -121,7 +123,7 @@ def _three_pass_tiled_reference(
     chunk_indices: torch.LongTensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
     """Pure-PyTorch mirror of ``_hopper_safe_chunk_bwd_dqkwg_kernel``'s 3 sequential tile lifetimes (Pass A/B/C/D),
-    pre-exp2 exponent masking, K/V tiling (BK=64, BV=32), and K-block ``dg`` reduction."""
+    pre-exp2 exponent masking, K/V tiling (BK=32, BV=32), and K-block ``dg`` reduction."""
     assert g is not None
     batch, length, heads, key_dim = k.shape
     value_heads, value_dim = v.shape[2], v.shape[3]

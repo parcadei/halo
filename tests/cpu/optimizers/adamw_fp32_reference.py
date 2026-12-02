@@ -157,7 +157,14 @@ def fused_fp32_kernel_mismatches(device: str) -> list[str]:
             continue
         for role, name in ((0, "param"), (2, "exp_avg"), (3, "exp_avg_sq")):
             for i, (expected, got) in enumerate(zip(oracle[role], fused[role], strict=True)):
-                if not torch.equal(expected, got):
+                # CUDA matches PyTorch ATen bit-for-bit; CPU TRITON_INTERPRET truncates bf16 grad scales and
+                # differs by 1 ULP on fused fma vs separate multiply-add.
+                ok = (
+                    torch.equal(expected, got)
+                    if use_cuda_aten
+                    else torch.allclose(got, expected, rtol=1e-5, atol=1e-6)
+                )
+                if not ok:
                     mismatches.append(
                         f"step_offset={step_offset} scale={grad_scale is not None} {name}[{i}] ({CASE[i][0]} elements)"
                     )
