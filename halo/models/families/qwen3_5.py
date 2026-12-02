@@ -327,6 +327,7 @@ def _build_qwen3_5_moe_cg_forward(orig_forward):
             result["token_accuracy"] = token_accuracy
         return result
 
+    forward._halo_compacted_flce = True
     return forward
 
 
@@ -494,6 +495,7 @@ def _build_qwen3_5_moe_causal_lm_forward(orig_forward):
             kwargs=kwargs,
         )
 
+    forward._halo_compacted_flce = True
     return forward
 
 
@@ -546,6 +548,7 @@ def _build_qwen3_causal_lm_forward(orig_forward):
             kwargs=kwargs,
         )
 
+    forward._halo_compacted_flce = True
     return forward
 
 
@@ -900,8 +903,13 @@ def _native_llama_rmsnorm_forward(self, hidden_states: torch.Tensor) -> torch.Te
     eps = getattr(self, "variance_epsilon", None)
     if eps is None:
         eps = self.eps
+    weight = self.weight
+    if weight.dtype == hidden_states.dtype:
+        return F.rms_norm(hidden_states, (hidden_states.shape[-1],), weight, float(eps))
+    if not weight.requires_grad:
+        return F.rms_norm(hidden_states, (hidden_states.shape[-1],), weight.to(hidden_states.dtype), float(eps))
     normed = F.rms_norm(hidden_states, (hidden_states.shape[-1],), None, float(eps))
-    return self.weight * normed
+    return (weight * normed).to(hidden_states.dtype)
 
 
 def _is_zero_centered_norm_instance(module: nn.Module) -> bool:
@@ -917,15 +925,9 @@ def _is_zero_centered_norm_instance(module: nn.Module) -> bool:
 
 
 def _is_qwen3_llama_norm_instance(module: nn.Module) -> bool:
-    name = type(module).__name__
-    if name in _QWEN3_LLAMA_NORM_NAMES:
-        return True
-    return (
-        name == "LigerRMSNorm"
-        and getattr(module, "offset", 0.0) == 0.0
-        and getattr(module, "casting_mode", "llama") == "llama"
-        and getattr(module, "elementwise_affine", True)
-    )
+    # Only rebind eager HF Qwen3RMSNorm; preserve already-fused LigerRMSNorm so gradient_checkpointing=False
+    # runs never lose single-pass norm fusion.
+    return type(module).__name__ in _QWEN3_LLAMA_NORM_NAMES
 
 
 def _is_rebindable_norm(module: nn.Module) -> bool:
@@ -937,10 +939,23 @@ def _is_rebindable_norm(module: nn.Module) -> bool:
     return getattr(module, "variance_epsilon", None) is not None or getattr(module, "eps", None) is not None
 
 
+def _ensure_post_liger_compacted_flce(model: nn.Module) -> None:
+    """Re-install compacted FLCE on CausalLM/CG classes if Liger replaced ``forward`` after ``apply_family_patches``."""
+    for cls, builder in (
+        (qwen3_modeling.Qwen3ForCausalLM, _build_qwen3_causal_lm_forward),
+        (qwen3_5_moe_modeling.Qwen3_5MoeForConditionalGeneration, _build_qwen3_5_moe_cg_forward),
+        (qwen3_5_moe_modeling.Qwen3_5MoeForCausalLM, _build_qwen3_5_moe_causal_lm_forward),
+    ):
+        if isinstance(model, cls) and not getattr(cls.forward, "_halo_compacted_flce", False):
+            patch_layer_forward(cls, builder(cls.forward))
+
+
 def rebind_qwen3_5_and_qwen3_norms(model: nn.Module) -> tuple[int, int]:
     """Post-load norm rebinding running after Liger and ``from_pretrained``: rebinds Qwen3.5 zero-centered RMSNorms
-    to single-pass Triton :func:`zero_centered_rmsnorm` and Qwen3 llama-mode RMSNorms to native ``F.rms_norm``.
+    to single-pass Triton :func:`zero_centered_rmsnorm`, rebinds eager Qwen3 RMSNorms to single-pass ``F.rms_norm``
+    (preserving already-fused ``LigerRMSNorm``), and restores compacted FLCE if Liger overwrote ``forward``.
     Returns ``(zero_centered_count, native_llama_count)``."""
+    _ensure_post_liger_compacted_flce(model)
     model_types = set(config_model_types(getattr(model, "config", None)))
     is_qwen3_5 = any(mt.startswith("qwen3_5") for mt in model_types)
     is_qwen3 = "qwen3" in model_types

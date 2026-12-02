@@ -819,11 +819,12 @@ def test_post_load_norm_rebinding_and_qwen3_5_kernel_warmup(monkeypatch):
 
     m3 = _FakeQwen3Model()
     zc_count, llama_count = rebind_qwen3_5_and_qwen3_norms(m3)
-    assert (zc_count, llama_count) == (0, 2)
+    assert (zc_count, llama_count) == (0, 1)
+    assert "forward" in m3.n_hf.__dict__
+    assert "forward" not in m3.n_liger.__dict__
     x = torch.randn(2, 4, 32)
-    ref_llama = m3.n_hf.weight * F.rms_norm(x, (32,), None, 1e-6)
+    ref_llama = F.rms_norm(x, (32,), m3.n_hf.weight, 1e-6)
     torch.testing.assert_close(m3.n_hf(x), ref_llama)
-    torch.testing.assert_close(m3.n_liger(x), ref_llama)
 
     # Warmup scans GDN, zero-centered norm, and Qwen3.5 attention layouts on CUDA and skips CPU-only models.
     events: list[tuple] = []
