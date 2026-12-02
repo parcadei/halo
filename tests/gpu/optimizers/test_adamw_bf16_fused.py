@@ -18,11 +18,11 @@ from halo.optimizers.adamw_bf16 import AdamWBF16, _tensors_per_launch
 from halo.runtime.dtensor import to_local
 from tests.common.adamw_bf16_reference import (
     PerParameterAdamWBF16,
-    fused_fp32_kernel_mismatches,
     fused_kernel_mismatches,
 )
 from tests.common.device_step_skip import adamw_bf16_builder, device_skip_mismatches
 from tests.common.harness import gpu_test_main, record_check
+from tests.cpu.optimizers.adamw_fp32_reference import fused_fp32_kernel_mismatches
 
 # (shape, dtype, grad dtype, group): group 0 decays, group 1 does not and runs at its own lr.
 _SHAPES = (

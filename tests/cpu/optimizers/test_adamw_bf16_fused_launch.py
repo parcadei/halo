@@ -86,7 +86,7 @@ _FP32_MARKER = "FUSED_ADAMW_FP32_MISMATCHES:"
 _FP32_PROBE = f"""
 import os
 os.environ["TRITON_INTERPRET"] = "1"
-from tests.common.adamw_bf16_reference import fused_fp32_kernel_mismatches
+from tests.cpu.optimizers.adamw_fp32_reference import fused_fp32_kernel_mismatches
 print({_FP32_MARKER!r} + "|".join(fused_fp32_kernel_mismatches("cpu")))
 """
 _TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103))
