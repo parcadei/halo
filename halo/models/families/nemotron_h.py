@@ -7,6 +7,7 @@ import logging
 from types import ModuleType
 from typing import NamedTuple
 
+import peft.tuners.lora.layer as peft_lora_layer
 import peft.tuners.tuners_utils as peft_tuners_utils
 import torch
 import torch.nn.functional as F
@@ -14,7 +15,10 @@ import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_modeling
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
+from transformers.activations import ReLUSquaredActivation
 
+from halo.kernels.fused_lora_linear import fused_lora_linear, fused_lora_linear_supported
+from halo.kernels.fused_relu2 import FusedReLUSquaredActivation, warm_fused_relu2_kernels
 from halo.kernels.mamba2_ssd import (
     mamba2_ssd,
     mamba2_ssd_enabled,
@@ -244,6 +248,76 @@ def _no_fused_scan(*_args, **_kwargs) -> None:
     return None
 
 
+def _has_module_hooks(module: nn.Module) -> bool:
+    return bool(
+        module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks
+    )
+
+
+def _resolve_fused_lora_layer(
+    layer: peft_lora_layer.Linear, x: torch.Tensor, args: tuple, kwargs: dict
+) -> tuple[nn.Linear, nn.Linear, nn.Linear, float, float, bool] | None:
+    """Return ``(base, lora_a, lora_b, scaling, dropout_p, dropout_training)`` when ``layer`` satisfies the zero-cast
+    BF16 LoRA contract (frozen base, single unmerged vanilla adapter, plain tensors, no hooks), else ``None``."""
+    if args or kwargs or layer.disable_adapters or layer.merged or len(layer.active_adapters) != 1:
+        return None
+    adapter = layer.active_adapters[0]
+    if adapter not in layer.lora_A or adapter not in layer.lora_B:
+        return None
+    if adapter in getattr(layer, "lora_variant", ()):
+        return None
+    base = layer.get_base_layer()
+    lora_a = layer.lora_A[adapter]
+    lora_b = layer.lora_B[adapter]
+    dropout = layer.lora_dropout[adapter]
+    if type(base) is not nn.Linear or type(lora_a) is not nn.Linear or type(lora_b) is not nn.Linear:
+        return None
+    if lora_a.bias is not None or lora_b.bias is not None:
+        return None
+    if type(dropout) is nn.Identity:
+        dropout_p = 0.0
+    elif type(dropout) is nn.Dropout:
+        dropout_p = float(dropout.p)
+    else:
+        return None
+    if (
+        _has_module_hooks(layer)
+        or _has_module_hooks(base)
+        or _has_module_hooks(lora_a)
+        or _has_module_hooks(lora_b)
+        or _has_module_hooks(dropout)
+    ):
+        return None
+    scaling = layer.scaling[adapter]
+    if not fused_lora_linear_supported(x, base.weight, base.bias, lora_a.weight, lora_b.weight, scaling, dropout_p):
+        return None
+    return base, lora_a, lora_b, float(scaling), dropout_p, bool(dropout.training)
+
+
+def _fused_lora_forward(layer: peft_lora_layer.Linear, stock_forward, x: torch.Tensor, *args, **kwargs):
+    resolved = _resolve_fused_lora_layer(layer, x, args, kwargs)
+    if resolved is not None:
+        base, lora_a, lora_b, scaling, dropout_p, dropout_training = resolved
+        return fused_lora_linear(
+            x,
+            base.weight,
+            base.bias,
+            lora_a.weight,
+            lora_b.weight,
+            scaling,
+            dropout_p=dropout_p,
+            training=dropout_training,
+        )
+    return stock_forward(x, *args, **kwargs)
+
+
+def _install_fused_lora_projections(projections: tuple[nn.Module, ...]) -> None:
+    for linear in projections:
+        if type(linear) is peft_lora_layer.Linear and not getattr(linear, "_halo_fused_lora_installed", False):
+            linear.forward = functools.partial(_fused_lora_forward, linear, linear.forward)
+            linear._halo_fused_lora_installed = True
+
+
 def _patch_mamba_mixer() -> None:
     mixer_cls = nemotron_modeling.NemotronHMamba2Mixer
     original_init, original_forward = mixer_cls.__init__, mixer_cls.forward
@@ -261,10 +335,38 @@ def _patch_mamba_mixer() -> None:
                 f"Nemotron-H's Mamba mixer reads conv1d.weight directly, so the {type(self.conv1d).__name__} on it "
                 f"would be bypassed. Leave conv1d out of lora_target_modules; in_proj and out_proj take adapters."
             )
+        _install_fused_lora_projections((self.in_proj, self.out_proj))
         return original_forward(self, *args, **kwargs)
 
     mixer_cls.__init__ = __init__
     patch_layer_forward(mixer_cls, forward)
+
+
+def _patch_attention_lora() -> None:
+    attn_cls = nemotron_modeling.NemotronHAttention
+    original_forward = attn_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, *args, **kwargs):
+        _install_fused_lora_projections((self.q_proj, self.k_proj, self.v_proj, self.o_proj))
+        return original_forward(self, *args, **kwargs)
+
+    patch_layer_forward(attn_cls, forward)
+
+
+def _patch_relu_squared_activations() -> None:
+    """Swap ``ReLUSquaredActivation`` for single-pass Triton ``FusedReLUSquaredActivation`` on both routed and shared
+    experts; ``EPNemotronHMoELayer`` adopts ``experts.act_fn`` directly."""
+    for owner in (nemotron_modeling.NemotronHExperts, nemotron_modeling.NemotronHMLP):
+        original_init = owner.__init__
+
+        @functools.wraps(original_init)
+        def __init__(self, *args, _orig=original_init, **kwargs):
+            _orig(self, *args, **kwargs)
+            if isinstance(getattr(self, "act_fn", None), ReLUSquaredActivation):
+                self.act_fn = FusedReLUSquaredActivation()
+
+        owner.__init__ = __init__
 
 
 def _patch_gated_rms_norm() -> None:
@@ -328,9 +430,18 @@ def _gated_rms_norm_layouts(model: nn.Module) -> set[tuple]:
 
 
 def warm_mamba2_ssd(model: nn.Module) -> None:
-    """Compile Nemotron-H Mamba-2 SSD kernels (both ``seq_idx=None`` and packed ``seq_idx``) and gated RMSNorm
-    kernels for every CUDA layout on ``model``. Rank-local, zero collectives."""
-    if not mamba2_ssd_enabled() or not mamba2_ssd_triton_available():
+    """Compile Nemotron-H Mamba-2 SSD kernels (both ``seq_idx=None`` and packed ``seq_idx``), gated RMSNorm kernels,
+    and single-pass ``ReLU^2`` kernels for every CUDA layout on ``model``. Rank-local, zero collectives."""
+    if not mamba2_ssd_triton_available():
+        return
+    if any(isinstance(module, FusedReLUSquaredActivation) for module in model.modules()):
+        cuda_devices = sorted(
+            {param.device for param in model.parameters() if param.device.type == "cuda"},
+            key=str,
+        )
+        for device in cuda_devices:
+            warm_fused_relu2_kernels(device)
+    if not mamba2_ssd_enabled():
         return
     for (
         device,
@@ -460,6 +571,15 @@ def apply_nemotron_h_patches() -> None:
         mixer_cls.forward, ("self", "hidden_states", "cache", "attention_mask", "kwargs"), patch
     )
     verify_upstream_parameters(
+        nemotron_modeling.NemotronHAttention.forward,
+        ("self", "hidden_states", "attention_mask", "cache", "kwargs"),
+        patch,
+    )
+    verify_upstream_parameters(nemotron_modeling.NemotronHExperts.__init__, ("self", "config"), patch)
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHMLP.__init__, ("self", "config", "intermediate_size", "kwargs"), patch
+    )
+    verify_upstream_parameters(
         nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
     )
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
@@ -468,6 +588,8 @@ def apply_nemotron_h_patches() -> None:
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
+    _patch_attention_lora()
+    _patch_relu_squared_activations()
     _patch_gated_rms_norm()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
@@ -475,5 +597,6 @@ def apply_nemotron_h_patches() -> None:
     if is_global_main_process():
         logger.info(
             "Patched Nemotron-H's Mamba scan (BF16 Triton SSD with per-group fp32 fallback), gated RMSNorm, "
-            "time-step limit, Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
+            "fused ReLU^2, zero-cast BF16 LoRA projections, time-step limit, Radio's lambda1, and PEFT's Mamba "
+            "target check to admit out_proj"
         )

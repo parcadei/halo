@@ -12,6 +12,7 @@ from accelerate import PartialState
 from peft import LoraConfig, get_peft_model
 from safetensors.torch import load_file, save_file
 from transformers import AutoModelForImageTextToText, NemotronHConfig, NemotronHForCausalLM
+from transformers.activations import ReLUSquaredActivation
 from transformers.models.jamba import JambaConfig
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 from transformers.models.nemotron_h_omni.modeling_nemotron_h_omni import NemotronH_Omni_Reasoning_V3
@@ -21,6 +22,7 @@ from transformers.models.radio.configuration_radio import RadioConfig
 from halo.checkpoint.tools import adapter_merge
 from halo.data.collators.collator_rules import reject_multi_document_rows
 from halo.data.collators.factory import select_data_collator
+from halo.kernels.fused_relu2 import FusedReLUSquaredActivation
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.lazy_safetensors.materialization import init_checkpoint_absent_modules
 from halo.model_loading.model_preparation import apply_family_patches, auto_load_model
@@ -36,6 +38,9 @@ from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model, w
 _SEED = 1234
 _COMPOSITE = TINY_MOE_VLM_FAMILIES["nemotron_h_omni"]
 _MIXER = nemotron_modeling.NemotronHMamba2Mixer
+_ATTN = nemotron_modeling.NemotronHAttention
+_EXPERTS = nemotron_modeling.NemotronHExperts
+_MLP = nemotron_modeling.NemotronHMLP
 _GATED_NORM = nemotron_modeling.NemotronHRMSNormGated
 _SCALE = radio_modeling.RadioLayerScale
 # The module's attributes as a fresh process holds them; workers collect before any test runs a patch.
@@ -44,6 +49,9 @@ _STOCK_ATTRIBUTES = {
     (nemotron_modeling, "mamba2_split_conv1d_scan_combined"): nemotron_modeling.mamba2_split_conv1d_scan_combined,
     (_MIXER, "__init__"): _MIXER.__init__,
     (_MIXER, "forward"): _MIXER.forward,
+    (_ATTN, "forward"): _ATTN.forward,
+    (_EXPERTS, "__init__"): _EXPERTS.__init__,
+    (_MLP, "__init__"): _MLP.__init__,
     (_GATED_NORM, "forward"): _GATED_NORM.forward,
     (_SCALE, "__init__"): _SCALE.__init__,
     (peft_tuners_utils, "_check_lora_target_modules_mamba"): peft_tuners_utils._check_lora_target_modules_mamba,
@@ -582,11 +590,24 @@ def test_a_training_step_leaves_the_layer_scale_alone(patched):
         (nemotron_modeling, "mamba2_chunk_scan"),
         (_MIXER, "__init__"),
         (_MIXER, "forward"),
+        (_ATTN, "forward"),
+        (_EXPERTS, "__init__"),
+        (_MLP, "__init__"),
         (_GATED_NORM, "forward"),
         (_SCALE, "__init__"),
         (peft_tuners_utils, "_check_lora_target_modules_mamba"),
     ],
-    ids=["chunk_scan", "mixer_init", "mixer_forward", "gated_norm_forward", "layer_scale_init", "peft_mamba_check"],
+    ids=[
+        "chunk_scan",
+        "mixer_init",
+        "mixer_forward",
+        "attn_forward",
+        "experts_init",
+        "mlp_init",
+        "gated_norm_forward",
+        "layer_scale_init",
+        "peft_mamba_check",
+    ],
 )
 def test_a_moved_upstream_signature_refuses_every_patch(stock, monkeypatch, owner_name):
     owner, name = owner_name
@@ -615,6 +636,9 @@ def test_the_patches_apply_once(stock):
     patched = (
         _MIXER.forward,
         _MIXER.__init__,
+        _ATTN.forward,
+        _EXPERTS.__init__,
+        _MLP.__init__,
         _GATED_NORM.forward,
         _SCALE.__init__,
         peft_tuners_utils._check_lora_target_modules_mamba,
@@ -623,10 +647,71 @@ def test_the_patches_apply_once(stock):
     assert (
         _MIXER.forward,
         _MIXER.__init__,
+        _ATTN.forward,
+        _EXPERTS.__init__,
+        _MLP.__init__,
         _GATED_NORM.forward,
         _SCALE.__init__,
         peft_tuners_utils._check_lora_target_modules_mamba,
     ) == patched
+
+
+def test_experts_and_mlp_adopt_fused_relu2_only_for_relu2(patched):
+    model = NemotronHForCausalLM(NemotronHConfig(**TINY_NEMOTRON_H_CONFIG))
+    experts = [m for m in model.modules() if isinstance(m, _EXPERTS)]
+    mlps = [m for m in model.modules() if isinstance(m, _MLP)]
+    assert experts and mlps
+    assert all(isinstance(m.act_fn, FusedReLUSquaredActivation) for m in experts)
+    assert all(isinstance(m.act_fn, FusedReLUSquaredActivation) for m in mlps)
+
+    silu_cfg = NemotronHConfig(**{**TINY_NEMOTRON_H_CONFIG, "mlp_hidden_act": "silu"})
+    silu_mlp = _MLP(silu_cfg)
+    assert not isinstance(silu_mlp.act_fn, (FusedReLUSquaredActivation, ReLUSquaredActivation))
+
+
+def test_bf16_lora_projections_use_fused_path_and_respect_hooks(patched, monkeypatch):
+    """Attention and Mamba LoRA projections take ``fused_lora_linear`` in bf16 over frozen base weights and fall back
+    when hooks or disabled adapters are active."""
+    calls: list[int] = []
+    real_fused = nemotron_h.fused_lora_linear
+
+    def recording_fused(*args, **kwargs):
+        calls.append(1)
+        return real_fused(*args, **kwargs)
+
+    monkeypatch.setattr(nemotron_h, "fused_lora_linear", recording_fused)
+
+    torch.manual_seed(_SEED)
+    base = NemotronHForCausalLM(NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)).to(torch.bfloat16)
+    adapted = get_peft_model(
+        base,
+        LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "in_proj", "out_proj"]),
+    ).train()
+    with torch.no_grad():
+        for name, param in adapted.named_parameters():
+            if "lora_B" in name:
+                param.normal_(std=0.05)
+
+    ids = _row_ids(16)
+    out = adapted(input_ids=ids, use_cache=False).logits
+    out.float().sum().backward()
+    fused_calls = len(calls)
+    assert fused_calls > 0, "bf16 LoRA projections did not reach fused_lora_linear"
+    assert any(p.grad is not None and p.grad.abs().max() > 0 for n, p in adapted.named_parameters() if "lora_" in n)
+
+    # Registering a forward hook on q_proj must bypass fused_lora_linear for that projection and invoke the hook.
+    q_proj = next(m.q_proj for m in adapted.modules() if isinstance(m, _ATTN))
+    hook_hits: list[int] = []
+    handle = q_proj.register_forward_hook(lambda *_a: hook_hits.append(1))
+    try:
+        calls.clear()
+        with torch.no_grad():
+            hooked_out = adapted(input_ids=ids, use_cache=False).logits
+        assert hook_hits, "registered forward hook did not fire"
+        assert len(calls) == fused_calls - 1, "hooked projection did not fall back to stock PEFT"
+        assert _rel(hooked_out.float(), out.detach().float()) < 2e-2
+    finally:
+        handle.remove()
 
 
 @pytest.mark.parametrize(
