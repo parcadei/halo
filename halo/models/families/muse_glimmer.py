@@ -23,6 +23,7 @@ from halo.kernels.muse_ops import (
     warm_rope_and_sigmoid_mul_kernels,
 )
 from halo.kernels.softcap_cross_entropy import (
+    FUSED_CE_DTYPES,
     can_fuse_lm_head,
     fused_softcap_linear_cross_entropy,
     shift_causal_labels,
@@ -351,10 +352,18 @@ def _build_conditional_generation_forward(upstream):
 
         hidden_states = outputs.last_hidden_state
         text_cfg = self.config.text_config
-        if not hidden_states.is_cuda or hidden_states.dtype not in _FUSED_DTYPES or hasattr(hidden_states, "to_local"):
+        bad_autocast = torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") not in FUSED_CE_DTYPES
+        if (
+            not hidden_states.is_cuda
+            or hidden_states.dtype not in FUSED_CE_DTYPES
+            or bad_autocast
+            or hasattr(hidden_states, "to_local")
+        ):
             logits = self.lm_head(hidden_states)
-            logits = logits * text_cfg.output_multiplier
-            logits = torch.tanh(logits / text_cfg.final_logit_softcapping) * text_cfg.final_logit_softcapping
+            if text_cfg.output_multiplier is not None:
+                logits = logits * text_cfg.output_multiplier
+            if text_cfg.final_logit_softcapping is not None:
+                logits = torch.tanh(logits / text_cfg.final_logit_softcapping) * text_cfg.final_logit_softcapping
             loss = self.loss_function(logits, labels, text_cfg.vocab_size, **kwargs)
             return modeling_muse_glimmer.MuseGlimmerCausalLMOutputWithPast(
                 loss=loss,
@@ -420,8 +429,7 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
             w = _local_tensor(norm.weight)
             if w.dtype in _FUSED_DTYPES:
                 dev = w.device if w.device.type == "cuda" else default_device
-                for dtype in {w.dtype, torch.bfloat16}:
-                    norm_layouts.add((dev, dtype, w.shape[-1], norm.eps))
+                norm_layouts.add((dev, w.dtype, w.shape[-1], norm.eps))
         attn = layer.self_attn
         if hasattr(attn, "q_proj") and hasattr(attn, "k_proj"):
             q_w = _local_tensor(attn.q_proj.weight)
@@ -440,10 +448,13 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
                 for dtype in {g_w.dtype, torch.bfloat16}:
                     mlp_layouts.add((dev, dtype, g_w.shape[0]))
 
-    for device, dtype, hidden_size, eps in sorted(norm_layouts, key=str):
-        warm_centered_rms_norm_kernels(
-            device, dtype, dtype, hidden_size, eps, add_in_weight_dtype=False, with_residual_add=True
-        )
+    for device, w_dtype, hidden_size, eps in sorted(norm_layouts, key=str):
+        for act_dtype, weight_dtype in sorted(
+            {(w_dtype, w_dtype), (torch.bfloat16, w_dtype), (torch.bfloat16, torch.bfloat16)}, key=str
+        ):
+            warm_centered_rms_norm_kernels(
+                device, act_dtype, weight_dtype, hidden_size, eps, add_in_weight_dtype=False, with_residual_add=True
+            )
     for device, dtype, num_q_heads, num_kv_heads, head_dim in sorted(attn_layouts, key=str):
         warm_rope_and_sigmoid_mul_kernels(device, dtype, num_q_heads, num_kv_heads, head_dim)
     if fused_glu_enabled():
@@ -456,10 +467,10 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
     for module in model.modules():
         if isinstance(module, modeling_muse_glimmer.MuseGlimmerForConditionalGeneration):
             lm_w = module.lm_head.weight
-            if lm_w.dtype in _FUSED_DTYPES and not hasattr(lm_w, "to_local"):
+            if lm_w.dtype in FUSED_CE_DTYPES and not hasattr(lm_w, "to_local"):
                 dev = lm_w.device if lm_w.device.type == "cuda" else default_device
                 text_cfg = module.config.text_config
-                for dtype in {lm_w.dtype, torch.bfloat16}:
+                for dtype in sorted({lm_w.dtype, torch.bfloat16} & set(FUSED_CE_DTYPES), key=str):
                     warm_softcap_cross_entropy_kernels(
                         dev,
                         dtype,

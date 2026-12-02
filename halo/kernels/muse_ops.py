@@ -4,6 +4,8 @@ falls back cleanly to exact PyTorch math on CPU or when Triton is absent."""
 
 from __future__ import annotations
 
+import math
+
 import torch
 from torch.autograd.function import once_differentiable
 
@@ -15,7 +17,11 @@ except ImportError:  # pragma: no cover - CPU-only hosts without Triton
     tl = None
 
 _MAX_REGISTER_HIDDEN = 8192
+# Beyond H=2048, fused dx+dw kernels exceed 128 regs/thread at 16 warps; split dx and tiled dw instead.
+_MAX_FUSED_DXDW_HIDDEN = 2048
+_DW_TILE_H = 512
 _MAX_DW_PARTS = 256
+_MAX_TILED_DW_PARTS = 128
 _MAX_GATE_PARTS = 128
 _GATE_BLOCK_H = 1024
 _GATE_ROWS = 4
@@ -69,9 +75,9 @@ if triton is not None:
             mask = cols < hidden_size
             row_off = row_id * hidden_size
             x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
+            rstd = tl.rsqrt(tl.sum(x_f32 * x_f32, axis=0) / hidden_size + eps)
             w_f32 = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
             scale = (1.0 + w_f32).to(w_ptr.dtype.element_ty).to(tl.float32) if ADD_IN_WEIGHT_DTYPE else 1.0 + w_f32
-            rstd = tl.rsqrt(tl.sum(x_f32 * x_f32, axis=0) / hidden_size + eps)
             normed = (x_f32 * rstd * scale).to(x_ptr.dtype.element_ty)
             if HAS_RESIDUAL:
                 res = tl.load(res_ptr + row_off + cols, mask=mask, other=0.0)
@@ -147,6 +153,34 @@ if triton is not None:
                     tl.store(dx_ptr + row_off + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
             tl.store(partial_dw_ptr + part_id.to(tl.int64) * hidden_size + cols, dw_acc, mask=mask)
 
+    @triton.jit(do_not_specialize=["n_rows", "n_parts", "hidden_size"])
+    def _centered_rms_norm_bwd_dw_tiled_kernel(
+        dy_ptr,
+        x_ptr,
+        rstd_ptr,
+        partial_dw_ptr,
+        n_rows,
+        n_parts,
+        hidden_size,
+        BLOCK_H: tl.constexpr,
+    ):
+        part_id = tl.program_id(0)
+        if part_id < n_parts:
+            cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+            mask = cols < hidden_size
+            rows_per_part = (n_rows + n_parts - 1) // n_parts
+            start_row = part_id * rows_per_part
+            end_row = tl.minimum(start_row + rows_per_part, n_rows)
+            dw_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+            for row in range(start_row, end_row):
+                row_i64 = row.to(tl.int64)
+                row_off = row_i64 * hidden_size
+                dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
+                x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
+                rstd = tl.load(rstd_ptr + row_i64)
+                dw_acc += dy * (x_f32 * rstd)
+            tl.store(partial_dw_ptr + part_id.to(tl.int64) * hidden_size + cols, dw_acc, mask=mask)
+
     @triton.jit(do_not_specialize=["n_rows"])
     def _input_scaled_rms_norm_fwd_kernel(
         x_ptr,
@@ -181,8 +215,11 @@ if triton is not None:
         w_ptr,
         rstd_ptr,
         dx_ptr,
+        dot_ptr,
         n_rows,
         hidden_size,
+        COMPUTE_DX: tl.constexpr,
+        WRITE_DOT: tl.constexpr,
         BLOCK_H: tl.constexpr,
     ):
         row_id = tl.program_id(0).to(tl.int64)
@@ -192,17 +229,61 @@ if triton is not None:
             row_off = row_id * hidden_size
             x_dtype = x_ptr.dtype.element_ty
             w_dtype = w_ptr.dtype.element_ty
-            dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
             x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
             w_f32 = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
             scale = (1.0 + w_f32).to(w_dtype).to(tl.float32)
             u = (x_f32 * scale).to(x_dtype).to(tl.float32)
             rstd = tl.load(rstd_ptr + row_id)
             y = u * rstd
+            dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
             dot = tl.sum(dy * y, axis=0) / hidden_size
-            du = rstd * (dy - y * dot)
-            dx = du * scale
-            tl.store(dx_ptr + row_off + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+            if WRITE_DOT:
+                tl.store(dot_ptr + row_id, dot)
+            if COMPUTE_DX:
+                du = rstd * (dy - y * dot)
+                # Reload 16 KiB w from L1 rather than keeping scale live across the reduction at H=8192.
+                w_reload = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+                scale_reload = (1.0 + w_reload).to(w_dtype).to(tl.float32)
+                dx = du * scale_reload
+                tl.store(dx_ptr + row_off + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit(do_not_specialize=["n_rows", "n_parts", "hidden_size"])
+    def _input_scaled_rms_norm_bwd_dw_tiled_kernel(
+        dy_ptr,
+        x_ptr,
+        w_ptr,
+        rstd_ptr,
+        dot_ptr,
+        partial_dw_ptr,
+        n_rows,
+        n_parts,
+        hidden_size,
+        BLOCK_H: tl.constexpr,
+    ):
+        part_id = tl.program_id(0)
+        if part_id < n_parts:
+            cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+            mask = cols < hidden_size
+            x_dtype = x_ptr.dtype.element_ty
+            w_dtype = w_ptr.dtype.element_ty
+            w_f32 = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            scale = (1.0 + w_f32).to(w_dtype).to(tl.float32)
+            rows_per_part = (n_rows + n_parts - 1) // n_parts
+            start_row = part_id * rows_per_part
+            end_row = tl.minimum(start_row + rows_per_part, n_rows)
+            dw_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+            for row in range(start_row, end_row):
+                row_i64 = row.to(tl.int64)
+                row_off = row_i64 * hidden_size
+                dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
+                x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
+                u = (x_f32 * scale).to(x_dtype).to(tl.float32)
+                rstd = tl.load(rstd_ptr + row_i64)
+                dot = tl.load(dot_ptr + row_i64)
+                y = u * rstd
+                du = rstd * (dy - y * dot)
+                dw_acc += du * x_f32
+            tl.store(partial_dw_ptr + part_id.to(tl.int64) * hidden_size + cols, dw_acc, mask=mask)
 
     @triton.jit(do_not_specialize=["n_rows", "n_parts"])
     def _input_scaled_rms_norm_bwd_dxdw_kernel(
@@ -617,7 +698,7 @@ def _centered_rms_norm_bwd_impl(
     if _can_use_triton_norm(x_2d, weight, hidden_size):
         block_h, num_warps = _norm_launch_config(hidden_size)
         dx = torch.empty_like(x_2d) if needs_dx else None
-        if not needs_dw:
+        if not needs_dw or hidden_size > _MAX_FUSED_DXDW_HIDDEN:
             if needs_dx:
                 _centered_rms_norm_bwd_dx_kernel[(n_rows,)](
                     grad_out_2d,
@@ -631,7 +712,24 @@ def _centered_rms_norm_bwd_impl(
                     BLOCK_H=block_h,
                     num_warps=num_warps,
                 )
-            return dx, None
+            if not needs_dw:
+                return dx, None
+            n_parts = min(n_rows, _MAX_TILED_DW_PARTS)
+            partial_dw = torch.empty((n_parts, hidden_size), device=x_2d.device, dtype=torch.float32)
+            grid = (n_parts, triton.cdiv(hidden_size, _DW_TILE_H))
+            _centered_rms_norm_bwd_dw_tiled_kernel[grid](
+                grad_out_2d,
+                x_2d,
+                rstd,
+                partial_dw,
+                n_rows,
+                n_parts,
+                hidden_size,
+                BLOCK_H=_DW_TILE_H,
+                num_warps=4,
+            )
+            dw = partial_dw.sum(dim=0).to(weight.dtype)
+            return dx, dw
         n_parts = min(n_rows, _MAX_DW_PARTS)
         partial_dw = torch.empty((n_parts, hidden_size), device=x_2d.device, dtype=torch.float32)
         dx_arg = dx if dx is not None else x_2d
@@ -849,6 +947,7 @@ class _InputScaledRMSNorm(torch.autograd.Function):
         if _can_use_triton_norm(x_2d, w, hidden_size):
             block_h, num_warps = _norm_launch_config(hidden_size)
             dx = torch.empty_like(x_2d) if needs_dx else None
+            dx_arg = dx if dx is not None else x_2d
             if not needs_dw:
                 if needs_dx:
                     _input_scaled_rms_norm_bwd_dx_kernel[(n_rows,)](
@@ -856,16 +955,52 @@ class _InputScaledRMSNorm(torch.autograd.Function):
                         x_2d,
                         w,
                         rstd,
-                        dx,
+                        dx_arg,
+                        rstd,
                         n_rows,
                         hidden_size,
+                        COMPUTE_DX=True,
+                        WRITE_DOT=False,
                         BLOCK_H=block_h,
                         num_warps=num_warps,
                     )
                 return (None if dx is None else dx.view(ctx.orig_shape)), None, None
+            if hidden_size > _MAX_FUSED_DXDW_HIDDEN:
+                row_dot = torch.empty((n_rows,), device=x_2d.device, dtype=torch.float32)
+                _input_scaled_rms_norm_bwd_dx_kernel[(n_rows,)](
+                    grad_out_2d,
+                    x_2d,
+                    w,
+                    rstd,
+                    dx_arg,
+                    row_dot,
+                    n_rows,
+                    hidden_size,
+                    COMPUTE_DX=needs_dx,
+                    WRITE_DOT=True,
+                    BLOCK_H=block_h,
+                    num_warps=num_warps,
+                )
+                n_parts = min(n_rows, _MAX_TILED_DW_PARTS)
+                partial_dw = torch.empty((n_parts, hidden_size), device=x_2d.device, dtype=torch.float32)
+                grid = (n_parts, triton.cdiv(hidden_size, _DW_TILE_H))
+                _input_scaled_rms_norm_bwd_dw_tiled_kernel[grid](
+                    grad_out_2d,
+                    x_2d,
+                    w,
+                    rstd,
+                    row_dot,
+                    partial_dw,
+                    n_rows,
+                    n_parts,
+                    hidden_size,
+                    BLOCK_H=_DW_TILE_H,
+                    num_warps=4,
+                )
+                dw = partial_dw.sum(dim=0).to(w.dtype)
+                return (None if dx is None else dx.view(ctx.orig_shape)), dw, None
             n_parts = min(n_rows, _MAX_DW_PARTS)
             partial_dw = torch.empty((n_parts, hidden_size), device=x_2d.device, dtype=torch.float32)
-            dx_arg = dx if dx is not None else x_2d
             _input_scaled_rms_norm_bwd_dxdw_kernel[(n_parts,)](
                 grad_out_2d,
                 x_2d,
@@ -905,6 +1040,7 @@ class _FusedResidualGate(torch.autograd.Function):
         gate: torch.Tensor,
         temperature: float,
         eps: float,
+        save_inputs: bool,
     ) -> torch.Tensor:
         orig_shape = residual.shape
         hidden_size = orig_shape[-1]
@@ -913,10 +1049,7 @@ class _FusedResidualGate(torch.autograd.Function):
         g = gate.contiguous()
         n_rows = res_2d.shape[0]
         temp = float(temperature)
-
-        if n_rows == 0:
-            out = torch.empty_like(res_2d)
-        elif (
+        use_triton = (
             triton is not None
             and res_2d.is_cuda
             and hid_2d.is_cuda
@@ -929,7 +1062,11 @@ class _FusedResidualGate(torch.autograd.Function):
             and res_2d.dtype in _FUSED_DTYPES
             and hid_2d.dtype in _FUSED_DTYPES
             and g.dtype in _FUSED_DTYPES
-        ):
+        )
+
+        if n_rows == 0:
+            out = torch.empty_like(res_2d)
+        elif use_triton:
             out = torch.empty_like(res_2d)
             grid = (triton.cdiv(n_rows, _GATE_ROWS), triton.cdiv(hidden_size, _GATE_BLOCK_H))
             _residual_gate_fwd_kernel[grid](
@@ -950,8 +1087,14 @@ class _FusedResidualGate(torch.autograd.Function):
             alpha = torch.sqrt(torch.clamp(torch.sigmoid(-w) * (1.0 + beta), min=eps))
             out = (alpha * res_2d.float() + beta * hid_2d.float()).to(residual.dtype)
 
-        ctx.save_for_backward(res_2d, hid_2d, g)
+        # Skip pinning activation copies when gate is frozen (e.g. LoRA), saving 2*N*H*2B per residual gate.
+        ctx.save_for_backward(res_2d if save_inputs else None, hid_2d if save_inputs else None, g)
         ctx.orig_shape = orig_shape
+        ctx.res_dtype = residual.dtype
+        ctx.hid_dtype = hidden_states.dtype
+        ctx.res_device = residual.device
+        ctx.hid_device = hidden_states.device
+        ctx.use_triton = use_triton
         ctx.temperature = temp
         ctx.eps = eps
         return out.view(orig_shape)
@@ -960,33 +1103,25 @@ class _FusedResidualGate(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
         res_2d, hid_2d, g = ctx.saved_tensors
-        n_rows, hidden_size = res_2d.shape
+        hidden_size = ctx.orig_shape[-1]
+        n_rows = math.prod(ctx.orig_shape[:-1]) if len(ctx.orig_shape) > 1 else 1
         needs_dres, needs_dhid, needs_dg = ctx.needs_input_grad[:3]
         if n_rows == 0:
-            dres = torch.zeros_like(res_2d).view(ctx.orig_shape) if needs_dres else None
-            dhid = torch.zeros_like(hid_2d).view(ctx.orig_shape) if needs_dhid else None
+            dres = torch.zeros(ctx.orig_shape, device=ctx.res_device, dtype=ctx.res_dtype) if needs_dres else None
+            dhid = torch.zeros(ctx.orig_shape, device=ctx.hid_device, dtype=ctx.hid_dtype) if needs_dhid else None
             dg = torch.zeros_like(g) if needs_dg else None
-            return dres, dhid, dg, None, None
+            return dres, dhid, dg, None, None, None
 
         dy_2d = grad_out.contiguous().reshape(-1, hidden_size)
-        if (
-            triton is not None
-            and res_2d.is_cuda
-            and hid_2d.is_cuda
-            and g.is_cuda
-            and hid_2d.device == res_2d.device
-            and g.device == res_2d.device
-            and hid_2d.shape == res_2d.shape
-            and g.ndim == 1
-            and g.shape[0] == hidden_size
-            and res_2d.dtype in _FUSED_DTYPES
-            and hid_2d.dtype in _FUSED_DTYPES
-            and g.dtype in _FUSED_DTYPES
-        ):
-            dres = torch.empty_like(res_2d) if needs_dres else None
-            dhid = torch.empty_like(hid_2d) if needs_dhid else None
-            dres_arg = dres if dres is not None else res_2d
-            dhid_arg = dhid if dhid is not None else hid_2d
+        if ctx.use_triton and dy_2d.is_cuda and dy_2d.device == g.device and dy_2d.dtype in _FUSED_DTYPES:
+            dres = (
+                torch.empty((n_rows, hidden_size), device=ctx.res_device, dtype=ctx.res_dtype) if needs_dres else None
+            )
+            dhid = (
+                torch.empty((n_rows, hidden_size), device=ctx.hid_device, dtype=ctx.hid_dtype) if needs_dhid else None
+            )
+            dres_arg = dres if dres is not None else dy_2d
+            dhid_arg = dhid if dhid is not None else dy_2d
             if not needs_dg:
                 if needs_dres or needs_dhid:
                     grid = (triton.cdiv(n_rows, _GATE_ROWS), triton.cdiv(hidden_size, _GATE_BLOCK_H))
@@ -1010,9 +1145,10 @@ class _FusedResidualGate(torch.autograd.Function):
                     None,
                     None,
                     None,
+                    None,
                 )
             n_parts = min(n_rows, _MAX_GATE_PARTS)
-            partial_dg = torch.empty((n_parts, hidden_size), device=res_2d.device, dtype=torch.float32)
+            partial_dg = torch.empty((n_parts, hidden_size), device=g.device, dtype=torch.float32)
             grid = (n_parts, triton.cdiv(hidden_size, _GATE_BLOCK_H))
             _residual_gate_bwd_all_kernel[grid](
                 dy_2d,
@@ -1038,6 +1174,7 @@ class _FusedResidualGate(torch.autograd.Function):
                 dg,
                 None,
                 None,
+                None,
             )
 
         w = g.float() / ctx.temperature
@@ -1046,15 +1183,15 @@ class _FusedResidualGate(torch.autograd.Function):
         radicand = neg_sig * (1.0 + beta)
         alpha = torch.sqrt(torch.clamp(radicand, min=ctx.eps))
         dy_f32 = dy_2d.float()
-        dres = (dy_f32 * alpha).to(res_2d.dtype).view(ctx.orig_shape) if needs_dres else None
-        dhid = (dy_f32 * beta).to(hid_2d.dtype).view(ctx.orig_shape) if needs_dhid else None
+        dres = (dy_f32 * alpha).to(ctx.res_dtype).view(ctx.orig_shape) if needs_dres else None
+        dhid = (dy_f32 * beta).to(ctx.hid_dtype).view(ctx.orig_shape) if needs_dhid else None
         dg = None
         if needs_dg:
             d_alpha = (dy_f32 * res_2d.float()).sum(dim=0)
             d_beta = (dy_f32 * hid_2d.float()).sum(dim=0)
             dv = torch.where(radicand >= ctx.eps, d_alpha / (2.0 * alpha), torch.zeros_like(d_alpha))
             dg = ((beta * neg_sig * (d_beta - 2.0 * beta * dv)) / ctx.temperature).to(g.dtype)
-        return dres, dhid, dg, None, None
+        return dres, dhid, dg, None, None, None
 
 
 def _rope_torch(
@@ -1232,6 +1369,8 @@ class _FusedSigmoidMul(torch.autograd.Function):
         use_triton = (
             triton is not None
             and attn_output.is_cuda
+            and gate_logits.is_cuda
+            and gate_logits.device == attn_output.device
             and attn_output.dtype in _FUSED_DTYPES
             and gate_logits.dtype == attn_output.dtype
             and attn_output.stride(-1) == 1
@@ -1423,7 +1562,7 @@ def fused_residual_gate(
     eps: float,
 ) -> torch.Tensor:
     """Spark's fp32-mixed residual gate ``(alpha * residual + beta * hidden_states).to(residual.dtype)``."""
-    return _FusedResidualGate.apply(residual, hidden_states, gate, temperature, eps)
+    return _FusedResidualGate.apply(residual, hidden_states, gate, temperature, eps, bool(gate.requires_grad))
 
 
 def fused_rope(

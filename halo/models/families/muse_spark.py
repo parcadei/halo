@@ -24,6 +24,7 @@ from halo.kernels.muse_ops import (
     warm_rope_and_sigmoid_mul_kernels,
 )
 from halo.kernels.softcap_cross_entropy import (
+    FUSED_CE_DTYPES,
     can_fuse_lm_head,
     fused_softcap_linear_cross_entropy,
     shift_causal_labels,
@@ -280,10 +281,18 @@ def _build_conditional_generation_forward(upstream):
 
         hidden_states = outputs.last_hidden_state
         text_cfg = self.config.text_config
-        if not hidden_states.is_cuda or hidden_states.dtype not in _FUSED_DTYPES or hasattr(hidden_states, "to_local"):
+        bad_autocast = torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") not in FUSED_CE_DTYPES
+        if (
+            not hidden_states.is_cuda
+            or hidden_states.dtype not in FUSED_CE_DTYPES
+            or bad_autocast
+            or hasattr(hidden_states, "to_local")
+        ):
             logits = self.lm_head(hidden_states)
-            logits = logits * text_cfg.output_multiplier
-            logits = torch.tanh(logits / text_cfg.final_logit_softcapping) * text_cfg.final_logit_softcapping
+            if text_cfg.output_multiplier is not None:
+                logits = logits * text_cfg.output_multiplier
+            if text_cfg.final_logit_softcapping is not None:
+                logits = torch.tanh(logits / text_cfg.final_logit_softcapping) * text_cfg.final_logit_softcapping
             loss = self.loss_function(logits, labels, text_cfg.vocab_size, **kwargs)
             return modeling_muse_spark.MuseSparkCausalLMOutputWithPast(
                 loss=loss,
@@ -364,7 +373,7 @@ def warm_muse_spark_kernels(model: nn.Module) -> None:
                 attn_layouts.add((dev, q_w.dtype, num_q_heads, num_kv_heads, module.head_dim))
         elif isinstance(module, modeling_muse_spark.MuseSparkForConditionalGeneration) and head_layout is None:
             lm_w = module.lm_head.weight
-            if lm_w.dtype in _FUSED_DTYPES and not hasattr(lm_w, "to_local"):
+            if lm_w.dtype in FUSED_CE_DTYPES and not hasattr(lm_w, "to_local"):
                 dev = lm_w.device if lm_w.device.type == "cuda" else default_device
                 text_cfg = module.config.text_config
                 head_layout = (
@@ -378,34 +387,38 @@ def warm_muse_spark_kernels(model: nn.Module) -> None:
     if not (centered_layouts or scaled_layouts or gate_layouts or attn_layouts or head_layout):
         return
 
-    # Infer stream activation dtype from attention weights and also warm bf16 for FSDP2 mixed precision.
+    # Infer stream activation dtype from attention weights and skip unreachable (fp32_act, bf16_weight) pairs.
     stream_dtype = next((layout[1] for layout in sorted(attn_layouts, key=str)), None)
+
+    def _param_dtype_pairs(param_dtype: torch.dtype) -> list[tuple[torch.dtype, torch.dtype]]:
+        pairs = {(torch.bfloat16, param_dtype), (torch.bfloat16, torch.bfloat16)}
+        if stream_dtype is None or stream_dtype != torch.bfloat16:
+            pairs.add((param_dtype, param_dtype))
+        return sorted(pairs, key=str)
+
     for device, w_dtype, hidden_size, eps in sorted(centered_layouts, key=str):
-        for act_dtype in {stream_dtype or w_dtype, torch.bfloat16}:
-            for weight_dtype in {w_dtype, torch.bfloat16}:
-                warm_centered_rms_norm_kernels(
-                    device,
-                    act_dtype,
-                    weight_dtype,
-                    hidden_size,
-                    eps,
-                    add_in_weight_dtype=True,
-                    with_residual_add=False,
-                )
+        for act_dtype, weight_dtype in _param_dtype_pairs(w_dtype):
+            warm_centered_rms_norm_kernels(
+                device,
+                act_dtype,
+                weight_dtype,
+                hidden_size,
+                eps,
+                add_in_weight_dtype=True,
+                with_residual_add=False,
+            )
     for device, w_dtype, hidden_size, eps in sorted(scaled_layouts, key=str):
-        for act_dtype in {stream_dtype or w_dtype, torch.bfloat16}:
-            for weight_dtype in {w_dtype, torch.bfloat16}:
-                warm_input_scaled_rms_norm_kernels(device, act_dtype, weight_dtype, hidden_size, eps)
+        for act_dtype, weight_dtype in _param_dtype_pairs(w_dtype):
+            warm_input_scaled_rms_norm_kernels(device, act_dtype, weight_dtype, hidden_size, eps)
     for device, gate_dtype, hidden_size, temperature, eps in sorted(gate_layouts, key=str):
-        for act_dtype in {stream_dtype or gate_dtype, torch.bfloat16}:
-            for g_dtype in {gate_dtype, torch.bfloat16}:
-                warm_residual_gate_kernels(device, act_dtype, g_dtype, hidden_size, temperature, eps)
+        for act_dtype, g_dtype in _param_dtype_pairs(gate_dtype):
+            warm_residual_gate_kernels(device, act_dtype, g_dtype, hidden_size, temperature, eps)
     for device, dtype, num_q_heads, num_kv_heads, head_dim in sorted(attn_layouts, key=str):
-        for act_dtype in {dtype, torch.bfloat16}:
+        for act_dtype in sorted({dtype, torch.bfloat16}, key=str):
             warm_rope_and_sigmoid_mul_kernels(device, act_dtype, num_q_heads, num_kv_heads, head_dim)
     if head_layout is not None:
         device, dtype, vocab_size, logit_scale, softcap = head_layout
-        for act_dtype in {dtype, torch.bfloat16}:
+        for act_dtype in sorted({dtype, torch.bfloat16} & set(FUSED_CE_DTYPES), key=str):
             warm_softcap_cross_entropy_kernels(device, act_dtype, vocab_size, logit_scale=logit_scale, softcap=softcap)
 
 

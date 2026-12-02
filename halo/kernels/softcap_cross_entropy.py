@@ -23,27 +23,29 @@ except ImportError:  # pragma: no cover - CPU-only hosts without Triton
     tl = None
     tl_tanh = None
 
-# 2 GiB target budget for the chunk logits plane (bf16/fp16 logits overwritten in place with d_raw + headroom).
-# At V=202k-262k this selects C=1024; at V<=152k it selects C=2048, keeping head GEMMs compute-bound.
+# 2 GiB target budget for the chunk logits plane. On frozen heads (LoRA, tight EP headroom), 6 B/slot selects C=1024
+# at V=202k-262k (385 MiB). On trainable CUDA Triton heads, the in-place buffer only needs 2 B/slot, so 3 B/slot selects
+# C=2048 (771 MiB) and halves HBM traffic through the [V, H] fp32 weight-gradient accumulator.
 _CHUNK_BUDGET_BYTES = 2 * 1024 * 1024 * 1024
 _BYTES_PER_LOGIT_SLOT = 6
+_TRAINABLE_BYTES_PER_LOGIT_SLOT = 3
 _MIN_CHUNK_ROWS = 512
 _MAX_CHUNK_ROWS = 4096
 # Restrict fused head to bf16/fp32 (fp16 overflows unnormalized d_w sums and loses mantissa on V~200k probabilities).
-_FUSED_DTYPES = (torch.bfloat16, torch.float32)
-# Chunk elements for out-of-place backward scaling so large [V, H] bf16 gradients never allocate an fp32 copy.
-_SCALE_CHUNK_ELEMENTS = 16 * 1024 * 1024
+FUSED_CE_DTYPES = (torch.bfloat16, torch.float32)
 
 
 def _round_down_pow2(value: int) -> int:
     return 1 << (value.bit_length() - 1) if value > 0 else 1
 
 
-def choose_chunk_size(n_rows: int, vocab_size: int) -> int:
-    """Adaptive power-of-two token chunk size: 1024 for V=202k-262k, 2048 for V<=152k, bounded by ``n_rows``."""
+def choose_chunk_size(n_rows: int, vocab_size: int, *, needs_w_grad: bool = False) -> int:
+    """Adaptive power-of-two token chunk size bounded by ``n_rows``: 1024 on frozen V=202k-262k heads, 2048 when
+    accumulating into a trainable Triton ``d_w_fp32`` buffer or when ``V <= 152k``."""
     if n_rows <= 0:
         return 0
-    raw = _CHUNK_BUDGET_BYTES // (max(vocab_size, 1) * _BYTES_PER_LOGIT_SLOT)
+    bytes_per_slot = _TRAINABLE_BYTES_PER_LOGIT_SLOT if needs_w_grad else _BYTES_PER_LOGIT_SLOT
+    raw = _CHUNK_BUDGET_BYTES // (max(vocab_size, 1) * bytes_per_slot)
     chunk = min(_MAX_CHUNK_ROWS, max(_MIN_CHUNK_ROWS, _round_down_pow2(raw)))
     return min(n_rows, chunk)
 
@@ -83,13 +85,17 @@ def can_fuse_lm_head(
     lm_head = getattr(model, "lm_head", None)
     if type(lm_head) is not nn.Linear or "forward" in lm_head.__dict__:
         return False
-    if lm_head._forward_pre_hooks or lm_head._forward_hooks:
+    if lm_head._forward_pre_hooks or lm_head._forward_hooks or lm_head._backward_pre_hooks or lm_head._backward_hooks:
         return False
     if lm_head.bias is not None or hasattr(lm_head.weight, "to_local"):
         return False
-    if not lm_head.weight.is_cuda or lm_head.weight.dtype not in _FUSED_DTYPES:
+    if not lm_head.weight.is_cuda or lm_head.weight.dtype not in FUSED_CE_DTYPES:
         return False
-    return not (inputs_embeds is not None and (not inputs_embeds.is_cuda or inputs_embeds.dtype not in _FUSED_DTYPES))
+    if torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") not in FUSED_CE_DTYPES:
+        return False
+    return not (
+        inputs_embeds is not None and (not inputs_embeds.is_cuda or inputs_embeds.dtype not in FUSED_CE_DTYPES)
+    )
 
 
 if triton is not None:
@@ -130,7 +136,6 @@ if triton is not None:
                 row_max = float("-inf")
                 row_sum_exp = 0.0
                 row_argmax = 0
-                target_y = 0.0
                 for v_start in range(0, vocab_size, BLOCK_V):
                     cols = v_start + tl.arange(0, BLOCK_V)
                     mask = cols < vocab_size
@@ -150,9 +155,15 @@ if triton is not None:
                     tile_exp = tl.where(mask, tl.exp(y_masked - new_max), 0.0)
                     row_sum_exp = row_sum_exp * rescale + tl.sum(tile_exp, axis=0)
                     row_max = new_max
-                    is_target = mask & (cols.to(tl.int64) == target)
-                    target_y += tl.sum(tl.where(is_target, y, 0.0), axis=0)
 
+                valid_target = (target >= 0) & (target < vocab_size)
+                target_z = tl.load(logits_ptr + row_offset + target, mask=valid_target, other=0.0).to(tl.float32)
+                if HAS_SOFTCAP:
+                    target_y = softcap * tl_tanh(target_z * mult_over_cap)
+                elif HAS_SCALE:
+                    target_y = target_z * mult
+                else:
+                    target_y = target_z
                 log_z = row_max + tl.log(row_sum_exp)
                 tl.store(row_losses_ptr + row_id, log_z - target_y)
                 tl.store(row_correct_ptr + row_id, tl.where(row_argmax.to(tl.int64) == target, 1, 0))
@@ -273,23 +284,6 @@ def _chunk_softcap_ce_triton(
     )
 
 
-def _scale_tensor_out_of_place(tensor: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """Multiply ``tensor`` by scalar ``scale`` out of place in fp32 without materializing a full fp32 copy of large
-    ``[V, H]`` gradients."""
-    if tensor.dtype in (torch.float32, torch.float64):
-        return tensor * scale.to(tensor.dtype)
-    if tensor.numel() <= _SCALE_CHUNK_ELEMENTS:
-        return (tensor.float() * scale.float()).to(tensor.dtype)
-    out = torch.empty_like(tensor)
-    scale_f32 = scale.float()
-    flat_in = tensor.reshape(-1)
-    flat_out = out.reshape(-1)
-    for start in range(0, flat_in.numel(), _SCALE_CHUNK_ELEMENTS):
-        end = min(start + _SCALE_CHUNK_ELEMENTS, flat_in.numel())
-        flat_out[start:end] = (flat_in[start:end].float() * scale_f32).to(tensor.dtype)
-    return out
-
-
 class _SoftcapLinearCE(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -311,6 +305,7 @@ class _SoftcapLinearCE(torch.autograd.Function):
         records_grad = needs_h_grad or needs_w_grad
         ctx.hidden_dtype = hidden_2d.dtype
         ctx.weight_dtype = weight.dtype
+        ctx._backward_done = False
 
         if n_rows == 0:
             loss_sum = hidden_2d.new_zeros((), dtype=torch.float32)
@@ -337,7 +332,12 @@ class _SoftcapLinearCE(torch.autograd.Function):
             w_gemm = weight.contiguous() if weight.dtype == compute_dtype else weight.to(compute_dtype).contiguous()
             w_t = w_gemm.t()
 
-            c_size = choose_chunk_size(n_rows, vocab_size) if chunk_size is None else min(n_rows, max(1, chunk_size))
+            use_triton = triton is not None and device.type == "cuda"
+            c_size = (
+                choose_chunk_size(n_rows, vocab_size, needs_w_grad=needs_w_grad and use_triton)
+                if chunk_size is None
+                else min(n_rows, max(1, chunk_size))
+            )
             logits_buf = torch.empty((c_size, vocab_size), device=device, dtype=compute_dtype)
             d_h = torch.empty_like(h_contig) if needs_h_grad else None
             # Only allocate the [V, H] weight-gradient accumulator when lm_head actually trains (skipped under LoRA).
@@ -345,7 +345,6 @@ class _SoftcapLinearCE(torch.autograd.Function):
                 torch.zeros((vocab_size, hidden_dim), device=device, dtype=torch.float32) if needs_w_grad else None
             )
 
-            use_triton = triton is not None and device.type == "cuda"
             if use_triton:
                 row_losses = torch.empty((c_size,), device=device, dtype=torch.float32)
                 row_correct = torch.empty((c_size,), device=device, dtype=torch.int32)
@@ -397,8 +396,9 @@ class _SoftcapLinearCE(torch.autograd.Function):
                 if d_w_fp32 is not None:
                     mm_fp32(logits_slice.t(), h_c, out=d_w_fp32)
 
+            del logits_slice, logits_buf
             d_w = d_w_fp32.to(weight.dtype) if d_w_fp32 is not None else None
-            del d_w_fp32, logits_slice, logits_buf
+            del d_w_fp32
 
         ctx.save_for_backward(d_h, d_w)
         ctx.mark_non_differentiable(valid_count, correct_count)
@@ -407,17 +407,22 @@ class _SoftcapLinearCE(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_loss_sum: torch.Tensor, _grad_valid, _grad_correct):
+        if ctx._backward_done:
+            raise RuntimeError(
+                "fused_softcap_linear_cross_entropy scales private saved gradients in place and does not support "
+                "retain_graph=True."
+            )
+        ctx._backward_done = True
         d_h, d_w = ctx.saved_tensors
-        grad_h = (
-            _scale_tensor_out_of_place(d_h, grad_loss_sum).to(ctx.hidden_dtype)
-            if d_h is not None and ctx.needs_input_grad[0]
-            else None
-        )
-        grad_w = (
-            _scale_tensor_out_of_place(d_w, grad_loss_sum).to(ctx.weight_dtype)
-            if d_w is not None and ctx.needs_input_grad[1]
-            else None
-        )
+        scale_f32 = grad_loss_sum.float()
+        grad_h = None
+        if d_h is not None and ctx.needs_input_grad[0]:
+            d_h.mul_(scale_f32.to(d_h.dtype) if d_h.dtype == torch.float64 else scale_f32)
+            grad_h = d_h if d_h.dtype == ctx.hidden_dtype else d_h.to(ctx.hidden_dtype)
+        grad_w = None
+        if d_w is not None and ctx.needs_input_grad[1]:
+            d_w.mul_(scale_f32.to(d_w.dtype) if d_w.dtype == torch.float64 else scale_f32)
+            grad_w = d_w if d_w.dtype == ctx.weight_dtype else d_w.to(ctx.weight_dtype)
         return grad_h, grad_w, None, None, None, None, None, None, None, None
 
 
@@ -459,6 +464,8 @@ def fused_softcap_linear_cross_entropy(
         compute_dtype = torch.get_autocast_dtype(hidden_states.device.type)
     else:
         compute_dtype = hidden_states.dtype
+    if compute_dtype == torch.float16:
+        compute_dtype = torch.float32
 
     loss_sum, valid_count, correct_count = _SoftcapLinearCE.apply(
         hidden_2d,
@@ -498,7 +505,7 @@ def warm_softcap_cross_entropy_kernels(
 ) -> None:
     """Compile the Triton softcap cross-entropy kernel for ``(dtype, vocab_size, scale, softcap)`` using a 2-row
     scratch buffer (<1 MiB). Rank-local."""
-    if triton is None or device.type != "cuda" or dtype not in _FUSED_DTYPES or vocab_size <= 0:
+    if triton is None or device.type != "cuda" or dtype not in FUSED_CE_DTYPES or vocab_size <= 0:
         return
     logits = torch.zeros((2, vocab_size), device=device, dtype=dtype)
     targets = torch.tensor([0, ignore_index], device=device, dtype=torch.int64)

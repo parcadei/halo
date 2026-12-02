@@ -246,6 +246,29 @@ def test_fused_residual_gate_forward_and_backward_cover_clamped_and_extreme_regi
         assert gate_got.grad is None
 
 
+def test_fused_residual_gate_frozen_gate_skips_saving_activations():
+    """When ``gate`` is frozen (LoRA), backward does not pin ``residual`` or ``hidden_states``."""
+    torch.manual_seed(42)
+    res = torch.randn(2, 16, 64, dtype=torch.bfloat16, requires_grad=True)
+    hid = torch.randn(2, 16, 64, dtype=torch.bfloat16, requires_grad=True)
+    frozen_gate = torch.randn(64, dtype=torch.float32, requires_grad=False)
+
+    saved: list[tuple[int, ...]] = []
+    with torch.autograd.graph.saved_tensors_hooks(lambda t: (saved.append(tuple(t.shape)), t)[1], lambda t: t):
+        out = fused_residual_gate(res, hid, frozen_gate, 1.0, 1e-3)
+    assert saved == [(64,)]
+    out.sum().backward()
+    assert res.grad is not None and hid.grad is not None and frozen_gate.grad is None
+
+    trainable_gate = frozen_gate.detach().clone().requires_grad_(True)
+    saved_train: list[tuple[int, ...]] = []
+    with torch.autograd.graph.saved_tensors_hooks(lambda t: (saved_train.append(tuple(t.shape)), t)[1], lambda t: t):
+        out_train = fused_residual_gate(res, hid, trainable_gate, 1.0, 1e-3)
+    assert (32, 64) in saved_train and (64,) in saved_train
+    out_train.sum().backward()
+    assert trainable_gate.grad is not None
+
+
 # --- Out-of-place RoPE -----------------------------------------------------------------------------------------------
 
 
@@ -332,6 +355,9 @@ def test_choose_chunk_size_matches_big_chunk_policy():
     assert choose_chunk_size(4096, 500_000) == 512
     assert choose_chunk_size(128, 202_048) == 128
     assert choose_chunk_size(0, 202_048) == 0
+    assert choose_chunk_size(4096, 202_048, needs_w_grad=True) == 2048
+    assert choose_chunk_size(4096, 262_144, needs_w_grad=True) == 2048
+    assert choose_chunk_size(1024, 202_048, needs_w_grad=True) == 1024
 
 
 @pytest.mark.parametrize(
@@ -446,6 +472,17 @@ def test_softcap_linear_cross_entropy_frozen_head_skips_weight_grad_allocation(m
     assert w.grad is None and h.grad is not None
 
 
+def test_softcap_linear_cross_entropy_rejects_second_backward_with_retain_graph():
+    torch.manual_seed(12)
+    h = torch.randn(2, 6, 16, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(32, 16, dtype=torch.bfloat16, requires_grad=True)
+    labels = torch.randint(0, 32, (2, 6))
+    loss, _ = fused_softcap_linear_cross_entropy(h, w, labels, logit_scale=0.196, softcap=20.0, chunk_size=4)
+    loss.backward(retain_graph=True)
+    with pytest.raises(RuntimeError, match="retain_graph=True"):
+        loss.backward()
+
+
 # --- Fused Head Guards -----------------------------------------------------------------------------------------------
 
 
@@ -459,7 +496,7 @@ def _mock_fusable_model() -> nn.Module:
     return model
 
 
-def test_can_fuse_lm_head_accepts_clean_cuda_head_and_rejects_every_unsafe_case():
+def test_can_fuse_lm_head_accepts_clean_cuda_head_and_rejects_every_unsafe_case(monkeypatch):
     labels = torch.zeros(2, 4, dtype=torch.long)
 
     def _check(model, **overrides) -> bool:
@@ -499,13 +536,24 @@ def test_can_fuse_lm_head_accepts_clean_cuda_head_and_rejects_every_unsafe_case(
     custom_loss_model._loss_function = lambda *a, **kw: None
     assert _check(custom_loss_model) is False
 
-    # CPU weight and fp64 weight stay on the unfused path.
+    # CPU weight, fp16 weight, and fp64 weight stay on the unfused path.
     cpu_model = _mock_fusable_model()
     cpu_model.lm_head.weight = nn.Parameter(torch.randn(32, 16))
     assert _check(cpu_model) is False
+    fp16_model = _mock_fusable_model()
+    fp16_model.lm_head.weight = _FakeCudaParameter(torch.randn(32, 16, dtype=torch.float16))
+    assert _check(fp16_model) is False
     fp64_model = _mock_fusable_model()
     fp64_model.lm_head.weight = _FakeCudaParameter(torch.randn(32, 16, dtype=torch.float64))
     assert _check(fp64_model) is False
+
+    # FP16 CUDA autocast stays on the unfused path (prevents fp16 subnormal probability drift).
+    monkeypatch.setattr(torch, "is_autocast_enabled", lambda device_type="cuda": device_type == "cuda")
+    monkeypatch.setattr(torch, "get_autocast_dtype", lambda device_type="cuda": torch.float16)
+    assert _check(_mock_fusable_model()) is False
+    monkeypatch.setattr(torch, "get_autocast_dtype", lambda device_type="cuda": torch.bfloat16)
+    assert _check(_mock_fusable_model()) is True
+    monkeypatch.undo()
 
     # Biased lm_head.
     biased_model = _mock_fusable_model()
@@ -527,10 +575,13 @@ def test_can_fuse_lm_head_accepts_clean_cuda_head_and_rejects_every_unsafe_case(
     tp_fwd_model.lm_head.forward = lambda x: x
     assert _check(tp_fwd_model) is False
 
-    # TP2 / hook on lm_head.
+    # TP2 / forward or backward hook on lm_head.
     hooked_model = _mock_fusable_model()
     hooked_model.lm_head.register_forward_pre_hook(lambda _m, inp: inp)
     assert _check(hooked_model) is False
+    bwd_hooked_model = _mock_fusable_model()
+    bwd_hooked_model.lm_head.register_full_backward_hook(lambda _m, gi, go: None)
+    assert _check(bwd_hooked_model) is False
 
     # DTensor duck-type (``hasattr(weight, "to_local")``).
     dtensor_model = _mock_fusable_model()
