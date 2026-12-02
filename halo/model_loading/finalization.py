@@ -8,7 +8,7 @@ import triton
 from fla import backends as fla_backends
 
 from halo.kernels.fla_launch import apply_fla_launch_options, warm_fla_l2norm
-from halo.kernels.gated_delta_backward import uses_torch_gated_backward
+from halo.kernels.gated_delta_backward import uses_torch_gated_backward, warm_hopper_gated_backward
 from halo.log import warn_once
 from halo.model_loading.buffer_repair import apply_buffer_repairs
 from halo.model_loading.external_tables import attach_external_tables
@@ -16,7 +16,7 @@ from halo.model_loading.lazy_safetensors.conversion import dequantizes_loop_expe
 from halo.models.attention.layout import has_gated_delta_net_layers
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, embedding_module
-from halo.models.kernel_warmups import warm_registered_kernels
+from halo.models.kernel_warmups import register_kernel_warmup, warm_registered_kernels
 from halo.models.moe.family_specs import MODELOPT_QUANT_METHOD
 from halo.runtime.ranks import is_global_main_process
 
@@ -126,5 +126,6 @@ def finalize_loaded_model(
     apply_fla_launch_options()
     _warn_on_torch_gated_backward(model)
     attach_external_tables(model, weights_dir, checkpoint_name)
+    register_kernel_warmup(warm_hopper_gated_backward)
     warm_registered_kernels(model)
     warm_fla_l2norm(model)

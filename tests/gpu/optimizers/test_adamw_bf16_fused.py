@@ -16,7 +16,11 @@ from torch.distributed.fsdp import fully_shard
 
 from halo.optimizers.adamw_bf16 import AdamWBF16, _tensors_per_launch
 from halo.runtime.dtensor import to_local
-from tests.common.adamw_bf16_reference import PerParameterAdamWBF16, fused_kernel_mismatches
+from tests.common.adamw_bf16_reference import (
+    PerParameterAdamWBF16,
+    fused_fp32_kernel_mismatches,
+    fused_kernel_mismatches,
+)
 from tests.common.device_step_skip import adamw_bf16_builder, device_skip_mismatches
 from tests.common.harness import gpu_test_main, record_check
 
@@ -329,10 +333,16 @@ def _host_ms_per_step(optimizer_cls) -> float:
     return host * 1e3
 
 
+def test_fused_fp32_kernel_matches_cuda_aten() -> None:
+    found = fused_fp32_kernel_mismatches("cuda")
+    assert not found, found[:20]
+
+
 @gpu_test_main(exact_world_size=2, prefix="adamw_bf16_fused", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     record_check(checks, "fused_kernel_matches_per_parameter_kernel", test_fused_kernel_matches_per_parameter_kernel)
+    record_check(checks, "fused_fp32_kernel_matches_cuda_aten", test_fused_fp32_kernel_matches_cuda_aten)
     record_check(checks, "step_matches_per_parameter_optimizer", test_step_matches_per_parameter_optimizer)
     record_check(checks, "fsdp2_shards_match", test_fsdp2_shards_match)
     record_check(checks, "resumed_state_matches", test_resumed_state_matches)
