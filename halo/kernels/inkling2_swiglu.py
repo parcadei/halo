@@ -44,11 +44,15 @@ def _as_strided_2d(tensor: torch.Tensor) -> tuple[torch.Tensor, int]:
     if tensor.ndim == 2:
         return tensor, tensor.stride(0)
     row_stride = tensor.stride(-2)
+    expected_stride = row_stride
     uniform = True
-    for dim in range(tensor.ndim - 3, -1, -1):
-        if tensor.shape[dim] > 1 and tensor.stride(dim) != tensor.shape[dim + 1] * tensor.stride(dim + 1):
-            uniform = False
-            break
+    for dim in range(tensor.ndim - 2, -1, -1):
+        size = tensor.shape[dim]
+        if size > 1:
+            if tensor.stride(dim) != expected_stride:
+                uniform = False
+                break
+            expected_stride *= size
     if uniform:
         return tensor.as_strided((n_rows, width), (row_stride, 1)), row_stride
     t = tensor.contiguous()

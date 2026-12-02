@@ -321,6 +321,7 @@ if triton is not None:
             "stride_bs_k",
             "stride_p_b",
             "stride_p_s",
+            "save_d_scaled",
             "write_dbs",
             "write_dp",
         ],
@@ -346,9 +347,9 @@ if triton is not None:
         stride_p_b,
         stride_p_s,
         inv_sqrt_h,
+        save_d_scaled,
         write_dbs,
         write_dp,
-        SAVE_D_SCALED: tl.constexpr,
         M_PAD: tl.constexpr,
         Q_PAD: tl.constexpr,
         BLOCK_H: tl.constexpr,
@@ -401,7 +402,7 @@ if triton is not None:
         d_scores = w * (dw - c_q[None, :])
         d_scores_scaled = d_scores * inv_sqrt_h
 
-        if SAVE_D_SCALED:
+        if save_d_scaled:
             tl.store(
                 d_scaled_ptr + n * m_total * Q + m_idx[:, None] * Q + q_idx[None, :],
                 d_scores_scaled * rstd[:, None],
@@ -411,40 +412,58 @@ if triton is not None:
         if write_dbs or write_dp:
             dot_dux = tl.sum(w * dot_gx + d_scores_scaled * dot_qx, axis=1)
             coeff = (rstd * rstd * rstd) * (dot_dux / H)
+            rstd_p = tl.sum(tl.where(is_p, rstd, 0.0), axis=0)
+            coeff_p = tl.sum(tl.where(is_p, coeff, 0.0), axis=0)
+            w_p = tl.sum(tl.where(is_p[:, None], w, 0.0), axis=0)
+            ds_p = tl.sum(tl.where(is_p[:, None], d_scores_scaled, 0.0), axis=0)
 
             for h0 in range(0, H, BLOCK_H):
                 h_offs = h0 + tl.arange(0, BLOCK_H)
                 h_mask = h_offs < H
                 bs_mask = is_bs[:, None] & h_mask[None, :]
-                x_bs = tl.load(
-                    bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
-                    mask=bs_mask,
-                    other=0.0,
-                ).to(tl.float32)
                 x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
-                x = tl.where(is_p[:, None], x_p[None, :], x_bs)
-
-                du = tl.zeros((M_PAD, BLOCK_H), dtype=tl.float32)
-                for qi in tl.static_range(Q_PAD):
-                    g_row = tl.load(grad_out_ptr + n * Q * H + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(
-                        tl.float32
-                    )
-                    q_row = tl.load(q_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
-                    is_q = q_idx[None, :] == qi
-                    w_qi = tl.sum(tl.where(is_q, w, 0.0), axis=1)
-                    ds_qi = tl.sum(tl.where(is_q, d_scores_scaled, 0.0), axis=1)
-                    du += w_qi[:, None] * g_row[None, :] + ds_qi[:, None] * q_row[None, :]
-
-                dx = du * rstd[:, None] - coeff[:, None] * x
 
                 if write_dbs:
+                    x_bs = tl.load(
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        mask=bs_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+                    du_bs = tl.zeros((M_PAD, BLOCK_H), dtype=tl.float32)
+                    du_p = tl.zeros((BLOCK_H,), dtype=tl.float32)
+                    for qi in tl.static_range(Q_PAD):
+                        g_row = tl.load(
+                            grad_out_ptr + n * Q * H + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0
+                        ).to(tl.float32)
+                        q_row = tl.load(q_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                        is_q = q_idx[None, :] == qi
+                        w_qi = tl.sum(tl.where(is_q, w, 0.0), axis=1)
+                        ds_qi = tl.sum(tl.where(is_q, d_scores_scaled, 0.0), axis=1)
+                        du_bs += w_qi[:, None] * g_row[None, :] + ds_qi[:, None] * q_row[None, :]
+                        if write_dp:
+                            w_p_qi = tl.sum(tl.where(q_idx == qi, w_p, 0.0), axis=0)
+                            ds_p_qi = tl.sum(tl.where(q_idx == qi, ds_p, 0.0), axis=0)
+                            du_p += w_p_qi * g_row + ds_p_qi * q_row
+                    dx_bs = du_bs * rstd[:, None] - coeff[:, None] * x_bs
                     tl.store(
                         d_bs_ptr + n * K * H + m_idx[:, None].to(tl.int64) * H + h_offs[None, :],
-                        dx.to(d_bs_ptr.dtype.element_ty),
+                        dx_bs.to(d_bs_ptr.dtype.element_ty),
                         mask=bs_mask,
                     )
-                if write_dp:
-                    dx_p = tl.sum(tl.where(is_p[:, None], dx, 0.0), axis=0)
+                    if write_dp:
+                        dx_p = du_p * rstd_p - coeff_p * x_p
+                        tl.store(d_p_ptr + n * H + h_offs, dx_p.to(d_p_ptr.dtype.element_ty), mask=h_mask)
+                elif write_dp:
+                    du_p = tl.zeros((BLOCK_H,), dtype=tl.float32)
+                    for qi in tl.static_range(Q_PAD):
+                        g_row = tl.load(
+                            grad_out_ptr + n * Q * H + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0
+                        ).to(tl.float32)
+                        q_row = tl.load(q_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                        w_p_qi = tl.sum(tl.where(q_idx == qi, w_p, 0.0), axis=0)
+                        ds_p_qi = tl.sum(tl.where(q_idx == qi, ds_p, 0.0), axis=0)
+                        du_p += w_p_qi * g_row + ds_p_qi * q_row
+                    dx_p = du_p * rstd_p - coeff_p * x_p
                     tl.store(d_p_ptr + n * H + h_offs, dx_p.to(d_p_ptr.dtype.element_ty), mask=h_mask)
 
     @triton.jit(
@@ -687,9 +706,9 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
             p_b,
             p_s,
             hidden**-0.5,
+            int(needs_dq),
             int(needs_dbs),
             int(needs_dp),
-            SAVE_D_SCALED=needs_dq,
             M_PAD=m_pad,
             Q_PAD=q_pad,
             BLOCK_H=block_h,

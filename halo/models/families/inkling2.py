@@ -31,7 +31,6 @@ from halo.kernels.inkling2_swiglu import (
 )
 from halo.kernels.softcap_cross_entropy import (
     FUSED_CE_DTYPES,
-    aligned_vocab_stride,
     softcap_linear_cross_entropy,
     supports_softcap_cross_entropy,
     warm_softcap_ce_kernels,
@@ -79,6 +78,7 @@ def _can_use_fused_attention_residual(
         supports_inkling2_residual()
         and block_states.is_cuda
         and partial_block_states.is_cuda
+        and partial_block_states.device == block_states.device
         and queries.device == block_states.device
         and block_states.dtype in FUSED_RESIDUAL_DTYPES
         and partial_block_states.dtype in FUSED_RESIDUAL_DTYPES
@@ -188,7 +188,8 @@ _OUTPUT_PASSTHROUGH_FIELDS = (
     "past_key_values",
     "hidden_states",
     "attentions",
-    "image_hidden_states",
+    "image_outputs",
+    "video_outputs",
     "router_logits",
 )
 
@@ -292,8 +293,6 @@ def _conditional_generation_forward(upstream, output_cls):
         logical_vocab = weight.shape[0]
         if unpadded is not None and unpadded < weight.shape[0]:
             logical_vocab = int(unpadded)
-            gemm_rows = min(aligned_vocab_stride(logical_vocab), weight.shape[0])
-            weight = weight[:gemm_rows]
 
         loss, token_accuracy = softcap_linear_cross_entropy(
             hidden_states,
@@ -520,7 +519,6 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
     tiny synthetic CUDA inputs so no kernel compiles mid-step. Rank-local, zero collectives."""
     if not torch.cuda.is_available():
         return
-    default_device = torch.device("cuda", torch.cuda.current_device())
     residual_groups: dict[tuple[torch.device, torch.dtype, int, float], set[int]] = {}
     head_specs: set[tuple[torch.device, torch.dtype, int, float]] = set()
     run_dtype_by_device: dict[torch.device, torch.dtype] = {}
@@ -534,8 +532,8 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
         max_blocks = max(1, (num_layers + layers_per_block - 1) // layers_per_block)
 
     for module in model.modules():
-        if isinstance(module, _RESIDUAL_CLASSES):
-            device = module.query.device if module.query.is_cuda else default_device
+        if isinstance(module, _RESIDUAL_CLASSES) and module.query.is_cuda:
+            device = module.query.device
             hidden = module.query.shape[-1]
             if isinstance(module, inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual):
                 q_count = module.query.shape[1]
@@ -549,13 +547,18 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
             lm_head = getattr(module, "lm_head", None)
             mod_text_cfg = getattr(module.config, "text_config", module.config)
             softcap = getattr(mod_text_cfg, "final_logit_softcapping", None)
-            if type(lm_head) is nn.Linear and lm_head.bias is None and softcap is not None and softcap > 0:
-                device = lm_head.weight.device if lm_head.weight.is_cuda else default_device
+            if (
+                type(lm_head) is nn.Linear
+                and lm_head.bias is None
+                and lm_head.weight.is_cuda
+                and softcap is not None
+                and softcap > 0
+            ):
                 unpadded = getattr(mod_text_cfg, "unpadded_vocab_size", None)
                 vocab = min(lm_head.out_features, unpadded) if unpadded is not None else lm_head.out_features
-                head_specs.add((device, lm_head.weight.dtype, vocab, float(softcap)))
-        elif isinstance(module, nn.Linear) and module.weight.dtype in FUSED_RESIDUAL_DTYPES:
-            device = module.weight.device if module.weight.is_cuda else default_device
+                head_specs.add((lm_head.weight.device, lm_head.weight.dtype, vocab, float(softcap)))
+        elif isinstance(module, nn.Linear) and module.weight.is_cuda and module.weight.dtype in FUSED_RESIDUAL_DTYPES:
+            device = module.weight.device
             if device not in run_dtype_by_device or module.weight.dtype in (torch.bfloat16, torch.float16):
                 run_dtype_by_device[device] = module.weight.dtype
 
@@ -563,32 +566,32 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
         if q_dtype not in FUSED_RESIDUAL_DTYPES:
             continue
         run_dtype = run_dtype_by_device.get(device, q_dtype)
-        bs_dtypes = (run_dtype, torch.float32) if run_dtype != torch.float32 else (torch.float32, torch.bfloat16)
-        partial_dtypes = (torch.float32, run_dtype) if run_dtype != torch.float32 else (torch.float32, torch.bfloat16)
-        for bs_dtype in bs_dtypes:
-            for partial_dtype in partial_dtypes:
-                # Warm both LoRA (frozen query) and full-SFT (trainable query) backward specializations.
-                for needs_dq in (False, True):
-                    warm_inkling2_residual_kernels(
-                        device,
-                        bs_dtype,
-                        partial_dtype,
-                        q_dtype,
-                        hidden,
-                        eps,
-                        max_blocks=max_blocks,
-                        query_counts=tuple(sorted(q_counts)),
-                        needs_query_grad=needs_dq,
-                    )
+        # block_states are always cast to run_dtype between decoder layers; partial_state is fp32 or run_dtype.
+        partial_dtypes = (torch.float32, run_dtype) if run_dtype != torch.float32 else (torch.float32,)
+        q_dtypes = (
+            (q_dtype, torch.bfloat16) if q_dtype == torch.float32 and run_dtype == torch.bfloat16 else (q_dtype,)
+        )
+        for partial_dtype in partial_dtypes:
+            for warm_q_dtype in q_dtypes:
+                # Runtime save_d_scaled collapses LoRA/full-SFT bwd_dx into one binary; needs_query_grad=True warms both.
+                warm_inkling2_residual_kernels(
+                    device,
+                    run_dtype,
+                    partial_dtype,
+                    warm_q_dtype,
+                    hidden,
+                    eps,
+                    max_blocks=max_blocks,
+                    query_counts=tuple(sorted(q_counts)),
+                    needs_query_grad=True,
+                )
 
     if has_swiglu:
         for device, run_dtype in sorted(run_dtype_by_device.items(), key=str):
-            warm_dtypes = {run_dtype, torch.bfloat16}
-            for dtype in sorted(warm_dtypes, key=str):
-                warm_inkling2_swiglu_kernels(device, dtype)
+            warm_inkling2_swiglu_kernels(device, run_dtype)
 
     for device, weight_dtype, vocab, softcap in sorted(head_specs, key=str):
-        warm_dtypes = {weight_dtype, torch.bfloat16}
+        warm_dtypes = {weight_dtype}
         if device in run_dtype_by_device:
             warm_dtypes.add(run_dtype_by_device[device])
         for dtype in sorted(warm_dtypes, key=str):

@@ -185,7 +185,8 @@ def test_frozen_bank_recompute_caches_weight_under_headroom_and_frees_after_back
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "get_device_properties", fake_props)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _dev=None: allocated_bytes[0])
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev=None: allocated_bytes[0])
+    # Sticky peak memory_reserved near 95% must NOT disable caching while live memory_allocated has headroom.
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev=None: total_mem - (1 << 30))
     monkeypatch.setattr(torch.cuda, "mem_get_info", forbid_mem_get_info)
 
     def run_checkpointed(mem_used: int, *, use_reentrant: bool) -> tuple[torch.Tensor, torch.Tensor, int]:
@@ -513,13 +514,14 @@ def test_softcap_ce_matches_naive_unaligned_vocab_and_multi_chunk(monkeypatch, n
 
 
 def test_softcap_ce_aligned_padded_weight_runs_aligned_gemm_with_zero_tail_grads(monkeypatch):
-    """Padded weight rows [V_pad, H] with logical vocab_size=V keep GEMM N/K 8-aligned while matching exact V."""
+    """Unaligned weight [258, H] splits into 8-aligned [256, H] main GEMM + [2, H] tail, and padded [264, H]
+    with NaN tail rows [258:264] never touches rows >= logical_v."""
     monkeypatch.setattr(softcap_cross_entropy, "_SMALL_VOCAB_CHUNK_ROWS", 4)
     torch.manual_seed(29)
     bsz, seq_len, hidden_dim, logical_v, padded_v, softcap = 2, 7, 16, 258, 264, 30.0
     h_ref = torch.randn(bsz, seq_len, hidden_dim, requires_grad=True)
-    w_full = torch.randn(padded_v, hidden_dim)
-    w_ref = w_full[:logical_v].clone().requires_grad_(True)
+    w_unaligned = torch.randn(logical_v, hidden_dim)
+    w_ref = w_unaligned.clone().requires_grad_(True)
     labels = torch.randint(0, logical_v, (bsz, seq_len))
     labels[0, 2] = -100
 
@@ -534,21 +536,34 @@ def test_softcap_ce_aligned_padded_weight_runs_aligned_gemm_with_zero_tail_grads
         return orig_mm(a, b, out=out)
 
     monkeypatch.setattr(torch, "mm", recording_mm)
+    # Case 1: Real Inkling 2 live weight shape [258, H] (unaligned, NOT padded to 264).
     h_got = h_ref.detach().clone().requires_grad_(True)
-    w_got = w_full.clone().requires_grad_(True)
+    w_got = w_unaligned.clone().requires_grad_(True)
     loss_got, acc_got = softcap_linear_cross_entropy(h_got, w_got, labels, softcap, vocab_size=logical_v)
     loss_got.backward()
 
     assert gemm_shapes, "expected chunked torch.mm calls"
-    # Forward GEMMs have N == padded_v (264), dH GEMMs have K == padded_v (264), both multiples of 8.
-    assert any(n == padded_v for _, _, n in gemm_shapes)
-    assert any(k == padded_v for _, k, _ in gemm_shapes)
+    # Main GEMMs have N == 256 (forward) and K == 256 (dH), both multiples of 8; never N == 258 or K == 258.
+    assert any(n == 256 for _, _, n in gemm_shapes)
+    assert any(k == 256 for _, k, _ in gemm_shapes)
     assert all(n != logical_v and k != logical_v for _, k, n in gemm_shapes)
     torch.testing.assert_close(loss_got.detach(), loss_ref.detach(), rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(acc_got, acc_ref, rtol=0, atol=0)
     torch.testing.assert_close(h_got.grad, h_ref.grad, rtol=1e-5, atol=1e-5)
-    torch.testing.assert_close(w_got.grad[:logical_v], w_ref.grad, rtol=1e-5, atol=1e-5)
-    assert torch.equal(w_got.grad[logical_v:], torch.zeros_like(w_got.grad[logical_v:]))
+    torch.testing.assert_close(w_got.grad, w_ref.grad, rtol=1e-5, atol=1e-5)
+
+    # Case 2: Padded weight [264, H] whose unused rows [258:264] hold NaN must not poison loss or dH.
+    w_padded = torch.full((padded_v, hidden_dim), float("nan"))
+    w_padded[:logical_v] = w_unaligned
+    h_pad = h_ref.detach().clone().requires_grad_(True)
+    w_pad_param = w_padded.clone().requires_grad_(True)
+    loss_pad, acc_pad = softcap_linear_cross_entropy(h_pad, w_pad_param, labels, softcap, vocab_size=logical_v)
+    loss_pad.backward()
+    torch.testing.assert_close(loss_pad.detach(), loss_ref.detach(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(acc_pad, acc_ref, rtol=0, atol=0)
+    torch.testing.assert_close(h_pad.grad, h_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(w_pad_param.grad[:logical_v], w_ref.grad, rtol=1e-5, atol=1e-5)
+    assert torch.equal(w_pad_param.grad[logical_v:], torch.zeros_like(w_pad_param.grad[logical_v:]))
 
 
 @pytest.mark.parametrize("seq_len", [1, 5])

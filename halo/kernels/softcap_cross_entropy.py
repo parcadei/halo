@@ -51,7 +51,7 @@ def _block_v_for_vocab(vocab_size: int) -> int:
 if triton is not None:
 
     @triton.jit(
-        do_not_specialize=["V", "V_GEMM", "stride_logits_row", "ignore_index"],
+        do_not_specialize=["V", "stride_logits_row", "ignore_index"],
         do_not_specialize_on_alignment=["logits_ptr"],
     )
     def _softcap_ce_fwd_bwd_kernel(
@@ -60,7 +60,6 @@ if triton is not None:
         loss_ptr,
         correct_ptr,
         V,
-        V_GEMM,
         stride_logits_row,
         softcap,
         inv_softcap,
@@ -69,7 +68,7 @@ if triton is not None:
         BLOCK_V: tl.constexpr,
     ):
         """One token row: online softcapped log-sum-exp, argmax accuracy, and in-place un-divided gradient
-        ``(p - 1_y) * (1 - tanh(z / softcap)^2)``, zeroing padded tail columns ``[V, V_GEMM)``."""
+        ``(p - 1_y) * (1 - tanh(z / softcap)^2)``."""
         row = tl.program_id(0).to(tl.int64)
         row_offset = row * stride_logits_row
         y = tl.load(targets_ptr + row).to(tl.int64)
@@ -79,9 +78,9 @@ if triton is not None:
             tl.store(correct_ptr + row, 0.0)
             if COMPUTE_GRAD:
                 zeros = tl.zeros((BLOCK_V,), dtype=logits_ptr.dtype.element_ty)
-                for col0 in range(0, V_GEMM, BLOCK_V):
+                for col0 in range(0, V, BLOCK_V):
                     cols = col0 + tl.arange(0, BLOCK_V)
-                    tl.store(logits_ptr + row_offset + cols, zeros, mask=cols < V_GEMM)
+                    tl.store(logits_ptr + row_offset + cols, zeros, mask=cols < V)
         else:
             row_max = tl.full((), float("-inf"), dtype=tl.float32)
             row_sum_exp = tl.full((), 0.0, dtype=tl.float32)
@@ -112,29 +111,27 @@ if triton is not None:
             tl.store(correct_ptr + row, tl.where(row_argmax == y, 1.0, 0.0))
 
             if COMPUTE_GRAD:
-                for col0 in range(0, V_GEMM, BLOCK_V):
+                for col0 in range(0, V, BLOCK_V):
                     cols = col0 + tl.arange(0, BLOCK_V)
                     col_mask = cols < V
-                    store_mask = cols < V_GEMM
                     z = tl.load(logits_ptr + row_offset + cols, mask=col_mask, other=0.0).to(tl.float32)
                     t = _tl_tanh(z * inv_softcap)
                     capped = softcap * t
                     p = tl.exp(capped - log_z)
                     is_target = cols.to(tl.int64) == y
-                    grad = tl.where(col_mask, (p - tl.where(is_target, 1.0, 0.0)) * (1.0 - t * t), 0.0)
-                    tl.store(logits_ptr + row_offset + cols, grad.to(logits_ptr.dtype.element_ty), mask=store_mask)
+                    grad = (p - tl.where(is_target, 1.0, 0.0)) * (1.0 - t * t)
+                    tl.store(logits_ptr + row_offset + cols, grad.to(logits_ptr.dtype.element_ty), mask=col_mask)
 
 
 def _chunk_softcap_ce_eager(
     logits_view: torch.Tensor,
     targets_chunk: torch.Tensor,
-    vocab_size: int,
     softcap: float,
     ignore_index: int,
     compute_grad: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact fp32 per-chunk softcapped CE overwriting ``logits_view`` in-place and zeroing padded tail columns."""
-    z = logits_view[:, :vocab_size].float()
+    """Exact fp32 per-chunk softcapped CE overwriting ``logits_view`` in-place with un-divided gradients."""
+    z = logits_view.float()
     t = torch.tanh(z / softcap)
     capped = softcap * t
     valid = targets_chunk != ignore_index
@@ -151,9 +148,7 @@ def _chunk_softcap_ce_eager(
             torch.where(valid, -1.0, 0.0).unsqueeze(-1),
         )
         grad = torch.where(valid.unsqueeze(-1), probs * (1.0 - t * t), 0.0)
-        logits_view[:, :vocab_size].copy_(grad.to(logits_view.dtype))
-        if logits_view.shape[1] > vocab_size:
-            logits_view[:, vocab_size:].zero_()
+        logits_view.copy_(grad.to(logits_view.dtype))
     return row_loss.sum(), row_correct.sum()
 
 
@@ -193,8 +188,10 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
 
         chunk_rows = min(_chunk_rows_for_vocab(vocab_size), n_shift)
         v_pad = aligned_vocab_stride(vocab_size)
-        # Keep GEMM N/K aligned to GEMM_ALIGNMENT whenever weight holds >= v_pad rows; tail cols are zeroed in CE.
-        gemm_v = v_pad if weight_rows >= v_pad else vocab_size
+        # Split unaligned vocab (e.g. V=200058 -> 200056 + 2) so 99.999% of GEMM FLOPs stay GEMM_ALIGNMENT-aligned
+        # on Tensor Cores with zero weight copy and without touching any padded weight rows >= vocab_size.
+        v_main = (vocab_size // GEMM_ALIGNMENT) * GEMM_ALIGNMENT
+        split_tail = 0 < v_main < vocab_size
         use_triton = (
             triton is not None and hidden_states.is_cuda and weight.is_cuda and compute_dtype in FUSED_CE_DTYPES
         )
@@ -204,17 +201,21 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
         )
 
         with autocast_ctx:
-            weight_slice = weight[:gemm_v]
+            weight_slice = weight[:vocab_size]
             weight_proj = weight_slice if weight_slice.dtype == compute_dtype else weight_slice.to(compute_dtype)
             if not weight_proj.is_contiguous():
                 weight_proj = weight_proj.contiguous()
             weight_proj_t = weight_proj.t()
+            weight_main = weight_proj[:v_main] if split_tail else weight_proj
+            weight_main_t = weight_main.t()
+            weight_tail = weight_proj[v_main:vocab_size] if split_tail else None
+            weight_tail_t = weight_tail.t() if weight_tail is not None else None
             logits_buf = torch.empty((chunk_rows, v_pad), device=device, dtype=compute_dtype)
             d_hidden_unscaled = (
                 torch.empty((n_shift, hidden_dim), device=device, dtype=compute_dtype) if compute_d_hidden else None
             )
             d_weight_fp32 = (
-                torch.zeros((gemm_v, hidden_dim), device=device, dtype=torch.float32) if compute_d_weight else None
+                torch.zeros((vocab_size, hidden_dim), device=device, dtype=torch.float32) if compute_d_weight else None
             )
 
             loss_sum = torch.zeros((), device=device, dtype=torch.float32)
@@ -236,8 +237,12 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
                 elif not h_chunk.is_contiguous():
                     h_chunk = h_chunk.contiguous()
                 t_chunk = target_shift[lo:hi].contiguous()
-                logits_view = logits_buf[:c] if gemm_v == v_pad else logits_buf[:c, :gemm_v]
-                torch.mm(h_chunk, weight_proj_t, out=logits_view)
+                logits_view = logits_buf[:c, :vocab_size]
+                if split_tail:
+                    torch.mm(h_chunk, weight_main_t, out=logits_buf[:c, :v_main])
+                    torch.mm(h_chunk, weight_tail_t, out=logits_buf[:c, v_main:vocab_size])
+                else:
+                    torch.mm(h_chunk, weight_proj_t, out=logits_view)
 
                 if use_triton:
                     _softcap_ce_fwd_bwd_kernel[(c,)](
@@ -246,7 +251,6 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
                         row_losses,
                         row_correct,
                         vocab_size,
-                        gemm_v,
                         logits_buf.stride(0),
                         softcap,
                         1.0 / softcap,
@@ -261,7 +265,6 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
                     chunk_loss, chunk_correct = _chunk_softcap_ce_eager(
                         logits_view,
                         t_chunk,
-                        vocab_size,
                         softcap,
                         ignore_index,
                         compute_any_grad,
@@ -270,9 +273,17 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
                     correct_sum.add_(chunk_correct)
 
                 if compute_d_hidden:
-                    torch.mm(logits_view, weight_proj, out=d_hidden_unscaled[lo:hi])
+                    if split_tail:
+                        torch.mm(logits_buf[:c, :v_main], weight_main, out=d_hidden_unscaled[lo:hi])
+                        d_hidden_unscaled[lo:hi].addmm_(logits_buf[:c, v_main:vocab_size], weight_tail)
+                    else:
+                        torch.mm(logits_view, weight_proj, out=d_hidden_unscaled[lo:hi])
                 if compute_d_weight:
-                    mm_fp32(logits_view.t(), h_chunk, out=d_weight_fp32)
+                    if split_tail:
+                        mm_fp32(logits_buf[:c, :v_main].t(), h_chunk, out=d_weight_fp32[:v_main])
+                        mm_fp32(logits_buf[:c, v_main:vocab_size].t(), h_chunk, out=d_weight_fp32[v_main:vocab_size])
+                    else:
+                        mm_fp32(logits_view.t(), h_chunk, out=d_weight_fp32)
 
             del logits_view, logits_buf
 

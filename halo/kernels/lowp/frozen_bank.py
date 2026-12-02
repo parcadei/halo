@@ -175,11 +175,12 @@ def _device_total_memory(device: torch.device) -> int:
 
 
 def _has_recompute_cache_headroom(device: torch.device, weight_nbytes: int) -> bool:
-    """Host-only allocator check (no CUDA sync) guarding the recompute-to-backward weight cache."""
+    """Host-only allocator check (no CUDA sync) guarding the recompute-to-backward weight cache. Uses live
+    ``memory_allocated`` (which already includes this ``weight``) plus an extra ``weight_nbytes`` margin for the
+    sibling projection so sticky peak ``memory_reserved`` never permanently disables caching under ``batch: max``."""
     total_mem = _device_total_memory(device)
     headroom = max(_RECOMPUTE_CACHE_MIN_HEADROOM_BYTES, int(total_mem * _RECOMPUTE_CACHE_HEADROOM_FRACTION))
-    used = max(torch.cuda.memory_reserved(device), torch.cuda.memory_allocated(device) + weight_nbytes)
-    return used + headroom < total_mem
+    return torch.cuda.memory_allocated(device) + weight_nbytes + headroom < total_mem
 
 
 class _FrozenBankGroupedMM(Function):
