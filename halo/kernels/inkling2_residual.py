@@ -402,14 +402,14 @@ if triton is not None:
         d_scores = w * (dw - c_q[None, :])
         d_scores_scaled = d_scores * inv_sqrt_h
 
-        if save_d_scaled:
+        if save_d_scaled != 0:
             tl.store(
                 d_scaled_ptr + n * m_total * Q + m_idx[:, None] * Q + q_idx[None, :],
                 d_scores_scaled * rstd[:, None],
                 mask=w_mask,
             )
 
-        if write_dbs or write_dp:
+        if (write_dbs != 0) | (write_dp != 0):
             dot_dux = tl.sum(w * dot_gx + d_scores_scaled * dot_qx, axis=1)
             coeff = (rstd * rstd * rstd) * (dot_dux / H)
             rstd_p = tl.sum(tl.where(is_p, rstd, 0.0), axis=0)
@@ -423,7 +423,7 @@ if triton is not None:
                 bs_mask = is_bs[:, None] & h_mask[None, :]
                 x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
 
-                if write_dbs:
+                if write_dbs != 0:
                     x_bs = tl.load(
                         bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
                         mask=bs_mask,
@@ -440,7 +440,7 @@ if triton is not None:
                         w_qi = tl.sum(tl.where(is_q, w, 0.0), axis=1)
                         ds_qi = tl.sum(tl.where(is_q, d_scores_scaled, 0.0), axis=1)
                         du_bs += w_qi[:, None] * g_row[None, :] + ds_qi[:, None] * q_row[None, :]
-                        if write_dp:
+                        if write_dp != 0:
                             w_p_qi = tl.sum(tl.where(q_idx == qi, w_p, 0.0), axis=0)
                             ds_p_qi = tl.sum(tl.where(q_idx == qi, ds_p, 0.0), axis=0)
                             du_p += w_p_qi * g_row + ds_p_qi * q_row
@@ -450,10 +450,10 @@ if triton is not None:
                         dx_bs.to(d_bs_ptr.dtype.element_ty),
                         mask=bs_mask,
                     )
-                    if write_dp:
+                    if write_dp != 0:
                         dx_p = du_p * rstd_p - coeff_p * x_p
                         tl.store(d_p_ptr + n * H + h_offs, dx_p.to(d_p_ptr.dtype.element_ty), mask=h_mask)
-                elif write_dp:
+                elif write_dp != 0:
                     du_p = tl.zeros((BLOCK_H,), dtype=tl.float32)
                     for qi in tl.static_range(Q_PAD):
                         g_row = tl.load(
