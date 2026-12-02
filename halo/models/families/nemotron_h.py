@@ -15,8 +15,21 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
+from halo.kernels.mamba2_ssd import (
+    mamba2_ssd,
+    mamba2_ssd_enabled,
+    mamba2_ssd_supported,
+    mamba2_ssd_triton_available,
+    warm_mamba2_ssd_kernels,
+)
+from halo.kernels.nemotron_gated_norm import (
+    nemotron_gated_rms_norm,
+    nemotron_gated_rms_norm_supported,
+    warm_nemotron_gated_rms_norm_kernels,
+)
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -173,7 +186,36 @@ def _document_chunk_scan(
     seq_idx=None,
     **_kwargs,
 ):
-    """Autocast off, as it would run the state contractions of this fp32 body in bf16."""
+    """Runs the BF16 Triton SSD kernel directly on CUDA when supported (zero D2H syncs); otherwise runs the fp32
+    grouped scan with autocast off so state contractions stay in fp32."""
+    if mamba2_ssd_supported(
+        hidden_states,
+        dt,
+        A,
+        B,
+        C,
+        chunk_size,
+        D=D,
+        dt_bias=dt_bias,
+        seq_idx=seq_idx,
+        initial_states=initial_states,
+        return_final_states=return_final_states,
+    ):
+        return mamba2_ssd(
+            hidden_states,
+            dt,
+            A,
+            B,
+            C,
+            chunk_size,
+            D=D,
+            dt_bias=dt_bias,
+            dt_softplus=dt_softplus,
+            dt_limit=dt_limit,
+            seq_idx=seq_idx,
+            initial_states=initial_states,
+            return_final_states=return_final_states,
+        )
     scan_arguments = {
         "chunk_size": chunk_size,
         "D": D,
@@ -223,6 +265,110 @@ def _patch_mamba_mixer() -> None:
 
     mixer_cls.__init__ = __init__
     patch_layer_forward(mixer_cls, forward)
+
+
+def _patch_gated_rms_norm() -> None:
+    norm_cls = nemotron_modeling.NemotronHRMSNormGated
+    original_forward = norm_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, hidden_states, gate=None):
+        if (
+            mamba2_ssd_enabled()
+            and not getattr(self, "norm_before_gate", False)
+            and nemotron_gated_rms_norm_supported(hidden_states, self.weight, gate, self.group_size)
+        ):
+            eps = getattr(self, "variance_epsilon", getattr(self, "eps", 1e-6))
+            return nemotron_gated_rms_norm(hidden_states, self.weight, gate, self.group_size, eps)
+        return original_forward(self, hidden_states, gate)
+
+    patch_layer_forward(norm_cls, forward)
+
+
+def _mamba2_ssd_layouts(model: nn.Module) -> set[tuple]:
+    layouts: set[tuple] = set()
+    for module in model.modules():
+        if not isinstance(module, nemotron_modeling.NemotronHMamba2Mixer):
+            continue
+        a_log = getattr(module, "A_log", None)
+        if a_log is None or a_log.device.type != "cuda":
+            continue
+        d_param = getattr(module, "D", None)
+        bias_param = getattr(module, "dt_bias", None)
+        dt_limit = tuple(getattr(module, "time_step_limit", (0.0, float("inf"))))
+        layouts.add(
+            (
+                a_log.device,
+                int(module.num_heads),
+                int(module.head_dim),
+                int(module.ssm_state_size),
+                int(module.n_groups),
+                int(module.chunk_size),
+                torch.bfloat16,
+                torch.float32,
+                None if d_param is None else d_param.dtype,
+                None if bias_param is None else bias_param.dtype,
+                dt_limit,
+            )
+        )
+    return layouts
+
+
+def _gated_rms_norm_layouts(model: nn.Module) -> set[tuple]:
+    layouts: set[tuple] = set()
+    for module in model.modules():
+        if not isinstance(module, nemotron_modeling.NemotronHRMSNormGated):
+            continue
+        weight = getattr(module, "weight", None)
+        if type(weight) not in (torch.Tensor, nn.Parameter) or weight.device.type != "cuda":
+            continue
+        eps = float(getattr(module, "variance_epsilon", getattr(module, "eps", 1e-6)))
+        layouts.add((weight.device, int(weight.numel()), int(module.group_size), weight.dtype, eps))
+    return layouts
+
+
+def warm_mamba2_ssd(model: nn.Module) -> None:
+    """Compile Nemotron-H Mamba-2 SSD kernels (both ``seq_idx=None`` and packed ``seq_idx``) and gated RMSNorm
+    kernels for every CUDA layout on ``model``. Rank-local, zero collectives."""
+    if not mamba2_ssd_enabled() or not mamba2_ssd_triton_available():
+        return
+    for (
+        device,
+        heads,
+        head_dim,
+        dstate,
+        groups,
+        chunk_size,
+        dt_dtype,
+        a_dtype,
+        d_dtype,
+        dt_bias_dtype,
+        dt_limit,
+    ) in sorted(_mamba2_ssd_layouts(model), key=str):
+        warm_mamba2_ssd_kernels(
+            device,
+            heads,
+            head_dim,
+            dstate,
+            groups,
+            chunk_size,
+            dt_dtype=dt_dtype,
+            A_dtype=a_dtype,
+            D_dtype=d_dtype,
+            dt_bias_dtype=dt_bias_dtype,
+            dt_limit=dt_limit,
+        )
+    for device, hidden_size, group_size, weight_dtype, eps in sorted(_gated_rms_norm_layouts(model), key=str):
+        # Warm both master weight dtype (e.g. fp32_non_ep_params) and FSDP2 MixedPrecisionPolicy bf16 cast.
+        for w_dtype in sorted({weight_dtype, torch.bfloat16}, key=str):
+            warm_nemotron_gated_rms_norm_kernels(
+                device,
+                hidden_size,
+                group_size,
+                dtype=torch.bfloat16,
+                weight_dtype=w_dtype,
+                eps=eps,
+            )
 
 
 def _require_peft_mamba_target_check():
@@ -313,16 +459,21 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(
         mixer_cls.forward, ("self", "hidden_states", "cache", "attention_mask", "kwargs"), patch
     )
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
+    )
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
+    _patch_gated_rms_norm()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
+    register_kernel_warmup(warm_mamba2_ssd)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan per group and document, its time-step limit, Radio's lambda1, and PEFT's "
-            "Mamba target check to admit out_proj"
+            "Patched Nemotron-H's Mamba scan (BF16 Triton SSD with per-group fp32 fallback), gated RMSNorm, "
+            "time-step limit, Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
         )
