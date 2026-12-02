@@ -19,6 +19,12 @@ from halo.optimizers.adamw_bf16 import (
 from tests.common.adamw_bf16_reference import BETAS, CASE, EPS, LR
 
 
+def _truncate_to_bf16_as_fp32(tensor: Tensor) -> Tensor:
+    """Mirror Triton's CPU interpreter ``fp32 -> bf16`` cast, which truncates the lower 16 mantissa bits."""
+    bits = tensor.float().view(torch.int32) & (-1 << 16)
+    return bits.view(torch.float32)
+
+
 def _fp32_reference_step(
     p: Tensor,
     grad: Tensor,
@@ -34,7 +40,7 @@ def _fp32_reference_step(
     use_cuda_aten: bool,
 ) -> None:
     """Reference fp32 AdamW step: PyTorch CUDA ATen ops on CUDA, or the exact unfused fp32 ops matching Triton's
-    CPU interpreter (whose ``create_fma`` computes ``a * b + c``)."""
+    CPU interpreter (whose ``create_fma`` computes ``a * b + c`` and whose bf16 cast truncates)."""
     beta1, beta2 = betas
     bc2_sqrt = math.sqrt(1.0 - beta2**step)
     step_size = lr / (1.0 - beta1**step)
@@ -50,8 +56,12 @@ def _fp32_reference_step(
         return
     grad_fp32 = grad.float()
     if grad_scale is not None:
-        scale = grad_scale.to(grad.dtype).float()
-        grad_fp32 = (grad_fp32 * scale).to(grad.dtype).float()
+        if grad.dtype == torch.bfloat16:
+            scale = _truncate_to_bf16_as_fp32(grad_scale)
+            grad_fp32 = _truncate_to_bf16_as_fp32(grad_fp32 * scale)
+        else:
+            scale = grad_scale.to(grad.dtype).float()
+            grad_fp32 = (grad_fp32 * scale).to(grad.dtype).float()
     b1 = torch.tensor(beta1, dtype=torch.float32, device=p.device)
     b2 = torch.tensor(beta2, dtype=torch.float32, device=p.device)
     omb1 = torch.tensor(1.0 - beta1, dtype=torch.float32, device=p.device)

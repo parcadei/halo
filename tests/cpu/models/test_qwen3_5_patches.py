@@ -1,0 +1,898 @@
+#!/usr/bin/env python
+"""Unit tests for Qwen3.5 / Qwen3 runtime optimizations: single-pass zero-centered RMSNorm, single-pass partial RoPE,
+fused strided gated attention output, zero-cast bf16 fused LoRA linear, compacted fused linear cross-entropy with KTO
+bypass, fused GDN gate/beta/memo dispatch, post-load norm rebinding, and kernel warmup."""
+
+from __future__ import annotations
+
+import math
+import types
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from transformers.modeling_outputs import BaseModelOutputWithPast
+
+from halo.kernels.partial_rope import (
+    _supports_triton_gated_attn,
+    _supports_triton_partial_rope,
+    gated_attn_output,
+    gated_attn_output_eager,
+    partial_rope,
+    partial_rope_eager,
+)
+from halo.kernels.zero_centered_rmsnorm import (
+    _row_view_stride,
+    zero_centered_rmsnorm,
+    zero_centered_rmsnorm_eager,
+)
+from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
+from halo.models.families import qwen3_5
+from halo.models.families.qwen3_5 import (
+    _RCP_LN2,
+    _build_fused_gdn_forward,
+    _build_fused_peft_lora_forward,
+    _build_qwen3_5_moe_causal_lm_forward,
+    _build_qwen3_5_moe_cg_forward,
+    _build_qwen3_causal_lm_forward,
+    _compute_compacted_flce,
+    _prepare_compacted_targets,
+    _supports_compacted_flce,
+    _supports_fused_peft_linear,
+    fused_lora_linear,
+    rebind_qwen3_5_and_qwen3_norms,
+    warm_qwen3_5_kernels,
+)
+from halo.models.moe.router_logits import honors_router_logits_flag
+from tests.common.repo import probe_findings
+
+_INTERPRET_MARKER = "QWEN35_KERNELS_MISMATCHES:"
+_INTERPRET_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+from halo.kernels.zero_centered_rmsnorm import zero_centered_rmsnorm_eager, zero_centered_rmsnorm_triton
+from halo.kernels.partial_rope import (
+    gated_attn_output_eager,
+    gated_attn_output_triton,
+    partial_rope_eager,
+    partial_rope_triton,
+)
+
+findings = []
+torch.manual_seed(0)
+
+# 1. Zero-centered RMSNorm: power-of-two, non-power-of-two, strided chunk view, partial grads, empty batch.
+for label, shape, strided, req_x, req_w in [
+    ("d64_contig", (5, 64), False, True, True),
+    ("d256_strided", (2, 4, 3, 256), True, True, True),
+    ("d768_nonpow2", (7, 768), False, True, True),
+    ("d128_frozen_w", (4, 128), False, True, False),
+    ("d128_frozen_x", (4, 128), False, False, True),
+    ("d64_empty", (0, 64), False, True, True),
+]:
+    if strided:
+        base = torch.randn(*shape[:-1], shape[-1] * 2, dtype=torch.float32)
+        x_raw, _ = torch.chunk(base, 2, dim=-1)
+    else:
+        x_raw = torch.randn(*shape, dtype=torch.float32)
+    w_raw = torch.randn(shape[-1], dtype=torch.float32)
+    dy = torch.randn(*shape, dtype=torch.float32)
+
+    x_t = x_raw.clone().detach().requires_grad_(req_x)
+    w_t = w_raw.clone().detach().requires_grad_(req_w)
+    y_t = zero_centered_rmsnorm_triton(x_t, w_t, 1e-6)
+    (y_t * dy).sum().backward()
+
+    x_r = x_raw.clone().detach().requires_grad_(req_x)
+    w_r = w_raw.clone().detach().requires_grad_(req_w)
+    y_r = zero_centered_rmsnorm_eager(x_r, w_r, 1e-6)
+    (y_r * dy).sum().backward()
+
+    for name, got, ref in [("y", y_t, y_r), ("dx", x_t.grad, x_r.grad), ("dw", w_t.grad, w_r.grad)]:
+        if ref is None:
+            if got is not None:
+                findings.append(f"rmsnorm {{label}} {{name}} expected None")
+            continue
+        if got is None or not torch.allclose(got, ref, rtol=1e-4, atol=1e-4):
+            err = float("inf") if got is None else (got - ref).abs().max().item()
+            findings.append(f"rmsnorm {{label}} {{name}} max_err={{err:.2e}}")
+
+# 2. Partial RoPE: partial (rot=64, D=256), full (rot=64, D=64), unsqueeze_dim=1 and 2, broadcast cos/sin, transposed.
+for label, b, s, hq, hk, head_dim, rot_dim, udim, bcast_cos, transposed in [
+    ("partial_256_u1", 2, 5, 4, 2, 256, 64, 1, False, True),
+    ("partial_256_u2_bcast", 2, 5, 4, 2, 256, 64, 2, True, False),
+    ("full_64_u1", 1, 7, 3, 1, 64, 64, 1, False, False),
+    ("partial_nonpow2_192", 1, 3, 2, 2, 192, 48, 1, True, True),
+]:
+    q_base = (
+        torch.randn(b, s, hq, head_dim).transpose(1, 2)
+        if (udim == 1 and transposed)
+        else (torch.randn(b, hq, s, head_dim) if udim == 1 else torch.randn(b, s, hq, head_dim))
+    )
+    k_base = (
+        torch.randn(b, s, hk, head_dim).transpose(1, 2)
+        if (udim == 1 and transposed)
+        else (torch.randn(b, hk, s, head_dim) if udim == 1 else torch.randn(b, s, hk, head_dim))
+    )
+    cos = torch.randn(1 if bcast_cos else b, s, rot_dim)
+    sin = torch.randn(1 if bcast_cos else b, s, rot_dim)
+    dq_out = torch.randn_like(q_base)
+    dk_out = torch.randn_like(k_base)
+
+    q_t = q_base.clone().detach().requires_grad_(True)
+    k_t = k_base.clone().detach().requires_grad_(True)
+    qo_t, ko_t = partial_rope_triton(q_t, k_t, cos, sin, unsqueeze_dim=udim)
+    ((qo_t * dq_out).sum() + (ko_t * dk_out).sum()).backward()
+
+    q_r = q_base.clone().detach().requires_grad_(True)
+    k_r = k_base.clone().detach().requires_grad_(True)
+    qo_r, ko_r = partial_rope_eager(q_r, k_r, cos, sin, unsqueeze_dim=udim)
+    ((qo_r * dq_out).sum() + (ko_r * dk_out).sum()).backward()
+
+    for name, got, ref in [("qo", qo_t, qo_r), ("ko", ko_t, ko_r), ("dq", q_t.grad, q_r.grad), ("dk", k_t.grad, k_r.grad)]:
+        if not torch.allclose(got, ref, rtol=1e-4, atol=1e-4):
+            findings.append(f"partial_rope {{label}} {{name}} max_err={{(got - ref).abs().max().item():.2e}}")
+
+# 3. Gated attention output: strided gate from chunk(..., 2, dim=-1), partial grads, empty batch.
+for label, shape, req_a, req_g in [
+    ("strided_gate_256", (2, 5, 4, 256), True, True),
+    ("strided_gate_da_only", (1, 4, 2, 128), True, False),
+    ("strided_gate_dg_only", (1, 4, 2, 128), False, True),
+    ("strided_gate_empty", (0, 4, 2, 64), True, True),
+]:
+    b, s, h, d = shape
+    a_raw = torch.randn(b, s, h, d)
+    qg = torch.randn(b, s, h, d * 2)
+    _, g_raw = torch.chunk(qg, 2, dim=-1)
+    dy = torch.randn(b, s, h * d)
+
+    a_t = a_raw.clone().detach().requires_grad_(req_a)
+    qg_t = qg.clone().detach().requires_grad_(req_g)
+    _, g_t = torch.chunk(qg_t, 2, dim=-1)
+    y_t = gated_attn_output_triton(a_t, g_t)
+    (y_t * dy).sum().backward()
+
+    a_r = a_raw.clone().detach().requires_grad_(req_a)
+    qg_r = qg.clone().detach().requires_grad_(req_g)
+    _, g_r = torch.chunk(qg_r, 2, dim=-1)
+    y_r = gated_attn_output_eager(a_r, g_r)
+    (y_r * dy).sum().backward()
+
+    for name, got, ref in [("y", y_t, y_r), ("da", a_t.grad, a_r.grad), ("dqg", qg_t.grad, qg_r.grad)]:
+        if ref is None:
+            if got is not None:
+                findings.append(f"gated_attn {{label}} {{name}} expected None")
+            continue
+        if got is None or not torch.allclose(got, ref, rtol=1e-4, atol=1e-4):
+            err = float("inf") if got is None else (got - ref).abs().max().item()
+            findings.append(f"gated_attn {{label}} {{name}} max_err={{err:.2e}}")
+
+print({_INTERPRET_MARKER!r} + "|".join(findings))
+"""
+
+
+class _FakeCudaTensor(torch.Tensor):
+    @property
+    def is_cuda(self) -> bool:
+        return True
+
+
+class _FakeDTensor(torch.Tensor):
+    @property
+    def _local_tensor(self) -> torch.Tensor:
+        return self
+
+
+def _as_fake_cuda(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.as_subclass(_FakeCudaTensor)
+
+
+def _reference_zero_centered_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    xf = x.float()
+    return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps) * (1.0 + weight.float())).type_as(x)
+
+
+@pytest.mark.parametrize(
+    ("x_dtype", "w_dtype"),
+    [(torch.float32, torch.float32), (torch.bfloat16, torch.bfloat16), (torch.bfloat16, torch.float32)],
+)
+def test_zero_centered_rmsnorm_eager_matches_reference_and_preserves_strided_views(x_dtype, w_dtype):
+    torch.manual_seed(7)
+    base = torch.randn(2, 5, 4, 128, dtype=x_dtype)
+    x_view, _ = torch.chunk(base, 2, dim=-1)
+    view_out, stride_row = _row_view_stride(x_view)
+    assert view_out.data_ptr() == x_view.data_ptr()
+    assert stride_row == 128
+
+    non_uniform = torch.randn(2, 5, 4, 64, dtype=x_dtype).transpose(1, 2)
+    copied, copied_stride = _row_view_stride(non_uniform)
+    assert copied.is_contiguous() and copied_stride == 64
+
+    x = x_view.clone().detach().requires_grad_(True)
+    w = torch.randn(64, dtype=w_dtype, requires_grad=True)
+    y = zero_centered_rmsnorm(x, w, eps=1e-6)
+    y_ref = _reference_zero_centered_rmsnorm(x.detach().requires_grad_(True), w.detach().requires_grad_(True), 1e-6)
+    assert y.dtype == x_dtype
+    torch.testing.assert_close(y, y_ref, rtol=1e-5, atol=1e-5)
+
+    # 1D and empty inputs stay valid.
+    x1 = torch.randn(64, dtype=x_dtype)
+    torch.testing.assert_close(
+        zero_centered_rmsnorm_eager(x1, w.detach(), 1e-6), _reference_zero_centered_rmsnorm(x1, w.detach(), 1e-6)
+    )
+    empty = torch.empty((0, 64), dtype=x_dtype)
+    assert zero_centered_rmsnorm(empty, w.detach(), 1e-6).shape == (0, 64)
+
+
+def test_partial_rope_and_gated_attn_output_eager_parity_and_guards():
+    torch.manual_seed(11)
+    q = torch.randn(2, 4, 6, 256, requires_grad=True)
+    k = torch.randn(2, 2, 6, 256, requires_grad=True)
+    cos = torch.randn(1, 6, 64)
+    sin = torch.randn(1, 6, 64)
+
+    qo, ko = partial_rope(q, k, cos, sin, unsqueeze_dim=1)
+    qo_ref, ko_ref = partial_rope_eager(q, k, cos, sin, unsqueeze_dim=1)
+    torch.testing.assert_close(qo, qo_ref)
+    torch.testing.assert_close(ko, ko_ref)
+    # Pass-through tail 64..256 must be untouched.
+    torch.testing.assert_close(qo[..., 64:], q[..., 64:])
+    torch.testing.assert_close(ko[..., 64:], k[..., 64:])
+
+    # CPU tensors never qualify for Triton dispatch; odd rotary_dim or requires_grad cos/sin are rejected even on CUDA.
+    assert not _supports_triton_partial_rope(q, k, cos, sin, 1)
+    assert _supports_triton_partial_rope(
+        _as_fake_cuda(q.detach()), _as_fake_cuda(k.detach()), _as_fake_cuda(cos), _as_fake_cuda(sin), 1
+    )
+    assert not _supports_triton_partial_rope(
+        _as_fake_cuda(q.detach()),
+        _as_fake_cuda(k.detach()),
+        _as_fake_cuda(torch.randn(1, 6, 63)),
+        _as_fake_cuda(torch.randn(1, 6, 63)),
+        1,
+    )
+    assert not _supports_triton_partial_rope(
+        _as_fake_cuda(q.detach()),
+        _as_fake_cuda(k.detach()),
+        _as_fake_cuda(cos.clone().requires_grad_(True)),
+        _as_fake_cuda(sin),
+        1,
+    )
+
+    attn_out = torch.randn(2, 6, 4, 256, requires_grad=True)
+    qg = torch.randn(2, 6, 4, 512, requires_grad=True)
+    _, gate = torch.chunk(qg, 2, dim=-1)
+    y = gated_attn_output(attn_out, gate)
+    y_ref = gated_attn_output_eager(attn_out, gate)
+    torch.testing.assert_close(y, y_ref)
+    assert y.shape == (2, 6, 1024)
+    # 3D flattened attn_output also reshapes cleanly to gate's 4D shape.
+    torch.testing.assert_close(gated_attn_output(attn_out.reshape(2, 6, 1024), gate), y_ref)
+    assert not _supports_triton_gated_attn(attn_out, gate)
+    assert _supports_triton_gated_attn(_as_fake_cuda(attn_out.detach()), _as_fake_cuda(gate.detach()))
+
+
+@pytest.mark.parametrize("with_bias", [False, True])
+@pytest.mark.parametrize("base_requires_grad", [False, True])
+@pytest.mark.parametrize("dropout_p", [0.0, 0.1])
+def test_fused_lora_linear_matches_reference_fwd_and_bwd_with_bf16_act_and_fp32_adapters(
+    with_bias, base_requires_grad, dropout_p
+):
+    torch.manual_seed(17)
+    batch, seq, in_f, out_f, rank = 2, 7, 128, 96, 64
+    scaling = 128.0 / rank
+
+    x0 = torch.randn(batch, seq, in_f, dtype=torch.bfloat16)
+    base_w0 = torch.randn(out_f, in_f, dtype=torch.bfloat16) * 0.05
+    base_b0 = torch.randn(out_f, dtype=torch.bfloat16) * 0.05 if with_bias else None
+    wa0 = torch.randn(rank, in_f, dtype=torch.float32) * 0.05
+    wb0 = torch.randn(out_f, rank, dtype=torch.float32) * 0.05
+    dy = torch.randn(batch, seq, out_f, dtype=torch.bfloat16)
+
+    x_f = x0.clone().requires_grad_(True)
+    bw_f = base_w0.clone().requires_grad_(base_requires_grad)
+    bb_f = None if base_b0 is None else base_b0.clone().requires_grad_(base_requires_grad)
+    wa_f = wa0.clone().requires_grad_(True)
+    wb_f = wb0.clone().requires_grad_(True)
+    torch.manual_seed(99)
+    y_f = fused_lora_linear(x_f, bw_f, bb_f, wa_f, wb_f, scaling, dropout_p=dropout_p, training=True)
+    (y_f * dy).sum().backward()
+
+    x_r = x0.clone().requires_grad_(True)
+    bw_r = base_w0.clone().requires_grad_(base_requires_grad)
+    bb_r = None if base_b0 is None else base_b0.clone().requires_grad_(base_requires_grad)
+    wa_r = wa0.clone().requires_grad_(True)
+    wb_r = wb0.clone().requires_grad_(True)
+    torch.manual_seed(99)
+    xd_r = F.dropout(x_r, p=dropout_p, training=True) if dropout_p > 0.0 else x_r
+    y_r = F.linear(x_r, bw_r, bb_r) + F.linear(F.linear(xd_r, wa_r.to(x_r.dtype)), wb_r.to(x_r.dtype)) * scaling
+    (y_r * dy).sum().backward()
+
+    assert y_f.dtype == torch.bfloat16
+    assert wa_f.grad.dtype == torch.float32 and wb_f.grad.dtype == torch.float32
+    torch.testing.assert_close(y_f, y_r, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(x_f.grad, x_r.grad, rtol=3e-2, atol=3e-2)
+    torch.testing.assert_close(wa_f.grad, wa_r.grad, rtol=3e-2, atol=3e-2)
+    torch.testing.assert_close(wb_f.grad, wb_r.grad, rtol=3e-2, atol=3e-2)
+    if base_requires_grad:
+        torch.testing.assert_close(bw_f.grad, bw_r.grad, rtol=3e-2, atol=3e-2)
+        if with_bias:
+            torch.testing.assert_close(bb_f.grad, bb_r.grad, rtol=3e-2, atol=3e-2)
+    else:
+        assert bw_f.grad is None and (bb_f is None or bb_f.grad is None)
+
+
+def test_fused_lora_linear_empty_batch_and_peft_dispatch_guards():
+    x_empty = torch.empty((0, 4, 32), dtype=torch.bfloat16, requires_grad=True)
+    bw = torch.randn(16, 32, dtype=torch.bfloat16, requires_grad=True)
+    bb = torch.randn(16, dtype=torch.float32, requires_grad=True)
+    wa = torch.randn(8, 32, dtype=torch.float32, requires_grad=True)
+    wb = torch.randn(16, 8, dtype=torch.float32, requires_grad=True)
+    out = fused_lora_linear(x_empty, bw, bb, wa, wb, scaling=2.0, dropout_p=0.1, training=True)
+    assert out.shape == (0, 4, 16)
+    out.sum().backward()
+    assert bb.grad is not None and bb.grad.dtype == torch.float32 and (bb.grad == 0).all()
+
+    class _FakePeftLinear(nn.Module):
+        def __init__(self, *, cuda: bool = True):
+            super().__init__()
+            self.base_layer = nn.Linear(16, 12, bias=False, dtype=torch.bfloat16)
+            if cuda:
+                self.base_layer.weight = nn.Parameter(_as_fake_cuda(self.base_layer.weight.detach()))
+            self.lora_A = nn.ModuleDict({"default": nn.Linear(16, 4, bias=False, dtype=torch.float32)})
+            self.lora_B = nn.ModuleDict({"default": nn.Linear(4, 12, bias=False, dtype=torch.float32)})
+            self.lora_dropout = nn.ModuleDict({"default": nn.Identity()})
+            self.scaling = {"default": 2.0}
+            self.active_adapters = ["default"]
+            self.disable_adapters = False
+            self.merged = False
+            self.fan_in_fan_out = False
+            self.lora_variant = {}
+
+        def get_base_layer(self):
+            return self.base_layer
+
+    layer = _FakePeftLinear(cuda=True)
+    x_cuda = _as_fake_cuda(torch.randn(2, 3, 16, dtype=torch.bfloat16))
+    assert _supports_fused_peft_linear(layer, x_cuda, (), {})
+    assert not _supports_fused_peft_linear(layer, torch.randn(2, 3, 16, dtype=torch.bfloat16), (), {})
+    assert not _supports_fused_peft_linear(layer, _as_fake_cuda(torch.randn(2, 3, 16, dtype=torch.float32)), (), {})
+
+    layer.disable_adapters = True
+    assert not _supports_fused_peft_linear(layer, x_cuda, (), {})
+    layer.disable_adapters = False
+    layer.active_adapters = ["default", "extra"]
+    assert not _supports_fused_peft_linear(layer, x_cuda, (), {})
+    layer.active_adapters = ["default"]
+    layer.base_layer.weight = nn.Parameter(
+        _as_fake_cuda(torch.randn(12, 16, dtype=torch.bfloat16)).as_subclass(_FakeDTensor)
+    )
+    assert not _supports_fused_peft_linear(layer, x_cuda, (), {})
+
+    fallback_calls = []
+    wrapped = _build_fused_peft_lora_forward(lambda self, x, *a, **kw: fallback_calls.append(x) or "orig")
+    assert wrapped(layer, torch.randn(2, 3, 16, dtype=torch.bfloat16)) == "orig"
+    assert len(fallback_calls) == 1
+
+
+def _fake_liger_flce(
+    valid_hidden: torch.Tensor,
+    lm_weight: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    bias=None,
+    ignore_index: int = -100,
+    label_smoothing: float = 0.0,
+    reduction: str = "mean",
+    accum_dtype=None,
+    use_token_scaling: bool = False,
+    return_token_accuracy: bool = False,
+):
+    assert bias is None
+    assert valid_hidden.dtype == lm_weight.dtype
+    assert (targets != ignore_index).all(), "compacted FLCE must skip all ignored rows"
+    logits = F.linear(valid_hidden, lm_weight).float()
+    loss = F.cross_entropy(
+        logits, targets, ignore_index=ignore_index, label_smoothing=label_smoothing, reduction=reduction
+    )
+    acc = (logits.argmax(dim=-1) == targets).float().mean() if return_token_accuracy else None
+    return types.SimpleNamespace(loss=loss, z_loss=None, token_accuracy=acc, predicted_tokens=None)
+
+
+@pytest.mark.parametrize("num_items_in_batch", [None, 20, torch.tensor(20)])
+def test_compacted_flce_matches_full_cross_entropy_exactly_and_skips_masked_rows(monkeypatch, num_items_in_batch):
+    seen_shapes = []
+
+    def recording_flce(valid_hidden, lm_weight, targets, **kw):
+        seen_shapes.append((tuple(valid_hidden.shape), valid_hidden.dtype, lm_weight.dtype, tuple(targets.shape)))
+        return _fake_liger_flce(valid_hidden, lm_weight, targets, **kw)
+
+    monkeypatch.setattr(qwen3_5, "liger_fused_linear_cross_entropy", recording_flce)
+    monkeypatch.setattr(
+        qwen3_5,
+        "unpack_cross_entropy_result",
+        lambda out: (out.loss, out.z_loss, out.token_accuracy, out.predicted_tokens),
+    )
+
+    torch.manual_seed(23)
+    batch, seq, hidden_dim, vocab = 2, 10, 32, 128
+    hidden = torch.randn(batch, seq, hidden_dim, dtype=torch.bfloat16, requires_grad=True)
+    # fp32 lm_head weight as under fp32_non_ep_params=True.
+    lm_w = torch.randn(vocab, hidden_dim, dtype=torch.float32, requires_grad=True)
+    labels = torch.randint(0, vocab, (batch, seq))
+    labels[:, :5] = -100  # 50% prompt masking
+
+    _, valid_idx, valid_targets = _prepare_compacted_targets(labels, None, -100)
+    expected_valid = (F.pad(labels, (0, 1), value=-100)[..., 1:] != -100).sum().item()
+    assert valid_idx.numel() == expected_valid == 10
+
+    loss, acc = _compute_compacted_flce(
+        lm_w,
+        hidden,
+        valid_idx,
+        valid_targets,
+        ignore_index=-100,
+        num_items_in_batch=num_items_in_batch,
+        return_token_accuracy=True,
+        use_token_scaling=False,
+        label_smoothing=0.0,
+    )
+    loss.backward()
+
+    # Exact reference on full logits with matching bf16 weight cast.
+    h_ref = hidden.detach().clone().requires_grad_(True)
+    w_ref = lm_w.detach().clone().requires_grad_(True)
+    shift_labels = F.pad(labels, (0, 1), value=-100)[..., 1:].reshape(-1)
+    logits_ref = F.linear(h_ref, w_ref.to(h_ref.dtype)).float().reshape(-1, vocab)
+    if num_items_in_batch is not None:
+        denom = num_items_in_batch.item() if torch.is_tensor(num_items_in_batch) else num_items_in_batch
+        loss_ref = F.cross_entropy(logits_ref, shift_labels, ignore_index=-100, reduction="sum") / denom
+    else:
+        loss_ref = F.cross_entropy(logits_ref, shift_labels, ignore_index=-100, reduction="mean")
+    loss_ref.backward()
+
+    mask = shift_labels != -100
+    acc_ref = (logits_ref.argmax(dim=-1)[mask] == shift_labels[mask]).float().mean()
+    assert seen_shapes == [((expected_valid, hidden_dim), torch.bfloat16, torch.bfloat16, (expected_valid,))]
+    torch.testing.assert_close(loss, loss_ref, rtol=0.0, atol=1e-6)
+    torch.testing.assert_close(acc, acc_ref, rtol=0.0, atol=1e-6)
+    torch.testing.assert_close(hidden.grad, h_ref.grad, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(lm_w.grad, w_ref.grad, rtol=1e-4, atol=1e-4)
+
+
+def test_compacted_flce_handles_all_ignored_labels_cleanly():
+    hidden = torch.randn(2, 4, 16, dtype=torch.bfloat16, requires_grad=True)
+    lm_w = torch.randn(32, 16, dtype=torch.bfloat16, requires_grad=True)
+    labels = torch.full((2, 4), -100, dtype=torch.long)
+    _, valid_idx, valid_targets = _prepare_compacted_targets(labels, None, -100)
+    assert valid_idx.numel() == 0
+    loss, acc = _compute_compacted_flce(
+        lm_w,
+        hidden,
+        valid_idx,
+        valid_targets,
+        ignore_index=-100,
+        num_items_in_batch=None,
+        return_token_accuracy=True,
+        use_token_scaling=False,
+        label_smoothing=0.0,
+    )
+    assert torch.isfinite(loss) and loss.item() == 0.0
+    assert acc is not None and acc.item() == 0.0
+    loss.backward()
+    assert hidden.grad is not None and torch.isfinite(hidden.grad).all() and (hidden.grad == 0).all()
+    assert lm_w.grad is not None and torch.isfinite(lm_w.grad).all() and (lm_w.grad == 0).all()
+
+
+def test_compacted_flce_bypass_gates_pre_backbone_order_and_router_signatures(monkeypatch):
+    class _StubModel(nn.Module):
+        def __init__(self, *, bias: bool = False):
+            super().__init__()
+            self.config = types.SimpleNamespace(
+                vocab_size=32,
+                output_router_logits=False,
+                text_config=types.SimpleNamespace(vocab_size=32, output_router_logits=False),
+            )
+            self.lm_head = nn.Linear(16, 32, bias=bias)
+            self.lm_head.weight = nn.Parameter(_as_fake_cuda(self.lm_head.weight.detach()))
+            self.events: list[str] = []
+
+        def model(self, **kwargs):
+            self.events.append("backbone")
+            b, s = kwargs["input_ids"].shape
+            h = _as_fake_cuda(torch.randn(b, s, 16, requires_grad=True))
+            return BaseModelOutputWithPast(last_hidden_state=h)
+
+    m = _StubModel()
+    labels = _as_fake_cuda(torch.randint(0, 32, (2, 6)))
+    assert _supports_compacted_flce(
+        m,
+        labels=labels,
+        shift_labels=None,
+        output_router_logits=False,
+        logits_to_keep=0,
+        skip_logits=None,
+        return_dict=None,
+    )
+    # KTO bypass (labels=None).
+    assert not _supports_compacted_flce(
+        m,
+        labels=None,
+        shift_labels=None,
+        output_router_logits=False,
+        logits_to_keep=0,
+        skip_logits=None,
+        return_dict=None,
+    )
+    # Router logits, skip_logits=False, return_dict=False, logits_to_keep!=0, eval, CP, bias, hooks, DTensor.
+    assert not _supports_compacted_flce(
+        m,
+        labels=labels,
+        shift_labels=None,
+        output_router_logits=True,
+        logits_to_keep=0,
+        skip_logits=None,
+        return_dict=None,
+    )
+    assert not _supports_compacted_flce(
+        m,
+        labels=labels,
+        shift_labels=None,
+        output_router_logits=False,
+        logits_to_keep=0,
+        skip_logits=False,
+        return_dict=None,
+    )
+    assert not _supports_compacted_flce(
+        m,
+        labels=labels,
+        shift_labels=None,
+        output_router_logits=False,
+        logits_to_keep=0,
+        skip_logits=None,
+        return_dict=False,
+    )
+    assert not _supports_compacted_flce(
+        m,
+        labels=labels,
+        shift_labels=None,
+        output_router_logits=False,
+        logits_to_keep=1,
+        skip_logits=None,
+        return_dict=None,
+    )
+    m.eval()
+    assert not _supports_compacted_flce(
+        m,
+        labels=labels,
+        shift_labels=None,
+        output_router_logits=False,
+        logits_to_keep=0,
+        skip_logits=None,
+        return_dict=None,
+    )
+    m.train()
+    m._halo_cp_active = True
+    assert not _supports_compacted_flce(
+        m,
+        labels=labels,
+        shift_labels=None,
+        output_router_logits=False,
+        logits_to_keep=0,
+        skip_logits=None,
+        return_dict=None,
+    )
+    m._halo_cp_active = False
+    assert not _supports_compacted_flce(
+        _StubModel(bias=True),
+        labels=labels,
+        shift_labels=None,
+        output_router_logits=False,
+        logits_to_keep=0,
+        skip_logits=None,
+        return_dict=None,
+    )
+
+    # Verify pre-backbone compaction order and logits=None + token_accuracy on Qwen3ForCausalLM wrapper.
+    real_prepare = qwen3_5._prepare_compacted_targets
+
+    def traced_prepare(lbl, shift_lbl, ig):
+        m.events.append("prepare_targets")
+        return real_prepare(lbl, shift_lbl, ig)
+
+    monkeypatch.setattr(qwen3_5, "_prepare_compacted_targets", traced_prepare)
+    monkeypatch.setattr(qwen3_5, "liger_fused_linear_cross_entropy", _fake_liger_flce)
+    monkeypatch.setattr(
+        qwen3_5,
+        "unpack_cross_entropy_result",
+        lambda out: (out.loss, out.z_loss, out.token_accuracy, out.predicted_tokens),
+    )
+
+    orig_calls = []
+
+    def orig_qwen3_fwd(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        cache=None,
+        inputs_embeds=None,
+        labels=None,
+        use_cache=None,
+        logits_to_keep=0,
+        **kw,
+    ):
+        orig_calls.append(labels)
+        return "orig"
+
+    def orig_moe_fwd(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        cache=None,
+        inputs_embeds=None,
+        labels=None,
+        use_cache=None,
+        output_router_logits=None,
+        logits_to_keep=0,
+        **kw,
+    ):
+        return "orig_moe"
+
+    def orig_cg_fwd(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        cache=None,
+        inputs_embeds=None,
+        labels=None,
+        pixel_values=None,
+        pixel_values_videos=None,
+        image_grid_thw=None,
+        video_grid_thw=None,
+        mm_token_type_ids=None,
+        output_router_logits=None,
+        logits_to_keep=0,
+        mm_encoder_outputs=None,
+        **kw,
+    ):
+        return "orig_cg"
+
+    patched_q3 = _build_qwen3_causal_lm_forward(orig_qwen3_fwd)
+    patched_moe = _build_qwen3_5_moe_causal_lm_forward(orig_moe_fwd)
+    patched_cg = _build_qwen3_5_moe_cg_forward(orig_cg_fwd)
+
+    # Signature parity for honors_router_logits_flag.
+    def _wrap_module(fwd):
+        return type("_M", (nn.Module,), {"forward": fwd})()
+
+    assert not honors_router_logits_flag(_wrap_module(patched_q3))
+    assert honors_router_logits_flag(_wrap_module(patched_moe))
+    assert honors_router_logits_flag(_wrap_module(patched_cg))
+
+    # Text training call prepares compacted targets BEFORE backbone runs and returns logits=None + token_accuracy.
+    out = patched_q3(m, input_ids=torch.zeros((2, 6), dtype=torch.long), labels=labels)
+    assert m.events == ["prepare_targets", "backbone"]
+    assert out.logits is None and out.loss is not None and out["token_accuracy"] is not None
+
+    # KTO call (labels=None) bypasses FLCE cleanly.
+    assert patched_q3(m, input_ids=torch.zeros((2, 6), dtype=torch.long), labels=None) == "orig"
+    assert orig_calls == [None]
+
+
+def test_fused_gdn_forward_passes_gate_beta_memo_and_bypasses_cpu_cache_and_tree(monkeypatch):
+    gdn_calls: list[dict] = []
+    idx_calls: list[torch.Tensor] = []
+
+    def fake_chunk_gdn(q, k, v, **kw):
+        gdn_calls.append({"q": q, "k": k, "v": v, **kw})
+        return torch.zeros_like(v), None
+
+    def fake_prepare_idx(cu, chunk_size):
+        idx_calls.append(cu)
+        return torch.tensor([[0, 0]], dtype=torch.long)
+
+    monkeypatch.setattr(qwen3_5, "_fla_gdn_fusion_support", lambda: (True, True, True))
+    monkeypatch.setattr(qwen3_5.fla_gdn_chunk, "chunk_gated_delta_rule", fake_chunk_gdn)
+    monkeypatch.setattr(qwen3_5.fla_index, "prepare_chunk_indices", fake_prepare_idx)
+    qwen3_5._gdn_chunk_indices._key = None
+    qwen3_5._gdn_chunk_indices._source = None
+    qwen3_5._gdn_chunk_indices._value = None
+
+    fake_modeling = types.SimpleNamespace(
+        apply_mask_to_padding_states=lambda h, m: h,
+        causal_conv1d_fn=lambda x, w, b, activation=None, **kw: x,
+    )
+    fallback_calls: list[str] = []
+
+    def orig_gdn(self, hidden_states, cache=None, attention_mask=None, **kwargs):
+        fallback_calls.append("orig")
+        return hidden_states
+
+    fused_fwd = _build_fused_gdn_forward(fake_modeling, orig_gdn)
+
+    class _FakeGDNLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.head_k_dim = 4
+            self.head_v_dim = 4
+            self.key_dim = 8
+            self.value_dim = 8
+            self.activation = "silu"
+            self.conv1d = nn.Conv1d(24, 24, kernel_size=2, groups=24, bias=False)
+            self.A_log = nn.Parameter(torch.zeros(2))
+            self.dt_bias = nn.Parameter(torch.ones(2))
+            self.in_proj_qkv = lambda h: _as_fake_cuda(torch.zeros(*h.shape[:-1], 24))
+            self.in_proj_z = lambda h: _as_fake_cuda(torch.zeros(*h.shape[:-1], 8))
+            self.in_proj_b = lambda h: _as_fake_cuda(torch.full((*h.shape[:-1], 2), 0.25))
+            self.in_proj_a = lambda h: _as_fake_cuda(torch.full((*h.shape[:-1], 2), 0.5))
+            self.norm = lambda x, z: x
+            self.out_proj = lambda x: x
+
+    layer = _FakeGDNLayer()
+    x_cpu = torch.zeros((1, 8, 16))
+    x_cuda = _as_fake_cuda(x_cpu.clone())
+    cu1 = torch.tensor([0, 8], dtype=torch.long)
+
+    # CPU, cache, legacy cache_params, and tree attention all fall back to orig_forward.
+    fused_fwd(layer, x_cpu)
+    fused_fwd(layer, x_cuda, cache=object())
+    fused_fwd(layer, x_cuda, cache_params=object())
+    fused_fwd(layer, x_cuda, **{TREE_ATTENTION_KEY: {}})
+    assert len(fallback_calls) == 4 and not gdn_calls
+
+    # Two CUDA calls with identical cu_seqlens pass fused gate/beta directly to fla and memoize chunk_indices once.
+    fused_fwd(layer, x_cuda, cu_seq_lens_q=cu1, max_length_q=8)
+    fused_fwd(layer, x_cuda, cu_seq_lens_q=cu1, max_length_q=8)
+    assert len(gdn_calls) == 2
+    assert len(idx_calls) == 1
+    call = gdn_calls[0]
+    assert call["use_gate_in_kernel"] is True and call["A_log"] is layer.A_log and call["dt_bias"] is layer.dt_bias
+    assert call["use_beta_sigmoid_in_kernel"] is True
+    assert torch.allclose(call["g"], torch.full((1, 8, 2), 0.5))
+    assert torch.allclose(call["beta"], torch.full((1, 8, 2), 0.25))
+    assert "max_length_q" not in call and call["chunk_indices"].tolist() == [[0, 0]]
+
+    # New cu_seqlens tensor invalidates memo.
+    cu2 = torch.tensor([0, 4, 8], dtype=torch.long)
+    fused_fwd(layer, x_cuda, cu_seq_lens_q=cu2)
+    assert len(idx_calls) == 2
+
+
+def test_post_load_norm_rebinding_and_qwen3_5_kernel_warmup(monkeypatch):
+    class LigerRMSNormForQwen3Next(nn.Module):
+        def __init__(self, dim: int, cuda: bool = True):
+            super().__init__()
+            w = torch.zeros(dim)
+            self.weight = nn.Parameter(_as_fake_cuda(w) if cuda else w)
+            self.variance_epsilon = 1e-6
+
+    class Qwen3_5MoeRMSNorm(nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.weight = nn.Parameter(_as_fake_cuda(torch.zeros(dim)))
+            self.eps = 1e-6
+
+    class Qwen3RMSNorm(nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.weight = nn.Parameter(_as_fake_cuda(torch.ones(dim)))
+            self.variance_epsilon = 1e-6
+
+    class LigerRMSNorm(nn.Module):
+        def __init__(self, dim: int, casting_mode: str = "llama", offset: float = 0.0):
+            super().__init__()
+            self.weight = nn.Parameter(_as_fake_cuda(torch.ones(dim)))
+            self.variance_epsilon = 1e-6
+            self.casting_mode = casting_mode
+            self.offset = offset
+            self.elementwise_affine = True
+
+    class _FakeQwen3_5Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = types.SimpleNamespace(model_type="qwen3_5_moe")
+            self.n1 = LigerRMSNormForQwen3Next(32, cuda=True)
+            self.n2 = Qwen3_5MoeRMSNorm(32)
+            self.n_cpu = LigerRMSNormForQwen3Next(32, cuda=False)
+            self.n_hooked = LigerRMSNormForQwen3Next(32, cuda=True)
+            self.n_hooked.register_forward_hook(lambda mod, inp, out: out)
+            self.n_llama = LigerRMSNorm(32, casting_mode="llama", offset=0.0)
+
+    m35 = _FakeQwen3_5Model()
+    zc_count, llama_count = rebind_qwen3_5_and_qwen3_norms(m35)
+    assert (zc_count, llama_count) == (2, 0)
+    assert "forward" in m35.n1.__dict__ and "forward" in m35.n2.__dict__
+    assert "forward" not in m35.n_cpu.__dict__ and "forward" not in m35.n_hooked.__dict__
+    assert "forward" not in m35.n_llama.__dict__
+
+    class _FakeQwen3Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = types.SimpleNamespace(model_type="qwen3")
+            self.n_hf = Qwen3RMSNorm(32)
+            self.n_liger = LigerRMSNorm(32, casting_mode="llama", offset=0.0)
+
+    m3 = _FakeQwen3Model()
+    zc_count, llama_count = rebind_qwen3_5_and_qwen3_norms(m3)
+    assert (zc_count, llama_count) == (0, 2)
+    x = torch.randn(2, 4, 32)
+    ref_llama = m3.n_hf.weight * F.rms_norm(x, (32,), None, 1e-6)
+    torch.testing.assert_close(m3.n_hf(x), ref_llama)
+    torch.testing.assert_close(m3.n_liger(x), ref_llama)
+
+    # Warmup scans GDN, zero-centered norm, and Qwen3.5 attention layouts on CUDA and skips CPU-only models.
+    events: list[tuple] = []
+    monkeypatch.setattr(qwen3_5, "patch_fla_l2norm_nb", lambda: events.append(("patch_nb",)))
+    monkeypatch.setattr(qwen3_5, "uses_fla_l2norm_fixed_nb", lambda: False)
+    monkeypatch.setattr(qwen3_5, "warm_fla_l2norm_layout", lambda w, d: events.append(("l2norm", w)))
+    monkeypatch.setattr(
+        qwen3_5, "_warm_gdn_gate_and_beta", lambda hv, dt, gdt, dev: events.append(("gdn_gate", hv, dt, gdt))
+    )
+    monkeypatch.setattr(
+        qwen3_5, "_warm_zero_centered_norm", lambda dim, xd, wd, dev: events.append(("zc_norm", dim, xd, wd))
+    )
+    monkeypatch.setattr(
+        qwen3_5, "_warm_partial_rope_and_gate", lambda hd, rd, dt, dev: events.append(("rope_gate", hd, rd, dt))
+    )
+
+    # CPU-only model is a no-op.
+    warm_qwen3_5_kernels(nn.Linear(4, 4))
+    assert events == []
+
+    class Qwen3_5MoeAttention(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.head_dim = 256
+            self.q_proj = types.SimpleNamespace(weight=_as_fake_cuda(torch.zeros(16, 16, dtype=torch.bfloat16)))
+
+        def parameters(self, recurse=True):
+            return iter([])
+
+    class _FakeWarmGDN(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.head_k_dim = 128
+            self.num_v_heads = 32
+            self.A_log = types.SimpleNamespace(dtype=torch.float32)
+
+        def parameters(self, recurse=True):
+            return iter(
+                [
+                    types.SimpleNamespace(device=torch.device("cuda"), dtype=torch.float32, ndim=1),
+                    types.SimpleNamespace(device=torch.device("cuda"), dtype=torch.float32, ndim=2),
+                ]
+            )
+
+    class _FakeWarmModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = types.SimpleNamespace(
+                model_type="qwen3_5_moe",
+                rope_parameters={"partial_rotary_factor": 0.25},
+            )
+            self.gdn = _FakeWarmGDN()
+            self.norm = LigerRMSNormForQwen3Next(256, cuda=True)
+            self.attn = Qwen3_5MoeAttention()
+
+    # Check _warm_gdn_gate_and_beta passes RCP_LN2 scale by inspecting its constant.
+    assert abs(_RCP_LN2 - 1.0 / math.log(2.0)) < 1e-12
+    warm_qwen3_5_kernels(_FakeWarmModel())
+    assert ("patch_nb",) in events
+    assert ("l2norm", 128) in events
+    assert ("gdn_gate", 32, torch.bfloat16, torch.float32) in events
+    assert ("gdn_gate", 32, torch.bfloat16, torch.bfloat16) in events
+    assert ("zc_norm", 256, torch.bfloat16, torch.float32) in events
+    assert ("rope_gate", 256, 64, torch.bfloat16) in events
+
+
+def test_triton_rmsnorm_partial_rope_and_gated_attn_match_eager_interpreted():
+    assert probe_findings(_INTERPRET_PROBE, _INTERPRET_MARKER) == []
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

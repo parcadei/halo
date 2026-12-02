@@ -24,15 +24,16 @@ from triton.compiler import ASTSource
 from halo.kernels import gated_delta_backward
 from halo.kernels.gated_delta_backward import (
     _HOPPER_BK,
+    _HOPPER_BM,
     _HOPPER_BT,
     _HOPPER_BV,
     _HOPPER_NUM_STAGES,
     _HOPPER_NUM_WARPS,
     TorchGatedBackwardBackend,
-    _can_use_hopper_triton,
     _dispatch_gated_backward,
     _gated_delta_layouts,
     _hopper_safe_chunk_bwd_dqkwg_kernel,
+    _supports_hopper_triton,
     _varlen_chunk_indices,
     chunk_bwd_dqkwg_hopper_triton,
     chunk_bwd_dqkwg_torch,
@@ -122,14 +123,16 @@ def _three_pass_tiled_reference(
     chunk_size: int = _HOPPER_BT,
     chunk_indices: torch.LongTensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
-    """Pure-PyTorch mirror of ``_hopper_safe_chunk_bwd_dqkwg_kernel``'s 3 sequential tile lifetimes (Pass A/B/C/D),
-    pre-exp2 exponent masking, K/V tiling (BK=32, BV=32), and K-block ``dg`` reduction."""
+    """Pure-PyTorch mirror of ``_hopper_safe_chunk_bwd_dqkwg_kernel``'s block-lower-triangular ``[BM, BM]`` (32x32)
+    decomposition (``L00``, ``L10``, ``L11``; skipping upper-right zero ``U01``), pre-exp2 exponent masking, K/V tiling
+    (BK=64, BV=32), and K-block ``dg`` reduction."""
     assert g is not None
     batch, length, heads, key_dim = k.shape
     value_heads, value_dim = v.shape[2], v.shape[3]
     group = value_heads // heads
     scale = float(key_dim**-0.5 if scale is None else scale)
-    bt, bk, bv = chunk_size, _HOPPER_BK, _HOPPER_BV
+    bt, bm, bk, bv = chunk_size, _HOPPER_BM, _HOPPER_BK, _HOPPER_BV
+    assert bt == 2 * bm
     nk = (key_dim + bk - 1) // bk
     nv = (value_dim + bv - 1) // bv
 
@@ -167,7 +170,8 @@ def _three_pass_tiled_reference(
     dw_flat = None if dw_buf is None else dw_buf.view(batch * length, value_heads, key_dim)
     dg_flat = dg_buf.view(nk, batch * length, value_heads)
 
-    o_t = torch.arange(bt, device=q.device)
+    o_t0 = torch.arange(0, bm, device=q.device)
+    o_t1 = torch.arange(bm, bt, device=q.device)
     for i_k in range(nk):
         k0, k1 = i_k * bk, min((i_k + 1) * bk, key_dim)
         k_len = k1 - k0
@@ -188,82 +192,159 @@ def _three_pass_tiled_reference(
                 if chunk_len == 0:
                     continue
                 i_h = i_hv // group
-                t_slice = slice(t_start, t_start + chunk_len)
-                m_t = o_t < chunk_len
+                len0 = min(bm, chunk_len)
+                len1 = max(chunk_len - bm, 0)
+                s0 = slice(t_start, t_start + len0)
+                s1 = slice(t_start + bm, t_start + bm + len1)
+                m_t0 = o_t0 < chunk_len
+                m_t1 = o_t1 < chunk_len
                 last_idx = chunk_len - 1
 
-                b_g = torch.zeros(bt, dtype=torch.float32, device=q.device)
-                b_g[:chunk_len] = g_flat[t_slice, i_hv].float()
+                b_g0 = torch.zeros(bm, dtype=torch.float32, device=q.device)
+                b_g1 = torch.zeros(bm, dtype=torch.float32, device=q.device)
+                b_g0[:len0] = g_flat[s0, i_hv].float()
+                if len1 > 0:
+                    b_g1[:len1] = g_flat[s1, i_hv].float()
                 b_g_last = g_flat[t_start + last_idx, i_hv].float()
 
-                # Pass A: b_ds and b_dq across V tiles.
-                b_ds = torch.zeros((bt, bt), dtype=torch.float32, device=q.device)
-                b_dq = torch.zeros((bt, k_len), dtype=torch.float32, device=q.device)
+                # Pass A1 (top half 0..BM-1): L00 lower-tri block + inter-chunk dq_0 (U01 == 0 skipped).
+                b_ds00 = torch.zeros((bm, bm), dtype=torch.float32, device=q.device)
+                b_dq0 = torch.zeros((bm, k_len), dtype=torch.float32, device=q.device)
                 for i_v in range(nv):
                     v0, v1 = i_v * bv, min((i_v + 1) * bv, value_dim)
-                    b_do = torch.zeros((bt, v1 - v0), dtype=do.dtype, device=q.device)
-                    b_v = torch.zeros((bt, v1 - v0), dtype=v.dtype, device=q.device)
-                    b_do[:chunk_len] = do_flat[t_slice, i_hv, v0:v1]
-                    b_v[:chunk_len] = v_flat[t_slice, i_hv, v0:v1]
-                    b_ds = b_ds + b_do.float() @ b_v.float().T
+                    b_do0 = torch.zeros((bm, v1 - v0), dtype=do.dtype, device=q.device)
+                    b_v0 = torch.zeros((bm, v1 - v0), dtype=v.dtype, device=q.device)
+                    b_do0[:len0] = do_flat[s0, i_hv, v0:v1]
+                    b_v0[:len0] = v_flat[s0, i_hv, v0:v1]
+                    b_ds00 = b_ds00 + b_do0.float() @ b_v0.float().T
                     st = states[state_chunk, i_hv]
                     b_ht = (st[v0:v1, k0:k1] if state_v_first else st[k0:k1, v0:v1].T).to(do.dtype)
-                    b_dq = b_dq + b_do.float() @ b_ht.float()
-                b_g_safe = torch.where(m_t, b_g, torch.zeros_like(b_g))
-                b_dq = torch.where(m_t[:, None], b_dq * (torch.exp2(b_g_safe)[:, None] * scale), 0.0)
+                    b_dq0 = b_dq0 + b_do0.float() @ b_ht.float()
+                b_dq0 = torch.where(
+                    m_t0[:, None], b_dq0 * (torch.exp2(torch.where(m_t0, b_g0, 0.0))[:, None] * scale), 0.0
+                )
+                m_00 = (o_t0[:, None] >= o_t0[None, :]) & m_t0[:, None] & m_t0[None, :]
+                b_ds00 = torch.where(
+                    m_00, b_ds00 * torch.exp2(torch.where(m_00, b_g0[:, None] - b_g0[None, :], 0.0)) * scale, 0.0
+                )
+                b_ds00_k = b_ds00.to(k.dtype)
+                b_k0 = torch.zeros((bm, k_len), dtype=k.dtype, device=q.device)
+                b_k0[:len0] = k_flat[s0, i_h, k0:k1]
+                b_dq0 = b_dq0 + b_ds00_k.float() @ b_k0.float()
+                dq_flat[s0, i_hv, k0:k1] = b_dq0[:len0].to(q.dtype)
 
-                # Pass B: pre-exp2 masked causal b_ds -> finish b_dq, b_dg, b_dk_intra.
-                m_s = (o_t[:, None] >= o_t[None, :]) & m_t[:, None] & m_t[None, :]
-                g_diff = torch.where(m_s, b_g[:, None] - b_g[None, :], 0.0)
-                b_ds = torch.where(m_s, b_ds * torch.exp2(g_diff) * scale, 0.0)
-                b_ds_k = b_ds.to(k.dtype)
+                b_q0 = torch.zeros((bm, k_len), dtype=q.dtype, device=q.device)
+                b_q0[:len0] = q_flat[s0, i_h, k0:k1]
+                b_dg0 = (b_dq0 * b_q0.float()).sum(dim=1)
+                b_dk0 = b_ds00_k.float().T @ b_q0.float()
 
-                b_k = torch.zeros((bt, k_len), dtype=k.dtype, device=q.device)
-                b_k[:chunk_len] = k_flat[t_slice, i_h, k0:k1]
-                b_dq = b_dq + b_ds_k.float() @ b_k.float()
-                dq_flat[t_slice, i_hv, k0:k1] = b_dq[:chunk_len].to(q.dtype)
+                # Pass A2 (bottom half BM..BT-1): L10 full + L11 lower-tri + dq_1 + dk_intra_{0,1}.
+                b_ds10 = torch.zeros((bm, bm), dtype=torch.float32, device=q.device)
+                b_ds11 = torch.zeros((bm, bm), dtype=torch.float32, device=q.device)
+                b_dq1 = torch.zeros((bm, k_len), dtype=torch.float32, device=q.device)
+                for i_v in range(nv):
+                    v0, v1 = i_v * bv, min((i_v + 1) * bv, value_dim)
+                    b_do1 = torch.zeros((bm, v1 - v0), dtype=do.dtype, device=q.device)
+                    b_v0 = torch.zeros((bm, v1 - v0), dtype=v.dtype, device=q.device)
+                    b_v1 = torch.zeros((bm, v1 - v0), dtype=v.dtype, device=q.device)
+                    b_v0[:len0] = v_flat[s0, i_hv, v0:v1]
+                    if len1 > 0:
+                        b_do1[:len1] = do_flat[s1, i_hv, v0:v1]
+                        b_v1[:len1] = v_flat[s1, i_hv, v0:v1]
+                    b_ds10 = b_ds10 + b_do1.float() @ b_v0.float().T
+                    b_ds11 = b_ds11 + b_do1.float() @ b_v1.float().T
+                    st = states[state_chunk, i_hv]
+                    b_ht = (st[v0:v1, k0:k1] if state_v_first else st[k0:k1, v0:v1].T).to(do.dtype)
+                    b_dq1 = b_dq1 + b_do1.float() @ b_ht.float()
+                b_dq1 = torch.where(
+                    m_t1[:, None], b_dq1 * (torch.exp2(torch.where(m_t1, b_g1, 0.0))[:, None] * scale), 0.0
+                )
+                m_10 = m_t1[:, None] & m_t0[None, :]
+                b_ds10 = torch.where(
+                    m_10, b_ds10 * torch.exp2(torch.where(m_10, b_g1[:, None] - b_g0[None, :], 0.0)) * scale, 0.0
+                )
+                b_ds10_k = b_ds10.to(k.dtype)
+                b_dq1 = b_dq1 + b_ds10_k.float() @ b_k0.float()
 
-                b_q = torch.zeros((bt, k_len), dtype=q.dtype, device=q.device)
-                b_q[:chunk_len] = q_flat[t_slice, i_h, k0:k1]
-                b_dg = (b_dq * b_q.float()).sum(dim=1)
-                b_dk_intra = b_ds_k.float().T @ b_q.float()
+                m_11 = (o_t1[:, None] >= o_t1[None, :]) & m_t1[:, None] & m_t1[None, :]
+                b_ds11 = torch.where(
+                    m_11, b_ds11 * torch.exp2(torch.where(m_11, b_g1[:, None] - b_g1[None, :], 0.0)) * scale, 0.0
+                )
+                b_ds11_k = b_ds11.to(k.dtype)
+                b_k1 = torch.zeros((bm, k_len), dtype=k.dtype, device=q.device)
+                if len1 > 0:
+                    b_k1[:len1] = k_flat[s1, i_h, k0:k1]
+                b_dq1 = b_dq1 + b_ds11_k.float() @ b_k1.float()
+                if len1 > 0:
+                    dq_flat[s1, i_hv, k0:k1] = b_dq1[:len1].to(q.dtype)
 
-                # Pass C: b_dk_inter and b_dg_last across V tiles.
-                b_dk_inter = torch.zeros((bt, k_len), dtype=torch.float32, device=q.device)
+                b_q1 = torch.zeros((bm, k_len), dtype=q.dtype, device=q.device)
+                if len1 > 0:
+                    b_q1[:len1] = q_flat[s1, i_h, k0:k1]
+                b_dg1 = (b_dq1 * b_q1.float()).sum(dim=1)
+                b_dk0 = b_dk0 + b_ds10_k.float().T @ b_q1.float()
+                b_dk1 = b_ds11_k.float().T @ b_q1.float()
+
+                # Pass C: inter-chunk key gradients and b_dg_last across V tiles.
+                b_dk_inter0 = torch.zeros((bm, k_len), dtype=torch.float32, device=q.device)
+                b_dk_inter1 = torch.zeros((bm, k_len), dtype=torch.float32, device=q.device)
                 b_dg_last_k = torch.zeros((k_len,), dtype=torch.float32, device=q.device)
                 for i_v in range(nv):
                     v0, v1 = i_v * bv, min((i_v + 1) * bv, value_dim)
-                    b_v = torch.zeros((bt, v1 - v0), dtype=v.dtype, device=q.device)
-                    b_v[:chunk_len] = v_flat[t_slice, i_hv, v0:v1]
+                    b_v0 = torch.zeros((bm, v1 - v0), dtype=v.dtype, device=q.device)
+                    b_v1 = torch.zeros((bm, v1 - v0), dtype=v.dtype, device=q.device)
+                    b_v0[:len0] = v_flat[s0, i_hv, v0:v1]
+                    if len1 > 0:
+                        b_v1[:len1] = v_flat[s1, i_hv, v0:v1]
                     st = states[state_chunk, i_hv]
                     dst = state_grads[state_chunk, i_hv]
                     b_ht = st[v0:v1, k0:k1] if state_v_first else st[k0:k1, v0:v1].T
                     b_dht = dst[v0:v1, k0:k1] if state_v_first else dst[k0:k1, v0:v1].T
-                    b_dk_inter = b_dk_inter + b_v.float() @ b_dht.to(v.dtype).float()
                     b_dg_last_k = b_dg_last_k + (b_ht.float() * b_dht.float()).sum(dim=0)
+                    b_dht_v = b_dht.to(v.dtype).float()
+                    b_dk_inter0 = b_dk_inter0 + b_v0.float() @ b_dht_v
+                    b_dk_inter1 = b_dk_inter1 + b_v1.float() @ b_dht_v
 
                 b_dg_last = b_dg_last_k.sum() * torch.exp2(b_g_last)
-                b_g_last_diff = torch.where(m_t, b_g_last - b_g, 0.0)
-                b_dk_inter = torch.where(m_t[:, None], b_dk_inter * torch.exp2(b_g_last_diff)[:, None], 0.0)
-                b_dg_last = b_dg_last + (b_dk_inter * b_k.float()).sum()
-                b_dk = b_dk_inter + b_dk_intra
-                dk_flat[t_slice, i_hv, k0:k1] = b_dk[:chunk_len].to(k.dtype)
+                b_dk_inter0 = torch.where(
+                    m_t0[:, None], b_dk_inter0 * torch.exp2(torch.where(m_t0, b_g_last - b_g0, 0.0))[:, None], 0.0
+                )
+                b_dk_inter1 = torch.where(
+                    m_t1[:, None], b_dk_inter1 * torch.exp2(torch.where(m_t1, b_g_last - b_g1, 0.0))[:, None], 0.0
+                )
+                b_dg_last = b_dg_last + (b_dk_inter0 * b_k0.float()).sum() + (b_dk_inter1 * b_k1.float()).sum()
+                b_dk0 = b_dk_inter0 + b_dk0
+                b_dk1 = b_dk_inter1 + b_dk1
+                dk_flat[s0, i_hv, k0:k1] = b_dk0[:len0].to(k.dtype)
+                if len1 > 0:
+                    dk_flat[s1, i_hv, k0:k1] = b_dk1[:len1].to(k.dtype)
 
-                b_dg = b_dg - (b_dk * b_k.float()).sum(dim=1)
-                b_dg[last_idx] = b_dg[last_idx] + b_dg_last
-                dg_flat[i_k, t_slice, i_hv] = b_dg[:chunk_len]
+                b_dg0 = b_dg0 - (b_dk0 * b_k0.float()).sum(dim=1)
+                b_dg1 = b_dg1 - (b_dk1 * b_k1.float()).sum(dim=1)
+                b_dg0 = torch.where(o_t0 == last_idx, b_dg0 + b_dg_last, b_dg0)
+                b_dg1 = torch.where(o_t1 == last_idx, b_dg1 + b_dg_last, b_dg1)
+                dg_flat[i_k, s0, i_hv] = b_dg0[:len0]
+                if len1 > 0:
+                    dg_flat[i_k, s1, i_hv] = b_dg1[:len1]
 
-                # Pass D: optional b_dw.
+                # Pass D: optional b_dw_{0,1}.
                 if use_dw:
-                    b_dw = torch.zeros((bt, k_len), dtype=torch.float32, device=q.device)
+                    b_dw0 = torch.zeros((bm, k_len), dtype=torch.float32, device=q.device)
+                    b_dw1 = torch.zeros((bm, k_len), dtype=torch.float32, device=q.device)
                     for i_v in range(nv):
                         v0, v1 = i_v * bv, min((i_v + 1) * bv, value_dim)
-                        b_dv = torch.zeros((bt, v1 - v0), dtype=v.dtype, device=q.device)
-                        b_dv[:chunk_len] = dv_flat[t_slice, i_hv, v0:v1].to(v.dtype)
+                        b_dv0 = torch.zeros((bm, v1 - v0), dtype=v.dtype, device=q.device)
+                        b_dv1 = torch.zeros((bm, v1 - v0), dtype=v.dtype, device=q.device)
+                        b_dv0[:len0] = dv_flat[s0, i_hv, v0:v1].to(v.dtype)
+                        if len1 > 0:
+                            b_dv1[:len1] = dv_flat[s1, i_hv, v0:v1].to(v.dtype)
                         st = states[state_chunk, i_hv]
                         b_ht = (st[v0:v1, k0:k1] if state_v_first else st[k0:k1, v0:v1].T).to(v.dtype)
-                        b_dw = b_dw - b_dv.float() @ b_ht.float()
-                    dw_flat[t_slice, i_hv, k0:k1] = b_dw[:chunk_len].to(w.dtype)
+                        b_dw0 = b_dw0 - b_dv0.float() @ b_ht.float()
+                        b_dw1 = b_dw1 - b_dv1.float() @ b_ht.float()
+                    dw_flat[s0, i_hv, k0:k1] = b_dw0[:len0].to(w.dtype)
+                    if len1 > 0:
+                        dw_flat[s1, i_hv, k0:k1] = b_dw1[:len1].to(w.dtype)
 
     if group == 1:
         dq, dk = dq_buf, dk_buf
@@ -421,9 +502,9 @@ def test_varlen_chunk_indices_always_passes_output_size_for_zero_sync(monkeypatc
     assert _varlen_chunk_indices(torch.tensor([0], dtype=torch.long), 64, total_chunks=0).shape == (0, 2)
 
 
-def test_kernel_source_uses_explicit_pointers_ieee_precision_and_two_warps():
+def test_kernel_source_uses_explicit_pointers_ieee_precision_and_block_tril_32x32():
     """Static pin on Hopper safety invariants: zero ``make_block_ptr``, ``input_precision='ieee'`` on every
-    ``tl.dot``, and ``num_warps=2, num_stages=1``."""
+    ``tl.dot``, and block-lower-triangular ``BM=32 (< 64), BK=64, BV=32, num_warps=4, num_stages=1``."""
     source = inspect.getsource(_hopper_safe_chunk_bwd_dqkwg_kernel.fn)
     tree = ast.parse(source)
     block_ptr_refs = [
@@ -438,11 +519,12 @@ def test_kernel_source_uses_explicit_pointers_ieee_precision_and_two_warps():
         for node in ast.walk(tree)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "dot"
     ]
-    assert len(dot_calls) >= 6, f"expected >= 6 tl.dot calls, found {len(dot_calls)}"
+    assert len(dot_calls) >= 10, f"expected >= 10 tl.dot calls, found {len(dot_calls)}"
     for call in dot_calls:
         prec = next((kw.value for kw in call.keywords if kw.arg == "input_precision"), None)
         assert isinstance(prec, ast.Constant) and prec.value == "ieee", "every tl.dot must pin input_precision='ieee'"
-    assert _HOPPER_NUM_WARPS == 2 and _HOPPER_NUM_STAGES == 1
+    assert (_HOPPER_BT, _HOPPER_BM, _HOPPER_BK, _HOPPER_BV) == (64, 32, 64, 32)
+    assert _HOPPER_NUM_WARPS == 4 and _HOPPER_NUM_STAGES == 1
 
 
 def test_dispatch_routes_cuda_64_token_calls_to_hopper_triton_and_falls_back_otherwise(monkeypatch):
@@ -464,7 +546,7 @@ def test_dispatch_routes_cuda_64_token_calls_to_hopper_triton_and_falls_back_oth
 
     # CUDA + chunk_size=64 + bf16 routes to Hopper Triton.
     cuda_call = {**call, "q": call["q"].as_subclass(_FakeCudaTensor)}
-    assert _can_use_hopper_triton(
+    assert _supports_hopper_triton(
         cuda_call["q"],
         cuda_call["k"],
         cuda_call["v"],
@@ -577,8 +659,8 @@ def test_warmup_scans_model_layouts_and_warms_both_dense_and_varlen(monkeypatch)
 @pytest.mark.parametrize("use_dw", [False, True], ids=["no_dw", "with_dw"])
 @pytest.mark.parametrize("dtype", ["bf16", "fp32"])
 def test_sm90_compiled_ptx_has_zero_wgmma_and_zero_local_spills(is_varlen, use_dw, dtype):
-    """On SM90, ``num_warps=2, num_stages=1`` with 3 sequential tile lifetimes must emit zero ``wgmma.`` instructions
-    and zero ``st.local`` / ``ld.local`` register spills."""
+    """On SM90, block-lower-triangular ``BM=32 (< 64), BK=64, BV=32, num_warps=4, num_stages=1`` must emit zero
+    ``wgmma.`` instructions and zero ``st.local`` / ``ld.local`` or ``ptxas -v`` register spills."""
     ptr_ty = f"*{dtype}"
     idx_ty = "*i64" if is_varlen else ptr_ty
     signature = {
@@ -605,6 +687,7 @@ def test_sm90_compiled_ptx_has_zero_wgmma_and_zero_local_spills(is_varlen, use_d
         "K": "constexpr",
         "V": "constexpr",
         "BT": "constexpr",
+        "BM": "constexpr",
         "BK": "constexpr",
         "BV": "constexpr",
         "USE_DW": "constexpr",
@@ -618,6 +701,7 @@ def test_sm90_compiled_ptx_has_zero_wgmma_and_zero_local_spills(is_varlen, use_d
             "K": 128,
             "V": 128,
             "BT": _HOPPER_BT,
+            "BM": _HOPPER_BM,
             "BK": _HOPPER_BK,
             "BV": _HOPPER_BV,
             "USE_DW": use_dw,

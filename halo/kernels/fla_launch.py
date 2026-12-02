@@ -91,6 +91,11 @@ def _warm_l2norm_width(dim: int, device: torch.device) -> None:
         fla_l2norm.l2norm_bwd(y, rstd, x)
 
 
+def warm_fla_l2norm_layout(dim: int, device: torch.device) -> None:
+    """Compile and tune FLA's q/k L2 norm (forward and backward) for one feature width on ``device``."""
+    _warm_l2norm_width(dim, device)
+
+
 def warm_fla_l2norm(model: nn.Module) -> None:
     """Compile and tune the q/k L2 norm, forward and backward, at each key width and device of ``model``'s
     gated-delta-rule layers (the modules holding ``head_k_dim``), so no step does. Rank-local; a no-op without

@@ -14,6 +14,7 @@ from halo.model_loading.buffer_repair import apply_buffer_repairs
 from halo.model_loading.external_tables import attach_external_tables
 from halo.model_loading.lazy_safetensors.conversion import dequantizes_loop_experts
 from halo.models.attention.layout import has_gated_delta_net_layers
+from halo.models.families.qwen3_5 import rebind_qwen3_5_and_qwen3_norms, warm_qwen3_5_kernels
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, embedding_module
 from halo.models.kernel_warmups import register_kernel_warmup, warm_registered_kernels
@@ -126,6 +127,8 @@ def finalize_loaded_model(
     apply_fla_launch_options()
     _warn_on_torch_gated_backward(model)
     attach_external_tables(model, weights_dir, checkpoint_name)
+    rebind_qwen3_5_and_qwen3_norms(model)
     register_kernel_warmup(warm_hopper_gated_backward)
+    register_kernel_warmup(warm_qwen3_5_kernels)
     warm_registered_kernels(model)
     warm_fla_l2norm(model)

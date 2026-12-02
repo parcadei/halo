@@ -43,10 +43,16 @@ from halo.models.attention.selection import (
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.muse_spark import apply_muse_spark_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
+from halo.models.families.qwen3_5 import apply_qwen3_5_patches, apply_qwen3_patches
 from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
 from halo.models.families.zaya import apply_zaya_patches
 from halo.models.hyper_connections import apply_hyper_connection_patches
-from halo.models.introspection.config_access import drop_toolkit_stamps, model_type_matches, narrow_to_text_config
+from halo.models.introspection.config_access import (
+    config_model_types,
+    drop_toolkit_stamps,
+    model_type_matches,
+    narrow_to_text_config,
+)
 from halo.models.introspection.model_classes import auto_map_references, mapped_model_class
 from halo.models.moe.family_specs import find_moe_family_spec
 from halo.runtime.ranks import is_global_main_process
@@ -201,6 +207,12 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # no engine clamps, and Radio's layer scale trains a value no engine reads.
     if model_type_matches(model_config, "nemotron_h"):
         apply_nemotron_h_patches()
+    # Compacted FLCE on MoE heads, fused GDN gate/beta/memo, single-pass partial RoPE, and fused strided gated attn.
+    if model_type_matches(model_config, "qwen3_5"):
+        apply_qwen3_5_patches()
+    # Compacted FLCE on Qwen3ForCausalLM and zero-cast bf16 fused LoRA linear projections.
+    if "qwen3" in config_model_types(model_config):
+        apply_qwen3_patches()
     # Else the 95 GiB n-gram table is a trainable parameter every wrap, cast, optimizer and save would carry, every
     # sparse layer reads a [T, T] mask, and packed documents leak through the per-layer embedding.
     if model_type_matches(model_config, "qwen4_exp"):
