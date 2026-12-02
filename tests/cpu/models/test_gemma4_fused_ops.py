@@ -158,6 +158,7 @@ def test_sdpa_flex_sliding_global_dispatch_within_and_past_budget():
         return real_tiled(*args, **kwargs)
 
     with (
+        patch.object(cwa_mod, "_uses_split_d512_flash", return_value=False),
         patch.object(sdpa_flex_sliding, "_matmul_global_attention", spy_matmul),
         patch.object(sdpa_flex_sliding, "causal_wide_attention", spy_tiled),
     ):
@@ -188,6 +189,7 @@ def test_sdpa_flex_sliding_routes_short_sliding_to_fa2_and_long_to_flex():
     v_short = torch.randn(1, 2, window, 64, dtype=torch.bfloat16).as_subclass(CudaLike)
     assert not sdpa_flex_sliding._flex_serves(module, q_short, k_short, v_short, None, window, 1.0)
     with (
+        patch.object(sdpa_flex_sliding, "_fa3_sliding_serves", return_value=False),
         patch.object(sdpa_flex_sliding, "_flash_attn_func", fake_fa2),
         patch.object(sdpa_flex_sliding, "supports_flash_attention", return_value=True),
         patch.object(torch.backends.cuda, "flash_sdp_enabled", return_value=False),
@@ -206,6 +208,7 @@ def test_sdpa_flex_sliding_routes_short_sliding_to_fa2_and_long_to_flex():
         return torch.zeros((qq.shape[0], qq.shape[2], qq.shape[1], vv.shape[3]), dtype=vv.dtype), None
 
     with (
+        patch.object(sdpa_flex_sliding, "_fa3_sliding_serves", return_value=False),
         patch.object(sdpa_flex_sliding, "_flash_attn_func", fake_fa2),
         patch.object(sdpa_flex_sliding, "supports_flash_attention", return_value=True),
         patch.object(torch.backends.cuda, "flash_sdp_enabled", return_value=False),
