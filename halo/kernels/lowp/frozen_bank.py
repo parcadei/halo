@@ -32,6 +32,11 @@ _DEQUANT_EXPERT_CHUNK = 4
 
 # (format, K) of the CUDA banks already reported on the eager path.
 _eager_cuda_banks_warned: set[tuple[QuantFormat, int]] = set()
+# Per-CUDA-device total memory in bytes, cached once to avoid repeated device property queries.
+_total_mem_by_device: dict[int, int] = {}
+# Minimum VRAM reserve kept free before caching a recompute weight for its immediate backward.
+_RECOMPUTE_CACHE_MIN_HEADROOM_BYTES = 8 << 30
+_RECOMPUTE_CACHE_HEADROOM_FRACTION = 0.12
 
 
 @dataclass(frozen=True)
@@ -160,22 +165,63 @@ def build_frozen_banks(
     return banks
 
 
+def _device_total_memory(device: torch.device) -> int:
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    total = _total_mem_by_device.get(index)
+    if total is None:
+        total = int(torch.cuda.get_device_properties(index).total_memory)
+        _total_mem_by_device[index] = total
+    return total
+
+
+def _has_recompute_cache_headroom(device: torch.device, weight_nbytes: int) -> bool:
+    """Host-only allocator check (no CUDA sync) guarding the recompute-to-backward weight cache."""
+    total_mem = _device_total_memory(device)
+    headroom = max(_RECOMPUTE_CACHE_MIN_HEADROOM_BYTES, int(total_mem * _RECOMPUTE_CACHE_HEADROOM_FRACTION))
+    used = max(torch.cuda.memory_reserved(device), torch.cuda.memory_allocated(device) + weight_nbytes)
+    return used + headroom < total_mem
+
+
 class _FrozenBankGroupedMM(Function):
     @staticmethod
-    def forward(ctx, mat_a: torch.Tensor, offs: torch.Tensor | None, bank: FrozenExpertBank) -> torch.Tensor:
+    def forward(
+        ctx,
+        mat_a: torch.Tensor,
+        offs: torch.Tensor | None,
+        bank: FrozenExpertBank,
+        in_recompute: bool,
+    ) -> torch.Tensor:
         offs = None if offs is None else offs.to(torch.int32)
         ctx.bank = bank
-        ctx.save_for_backward(offs)
-        return F.grouped_mm(mat_a, bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2), offs=offs)
+        weight = bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2)
+        # 0-byte tag carries identical metadata across forward and recompute (avoiding non-reentrant CheckpointError)
+        # while attaching the recomputed weight so both reentrant and non-reentrant backward reuse and auto-free it.
+        recompute_tag = mat_a.new_empty(0, dtype=torch.uint8)
+        if in_recompute and _has_recompute_cache_headroom(mat_a.device, weight.nbytes):
+            recompute_tag._recompute_weight = weight
+        ctx.save_for_backward(offs, recompute_tag)
+        return F.grouped_mm(mat_a, weight, offs=offs)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        (offs,) = ctx.saved_tensors
-        weight = ctx.bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
-        grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs, needs_a=ctx.needs_input_grad[0], needs_b=False)
-        return grad_a, None, None
+        offs, recompute_tag = ctx.saved_tensors
+        cached_weight = getattr(recompute_tag, "_recompute_weight", None)
+        if cached_weight is not None:
+            recompute_tag._recompute_weight = None
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None
+        if cached_weight is not None and cached_weight.dtype == grad_output.dtype:
+            weight = cached_weight
+        else:
+            weight = ctx.bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
+        grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs, needs_a=True, needs_b=False)
+        return grad_a, None, None, None
 
 
 def frozen_bank_grouped_mm(mat_a: torch.Tensor, bank: FrozenExpertBank, *, offs: torch.Tensor | None) -> torch.Tensor:
     """``[total_tokens, K]`` activations stacked by expert times the bank's ``[E, K, N]`` weights."""
-    return _FrozenBankGroupedMM.apply(mat_a, offs, bank)
+    # Checked outside ``Function.forward`` because autograd disables grad mode inside ``forward``.
+    in_recompute = (
+        torch.is_grad_enabled() and mat_a.requires_grad and mat_a.is_cuda and torch._C._current_graph_task_id() != -1
+    )
+    return _FrozenBankGroupedMM.apply(mat_a, offs, bank, in_recompute)

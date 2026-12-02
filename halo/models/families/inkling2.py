@@ -1,10 +1,12 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
-gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
-stop at the start of each packed document, and the block and message attention residuals as plain matmuls."""
+gates at the run dtype, compact relative logits, document-isolated short convolutions, fused Triton block/message
+attention residuals, strided softcapped SwiGLU, and a big-chunk softcapped LM head."""
 
 from __future__ import annotations
 
+import dataclasses
 import functools
+import inspect
 import math
 
 import torch
@@ -12,10 +14,32 @@ import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
+from transformers.modeling_outputs import CausalLMOutputWithPast
 
+from halo.kernels.inkling2_residual import (
+    FUSED_RESIDUAL_DTYPES,
+    MAX_FUSED_RESIDUAL_BLOCKS,
+    inkling2_attention_residual,
+    supports_inkling2_residual,
+    warm_inkling2_residual_kernels,
+)
+from halo.kernels.inkling2_swiglu import (
+    FUSED_SWIGLU_DTYPES,
+    inkling2_softcapped_swiglu,
+    supports_inkling2_swiglu,
+    warm_inkling2_swiglu_kernels,
+)
+from halo.kernels.softcap_cross_entropy import (
+    FUSED_CE_DTYPES,
+    aligned_vocab_stride,
+    softcap_linear_cross_entropy,
+    supports_softcap_cross_entropy,
+    warm_softcap_ce_kernels,
+)
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
@@ -45,15 +69,39 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
     return logits, weights * self.routed_scaling_factor, indices
 
 
+def _can_use_fused_attention_residual(
+    module: nn.Module,
+    block_states: torch.Tensor,
+    partial_block_states: torch.Tensor,
+    queries: torch.Tensor,
+) -> bool:
+    return (
+        supports_inkling2_residual()
+        and block_states.is_cuda
+        and partial_block_states.is_cuda
+        and queries.device == block_states.device
+        and block_states.dtype in FUSED_RESIDUAL_DTYPES
+        and partial_block_states.dtype in FUSED_RESIDUAL_DTYPES
+        and queries.dtype in FUSED_RESIDUAL_DTYPES
+        and block_states.shape[-2] + 1 <= MAX_FUSED_RESIDUAL_BLOCKS
+        and queries.shape[0] <= MAX_FUSED_RESIDUAL_BLOCKS
+        and getattr(module.norm, "weight", None) is None
+        and hasattr(module.norm, "eps")
+    )
+
+
 def _block_attention_residual_forward(self, block_states, partial_block_states):
-    """Each position's queries attend over its block states, as two matmuls and a softmax over the blocks. Under SDPA the
-    memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
-    at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
-    matmuls."""
+    """Each position's queries attend over its block states: fused Triton kernel on CUDA bf16/fp16/fp32 (zero
+    materialized ``[B, S, K+1, H]`` fp32 stack), else exact eager matmuls on CPU or fp64."""
+    hidden_size = partial_block_states.shape[-1]
+    queries = self.query.view(-1, hidden_size)
+    if _can_use_fused_attention_residual(self, block_states, partial_block_states, queries):
+        return inkling2_attention_residual(block_states, partial_block_states, queries, float(self.norm.eps)).unbind(
+            -2
+        )
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
-    hidden_size = stacked_states.shape[-1]
-    queries = self.query.float().view(-1, hidden_size)
+    queries = queries.float()
     # [..., blocks, queries], normalized over the blocks
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
     return (weights.transpose(-1, -2) @ stacked_states).unbind(-2)
@@ -79,15 +127,192 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
 
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
-    pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
-    which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
+    pass's block states, fused on CUDA bf16/fp16/fp32 and eager on CPU or fp64."""
+    queries = self.query[loop_layer_idx]
+    if _can_use_fused_attention_residual(self, block_states, partial_block_states, queries):
+        return inkling2_attention_residual(block_states, partial_block_states, queries, float(self.norm.eps))
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
-    queries = self.query[loop_layer_idx].float()
+    queries = queries.float()
     # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
     return weights.transpose(-1, -2) @ stacked_states
+
+
+def _softcapped_swiglu_forward(upstream):
+    """Zero-copy strided Triton softcapped SwiGLU on CUDA bf16/fp16/fp32; eager fallback on CPU or fp64."""
+
+    @functools.wraps(upstream)
+    def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        gate_mod = getattr(self, "gate_softcap", None)
+        up_mod = getattr(self, "up_softcap", None)
+        gate_cap = getattr(gate_mod, "softcap", None)
+        up_cap = getattr(up_mod, "softcap", None)
+        if (
+            supports_inkling2_swiglu()
+            and gate_cap is not None
+            and up_cap is not None
+            and gate_cap > 0
+            and up_cap > 0
+            and not getattr(gate_mod, "_forward_pre_hooks", None)
+            and not getattr(gate_mod, "_forward_hooks", None)
+            and not getattr(up_mod, "_forward_pre_hooks", None)
+            and not getattr(up_mod, "_forward_hooks", None)
+            and gate.is_cuda
+            and up.is_cuda
+            and gate.device == up.device
+            and gate.dtype == up.dtype
+            and gate.dtype in FUSED_SWIGLU_DTYPES
+            and gate.shape == up.shape
+        ):
+            return inkling2_softcapped_swiglu(gate, up, float(gate_cap), float(up_cap))
+        return upstream(self, gate, up)
+
+    return forward
+
+
+_HEAD_ONLY_KWARGS = frozenset(
+    {
+        "labels",
+        "shift_labels",
+        "logits_to_keep",
+        "num_items_in_batch",
+        "skip_logits",
+        "return_token_accuracy",
+        "use_token_scaling",
+    }
+)
+_OUTPUT_PASSTHROUGH_FIELDS = (
+    "cache",
+    "past_key_values",
+    "hidden_states",
+    "attentions",
+    "image_hidden_states",
+    "router_logits",
+)
+
+
+def _can_use_fused_lm_head_pre(
+    model: nn.Module,
+    labels: torch.Tensor | None,
+    logits_to_keep: object,
+    return_dict: bool | None,
+    kwargs: dict,
+) -> float | None:
+    """Return positive ``final_logit_softcapping`` when this call may take the fused LM head, else ``None``."""
+    if not supports_softcap_cross_entropy():
+        return None
+    if labels is None or not model.training or not torch.is_grad_enabled():
+        return None
+    if not (isinstance(logits_to_keep, int) and not isinstance(logits_to_keep, bool) and logits_to_keep == 0):
+        return None
+    effective_return_dict = getattr(model.config, "return_dict", True) if return_dict is None else return_dict
+    if effective_return_dict is False:
+        return None
+    if not kwargs.get("skip_logits", True):
+        return None
+    if kwargs.get("shift_labels") is not None or kwargs.get("use_token_scaling", False):
+        return None
+    text_cfg = getattr(model.config, "text_config", model.config)
+    wants_router_logits = kwargs.get("output_router_logits")
+    if wants_router_logits is None:
+        wants_router_logits = getattr(text_cfg, "output_router_logits", False)
+    if wants_router_logits:
+        return None
+    softcap = getattr(text_cfg, "final_logit_softcapping", None)
+    if softcap is None or softcap <= 0:
+        return None
+    lm_head = getattr(model, "lm_head", None)
+    if (
+        type(lm_head) is not nn.Linear
+        or "forward" in lm_head.__dict__
+        or hasattr(lm_head.weight, "to_local")
+        or lm_head.bias is not None
+        or lm_head._forward_pre_hooks
+        or lm_head._forward_hooks
+        or not lm_head.weight.is_cuda
+        or lm_head.weight.dtype not in FUSED_CE_DTYPES
+    ):
+        return None
+    return float(softcap)
+
+
+def _conditional_generation_forward(upstream, output_cls):
+    """Big-chunk softcapped LM head during CUDA training with labels; delegates every other call to ``upstream``."""
+    signature = inspect.signature(upstream)
+    param_names = tuple(name for name in signature.parameters if name != "self")
+    output_fields = {field.name for field in dataclasses.fields(output_cls)}
+
+    @functools.wraps(upstream)
+    def forward(self, *args, **kwargs):
+        if args:
+            call_kwargs = dict(zip(param_names, args, strict=False))
+            call_kwargs.update(kwargs)
+        else:
+            call_kwargs = kwargs
+
+        labels = call_kwargs.get("labels")
+        logits_to_keep = call_kwargs.get("logits_to_keep", 0)
+        return_dict = call_kwargs.get("return_dict")
+        softcap = _can_use_fused_lm_head_pre(self, labels, logits_to_keep, return_dict, call_kwargs)
+        if softcap is None:
+            return upstream(self, *args, **kwargs)
+
+        model_kwargs = {k: v for k, v in call_kwargs.items() if k not in _HEAD_ONLY_KWARGS}
+        model_kwargs["return_dict"] = True
+        outputs = self.model(**model_kwargs)
+        hidden_states = outputs.last_hidden_state
+
+        text_cfg = getattr(self.config, "text_config", self.config)
+        unpadded = getattr(text_cfg, "unpadded_vocab_size", None)
+        if (
+            not hidden_states.is_cuda
+            or hidden_states.dtype not in FUSED_CE_DTYPES
+            or hidden_states.ndim != 3
+            or labels.shape != hidden_states.shape[:2]
+        ):
+            logits = self.lm_head(hidden_states)
+            if unpadded is not None and unpadded < logits.shape[-1]:
+                logits = logits[..., :unpadded]
+            logits = torch.tanh(logits.float() / softcap) * softcap
+            loss = self.loss_function(
+                logits=logits,
+                labels=labels,
+                vocab_size=logits.shape[-1],
+                num_items_in_batch=call_kwargs.get("num_items_in_batch"),
+            )
+            out_kwargs = {"loss": loss, "logits": logits}
+            for field_name in _OUTPUT_PASSTHROUGH_FIELDS:
+                if field_name in output_fields:
+                    out_kwargs[field_name] = getattr(outputs, field_name, None)
+            return output_cls(**out_kwargs)
+
+        weight = self.lm_head.weight
+        logical_vocab = weight.shape[0]
+        if unpadded is not None and unpadded < weight.shape[0]:
+            logical_vocab = int(unpadded)
+            gemm_rows = min(aligned_vocab_stride(logical_vocab), weight.shape[0])
+            weight = weight[:gemm_rows]
+
+        loss, token_accuracy = softcap_linear_cross_entropy(
+            hidden_states,
+            weight,
+            labels,
+            softcap,
+            vocab_size=logical_vocab,
+            num_items_in_batch=call_kwargs.get("num_items_in_batch"),
+        )
+        out_kwargs = {"loss": loss, "logits": None}
+        for field_name in _OUTPUT_PASSTHROUGH_FIELDS:
+            if field_name in output_fields:
+                out_kwargs[field_name] = getattr(outputs, field_name, None)
+        out = output_cls(**out_kwargs)
+        # Bypass ModelOutput.__setattr__ so to_tuple() stays unpolluted while getattr(..., "token_accuracy") works.
+        object.__setattr__(out, "token_accuracy", token_accuracy)
+        return out
+
+    return forward
 
 
 def _relative_distance_forward(upstream):
@@ -275,6 +500,99 @@ def _dynamic_short_convolution_forward(upstream):
 
 
 _CONVOLUTION_PARAMETERS = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
+_RESIDUAL_CLASSES = (
+    inkling2_modeling.Inkling2BlockAttentionResidual,
+    inkling2_loop_modeling.Inkling2LoopBlockAttentionResidual,
+    inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual,
+)
+_SWIGLU_CLASSES = (
+    inkling2_modeling.Inkling2SoftcappedSwiGLU,
+    inkling2_loop_modeling.Inkling2LoopSoftcappedSwiGLU,
+)
+_CONDITIONAL_GEN_CLASSES = (
+    inkling2_modeling.Inkling2ForConditionalGeneration,
+    inkling2_loop_modeling.Inkling2LoopForConditionalGeneration,
+)
+
+
+def warm_inkling2_kernels(model: nn.Module) -> None:
+    """Compile this rank's Inkling 2 Triton kernels (attention residuals, softcapped SwiGLU, softcapped LM head) on
+    tiny synthetic CUDA inputs so no kernel compiles mid-step. Rank-local, zero collectives."""
+    if not torch.cuda.is_available():
+        return
+    default_device = torch.device("cuda", torch.cuda.current_device())
+    residual_groups: dict[tuple[torch.device, torch.dtype, int, float], set[int]] = {}
+    head_specs: set[tuple[torch.device, torch.dtype, int, float]] = set()
+    run_dtype_by_device: dict[torch.device, torch.dtype] = {}
+    has_swiglu = False
+    max_blocks = 8
+
+    text_cfg = getattr(getattr(model, "config", None), "text_config", getattr(model, "config", None))
+    num_layers = getattr(text_cfg, "num_hidden_layers", None)
+    layers_per_block = getattr(text_cfg, "n_layers_per_attn_res_block", None)
+    if isinstance(num_layers, int) and isinstance(layers_per_block, int) and layers_per_block > 0:
+        max_blocks = max(1, (num_layers + layers_per_block - 1) // layers_per_block)
+
+    for module in model.modules():
+        if isinstance(module, _RESIDUAL_CLASSES):
+            device = module.query.device if module.query.is_cuda else default_device
+            hidden = module.query.shape[-1]
+            if isinstance(module, inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual):
+                q_count = module.query.shape[1]
+            else:
+                q_count = module.query.numel() // hidden
+            key = (device, module.query.dtype, hidden, float(module.norm.eps))
+            residual_groups.setdefault(key, set()).add(q_count)
+        elif isinstance(module, _SWIGLU_CLASSES):
+            has_swiglu = True
+        elif isinstance(module, _CONDITIONAL_GEN_CLASSES):
+            lm_head = getattr(module, "lm_head", None)
+            mod_text_cfg = getattr(module.config, "text_config", module.config)
+            softcap = getattr(mod_text_cfg, "final_logit_softcapping", None)
+            if type(lm_head) is nn.Linear and lm_head.bias is None and softcap is not None and softcap > 0:
+                device = lm_head.weight.device if lm_head.weight.is_cuda else default_device
+                unpadded = getattr(mod_text_cfg, "unpadded_vocab_size", None)
+                vocab = min(lm_head.out_features, unpadded) if unpadded is not None else lm_head.out_features
+                head_specs.add((device, lm_head.weight.dtype, vocab, float(softcap)))
+        elif isinstance(module, nn.Linear) and module.weight.dtype in FUSED_RESIDUAL_DTYPES:
+            device = module.weight.device if module.weight.is_cuda else default_device
+            if device not in run_dtype_by_device or module.weight.dtype in (torch.bfloat16, torch.float16):
+                run_dtype_by_device[device] = module.weight.dtype
+
+    for (device, q_dtype, hidden, eps), q_counts in sorted(residual_groups.items(), key=str):
+        if q_dtype not in FUSED_RESIDUAL_DTYPES:
+            continue
+        run_dtype = run_dtype_by_device.get(device, q_dtype)
+        bs_dtypes = (run_dtype, torch.float32) if run_dtype != torch.float32 else (torch.float32, torch.bfloat16)
+        partial_dtypes = (torch.float32, run_dtype) if run_dtype != torch.float32 else (torch.float32, torch.bfloat16)
+        for bs_dtype in bs_dtypes:
+            for partial_dtype in partial_dtypes:
+                # Warm both LoRA (frozen query) and full-SFT (trainable query) backward specializations.
+                for needs_dq in (False, True):
+                    warm_inkling2_residual_kernels(
+                        device,
+                        bs_dtype,
+                        partial_dtype,
+                        q_dtype,
+                        hidden,
+                        eps,
+                        max_blocks=max_blocks,
+                        query_counts=tuple(sorted(q_counts)),
+                        needs_query_grad=needs_dq,
+                    )
+
+    if has_swiglu:
+        for device, run_dtype in sorted(run_dtype_by_device.items(), key=str):
+            warm_dtypes = {run_dtype, torch.bfloat16}
+            for dtype in sorted(warm_dtypes, key=str):
+                warm_inkling2_swiglu_kernels(device, dtype)
+
+    for device, weight_dtype, vocab, softcap in sorted(head_specs, key=str):
+        warm_dtypes = {weight_dtype, torch.bfloat16}
+        if device in run_dtype_by_device:
+            warm_dtypes.add(run_dtype_by_device[device])
+        for dtype in sorted(warm_dtypes, key=str):
+            warm_softcap_ce_kernels(device, dtype, vocab, softcap)
 
 
 def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> None:
@@ -291,6 +609,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "relative_position_bias": cls("RelativePositionBias").forward,
         "short_convolution": cls("ShortConvolution").forward,
         "dynamic_short_convolution": cls("DynamicShortConvolution").forward,
+        "softcapped_swiglu": cls("SoftcappedSwiGLU").forward,
+        "conditional_generation": cls("ForConditionalGeneration").forward,
     }
     verify_upstream_parameters(router.forward, ("self", "hidden_states"), "_router_forward")
     verify_upstream_parameters(
@@ -310,6 +630,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         ("self", "block_states", "partial_block_states"),
         "_block_attention_residual_forward",
     )
+    verify_upstream_parameters(upstream["softcapped_swiglu"], ("self", "gate", "up"), "_softcapped_swiglu_forward")
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
@@ -319,6 +640,12 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(cls("ShortConvolution"), _short_convolution_forward(upstream["short_convolution"]))
     patch_layer_forward(
         cls("DynamicShortConvolution"), _dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
+    )
+    patch_layer_forward(cls("SoftcappedSwiGLU"), _softcapped_swiglu_forward(upstream["softcapped_swiglu"]))
+    output_cls = getattr(modeling, f"{prefix}CausalLMOutputWithPast", CausalLMOutputWithPast)
+    patch_layer_forward(
+        cls("ForConditionalGeneration"),
+        _conditional_generation_forward(upstream["conditional_generation"], output_cls),
     )
     for name in decoder_layers:
         layer = cls(name)
@@ -349,3 +676,4 @@ def apply_inkling2_patches() -> None:
     # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
         setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)
+    register_kernel_warmup(warm_inkling2_kernels)
