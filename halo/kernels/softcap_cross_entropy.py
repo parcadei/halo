@@ -1,6 +1,6 @@
-"""Big-chunk fused linear cross-entropy with optional logit scaling and tanh softcapping. Computes loss and token
-accuracy on device with zero host syncs, skips weight-gradient buffers on frozen heads, and falls back to the same
-chunked math on CPU or when Triton is unavailable."""
+"""Big-chunk fused linear cross-entropy with optional logit scaling, tanh softcapping, and valid-row compaction.
+Skips weight-gradient buffers on frozen heads, avoids fp32 accumulator zero-fills and single-chunk casts, and falls
+back to the same chunked math on CPU or when Triton is unavailable."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
-from halo.kernels.fp32_matmul import mm_fp32
+from halo.kernels.fp32_matmul import GEMM_ALIGNMENT, gemm_dtype, mm_fp32
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 try:
@@ -23,10 +23,12 @@ except ImportError:  # pragma: no cover - CPU-only hosts without Triton
     tl = None
     tl_tanh = None
 
-# 2 GiB target budget for the chunk logits plane. On frozen heads (LoRA, tight EP headroom), 6 B/slot selects C=1024
-# at V=202k-262k (385 MiB). On trainable CUDA Triton heads, the in-place buffer only needs 2 B/slot, so 3 B/slot selects
-# C=2048 (771 MiB) and halves HBM traffic through the [V, H] fp32 weight-gradient accumulator.
+# Conservative 2 GiB target budget for the chunk logits plane when free VRAM is unknown or tight (e.g. EP8).
 _CHUNK_BUDGET_BYTES = 2 * 1024 * 1024 * 1024
+# Large-chunk budget used on CUDA when >=4 GiB VRAM headroom remains above the logits buffer (selects C=4096 at V<=262k).
+_LARGE_CHUNK_BUDGET_BYTES = int(2.2 * 1024 * 1024 * 1024)
+_LARGE_CHUNK_HEADROOM_BYTES = 4 * 1024 * 1024 * 1024
+_MIN_FREE_HEADROOM_BYTES = 512 * 1024 * 1024
 _BYTES_PER_LOGIT_SLOT = 6
 _TRAINABLE_BYTES_PER_LOGIT_SLOT = 3
 _MIN_CHUNK_ROWS = 512
@@ -39,15 +41,44 @@ def _round_down_pow2(value: int) -> int:
     return 1 << (value.bit_length() - 1) if value > 0 else 1
 
 
-def choose_chunk_size(n_rows: int, vocab_size: int, *, needs_w_grad: bool = False) -> int:
-    """Adaptive power-of-two token chunk size bounded by ``n_rows``: 1024 on frozen V=202k-262k heads, 2048 when
-    accumulating into a trainable Triton ``d_w_fp32`` buffer or when ``V <= 152k``."""
+def _available_cuda_bytes(device: torch.device) -> int | None:
+    if device.type != "cuda":
+        return None
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+    return free_bytes + cached_free
+
+
+def choose_chunk_size(
+    n_rows: int,
+    vocab_size: int,
+    *,
+    needs_w_grad: bool = False,
+    elem_bytes: int = 2,
+    available_bytes: int | None = None,
+) -> int:
+    """Adaptive power-of-two token chunk size bounded by ``n_rows``. Uses up to 4096 rows when ``C * V * elem_bytes``
+    fits within 2.2 GiB with >=4 GiB free VRAM headroom; otherwise falls back to the conservative 1024/2048 budget."""
     if n_rows <= 0:
         return 0
+    safe_vocab = max(vocab_size, 1)
+    safe_elem = max(elem_bytes, 1)
     bytes_per_slot = _TRAINABLE_BYTES_PER_LOGIT_SLOT if needs_w_grad else _BYTES_PER_LOGIT_SLOT
-    raw = _CHUNK_BUDGET_BYTES // (max(vocab_size, 1) * bytes_per_slot)
-    chunk = min(_MAX_CHUNK_ROWS, max(_MIN_CHUNK_ROWS, _round_down_pow2(raw)))
-    return min(n_rows, chunk)
+    conservative = min(
+        _MAX_CHUNK_ROWS, max(_MIN_CHUNK_ROWS, _round_down_pow2(_CHUNK_BUDGET_BYTES // (safe_vocab * bytes_per_slot)))
+    )
+    if available_bytes is not None:
+        max_large = min(_MAX_CHUNK_ROWS, _round_down_pow2(_LARGE_CHUNK_BUDGET_BYTES // (safe_vocab * safe_elem)))
+        candidate = max_large
+        while candidate > conservative:
+            if available_bytes >= candidate * safe_vocab * safe_elem + _LARGE_CHUNK_HEADROOM_BYTES:
+                return min(n_rows, candidate)
+            candidate //= 2
+        chunk = conservative
+        while chunk > _MIN_CHUNK_ROWS and available_bytes < chunk * safe_vocab * safe_elem + _MIN_FREE_HEADROOM_BYTES:
+            chunk //= 2
+        return min(n_rows, chunk)
+    return min(n_rows, conservative)
 
 
 def _block_v(vocab_size: int) -> int:
@@ -119,6 +150,7 @@ if triton is not None:
         WRITE_GRAD: tl.constexpr,
         BLOCK_V: tl.constexpr,
     ):
+        log2e: tl.constexpr = 1.4426950408889634
         row_id = tl.program_id(0).to(tl.int64)
         if row_id < n_rows:
             row_offset = row_id * stride_logits
@@ -151,8 +183,8 @@ if triton is not None:
                     tile_argmax = v_start + tile_argmax_rel
                     row_argmax = tl.where(tile_max > row_max, tile_argmax, row_argmax)
                     new_max = tl.maximum(row_max, tile_max)
-                    rescale = tl.where(row_sum_exp > 0.0, tl.exp(row_max - new_max), 0.0)
-                    tile_exp = tl.where(mask, tl.exp(y_masked - new_max), 0.0)
+                    rescale = tl.where(row_sum_exp > 0.0, tl.math.exp2((row_max - new_max) * log2e), 0.0)
+                    tile_exp = tl.where(mask, tl.math.exp2((y_masked - new_max) * log2e), 0.0)
                     row_sum_exp = row_sum_exp * rescale + tl.sum(tile_exp, axis=0)
                     row_max = new_max
 
@@ -184,7 +216,7 @@ if triton is not None:
                         else:
                             y = z
                             d_cap = 1.0
-                        prob = tl.exp(y - log_z)
+                        prob = tl.math.exp2((y - log_z) * log2e)
                         is_target = cols.to(tl.int64) == target
                         d_y = prob - tl.where(is_target, 1.0, 0.0)
                         d_z = d_y * mult * d_cap
@@ -291,6 +323,7 @@ class _SoftcapLinearCE(torch.autograd.Function):
         hidden_2d: torch.Tensor,
         weight: torch.Tensor,
         targets_1d: torch.Tensor,
+        valid_idx: torch.Tensor | None,
         logit_scale: float | None,
         softcap: float | None,
         ignore_index: int,
@@ -303,19 +336,41 @@ class _SoftcapLinearCE(torch.autograd.Function):
         vocab_size = weight.shape[0]
         device = hidden_2d.device
         records_grad = needs_h_grad or needs_w_grad
+        ctx.n_rows = n_rows
+        ctx.hidden_dim = hidden_dim
+        ctx.weight_shape = weight.shape
+        ctx.device = device
         ctx.hidden_dtype = hidden_2d.dtype
         ctx.weight_dtype = weight.dtype
         ctx._backward_done = False
+        ctx.all_ignored = False
 
         if n_rows == 0:
             loss_sum = hidden_2d.new_zeros((), dtype=torch.float32)
             valid_count = targets_1d.new_zeros((), dtype=torch.int64)
             correct_count = targets_1d.new_zeros((), dtype=torch.int64)
-            d_h = torch.zeros_like(hidden_2d) if needs_h_grad else None
-            d_w = torch.zeros_like(weight) if needs_w_grad else None
-            ctx.save_for_backward(d_h, d_w)
+            ctx.all_ignored = True
+            ctx.save_for_backward(None, None, None)
             ctx.mark_non_differentiable(valid_count, correct_count)
             return loss_sum, valid_count, correct_count
+
+        compacted = False
+        valid_idx_i64: torch.Tensor | None = None
+        if valid_idx is not None:
+            valid_idx_i64 = valid_idx.to(device=device, dtype=torch.int64).reshape(-1)
+            n_valid = valid_idx_i64.shape[0]
+            if n_valid == 0:
+                loss_sum = hidden_2d.new_zeros((), dtype=torch.float32)
+                valid_count = targets_1d.new_zeros((), dtype=torch.int64)
+                correct_count = targets_1d.new_zeros((), dtype=torch.int64)
+                ctx.all_ignored = True
+                ctx.save_for_backward(None, None, None)
+                ctx.mark_non_differentiable(valid_count, correct_count)
+                return loss_sum, valid_count, correct_count
+            if n_valid < n_rows:
+                compacted = True
+            else:
+                valid_idx_i64 = None
 
         autocast_ctx = (
             torch.autocast(device_type=device.type, enabled=False)
@@ -329,21 +384,49 @@ class _SoftcapLinearCE(torch.autograd.Function):
                 else hidden_2d.to(compute_dtype).contiguous()
             )
             t_contig = targets_1d.to(device=device, dtype=torch.int64).contiguous()
+            if compacted:
+                assert valid_idx_i64 is not None
+                n_valid = valid_idx_i64.shape[0]
+                h_work = h_contig.index_select(0, valid_idx_i64)
+                t_work = t_contig.index_select(0, valid_idx_i64)
+                pad = (GEMM_ALIGNMENT - (n_valid % GEMM_ALIGNMENT)) % GEMM_ALIGNMENT
+                if pad > 0:
+                    h_work = F.pad(h_work, (0, 0, 0, pad), value=0.0)
+                    t_work = F.pad(t_work, (0, pad), value=ignore_index)
+                work_rows = n_valid + pad
+            else:
+                n_valid = n_rows
+                h_work = h_contig
+                t_work = t_contig
+                work_rows = n_rows
+
             w_gemm = weight.contiguous() if weight.dtype == compute_dtype else weight.to(compute_dtype).contiguous()
             w_t = w_gemm.t()
 
             use_triton = triton is not None and device.type == "cuda"
+            avail_bytes = _available_cuda_bytes(device) if (chunk_size is None and use_triton) else None
             c_size = (
-                choose_chunk_size(n_rows, vocab_size, needs_w_grad=needs_w_grad and use_triton)
+                choose_chunk_size(
+                    work_rows,
+                    vocab_size,
+                    needs_w_grad=needs_w_grad and use_triton,
+                    elem_bytes=compute_dtype.itemsize,
+                    available_bytes=avail_bytes,
+                )
                 if chunk_size is None
-                else min(n_rows, max(1, chunk_size))
+                else min(work_rows, max(1, chunk_size))
             )
             logits_buf = torch.empty((c_size, vocab_size), device=device, dtype=compute_dtype)
-            d_h = torch.empty_like(h_contig) if needs_h_grad else None
-            # Only allocate the [V, H] weight-gradient accumulator when lm_head actually trains (skipped under LoRA).
+            d_h_work = torch.empty_like(h_work) if needs_h_grad else None
+            single_chunk = work_rows <= c_size
+            # Single-chunk trainable heads write d_w directly in weight.dtype; multi-chunk heads use an uninitialized
+            # fp32 accumulator overwritten at chunk 0 (beta=0), skipping both zero-fill and single-chunk casts.
             d_w_fp32 = (
-                torch.zeros((vocab_size, hidden_dim), device=device, dtype=torch.float32) if needs_w_grad else None
+                torch.empty((vocab_size, hidden_dim), device=device, dtype=torch.float32)
+                if (needs_w_grad and not single_chunk)
+                else None
             )
+            d_w: torch.Tensor | None = None
 
             if use_triton:
                 row_losses = torch.empty((c_size,), device=device, dtype=torch.float32)
@@ -357,11 +440,11 @@ class _SoftcapLinearCE(torch.autograd.Function):
             valid_count = torch.zeros((), device=device, dtype=torch.int64)
 
             logits_slice = None
-            for start in range(0, n_rows, c_size):
-                end = min(start + c_size, n_rows)
+            for start in range(0, work_rows, c_size):
+                end = min(start + c_size, work_rows)
                 cur_c = end - start
-                h_c = h_contig[start:end]
-                t_c = t_contig[start:end]
+                h_c = h_work[start:end]
+                t_c = t_work[start:end]
                 logits_slice = logits_buf[:cur_c]
                 torch.mm(h_c, w_t, out=logits_slice)
 
@@ -391,16 +474,32 @@ class _SoftcapLinearCE(torch.autograd.Function):
                 correct_count = correct_count + c_correct
                 valid_count = valid_count + c_valid
 
-                if needs_h_grad:
-                    torch.mm(logits_slice, w_gemm, out=d_h[start:end])
-                if d_w_fp32 is not None:
-                    mm_fp32(logits_slice.t(), h_c, out=d_w_fp32)
+                if d_h_work is not None:
+                    torch.mm(logits_slice, w_gemm, out=d_h_work[start:end])
+                if needs_w_grad:
+                    if single_chunk:
+                        if weight.dtype == compute_dtype:
+                            d_w = torch.mm(logits_slice.t(), h_c)
+                        else:
+                            d_w_tmp = mm_fp32(logits_slice.t(), h_c)
+                            d_w = d_w_tmp if weight.dtype == torch.float32 else d_w_tmp.to(weight.dtype)
+                    else:
+                        assert d_w_fp32 is not None
+                        if start == 0:
+                            if gemm_dtype(h_c) != torch.float32:
+                                torch.mm(logits_slice.t(), h_c, out_dtype=torch.float32, out=d_w_fp32)
+                            else:
+                                torch.mm(logits_slice.t().float(), h_c.float(), out=d_w_fp32)
+                        else:
+                            mm_fp32(logits_slice.t(), h_c, out=d_w_fp32)
 
             del logits_slice, logits_buf
-            d_w = d_w_fp32.to(weight.dtype) if d_w_fp32 is not None else None
-            del d_w_fp32
+            if d_w_fp32 is not None:
+                d_w = d_w_fp32 if weight.dtype == torch.float32 else d_w_fp32.to(weight.dtype)
+                del d_w_fp32
 
-        ctx.save_for_backward(d_h, d_w)
+        d_h_saved = d_h_work[:n_valid] if (d_h_work is not None and compacted) else d_h_work
+        ctx.save_for_backward(d_h_saved, d_w, valid_idx_i64 if compacted else None)
         ctx.mark_non_differentiable(valid_count, correct_count)
         return loss_sum, valid_count, correct_count
 
@@ -413,22 +512,53 @@ class _SoftcapLinearCE(torch.autograd.Function):
                 "retain_graph=True."
             )
         ctx._backward_done = True
-        d_h, d_w = ctx.saved_tensors
+        if ctx.all_ignored:
+            grad_h = (
+                torch.zeros((ctx.n_rows, ctx.hidden_dim), device=ctx.device, dtype=ctx.hidden_dtype)
+                if ctx.needs_input_grad[0]
+                else None
+            )
+            grad_w = (
+                torch.zeros(ctx.weight_shape, device=ctx.device, dtype=ctx.weight_dtype)
+                if ctx.needs_input_grad[1]
+                else None
+            )
+            return grad_h, grad_w, None, None, None, None, None, None, None, None, None
+
+        d_h, d_w, valid_idx = ctx.saved_tensors
         scale_f32 = grad_loss_sum.float()
         grad_h = None
         if d_h is not None and ctx.needs_input_grad[0]:
             d_h.mul_(scale_f32.to(d_h.dtype) if d_h.dtype == torch.float64 else scale_f32)
-            grad_h = d_h if d_h.dtype == ctx.hidden_dtype else d_h.to(ctx.hidden_dtype)
+            d_h_cast = d_h if d_h.dtype == ctx.hidden_dtype else d_h.to(ctx.hidden_dtype)
+            if valid_idx is not None:
+                grad_h = torch.zeros((ctx.n_rows, ctx.hidden_dim), device=d_h_cast.device, dtype=ctx.hidden_dtype)
+                grad_h.index_copy_(0, valid_idx, d_h_cast)
+            else:
+                grad_h = d_h_cast
         grad_w = None
         if d_w is not None and ctx.needs_input_grad[1]:
             d_w.mul_(scale_f32.to(d_w.dtype) if d_w.dtype == torch.float64 else scale_f32)
             grad_w = d_w if d_w.dtype == ctx.weight_dtype else d_w.to(ctx.weight_dtype)
-        return grad_h, grad_w, None, None, None, None, None, None, None, None
+        return grad_h, grad_w, None, None, None, None, None, None, None, None, None
 
 
 def shift_causal_labels(labels: torch.Tensor, ignore_index: int = LABEL_IGNORE_INDEX) -> torch.Tensor:
     """Shift ``labels`` left by one token with ``ignore_index`` at the tail, matching ``ForCausalLMLoss``."""
     return F.pad(labels, (0, 1), value=ignore_index)[..., 1:].contiguous()
+
+
+def resolve_valid_label_indices(
+    shift_labels: torch.Tensor, ignore_index: int = LABEL_IGNORE_INDEX
+) -> torch.Tensor | None:
+    """1-D ``int64`` indices of non-ignored positions in flattened ``shift_labels``, or ``None`` when every position
+    is valid (no compaction needed). Call before the backbone forward so any CUDA ``nonzero`` sync does not drain a
+    deep decoder pipeline."""
+    flat = shift_labels.reshape(-1)
+    valid_idx = torch.nonzero(flat != ignore_index, as_tuple=False).squeeze(-1)
+    if valid_idx.shape[0] == flat.shape[0]:
+        return None
+    return valid_idx
 
 
 def fused_softcap_linear_cross_entropy(
@@ -441,10 +571,11 @@ def fused_softcap_linear_cross_entropy(
     num_items_in_batch: torch.Tensor | int | None = None,
     ignore_index: int = LABEL_IGNORE_INDEX,
     chunk_size: int | None = None,
+    valid_idx: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``(loss, token_accuracy)`` for ``softcap(logit_scale * (hidden_states @ weight.T))`` against aligned
-    ``shift_labels`` with zero host syncs. Flattens ``[..., H]`` inputs to 2-D before chunking and skips ``d_weight``
-    allocation completely when ``weight`` is frozen."""
+    ``shift_labels``. When ``valid_idx`` holds unique indices of non-ignored rows, compacts hidden states before the
+    vocab GEMMs and scatters ``d_hidden`` back; skips ``d_weight`` allocation when ``weight`` is frozen."""
     if softcap is not None and softcap <= 0.0:
         raise ValueError(f"softcap must be positive when set, got {softcap}")
     hidden_2d = hidden_states.reshape(-1, hidden_states.shape[-1])
@@ -471,6 +602,7 @@ def fused_softcap_linear_cross_entropy(
         hidden_2d,
         weight,
         targets_1d,
+        valid_idx,
         logit_scale,
         softcap,
         ignore_index,

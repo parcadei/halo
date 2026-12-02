@@ -16,19 +16,27 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from halo.kernels import fused_lora
+from halo.kernels.fused_lora import fused_lora_linear, is_fusable_lora_linear
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.muse_ops import (
     centered_rms_norm,
     centered_rms_norm_residual_add,
+    centered_rms_norm_residual_add_and_norm,
+    fused_qk_norm_scale_rope,
     fused_residual_gate,
+    fused_rms_norm_sigmoid_mul,
     fused_rope,
     fused_sigmoid_mul,
     input_scaled_rms_norm,
+    input_scaled_rms_norm_residual_gate,
+    rms_norm_residual_gate_and_centered_norm,
 )
 from halo.kernels.softcap_cross_entropy import (
     can_fuse_lm_head,
     choose_chunk_size,
     fused_softcap_linear_cross_entropy,
+    resolve_valid_label_indices,
     shift_causal_labels,
 )
 
@@ -96,7 +104,7 @@ def _softcap_ce_ref(
     valid = flat_targets != ignore_index
     valid_count = valid.sum()
     if valid_count == 0:
-        loss = hidden_states.sum() * 0.0
+        loss = flat_logits.sum() * 0.0
         acc = torch.zeros((), dtype=torch.float32)
         return loss, acc
     if num_items_in_batch is not None:
@@ -594,8 +602,13 @@ def test_empty_batch_edge_cases_across_all_ops():
     w = torch.randn((16,), dtype=torch.float32, requires_grad=True)
     assert centered_rms_norm(h, w, 1e-6).shape == (0, 16)
     assert centered_rms_norm_residual_add(h, h, w, 1e-6).shape == (0, 16)
+    mid_e, ffn_e = centered_rms_norm_residual_add_and_norm(h, h, w, 1e-6, w, 1e-6)
+    assert mid_e.shape == (0, 16) and ffn_e.shape == (0, 16)
     assert input_scaled_rms_norm(h, w, 1e-6).shape == (0, 16)
     assert fused_residual_gate(h, h, w, 1.0, 1e-3).shape == (0, 16)
+    s_mid_e, s_ffn_e = rms_norm_residual_gate_and_centered_norm(h, h, w, w, 1e-6, 1.0, 1e-3, 1e-6)
+    assert s_mid_e.shape == (0, 16) and s_ffn_e.shape == (0, 16)
+    assert input_scaled_rms_norm_residual_gate(h, h, w, w, 1e-6, 1.0, 1e-3).shape == (0, 16)
 
     q = torch.empty((0, 4, 5, 16), dtype=torch.float32, requires_grad=True)
     k = torch.empty((0, 2, 5, 16), dtype=torch.float32, requires_grad=True)
@@ -604,9 +617,17 @@ def test_empty_batch_edge_cases_across_all_ops():
     qo, ko = fused_rope(q, k, cos, sin)
     assert qo.shape == q.shape and ko.shape == k.shape
 
+    q_bshd = torch.empty((0, 5, 4, 16), dtype=torch.float32, requires_grad=True)
+    k_bshd = torch.empty((0, 5, 2, 16), dtype=torch.float32, requires_grad=True)
+    qo2, ko2 = fused_qk_norm_scale_rope(q_bshd, k_bshd, cos, sin, 1.5, 1e-6)
+    assert qo2.shape == (0, 4, 5, 16) and ko2.shape == (0, 2, 5, 16)
+    qo3, ko3 = fused_qk_norm_scale_rope(q_bshd, k_bshd, None, None, 1.5, 1e-6)
+    assert qo3.shape == (0, 4, 5, 16) and ko3.shape == (0, 2, 5, 16)
+
     a = torch.empty((0, 5, 4, 16), dtype=torch.float32, requires_grad=True)
     g = torch.empty((0, 5, 64), dtype=torch.float32, requires_grad=True)
     assert fused_sigmoid_mul(a, g).shape == (0, 5, 64)
+    assert fused_rms_norm_sigmoid_mul(a, g, 1e-6).shape == (0, 5, 64)
 
     lm_w = torch.randn((32, 16), dtype=torch.float32, requires_grad=True)
     labels = torch.empty((0,), dtype=torch.long)
@@ -615,6 +636,607 @@ def test_empty_batch_edge_cases_across_all_ops():
     loss.backward()
     assert h.grad is not None and h.grad.shape == h.shape
     assert lm_w.grad is not None and torch.equal(lm_w.grad, torch.zeros_like(lm_w))
+
+
+# --- Zero-Cast Fused LoRA Linear -------------------------------------------------------------------------------------
+
+
+class _MockLoraLinear(nn.Module):
+    """Minimal PEFT ``LoraLinear`` stand-in with stock PEFT forward semantics for CPU autograd and guard tests."""
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        rank: int,
+        *,
+        scaling: float = 2.0,
+        dropout_p: float = 0.0,
+        base_dtype: torch.dtype = torch.bfloat16,
+        lora_dtype: torch.dtype = torch.float32,
+        bias: bool = False,
+        adapter: str = "default",
+    ):
+        super().__init__()
+        self.base_layer = nn.Linear(in_features, out_features, bias=bias, dtype=base_dtype)
+        self.base_layer.weight.requires_grad_(False)
+        if self.base_layer.bias is not None:
+            self.base_layer.bias.requires_grad_(False)
+        a = nn.Linear(in_features, rank, bias=False, dtype=lora_dtype)
+        b = nn.Linear(rank, out_features, bias=False, dtype=lora_dtype)
+        nn.init.normal_(a.weight, std=0.1)
+        nn.init.normal_(b.weight, std=0.1)
+        self.lora_A = nn.ModuleDict({adapter: a})
+        self.lora_B = nn.ModuleDict({adapter: b})
+        self.lora_dropout = nn.ModuleDict({adapter: nn.Dropout(p=dropout_p) if dropout_p > 0.0 else nn.Identity()})
+        self.scaling = {adapter: scaling}
+        self.active_adapters = [adapter]
+        self.merged = False
+        self.merged_adapters: list[str] = []
+        self.disable_adapters = False
+        self.lora_variant: dict = {}
+        self.lora_magnitude_vector = nn.ModuleDict()
+        self.fan_in_fan_out = False
+        self.fallback_calls = 0
+
+    def get_base_layer(self) -> nn.Module:
+        return self.base_layer
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.fallback_calls += 1
+        result = self.base_layer(x)
+        out_dtype = result.dtype
+        if self.disable_adapters or self.merged:
+            return result
+        for adapter in self.active_adapters:
+            a = self.lora_A[adapter]
+            b = self.lora_B[adapter]
+            drop = self.lora_dropout[adapter]
+            x_cast = x.to(a.weight.dtype)
+            result = result + b(a(drop(x_cast))) * self.scaling[adapter]
+        return result.to(out_dtype)
+
+
+@pytest.mark.parametrize(
+    ("base_dtype", "lora_dtype", "has_bias", "scaling"),
+    [
+        (torch.bfloat16, torch.float32, False, 2.0),
+        (torch.bfloat16, torch.bfloat16, True, 0.5),
+        (torch.float32, torch.float32, False, 1.5),
+    ],
+    ids=["bf16_base_fp32_lora", "bf16_all_biased_rslora", "fp32_all"],
+)
+def test_fused_lora_linear_parity_dropout_zero(monkeypatch, base_dtype, lora_dtype, has_bias, scaling):
+    monkeypatch.setattr(fused_lora, "_LORA_LINEAR_TYPES", (_MockLoraLinear,))
+    torch.manual_seed(20)
+    mod_ref = _MockLoraLinear(
+        32, 48, rank=8, scaling=scaling, dropout_p=0.0, base_dtype=base_dtype, lora_dtype=lora_dtype, bias=has_bias
+    )
+    mod_got = copy.deepcopy(mod_ref)
+    x_ref = torch.randn(2, 7, 32, dtype=base_dtype, requires_grad=True)
+    x_got = x_ref.detach().clone().requires_grad_(True)
+    dy = torch.randn(2, 7, 48, dtype=base_dtype)
+
+    assert is_fusable_lora_linear(mod_got, x_got)
+    y_ref = mod_ref(x_ref)
+    y_got = fused_lora_linear(mod_got, x_got)
+    assert mod_got.fallback_calls == 0
+
+    atol, rtol = (1e-5, 1e-5) if base_dtype == torch.float32 else (2e-2, 2e-2)
+    torch.testing.assert_close(y_got, y_ref, atol=atol, rtol=rtol)
+
+    (y_ref * dy).sum().backward()
+    (y_got * dy).sum().backward()
+    torch.testing.assert_close(x_got.grad, x_ref.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(
+        mod_got.lora_A["default"].weight.grad, mod_ref.lora_A["default"].weight.grad, atol=atol, rtol=rtol
+    )
+    torch.testing.assert_close(
+        mod_got.lora_B["default"].weight.grad, mod_ref.lora_B["default"].weight.grad, atol=atol, rtol=rtol
+    )
+    assert mod_got.base_layer.weight.grad is None
+
+
+@pytest.mark.parametrize("dropout_p", [0.05, 0.25], ids=["p005", "p025"])
+def test_fused_lora_linear_dropout_backward_exact_mask_and_eval_mode(monkeypatch, dropout_p):
+    """Dropout backward uses the explicit saved mask (never ``x_drop == 0``), distinguishing genuine zeros from
+    dropped entries, and eval mode disables dropout."""
+    monkeypatch.setattr(fused_lora, "_LORA_LINEAR_TYPES", (_MockLoraLinear,))
+    torch.manual_seed(21)
+    mod = _MockLoraLinear(
+        24, 32, rank=4, scaling=1.75, dropout_p=dropout_p, base_dtype=torch.float32, lora_dtype=torch.float32
+    )
+
+    # Plant exact 0.0 entries in x; if backward inferred mask from x_drop == 0 it would zero kept-zero gradients.
+    x_got = torch.randn(3, 5, 24, dtype=torch.float32)
+    x_got[..., 0] = 0.0
+    x_got.requires_grad_(True)
+    x_ref = x_got.detach().clone().requires_grad_(True)
+    mod_ref = copy.deepcopy(mod)
+    dy = torch.randn(3, 5, 32, dtype=torch.float32)
+
+    # Capture exact random draw by seeding identically before fused and manual mask reference.
+    keep_p = 1.0 - dropout_p
+    torch.manual_seed(99)
+    y_got = fused_lora_linear(mod, x_got)
+    assert mod.fallback_calls == 0
+
+    torch.manual_seed(99)
+    mask = (torch.rand(15, 24, dtype=torch.float32) < keep_p).to(torch.uint8).view(3, 5, 24)
+    x_drop_ref = x_ref * mask.float() * (1.0 / keep_p)
+    y_ref = mod_ref.base_layer(x_ref) + mod_ref.lora_B["default"](mod_ref.lora_A["default"](x_drop_ref)) * 1.75
+
+    torch.testing.assert_close(y_got, y_ref, atol=1e-5, rtol=1e-5)
+    (y_got * dy).sum().backward()
+    (y_ref * dy).sum().backward()
+    torch.testing.assert_close(x_got.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(
+        mod.lora_A["default"].weight.grad, mod_ref.lora_A["default"].weight.grad, atol=1e-5, rtol=1e-5
+    )
+    torch.testing.assert_close(
+        mod.lora_B["default"].weight.grad, mod_ref.lora_B["default"].weight.grad, atol=1e-5, rtol=1e-5
+    )
+
+    # Verify eval mode skips dropout completely.
+    mod.eval()
+    mod_ref.eval()
+    y_eval_got = fused_lora_linear(mod, x_got.detach())
+    y_eval_ref = mod_ref(x_ref.detach())
+    torch.testing.assert_close(y_eval_got, y_eval_ref, atol=1e-5, rtol=1e-5)
+
+
+def test_fused_lora_linear_shared_input_projections_and_empty_batch(monkeypatch):
+    monkeypatch.setattr(fused_lora, "_LORA_LINEAR_TYPES", (_MockLoraLinear,))
+    torch.manual_seed(22)
+    gate_ref = _MockLoraLinear(
+        16, 24, rank=4, scaling=2.0, dropout_p=0.0, base_dtype=torch.bfloat16, lora_dtype=torch.float32
+    )
+    up_ref = _MockLoraLinear(
+        16, 24, rank=4, scaling=2.0, dropout_p=0.0, base_dtype=torch.bfloat16, lora_dtype=torch.float32
+    )
+    gate_got, up_got = copy.deepcopy(gate_ref), copy.deepcopy(up_ref)
+
+    x_ref = torch.randn(2, 6, 16, dtype=torch.bfloat16, requires_grad=True)
+    x_got = x_ref.detach().clone().requires_grad_(True)
+    dy = torch.randn(2, 6, 24, dtype=torch.bfloat16)
+
+    out_ref = F.silu(gate_ref(x_ref)) * up_ref(x_ref)
+    out_got = F.silu(fused_lora_linear(gate_got, x_got)) * fused_lora_linear(up_got, x_got)
+    torch.testing.assert_close(out_got, out_ref, atol=2e-2, rtol=2e-2)
+    (out_ref * dy).sum().backward()
+    (out_got * dy).sum().backward()
+    torch.testing.assert_close(x_got.grad, x_ref.grad, atol=3e-2, rtol=3e-2)
+
+    # Empty batch M=0.
+    x_empty = torch.empty((0, 6, 16), dtype=torch.bfloat16, requires_grad=True)
+    gate_empty = copy.deepcopy(gate_ref)
+    out_empty = fused_lora_linear(gate_empty, x_empty)
+    assert out_empty.shape == (0, 6, 24)
+    out_empty.sum().backward()
+    assert x_empty.grad is not None and x_empty.grad.shape == x_empty.shape
+    assert torch.equal(gate_empty.lora_A["default"].weight.grad, torch.zeros_like(gate_empty.lora_A["default"].weight))
+    assert torch.equal(gate_empty.lora_B["default"].weight.grad, torch.zeros_like(gate_empty.lora_B["default"].weight))
+
+
+def test_fused_lora_linear_rejects_every_unsafe_case_and_falls_back(monkeypatch):
+    monkeypatch.setattr(fused_lora, "_LORA_LINEAR_TYPES", (_MockLoraLinear,))
+    x = torch.randn(2, 4, 16, dtype=torch.bfloat16)
+
+    def _fresh(**kwargs) -> _MockLoraLinear:
+        return _MockLoraLinear(16, 24, rank=4, base_dtype=torch.bfloat16, lora_dtype=torch.float32, **kwargs)
+
+    # Positive baseline.
+    ok = _fresh()
+    assert is_fusable_lora_linear(ok, x) is True
+
+    # Plain nn.Linear falls through.
+    plain = nn.Linear(16, 24, bias=False, dtype=torch.bfloat16)
+    assert is_fusable_lora_linear(plain, x) is False
+    assert torch.equal(fused_lora_linear(plain, x), plain(x))
+
+    # Disabled / merged / multi-adapter / variant / magnitude / fan_in_fan_out.
+    for mutate in (
+        lambda m: setattr(m, "disable_adapters", True),
+        lambda m: setattr(m, "merged", True),
+        lambda m: setattr(m, "active_adapters", ["default", "second"]),
+        lambda m: m.lora_variant.__setitem__("default", object()),
+        lambda m: m.lora_magnitude_vector.__setitem__("default", nn.Identity()),
+        lambda m: setattr(m, "fan_in_fan_out", True),
+        lambda m: m.base_layer.weight.requires_grad_(True),
+        lambda m: setattr(m.lora_B["default"], "bias", nn.Parameter(torch.zeros(24))),
+        lambda m: m.register_forward_pre_hook(lambda _m, inp: inp),
+        lambda m: m.base_layer.register_forward_hook(lambda _m, _i, out: out),
+        lambda m: m.lora_A["default"].register_full_backward_hook(lambda _m, gi, go: None),
+        lambda m: m.lora_B["default"].register_forward_pre_hook(lambda _m, inp: inp),
+        lambda m: m.lora_dropout["default"].register_forward_hook(lambda _m, _i, out: out),
+    ):
+        m = _fresh()
+        mutate(m)
+        assert is_fusable_lora_linear(m, x) is False
+
+    # DTensor on base / lora_A / lora_B.
+    for attr in ("base", "a", "b"):
+        m = _fresh()
+        if attr == "base":
+            m.base_layer.weight = _FakeDTensorParameter(m.base_layer.weight.data, requires_grad=False)
+        elif attr == "a":
+            m.lora_A["default"].weight = _FakeDTensorParameter(m.lora_A["default"].weight.data)
+        else:
+            m.lora_B["default"].weight = _FakeDTensorParameter(m.lora_B["default"].weight.data)
+        assert is_fusable_lora_linear(m, x) is False
+
+    # Fallback invokes module.forward transparently.
+    disabled = _fresh()
+    disabled.disable_adapters = True
+    out = fused_lora_linear(disabled, x)
+    assert disabled.fallback_calls == 1
+    assert torch.equal(out, disabled.base_layer(x))
+
+
+# --- Softcap Linear CE v2 (Headroom Chunking, Valid-Row Compaction, Zero-Fill-Free d_w) ------------------------------
+
+
+def test_choose_chunk_size_headroom_policy():
+    gib = 1024 * 1024 * 1024
+    # Generous VRAM headroom selects C=4096 when 4096 * V * 2 <= 2.2 GiB.
+    assert choose_chunk_size(8192, 202_048, elem_bytes=2, available_bytes=20 * gib) == 4096
+    assert choose_chunk_size(8192, 262_144, elem_bytes=2, available_bytes=20 * gib) == 4096
+    # fp32 logits (4 B/slot): 4096 * 202k * 4 = 3.08 GiB > 2.2 GiB, so selects C=2048.
+    assert choose_chunk_size(8192, 202_048, elem_bytes=4, available_bytes=20 * gib) == 2048
+    # Tight VRAM (Spark EP8 regime: ~2-3 GiB free) stays on safe 1024/2048 chunks.
+    assert choose_chunk_size(4096, 262_144, needs_w_grad=True, elem_bytes=2, available_bytes=3 * gib) == 2048
+    assert choose_chunk_size(4096, 262_144, needs_w_grad=False, elem_bytes=2, available_bytes=2 * gib) == 1024
+    # Very tight VRAM (<1 GiB free) scales down to 512 instead of OOMing.
+    assert choose_chunk_size(4096, 262_144, needs_w_grad=True, elem_bytes=2, available_bytes=800 * 1024 * 1024) == 512
+
+
+@pytest.mark.parametrize(
+    "mask_mode", ["none", "partial_unaligned", "all_masked"], ids=["0pct", "40pct_unaligned", "100pct"]
+)
+@pytest.mark.parametrize("chunk_size", [64, 8], ids=["single_chunk", "multi_chunk"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("train_weight", [True, False], ids=["trainable_w", "frozen_w"])
+def test_softcap_linear_cross_entropy_valid_row_compaction_parity(mask_mode, chunk_size, dtype, train_weight):
+    torch.manual_seed(23)
+    batch, seq_len, hidden_dim, vocab_size = 2, 15, 32, 97  # 30 total rows
+    h_ref = torch.randn(batch, seq_len, hidden_dim, dtype=dtype, requires_grad=True)
+    w_ref = (torch.randn(vocab_size, hidden_dim, dtype=dtype) * 0.2).detach().requires_grad_(train_weight)
+    h_got = h_ref.detach().clone().requires_grad_(True)
+    w_got = w_ref.detach().clone().requires_grad_(train_weight)
+
+    shift_labels = torch.randint(0, vocab_size, (batch, seq_len))
+    if mask_mode == "partial_unaligned":
+        # Mask 13 of 30 rows -> 17 valid rows (not divisible by 8 -> exercises +7 Tensor Core alignment padding).
+        flat = shift_labels.reshape(-1)
+        flat[[0, 2, 5, 7, 9, 11, 13, 14, 18, 21, 24, 27, 29]] = LABEL_IGNORE_INDEX
+    elif mask_mode == "all_masked":
+        shift_labels.fill_(LABEL_IGNORE_INDEX)
+
+    valid_idx = resolve_valid_label_indices(shift_labels)
+    if mask_mode == "none":
+        assert valid_idx is None
+    elif mask_mode == "all_masked":
+        assert valid_idx is not None and valid_idx.numel() == 0
+    else:
+        assert valid_idx is not None and valid_idx.numel() == 17
+
+    loss_ref, acc_ref = _softcap_ce_ref(
+        h_ref, w_ref, shift_labels, logit_scale=0.196, softcap=20.0, num_items_in_batch=None
+    )
+    loss_got, acc_got = fused_softcap_linear_cross_entropy(
+        h_got,
+        w_got,
+        shift_labels,
+        logit_scale=0.196,
+        softcap=20.0,
+        chunk_size=chunk_size,
+        valid_idx=valid_idx,
+    )
+
+    atol, rtol = (1e-5, 1e-5) if dtype == torch.float32 else (2e-2, 2e-2)
+    torch.testing.assert_close(loss_got, loss_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(acc_got, acc_ref, atol=1e-6, rtol=1e-6)
+
+    loss_ref.backward()
+    loss_got.backward()
+    torch.testing.assert_close(h_got.grad, h_ref.grad, atol=atol, rtol=rtol)
+    if mask_mode != "none":
+        ignored = (shift_labels == LABEL_IGNORE_INDEX).unsqueeze(-1).expand_as(h_got.grad)
+        assert torch.equal(h_got.grad[ignored], torch.zeros_like(h_got.grad[ignored]))
+    if train_weight:
+        torch.testing.assert_close(w_got.grad, w_ref.grad, atol=atol, rtol=rtol)
+    else:
+        assert w_got.grad is None
+
+
+def test_softcap_linear_cross_entropy_skips_zero_fill_and_single_chunk_fp32_buffer(monkeypatch):
+    """Multi-chunk trainable head allocates ``d_w_fp32`` with ``torch.empty`` (never ``torch.zeros``), and
+    single-chunk trainable head skips ``d_w_fp32`` allocation altogether when ``weight.dtype == compute_dtype``."""
+    torch.manual_seed(24)
+    vocab_size, hidden_dim = 64, 16
+    labels = torch.randint(0, vocab_size, (2, 6))
+
+    zeros_shapes: list[tuple[int, ...]] = []
+    empty_fp32_shapes: list[tuple[int, ...]] = []
+    real_zeros = torch.zeros
+    real_empty = torch.empty
+
+    def spy_zeros(*args, **kwargs):
+        out = real_zeros(*args, **kwargs)
+        zeros_shapes.append(tuple(out.shape))
+        return out
+
+    def spy_empty(*args, **kwargs):
+        out = real_empty(*args, **kwargs)
+        if out.dtype == torch.float32:
+            empty_fp32_shapes.append(tuple(out.shape))
+        return out
+
+    monkeypatch.setattr(torch, "zeros", spy_zeros)
+    monkeypatch.setattr(torch, "empty", spy_empty)
+
+    # Single-chunk bf16 trainable head: neither zeros nor empty (V, H) fp32 buffer is allocated.
+    h1 = torch.randn(2, 6, hidden_dim, dtype=torch.bfloat16, requires_grad=True)
+    w1 = torch.randn(vocab_size, hidden_dim, dtype=torch.bfloat16, requires_grad=True)
+    loss1, _ = fused_softcap_linear_cross_entropy(h1, w1, labels, logit_scale=0.196, softcap=20.0, chunk_size=32)
+    loss1.backward()
+    assert (vocab_size, hidden_dim) not in zeros_shapes
+    assert (vocab_size, hidden_dim) not in empty_fp32_shapes
+    assert w1.grad is not None
+
+    # Multi-chunk bf16 trainable head: allocates (V, H) fp32 via empty, never via zeros.
+    zeros_shapes.clear()
+    empty_fp32_shapes.clear()
+    h2 = torch.randn(2, 6, hidden_dim, dtype=torch.bfloat16, requires_grad=True)
+    w2 = torch.randn(vocab_size, hidden_dim, dtype=torch.bfloat16, requires_grad=True)
+    loss2, _ = fused_softcap_linear_cross_entropy(h2, w2, labels, logit_scale=0.196, softcap=20.0, chunk_size=4)
+    loss2.backward()
+    assert (vocab_size, hidden_dim) not in zeros_shapes
+    assert (vocab_size, hidden_dim) in empty_fp32_shapes
+    assert w2.grad is not None
+
+
+# --- Zero-Copy QK-Norm + Scale + Optional RoPE -----------------------------------------------------------------------
+
+
+def _qk_norm_scale_rope_ref(
+    q_bshd: torch.Tensor,
+    k_bshd: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    qk_scale: float,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    q = q_bshd.transpose(1, 2)
+    k = k_bshd.transpose(1, 2)
+    q = (q.float() * torch.rsqrt(q.float().pow(2).mean(dim=-1, keepdim=True) + eps)).type_as(q)
+    q = (q.float() * qk_scale).type_as(q)
+    k = (k.float() * torch.rsqrt(k.float().pow(2).mean(dim=-1, keepdim=True) + eps)).type_as(k)
+    if cos is not None and sin is not None:
+        q = (q * cos.unsqueeze(1)) + (_rotate_half_ref(q) * sin.unsqueeze(1))
+        k = (k * cos.unsqueeze(1)) + (_rotate_half_ref(k) * sin.unsqueeze(1))
+    return q, k
+
+
+@pytest.mark.parametrize("has_rope", [True, False], ids=["rope", "nope"])
+@pytest.mark.parametrize("cos_batch", [1, 3], ids=["b1", "b3"])
+@pytest.mark.parametrize("head_dim", [64, 128], ids=["d64", "d128"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_fused_qk_norm_scale_rope_forward_and_backward_match_reference(has_rope, cos_batch, head_dim, dtype):
+    torch.manual_seed(25)
+    batch, seq_len, num_q_heads, num_kv_heads = 3, 9, 8, 2
+    q_ref = torch.randn(batch, seq_len, num_q_heads, head_dim, dtype=dtype, requires_grad=True)
+    k_ref = torch.randn(batch, seq_len, num_kv_heads, head_dim, dtype=dtype, requires_grad=True)
+    q_got = q_ref.detach().clone().requires_grad_(True)
+    k_got = k_ref.detach().clone().requires_grad_(True)
+
+    if has_rope:
+        angles = torch.randn(cos_batch, seq_len, head_dim // 2)
+        emb = torch.cat((angles, angles), dim=-1)
+        cos, sin = emb.cos().to(dtype), emb.sin().to(dtype)
+    else:
+        cos = sin = None
+
+    qk_scale, eps = 1.414, 1e-6
+    qo_ref, ko_ref = _qk_norm_scale_rope_ref(q_ref, k_ref, cos, sin, qk_scale, eps)
+    qo_got, ko_got = fused_qk_norm_scale_rope(q_got, k_got, cos, sin, qk_scale, eps)
+    assert qo_got.shape == (batch, num_q_heads, seq_len, head_dim)
+    assert ko_got.shape == (batch, num_kv_heads, seq_len, head_dim)
+
+    atol, rtol = (1e-5, 1e-5) if dtype == torch.float32 else (2e-2, 2e-2)
+    torch.testing.assert_close(qo_got, qo_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(ko_got, ko_ref, atol=atol, rtol=rtol)
+
+    dq_up = torch.randn_like(qo_ref)
+    dk_up = torch.randn_like(ko_ref)
+    (qo_ref * dq_up).sum().add((ko_ref * dk_up).sum()).backward()
+    (qo_got * dq_up).sum().add((ko_got * dk_up).sum()).backward()
+    torch.testing.assert_close(q_got.grad, q_ref.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(k_got.grad, k_ref.grad, atol=atol, rtol=rtol)
+
+
+# --- Spark Fused o_norm + Sigmoid Mul --------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("strided_4d", [False, True], ids=["contiguous", "strided_4d"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_fused_rms_norm_sigmoid_mul_forward_and_backward_match_reference(strided_4d, dtype):
+    torch.manual_seed(26)
+    batch, seq_len, num_heads, head_dim = 2, 9, 8, 64
+    if strided_4d:
+        base_ref = torch.randn(batch, num_heads, seq_len, head_dim, dtype=dtype, requires_grad=True)
+        base_got = base_ref.detach().clone().requires_grad_(True)
+        attn_ref, attn_got = base_ref.transpose(1, 2), base_got.transpose(1, 2)
+    else:
+        base_ref = torch.randn(batch, seq_len, num_heads, head_dim, dtype=dtype, requires_grad=True)
+        base_got = base_ref.detach().clone().requires_grad_(True)
+        attn_ref, attn_got = base_ref, base_got
+
+    gate_ref = torch.randn(batch, seq_len, num_heads * head_dim, dtype=dtype, requires_grad=True)
+    gate_got = gate_ref.detach().clone().requires_grad_(True)
+    dy = torch.randn_like(gate_ref)
+    eps = 1e-6
+
+    a_norm_ref = (attn_ref.float() * torch.rsqrt(attn_ref.float().pow(2).mean(dim=-1, keepdim=True) + eps)).type_as(
+        attn_ref
+    )
+    y_ref = a_norm_ref.reshape(batch, seq_len, -1).contiguous() * torch.sigmoid(gate_ref)
+    y_got = fused_rms_norm_sigmoid_mul(attn_got, gate_got, eps)
+
+    atol, rtol = (1e-5, 1e-5) if dtype == torch.float32 else (2e-2, 2e-2)
+    torch.testing.assert_close(y_got, y_ref, atol=atol, rtol=rtol)
+
+    (y_ref * dy).sum().backward()
+    (y_got * dy).sum().backward()
+    torch.testing.assert_close(base_got.grad, base_ref.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(gate_got.grad, gate_ref.grad, atol=atol, rtol=rtol)
+
+
+# --- Glimmer 2-Output Centered Norm + Residual Add + Pre-FFN Norm ----------------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("train_weight", [True, False], ids=["trainable_w", "frozen_w"])
+@pytest.mark.parametrize("grad_mode", ["both", "ffn_only", "mid_only"])
+def test_centered_rms_norm_residual_add_and_norm_forward_and_backward_match_reference(dtype, train_weight, grad_mode):
+    torch.manual_seed(27)
+    res_ref = torch.randn(2, 7, 48, dtype=dtype, requires_grad=True)
+    x_ref = torch.randn(2, 7, 48, dtype=dtype, requires_grad=True)
+    w1_ref = (torch.randn(48, dtype=dtype) * 0.2).detach().requires_grad_(train_weight)
+    w2_ref = (torch.randn(48, dtype=dtype) * 0.2).detach().requires_grad_(train_weight)
+
+    res_got = res_ref.detach().clone().requires_grad_(True)
+    x_got = x_ref.detach().clone().requires_grad_(True)
+    w1_got = w1_ref.detach().clone().requires_grad_(train_weight)
+    w2_got = w2_ref.detach().clone().requires_grad_(train_weight)
+
+    mid_ref = res_ref + _centered_rms_norm_ref(x_ref, w1_ref, 1e-5, add_in_weight_dtype=False)
+    ffn_ref = _centered_rms_norm_ref(mid_ref, w2_ref, 1e-6, add_in_weight_dtype=False)
+    mid_got, ffn_got = centered_rms_norm_residual_add_and_norm(
+        res_got, x_got, w1_got, 1e-5, w2_got, 1e-6, add_in_weight_dtype=False
+    )
+    assert torch.equal(mid_got, mid_ref)
+    assert torch.equal(ffn_got, ffn_ref)
+
+    d_mid = torch.randn_like(mid_ref)
+    d_ffn = torch.randn_like(ffn_ref)
+    if grad_mode == "both":
+        loss_ref = (mid_ref * d_mid).sum() + (ffn_ref * d_ffn).sum()
+        loss_got = (mid_got * d_mid).sum() + (ffn_got * d_ffn).sum()
+    elif grad_mode == "ffn_only":
+        loss_ref = (ffn_ref * d_ffn).sum()
+        loss_got = (ffn_got * d_ffn).sum()
+    else:
+        loss_ref = (mid_ref * d_mid).sum()
+        loss_got = (mid_got * d_mid).sum()
+    loss_ref.backward()
+    loss_got.backward()
+
+    atol, rtol = (1e-5, 1e-5) if dtype == torch.float32 else (2e-2, 2e-2)
+    torch.testing.assert_close(res_got.grad, res_ref.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(x_got.grad, x_ref.grad, atol=atol, rtol=rtol)
+    if train_weight:
+        torch.testing.assert_close(w1_got.grad, w1_ref.grad, atol=atol, rtol=rtol)
+        if grad_mode == "mid_only":
+            assert torch.equal(w2_got.grad, torch.zeros_like(w2_got))
+        else:
+            torch.testing.assert_close(w2_got.grad, w2_ref.grad, atol=atol, rtol=rtol)
+    else:
+        assert w1_got.grad is None and w2_got.grad is None
+
+
+# --- Spark 3-in-1 & 2-in-1 Decoder Layer Norm + Residual Gate Mega-Fusions -------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("gate_dtype", [torch.float32, torch.bfloat16], ids=["gate_fp32", "gate_bf16"])
+@pytest.mark.parametrize("train_params", [True, False], ids=["trainable", "frozen_lora"])
+def test_spark_rms_norm_residual_gate_and_centered_norm_parity(dtype, gate_dtype, train_params):
+    torch.manual_seed(28)
+    res_ref = torch.randn(2, 7, 48, dtype=dtype, requires_grad=True)
+    x_ref = torch.randn(2, 7, 48, dtype=dtype, requires_grad=True)
+    gate_vals = torch.cat([torch.randn(16) * 2.0, torch.full((16,), 20.0), torch.full((16,), -20.0)]).to(gate_dtype)
+    gate_ref = gate_vals.clone().detach().requires_grad_(train_params)
+    w2_ref = (torch.randn(48, dtype=dtype) * 0.2).detach().requires_grad_(train_params)
+
+    res_got = res_ref.detach().clone().requires_grad_(True)
+    x_got = x_ref.detach().clone().requires_grad_(True)
+    gate_got = gate_ref.detach().clone().requires_grad_(train_params)
+    w2_got = w2_ref.detach().clone().requires_grad_(train_params)
+
+    post_eps, temp, gate_eps, pre_eps = 1e-5, 1.5, 1e-3, 1e-6
+    normed_ref = (x_ref.float() * torch.rsqrt(x_ref.float().pow(2).mean(dim=-1, keepdim=True) + post_eps)).type_as(
+        x_ref
+    )
+    mid_ref = _residual_gate_ref(res_ref, normed_ref, gate_ref, temp, gate_eps)
+    ffn_ref = _centered_rms_norm_ref(mid_ref, w2_ref, pre_eps, add_in_weight_dtype=True)
+
+    saved: list[tuple[int, ...]] = []
+    with torch.autograd.graph.saved_tensors_hooks(lambda t: (saved.append(tuple(t.shape)), t)[1], lambda t: t):
+        mid_got, ffn_got = rms_norm_residual_gate_and_centered_norm(
+            res_got, x_got, gate_got, w2_got, post_eps, temp, gate_eps, pre_eps
+        )
+    assert torch.equal(mid_got, mid_ref)
+    assert torch.equal(ffn_got, ffn_ref)
+    if not train_params:
+        # Frozen gate must NOT pin res_2d (only x_2d and mid_2d have shape (14, 48)).
+        assert saved.count((14, 48)) == 2
+
+    d_mid = torch.randn_like(mid_ref)
+    d_ffn = torch.randn_like(ffn_ref)
+    ((mid_ref * d_mid).sum() + (ffn_ref * d_ffn).sum()).backward()
+    ((mid_got * d_mid).sum() + (ffn_got * d_ffn).sum()).backward()
+
+    atol, rtol = (1e-5, 1e-5) if dtype == torch.float32 and gate_dtype == torch.float32 else (2e-2, 2e-2)
+    torch.testing.assert_close(res_got.grad, res_ref.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(x_got.grad, x_ref.grad, atol=atol, rtol=rtol)
+    if train_params:
+        torch.testing.assert_close(gate_got.grad, gate_ref.grad, atol=atol, rtol=rtol)
+        torch.testing.assert_close(w2_got.grad, w2_ref.grad, atol=atol, rtol=rtol)
+    else:
+        assert gate_got.grad is None and w2_got.grad is None
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("gate_dtype", [torch.float32, torch.bfloat16], ids=["gate_fp32", "gate_bf16"])
+@pytest.mark.parametrize("train_params", [True, False], ids=["trainable", "frozen_lora"])
+def test_spark_input_scaled_rms_norm_residual_gate_parity(dtype, gate_dtype, train_params):
+    torch.manual_seed(29)
+    res_ref = torch.randn(2, 7, 48, dtype=dtype, requires_grad=True)
+    x_ref = torch.randn(2, 7, 48, dtype=dtype, requires_grad=True)
+    w_ref = (torch.randn(48, dtype=dtype) * 0.25).detach().requires_grad_(train_params)
+    gate_vals = torch.cat([torch.randn(16) * 2.0, torch.full((16,), 20.0), torch.full((16,), -20.0)]).to(gate_dtype)
+    gate_ref = gate_vals.clone().detach().requires_grad_(train_params)
+
+    res_got = res_ref.detach().clone().requires_grad_(True)
+    x_got = x_ref.detach().clone().requires_grad_(True)
+    w_got = w_ref.detach().clone().requires_grad_(train_params)
+    gate_got = gate_ref.detach().clone().requires_grad_(train_params)
+
+    norm_eps, temp, gate_eps = 1e-5, 1.5, 1e-3
+    normed_ref = _input_scaled_rms_norm_ref(x_ref, w_ref, norm_eps)
+    out_ref = _residual_gate_ref(res_ref, normed_ref, gate_ref, temp, gate_eps)
+
+    saved: list[tuple[int, ...]] = []
+    with torch.autograd.graph.saved_tensors_hooks(lambda t: (saved.append(tuple(t.shape)), t)[1], lambda t: t):
+        out_got = input_scaled_rms_norm_residual_gate(res_got, x_got, w_got, gate_got, norm_eps, temp, gate_eps)
+    assert torch.equal(out_got, out_ref)
+    if not train_params:
+        # Frozen gate must NOT pin res_2d (only x_2d has shape (14, 48)).
+        assert saved.count((14, 48)) == 1
+
+    dy = torch.randn_like(out_ref)
+    (out_ref * dy).sum().backward()
+    (out_got * dy).sum().backward()
+
+    atol, rtol = (1e-5, 1e-5) if dtype == torch.float32 and gate_dtype == torch.float32 else (2e-2, 2e-2)
+    torch.testing.assert_close(res_got.grad, res_ref.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(x_got.grad, x_ref.grad, atol=atol, rtol=rtol)
+    if train_params:
+        torch.testing.assert_close(w_got.grad, w_ref.grad, atol=atol, rtol=rtol)
+        torch.testing.assert_close(gate_got.grad, gate_ref.grad, atol=atol, rtol=rtol)
+    else:
+        assert w_got.grad is None and gate_got.grad is None
 
 
 # --- CPU Pass-Through Preservation (runs when transformers >= 5.24 ships Muse models) --------------------------------

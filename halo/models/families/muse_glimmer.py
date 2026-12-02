@@ -1,6 +1,6 @@
-"""Muse Glimmer CUDA kernel patches: centered RMSNorm (with post-sublayer residual fusion), native F.rms_norm,
-fused SwiGLU, out-of-place Triton RoPE, strided sigmoid attention gating, and big-chunk softcapped linear
-cross-entropy. CPU and fp64 calls delegate straight to upstream transformers."""
+"""Muse Glimmer CUDA kernel patches: centered RMSNorm (with post-sublayer residual + pre-FFN norm fusion), native
+F.rms_norm, zero-copy QK-norm/scale/RoPE, fused SwiGLU, zero-cast LoRA linear, strided sigmoid attention gating, and
+compacted big-chunk softcapped linear cross-entropy. CPU and fp64 calls delegate straight to upstream transformers."""
 
 from __future__ import annotations
 
@@ -13,19 +13,24 @@ import torch.nn.functional as F
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, is_silu_activation
+from halo.kernels.fused_lora import fused_lora_linear
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.muse_ops import (
     centered_rms_norm,
     centered_rms_norm_residual_add,
+    centered_rms_norm_residual_add_and_norm,
+    fused_qk_norm_scale_rope,
     fused_rope,
     fused_sigmoid_mul,
     warm_centered_rms_norm_kernels,
+    warm_qk_norm_scale_rope_kernels,
     warm_rope_and_sigmoid_mul_kernels,
 )
 from halo.kernels.softcap_cross_entropy import (
     FUSED_CE_DTYPES,
     can_fuse_lm_head,
     fused_softcap_linear_cross_entropy,
+    resolve_valid_label_indices,
     shift_causal_labels,
     warm_softcap_cross_entropy_kernels,
 )
@@ -39,24 +44,99 @@ logger = logging.getLogger(__name__)
 _PATCHED_ATTR = "_halo_muse_glimmer_fused"
 _SILU_ATTR = "_halo_muse_glimmer_is_silu"
 _FUSED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_MAX_QK_ROPE_DIM = 512
 _SILU_COMBINE = GluCombine.silu()
 
 
-def _can_fuse_centered_norm_add(norm: nn.Module, residual: torch.Tensor, hidden_states: torch.Tensor) -> bool:
+def _has_hooks(module: nn.Module) -> bool:
+    return bool(
+        module._forward_pre_hooks or module._forward_hooks or module._backward_pre_hooks or module._backward_hooks
+    )
+
+
+def _supports_centered_norm_add(norm: nn.Module, residual: torch.Tensor, hidden_states: torch.Tensor) -> bool:
     return (
         isinstance(norm, modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm)
         and "forward" not in norm.__dict__
-        and not norm._forward_pre_hooks
-        and not norm._forward_hooks
-        and not norm._backward_pre_hooks
-        and not norm._backward_hooks
+        and not _has_hooks(norm)
         and not hasattr(norm.weight, "to_local")
+        and not hasattr(residual, "to_local")
+        and not hasattr(hidden_states, "to_local")
         and hidden_states.is_cuda
         and residual.is_cuda
         and residual.device == hidden_states.device
         and residual.shape == hidden_states.shape
         and hidden_states.dtype == residual.dtype
         and hidden_states.dtype in _FUSED_DTYPES
+        and norm.weight.dtype in _FUSED_DTYPES
+    )
+
+
+def _supports_centered_norm_add_and_norm(
+    post_norm: nn.Module, pre_norm: nn.Module, residual: torch.Tensor, hidden_states: torch.Tensor
+) -> bool:
+    return _supports_centered_norm_add(post_norm, residual, hidden_states) and (
+        isinstance(pre_norm, modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm)
+        and "forward" not in pre_norm.__dict__
+        and not _has_hooks(pre_norm)
+        and not hasattr(pre_norm.weight, "to_local")
+        and pre_norm.weight.dtype in _FUSED_DTYPES
+    )
+
+
+def _supports_fused_qk_norm_scale_rope(
+    attn: nn.Module,
+    q_bshd: torch.Tensor,
+    k_bshd: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+) -> bool:
+    qk_norm = getattr(attn, "qk_norm", None)
+    if (
+        not isinstance(qk_norm, modeling_muse_glimmer.MuseGlimmerRMSNorm)
+        or qk_norm.with_scale
+        or "forward" in qk_norm.__dict__
+        or _has_hooks(qk_norm)
+    ):
+        return False
+    if (
+        not q_bshd.is_cuda
+        or not k_bshd.is_cuda
+        or k_bshd.device != q_bshd.device
+        or q_bshd.dtype not in _FUSED_DTYPES
+        or k_bshd.dtype != q_bshd.dtype
+        or q_bshd.ndim != 4
+        or k_bshd.ndim != 4
+        or k_bshd.shape[0] != q_bshd.shape[0]
+        or k_bshd.shape[1] != q_bshd.shape[1]
+        or k_bshd.shape[3] != q_bshd.shape[3]
+        or q_bshd.shape[3] % 2 != 0
+        or not 0 < q_bshd.shape[3] <= _MAX_QK_ROPE_DIM
+        or hasattr(q_bshd, "to_local")
+        or hasattr(k_bshd, "to_local")
+    ):
+        return False
+    if position_embeddings is None:
+        return True
+    cos, sin = position_embeddings
+    return (
+        cos.is_cuda
+        and sin.is_cuda
+        and cos.device == q_bshd.device
+        and sin.device == q_bshd.device
+        and cos.dtype in _FUSED_DTYPES
+        and sin.dtype in _FUSED_DTYPES
+        and cos.ndim == 3
+        and sin.ndim == 3
+        and cos.shape[0] in (1, q_bshd.shape[0])
+        and sin.shape[0] in (1, q_bshd.shape[0])
+        and cos.shape[1] in (1, q_bshd.shape[1])
+        and sin.shape[1] in (1, q_bshd.shape[1])
+        and cos.shape[2] == q_bshd.shape[3]
+        and sin.shape[2] == q_bshd.shape[3]
+        and not cos.requires_grad
+        and not sin.requires_grad
+        and not hasattr(cos, "to_local")
+        and not hasattr(sin, "to_local")
     )
 
 
@@ -99,11 +179,11 @@ def _build_mlp_forward(upstream):
             setattr(self, _SILU_ATTR, is_silu)
         if not is_silu:
             return upstream(self, x)
-        gate = self.gate_proj(x)
-        up = self.up_proj(x)
+        gate = fused_lora_linear(self.gate_proj, x)
+        up = fused_lora_linear(self.up_proj, x)
         if hasattr(gate, "to_local") or hasattr(up, "to_local"):
-            return self.down_proj(self.act_fn(gate) * up)
-        return self.down_proj(_SILU_COMBINE(gate, up))
+            return fused_lora_linear(self.down_proj, self.act_fn(gate) * up)
+        return fused_lora_linear(self.down_proj, _SILU_COMBINE(gate, up))
 
     setattr(forward, _PATCHED_ATTR, True)
     return forward
@@ -173,16 +253,23 @@ def _build_attention_forward(upstream):
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
-        query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-        key_states = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        q_bshd = fused_lora_linear(self.q_proj, hidden_states).view(hidden_shape)
+        k_bshd = fused_lora_linear(self.k_proj, hidden_states).view(hidden_shape)
+        value_states = fused_lora_linear(self.v_proj, hidden_states).view(hidden_shape).transpose(1, 2)
 
-        query_states = self.qk_norm(query_states) * self.qk_scale_factor
-        key_states = self.qk_norm(key_states)
-
-        if position_embeddings is not None:
-            cos, sin = position_embeddings
-            query_states, key_states = modeling_muse_glimmer.apply_rotary_pos_emb(query_states, key_states, cos, sin)
+        if _supports_fused_qk_norm_scale_rope(self, q_bshd, k_bshd, position_embeddings):
+            cos, sin = position_embeddings if position_embeddings is not None else (None, None)
+            query_states, key_states = fused_qk_norm_scale_rope(
+                q_bshd, k_bshd, cos, sin, self.qk_scale_factor, self.qk_norm.eps
+            )
+        else:
+            query_states = self.qk_norm(q_bshd.transpose(1, 2)) * self.qk_scale_factor
+            key_states = self.qk_norm(k_bshd.transpose(1, 2))
+            if position_embeddings is not None:
+                cos, sin = position_embeddings
+                query_states, key_states = modeling_muse_glimmer.apply_rotary_pos_emb(
+                    query_states, key_states, cos, sin
+                )
 
         if cache is not None:
             key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
@@ -203,7 +290,7 @@ def _build_attention_forward(upstream):
             **kwargs,
         )
 
-        gate_logits = self.gate_proj(hidden_states)
+        gate_logits = fused_lora_linear(self.gate_proj, hidden_states)
         if (
             attn_output.is_cuda
             and attn_output.dtype in _FUSED_DTYPES
@@ -215,7 +302,7 @@ def _build_attention_forward(upstream):
         else:
             attn_output = attn_output.reshape(*input_shape, -1).contiguous()
             attn_output = attn_output * torch.sigmoid(gate_logits)
-        attn_output = self.o_proj(attn_output)
+        attn_output = fused_lora_linear(self.o_proj, attn_output)
         return attn_output, attn_weights
 
     setattr(forward, _PATCHED_ATTR, True)
@@ -255,18 +342,30 @@ def _build_decoder_layer_forward(upstream):
             **kwargs,
         )
         post_attn_norm = self.post_attention_layernorm
-        if _can_fuse_centered_norm_add(post_attn_norm, residual, hidden_states):
-            hidden_states = centered_rms_norm_residual_add(
-                residual, hidden_states, post_attn_norm.weight, post_attn_norm.eps, add_in_weight_dtype=False
+        pre_ffn_norm = self.pre_feedforward_layernorm
+        if _supports_centered_norm_add_and_norm(post_attn_norm, pre_ffn_norm, residual, hidden_states):
+            residual, hidden_states = centered_rms_norm_residual_add_and_norm(
+                residual,
+                hidden_states,
+                post_attn_norm.weight,
+                post_attn_norm.eps,
+                pre_ffn_norm.weight,
+                pre_ffn_norm.eps,
+                add_in_weight_dtype=False,
             )
         else:
-            hidden_states = residual + post_attn_norm(hidden_states)
+            if _supports_centered_norm_add(post_attn_norm, residual, hidden_states):
+                hidden_states = centered_rms_norm_residual_add(
+                    residual, hidden_states, post_attn_norm.weight, post_attn_norm.eps, add_in_weight_dtype=False
+                )
+            else:
+                hidden_states = residual + post_attn_norm(hidden_states)
+            residual = hidden_states
+            hidden_states = pre_ffn_norm(hidden_states)
 
-        residual = hidden_states
-        hidden_states = self.pre_feedforward_layernorm(hidden_states)
         hidden_states = self.mlp(hidden_states)
         post_ffn_norm = self.post_feedforward_layernorm
-        if _can_fuse_centered_norm_add(post_ffn_norm, residual, hidden_states):
+        if _supports_centered_norm_add(post_ffn_norm, residual, hidden_states):
             hidden_states = centered_rms_norm_residual_add(
                 residual, hidden_states, post_ffn_norm.weight, post_ffn_norm.eps, add_in_weight_dtype=False
             )
@@ -334,6 +433,11 @@ def _build_conditional_generation_forward(upstream):
         model_kwargs.pop("skip_logits", None)
         model_kwargs.pop("use_token_scaling", None)
 
+        # Compact masked tokens before the backbone so CUDA nonzero does not drain a deep decoder queue.
+        if shift_labels is None:
+            shift_labels = shift_causal_labels(labels, ignore_index=ignore_index)
+        valid_idx = resolve_valid_label_indices(shift_labels, ignore_index=ignore_index)
+
         outputs = self.model(
             input_ids=input_ids,
             pixel_values=pixel_values,
@@ -375,9 +479,9 @@ def _build_conditional_generation_forward(upstream):
                 video_outputs=outputs.video_outputs,
             )
 
-        if shift_labels is None:
-            shift_labels = shift_causal_labels(labels, ignore_index=ignore_index)
         shift_labels = shift_labels.to(hidden_states.device)
+        if valid_idx is not None:
+            valid_idx = valid_idx.to(hidden_states.device)
         loss, token_accuracy = fused_softcap_linear_cross_entropy(
             hidden_states,
             self.lm_head.weight,
@@ -386,6 +490,7 @@ def _build_conditional_generation_forward(upstream):
             softcap=text_cfg.final_logit_softcapping,
             num_items_in_batch=num_items_in_batch,
             ignore_index=ignore_index,
+            valid_idx=valid_idx,
         )
         result = modeling_muse_glimmer.MuseGlimmerCausalLMOutputWithPast(
             loss=loss,
@@ -405,6 +510,11 @@ def _build_conditional_generation_forward(upstream):
 
 def _local_tensor(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.to_local() if hasattr(tensor, "to_local") else tensor
+
+
+def _proj_weight(module: nn.Module) -> torch.Tensor:
+    base = module.get_base_layer() if hasattr(module, "get_base_layer") else module
+    return _local_tensor(base.weight)
 
 
 def warm_muse_glimmer_kernels(model: nn.Module) -> None:
@@ -432,17 +542,19 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
                 norm_layouts.add((dev, w.dtype, w.shape[-1], norm.eps))
         attn = layer.self_attn
         if hasattr(attn, "q_proj") and hasattr(attn, "k_proj"):
-            q_w = _local_tensor(attn.q_proj.weight)
-            k_w = _local_tensor(attn.k_proj.weight)
+            q_w = _proj_weight(attn.q_proj)
+            k_w = _proj_weight(attn.k_proj)
             if q_w.dtype in _FUSED_DTYPES:
                 dev = q_w.device if q_w.device.type == "cuda" else default_device
                 num_q_heads = q_w.shape[0] // attn.head_dim
                 num_kv_heads = k_w.shape[0] // attn.head_dim
+                qk_eps = float(getattr(attn.qk_norm, "eps", 1e-6))
+                qk_scale = float(getattr(attn, "qk_scale_factor", 1.0))
                 for dtype in {q_w.dtype, torch.bfloat16}:
-                    attn_layouts.add((dev, dtype, num_q_heads, num_kv_heads, attn.head_dim))
+                    attn_layouts.add((dev, dtype, num_q_heads, num_kv_heads, attn.head_dim, qk_scale, qk_eps))
         mlp = layer.mlp
         if hasattr(mlp, "gate_proj"):
-            g_w = _local_tensor(mlp.gate_proj.weight)
+            g_w = _proj_weight(mlp.gate_proj)
             if g_w.dtype in _FUSED_DTYPES:
                 dev = g_w.device if g_w.device.type == "cuda" else default_device
                 for dtype in {g_w.dtype, torch.bfloat16}:
@@ -453,9 +565,17 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
             {(w_dtype, w_dtype), (torch.bfloat16, w_dtype), (torch.bfloat16, torch.bfloat16)}, key=str
         ):
             warm_centered_rms_norm_kernels(
-                device, act_dtype, weight_dtype, hidden_size, eps, add_in_weight_dtype=False, with_residual_add=True
+                device,
+                act_dtype,
+                weight_dtype,
+                hidden_size,
+                eps,
+                add_in_weight_dtype=False,
+                with_residual_add=True,
+                with_residual_add_and_norm=True,
             )
-    for device, dtype, num_q_heads, num_kv_heads, head_dim in sorted(attn_layouts, key=str):
+    for device, dtype, num_q_heads, num_kv_heads, head_dim, qk_scale, qk_eps in sorted(attn_layouts, key=str):
+        warm_qk_norm_scale_rope_kernels(device, dtype, num_q_heads, num_kv_heads, head_dim, qk_scale, qk_eps)
         warm_rope_and_sigmoid_mul_kernels(device, dtype, num_q_heads, num_kv_heads, head_dim)
     if fused_glu_enabled():
         for device, dtype, width in sorted(mlp_layouts, key=str):
@@ -540,4 +660,4 @@ def apply_muse_glimmer_patches() -> None:
     patch_layer_forward(head_cls, _build_conditional_generation_forward(head_cls.forward))
     register_kernel_warmup(warm_muse_glimmer_kernels)
     if is_global_main_process():
-        logger.info("Patched Muse Glimmer text norms, MLP, RoPE, attention gating, and fused softcap LM head")
+        logger.info("Patched Muse Glimmer text norms, MLP, QK-RoPE, LoRA, attention gating, and fused softcap LM head")

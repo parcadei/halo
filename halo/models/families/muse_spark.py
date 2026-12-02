@@ -1,6 +1,6 @@
 """Muse Spark's residual-gate fp32 precision fix and CUDA kernel patches: centered and input-scaled RMSNorms,
-fused residual gate, out-of-place Triton RoPE, strided post-o_norm sigmoid gating, and big-chunk softcapped
-linear cross-entropy. CPU and fp64 calls keep upstream precision bit for bit."""
+fused residual-gate mega-fusions, zero-copy QK-norm/scale/RoPE, zero-cast LoRA linear, fused per-head o_norm +
+sigmoid gating, and compacted big-chunk softcapped linear cross-entropy. CPU and fp64 calls keep upstream precision."""
 
 from __future__ import annotations
 
@@ -11,22 +11,31 @@ import torch
 import torch.nn as nn
 from transformers.models.muse_spark import modeling_muse_spark
 
+from halo.kernels.fused_lora import fused_lora_linear
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.muse_ops import (
     centered_rms_norm,
+    fused_qk_norm_scale_rope,
     fused_residual_gate,
+    fused_rms_norm_sigmoid_mul,
     fused_rope,
     fused_sigmoid_mul,
     input_scaled_rms_norm,
+    input_scaled_rms_norm_residual_gate,
+    rms_norm_residual_gate_and_centered_norm,
     warm_centered_rms_norm_kernels,
     warm_input_scaled_rms_norm_kernels,
+    warm_qk_norm_scale_rope_kernels,
     warm_residual_gate_kernels,
+    warm_rms_norm_sigmoid_mul_kernels,
     warm_rope_and_sigmoid_mul_kernels,
+    warm_spark_decoder_layer_fused_kernels,
 )
 from halo.kernels.softcap_cross_entropy import (
     FUSED_CE_DTYPES,
     can_fuse_lm_head,
     fused_softcap_linear_cross_entropy,
+    resolve_valid_label_indices,
     shift_causal_labels,
     warm_softcap_cross_entropy_kernels,
 )
@@ -42,10 +51,22 @@ UPSTREAM_RESIDUAL_GATE_FORWARD = modeling_muse_spark.MuseSparkResidualGate.forwa
 
 _PATCHED_ATTR = "_halo_muse_spark_fused"
 _FUSED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_MAX_QK_ROPE_DIM = 512
 
 
 def _local_tensor(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.to_local() if hasattr(tensor, "to_local") else tensor
+
+
+def _proj_weight(module: nn.Module) -> torch.Tensor:
+    base = module.get_base_layer() if hasattr(module, "get_base_layer") else module
+    return _local_tensor(base.weight)
+
+
+def _has_hooks(module: nn.Module) -> bool:
+    return bool(
+        module._forward_pre_hooks or module._forward_hooks or module._backward_pre_hooks or module._backward_hooks
+    )
 
 
 def _residual_gate_forward(self, residual: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -62,6 +83,148 @@ def _residual_gate_forward(self, residual: torch.Tensor, hidden_states: torch.Te
     beta = torch.sigmoid(w)
     alpha = torch.sqrt(torch.clamp(torch.sigmoid(-w) * (1.0 + beta), min=self.eps))
     return (alpha * residual + beta * hidden_states).to(residual.dtype)
+
+
+def _supports_fused_qk_norm_scale_rope(
+    attn: nn.Module,
+    q_bshd: torch.Tensor,
+    k_bshd: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+) -> bool:
+    qk_norm = getattr(attn, "qk_norm", None)
+    if (
+        not isinstance(qk_norm, modeling_muse_spark.MuseSparkRMSNorm)
+        or qk_norm.with_scale
+        or "forward" in qk_norm.__dict__
+        or _has_hooks(qk_norm)
+    ):
+        return False
+    if (
+        not q_bshd.is_cuda
+        or not k_bshd.is_cuda
+        or k_bshd.device != q_bshd.device
+        or q_bshd.dtype not in _FUSED_DTYPES
+        or k_bshd.dtype != q_bshd.dtype
+        or q_bshd.ndim != 4
+        or k_bshd.ndim != 4
+        or k_bshd.shape[0] != q_bshd.shape[0]
+        or k_bshd.shape[1] != q_bshd.shape[1]
+        or k_bshd.shape[3] != q_bshd.shape[3]
+        or q_bshd.shape[3] % 2 != 0
+        or not 0 < q_bshd.shape[3] <= _MAX_QK_ROPE_DIM
+        or hasattr(q_bshd, "to_local")
+        or hasattr(k_bshd, "to_local")
+    ):
+        return False
+    if position_embeddings is None:
+        return True
+    cos, sin = position_embeddings
+    return (
+        cos.is_cuda
+        and sin.is_cuda
+        and cos.device == q_bshd.device
+        and sin.device == q_bshd.device
+        and cos.dtype in _FUSED_DTYPES
+        and sin.dtype in _FUSED_DTYPES
+        and cos.ndim == 3
+        and sin.ndim == 3
+        and cos.shape[0] in (1, q_bshd.shape[0])
+        and sin.shape[0] in (1, q_bshd.shape[0])
+        and cos.shape[1] in (1, q_bshd.shape[1])
+        and sin.shape[1] in (1, q_bshd.shape[1])
+        and cos.shape[2] == q_bshd.shape[3]
+        and sin.shape[2] == q_bshd.shape[3]
+        and not cos.requires_grad
+        and not sin.requires_grad
+        and not hasattr(cos, "to_local")
+        and not hasattr(sin, "to_local")
+    )
+
+
+def _supports_fused_o_norm_sigmoid_mul(
+    o_norm: nn.Module, attn_output: torch.Tensor, gate_logits: torch.Tensor
+) -> bool:
+    return (
+        isinstance(o_norm, modeling_muse_spark.MuseSparkRMSNorm)
+        and not o_norm.with_scale
+        and "forward" not in o_norm.__dict__
+        and not _has_hooks(o_norm)
+        and attn_output.is_cuda
+        and gate_logits.is_cuda
+        and gate_logits.device == attn_output.device
+        and attn_output.dtype in _FUSED_DTYPES
+        and gate_logits.dtype == attn_output.dtype
+        and attn_output.ndim == 4
+        and attn_output.stride(-1) == 1
+        and 0 < attn_output.shape[-1] <= _MAX_QK_ROPE_DIM
+        and attn_output.shape[0] * attn_output.shape[1] == gate_logits.reshape(-1, gate_logits.shape[-1]).shape[0]
+        and attn_output.shape[2] * attn_output.shape[3] == gate_logits.shape[-1]
+        and not hasattr(attn_output, "to_local")
+        and not hasattr(gate_logits, "to_local")
+    )
+
+
+def _supports_spark_attn_post_fuse(
+    post_norm: nn.Module,
+    gate: nn.Module,
+    pre_norm: nn.Module,
+    residual: torch.Tensor,
+    hidden_states: torch.Tensor,
+) -> bool:
+    return (
+        isinstance(post_norm, modeling_muse_spark.MuseSparkRMSNorm)
+        and not post_norm.with_scale
+        and isinstance(gate, modeling_muse_spark.MuseSparkResidualGate)
+        and type(gate).forward is _residual_gate_forward
+        and isinstance(pre_norm, modeling_muse_spark.MuseSparkTextCenteredRMSNorm)
+        and "forward" not in post_norm.__dict__
+        and "forward" not in gate.__dict__
+        and "forward" not in pre_norm.__dict__
+        and not _has_hooks(post_norm)
+        and not _has_hooks(gate)
+        and not _has_hooks(pre_norm)
+        and not hasattr(gate.gate, "to_local")
+        and not hasattr(pre_norm.weight, "to_local")
+        and not hasattr(residual, "to_local")
+        and not hasattr(hidden_states, "to_local")
+        and residual.is_cuda
+        and hidden_states.is_cuda
+        and residual.device == hidden_states.device
+        and residual.shape == hidden_states.shape
+        and residual.dtype == hidden_states.dtype
+        and residual.dtype in _FUSED_DTYPES
+        and gate.gate.dtype in _FUSED_DTYPES
+        and pre_norm.weight.dtype in _FUSED_DTYPES
+    )
+
+
+def _supports_spark_ffn_post_fuse(
+    post_norm: nn.Module,
+    gate: nn.Module,
+    residual: torch.Tensor,
+    hidden_states: torch.Tensor,
+) -> bool:
+    return (
+        isinstance(post_norm, modeling_muse_spark.MuseSparkTextInputScaledRMSNorm)
+        and isinstance(gate, modeling_muse_spark.MuseSparkResidualGate)
+        and type(gate).forward is _residual_gate_forward
+        and "forward" not in post_norm.__dict__
+        and "forward" not in gate.__dict__
+        and not _has_hooks(post_norm)
+        and not _has_hooks(gate)
+        and not hasattr(post_norm.weight, "to_local")
+        and not hasattr(gate.gate, "to_local")
+        and not hasattr(residual, "to_local")
+        and not hasattr(hidden_states, "to_local")
+        and residual.is_cuda
+        and hidden_states.is_cuda
+        and residual.device == hidden_states.device
+        and residual.shape == hidden_states.shape
+        and residual.dtype == hidden_states.dtype
+        and residual.dtype in _FUSED_DTYPES
+        and post_norm.weight.dtype in _FUSED_DTYPES
+        and gate.gate.dtype in _FUSED_DTYPES
+    )
 
 
 def _build_centered_rms_norm_forward(upstream):
@@ -150,16 +313,21 @@ def _build_attention_forward(upstream):
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
-        query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-        key_states = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        q_bshd = fused_lora_linear(self.q_proj, hidden_states).view(hidden_shape)
+        k_bshd = fused_lora_linear(self.k_proj, hidden_states).view(hidden_shape)
+        value_states = fused_lora_linear(self.v_proj, hidden_states).view(hidden_shape).transpose(1, 2)
 
-        query_states = self.qk_norm(query_states) * self.qk_scale_factor
-        key_states = self.qk_norm(key_states)
-
-        if position_embeddings is not None:
-            cos, sin = position_embeddings
-            query_states, key_states = modeling_muse_spark.apply_rotary_pos_emb(query_states, key_states, cos, sin)
+        if _supports_fused_qk_norm_scale_rope(self, q_bshd, k_bshd, position_embeddings):
+            cos, sin = position_embeddings if position_embeddings is not None else (None, None)
+            query_states, key_states = fused_qk_norm_scale_rope(
+                q_bshd, k_bshd, cos, sin, self.qk_scale_factor, self.qk_norm.eps
+            )
+        else:
+            query_states = self.qk_norm(q_bshd.transpose(1, 2)) * self.qk_scale_factor
+            key_states = self.qk_norm(k_bshd.transpose(1, 2))
+            if position_embeddings is not None:
+                cos, sin = position_embeddings
+                query_states, key_states = modeling_muse_spark.apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
         if cache is not None:
             key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
@@ -180,22 +348,98 @@ def _build_attention_forward(upstream):
             **kwargs,
         )
 
-        # Spark runs per-head weightless o_norm BEFORE the sigmoid output gate.
-        attn_output = self.o_norm(attn_output)
-        gate_logits = self.gate_proj(hidden_states)
-        if (
-            attn_output.is_cuda
-            and attn_output.dtype in _FUSED_DTYPES
-            and gate_logits.dtype == attn_output.dtype
-            and not hasattr(attn_output, "to_local")
-            and not hasattr(gate_logits, "to_local")
-        ):
-            attn_output = fused_sigmoid_mul(attn_output, gate_logits)
+        gate_logits = fused_lora_linear(self.gate_proj, hidden_states)
+        if _supports_fused_o_norm_sigmoid_mul(self.o_norm, attn_output, gate_logits):
+            attn_output = fused_rms_norm_sigmoid_mul(attn_output, gate_logits, self.o_norm.eps)
         else:
-            attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-            attn_output = attn_output * torch.sigmoid(gate_logits)
-        attn_output = self.o_proj(attn_output)
+            attn_output = self.o_norm(attn_output)
+            if (
+                attn_output.is_cuda
+                and attn_output.dtype in _FUSED_DTYPES
+                and gate_logits.dtype == attn_output.dtype
+                and not hasattr(attn_output, "to_local")
+                and not hasattr(gate_logits, "to_local")
+            ):
+                attn_output = fused_sigmoid_mul(attn_output, gate_logits)
+            else:
+                attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+                attn_output = attn_output * torch.sigmoid(gate_logits)
+        attn_output = fused_lora_linear(self.o_proj, attn_output)
         return attn_output, attn_weights
+
+    setattr(forward, _PATCHED_ATTR, True)
+    return forward
+
+
+def _build_decoder_layer_forward(upstream):
+    @takes_legacy_cache_names
+    @functools.wraps(upstream)
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        **kwargs,
+    ) -> torch.Tensor:
+        if not hidden_states.is_cuda or hidden_states.dtype not in _FUSED_DTYPES:
+            return upstream(
+                self,
+                hidden_states,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                **kwargs,
+            )
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states, _ = self.self_attn(
+            hidden_states=hidden_states,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            **kwargs,
+        )
+        post_attn_norm = self.post_attention_layernorm
+        attn_gate = self.post_attention_residual_gate
+        pre_ffn_norm = self.pre_feedforward_layernorm
+        if _supports_spark_attn_post_fuse(post_attn_norm, attn_gate, pre_ffn_norm, residual, hidden_states):
+            residual, hidden_states = rms_norm_residual_gate_and_centered_norm(
+                residual,
+                hidden_states,
+                attn_gate.gate,
+                pre_ffn_norm.weight,
+                post_attn_norm.eps,
+                attn_gate.temperature,
+                attn_gate.eps,
+                pre_ffn_norm.eps,
+            )
+        else:
+            hidden_states = post_attn_norm(hidden_states)
+            hidden_states = attn_gate(residual, hidden_states)
+            residual = hidden_states
+            hidden_states = pre_ffn_norm(hidden_states)
+
+        hidden_states = self.mlp(hidden_states)
+        post_ffn_norm = self.post_feedforward_layernorm
+        ffn_gate = self.post_feedforward_residual_gate
+        if _supports_spark_ffn_post_fuse(post_ffn_norm, ffn_gate, residual, hidden_states):
+            hidden_states = input_scaled_rms_norm_residual_gate(
+                residual,
+                hidden_states,
+                post_ffn_norm.weight,
+                ffn_gate.gate,
+                post_ffn_norm.eps,
+                ffn_gate.temperature,
+                ffn_gate.eps,
+            )
+        else:
+            hidden_states = post_ffn_norm(hidden_states)
+            hidden_states = ffn_gate(residual, hidden_states)
+        return hidden_states
 
     setattr(forward, _PATCHED_ATTR, True)
     return forward
@@ -261,6 +505,11 @@ def _build_conditional_generation_forward(upstream):
         model_kwargs.pop("skip_logits", None)
         model_kwargs.pop("use_token_scaling", None)
 
+        # Compact masked tokens before the backbone so CUDA nonzero does not drain a deep decoder queue.
+        if shift_labels is None:
+            shift_labels = shift_causal_labels(labels, ignore_index=ignore_index)
+        valid_idx = resolve_valid_label_indices(shift_labels, ignore_index=ignore_index)
+
         outputs = self.model(
             input_ids=input_ids,
             pixel_values=pixel_values,
@@ -304,9 +553,9 @@ def _build_conditional_generation_forward(upstream):
                 router_logits=outputs.router_logits,
             )
 
-        if shift_labels is None:
-            shift_labels = shift_causal_labels(labels, ignore_index=ignore_index)
         shift_labels = shift_labels.to(hidden_states.device)
+        if valid_idx is not None:
+            valid_idx = valid_idx.to(hidden_states.device)
         loss, token_accuracy = fused_softcap_linear_cross_entropy(
             hidden_states,
             self.lm_head.weight,
@@ -315,6 +564,7 @@ def _build_conditional_generation_forward(upstream):
             softcap=text_cfg.final_logit_softcapping,
             num_items_in_batch=num_items_in_batch,
             ignore_index=ignore_index,
+            valid_idx=valid_idx,
         )
         result = modeling_muse_spark.MuseSparkCausalLMOutputWithPast(
             loss=loss,
@@ -340,6 +590,7 @@ def warm_muse_spark_kernels(model: nn.Module) -> None:
     centered_layouts: set[tuple] = set()
     scaled_layouts: set[tuple] = set()
     gate_layouts: set[tuple] = set()
+    layer_fuse_layouts: set[tuple] = set()
     attn_layouts: set[tuple] = set()
     head_layout: tuple | None = None
 
@@ -359,18 +610,38 @@ def warm_muse_spark_kernels(model: nn.Module) -> None:
             if g.dtype in _FUSED_DTYPES:
                 dev = g.device if g.device.type == "cuda" else default_device
                 gate_layouts.add((dev, g.dtype, g.shape[-1], module.temperature, module.eps))
+        elif isinstance(module, modeling_muse_spark.MuseSparkTextDecoderLayer):
+            w = _local_tensor(module.pre_feedforward_layernorm.weight)
+            g = _local_tensor(module.post_attention_residual_gate.gate)
+            if w.dtype in _FUSED_DTYPES and g.dtype in _FUSED_DTYPES:
+                dev = w.device if w.device.type == "cuda" else default_device
+                layer_fuse_layouts.add(
+                    (
+                        dev,
+                        w.dtype,
+                        g.dtype,
+                        w.shape[-1],
+                        float(module.post_attention_layernorm.eps),
+                        float(module.pre_feedforward_layernorm.eps),
+                        float(module.post_attention_residual_gate.temperature),
+                        float(module.post_attention_residual_gate.eps),
+                    )
+                )
         elif (
             isinstance(module, modeling_muse_spark.MuseSparkTextAttention)
             and hasattr(module, "q_proj")
             and hasattr(module, "k_proj")
         ):
-            q_w = _local_tensor(module.q_proj.weight)
-            k_w = _local_tensor(module.k_proj.weight)
+            q_w = _proj_weight(module.q_proj)
+            k_w = _proj_weight(module.k_proj)
             if q_w.dtype in _FUSED_DTYPES:
                 dev = q_w.device if q_w.device.type == "cuda" else default_device
                 num_q_heads = q_w.shape[0] // module.head_dim
                 num_kv_heads = k_w.shape[0] // module.head_dim
-                attn_layouts.add((dev, q_w.dtype, num_q_heads, num_kv_heads, module.head_dim))
+                qk_eps = float(getattr(module.qk_norm, "eps", 1e-6))
+                o_eps = float(getattr(module.o_norm, "eps", 1e-6))
+                qk_scale = float(getattr(module, "qk_scale_factor", 1.0))
+                attn_layouts.add((dev, q_w.dtype, num_q_heads, num_kv_heads, module.head_dim, qk_scale, qk_eps, o_eps))
         elif isinstance(module, modeling_muse_spark.MuseSparkForConditionalGeneration) and head_layout is None:
             lm_w = module.lm_head.weight
             if lm_w.dtype in FUSED_CE_DTYPES and not hasattr(lm_w, "to_local"):
@@ -384,7 +655,7 @@ def warm_muse_spark_kernels(model: nn.Module) -> None:
                     text_cfg.final_logit_softcapping,
                 )
 
-    if not (centered_layouts or scaled_layouts or gate_layouts or attn_layouts or head_layout):
+    if not (centered_layouts or scaled_layouts or gate_layouts or layer_fuse_layouts or attn_layouts or head_layout):
         return
 
     # Infer stream activation dtype from attention weights and skip unreachable (fp32_act, bf16_weight) pairs.
@@ -413,8 +684,19 @@ def warm_muse_spark_kernels(model: nn.Module) -> None:
     for device, gate_dtype, hidden_size, temperature, eps in sorted(gate_layouts, key=str):
         for act_dtype, g_dtype in _param_dtype_pairs(gate_dtype):
             warm_residual_gate_kernels(device, act_dtype, g_dtype, hidden_size, temperature, eps)
-    for device, dtype, num_q_heads, num_kv_heads, head_dim in sorted(attn_layouts, key=str):
+    for device, w_dtype, g_dtype, hidden_size, post_eps, pre_eps, temperature, gate_eps in sorted(
+        layer_fuse_layouts, key=str
+    ):
+        gate_dtypes = sorted({dt for _, dt in _param_dtype_pairs(g_dtype)}, key=str)
+        for act_dtype, weight_dtype in _param_dtype_pairs(w_dtype):
+            for gate_dt in gate_dtypes:
+                warm_spark_decoder_layer_fused_kernels(
+                    device, act_dtype, weight_dtype, gate_dt, hidden_size, post_eps, pre_eps, temperature, gate_eps
+                )
+    for device, dtype, num_q_heads, num_kv_heads, head_dim, qk_scale, qk_eps, o_eps in sorted(attn_layouts, key=str):
         for act_dtype in sorted({dtype, torch.bfloat16}, key=str):
+            warm_qk_norm_scale_rope_kernels(device, act_dtype, num_q_heads, num_kv_heads, head_dim, qk_scale, qk_eps)
+            warm_rms_norm_sigmoid_mul_kernels(device, act_dtype, num_q_heads, head_dim, o_eps)
             warm_rope_and_sigmoid_mul_kernels(device, act_dtype, num_q_heads, num_kv_heads, head_dim)
     if head_layout is not None:
         device, dtype, vocab_size, logit_scale, softcap = head_layout
@@ -428,6 +710,7 @@ def apply_muse_spark_patches() -> None:
     centered_cls = modeling_muse_spark.MuseSparkTextCenteredRMSNorm
     scaled_cls = modeling_muse_spark.MuseSparkTextInputScaledRMSNorm
     attn_cls = modeling_muse_spark.MuseSparkTextAttention
+    layer_cls = modeling_muse_spark.MuseSparkTextDecoderLayer
     head_cls = modeling_muse_spark.MuseSparkForConditionalGeneration
 
     if gate_cls.forward is _residual_gate_forward and getattr(head_cls.forward, _PATCHED_ATTR, False):
@@ -448,6 +731,11 @@ def apply_muse_spark_patches() -> None:
         verify_upstream_parameters(
             attn_cls.forward,
             ("self", "hidden_states", "position_embeddings", "attention_mask", "cache", "kwargs"),
+            patch,
+        )
+        verify_upstream_parameters(
+            layer_cls.forward,
+            ("self", "hidden_states", "position_embeddings", "attention_mask", "position_ids", "cache", "kwargs"),
             patch,
         )
         verify_upstream_parameters(
@@ -477,8 +765,11 @@ def apply_muse_spark_patches() -> None:
         patch_layer_forward(scaled_cls, _build_input_scaled_rms_norm_forward(scaled_cls.forward))
         modeling_muse_spark.apply_rotary_pos_emb = _build_rope_wrapper(modeling_muse_spark.apply_rotary_pos_emb)
         patch_layer_forward(attn_cls, _build_attention_forward(attn_cls.forward))
+        patch_layer_forward(layer_cls, _build_decoder_layer_forward(layer_cls.forward))
         patch_layer_forward(head_cls, _build_conditional_generation_forward(head_cls.forward))
         if is_global_main_process():
-            logger.info("Patched Muse Spark norms, residual gate, RoPE, attention gating, and fused softcap LM head")
+            logger.info(
+                "Patched Muse Spark norms, residual gates, QK-RoPE, LoRA, o_norm gating, and fused softcap LM head"
+            )
 
     register_kernel_warmup(warm_muse_spark_kernels)
