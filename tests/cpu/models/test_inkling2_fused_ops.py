@@ -83,12 +83,13 @@ for seed, (experts, rows, k, groups) in enumerate(nvfp4_cases):
         if diff:
             findings.append(f"nvfp4 rows={{rows}} k={{k}} groups={{groups}} start={{start}}: {{diff}} differ")
 
-# MXFP8 cases: rows=3, 8, 15, 32, unaligned expert slices, e8m0 codes 0 and 255 (NaN).
+# MXFP8 cases: rows=3, 8, 15, 32, unaligned expert slices, extreme e8m0 codes (1, 2, 254, 255/NaN; subnormal code 0
+# relies on inline PTX mul.rn.f32 which TRITON_INTERPRET stubs out, so code 0 is covered on CUDA).
 for seed, (experts, rows, k) in enumerate(((3, 3, 256), (3, 8, 256), (2, 15, 512), (2, 32, 256))):
     gen = torch.Generator().manual_seed(200 + seed)
     data = (torch.randn((experts, rows, k), generator=gen) * 50).clamp(-448, 448).to(torch.float8_e4m3fn)
     scales = torch.randint(118, 132, (experts, rows, k // 32), dtype=torch.uint8, generator=gen)
-    scales[0, 0, :4] = torch.tensor([0, 1, 254, 255], dtype=torch.uint8)
+    scales[0, 0, :4] = torch.tensor([1, 2, 254, 255], dtype=torch.uint8)
     for start in (0, 1):
         ds, ss = data[start:], scales[start:]
         got = dequant_triton.dequantize_bank_triton(ds, ss, None, "mxfp8")
