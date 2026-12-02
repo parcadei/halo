@@ -1,0 +1,495 @@
+#!/usr/bin/env python
+"""Direct Parquet loading, fast batched Rust raw-text tokenization and non-pickling in-memory packing parity."""
+
+from __future__ import annotations
+
+import logging
+import os
+import random
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from datasets import Dataset, DatasetDict, Features, Sequence, Value, load_from_disk
+from datasets.table import InMemoryTable, MemoryMappedTable
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+from transformers import PreTrainedTokenizerFast
+from trl.data_utils import pack_dataset
+
+from halo.data.collators.packing import DataCollatorWithPacking
+from halo.data.pipeline import coordinated_map as coordinated_map_module
+from halo.data.pipeline.coordinated_map import coordinated_pack, scratch_dataset_maps
+from halo.data.pipeline.rejected_rows import is_valid_example
+from halo.data.pipeline.text_rows import build_text_row_processor
+from halo.data.preprocessed import text_batch
+from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.text_batch import supports_fast_text_dataset, supports_fast_text_tokenization
+from halo.data.preprocessed.tokenization import tokenize_dataset
+from halo.data.sources import loading
+from halo.data.sources.loading import load_dataset_from_source
+from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy
+
+_WORDS = ("alpha", "beta", "gamma", "delta", "epsilon", "zeta", "theta", "lambda", "sigma", "omega", "kappa", "tau")
+_EOS = "<eos>"
+_PAD = "<pad>"
+_SPECIAL = "<|special|>"
+
+
+def _sample_texts(count: int, seed: int = 0) -> list[str]:
+    rng = random.Random(seed)
+    return [" ".join(rng.choice(_WORDS) for _ in range(rng.randrange(1, 24))) for _ in range(count)]
+
+
+@pytest.fixture(scope="module")
+def bpe_tokenizer() -> PreTrainedTokenizerFast:
+    """In-process byte-level BPE fast tokenizer with special tokens; needs no network."""
+    backend = Tokenizer(models.BPE())
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=300,
+        special_tokens=[_EOS, _PAD, _SPECIAL],
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+    )
+    backend.train_from_iterator(_sample_texts(64), trainer)
+    return PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        eos_token=_EOS,
+        pad_token=_PAD,
+        additional_special_tokens=[_SPECIAL],
+    )
+
+
+def _fresh_tokenizer(base: PreTrainedTokenizerFast, *, split_special_tokens: bool = False) -> PreTrainedTokenizerFast:
+    backend = Tokenizer.from_str(base.backend_tokenizer.to_str())
+    backend.no_truncation()
+    backend.no_padding()
+    return PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        eos_token=_EOS,
+        pad_token=_PAD,
+        additional_special_tokens=[_SPECIAL],
+        split_special_tokens=split_special_tokens,
+    )
+
+
+def _stock_tokenize_rows(
+    rows: list[str | None], tokenizer: PreTrainedTokenizerFast, config: PreprocessingConfig
+) -> list[dict]:
+    """Reference output from the stock per-row processor followed by ``is_valid_example``."""
+    processor = build_text_row_processor(
+        tokenizer=tokenizer,
+        max_length=config.max_length,
+        text_field=config.text_field,
+        append_eos=config.append_eos,
+        truncate=not config.pack_sequences,
+    )
+    out = []
+    for text in rows:
+        processed = processor({config.text_field: text})
+        if is_valid_example(processed):
+            out.append(processed)
+    return out
+
+
+# ---------------- Direct PyArrow Parquet loading ----------------
+
+
+def test_direct_parquet_load_reads_in_memory_with_deterministic_footer_fingerprint(tmp_path):
+    table = pa.table({"id": ["d0", "d1", "d2"], "text": ["alpha beta", "gamma", "delta omega"]})
+    path_a = tmp_path / "node0" / "sample.parquet"
+    path_b = tmp_path / "node1" / "copy.parquet"
+    path_c = tmp_path / "node0" / "edited.parquet"
+    path_a.parent.mkdir()
+    path_b.parent.mkdir()
+    pq.write_table(table, path_a)
+    path_b.write_bytes(path_a.read_bytes())
+    os.utime(path_a, (1_000_000, 1_000_000))
+    os.utime(path_b, (2_000_000, 2_000_000))
+    pq.write_table(pa.table({"id": ["d0", "d1", "d2"], "text": ["alpha beta", "sigma", "delta omega"]}), path_c)
+
+    loaded_a = load_dataset_from_source(str(path_a))
+    loaded_b = load_dataset_from_source(str(path_b))
+    loaded_c = load_dataset_from_source(str(path_c))
+
+    assert isinstance(loaded_a, DatasetDict) and "train" in loaded_a
+    assert isinstance(loaded_a["train"]._data, InMemoryTable)
+    assert loaded_a["train"]["text"] == ["alpha beta", "gamma", "delta omega"]
+    assert loaded_a["train"]._fingerprint == loaded_b["train"]._fingerprint
+    assert 0 < len(loaded_a["train"]._fingerprint) <= 64
+    assert loaded_c["train"]._fingerprint != loaded_a["train"]._fingerprint
+
+
+@pytest.mark.parametrize("payload", [b"not a parquet file", b""], ids=["corrupt-bytes", "empty-file"])
+def test_corrupt_parquet_raises_file_not_found_error(tmp_path, payload):
+    bad = tmp_path / "bad.parquet"
+    bad.write_bytes(payload)
+    with pytest.raises(FileNotFoundError, match="save_to_disk"):
+        load_dataset_from_source(str(bad))
+
+
+def test_direct_parquet_load_falls_back_when_ram_is_tight(tmp_path, monkeypatch):
+    path = tmp_path / "sample.parquet"
+    pq.write_table(pa.table({"text": ["alpha", "beta"]}), path)
+    monkeypatch.setattr(loading, "available_host_ram_bytes", lambda: 1)
+
+    use_direct, size = loading._supports_direct_parquet_load(str(path))
+    assert not use_direct and size > 0
+
+    called = []
+    real_load = loading.load_dataset
+
+    def _recording_load(*args, **kwargs):
+        called.append((args, kwargs))
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(loading, "load_dataset", _recording_load)
+    loaded = load_dataset_from_source(str(path))
+    assert len(called) == 1
+    assert loaded["train"]["text"] == ["alpha", "beta"]
+
+
+def test_direct_parquet_load_falls_back_on_multi_rank(tmp_path, monkeypatch):
+    path = tmp_path / "sample.parquet"
+    pq.write_table(pa.table({"text": ["alpha", "beta"]}), path)
+    monkeypatch.setattr(loading, "is_multi_rank_run", lambda: True)
+    use_direct, size = loading._supports_direct_parquet_load(str(path))
+    assert not use_direct and size == 0
+
+
+def test_direct_parquet_load_clamps_pyarrow_threads_to_available_cpus(monkeypatch):
+    orig_cpu, orig_io = pa.cpu_count(), pa.io_thread_count()
+    try:
+        monkeypatch.setattr(loading, "available_cpu_count", lambda: 1)
+        loading._clamp_pyarrow_threads()
+        assert pa.cpu_count() <= 1
+        assert pa.io_thread_count() <= 1
+    finally:
+        pa.set_cpu_count(orig_cpu)
+        pa.set_io_thread_count(orig_io)
+
+
+# ---------------- Fast batched Rust raw-text tokenization ----------------
+
+
+@pytest.mark.parametrize("pack_sequences", [True, False], ids=["packed", "unpacked"])
+@pytest.mark.parametrize("append_eos", [True, False], ids=["with-eos", "no-eos"])
+def test_fast_text_tokenization_matches_stock_row_processor_bit_for_bit(bpe_tokenizer, pack_sequences, append_eos):
+    rows = [
+        "alpha beta gamma",
+        "",
+        None,
+        "   ",
+        "Ünïcodé — em—dashes… 🚀🔥 alpha",
+        f"alpha {_SPECIAL} beta",
+        " ".join(_WORDS) * 4,  # strictly exceeds max_length=12
+        "tau",
+    ]
+    dataset = Dataset.from_dict({"text": rows, "extra_col": list(range(len(rows)))})
+    config = PreprocessingConfig(
+        model_name_or_path="fake/model",
+        mode="text",
+        text_field="text",
+        max_length=12,
+        pack_sequences=pack_sequences,
+        append_eos=append_eos,
+        num_proc=2,
+    )
+    tok_fast = _fresh_tokenizer(bpe_tokenizer)
+    tok_ref = _fresh_tokenizer(bpe_tokenizer)
+
+    fast = tokenize_dataset(dataset, tok_fast, config, split_name="train")
+    ref = _stock_tokenize_rows(rows, tok_ref, config)
+
+    assert isinstance(fast._data, InMemoryTable)
+    assert "extra_col" not in fast.column_names
+    assert fast.features["input_ids"] == Sequence(Value("int32")) or fast.data.schema.field(
+        "input_ids"
+    ).type == pa.list_(pa.int32())
+    assert fast["input_ids"] == [row["input_ids"] for row in ref]
+    assert "attention_mask" in fast.column_names
+    assert fast["attention_mask"] == [row["attention_mask"] for row in ref]
+
+    fast_no_mask = tokenize_dataset(
+        dataset, _fresh_tokenizer(bpe_tokenizer), config, split_name="train", include_attention_mask=False
+    )
+    assert "attention_mask" not in fast_no_mask.column_names
+    assert fast_no_mask["input_ids"] == [row["input_ids"] for row in ref]
+
+
+def test_fast_text_tokenization_multithreaded_order_and_indices(bpe_tokenizer):
+    rng = random.Random(7)
+    rows: list[str | None] = []
+    for i in range(4_500):
+        if i % 37 == 0:
+            rows.append("")
+        elif i % 53 == 0:
+            rows.append(None)
+        else:
+            length = rng.randrange(1, 80) if i % 11 == 0 else rng.randrange(1, 12)
+            rows.append(" ".join(rng.choice(_WORDS) for _ in range(length)))
+
+    dataset = Dataset.from_dict({"text": rows})
+    config = PreprocessingConfig(
+        model_name_or_path="fake/model",
+        mode="text",
+        text_field="text",
+        max_length=24,
+        pack_sequences=True,
+        append_eos=True,
+        num_proc=4,
+    )
+    fast = tokenize_dataset(dataset, _fresh_tokenizer(bpe_tokenizer), config, split_name="train")
+    ref = _stock_tokenize_rows(rows, _fresh_tokenizer(bpe_tokenizer), config)
+    assert fast["input_ids"] == [row["input_ids"] for row in ref]
+
+    # Respects Dataset._indices from .select() and .train_test_split().
+    selected = dataset.select([2500, 10, 1234, 0, 53, 99])
+    assert selected._indices is not None
+    fast_sel = tokenize_dataset(selected, _fresh_tokenizer(bpe_tokenizer), config, split_name="train")
+    ref_sel = _stock_tokenize_rows(selected["text"], _fresh_tokenizer(bpe_tokenizer), config)
+    assert fast_sel["input_ids"] == [row["input_ids"] for row in ref_sel]
+
+    splits = dataset.train_test_split(test_size=0.1, seed=42)
+    assert splits["test"]._indices is not None
+    fast_test = tokenize_dataset(splits["test"], _fresh_tokenizer(bpe_tokenizer), config, split_name="test")
+    ref_test = _stock_tokenize_rows(splits["test"]["text"], _fresh_tokenizer(bpe_tokenizer), config)
+    assert fast_test["input_ids"] == [row["input_ids"] for row in ref_test]
+
+
+@pytest.mark.parametrize("pack_sequences", [True, False], ids=["packed", "unpacked"])
+def test_fast_text_tokenization_ignores_stale_backend_truncation_and_padding(bpe_tokenizer, pack_sequences):
+    rows = [" ".join(_WORDS) * 3, "alpha beta", "gamma delta epsilon"]
+    dataset = Dataset.from_dict({"text": rows})
+    config = PreprocessingConfig(
+        model_name_or_path="fake/model",
+        mode="text",
+        text_field="text",
+        max_length=16,
+        pack_sequences=pack_sequences,
+        append_eos=True,
+        num_proc=1,
+    )
+    stale = _fresh_tokenizer(bpe_tokenizer)
+    stale.backend_tokenizer.enable_truncation(max_length=2)
+    stale.backend_tokenizer.enable_padding(length=10)
+
+    fast = tokenize_dataset(dataset, stale, config, split_name="train")
+    ref = _stock_tokenize_rows(rows, _fresh_tokenizer(bpe_tokenizer), config)
+
+    assert fast["input_ids"] == [row["input_ids"] for row in ref]
+    clean_fast = tokenize_dataset(dataset, _fresh_tokenizer(bpe_tokenizer), config, split_name="train")
+    assert fast._fingerprint == clean_fast._fingerprint
+    assert stale.backend_tokenizer.truncation == {
+        "max_length": 2,
+        "stride": 0,
+        "strategy": "longest_first",
+        "direction": "right",
+    }
+    assert stale.backend_tokenizer.padding is not None
+
+
+@pytest.mark.parametrize("split_special_tokens", [False, True])
+def test_fast_text_tokenization_respects_split_special_tokens(bpe_tokenizer, split_special_tokens):
+    rows = [f"alpha {_SPECIAL} beta", f"{_SPECIAL} gamma"]
+    dataset = Dataset.from_dict({"text": rows})
+    config = PreprocessingConfig(
+        model_name_or_path="fake/model",
+        mode="text",
+        text_field="text",
+        max_length=64,
+        pack_sequences=True,
+        append_eos=True,
+        num_proc=1,
+    )
+    fast = tokenize_dataset(
+        dataset, _fresh_tokenizer(bpe_tokenizer, split_special_tokens=split_special_tokens), config
+    )
+    ref = _stock_tokenize_rows(
+        rows, _fresh_tokenizer(bpe_tokenizer, split_special_tokens=split_special_tokens), config
+    )
+    assert fast["input_ids"] == [row["input_ids"] for row in ref]
+
+
+@pytest.mark.parametrize("rows", [["", "", ""], ["", None, ""]], ids=["empty-strings", "empty-and-null"])
+def test_fast_text_tokenization_all_rejected_raises_value_error(bpe_tokenizer, rows):
+    dataset = Dataset.from_dict({"text": rows})
+    config = PreprocessingConfig(model_name_or_path="fake/model", mode="text", max_length=16, num_proc=1)
+    with pytest.raises(ValueError, match="Every example in the 'train' split was dropped"):
+        tokenize_dataset(dataset, _fresh_tokenizer(bpe_tokenizer), config)
+
+
+def test_fast_text_tokenization_eligibility_guards(bpe_tokenizer, monkeypatch):
+    text_cfg = PreprocessingConfig(model_name_or_path="fake/model", mode="text", max_length=32)
+    chat_cfg = PreprocessingConfig(model_name_or_path="fake/model", mode="chat", max_length=32)
+    vlm_cfg = PreprocessingConfig(model_name_or_path="fake/model", mode="chat", is_vlm=True, max_length=32)
+
+    assert supports_fast_text_tokenization(bpe_tokenizer, text_cfg)
+    assert not supports_fast_text_tokenization(bpe_tokenizer, chat_cfg)
+    assert not supports_fast_text_tokenization(bpe_tokenizer, vlm_cfg)
+
+    # GigatokenTokenizerProxy spoofs __class__, so isinstance() is True while type() catches it.
+    proxy = GigatokenTokenizerProxy.__new__(GigatokenTokenizerProxy)
+    object.__setattr__(proxy, "_wrapped", bpe_tokenizer)
+    object.__setattr__(proxy, "_compat", None)
+    assert isinstance(proxy, PreTrainedTokenizerFast)
+    assert not supports_fast_text_tokenization(proxy, text_cfg)
+
+    class _CustomEncode(PreTrainedTokenizerFast):
+        def _encode_plus(self, *args, **kwargs):
+            return super()._encode_plus(*args, **kwargs)
+
+    class _CustomCall(PreTrainedTokenizerFast):
+        def __call__(self, *args, **kwargs):
+            return super().__call__(*args, **kwargs)
+
+    custom_enc = _CustomEncode(tokenizer_object=Tokenizer.from_str(bpe_tokenizer.backend_tokenizer.to_str()))
+    custom_call = _CustomCall(tokenizer_object=Tokenizer.from_str(bpe_tokenizer.backend_tokenizer.to_str()))
+    assert not supports_fast_text_tokenization(custom_enc, text_cfg)
+    assert not supports_fast_text_tokenization(custom_call, text_cfg)
+
+    monkeypatch.setattr(text_batch, "is_multi_rank_run", lambda: True)
+    assert not supports_fast_text_tokenization(bpe_tokenizer, text_cfg)
+
+
+def test_fast_text_dataset_rejects_string_view_and_oversized_disk_table(tmp_path, bpe_tokenizer, monkeypatch):
+    text_cfg = PreprocessingConfig(model_name_or_path="fake/model", mode="text", max_length=32, num_proc=2)
+    view_table = pa.table({"text": pa.array(["alpha beta"] * 2_500, type=pa.string_view())})
+    view_ds = Dataset(InMemoryTable(view_table))
+    assert not supports_fast_text_dataset(view_ds, text_cfg)
+
+    disk_path = tmp_path / "disk_text"
+    Dataset.from_dict({"text": ["alpha beta", "gamma delta"]}).save_to_disk(str(disk_path))
+    disk_ds = load_from_disk(str(disk_path))
+    assert isinstance(disk_ds._data, MemoryMappedTable)
+    monkeypatch.setattr(text_batch, "available_host_ram_bytes", lambda: 1)
+    assert not supports_fast_text_dataset(disk_ds, text_cfg)
+
+
+def test_fast_text_tokenization_emits_operation_clock_logs(bpe_tokenizer, caplog):
+    dataset = Dataset.from_dict({"text": ["alpha beta", "gamma delta"]})
+    config = PreprocessingConfig(
+        model_name_or_path="fake/model", mode="text", max_length=32, pack_sequences=True, num_proc=1
+    )
+    with caplog.at_level(logging.INFO, logger="halo"):
+        tokenize_dataset(dataset, _fresh_tokenizer(bpe_tokenizer), config, split_name="train")
+    messages = [record.getMessage() for record in caplog.records]
+    assert "[tokenizing train] Main (rank 0)..." in messages
+    assert "[tokenizing train] Main (rank 0) completed" in messages
+
+
+# ---------------- Non-pickling in-memory coordinated_pack ----------------
+
+
+def _in_memory_documents(dtype: str, num_docs: int = 2_503, seq_length: int = 64) -> Dataset:
+    rng = np.random.default_rng(0)
+    long_docs = rng.random(num_docs) < 0.1
+    lengths = np.where(long_docs, rng.integers(seq_length, 3 * seq_length, num_docs), rng.integers(0, 40, num_docs))
+    ids = [rng.integers(1, 1000, n).tolist() for n in lengths]
+    features = Features({"input_ids": Sequence(Value(dtype)), "attention_mask": Sequence(Value("int32"))})
+    return Dataset.from_dict(
+        {"input_ids": ids, "attention_mask": [[1] * len(row) for row in ids]},
+        features=features,
+    )
+
+
+@pytest.mark.parametrize("strategy", ["bfd", "bfd_split", "wrapped"])
+@pytest.mark.parametrize("dtype", ["int32", "int64"])
+def test_in_memory_coordinated_pack_matches_trl_across_batches_and_widths(
+    tmp_path, monkeypatch, caplog, strategy, dtype
+):
+    seq_length = 64
+    cache_dir = tmp_path / f"cache-{strategy}-{dtype}"
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(cache_dir))
+    documents = _in_memory_documents(dtype=dtype, seq_length=seq_length)
+    assert isinstance(documents._data, InMemoryTable)
+
+    reference = pack_dataset(documents, seq_length, strategy, map_kwargs={"keep_in_memory": True}).remove_columns(
+        "attention_mask"
+    )
+    halo_columns = ["seq_lengths"] if strategy == "wrapped" else []
+
+    def _forbid_map(*args, **kwargs):
+        raise AssertionError("in-memory coordinated_pack must not invoke Dataset.map")
+
+    monkeypatch.setattr(Dataset, "map", _forbid_map)
+
+    for num_proc in (1, 2, 4):
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="halo"):
+            packed = coordinated_pack(documents, seq_length, strategy, split="train", num_proc=num_proc)
+        assert isinstance(packed._data, InMemoryTable)
+        assert "attention_mask" not in packed.column_names
+        assert not cache_dir.exists() or list(cache_dir.iterdir()) == []
+        trl_columns = packed.remove_columns(halo_columns)
+        assert trl_columns.with_format(None)[:] == reference.with_format(None)[:]
+        assert trl_columns.features == reference.features
+        if strategy == "wrapped":
+            assert [sum(pieces) for pieces in packed["seq_lengths"]] == [len(ids) for ids in packed["input_ids"]]
+        messages = [record.getMessage() for record in caplog.records]
+        assert "[packing the train split] Main (rank 0)..." in messages
+        assert "[packing the train split] Main (rank 0) completed" in messages
+
+
+def test_coordinated_pack_preserves_pack_batches_monkeypatch(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    calls = []
+    real_pack = coordinated_map_module._pack_batches
+
+    def _patched(*args, **kwargs):
+        calls.append(1)
+        return real_pack(*args, **kwargs)
+
+    monkeypatch.setattr(coordinated_map_module, "_pack_batches", _patched)
+    ds = Dataset.from_dict({"input_ids": [[1, 2], [3, 4]]})
+    packed = coordinated_pack(ds, seq_length=4, strategy="bfd", num_proc=1)
+    assert len(calls) == 1
+    assert packed["input_ids"] == [[1, 2, 3, 4]]
+
+
+def test_in_memory_coordinated_pack_refuses_empty_split(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    empty = Dataset.from_dict({"input_ids": [[1, 2]], "attention_mask": [[1, 1]]}).select([])
+    with pytest.raises(ValueError, match="Cannot pack the eval split: it has no rows"):
+        coordinated_pack(empty, seq_length=8, strategy="wrapped", split="eval", num_proc=2)
+
+
+def test_coordinated_pack_keeps_disk_backed_dataset_off_in_memory_path_under_scratch(tmp_path, monkeypatch):
+    disk_path = tmp_path / "disk_ids"
+    Dataset.from_dict({"input_ids": [[1, 2], [3, 4], [5, 6]]}).save_to_disk(str(disk_path))
+    disk_ds = load_from_disk(str(disk_path))
+    assert isinstance(disk_ds._data, MemoryMappedTable)
+
+    def _forbid_in_memory(*args, **kwargs):
+        raise AssertionError("MemoryMappedTable must stay on Dataset.map even when caching is disabled")
+
+    monkeypatch.setattr(coordinated_map_module, "_pack_in_memory", _forbid_in_memory)
+    with scratch_dataset_maps(tmp_path / "scratch"):
+        packed = coordinated_pack(disk_ds, seq_length=6, strategy="bfd", split="train", num_proc=1)
+    assert len(packed) == 1
+    assert packed["input_ids"] == [[1, 2, 3, 4, 5, 6]]
+
+
+def test_in_memory_coordinated_pack_handles_all_empty_batch_and_int32_collator_roundtrip(
+    tmp_path, bpe_tokenizer, monkeypatch
+):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    # First 1,000-row batch is all oversized (> seq_length=8) so bfd drops every row in batch 0.
+    ids = [[1] * 20] * 1_000 + [[2, 3, 4], [5, 6]]
+    features = Features({"input_ids": Sequence(Value("int32"))})
+    documents = Dataset.from_dict({"input_ids": ids}, features=features)
+    packed = coordinated_pack(documents, seq_length=8, strategy="bfd", split="train", num_proc=2)
+    assert packed["input_ids"] == [[2, 3, 4, 5, 6]]
+
+    saved_dir = tmp_path / "saved_packed"
+    packed.save_to_disk(str(saved_dir))
+    reloaded = load_from_disk(str(saved_dir))
+    collator = DataCollatorWithPacking(_fresh_tokenizer(bpe_tokenizer))
+    batch = collator([reloaded[0]])
+    assert batch["input_ids"].tolist() == [[2, 3, 4, 5, 6]]
+    assert "attention_mask" not in batch
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

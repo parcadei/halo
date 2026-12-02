@@ -5,7 +5,10 @@ import os
 import pickle
 from collections.abc import Mapping
 
-from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
+import pyarrow as pa
+import pyarrow.parquet as pq
+from datasets import Dataset, DatasetDict, NamedSplit, concatenate_datasets, load_dataset, load_from_disk
+from datasets.table import InMemoryTable
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
@@ -34,6 +37,7 @@ from halo.data.sources.paths import (
 from halo.data.sources.replica_identity import reject_divergent_replicas
 from halo.data.sources.s3_dataset_store import load_dataset_from_s3_uri, share_control_files
 from halo.data.sources.sharded_dataset import ShardedDatasetLoader
+from halo.hardware import available_cpu_count, available_host_ram_bytes
 from halo.log import info_logger
 from halo.runtime.collectives import combine_across_ranks
 from halo.runtime.consensus import (
@@ -44,7 +48,7 @@ from halo.runtime.consensus import (
     store_join_recorded_failure,
 )
 from halo.runtime.filesystem import agree_input_probe_across_ranks, is_fs_load_rank, is_input_shared_filesystem
-from halo.runtime.ranks import get_node_rank, is_global_main_process
+from halo.runtime.ranks import get_node_rank, is_global_main_process, is_multi_rank_run
 
 # INFO: this module's lines are the run's only record of what data actually loaded.
 logger = info_logger(__name__)
@@ -56,6 +60,68 @@ _DEFAULT_DATA_SEED = 42
 
 # Separates the ``conversation`` fallback from a declared column, the only one worth failing on.
 _UNDECLARED = object()
+
+# Direct in-memory Parquet load limits: avoids HF's arrow-conversion rewrite and xxhash scan when host RAM allows.
+_MAX_DIRECT_PARQUET_BYTES = 2 << 30
+_DIRECT_PARQUET_RAM_HEADROOM = 8
+_PARQUET_MAGIC = b"PAR1"
+_PARQUET_TRAILER_BYTES = 8
+_PARQUET_MIN_BYTES = 12
+_PARQUET_FINGERPRINT_HEAD_BYTES = 4096
+_PARQUET_FINGERPRINT_SAMPLE_COUNT = 3
+
+
+def _clamp_pyarrow_threads() -> None:
+    """Keep PyArrow's CPU and IO pools within this process's usable CPUs so pinned runs do not oversubscribe."""
+    cpus = max(1, available_cpu_count())
+    if pa.cpu_count() > cpus:
+        pa.set_cpu_count(cpus)
+    if pa.io_thread_count() > cpus:
+        pa.set_io_thread_count(cpus)
+
+
+def _parquet_footer_fingerprint(path: str, file_size: int) -> str:
+    """O(1), path-independent content fingerprint from size, head, interior samples and the Parquet footer."""
+    hasher = hashlib.sha256()
+    hasher.update(file_size.to_bytes(8, "little"))
+    with open(path, "rb") as fh:
+        hasher.update(fh.read(min(file_size, _PARQUET_FINGERPRINT_HEAD_BYTES)))
+        if file_size > _PARQUET_FINGERPRINT_HEAD_BYTES * 3:
+            step = file_size // (_PARQUET_FINGERPRINT_SAMPLE_COUNT + 1)
+            for idx in range(1, _PARQUET_FINGERPRINT_SAMPLE_COUNT + 1):
+                fh.seek(idx * step)
+                hasher.update(fh.read(_PARQUET_FINGERPRINT_HEAD_BYTES))
+        if file_size >= _PARQUET_MIN_BYTES:
+            fh.seek(file_size - _PARQUET_TRAILER_BYTES)
+            trailer = fh.read(_PARQUET_TRAILER_BYTES)
+            footer_len = int.from_bytes(trailer[:4], "little")
+            if trailer[4:] == _PARQUET_MAGIC and 0 <= footer_len <= file_size - _PARQUET_MIN_BYTES:
+                fh.seek(file_size - _PARQUET_TRAILER_BYTES - footer_len)
+                hasher.update(fh.read(footer_len + _PARQUET_TRAILER_BYTES))
+            else:
+                hasher.update(trailer)
+    return hasher.hexdigest()[:32]
+
+
+def _supports_direct_parquet_load(path: str) -> tuple[bool, int]:
+    """Whether ``path`` is a single-rank local Parquet file small enough to read into an in-memory Arrow table."""
+    if is_multi_rank_run() or not os.path.isfile(path):
+        return False, 0
+    file_size = os.path.getsize(path)
+    if file_size > _MAX_DIRECT_PARQUET_BYTES:
+        return False, file_size
+    avail_ram = available_host_ram_bytes()
+    if avail_ram is not None and file_size * _DIRECT_PARQUET_RAM_HEADROOM >= avail_ram:
+        return False, file_size
+    return True, file_size
+
+
+def _load_local_parquet(path: str, file_size: int) -> DatasetDict:
+    """Read a local Parquet file via PyArrow with an O(1) footer fingerprint, skipping HF's Arrow rewrite."""
+    _clamp_pyarrow_threads()
+    table = pq.read_table(path, use_threads=True)
+    fingerprint = _parquet_footer_fingerprint(path, file_size)
+    return DatasetDict({"train": Dataset(InMemoryTable(table), split=NamedSplit("train"), fingerprint=fingerprint)})
 
 
 def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
@@ -90,10 +156,14 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
         if is_global_main_process():
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
+            if builder == "parquet":
+                use_direct, file_size = _supports_direct_parquet_load(key)
+                if use_direct:
+                    return _load_local_parquet(key, file_size)
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)
-        except (FileNotFoundError, OSError, ValueError) as e:
+        except (FileNotFoundError, OSError, ValueError, pa.ArrowException) as e:
             raise FileNotFoundError(
                 f"Could not load dataset from local path '{path}'. A path ending in "
                 f"{'/'.join(DATA_FILE_BUILDERS)} is read as a data file; anything else must be a "

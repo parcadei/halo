@@ -26,6 +26,11 @@ from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_r
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.text_batch import (
+    fast_tokenize_text_dataset,
+    supports_fast_text_dataset,
+    supports_fast_text_tokenization,
+)
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
 from halo.data.vlm_render import (
     VLM_GRID_COLUMNS,
@@ -221,16 +226,21 @@ def tokenize_dataset(
     split_name: str = "train",
     *,
     eos_token_ids: frozenset[int] | None = None,
+    include_attention_mask: bool = True,
 ) -> Dataset:
-    """Input_ids and attention_mask, plus labels under ``train_on_completions_only``; resolves unset terminators.
-    Refuses ``reasoning_effort_field`` under a template that renders no level, as run setup does, since a run training
-    the baked rows renders none of them."""
+    """Input_ids and (unless omitted for immediate packing) attention_mask, plus labels under
+    ``train_on_completions_only``; resolves unset terminators. Refuses ``reasoning_effort_field`` under a template
+    that renders no level, as run setup does, since a run training the baked rows renders none of them."""
     reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
     tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
     if config.mode != "text" and eos_token_ids is None:
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
+    if supports_fast_text_tokenization(tokenizer, config) and supports_fast_text_dataset(dataset, config):
+        return fast_tokenize_text_dataset(
+            dataset, tokenizer, config, split_name, include_attention_mask=include_attention_mask
+        )
     tokenized = coordinated_map(
         dataset,
         _row_processor(config, tokenizer, eos_token_ids),
@@ -252,6 +262,8 @@ def tokenize_dataset(
     )
     tokenized = _bake_labels(tokenized, tokenizer, config, split_name, eos_token_ids)
     _reject_fully_masked_labels(tokenized, split_name)
+    if not include_attention_mask and "attention_mask" in tokenized.column_names:
+        return tokenized.remove_columns("attention_mask")
     return tokenized
 
 
