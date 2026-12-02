@@ -108,6 +108,7 @@ def _zero_centered_rmsnorm_bwd_kernel(
 ):
     pid = tl.program_id(0)
     pid64 = pid.to(tl.int64)
+    zero64 = pid64 - pid64
     cols = tl.arange(0, BLOCK_N)
     col_mask = cols < D
     cols64 = cols.to(tl.int64)
@@ -116,7 +117,7 @@ def _zero_centered_rmsnorm_bwd_kernel(
     dw_acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
 
     for row in range(pid, n_rows, num_blocks):
-        row64 = row.to(tl.int64)
+        row64 = zero64 + row
         x_f32 = tl.load(x_ptr + row64 * stride_x + cols64, mask=col_mask, other=0.0).to(tl.float32)
         dy_f32 = tl.load(dy_ptr + row64 * stride_dy + cols64, mask=col_mask, other=0.0).to(tl.float32)
         rstd = tl.load(rstd_ptr + row64).to(tl.float32)

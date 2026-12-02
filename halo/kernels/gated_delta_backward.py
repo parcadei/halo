@@ -14,14 +14,14 @@ from fla.ops.common.backends.tilelang import CommonTileLangBackend
 # Chunks per slice: bounds the fp32 transients (per value head, two [K, V] states and four [BT, K|V] tiles a chunk).
 _CHUNKS_PER_SLICE = 64
 # Hopper-safe tiling: every tl.dot uses M=BM=32 (< 64), making SM90 WGMMA (m64nNkK) physically impossible even at
-# num_warps=4 (128 threads). Splitting the 64x64 causal score matrix into three 32x32 lower-triangular sub-blocks
+# num_warps=8 (256 threads). Splitting the 64x64 causal score matrix into three 32x32 lower-triangular sub-blocks
 # (L00, L10, L11; skipping upper-right zero U01) cuts intra-chunk FLOPs by 25% and keeps peak registers well under
 # 255/thread with zero ptxas local-memory spills at BK=64 across both bf16 and fp32 inputs.
 _HOPPER_BT = 64
 _HOPPER_BM = 32
 _HOPPER_BK = 64
 _HOPPER_BV = 32
-_HOPPER_NUM_WARPS = 4
+_HOPPER_NUM_WARPS = 8
 _HOPPER_NUM_STAGES = 1
 _HOPPER_TRITON_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
