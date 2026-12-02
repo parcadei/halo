@@ -5,6 +5,7 @@ budget); the rest on ``sdpa``."""
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
 
 import torch
@@ -13,7 +14,7 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
-from halo.hardware import is_blackwell_gpu, supports_flash_attention
+from halo.hardware import is_blackwell_gpu, is_hopper_gpu, supports_flash_attention
 from halo.kernels.causal_wide_attention import (
     CAUSAL_WIDE_DTYPES,
     causal_wide_attention,
@@ -37,6 +38,14 @@ try:
 except ImportError:
     _flash_attn_func = None
 
+try:
+    from flash_attn_interface import flash_attn_func as _fa3_flash_attn_func
+except ImportError:
+    try:
+        from flash_attn_3 import flash_attn_func as _fa3_flash_attn_func
+    except ImportError:
+        _fa3_flash_attn_func = None
+
 logger = logging.getLogger(__name__)
 
 SDPA_FLEX_SLIDING = "sdpa_flex_sliding"
@@ -46,8 +55,9 @@ _SDPA_ONLY_KWARGS = ("s_aux", "softcap", "position_bias")
 
 # Saved for backward per score: the fp32 softmax output and the 16-bit weights.
 _SAVED_BYTES_PER_SCORE = 6
-# 16 heads at 4,096 tokens per row; past it a global layer moves to mem-efficient SDPA.
-MATMUL_GLOBAL_BUDGET_BYTES = 2 * 2**30
+# Past 64 MiB (e.g. 16 wide heads at >=1,024 tokens) unmasked global layers move to Split-D causal wide attention
+# instead of materializing O(S^2) score matrices in HBM.
+MATMUL_GLOBAL_BUDGET_BYTES = 64 * 2**20
 
 # Tuned on Gemma 4's head_dim-256 sliding layers on SM100+. A length-dependent choice would be a guard the compiled
 # kernel recompiles on.
@@ -81,7 +91,9 @@ _FA2_DTYPES = (torch.bfloat16, torch.float16)
 
 # Every call has one shape family per attention signature (one padded row, a block mask, autocast off, all
 # inputs requiring grad or none), so it compiles twice, a training and a forward-only graph, both at warm-up.
+# Batched single-doc sliding calls (B >= 2 sharing one B=1 BlockMask) use a dedicated dynamic-batch compiled graph.
 _compiled_flex = torch.compile(flex_attention, dynamic=True)
+_compiled_flex_batched = torch.compile(flex_attention, dynamic=True)
 
 # The deterministic-algorithms mode the warm-up compiled under, ``None`` in a process that ran none.
 _warmed_deterministic: bool | None = None
@@ -184,12 +196,22 @@ def causal_documents(attention_mask: torch.Tensor) -> tuple[torch.Tensor, int] |
     return documents
 
 
+def _padded_batch(tensor: torch.Tensor) -> torch.Tensor:
+    """Contiguous ``[B, H, S', D]`` padded to whole tiles, avoiding a copy when already contiguous and tile-aligned."""
+    padding = _pad_to_tile(tensor.shape[-2])
+    if padding:
+        return torch.nn.functional.pad(tensor, (0, 0, 0, padding))
+    return tensor if tensor.is_contiguous() else tensor.contiguous()
+
+
 def _padded_rows(tensor: torch.Tensor) -> list[torch.Tensor]:
     """Each batch row of ``[B, H, S, D]`` as a contiguous ``[1, H, S', D]``, ``S'`` padded to whole tiles."""
     padding = _pad_to_tile(tensor.shape[-2])
-    return [
-        torch.nn.functional.pad(row, (0, 0, 0, padding)) if padding else row.contiguous() for row in tensor.split(1)
-    ]
+    if padding:
+        return [torch.nn.functional.pad(row, (0, 0, 0, padding)) for row in tensor.split(1)]
+    if tensor.shape[0] == 1 and tensor.is_contiguous():
+        return [tensor]
+    return [row if row.is_contiguous() else row.contiguous() for row in tensor.split(1)]
 
 
 def _block_sparse_attention(
@@ -211,22 +233,46 @@ def _block_sparse_attention(
         query.dtype in (torch.bfloat16, torch.float16) and query.shape[-1] == _TUNED_HEAD_DIM and is_blackwell_gpu()
     )
     kernel_options = _SM100_SLIDING_KERNEL_OPTIONS if tuned else None
-    rows = zip(_padded_rows(query), _padded_rows(key), _padded_rows(value), block_masks, strict=True)
+    enable_gqa = query.shape[1] != key.shape[1]
+    batch = query.shape[0]
+    shared_batch = batch > 1 and all(mask is block_masks[0] for mask in block_masks[1:])
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
-        out = torch.cat(
-            [
-                _compiled_flex(
-                    q,
-                    k,
-                    v,
-                    block_mask=block_mask,
-                    scale=scaling,
-                    enable_gqa=query.shape[1] != key.shape[1],
-                    kernel_options=kernel_options,
-                )
-                for q, k, v, block_mask in rows
-            ]
-        )
+        if shared_batch:
+            out = _compiled_flex_batched(
+                _padded_batch(query),
+                _padded_batch(key),
+                _padded_batch(value),
+                block_mask=block_masks[0],
+                scale=scaling,
+                enable_gqa=enable_gqa,
+                kernel_options=kernel_options,
+            )
+        elif batch == 1:
+            out = _compiled_flex(
+                _padded_batch(query),
+                _padded_batch(key),
+                _padded_batch(value),
+                block_mask=block_masks[0],
+                scale=scaling,
+                enable_gqa=enable_gqa,
+                kernel_options=kernel_options,
+            )
+        else:
+            rows = zip(_padded_rows(query), _padded_rows(key), _padded_rows(value), block_masks, strict=True)
+            out = torch.cat(
+                [
+                    _compiled_flex(
+                        q,
+                        k,
+                        v,
+                        block_mask=block_mask,
+                        scale=scaling,
+                        enable_gqa=enable_gqa,
+                        kernel_options=kernel_options,
+                    )
+                    for q, k, v, block_mask in rows
+                ]
+            )
     return out[:, :, :q_len].transpose(1, 2).contiguous()
 
 
@@ -491,6 +537,70 @@ def _tiled_causal_wide_serves(
     )
 
 
+def _fa3_func_parameters(fn) -> frozenset[str]:
+    try:
+        return frozenset(inspect.signature(fn).parameters)
+    except (TypeError, ValueError):
+        return frozenset()
+
+
+def _fa3_sliding_serves(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    sliding_window: int | None,
+    causal: bool,
+) -> bool:
+    """Hopper (SM90) native FA3 sliding-window dispatch for unmasked causal sliding calls of any length and batch."""
+    if _fa3_flash_attn_func is None:
+        return False
+    params = _fa3_func_parameters(_fa3_flash_attn_func)
+    return (
+        is_hopper_gpu()
+        and attention_mask is None
+        and causal
+        and sliding_window is not None
+        and sliding_window > 0
+        and 0 < query.shape[-2] == key.shape[-2] == value.shape[-2]
+        and query.shape[-1] == value.shape[-1] <= FLASH_MAX_HEAD_DIM
+        and key.shape[1] == value.shape[1]
+        and query.shape[1] % key.shape[1] == 0
+        and "window_size" in params
+        and (not flash_attention_deterministic() or "deterministic" in params)
+    )
+
+
+def _fa3_sliding_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    scale: float,
+    sliding_window: int,
+) -> torch.Tensor:
+    """Hopper FA3 causal sliding-window attention over ``[B, H, S, D]`` inputs, returning ``[B, S, H, D]``."""
+    q_t = query.transpose(1, 2)
+    k_t = key.transpose(1, 2)
+    v_t = value.transpose(1, 2)
+    if q_t.stride(-1) != 1:
+        q_t = q_t.contiguous()
+    if k_t.stride(-1) != 1:
+        k_t = k_t.contiguous()
+    if v_t.stride(-1) != 1:
+        v_t = v_t.contiguous()
+    params = _fa3_func_parameters(_fa3_flash_attn_func)
+    fa3_kwargs: dict = {
+        "softmax_scale": scale,
+        "causal": True,
+        "window_size": (sliding_window - 1, 0),
+    }
+    if "deterministic" in params:
+        fa3_kwargs["deterministic"] = flash_attention_deterministic()
+    with torch.autocast(query.device.type, enabled=False):
+        out = _fa3_flash_attn_func(q_t, k_t, v_t, **fa3_kwargs)
+    return out[0] if isinstance(out, tuple) else out
+
+
 def _fa2_sliding_serves(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -618,6 +728,10 @@ def flex_sliding_attention(
         q, k, v = to_autocast_dtype(query, key, value)
         if q.dtype == k.dtype == v.dtype and q.dtype in CAUSAL_WIDE_DTYPES:
             return causal_wide_attention(q, k, v, scale=scale), None
+    if eligible and _fa3_sliding_serves(query, key, value, attention_mask, sliding_window, causal):
+        q, k, v = to_autocast_dtype(query, key, value)
+        if q.dtype == k.dtype == v.dtype and q.dtype in _FA2_DTYPES:
+            return _fa3_sliding_attention(q, k, v, scale, sliding_window), None
     if eligible and _fa2_sliding_serves(query, key, value, attention_mask, sliding_window, causal):
         q, k, v = to_autocast_dtype(query, key, value)
         if q.dtype == k.dtype == v.dtype and q.dtype in _FA2_DTYPES:
@@ -732,6 +846,19 @@ def warm_flex_sliding_kernels(
             out = _block_sparse_attention(q, k, v, block_masks, call.scaling)
             if records_grad:
                 out.sum().backward()
+        if call.window:
+            shared_mask = _sliding_window_block_mask(seq, call.window, device)
+            shared_masks = [shared_mask, shared_mask]
+            q_b_shape = (2, call.heads, seq, call.head_dim)
+            k_b_shape = (2, call.kv_heads, seq, call.head_dim)
+            v_b_shape = (2, call.kv_heads, seq, call.v_head_dim)
+            for records_grad in (True, False):
+                q = torch.zeros(q_b_shape, device=device, dtype=dtype, requires_grad=records_grad)
+                k = torch.zeros(k_b_shape, device=device, dtype=dtype, requires_grad=records_grad)
+                v = torch.zeros(v_b_shape, device=device, dtype=dtype, requires_grad=records_grad)
+                out = _block_sparse_attention(q, k, v, shared_masks, call.scaling)
+                if records_grad:
+                    out.sum().backward()
     _warmed_deterministic = torch.are_deterministic_algorithms_enabled()
     logger.info(
         f"Compiled the {SDPA_FLEX_SLIDING} FlexAttention kernels of {len(calls)} call(s) (training and forward-only)"

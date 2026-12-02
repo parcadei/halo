@@ -1,9 +1,10 @@
-"""Tiled causal wide-head attention with GQA-stacked fp32 score matmuls and Triton online causal softmax for both
-forward and backward, avoiding dense ``[B, H, S, S]`` masks and score saves past the global matmul budget."""
+"""Causal wide-head attention: Split-D ``D=512`` GQA-aware online-softmax Triton FlashAttention-2 with deterministic
+atomic-free backward, plus tiled fp32-score fallback for non-512 widths and non-CUDA devices."""
 
 from __future__ import annotations
 
 import contextlib
+import math
 
 import torch
 from torch.autograd.function import once_differentiable
@@ -20,13 +21,16 @@ except ImportError:  # CPU-only environments without Triton use the eager tiled 
 # Dtypes accepted on the CUDA Triton fast path; float16 stays off to avoid softmax/score underflow or overflow.
 CAUSAL_WIDE_DTYPES = (torch.bfloat16, torch.float32)
 
-# Target byte budget for one tile's fp32 score matrix [B * H_q, Q_tile, S]: backward holds scores (fp32), d_p (fp32),
-# probs (bf16), and d_scores (bf16) simultaneously (~3x), so 256 MiB keeps true backward workspace <= 768 MiB through
-# 32k context while keeping G * Q_tile large enough (1024-2048 rows) to saturate tensor cores.
+# Target byte budget for one fallback tile's fp32 score matrix [B * H_q, Q_tile, S].
 _SCORE_TILE_BUDGET_BYTES = 256 * 2**20
 _MAX_Q_TILE = 1024
 _FWD_BLOCK_K = 1024
 _BWD_BLOCK_K = 512
+
+# Split-D FlashAttention constants for D=512 global layers (4 quarters x 128).
+_SPLIT_D = 512
+_SPLIT_Q = 128
+_LOG2E = 1.0 / math.log(2.0)
 
 
 def _autocast_off(device: torch.device):
@@ -51,7 +55,580 @@ def select_q_tile(batch: int, heads: int, seq_len: int, q_tile: int | None = Non
     return min(chosen, seq_len)
 
 
+def _uses_split_d512_flash(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, q_tile: int | None) -> bool:
+    return (
+        triton is not None
+        and q_tile is None
+        and query.is_cuda
+        and query.dtype in CAUSAL_WIDE_DTYPES
+        and query.shape[-1] == _SPLIT_D
+        and key.shape[-1] == _SPLIT_D
+        and value.shape[-1] == _SPLIT_D
+    )
+
+
 if triton is not None:
+
+    @triton.jit(
+        do_not_specialize=["batch", "seq_len", "num_q_heads", "num_kv_heads", "gqa_group"],
+        do_not_specialize_on_alignment=["q_ptr", "k_ptr", "v_ptr", "o_ptr", "lse_ptr"],
+    )
+    def _split_d512_fwd_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        o_ptr,
+        lse_ptr,
+        batch,
+        seq_len,
+        num_q_heads,
+        num_kv_heads,
+        gqa_group,
+        qk_scale,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        INNER_STAGES: tl.constexpr,
+        IS_FP32: tl.constexpr,
+    ):
+        """Online-softmax causal FlashAttention-2 for ``D=512`` split into four 128-wide quarters so SMEM stays
+        <= 64 KiB and registers stay < 200/thread with zero ``O(S^2)`` HBM traffic."""
+        zero64 = tl.full((), 0, tl.int64)
+        q_start = tl.program_id(0) * BLOCK_M
+        bh_q = zero64 + tl.program_id(1)
+        batch64 = zero64 + batch
+        hq64 = zero64 + num_q_heads
+        hkv64 = zero64 + num_kv_heads
+        gqa64 = zero64 + gqa_group
+        seq64 = zero64 + seq_len
+        if bh_q >= batch64 * hq64:
+            return
+        b = bh_q // hq64
+        h_q = bh_q % hq64
+        h_kv = h_q // gqa64
+        bh_kv = b * hkv64 + h_kv
+
+        q_offs = q_start + tl.arange(0, BLOCK_M)
+        q_mask = q_offs < seq_len
+        q_offs64 = q_offs.to(tl.int64)
+        q_head_base = bh_q * seq64 * 512
+        kv_head_base = bh_kv * seq64 * 512
+
+        o0 = tl.zeros((BLOCK_M, 128), dtype=tl.float32)
+        o1 = tl.zeros((BLOCK_M, 128), dtype=tl.float32)
+        o2 = tl.zeros((BLOCK_M, 128), dtype=tl.float32)
+        o3 = tl.zeros((BLOCK_M, 128), dtype=tl.float32)
+        m_i = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
+
+        d_lane = tl.arange(0, 128)
+        causal_end = tl.minimum(q_start + BLOCK_M, seq_len)
+
+        for k_start in range(0, causal_end, BLOCK_N):
+            k_offs = k_start + tl.arange(0, BLOCK_N)
+            k_mask = k_offs < seq_len
+            k_offs64 = k_offs.to(tl.int64)
+
+            s = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            for d_off in tl.range(0, 512, 128, num_stages=INNER_STAGES):
+                d_cols = d_off + d_lane
+                q_tile = tl.load(
+                    q_ptr + q_head_base + q_offs64[:, None] * 512 + d_cols[None, :],
+                    mask=q_mask[:, None],
+                    other=0.0,
+                )
+                k_tile = tl.load(
+                    k_ptr + kv_head_base + k_offs64[:, None] * 512 + d_cols[None, :],
+                    mask=k_mask[:, None],
+                    other=0.0,
+                )
+                if IS_FP32:
+                    s = tl.dot(q_tile, tl.trans(k_tile), acc=s, input_precision="ieee")
+                else:
+                    s = tl.dot(q_tile, tl.trans(k_tile), acc=s)
+
+            s = s * qk_scale
+            valid = (k_offs[None, :] <= q_offs[:, None]) & k_mask[None, :] & q_mask[:, None]
+            s_masked = tl.where(valid, s, -float("inf"))
+            m_ij = tl.max(s_masked, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            alpha = tl.where(
+                m_i == -float("inf"),
+                0.0,
+                tl.exp2(tl.where(m_i == -float("inf"), -float("inf"), m_i - m_new)),
+            )
+            p = tl.where(valid, tl.exp2(tl.where(valid, s_masked - m_new[:, None], -float("inf"))), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            m_i = m_new
+
+            p_cast = p.to(v_ptr.dtype.element_ty)
+            o0 = o0 * alpha[:, None]
+            v0 = tl.load(
+                v_ptr + kv_head_base + k_offs64[:, None] * 512 + d_lane[None, :], mask=k_mask[:, None], other=0.0
+            )
+            if IS_FP32:  # noqa: SIM108 - Triton constexpr branch pruning
+                o0 = tl.dot(p_cast, v0, acc=o0, input_precision="ieee")
+            else:
+                o0 = tl.dot(p_cast, v0, acc=o0)
+
+            o1 = o1 * alpha[:, None]
+            v1 = tl.load(
+                v_ptr + kv_head_base + k_offs64[:, None] * 512 + (128 + d_lane)[None, :],
+                mask=k_mask[:, None],
+                other=0.0,
+            )
+            if IS_FP32:  # noqa: SIM108 - Triton constexpr branch pruning
+                o1 = tl.dot(p_cast, v1, acc=o1, input_precision="ieee")
+            else:
+                o1 = tl.dot(p_cast, v1, acc=o1)
+
+            o2 = o2 * alpha[:, None]
+            v2 = tl.load(
+                v_ptr + kv_head_base + k_offs64[:, None] * 512 + (256 + d_lane)[None, :],
+                mask=k_mask[:, None],
+                other=0.0,
+            )
+            if IS_FP32:  # noqa: SIM108 - Triton constexpr branch pruning
+                o2 = tl.dot(p_cast, v2, acc=o2, input_precision="ieee")
+            else:
+                o2 = tl.dot(p_cast, v2, acc=o2)
+
+            o3 = o3 * alpha[:, None]
+            v3 = tl.load(
+                v_ptr + kv_head_base + k_offs64[:, None] * 512 + (384 + d_lane)[None, :],
+                mask=k_mask[:, None],
+                other=0.0,
+            )
+            if IS_FP32:  # noqa: SIM108 - Triton constexpr branch pruning
+                o3 = tl.dot(p_cast, v3, acc=o3, input_precision="ieee")
+            else:
+                o3 = tl.dot(p_cast, v3, acc=o3)
+
+        inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
+        lse_log2 = m_i + tl.log2(tl.where(l_i > 0.0, l_i, 1.0))
+        tl.store(lse_ptr + bh_q * seq64 + q_offs64, lse_log2, mask=q_mask)
+
+        # Write directly in [B, S, H_q, 512] layout so no output transpose copy is needed.
+        o_base = (b * seq64 * hq64 + h_q) * 512
+        o_row_ptrs = o_ptr + o_base + q_offs64[:, None] * (hq64 * 512)
+        out_ty = o_ptr.dtype.element_ty
+        tl.store(o_row_ptrs + d_lane[None, :], (o0 * inv_l[:, None]).to(out_ty), mask=q_mask[:, None])
+        tl.store(o_row_ptrs + (128 + d_lane)[None, :], (o1 * inv_l[:, None]).to(out_ty), mask=q_mask[:, None])
+        tl.store(o_row_ptrs + (256 + d_lane)[None, :], (o2 * inv_l[:, None]).to(out_ty), mask=q_mask[:, None])
+        tl.store(o_row_ptrs + (384 + d_lane)[None, :], (o3 * inv_l[:, None]).to(out_ty), mask=q_mask[:, None])
+
+    @triton.jit(
+        do_not_specialize=["batch", "seq_len", "num_q_heads"],
+        do_not_specialize_on_alignment=["o_ptr", "do_ptr", "delta_ptr"],
+    )
+    def _bwd_preprocess_delta_d512_kernel(
+        o_ptr,
+        do_ptr,
+        delta_ptr,
+        batch,
+        seq_len,
+        num_q_heads,
+    ):
+        """Compute ``delta[b, h_q, s] = sum_d(dO[b, s, h_q, d] * O[b, s, h_q, d])`` without fp32 [B, S, H, 512]."""
+        zero64 = tl.full((), 0, tl.int64)
+        row = zero64 + tl.program_id(0)
+        hq64 = zero64 + num_q_heads
+        seq64 = zero64 + seq_len
+        total_rows = (zero64 + batch) * seq64 * hq64
+        if row >= total_rows:
+            return
+        t = row // hq64
+        h_q = row % hq64
+        b = t // seq64
+        s = t % seq64
+
+        offs = tl.arange(0, 512)
+        base = row * 512 + offs
+        o_val = tl.load(o_ptr + base).to(tl.float32)
+        do_val = tl.load(do_ptr + base).to(tl.float32)
+        delta = tl.sum(o_val * do_val, axis=0)
+        tl.store(delta_ptr + (b * hq64 + h_q) * seq64 + s, delta)
+
+    @triton.jit(
+        do_not_specialize=["batch", "seq_len", "num_q_heads", "num_kv_heads", "gqa_group", "write_dk", "write_dv"],
+        do_not_specialize_on_alignment=[
+            "q_ptr",
+            "k_ptr",
+            "v_ptr",
+            "do_ptr",
+            "lse_ptr",
+            "delta_ptr",
+            "dk_ptr",
+            "dv_ptr",
+        ],
+    )
+    def _split_d512_bwd_dkdv_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        do_ptr,
+        lse_ptr,
+        delta_ptr,
+        dk_ptr,
+        dv_ptr,
+        batch,
+        seq_len,
+        num_q_heads,
+        num_kv_heads,
+        gqa_group,
+        scale,
+        qk_scale,
+        write_dk,
+        write_dv,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        INNER_STAGES: tl.constexpr,
+        IS_FP32: tl.constexpr,
+    ):
+        """Atomic-free GQA-aware dK/dV backward: one CTA per (KV-block, b, h_kv) loops over all ``G`` query heads."""
+        zero64 = tl.full((), 0, tl.int64)
+        k_start = tl.program_id(0) * BLOCK_N
+        bh_kv = zero64 + tl.program_id(1)
+        batch64 = zero64 + batch
+        hq64 = zero64 + num_q_heads
+        hkv64 = zero64 + num_kv_heads
+        gqa64 = zero64 + gqa_group
+        seq64 = zero64 + seq_len
+        if bh_kv >= batch64 * hkv64:
+            return
+        b = bh_kv // hkv64
+        h_kv = bh_kv % hkv64
+        kv_head_base = bh_kv * seq64 * 512
+
+        k_offs = k_start + tl.arange(0, BLOCK_N)
+        k_mask = k_offs < seq_len
+        k_offs64 = k_offs.to(tl.int64)
+        d_lane = tl.arange(0, 128)
+
+        dk0 = tl.zeros((BLOCK_N, 128), dtype=tl.float32)
+        dk1 = tl.zeros((BLOCK_N, 128), dtype=tl.float32)
+        dk2 = tl.zeros((BLOCK_N, 128), dtype=tl.float32)
+        dk3 = tl.zeros((BLOCK_N, 128), dtype=tl.float32)
+
+        dv0 = tl.zeros((BLOCK_N, 128), dtype=tl.float32)
+        dv1 = tl.zeros((BLOCK_N, 128), dtype=tl.float32)
+        dv2 = tl.zeros((BLOCK_N, 128), dtype=tl.float32)
+        dv3 = tl.zeros((BLOCK_N, 128), dtype=tl.float32)
+
+        q_begin = (k_start // BLOCK_M) * BLOCK_M
+        in_ty = q_ptr.dtype.element_ty
+
+        for g in range(0, gqa_group):
+            h_q = h_kv * gqa64 + (zero64 + g)
+            bh_q = b * hq64 + h_q
+            q_head_base = bh_q * seq64 * 512
+            do_base = (b * seq64 * hq64 + h_q) * 512
+
+            for q_start in range(q_begin, seq_len, BLOCK_M):
+                q_offs = q_start + tl.arange(0, BLOCK_M)
+                q_mask = q_offs < seq_len
+                q_offs64 = q_offs.to(tl.int64)
+
+                s = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+                for d_off in tl.range(0, 512, 128, num_stages=INNER_STAGES):
+                    d_cols = d_off + d_lane
+                    q_tile = tl.load(
+                        q_ptr + q_head_base + q_offs64[:, None] * 512 + d_cols[None, :],
+                        mask=q_mask[:, None],
+                        other=0.0,
+                    )
+                    k_tile = tl.load(
+                        k_ptr + kv_head_base + k_offs64[:, None] * 512 + d_cols[None, :],
+                        mask=k_mask[:, None],
+                        other=0.0,
+                    )
+                    if IS_FP32:
+                        s = tl.dot(q_tile, tl.trans(k_tile), acc=s, input_precision="ieee")
+                    else:
+                        s = tl.dot(q_tile, tl.trans(k_tile), acc=s)
+
+                lse_log2 = tl.load(lse_ptr + bh_q * seq64 + q_offs64, mask=q_mask, other=0.0)
+                valid = (k_offs[None, :] <= q_offs[:, None]) & q_mask[:, None] & k_mask[None, :]
+                p = tl.where(valid, tl.exp2(tl.where(valid, s * qk_scale - lse_log2[:, None], -float("inf"))), 0.0)
+                p_t = tl.trans(p.to(in_ty))
+
+                do_row_ptrs = do_ptr + do_base + q_offs64[:, None] * (hq64 * 512)
+                dp = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+                # Load each dO quarter once to feed both dV += P^T @ dO and dP += dO @ V^T.
+                do0 = tl.load(do_row_ptrs + d_lane[None, :], mask=q_mask[:, None], other=0.0)
+                if write_dv != 0:
+                    if IS_FP32:  # noqa: SIM108 - Triton constexpr branch pruning
+                        dv0 = tl.dot(p_t, do0, acc=dv0, input_precision="ieee")
+                    else:
+                        dv0 = tl.dot(p_t, do0, acc=dv0)
+                if write_dk != 0:
+                    v0 = tl.load(
+                        v_ptr + kv_head_base + k_offs64[:, None] * 512 + d_lane[None, :],
+                        mask=k_mask[:, None],
+                        other=0.0,
+                    )
+                    if IS_FP32:  # noqa: SIM108 - Triton constexpr branch pruning
+                        dp = tl.dot(do0, tl.trans(v0), acc=dp, input_precision="ieee")
+                    else:
+                        dp = tl.dot(do0, tl.trans(v0), acc=dp)
+
+                do1 = tl.load(do_row_ptrs + (128 + d_lane)[None, :], mask=q_mask[:, None], other=0.0)
+                if write_dv != 0:
+                    if IS_FP32:  # noqa: SIM108 - Triton constexpr branch pruning
+                        dv1 = tl.dot(p_t, do1, acc=dv1, input_precision="ieee")
+                    else:
+                        dv1 = tl.dot(p_t, do1, acc=dv1)
+                if write_dk != 0:
+                    v1 = tl.load(
+                        v_ptr + kv_head_base + k_offs64[:, None] * 512 + (128 + d_lane)[None, :],
+                        mask=k_mask[:, None],
+                        other=0.0,
+                    )
+                    if IS_FP32:  # noqa: SIM108 - Triton constexpr branch pruning
+                        dp = tl.dot(do1, tl.trans(v1), acc=dp, input_precision="ieee")
+                    else:
+                        dp = tl.dot(do1, tl.trans(v1), acc=dp)
+
+                do2 = tl.load(do_row_ptrs + (256 + d_lane)[None, :], mask=q_mask[:, None], other=0.0)
+                if write_dv != 0:
+                    if IS_FP32:  # noqa: SIM108 - Triton constexpr branch pruning
+                        dv2 = tl.dot(p_t, do2, acc=dv2, input_precision="ieee")
+                    else:
+                        dv2 = tl.dot(p_t, do2, acc=dv2)
+                if write_dk != 0:
+                    v2 = tl.load(
+                        v_ptr + kv_head_base + k_offs64[:, None] * 512 + (256 + d_lane)[None, :],
+                        mask=k_mask[:, None],
+                        other=0.0,
+                    )
+                    if IS_FP32:  # noqa: SIM108 - Triton constexpr branch pruning
+                        dp = tl.dot(do2, tl.trans(v2), acc=dp, input_precision="ieee")
+                    else:
+                        dp = tl.dot(do2, tl.trans(v2), acc=dp)
+
+                do3 = tl.load(do_row_ptrs + (384 + d_lane)[None, :], mask=q_mask[:, None], other=0.0)
+                if write_dv != 0:
+                    if IS_FP32:  # noqa: SIM108 - Triton constexpr branch pruning
+                        dv3 = tl.dot(p_t, do3, acc=dv3, input_precision="ieee")
+                    else:
+                        dv3 = tl.dot(p_t, do3, acc=dv3)
+                if write_dk != 0:
+                    v3 = tl.load(
+                        v_ptr + kv_head_base + k_offs64[:, None] * 512 + (384 + d_lane)[None, :],
+                        mask=k_mask[:, None],
+                        other=0.0,
+                    )
+                    if IS_FP32:  # noqa: SIM108 - Triton constexpr branch pruning
+                        dp = tl.dot(do3, tl.trans(v3), acc=dp, input_precision="ieee")
+                    else:
+                        dp = tl.dot(do3, tl.trans(v3), acc=dp)
+
+                    delta = tl.load(delta_ptr + bh_q * seq64 + q_offs64, mask=q_mask, other=0.0)
+                    ds = tl.where(valid, p * (dp - delta[:, None]) * scale, 0.0)
+                    ds_t = tl.trans(ds.to(in_ty))
+
+                    q0 = tl.load(
+                        q_ptr + q_head_base + q_offs64[:, None] * 512 + d_lane[None, :],
+                        mask=q_mask[:, None],
+                        other=0.0,
+                    )
+                    if IS_FP32:  # noqa: SIM108 - Triton constexpr branch pruning
+                        dk0 = tl.dot(ds_t, q0, acc=dk0, input_precision="ieee")
+                    else:
+                        dk0 = tl.dot(ds_t, q0, acc=dk0)
+
+                    q1 = tl.load(
+                        q_ptr + q_head_base + q_offs64[:, None] * 512 + (128 + d_lane)[None, :],
+                        mask=q_mask[:, None],
+                        other=0.0,
+                    )
+                    if IS_FP32:  # noqa: SIM108 - Triton constexpr branch pruning
+                        dk1 = tl.dot(ds_t, q1, acc=dk1, input_precision="ieee")
+                    else:
+                        dk1 = tl.dot(ds_t, q1, acc=dk1)
+
+                    q2 = tl.load(
+                        q_ptr + q_head_base + q_offs64[:, None] * 512 + (256 + d_lane)[None, :],
+                        mask=q_mask[:, None],
+                        other=0.0,
+                    )
+                    if IS_FP32:  # noqa: SIM108 - Triton constexpr branch pruning
+                        dk2 = tl.dot(ds_t, q2, acc=dk2, input_precision="ieee")
+                    else:
+                        dk2 = tl.dot(ds_t, q2, acc=dk2)
+
+                    q3 = tl.load(
+                        q_ptr + q_head_base + q_offs64[:, None] * 512 + (384 + d_lane)[None, :],
+                        mask=q_mask[:, None],
+                        other=0.0,
+                    )
+                    if IS_FP32:  # noqa: SIM108 - Triton constexpr branch pruning
+                        dk3 = tl.dot(ds_t, q3, acc=dk3, input_precision="ieee")
+                    else:
+                        dk3 = tl.dot(ds_t, q3, acc=dk3)
+
+        if write_dk != 0:
+            dk_ty = dk_ptr.dtype.element_ty
+            dk_row_ptrs = dk_ptr + kv_head_base + k_offs64[:, None] * 512
+            tl.store(dk_row_ptrs + d_lane[None, :], dk0.to(dk_ty), mask=k_mask[:, None])
+            tl.store(dk_row_ptrs + (128 + d_lane)[None, :], dk1.to(dk_ty), mask=k_mask[:, None])
+            tl.store(dk_row_ptrs + (256 + d_lane)[None, :], dk2.to(dk_ty), mask=k_mask[:, None])
+            tl.store(dk_row_ptrs + (384 + d_lane)[None, :], dk3.to(dk_ty), mask=k_mask[:, None])
+
+        if write_dv != 0:
+            dv_ty = dv_ptr.dtype.element_ty
+            dv_row_ptrs = dv_ptr + kv_head_base + k_offs64[:, None] * 512
+            tl.store(dv_row_ptrs + d_lane[None, :], dv0.to(dv_ty), mask=k_mask[:, None])
+            tl.store(dv_row_ptrs + (128 + d_lane)[None, :], dv1.to(dv_ty), mask=k_mask[:, None])
+            tl.store(dv_row_ptrs + (256 + d_lane)[None, :], dv2.to(dv_ty), mask=k_mask[:, None])
+            tl.store(dv_row_ptrs + (384 + d_lane)[None, :], dv3.to(dv_ty), mask=k_mask[:, None])
+
+    @triton.jit(
+        do_not_specialize=["batch", "seq_len", "num_q_heads", "num_kv_heads", "gqa_group"],
+        do_not_specialize_on_alignment=["q_ptr", "k_ptr", "v_ptr", "do_ptr", "lse_ptr", "delta_ptr", "dq_ptr"],
+    )
+    def _split_d512_bwd_dq_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        do_ptr,
+        lse_ptr,
+        delta_ptr,
+        dq_ptr,
+        batch,
+        seq_len,
+        num_q_heads,
+        num_kv_heads,
+        gqa_group,
+        scale,
+        qk_scale,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        INNER_STAGES: tl.constexpr,
+        IS_FP32: tl.constexpr,
+    ):
+        """Atomic-free dQ backward: one CTA per (Q-block, b, h_q) looping over causal KV blocks."""
+        zero64 = tl.full((), 0, tl.int64)
+        q_start = tl.program_id(0) * BLOCK_M
+        bh_q = zero64 + tl.program_id(1)
+        batch64 = zero64 + batch
+        hq64 = zero64 + num_q_heads
+        hkv64 = zero64 + num_kv_heads
+        gqa64 = zero64 + gqa_group
+        seq64 = zero64 + seq_len
+        if bh_q >= batch64 * hq64:
+            return
+        b = bh_q // hq64
+        h_q = bh_q % hq64
+        h_kv = h_q // gqa64
+        bh_kv = b * hkv64 + h_kv
+
+        q_offs = q_start + tl.arange(0, BLOCK_M)
+        q_mask = q_offs < seq_len
+        q_offs64 = q_offs.to(tl.int64)
+        q_head_base = bh_q * seq64 * 512
+        kv_head_base = bh_kv * seq64 * 512
+        do_base = (b * seq64 * hq64 + h_q) * 512
+        do_row_ptrs = do_ptr + do_base + q_offs64[:, None] * (hq64 * 512)
+
+        lse_log2 = tl.load(lse_ptr + bh_q * seq64 + q_offs64, mask=q_mask, other=0.0)
+        delta = tl.load(delta_ptr + bh_q * seq64 + q_offs64, mask=q_mask, other=0.0)
+
+        dq0 = tl.zeros((BLOCK_M, 128), dtype=tl.float32)
+        dq1 = tl.zeros((BLOCK_M, 128), dtype=tl.float32)
+        dq2 = tl.zeros((BLOCK_M, 128), dtype=tl.float32)
+        dq3 = tl.zeros((BLOCK_M, 128), dtype=tl.float32)
+
+        d_lane = tl.arange(0, 128)
+        causal_end = tl.minimum(q_start + BLOCK_M, seq_len)
+        in_ty = k_ptr.dtype.element_ty
+
+        for k_start in range(0, causal_end, BLOCK_N):
+            k_offs = k_start + tl.arange(0, BLOCK_N)
+            k_mask = k_offs < seq_len
+            k_offs64 = k_offs.to(tl.int64)
+
+            s = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            for d_off in tl.range(0, 512, 128, num_stages=INNER_STAGES):
+                d_cols = d_off + d_lane
+                q_tile = tl.load(
+                    q_ptr + q_head_base + q_offs64[:, None] * 512 + d_cols[None, :],
+                    mask=q_mask[:, None],
+                    other=0.0,
+                )
+                k_tile = tl.load(
+                    k_ptr + kv_head_base + k_offs64[:, None] * 512 + d_cols[None, :],
+                    mask=k_mask[:, None],
+                    other=0.0,
+                )
+                if IS_FP32:
+                    s = tl.dot(q_tile, tl.trans(k_tile), acc=s, input_precision="ieee")
+                else:
+                    s = tl.dot(q_tile, tl.trans(k_tile), acc=s)
+
+            valid = (k_offs[None, :] <= q_offs[:, None]) & q_mask[:, None] & k_mask[None, :]
+            p = tl.where(valid, tl.exp2(tl.where(valid, s * qk_scale - lse_log2[:, None], -float("inf"))), 0.0)
+
+            dp = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            for d_off in tl.range(0, 512, 128, num_stages=INNER_STAGES):
+                d_cols = d_off + d_lane
+                do_tile = tl.load(do_row_ptrs + d_cols[None, :], mask=q_mask[:, None], other=0.0)
+                v_tile = tl.load(
+                    v_ptr + kv_head_base + k_offs64[:, None] * 512 + d_cols[None, :],
+                    mask=k_mask[:, None],
+                    other=0.0,
+                )
+                if IS_FP32:
+                    dp = tl.dot(do_tile, tl.trans(v_tile), acc=dp, input_precision="ieee")
+                else:
+                    dp = tl.dot(do_tile, tl.trans(v_tile), acc=dp)
+
+            ds = tl.where(valid, p * (dp - delta[:, None]) * scale, 0.0).to(in_ty)
+
+            k0 = tl.load(
+                k_ptr + kv_head_base + k_offs64[:, None] * 512 + d_lane[None, :], mask=k_mask[:, None], other=0.0
+            )
+            if IS_FP32:  # noqa: SIM108 - Triton constexpr branch pruning
+                dq0 = tl.dot(ds, k0, acc=dq0, input_precision="ieee")
+            else:
+                dq0 = tl.dot(ds, k0, acc=dq0)
+
+            k1 = tl.load(
+                k_ptr + kv_head_base + k_offs64[:, None] * 512 + (128 + d_lane)[None, :],
+                mask=k_mask[:, None],
+                other=0.0,
+            )
+            if IS_FP32:  # noqa: SIM108 - Triton constexpr branch pruning
+                dq1 = tl.dot(ds, k1, acc=dq1, input_precision="ieee")
+            else:
+                dq1 = tl.dot(ds, k1, acc=dq1)
+
+            k2 = tl.load(
+                k_ptr + kv_head_base + k_offs64[:, None] * 512 + (256 + d_lane)[None, :],
+                mask=k_mask[:, None],
+                other=0.0,
+            )
+            if IS_FP32:  # noqa: SIM108 - Triton constexpr branch pruning
+                dq2 = tl.dot(ds, k2, acc=dq2, input_precision="ieee")
+            else:
+                dq2 = tl.dot(ds, k2, acc=dq2)
+
+            k3 = tl.load(
+                k_ptr + kv_head_base + k_offs64[:, None] * 512 + (384 + d_lane)[None, :],
+                mask=k_mask[:, None],
+                other=0.0,
+            )
+            if IS_FP32:  # noqa: SIM108 - Triton constexpr branch pruning
+                dq3 = tl.dot(ds, k3, acc=dq3, input_precision="ieee")
+            else:
+                dq3 = tl.dot(ds, k3, acc=dq3)
+
+        dq_ty = dq_ptr.dtype.element_ty
+        dq_row_ptrs = dq_ptr + q_head_base + q_offs64[:, None] * 512
+        tl.store(dq_row_ptrs + d_lane[None, :], dq0.to(dq_ty), mask=q_mask[:, None])
+        tl.store(dq_row_ptrs + (128 + d_lane)[None, :], dq1.to(dq_ty), mask=q_mask[:, None])
+        tl.store(dq_row_ptrs + (256 + d_lane)[None, :], dq2.to(dq_ty), mask=q_mask[:, None])
+        tl.store(dq_row_ptrs + (384 + d_lane)[None, :], dq3.to(dq_ty), mask=q_mask[:, None])
 
     @triton.jit(
         do_not_specialize=["q_len", "q_start", "k_end", "seq_len"],
@@ -146,6 +723,145 @@ if triton is not None:
             delta = tl.load(delta_ptr + bh_q * seq_len + q_idx).to(tl.float32)
             d_scores = tl.where(in_valid, probs * (d_p - delta) * scale, 0.0)
             tl.store(d_scores_ptr + offsets, d_scores.to(d_scores_ptr.dtype.element_ty), mask=in_row)
+
+
+class _SplitD512FlashAttention(torch.autograd.Function):
+    """Fused 3-kernel Split-D ``D=512`` Triton FlashAttention-2 with zero ``O(S^2)`` HBM allocations."""
+
+    @staticmethod
+    def forward(ctx, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scale: float):
+        batch, heads, seq_len, _ = query.shape
+        kv_heads = key.shape[1]
+        gqa_group = heads // kv_heads
+        is_fp32 = query.dtype == torch.float32
+        block_m = 32 if is_fp32 else 64
+        block_n = 32 if is_fp32 else 64
+        inner_stages = 1 if is_fp32 else 2
+
+        q_c = query if query.is_contiguous() else query.contiguous()
+        k_c = key if key.is_contiguous() else key.contiguous()
+        v_c = value if value.is_contiguous() else value.contiguous()
+        out = torch.empty((batch, seq_len, heads, _SPLIT_D), dtype=v_c.dtype, device=v_c.device)
+        lse = torch.empty((batch, heads, seq_len), dtype=torch.float32, device=q_c.device)
+
+        with _autocast_off(q_c.device):
+            grid = (triton.cdiv(seq_len, block_m), batch * heads)
+            _split_d512_fwd_kernel[grid](
+                q_c,
+                k_c,
+                v_c,
+                out,
+                lse,
+                batch,
+                seq_len,
+                heads,
+                kv_heads,
+                gqa_group,
+                float(scale) * _LOG2E,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                INNER_STAGES=inner_stages,
+                IS_FP32=is_fp32,
+                num_warps=8,
+                num_stages=1,
+            )
+
+        if any(ctx.needs_input_grad[:3]):
+            ctx.save_for_backward(q_c, k_c, v_c, out, lse)
+            ctx.scale = float(scale)
+            ctx.kv_heads = kv_heads
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        q_c, k_c, v_c, out, lse = ctx.saved_tensors
+        batch, heads, seq_len, _ = q_c.shape
+        kv_heads = ctx.kv_heads
+        gqa_group = heads // kv_heads
+        needs_q, needs_k, needs_v = ctx.needs_input_grad[:3]
+        if not (needs_q or needs_k or needs_v):
+            return None, None, None, None
+
+        is_fp32 = q_c.dtype == torch.float32
+        inner_stages = 1 if is_fp32 else 2
+        qk_scale = ctx.scale * _LOG2E
+
+        with _autocast_off(q_c.device):
+            do_c = grad_out.to(out.dtype).contiguous()
+            delta = torch.empty((batch, heads, seq_len), dtype=torch.float32, device=q_c.device)
+            if needs_q or needs_k:
+                _bwd_preprocess_delta_d512_kernel[(batch * seq_len * heads,)](
+                    out,
+                    do_c,
+                    delta,
+                    batch,
+                    seq_len,
+                    heads,
+                    num_warps=4,
+                )
+
+            d_key = torch.empty_like(k_c) if needs_k else None
+            d_value = torch.empty_like(v_c) if needs_v else None
+            if needs_k or needs_v:
+                bm_kv = 32 if is_fp32 else 64
+                bn_kv = 32
+                grid_kv = (triton.cdiv(seq_len, bn_kv), batch * kv_heads)
+                _split_d512_bwd_dkdv_kernel[grid_kv](
+                    q_c,
+                    k_c,
+                    v_c,
+                    do_c,
+                    lse,
+                    delta,
+                    d_key if d_key is not None else k_c,
+                    d_value if d_value is not None else v_c,
+                    batch,
+                    seq_len,
+                    heads,
+                    kv_heads,
+                    gqa_group,
+                    ctx.scale,
+                    qk_scale,
+                    1 if needs_k else 0,
+                    1 if needs_v else 0,
+                    BLOCK_M=bm_kv,
+                    BLOCK_N=bn_kv,
+                    INNER_STAGES=inner_stages,
+                    IS_FP32=is_fp32,
+                    num_warps=8,
+                    num_stages=1,
+                )
+
+            d_query = torch.empty_like(q_c) if needs_q else None
+            if needs_q:
+                bm_q = 32 if is_fp32 else 64
+                bn_q = 32 if is_fp32 else 64
+                grid_q = (triton.cdiv(seq_len, bm_q), batch * heads)
+                _split_d512_bwd_dq_kernel[grid_q](
+                    q_c,
+                    k_c,
+                    v_c,
+                    do_c,
+                    lse,
+                    delta,
+                    d_query,
+                    batch,
+                    seq_len,
+                    heads,
+                    kv_heads,
+                    gqa_group,
+                    ctx.scale,
+                    qk_scale,
+                    BLOCK_M=bm_q,
+                    BLOCK_N=bn_q,
+                    INNER_STAGES=inner_stages,
+                    IS_FP32=is_fp32,
+                    num_warps=8,
+                    num_stages=1,
+                )
+
+        return d_query, d_key, d_value, None
 
 
 def _causal_softmax_fwd_tile(
@@ -421,7 +1137,7 @@ def causal_wide_attention(
     q_tile: int | None = None,
 ) -> torch.Tensor:
     """Causal self-attention over ``[B, H_q, S, D]`` ``query`` and ``[B, H_kv, S, D]`` separate ``key`` / ``value``
-    tensors, returning ``[B, S, H_q, D_v]``. Tiles both forward and backward with fp32 scores and zero KV repeat."""
+    tensors, returning ``[B, S, H_q, D_v]``. Runs Split-D FlashAttention on CUDA ``D=512``, else tiled fallback."""
     if query.ndim != 4 or key.ndim != 4 or value.ndim != 4:
         raise ValueError(
             f"causal_wide_attention expects 4D [B, H, S, D] inputs, got "
@@ -438,8 +1154,8 @@ def causal_wide_attention(
             f"causal_wide_attention requires compatible GQA head counts and key width, got "
             f"query={tuple(query.shape)}, key={tuple(key.shape)}, value={tuple(value.shape)}"
         )
-    if seq_len == 0:
-        return query.new_empty((batch, 0, heads, value.shape[-1]))
+    if batch == 0 or seq_len == 0:
+        return query.new_empty((batch, seq_len, heads, value.shape[-1]))
     if query.device.type in ("cuda", "cpu"):
         query, key, value = to_autocast_dtype(query, key, value)
     if not (query.dtype == key.dtype == value.dtype):
@@ -447,14 +1163,26 @@ def causal_wide_attention(
             f"causal_wide_attention requires matching query/key/value dtypes, got "
             f"{query.dtype}, {key.dtype}, {value.dtype}"
         )
+    if _uses_split_d512_flash(query, key, value, q_tile):
+        return _SplitD512FlashAttention.apply(query, key, value, float(scale))
     tile_size = select_q_tile(batch, heads, seq_len, q_tile=q_tile)
     return _CausalWideAttention.apply(query, key, value, float(scale), tile_size)
 
 
 def warm_causal_wide_attention_kernels(device: torch.device, dtype: torch.dtype) -> None:
-    """Compile the forward and all three backward variants of the causal wide-head softmax kernels rank-locally."""
+    """Compile Split-D ``D=512`` FlashAttention (fwd + bwd at ``H_q=16, H_kv=2``) and tiled softmax fallback."""
     if triton is None or device.type != "cuda" or dtype not in CAUSAL_WIDE_DTYPES:
         return
+    # Warm Split-D D=512 fwd + bwd at Gemma 4's global shape (16 Q heads, 2 KV heads) with dynamic seq_len/batch.
+    q = torch.zeros((1, 16, 128, _SPLIT_D), device=device, dtype=dtype, requires_grad=True)
+    k = torch.zeros((1, 2, 128, _SPLIT_D), device=device, dtype=dtype, requires_grad=True)
+    v = torch.zeros((1, 2, 128, _SPLIT_D), device=device, dtype=dtype, requires_grad=True)
+    out = _SplitD512FlashAttention.apply(q, k, v, 1.0)
+    out.sum().backward()
+    with torch.no_grad():
+        _SplitD512FlashAttention.apply(q.detach(), k.detach(), v.detach(), 1.0)
+
+    # Warm tiled fallback softmax kernels.
     side = GEMM_ALIGNMENT
     scores = torch.zeros((1, side, side), device=device, dtype=torch.float32)
     lse = torch.zeros((1, 1, side), device=device, dtype=torch.float32)

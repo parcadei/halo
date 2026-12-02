@@ -5,6 +5,7 @@ launch per chunk, and skips the ``[V, H]`` weight-gradient accumulator whenever 
 from __future__ import annotations
 
 import contextlib
+import math
 
 import torch
 import torch.nn.functional as F
@@ -29,6 +30,8 @@ FUSED_CE_DTYPES = (torch.bfloat16, torch.float32)
 
 _MIN_BLOCK_V = 128
 _MAX_BLOCK_V = 4096
+_LOG2E = 1.0 / math.log(2.0)
+_LN2 = math.log(2.0)
 # Tensors larger than 16M elements (~32 MiB bf16, e.g. [V, H] lm_head grads) scale in-place in backward to avoid
 # allocating a duplicate 1.5-2.0 GiB gradient buffer; smaller tensors stay out-of-place for gradcheck/retain_graph.
 _INPLACE_SCALE_THRESHOLD = 16 * 1024 * 1024
@@ -64,17 +67,18 @@ if triton is not None:
         correct_ptr,
         vocab_size,
         stride_row,
-        softcap,
+        softcap_log2,
         inv_softcap,
         ignore_index,
         HAS_SOFTCAP: tl.constexpr,
         WRITE_GRAD: tl.constexpr,
         BLOCK_V: tl.constexpr,
     ):
-        row = tl.program_id(0).to(tl.int64)
+        zero64 = tl.full((), 0, tl.int64)
+        row = zero64 + tl.program_id(0)
         target = tl.load(targets_ptr + row).to(tl.int64)
         is_valid = (target != ignore_index) & (target >= 0) & (target < vocab_size)
-        row_base = row * stride_row
+        row_base = row * (zero64 + stride_row)
 
         if not is_valid:
             tl.store(losses_ptr + row, 0.0)
@@ -94,29 +98,33 @@ if triton is not None:
                 in_v = cols < vocab_size
                 u = tl.load(logits_ptr + row_base + cols, mask=in_v, other=0.0).to(tl.float32)
                 if HAS_SOFTCAP:  # noqa: SIM108 - Triton constexpr branch pruning
-                    z = _tl_tanh(u * inv_softcap) * softcap
+                    z2 = _tl_tanh(u * inv_softcap) * softcap_log2
                 else:
-                    z = u
-                y_masked = tl.where(in_v, z, -float("inf"))
+                    z2 = u * softcap_log2
+                y_masked = tl.where(in_v, z2, -float("inf"))
                 tile_max, tile_argmax_rel = tl.max(y_masked, axis=0, return_indices=True)
                 tile_argmax = col_start + tile_argmax_rel.to(tl.int64)
                 better = tile_max > row_max
                 new_max = tl.where(better, tile_max, row_max)
                 row_argmax = tl.where(better, tile_argmax, row_argmax)
-                rescale = tl.where(row_max == -float("inf"), 0.0, tl.exp(row_max - new_max))
+                rescale = tl.where(
+                    row_max == -float("inf"),
+                    0.0,
+                    tl.exp2(tl.where(row_max == -float("inf"), -float("inf"), row_max - new_max)),
+                )
                 row_sum = row_sum * rescale + tl.sum(
-                    tl.where(in_v, tl.exp(tl.where(in_v, y_masked - new_max, -float("inf"))), 0.0),
+                    tl.where(in_v, tl.exp2(tl.where(in_v, y_masked - new_max, -float("inf"))), 0.0),
                     axis=0,
                 )
                 row_max = new_max
 
-            lse = row_max + tl.log(row_sum)
+            lse2 = row_max + tl.log2(row_sum)
             u_t = tl.load(logits_ptr + row_base + target).to(tl.float32)
             if HAS_SOFTCAP:  # noqa: SIM108 - Triton constexpr branch pruning
-                z_t = _tl_tanh(u_t * inv_softcap) * softcap
+                z2_t = _tl_tanh(u_t * inv_softcap) * softcap_log2
             else:
-                z_t = u_t
-            tl.store(losses_ptr + row, lse - z_t)
+                z2_t = u_t * softcap_log2
+            tl.store(losses_ptr + row, (lse2 - z2_t) * _LN2)
             tl.store(correct_ptr + row, (row_argmax == target).to(tl.int32))
 
             if WRITE_GRAD:
@@ -127,12 +135,13 @@ if triton is not None:
                     u = tl.load(logits_ptr + row_base + cols, mask=in_v, other=0.0).to(tl.float32)
                     if HAS_SOFTCAP:
                         t = _tl_tanh(u * inv_softcap)
-                        z = t * softcap
-                        p = tl.where(in_v, tl.exp(tl.where(in_v, z - lse, -float("inf"))), 0.0)
+                        z2 = t * softcap_log2
+                        p = tl.where(in_v, tl.exp2(tl.where(in_v, z2 - lse2, -float("inf"))), 0.0)
                         grad_z = p - tl.where(cols.to(tl.int64) == target, 1.0, 0.0)
                         grad_u = tl.where(in_v, grad_z * (1.0 - t * t), 0.0)
                     else:
-                        p = tl.where(in_v, tl.exp(tl.where(in_v, u - lse, -float("inf"))), 0.0)
+                        z2 = u * softcap_log2
+                        p = tl.where(in_v, tl.exp2(tl.where(in_v, z2 - lse2, -float("inf"))), 0.0)
                         grad_z = p - tl.where(cols.to(tl.int64) == target, 1.0, 0.0)
                         grad_u = tl.where(in_v, grad_z, 0.0)
                     tl.store(
@@ -218,7 +227,7 @@ def _run_chunked_softcap_ce(
     need_hidden_grad: bool,
     need_weight_grad: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    n_rows, hidden_dim = hidden.shape
+    n_rows = hidden.shape[0]
     vocab_size = weight.shape[0]
     device = hidden.device
     wide = wide_dtype(compute_dtype)
@@ -247,13 +256,15 @@ def _run_chunked_softcap_ce(
     chunk_correct = torch.empty((max_chunk,), device=device, dtype=torch.int32) if use_triton else None
 
     d_hidden = torch.empty_like(hidden) if need_hidden_grad else None
-    d_w_acc = torch.zeros((v_pad, hidden_dim), device=device, dtype=wide) if need_weight_grad else None
+    # Allocated on the first chunk by a write-only GEMM (beta=0), skipping zero-fill + RMW read on chunk 0.
+    d_w_acc: torch.Tensor | None = None
 
     loss_sum = torch.zeros((), device=device, dtype=wide)
     correct_sum = torch.zeros((), device=device, dtype=wide)
 
     has_softcap = softcap is not None
     softcap_f = float(softcap) if has_softcap else 1.0
+    softcap_log2_f = softcap_f * _LOG2E
     inv_softcap_f = (1.0 / softcap_f) if has_softcap else 1.0
     block_v = _block_v(vocab_size) if use_triton else 0
 
@@ -273,7 +284,7 @@ def _run_chunked_softcap_ce(
                 chunk_correct,
                 vocab_size,
                 v_pad,
-                softcap_f,
+                softcap_log2_f,
                 inv_softcap_f,
                 ignore_index,
                 HAS_SOFTCAP=has_softcap,
@@ -295,8 +306,13 @@ def _run_chunked_softcap_ce(
                 mm_fp32(logits_view, w_padded) if wide == torch.float32 else (logits_view.to(wide) @ w_padded.to(wide))
             )
             d_hidden[start:end] = (d_h_wide * inv_denom).to(hidden.dtype)
-        if d_w_acc is not None:
-            if wide == torch.float32:
+        if need_weight_grad:
+            if d_w_acc is None:
+                if wide == torch.float32:
+                    d_w_acc = mm_fp32(logits_view.t(), h_chunk)
+                else:
+                    d_w_acc = logits_view.t().to(wide) @ h_chunk.to(wide)
+            elif wide == torch.float32:
                 mm_fp32(logits_view.t(), h_chunk, out=d_w_acc)
             else:
                 d_w_acc.add_(logits_view.t().to(wide) @ h_chunk.to(wide))
@@ -471,6 +487,7 @@ def warm_softcap_cross_entropy_kernels(
     correct = torch.empty((n_warm,), device=device, dtype=torch.int32)
     has_softcap = softcap is not None
     softcap_f = float(softcap) if has_softcap else 1.0
+    softcap_log2_f = softcap_f * _LOG2E
     inv_softcap_f = (1.0 / softcap_f) if has_softcap else 1.0
     for write_grad in (True, False):
         _softcap_ce_chunk_kernel[(n_warm,)](
@@ -480,7 +497,7 @@ def warm_softcap_cross_entropy_kernels(
             correct,
             v_warm,
             v_warm,
-            softcap_f,
+            softcap_log2_f,
             inv_softcap_f,
             LABEL_IGNORE_INDEX,
             HAS_SOFTCAP=has_softcap,

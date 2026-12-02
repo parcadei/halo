@@ -1,5 +1,5 @@
-"""Toolkit patches for Gemma 4: fused chunked softcapped linear cross-entropy on ``Gemma4ForConditionalGeneration`` and
-``Gemma4ForCausalLM`` training forwards, with rank-local Triton kernel warm-up."""
+"""Toolkit patches for Gemma 4: fused decoder-layer fork/merge norms, fused attention Q/K/V-norm+RoPE, parallel
+dense-MLP/EP side-stream overlap, valid-token compacted softcapped linear cross-entropy, and rank-local warm-up."""
 
 from __future__ import annotations
 
@@ -8,7 +8,16 @@ import logging
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.kernels.gemma4_ops import (
+    FUSED_GEMMA4_DTYPES,
+    gemma4_post_attn_fork_norm,
+    gemma4_post_ffn_merge_norm_scale,
+    gemma4_qk_norm_rope,
+    warm_gemma4_op_kernels,
+)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.softcap_cross_entropy import (
     FUSED_CE_DTYPES,
@@ -31,7 +40,14 @@ logger = logging.getLogger(__name__)
 # Run-scoped stamp written by Liger dispatch on model.config; absent when use_liger_kernel=False.
 _LIGER_APPLIED_CONFIG_ATTR = "_halo_liger_applied_config"
 _FUSED_HEAD_ATTR = "_halo_gemma4_fused_head"
+_FUSED_LAYER_ATTR = "_halo_gemma4_fused_layer"
+_FUSED_ATTN_ATTR = "_halo_gemma4_fused_attn"
 _DEFAULT_VOCAB_SIZE = 262144
+_DEFAULT_HIDDEN_SIZE = 2816
+_DEFAULT_HEAD_DIMS = (256, 512)
+
+# Per-device side CUDA stream for overlapping dense Gemma4TextMLP with DeepEP routed experts.
+_mlp_side_streams: dict[int, torch.cuda.Stream] = {}
 
 _CONDITIONAL_GEN_FORWARD_PARAMS = (
     "self",
@@ -70,10 +86,143 @@ _CAUSAL_LM_FORWARD_PARAMS = (
     "kwargs",
 )
 
+_DECODER_LAYER_FORWARD_PARAMS = (
+    "self",
+    "hidden_states",
+    "per_layer_input",
+    "shared_kv_states",
+    "position_embeddings",
+    "attention_mask",
+    "position_ids",
+    "cache",
+    "kwargs",
+)
+
+_TEXT_ATTN_FORWARD_PARAMS = (
+    "self",
+    "hidden_states",
+    "position_embeddings",
+    "attention_mask",
+    "shared_kv_states",
+    "cache",
+    "kwargs",
+)
+
 _LOSS_ONLY_KWARGS = ("num_items_in_batch", "skip_logits", "return_token_accuracy", "use_token_scaling", "return_dict")
 
 
-def _can_use_fused_softcap_ce(
+def _has_no_hooks(module: nn.Module) -> bool:
+    return (
+        not module._forward_pre_hooks
+        and not module._forward_hooks
+        and not module._backward_pre_hooks
+        and not module._backward_hooks
+    )
+
+
+def _is_plain_gemma4_rms_norm(module: nn.Module | None, *, with_scale: bool) -> bool:
+    if module is None or gemma4_modeling is None:
+        return False
+    rms_cls = getattr(gemma4_modeling, "Gemma4RMSNorm", None)
+    if rms_cls is not None and not isinstance(module, rms_cls):
+        return False
+    if getattr(module, "with_scale", True) is not with_scale or not _has_no_hooks(module):
+        return False
+    if not hasattr(module, "eps"):
+        return False
+    if with_scale:
+        weight = getattr(module, "weight", None)
+        if weight is None or hasattr(weight, "to_local"):
+            return False
+    return True
+
+
+def _is_fused_fork_eligible(layer: nn.Module, hidden_states: torch.Tensor) -> bool:
+    if (
+        not getattr(layer, "enable_moe_block", False)
+        or hidden_states.dtype not in FUSED_GEMMA4_DTYPES
+        or not _is_plain_gemma4_rms_norm(getattr(layer, "post_attention_layernorm", None), with_scale=True)
+        or not _is_plain_gemma4_rms_norm(getattr(layer, "pre_feedforward_layernorm", None), with_scale=True)
+        or not _is_plain_gemma4_rms_norm(getattr(layer, "pre_feedforward_layernorm_2", None), with_scale=True)
+    ):
+        return False
+    router = getattr(layer, "router", None)
+    router_cls = getattr(gemma4_modeling, "Gemma4TextRouter", None) if gemma4_modeling is not None else None
+    if (
+        router is None
+        or (router_cls is not None and type(router) is not router_cls)
+        or "forward" in router.__dict__
+        or not _has_no_hooks(router)
+        or not _is_plain_gemma4_rms_norm(getattr(router, "norm", None), with_scale=False)
+    ):
+        return False
+    scale = getattr(router, "scale", None)
+    per_expert_scale = getattr(router, "per_expert_scale", None)
+    if (
+        scale is None
+        or per_expert_scale is None
+        or hasattr(scale, "to_local")
+        or hasattr(per_expert_scale, "to_local")
+        or scale.dtype != hidden_states.dtype
+    ):
+        return False
+    return layer.pre_feedforward_layernorm.eps == layer.pre_feedforward_layernorm_2.eps == router.norm.eps
+
+
+def _is_fused_merge_eligible(layer: nn.Module, hidden_states: torch.Tensor) -> bool:
+    if (
+        not getattr(layer, "enable_moe_block", False)
+        or bool(getattr(layer, "hidden_size_per_layer_input", 0))
+        or hidden_states.dtype not in FUSED_GEMMA4_DTYPES
+        or not _is_plain_gemma4_rms_norm(getattr(layer, "post_feedforward_layernorm_1", None), with_scale=True)
+        or not _is_plain_gemma4_rms_norm(getattr(layer, "post_feedforward_layernorm_2", None), with_scale=True)
+        or not _is_plain_gemma4_rms_norm(getattr(layer, "post_feedforward_layernorm", None), with_scale=True)
+    ):
+        return False
+    layer_scalar = getattr(layer, "layer_scalar", None)
+    return layer_scalar is not None and not hasattr(layer_scalar, "to_local") and layer_scalar.numel() == 1
+
+
+def _uses_mlp_ep_side_stream(layer: nn.Module, hidden_states: torch.Tensor) -> bool:
+    if (
+        not hidden_states.is_cuda
+        or not getattr(layer, "enable_moe_block", False)
+        or torch.are_deterministic_algorithms_enabled()
+        or hasattr(layer.mlp, "unshard")
+    ):
+        return False
+    experts = getattr(layer, "experts", None)
+    if experts is None:
+        return False
+    return getattr(experts, "ep_size", 1) > 1 or getattr(experts, "ep_group", None) is not None
+
+
+def _mlp_side_stream_for(device: torch.device) -> torch.cuda.Stream:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream = _mlp_side_streams.get(idx)
+    if stream is None:
+        stream = torch.cuda.Stream(device=idx)
+        _mlp_side_streams[idx] = stream
+    return stream
+
+
+def _is_fused_qk_rope_eligible(attn: nn.Module, hidden_states: torch.Tensor) -> bool:
+    if (
+        hidden_states.dtype not in FUSED_GEMMA4_DTYPES
+        or attn.head_dim % 2 != 0
+        or not _is_plain_gemma4_rms_norm(getattr(attn, "q_norm", None), with_scale=True)
+    ):
+        return False
+    if getattr(attn, "is_kv_shared_layer", False):
+        return True
+    if not _is_plain_gemma4_rms_norm(getattr(attn, "k_norm", None), with_scale=True):
+        return False
+    if not _is_plain_gemma4_rms_norm(getattr(attn, "v_norm", None), with_scale=False):
+        return False
+    return not (attn.v_proj is None and attn.k_norm.eps != attn.v_norm.eps)
+
+
+def _uses_fused_softcap_ce(
     model: nn.Module,
     *,
     labels: torch.Tensor | None,
@@ -110,10 +259,7 @@ def _can_use_fused_softcap_ce(
         or "forward" in head.__dict__
         or head.bias is not None
         or hasattr(head.weight, "to_local")
-        or bool(head._forward_pre_hooks)
-        or bool(head._forward_hooks)
-        or bool(head._backward_pre_hooks)
-        or bool(head._backward_hooks)
+        or not _has_no_hooks(head)
     ):
         return False
     if head.weight.dtype not in FUSED_CE_DTYPES:
@@ -126,12 +272,26 @@ def _can_use_fused_softcap_ce(
     )
 
 
+def _prepare_valid_token_indices(labels: torch.Tensor, vocab_size: int) -> torch.Tensor | None:
+    """Pre-backbone compaction indices for valid shifted labels; ``None`` when all rows are valid or ineligible."""
+    if torch.compiler.is_compiling() or labels.device.type == "meta" or labels.ndim != 2 or labels.shape[1] <= 1:
+        return None
+    shift_labels = labels[:, 1:].reshape(-1)
+    valid_mask = (shift_labels != LABEL_IGNORE_INDEX) & (shift_labels >= 0) & (shift_labels < vocab_size)
+    valid_idx = torch.nonzero(valid_mask, as_tuple=True)[0]
+    if valid_idx.numel() == shift_labels.numel():
+        return None
+    return valid_idx
+
+
 def _score_hidden_or_fallback(
     model: nn.Module,
     hidden_states: torch.Tensor,
     labels: torch.Tensor,
     num_items_in_batch,
     loss_kwargs: dict,
+    *,
+    valid_idx: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Return ``(loss, logits, token_accuracy)`` from fused chunked CE or an in-frame unfused fallback if the
     backbone returned unexpected sequence length or dtype."""
@@ -139,6 +299,10 @@ def _score_hidden_or_fallback(
     if hidden_states.shape[:2] == labels.shape[:2] and hidden_states.dtype in FUSED_CE_DTYPES:
         shift_hidden = hidden_states[:, :-1, :].reshape(-1, hidden_states.shape[-1])
         shift_labels = labels[:, 1:].reshape(-1)
+        if valid_idx is not None:
+            idx = valid_idx.to(device=shift_hidden.device) if valid_idx.device != shift_hidden.device else valid_idx
+            shift_hidden = shift_hidden.index_select(0, idx)
+            shift_labels = shift_labels.index_select(0, idx)
         loss, token_accuracy = fused_softcap_linear_cross_entropy(
             shift_hidden,
             model.lm_head.weight,
@@ -186,7 +350,7 @@ def _patch_conditional_generation(cls: type) -> bool:
         mm_encoder_outputs=None,
         **kwargs,
     ):
-        if not _can_use_fused_softcap_ce(
+        if not _uses_fused_softcap_ce(
             self, labels=labels, logits_to_keep=logits_to_keep, use_cache=use_cache, cache=cache, kwargs=kwargs
         ):
             return original_forward(
@@ -212,6 +376,8 @@ def _patch_conditional_generation(cls: type) -> bool:
                 **kwargs,
             )
 
+        # Compute valid-token compaction indices before the backbone runs to avoid draining the stream afterwards.
+        valid_idx = _prepare_valid_token_indices(labels, self.lm_head.out_features)
         num_items_in_batch = kwargs.get("num_items_in_batch")
         model_kwargs = {k: v for k, v in kwargs.items() if k not in _LOSS_ONLY_KWARGS}
         outputs = self.model(
@@ -237,7 +403,7 @@ def _patch_conditional_generation(cls: type) -> bool:
             **model_kwargs,
         )
         loss, logits, token_accuracy = _score_hidden_or_fallback(
-            self, outputs.last_hidden_state, labels, num_items_in_batch, kwargs
+            self, outputs.last_hidden_state, labels, num_items_in_batch, kwargs, valid_idx=valid_idx
         )
         out = gemma4_modeling.Gemma4CausalLMOutputWithPast(
             loss=loss,
@@ -279,7 +445,7 @@ def _patch_causal_lm(cls: type) -> bool:
         per_layer_inputs=None,
         **kwargs,
     ):
-        if not _can_use_fused_softcap_ce(
+        if not _uses_fused_softcap_ce(
             self, labels=labels, logits_to_keep=logits_to_keep, use_cache=use_cache, cache=cache, kwargs=kwargs
         ):
             return original_forward(
@@ -296,6 +462,7 @@ def _patch_causal_lm(cls: type) -> bool:
                 **kwargs,
             )
 
+        valid_idx = _prepare_valid_token_indices(labels, self.lm_head.out_features)
         num_items_in_batch = kwargs.get("num_items_in_batch")
         model_kwargs = {k: v for k, v in kwargs.items() if k not in _LOSS_ONLY_KWARGS}
         outputs = self.model(
@@ -311,7 +478,7 @@ def _patch_causal_lm(cls: type) -> bool:
             **model_kwargs,
         )
         loss, logits, token_accuracy = _score_hidden_or_fallback(
-            self, outputs.last_hidden_state, labels, num_items_in_batch, kwargs
+            self, outputs.last_hidden_state, labels, num_items_in_batch, kwargs, valid_idx=valid_idx
         )
         out = gemma4_modeling.Gemma4CausalLMOutputWithPast(
             loss=loss,
@@ -331,6 +498,240 @@ def _patch_causal_lm(cls: type) -> bool:
     return True
 
 
+def _patch_decoder_layer(cls: type) -> bool:
+    if getattr(cls.forward, _FUSED_LAYER_ATTR, False):
+        return False
+    verify_upstream_parameters(cls.forward, _DECODER_LAYER_FORWARD_PARAMS, "apply_gemma4_patches")
+    original_forward = cls.forward
+
+    @takes_legacy_cache_names
+    @functools.wraps(original_forward)
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        per_layer_input: torch.Tensor | None = None,
+        shared_kv_states=None,
+        position_embeddings=None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        **kwargs,
+    ) -> torch.Tensor:
+        if not getattr(self, "enable_moe_block", False):
+            return original_forward(
+                self,
+                hidden_states,
+                per_layer_input=per_layer_input,
+                shared_kv_states=shared_kv_states,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                **kwargs,
+            )
+
+        residual = hidden_states
+        attn_in = self.input_layernorm(hidden_states)
+        attn_out, _ = self.self_attn(
+            hidden_states=attn_in,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            shared_kv_states=shared_kv_states,
+            position_ids=position_ids,
+            cache=cache,
+            **kwargs,
+        )
+
+        use_fused_fork = residual.dtype == attn_out.dtype and _is_fused_fork_eligible(self, attn_out)
+        if use_fused_fork:
+            res_mid, ffn1_in, ffn2_in, router_in = gemma4_post_attn_fork_norm(
+                residual,
+                attn_out,
+                self.post_attention_layernorm.weight,
+                self.pre_feedforward_layernorm.weight,
+                self.pre_feedforward_layernorm_2.weight,
+                self.router.scale,
+                scalar_root_size=self.router.scalar_root_size,
+                eps_post_attn=self.post_attention_layernorm.eps,
+                eps_mid=self.pre_feedforward_layernorm.eps,
+            )
+        else:
+            res_mid = residual + self.post_attention_layernorm(attn_out)
+            ffn1_in = self.pre_feedforward_layernorm(res_mid)
+            ffn2_in = None
+            router_in = None
+
+        def _run_moe_branch() -> torch.Tensor:
+            if use_fused_fork and router_in is not None and ffn2_in is not None:
+                router_flat = router_in.view(-1, router_in.shape[-1])
+                expert_scores = self.router.proj(router_flat)
+                router_probs = F.softmax(expert_scores, dim=-1, dtype=torch.float32)
+                top_k_weights, top_k_index = torch.topk(router_probs, k=self.router.config.top_k_experts, dim=-1)
+                top_k_weights = top_k_weights / top_k_weights.sum(dim=-1, keepdim=True)
+                top_k_weights = top_k_weights * self.router.per_expert_scale[top_k_index]
+                experts_in = ffn2_in.view(-1, ffn2_in.shape[-1])
+            else:
+                flat = res_mid.reshape(-1, res_mid.shape[-1])
+                _, top_k_weights, top_k_index = self.router(flat)
+                experts_in = self.pre_feedforward_layernorm_2(flat)
+            return self.experts(experts_in, top_k_index, top_k_weights).reshape(res_mid.shape)
+
+        if _uses_mlp_ep_side_stream(self, res_mid):
+            current = torch.cuda.current_stream(res_mid.device)
+            side = _mlp_side_stream_for(res_mid.device)
+            side.wait_stream(current)
+            ffn1_in.record_stream(side)
+            for param in self.mlp.parameters():
+                if param.is_cuda:
+                    param.record_stream(side)
+            if torch.is_grad_enabled() and residual.requires_grad:
+                # Ensure all MLP backward ops (including weight-grad accumulation) on side complete before
+                # layer backward exits into FSDP2 post-backward reduce-scatter / reshard on current.
+                def _sync_side_after_layer_bwd(grad: torch.Tensor, _side: torch.cuda.Stream = side) -> torch.Tensor:
+                    torch.cuda.current_stream(grad.device).wait_stream(_side)
+                    return grad
+
+                residual.register_hook(_sync_side_after_layer_bwd)
+            with torch.cuda.stream(side):
+                mlp_out = self.mlp(ffn1_in)
+            moe_out = _run_moe_branch()
+            current.wait_stream(side)
+            mlp_out.record_stream(current)
+        else:
+            mlp_out = self.mlp(ffn1_in)
+            moe_out = _run_moe_branch()
+
+        if (
+            mlp_out.dtype == res_mid.dtype
+            and moe_out.dtype == res_mid.dtype
+            and _is_fused_merge_eligible(self, res_mid)
+        ):
+            return gemma4_post_ffn_merge_norm_scale(
+                res_mid,
+                mlp_out,
+                moe_out,
+                self.post_feedforward_layernorm_1.weight,
+                self.post_feedforward_layernorm_2.weight,
+                self.post_feedforward_layernorm.weight,
+                self.layer_scalar,
+                eps1=self.post_feedforward_layernorm_1.eps,
+                eps2=self.post_feedforward_layernorm_2.eps,
+                eps_post=self.post_feedforward_layernorm.eps,
+            )
+
+        hidden_states_1 = self.post_feedforward_layernorm_1(mlp_out)
+        hidden_states_2 = self.post_feedforward_layernorm_2(moe_out)
+        hidden_states = self.post_feedforward_layernorm(hidden_states_1 + hidden_states_2)
+        hidden_states = res_mid + hidden_states
+
+        if self.hidden_size_per_layer_input:
+            ple_residual = hidden_states
+            hidden_states = self.per_layer_input_gate(hidden_states)
+            hidden_states = self.act_fn(hidden_states)
+            hidden_states = hidden_states * per_layer_input
+            hidden_states = self.per_layer_projection(hidden_states)
+            hidden_states = self.post_per_layer_input_norm(hidden_states)
+            hidden_states = ple_residual + hidden_states
+
+        return (hidden_states * self.layer_scalar).to(hidden_states.dtype)
+
+    setattr(forward, _FUSED_LAYER_ATTR, True)
+    patch_layer_forward(cls, forward)
+    return True
+
+
+def _patch_text_attention(cls: type) -> bool:
+    if getattr(cls.forward, _FUSED_ATTN_ATTR, False):
+        return False
+    verify_upstream_parameters(cls.forward, _TEXT_ATTN_FORWARD_PARAMS, "apply_gemma4_patches")
+    original_forward = cls.forward
+
+    @takes_legacy_cache_names
+    @functools.wraps(original_forward)
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        shared_kv_states,
+        cache=None,
+        **kwargs,
+    ):
+        if not _is_fused_qk_rope_eligible(self, hidden_states):
+            return original_forward(
+                self,
+                hidden_states,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                shared_kv_states=shared_kv_states,
+                cache=cache,
+                **kwargs,
+            )
+
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
+        cos, sin = position_embeddings
+        q_raw = self.q_proj(hidden_states).view(hidden_shape)
+
+        if self.is_kv_shared_layer:
+            query_states, _, _ = gemma4_qk_norm_rope(
+                q_raw,
+                None,
+                None,
+                self.q_norm.weight,
+                None,
+                cos,
+                sin,
+                k_eq_v=False,
+                eps_q=self.q_norm.eps,
+            )
+            key_states, value_states = shared_kv_states[self.layer_type]
+        else:
+            k_raw = self.k_proj(hidden_states).view(hidden_shape)
+            k_eq_v = self.v_proj is None
+            v_raw = None if k_eq_v else self.v_proj(hidden_states).view(hidden_shape)
+            query_states, key_states, value_states = gemma4_qk_norm_rope(
+                q_raw,
+                k_raw,
+                v_raw,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                cos,
+                sin,
+                k_eq_v=k_eq_v,
+                eps_q=self.q_norm.eps,
+                eps_k=self.k_norm.eps,
+                eps_v=self.v_norm.eps,
+            )
+            if cache is not None:
+                key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
+
+        if self.store_full_length_kv:
+            shared_kv_states[self.layer_type] = key_states, value_states
+
+        attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, gemma4_modeling.eager_attention_forward
+        )
+        attn_output, attn_weights = attention_interface(
+            self,
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            dropout=self.attention_dropout if self.training else 0.0,
+            scaling=self.scaling,
+            sliding_window=self.sliding_window,
+            **kwargs,
+        )
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+        attn_output = self.o_proj(attn_output)
+        return attn_output, attn_weights
+
+    setattr(forward, _FUSED_ATTN_ATTR, True)
+    patch_layer_forward(cls, forward)
+    return True
+
+
 def _is_gemma4_model(model: nn.Module) -> bool:
     if model_type_matches(getattr(model, "config", None), "gemma4"):
         return True
@@ -339,8 +740,19 @@ def _is_gemma4_model(model: nn.Module) -> bool:
     return False
 
 
+def _collect_gemma4_head_dims(model: nn.Module) -> tuple[int, ...]:
+    dims = sorted(
+        {
+            module.head_dim
+            for module in model.modules()
+            if hasattr(module, "head_dim") and hasattr(module, "q_norm") and isinstance(module.head_dim, int)
+        }
+    )
+    return tuple(dims) if dims else _DEFAULT_HEAD_DIMS
+
+
 def warm_gemma4_kernels(model: nn.Module) -> None:
-    """Rank-local Triton CE warm-up on CUDA bf16 (plus head weight dtype if fp32), even while weights sit on CPU."""
+    """Rank-local Triton warm-up on CUDA bf16 (plus head weight dtype if fp32), even while weights sit on CPU."""
     if not _is_gemma4_model(model) or not torch.cuda.is_available():
         return
     head = getattr(model, "lm_head", None)
@@ -348,25 +760,37 @@ def warm_gemma4_kernels(model: nn.Module) -> None:
         device = head.weight.device
     else:
         device = torch.device("cuda", torch.cuda.current_device())
+    config = getattr(model, "config", None)
     vocab_size = (
         head.out_features
         if isinstance(head, nn.Linear)
-        else get_config_field(getattr(model, "config", None), "vocab_size", _DEFAULT_VOCAB_SIZE)
+        else get_config_field(config, "vocab_size", _DEFAULT_VOCAB_SIZE)
     )
-    softcap = get_config_field(getattr(model, "config", None), "final_logit_softcapping")
+    hidden_size = (
+        head.in_features
+        if isinstance(head, nn.Linear)
+        else get_config_field(config, "hidden_size", _DEFAULT_HIDDEN_SIZE)
+    )
+    head_dims = _collect_gemma4_head_dims(model)
+    softcap = get_config_field(config, "final_logit_softcapping")
     dtypes = [torch.bfloat16]
     if isinstance(head, nn.Linear) and head.weight.dtype in FUSED_CE_DTYPES and head.weight.dtype not in dtypes:
         dtypes.append(head.weight.dtype)
     for dtype in dtypes:
         warm_softcap_cross_entropy_kernels(device, dtype, vocab_size=vocab_size, softcap=softcap)
+        warm_gemma4_op_kernels(device, dtype, hidden_size=hidden_size, head_dims=head_dims)
 
 
 def apply_gemma4_patches() -> None:
-    """Patch Gemma 4 head forwards to use chunked fused softcap cross-entropy and register its kernel warm-up."""
+    """Patch Gemma 4 head, decoder layer, and text attention forwards and register rank-local kernel warm-up."""
     if gemma4_modeling is None:
         raise RuntimeError("transformers.models.gemma4.modeling_gemma4 is not available in this transformers release.")
     patched = _patch_conditional_generation(gemma4_modeling.Gemma4ForConditionalGeneration)
     patched |= _patch_causal_lm(gemma4_modeling.Gemma4ForCausalLM)
+    if hasattr(gemma4_modeling, "Gemma4TextDecoderLayer"):
+        patched |= _patch_decoder_layer(gemma4_modeling.Gemma4TextDecoderLayer)
+    if hasattr(gemma4_modeling, "Gemma4TextAttention"):
+        patched |= _patch_text_attention(gemma4_modeling.Gemma4TextAttention)
     register_kernel_warmup(warm_gemma4_kernels)
     if patched and is_global_main_process():
-        logger.info("Patched Gemma4ForConditionalGeneration and Gemma4ForCausalLM with chunked softcap cross-entropy")
+        logger.info("Patched Gemma 4 heads, decoder layer, and text attention with fused kernels")

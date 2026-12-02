@@ -3,9 +3,14 @@
 since ``TRITON_INTERPRET`` is read at kernel definition."""
 
 import collections
+import importlib
 import math
 import re
+import shutil
+import subprocess
+import tempfile
 import types
+from pathlib import Path
 
 import pytest
 import torch
@@ -29,12 +34,16 @@ from halo.optimizers.adamw_bf16 import (
     _SR_KEY,
     AdamWBF16,
     _adam_bf16_sr_kernel,
+    _adam_fp32_kernel,
     _divisibility,
+    _fused_fp32_update,
     _fused_update,
     _FusedUpdate,
     _launch_fused,
+    _launch_fused_fp32,
     _launch_tables,
     _specialization,
+    _supports_fused_fp32,
     _tensors_per_launch,
     adamw_bf16_optimizer_from_args,
 )
@@ -73,9 +82,16 @@ os.environ["TRITON_INTERPRET"] = "1"
 from tests.common.adamw_bf16_reference import first_step_eager_mismatches
 print({_FIRST_STEP_MARKER!r} + "|".join(first_step_eager_mismatches()))
 """
+_FP32_MARKER = "FUSED_ADAMW_FP32_MISMATCHES:"
+_FP32_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+from tests.cpu.optimizers.adamw_fp32_reference import fused_fp32_kernel_mismatches
+print({_FP32_MARKER!r} + "|".join(fused_fp32_kernel_mismatches("cpu")))
+"""
 _TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103))
-# Hopper, the two Blackwell capabilities the multi-tensor launch is gated to, and two Blackwell ones outside it.
-_CAPABILITIES = ((9, 0), (10, 0), (10, 3), (11, 0), (12, 0))
+# Ampere (outside), Hopper + two Blackwell capabilities (enabled), and two newer Blackwell ones outside it.
+_CAPABILITIES = ((8, 0), (9, 0), (10, 0), (10, 3), (11, 0), (12, 0))
 _LAYOUT_DEF = re.compile(r"^(#\w+) = (#ttg\.\w+<.*>)$", re.M)
 _TENSOR_OP = re.compile(r"^\s*(?:(%[\w.]+) = )?(\w+\.\w+)\b(.*)$")
 _SSA_NAME = re.compile(r"%[\w.]+")
@@ -342,9 +358,9 @@ def test_fused_update_carries_its_param_step_scalars_and_seed():
 
 
 @pytest.mark.parametrize("major_minor", _CAPABILITIES, ids=lambda c: f"sm{c[0]}{c[1]}")
-def test_only_sm100_and_sm103_launch_many_tensors_at_once(capability, major_minor):
+def test_supported_capabilities_launch_many_tensors_at_once(capability, major_minor):
     capability(major_minor)
-    expected = _MAX_TENSORS_PER_LAUNCH if major_minor in {(10, 0), (10, 3)} else 1
+    expected = _MAX_TENSORS_PER_LAUNCH if major_minor in {(9, 0), (10, 0), (10, 3)} else 1
     assert _tensors_per_launch(torch.device("cuda", 0)) == expected
 
 
@@ -352,10 +368,11 @@ def test_only_sm100_and_sm103_launch_many_tensors_at_once(capability, major_mino
     ("parameter", "major_minor", "named_step"),
     [
         (_CudaParameter, (10, 3), f"(SR, fused Triton step, up to {_MAX_TENSORS_PER_LAUNCH} per launch)"),
-        (_CudaParameter, (9, 0), "(SR, fused Triton step, up to 1 per launch)"),
+        (_CudaParameter, (9, 0), f"(SR, fused Triton step, up to {_MAX_TENSORS_PER_LAUNCH} per launch)"),
+        (_CudaParameter, (8, 0), "(SR, fused Triton step, up to 1 per launch)"),
         (nn.Parameter, (10, 3), "(SR, eager step)"),
     ],
-    ids=["sm103", "sm90", "off_cuda"],
+    ids=["sm103", "sm90", "sm80", "off_cuda"],
 )
 def test_the_build_line_names_the_step_the_bf16_params_take(capability, caplog, parameter, major_minor, named_step):
     """The launch width moves step time between GPUs."""
@@ -371,7 +388,7 @@ def test_the_build_line_names_the_step_the_bf16_params_take(capability, caplog, 
     assert named_step in line, line
 
 
-@pytest.mark.parametrize("major_minor", [(10, 0), (9, 0)], ids=["sm100", "sm90"])
+@pytest.mark.parametrize("major_minor", [(10, 0), (9, 0), (8, 0)], ids=["sm100", "sm90", "sm80"])
 def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capability, major_minor):
     """Grads reallocated between steps (an FSDP2 reshard) are addressed where they now live."""
     capability(major_minor)
@@ -407,13 +424,14 @@ def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capabili
 
         aligned = [id(p) for p, n in zip(params, sizes, strict=True) if n == 32]
         odd = [id(p) for p, n in zip(params, sizes, strict=True) if n == 33]
-        if major_minor == (10, 0):
+        multi = major_minor in _MULTI_TENSOR_LAUNCH_CAPABILITIES
+        if multi:
             cap = _MAX_TENSORS_PER_LAUNCH
             expected = [aligned[:cap], aligned[cap : 2 * cap], odd]
         else:
             expected = [[id(p)] for p, n in zip(params, sizes, strict=True) if n]
         assert [[id(update.param) for update in updates] for updates, _, _, _ in launches] == expected, step
-        width = _MAX_TENSORS_PER_LAUNCH if major_minor == (10, 0) else 1
+        width = _MAX_TENSORS_PER_LAUNCH if multi else 1
         assert {table_size for *_, table_size in launches} == {width}, "every launch searches the device's full table"
         assert all(
             launched is None if scale is None else torch.equal(launched, scale) for _, _, launched, _ in launches
@@ -581,6 +599,183 @@ def test_fused_first_step_lands_where_float64_adamw_does_interpreted():
 def test_fused_first_step_matches_the_eager_step_interpreted():
     """At beta2 0.99999, against the eager step, which takes 1 - beta from the float64 betas."""
     assert probe_findings(_FUSED_VS_EAGER_PROBE, _FIRST_STEP_MARKER) == []
+
+
+def test_fused_fp32_update_carries_reciprocal_bc2_sqrt_and_step_scalars():
+    p = nn.Parameter(torch.zeros(32, dtype=torch.float32))
+    p.grad = torch.zeros_like(p)
+    state = {"step": 5, "exp_avg": torch.zeros_like(p), "exp_avg_sq": torch.zeros_like(p)}
+    group = {"lr": torch.tensor(2e-3), "betas": (0.9, 0.999), "eps": 1e-8, "weight_decay": 0.1}
+    update = _fused_fp32_update(p, state, group)
+    lr = float(group["lr"])
+    beta1, beta2 = group["betas"]
+    assert update.param is p
+    assert update.seed == 0
+    assert update.hparams == (
+        beta1,
+        beta2,
+        lr / (1.0 - beta1**5),
+        1.0 / math.sqrt(1.0 - beta2**5),
+        1e-8,
+        1.0 - lr * 0.1,
+        1.0 - beta1,
+        1.0 - beta2,
+    )
+
+
+@pytest.mark.parametrize("major_minor", [(10, 0), (9, 0), (8, 0)], ids=["sm100", "sm90", "sm80"])
+def test_fp32_step_launches_multi_tensor_chunks_and_bumps_versions(monkeypatch, capability, major_minor):
+    """FP32 CUDA params pack into multi-tensor launches, advance ``_version`` via ``fused_params``, skip ``None``
+    grads, and fall back to eager for non-contiguous grads."""
+    capability(major_minor)
+    bf16_launches, fp32_launches = [], []
+    monkeypatch.setattr(
+        adamw_bf16,
+        "_launch_fused",
+        lambda updates, index, _, __, scale, ___, table_size: bf16_launches.append((updates[:], scale, table_size)),
+    )
+    monkeypatch.setattr(
+        adamw_bf16,
+        "_launch_fused_fp32",
+        lambda updates, index, _, __, scale, ___, table_size: fp32_launches.append((updates[:], scale, table_size)),
+    )
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+
+    bf16_p = _CudaParameter(torch.ones(32, dtype=torch.bfloat16))
+    fp32_sizes = [32] * 260 + [17] * 3 + [0]
+    fp32_params = [_CudaParameter(torch.ones(n, dtype=torch.float32)) for n in fp32_sizes]
+    no_grad_p = _CudaParameter(torch.ones(32, dtype=torch.float32))
+    strided_p = _CudaParameter(torch.ones(4, 8, dtype=torch.float32))
+    named = [
+        ("bf16", bf16_p),
+        *((f"f{i}", p) for i, p in enumerate(fp32_params)),
+        ("no_grad", no_grad_p),
+        ("strided", strided_p),
+    ]
+    optimizer = AdamWBF16(named, lr=1e-2, weight_decay=0.1)
+
+    bf16_p.grad = torch.ones_like(bf16_p)
+    for p in fp32_params:
+        p.grad = torch.ones_like(p)
+    no_grad_p.grad = None
+    strided_p.grad = torch.ones(8, 4, dtype=torch.float32).t()
+    assert not _supports_fused_fp32(
+        strided_p, {"exp_avg": torch.zeros_like(strided_p), "exp_avg_sq": torch.zeros_like(strided_p)}
+    )
+
+    versions_before = [p._version for p in fp32_params]
+    no_grad_version = no_grad_p._version
+    strided_before = strided_p.detach().clone()
+    scale = torch.tensor(0.5)
+    optimizer.defer_grad_scale(scale)
+    optimizer.step()
+
+    assert len(bf16_launches) == 1
+    multi = major_minor in _MULTI_TENSOR_LAUNCH_CAPABILITIES
+    width = _MAX_TENSORS_PER_LAUNCH if multi else 1
+    expected_fp32_launches = 3 if multi else 263  # 256 + 4 aligned + 3 odd, or 1 per non-empty tensor
+    assert len(fp32_launches) == expected_fp32_launches
+    assert {table_size for _, _, table_size in fp32_launches} == {width}
+    assert all(launched is not None and torch.equal(launched, scale) for _, launched, _ in fp32_launches)
+    assert [p._version for p in fp32_params] == [v + 1 for v in versions_before]
+    assert no_grad_p._version == no_grad_version
+    assert not torch.equal(strided_p.detach(), strided_before), "non-contiguous fp32 param did not take eager fallback"
+
+
+def test_launch_fused_fp32_refuses_bad_table_size():
+    p = torch.zeros(16, dtype=torch.float32)
+    p.grad = torch.zeros_like(p)
+    state = {"step": 1, "exp_avg": torch.zeros_like(p), "exp_avg_sq": torch.zeros_like(p)}
+    group = {"lr": 1e-3, "betas": (0.9, 0.999), "eps": 1e-8, "weight_decay": 0.0}
+    updates = [_fused_fp32_update(p, state, group) for _ in range(3)]
+    index, hparams, num_programs = _launch_tables(updates)
+    with pytest.raises(ValueError, match="got a table of 2 for 3 tensors"):
+        _launch_fused_fp32(updates, index, hparams, num_programs, None, None, 2)
+
+
+@pytest.mark.parametrize("target", _TARGETS, ids=lambda t: f"sm{t.arch}")
+@pytest.mark.parametrize(
+    ("grad_dtype", "has_scale", "has_skip"),
+    [("fp32", False, False), ("fp32", True, True), ("bf16", True, False)],
+    ids=["fp32-plain", "fp32-scale-skip", "bf16-scale"],
+)
+def test_compiled_fp32_kernel_uses_ieee_rn_ops_with_zero_local_spills(target, grad_dtype, has_scale, has_skip):
+    """The fused fp32 kernel must lower to exact IEEE ``sqrt.rn``/``div.rn``/``fma.rn``, never approximate ops, and
+    compile with zero local memory spills on SM90/SM100/SM103."""
+    specialization = _specialization([(True, True, True, True, True)])
+    scale_ptr = "*fp32" if has_scale else f"*{grad_dtype}"
+    signature = {
+        "p_base": "*fp32",
+        "grad_base": f"*{grad_dtype}",
+        "ea_base": "*fp32",
+        "easq_base": "*fp32",
+        "index_table": "*i64",
+        "hparam_table": "*fp32",
+        "num_tensors": "i32",
+        "grad_scale_ptr": scale_ptr,
+        "skip_ptr": "*i1",
+        **dict.fromkeys(
+            ("HAS_GRAD_SCALE", "HAS_SKIP", *specialization, "TABLE_SIZE", "BLOCKS_PER_PROGRAM", "BLOCK_SIZE"),
+            "constexpr",
+        ),
+    }
+    asm = _compiled_asm(
+        _adam_fp32_kernel,
+        target,
+        signature,
+        {
+            "HAS_GRAD_SCALE": has_scale,
+            "HAS_SKIP": has_skip,
+            "TABLE_SIZE": _MAX_TENSORS_PER_LAUNCH,
+            "BLOCKS_PER_PROGRAM": _BLOCKS_PER_PROGRAM,
+            "BLOCK_SIZE": SR_BLOCK_SIZE,
+            **specialization,
+        },
+        ("p_base", "grad_base", "ea_base", "easq_base", "index_table", "hparam_table", "grad_scale_ptr"),
+        enable_fp_fusion=False,
+    )
+    ptx = asm["ptx"]
+    assert "sqrt.rn.f32" in ptx
+    assert "div.rn.f32" in ptx
+    assert "fma.rn.f32" in ptx
+    assert "sqrt.approx" not in ptx
+    assert "div.approx" not in ptx
+    assert "st.local" not in ptx and "ld.local" not in ptx
+    assert _GLOBAL_ACCESS.findall(ptx).count(_SKIP_FLAG_LOAD) == int(has_skip)
+    _assert_zero_ptxas_spills(ptx, sm=target.arch)
+
+
+def _assert_zero_ptxas_spills(ptx: str, *, sm: int) -> None:
+    """Verify real physical register allocation via ``ptxas -v`` when bundled with Triton."""
+    ptxas = None
+    try:
+        nvidia_compiler = importlib.import_module("triton.backends.nvidia.compiler")
+        ptxas = nvidia_compiler.path_to_ptxas()[0]
+    except Exception:
+        ptxas = shutil.which("ptxas")
+    if not ptxas:
+        return
+    target_match = re.search(r"\.target\s+(sm_\w+)", ptx)
+    arch = target_match.group(1) if target_match else f"sm_{sm}"
+    with tempfile.TemporaryDirectory() as tmp:
+        ptx_path = Path(tmp) / "kernel.ptx"
+        cubin_path = Path(tmp) / "kernel.cubin"
+        ptx_path.write_text(ptx, encoding="utf-8")
+        proc = subprocess.run(
+            [ptxas, "-v", f"--gpu-name={arch}", str(ptx_path), "-o", str(cubin_path)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    output = proc.stdout + proc.stderr
+    match = re.search(r"(\d+)\s+bytes spill stores,\s+(\d+)\s+bytes spill loads", output)
+    if match:
+        stores, loads = int(match.group(1)), int(match.group(2))
+        assert stores == 0 and loads == 0, f"sm_{sm} ptxas spilled registers: {output}"
+
+
+def test_fused_fp32_kernel_matches_reference_interpreted():
+    assert probe_findings(_FP32_PROBE, _FP32_MARKER) == []
 
 
 if __name__ == "__main__":

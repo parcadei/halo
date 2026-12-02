@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import types
+from contextlib import contextmanager
 from dataclasses import dataclass
 from unittest.mock import patch
 
@@ -10,13 +12,21 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers import Gemma4TextConfig
 from transformers.modeling_outputs import BaseModelOutputWithPast, ModelOutput
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+from transformers.models.gemma4 import modeling_gemma4 as upstream_gemma4
 
 from halo.kernels import causal_wide_attention as cwa_mod
+from halo.kernels import gemma4_ops as gemma4_ops_mod
 from halo.kernels import softcap_cross_entropy as sce_mod
 from halo.kernels.causal_wide_attention import CAUSAL_WIDE_DTYPES, causal_wide_attention, select_q_tile
 from halo.kernels.fp32_matmul import GEMM_ALIGNMENT
+from halo.kernels.gemma4_ops import (
+    gemma4_post_attn_fork_norm,
+    gemma4_post_ffn_merge_norm_scale,
+    gemma4_qk_norm_rope,
+)
 from halo.kernels.softcap_cross_entropy import (
     DEFAULT_CHUNK_SIZE,
     fused_softcap_linear_cross_entropy,
@@ -795,15 +805,992 @@ def test_warm_gemma4_kernels_warms_cuda_bf16_even_for_cpu_fp32_weights(monkeypat
         "warm_softcap_cross_entropy_kernels",
         lambda device, dtype, *, vocab_size, softcap: warmed.append((device, dtype, vocab_size, softcap)),
     )
+    op_warmed = []
+    monkeypatch.setattr(
+        gemma4_family,
+        "warm_gemma4_op_kernels",
+        lambda device, dtype, *, hidden_size, head_dims: op_warmed.append((device, dtype, hidden_size, head_dims)),
+    )
 
     gemma4_family.warm_gemma4_kernels(model)
     assert (torch.device("cuda", 0), torch.bfloat16, 32, 30.0) in warmed
     assert (torch.device("cuda", 0), torch.float32, 32, 30.0) in warmed
+    assert (torch.device("cuda", 0), torch.bfloat16, 12, (256, 512)) in op_warmed
+    assert (torch.device("cuda", 0), torch.float32, 12, (256, 512)) in op_warmed
 
     # Non-Gemma4 model warms nothing.
     warmed.clear()
+    op_warmed.clear()
     gemma4_family.warm_gemma4_kernels(nn.Linear(4, 4))
     assert warmed == []
+    assert op_warmed == []
+
+
+def test_flex_sliding_batched_single_launch_and_zero_copy(monkeypatch):
+    """Unmasked multi-row sliding attention takes one batched FlexAttention launch with zero extra copies when
+    tile-aligned and contiguous, while distinct per-row masks keep the per-row loop."""
+    q_b1_calls = []
+    q_batched_calls = []
+
+    def _fake_flex_b1(q, k, v, *, block_mask, scale, enable_gqa, kernel_options):
+        q_b1_calls.append((q, block_mask, scale, enable_gqa, kernel_options))
+        return q * 0.0 + k.sum() * 0.0 + v.sum() * 0.0
+
+    def _fake_flex_batched(q, k, v, *, block_mask, scale, enable_gqa, kernel_options):
+        q_batched_calls.append((q, block_mask, scale, enable_gqa, kernel_options))
+        return q * 0.0 + k.sum() * 0.0 + v.sum() * 0.0
+
+    monkeypatch.setattr(sdpa_flex_sliding, "_compiled_flex", _fake_flex_b1)
+    monkeypatch.setattr(sdpa_flex_sliding, "_compiled_flex_batched", _fake_flex_batched)
+    monkeypatch.setattr(sdpa_flex_sliding, "_fa3_flash_attn_func", None)
+    monkeypatch.setattr(sdpa_flex_sliding, "_flash_attn_func", None)
+    monkeypatch.setattr(sdpa_flex_sliding, "is_hopper_gpu", lambda: False)
+    monkeypatch.setattr(sdpa_flex_sliding, "is_blackwell_gpu", lambda: False)
+
+    module = causal_attention(heads=4, kv_heads=2, head_dim=64, sliding_window=128)
+    module.scaling = 1.0
+
+    # 1. batch=3 unmasked tile-aligned contiguous -> single _compiled_flex_batched launch, zero copy.
+    q3 = CudaLike(torch.randn(3, 4, 256, 64, dtype=torch.bfloat16))
+    k3 = CudaLike(torch.randn(3, 2, 256, 64, dtype=torch.bfloat16))
+    v3 = CudaLike(torch.randn(3, 2, 256, 64, dtype=torch.bfloat16))
+    out3, _ = flex_sliding_attention(module, q3, k3, v3, attention_mask=None, scaling=1.0, sliding_window=128)
+    assert out3.shape == (3, 256, 4, 64)
+    assert len(q_batched_calls) == 1
+    assert len(q_b1_calls) == 0
+    assert q_batched_calls[0][0] is q3
+    assert q_batched_calls[0][1].kv_num_blocks.shape[0] == 1
+
+    # 2. batch=1 unmasked tile-aligned contiguous -> single _compiled_flex launch, zero copy.
+    q_batched_calls.clear()
+    q1 = CudaLike(torch.randn(1, 4, 256, 64, dtype=torch.bfloat16))
+    k1 = CudaLike(torch.randn(1, 2, 256, 64, dtype=torch.bfloat16))
+    v1 = CudaLike(torch.randn(1, 2, 256, 64, dtype=torch.bfloat16))
+    out1, _ = flex_sliding_attention(module, q1, k1, v1, attention_mask=None, scaling=1.0, sliding_window=128)
+    assert out1.shape == (1, 256, 4, 64)
+    assert len(q_b1_calls) == 1
+    assert len(q_batched_calls) == 0
+    assert q_b1_calls[0][0] is q1
+
+    # 3. batch=2 with explicit 4D mask -> untouched per-row _compiled_flex loop (2 launches).
+    q_b1_calls.clear()
+    q2 = CudaLike(torch.randn(2, 4, 256, 64, dtype=torch.bfloat16))
+    k2 = CudaLike(torch.randn(2, 2, 256, 64, dtype=torch.bfloat16))
+    v2 = CudaLike(torch.randn(2, 2, 256, 64, dtype=torch.bfloat16))
+    pos = torch.arange(256)
+    causal_mask = (pos[None, :] <= pos[:, None]) & (pos[:, None] - pos[None, :] < 128)
+    mask4d = causal_mask[None, None].expand(2, 1, 256, 256).clone()
+    out2, _ = flex_sliding_attention(module, q2, k2, v2, attention_mask=mask4d, scaling=1.0, sliding_window=128)
+    assert out2.shape == (2, 256, 4, 64)
+    assert len(q_b1_calls) == 2
+    assert len(q_batched_calls) == 0
+
+    # 4. warm_flex_sliding_kernels warms both B=1 (_compiled_flex) and B=2 (_compiled_flex_batched).
+    q_b1_calls.clear()
+    q_batched_calls.clear()
+    wrapper = nn.Module()
+    wrapper.config = types.SimpleNamespace(_attn_implementation=SDPA_FLEX_SLIDING)
+    wrapper.attn = module
+    monkeypatch.setattr(sdpa_flex_sliding, "has_head_dim_beyond_flash", lambda cfg: False)
+    warm_flex_sliding_kernels(wrapper, dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert [c[0].shape[0] for c in q_b1_calls] == [1, 1]
+    assert [c[0].shape[0] for c in q_batched_calls] == [2, 2]
+
+
+def test_flex_sliding_hopper_fa3_dispatch_and_blackwell_guard(monkeypatch):
+    """Hopper (SM90) dispatches unmasked causal sliding attention at all sequence lengths and batches to FA3,
+    respects signature probing for deterministic=, and never routes Blackwell long sliding calls to FA3."""
+    fa3_calls = []
+
+    def _fake_fa3_tuple(q, k, v, softmax_scale=None, causal=False, window_size=(-1, -1), deterministic=False):
+        fa3_calls.append((tuple(q.shape), softmax_scale, causal, window_size, deterministic, q.stride(-1)))
+        return torch.zeros_like(q), torch.zeros((q.shape[0], q.shape[2], q.shape[1]), dtype=torch.float32)
+
+    def _fake_fa3_no_det(q, k, v, softmax_scale=None, causal=False, window_size=(-1, -1)):
+        fa3_calls.append((tuple(q.shape), softmax_scale, causal, window_size, None, q.stride(-1)))
+        return torch.zeros_like(q)
+
+    module = causal_attention(heads=8, kv_heads=2, head_dim=256, sliding_window=1024)
+    module.scaling = 1.0
+
+    monkeypatch.setattr(sdpa_flex_sliding, "_fa3_flash_attn_func", _fake_fa3_tuple)
+    monkeypatch.setattr(sdpa_flex_sliding, "is_hopper_gpu", lambda: True)
+    monkeypatch.setattr(sdpa_flex_sliding, "is_blackwell_gpu", lambda: False)
+    monkeypatch.setattr(sdpa_flex_sliding, "flash_attention_deterministic", lambda: True)
+
+    for batch, seq in ((1, 128), (1, 1024), (4, 2048)):
+        q = CudaLike(torch.randn(batch, 8, seq, 256, dtype=torch.bfloat16))
+        k = CudaLike(torch.randn(batch, 2, seq, 256, dtype=torch.bfloat16))
+        v = CudaLike(torch.randn(batch, 2, seq, 256, dtype=torch.bfloat16))
+        out, _ = flex_sliding_attention(module, q, k, v, attention_mask=None, scaling=1.0, sliding_window=1024)
+        assert out.shape == (batch, seq, 8, 256)
+
+    assert fa3_calls == [
+        ((1, 128, 8, 256), 1.0, True, (1023, 0), True, 1),
+        ((1, 1024, 8, 256), 1.0, True, (1023, 0), True, 1),
+        ((4, 2048, 8, 256), 1.0, True, (1023, 0), True, 1),
+    ]
+
+    # FA3 without deterministic parameter: runs when non-deterministic, falls back when deterministic is required.
+    fa3_calls.clear()
+    monkeypatch.setattr(sdpa_flex_sliding, "_fa3_flash_attn_func", _fake_fa3_no_det)
+    monkeypatch.setattr(sdpa_flex_sliding, "flash_attention_deterministic", lambda: False)
+    q = CudaLike(torch.randn(2, 8, 128, 256, dtype=torch.bfloat16))
+    k = CudaLike(torch.randn(2, 2, 128, 256, dtype=torch.bfloat16))
+    v = CudaLike(torch.randn(2, 2, 128, 256, dtype=torch.bfloat16))
+    out, _ = flex_sliding_attention(module, q, k, v, attention_mask=None, scaling=1.0, sliding_window=1024)
+    assert out.shape == (2, 128, 8, 256) and len(fa3_calls) == 1
+
+    fa3_calls.clear()
+    monkeypatch.setattr(sdpa_flex_sliding, "flash_attention_deterministic", lambda: True)
+    assert sdpa_flex_sliding._fa3_sliding_serves(q, k, v, None, 1024, True) is False
+
+    # Blackwell (SM100+) must NEVER dispatch sliding seq > 1024 to FA3; it stays on SM100-tuned batched FlexAttention.
+    flex_batched_opts = []
+    monkeypatch.setattr(sdpa_flex_sliding, "_fa3_flash_attn_func", _fake_fa3_tuple)
+    monkeypatch.setattr(sdpa_flex_sliding, "is_hopper_gpu", lambda: False)
+    monkeypatch.setattr(sdpa_flex_sliding, "is_blackwell_gpu", lambda: True)
+    monkeypatch.setattr(
+        sdpa_flex_sliding,
+        "_compiled_flex_batched",
+        lambda q_in, k_in, v_in, *, block_mask, scale, enable_gqa, kernel_options: (
+            flex_batched_opts.append((tuple(q_in.shape), kernel_options)),
+            torch.zeros_like(q_in),
+        )[1],
+    )
+    q_long = CudaLike(torch.randn(2, 8, 1152, 256, dtype=torch.bfloat16))
+    k_long = CudaLike(torch.randn(2, 2, 1152, 256, dtype=torch.bfloat16))
+    v_long = CudaLike(torch.randn(2, 2, 1152, 256, dtype=torch.bfloat16))
+    out_long, _ = flex_sliding_attention(
+        module, q_long, k_long, v_long, attention_mask=None, scaling=1.0, sliding_window=1024
+    )
+    assert out_long.shape == (2, 1152, 8, 256)
+    assert fa3_calls == []
+    assert flex_batched_opts == [((2, 8, 1152, 256), sdpa_flex_sliding._SM100_SLIDING_KERNEL_OPTIONS)]
+
+
+def test_flex_sliding_routes_1024_wide_global_to_causal_wide_attention(monkeypatch):
+    """Unmasked D=512 global layers at S=1024 exceed the 64 MiB matmul budget and route to causal_wide_attention."""
+    wide_calls = []
+    matmul_calls = []
+    monkeypatch.setattr(
+        sdpa_flex_sliding,
+        "causal_wide_attention",
+        lambda q, k, v, *, scale: (
+            wide_calls.append((tuple(q.shape), scale)),
+            torch.zeros((q.shape[0], q.shape[2], q.shape[1], v.shape[-1]), dtype=v.dtype),
+        )[1],
+    )
+    monkeypatch.setattr(
+        sdpa_flex_sliding,
+        "_matmul_global_attention",
+        lambda q, k, v, mask, scale, causal: (
+            matmul_calls.append(tuple(q.shape)),
+            torch.zeros((q.shape[0], q.shape[2], q.shape[1], v.shape[-1]), dtype=v.dtype),
+        )[1],
+    )
+    module = causal_attention(heads=16, kv_heads=2, head_dim=512, sliding_window=None)
+    module.scaling = 1.0
+
+    # S=1024, H=16 -> 16 * 1024 * 1024 * 6 = 96 MiB > 64 MiB -> causal_wide_attention.
+    q_1k = CudaLike(torch.empty((1, 16, 1024, 512), dtype=torch.bfloat16))
+    k_1k = CudaLike(torch.empty((1, 2, 1024, 512), dtype=torch.bfloat16))
+    v_1k = CudaLike(torch.empty((1, 2, 1024, 512), dtype=torch.bfloat16))
+    flex_sliding_attention(module, q_1k, k_1k, v_1k, attention_mask=None, scaling=1.0)
+    assert wide_calls == [((1, 16, 1024, 512), 1.0)]
+    assert matmul_calls == []
+
+    # S=512, H=16 -> 16 * 512 * 512 * 6 = 24 MiB <= 64 MiB -> _matmul_global_attention.
+    q_512 = CudaLike(torch.empty((1, 16, 512, 512), dtype=torch.bfloat16))
+    k_512 = CudaLike(torch.empty((1, 2, 512, 512), dtype=torch.bfloat16))
+    v_512 = CudaLike(torch.empty((1, 2, 512, 512), dtype=torch.bfloat16))
+    flex_sliding_attention(module, q_512, k_512, v_512, attention_mask=None, scaling=1.0)
+    assert matmul_calls == [(1, 16, 512, 512)]
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("dim", [48, 256])
+def test_gemma4_post_attn_fork_norm_parity_and_gradcheck(dtype, dim):
+    """Fused post-attention 4-way fork norm matches upstream Gemma4RMSNorm + router scaling across fwd and bwd."""
+    gen = torch.Generator().manual_seed(101 + dim)
+    res = (torch.randn(2, 7, dim, generator=gen) * 0.5).to(dtype).requires_grad_(True)
+    attn = (torch.randn(2, 7, dim, generator=gen) * 0.5).to(dtype).requires_grad_(True)
+    w_post = (1.0 + 0.2 * torch.randn(dim, generator=gen)).to(dtype).requires_grad_(True)
+    w_ffn1 = (1.0 + 0.2 * torch.randn(dim, generator=gen)).to(dtype).requires_grad_(True)
+    w_ffn2 = (1.0 + 0.2 * torch.randn(dim, generator=gen)).to(dtype).requires_grad_(True)
+    w_router = (1.0 + 0.2 * torch.randn(dim, generator=gen)).to(dtype).requires_grad_(True)
+    root_size = dim**-0.5
+
+    res_ref = res.detach().clone().requires_grad_(True)
+    attn_ref = attn.detach().clone().requires_grad_(True)
+    n_post = upstream_gemma4.Gemma4RMSNorm(dim, eps=1e-6)
+    n_ffn1 = upstream_gemma4.Gemma4RMSNorm(dim, eps=1e-6)
+    n_ffn2 = upstream_gemma4.Gemma4RMSNorm(dim, eps=1e-6)
+    n_router = upstream_gemma4.Gemma4RMSNorm(dim, eps=1e-6, with_scale=False)
+    w_router_ref = w_router.detach().clone().requires_grad_(True)
+    with torch.no_grad():
+        n_post.weight.data = w_post.detach().clone()
+        n_ffn1.weight.data = w_ffn1.detach().clone()
+        n_ffn2.weight.data = w_ffn2.detach().clone()
+
+    res_mid, ffn1_in, ffn2_in, router_in = gemma4_post_attn_fork_norm(
+        res, attn, w_post, w_ffn1, w_ffn2, w_router, scalar_root_size=root_size
+    )
+    ref_mid = res_ref + n_post(attn_ref)
+    ref_ffn1 = n_ffn1(ref_mid)
+    ref_ffn2 = n_ffn2(ref_mid)
+    ref_router = n_router(ref_mid) * w_router_ref * root_size
+
+    tol = {"rtol": 1e-5, "atol": 1e-6} if dtype == torch.float32 else {"rtol": 1e-2, "atol": 1e-2}
+    for got, exp in ((res_mid, ref_mid), (ffn1_in, ref_ffn1), (ffn2_in, ref_ffn2), (router_in, ref_router)):
+        torch.testing.assert_close(got, exp, **tol)
+
+    grads = [torch.randn(2, 7, dim, generator=gen).to(dtype) for _ in range(4)]
+    (
+        (res_mid * grads[0]).sum()
+        + (ffn1_in * grads[1]).sum()
+        + (ffn2_in * grads[2]).sum()
+        + (router_in * grads[3]).sum()
+    ).backward()
+    (
+        (ref_mid * grads[0]).sum()
+        + (ref_ffn1 * grads[1]).sum()
+        + (ref_ffn2 * grads[2]).sum()
+        + (ref_router * grads[3]).sum()
+    ).backward()
+
+    for got_g, exp_g in (
+        (res.grad, res_ref.grad),
+        (attn.grad, attn_ref.grad),
+        (w_post.grad, n_post.weight.grad),
+        (w_ffn1.grad, n_ffn1.weight.grad),
+        (w_ffn2.grad, n_ffn2.weight.grad),
+        (w_router.grad, w_router_ref.grad),
+    ):
+        torch.testing.assert_close(got_g, exp_g, **tol)
+
+    if dtype == torch.float32 and dim == 48:
+        g64 = torch.Generator().manual_seed(7)
+        inputs = tuple(torch.randn(1, 3, 8, dtype=torch.float64, generator=g64, requires_grad=True) for _ in range(2))
+        weights = tuple(torch.randn(8, dtype=torch.float64, generator=g64, requires_grad=True) for _ in range(4))
+        assert torch.autograd.gradcheck(
+            lambda r, a, wp, w1, w2, wr: gemma4_post_attn_fork_norm(r, a, wp, w1, w2, wr, scalar_root_size=8**-0.5),
+            (*inputs, *weights),
+            eps=1e-6,
+            atol=1e-5,
+        )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("dim", [48, 256])
+def test_gemma4_post_ffn_merge_norm_scale_parity_and_gradcheck(dtype, dim):
+    """Fused post-FFN 5-way merge + layer_scalar matches upstream Gemma4RMSNorm chain across fwd and bwd."""
+    gen = torch.Generator().manual_seed(202 + dim)
+    res = (torch.randn(2, 7, dim, generator=gen) * 0.5).to(dtype).requires_grad_(True)
+    h1 = (torch.randn(2, 7, dim, generator=gen) * 0.5).to(dtype).requires_grad_(True)
+    h2 = (torch.randn(2, 7, dim, generator=gen) * 0.5).to(dtype).requires_grad_(True)
+    w1 = (1.0 + 0.2 * torch.randn(dim, generator=gen)).to(dtype).requires_grad_(True)
+    w2 = (1.0 + 0.2 * torch.randn(dim, generator=gen)).to(dtype).requires_grad_(True)
+    w_post = (1.0 + 0.2 * torch.randn(dim, generator=gen)).to(dtype).requires_grad_(True)
+    scalar = torch.tensor([0.73], dtype=dtype, requires_grad=True)
+
+    res_ref = res.detach().clone().requires_grad_(True)
+    h1_ref = h1.detach().clone().requires_grad_(True)
+    h2_ref = h2.detach().clone().requires_grad_(True)
+    scalar_ref = scalar.detach().clone().requires_grad_(True)
+    n1 = upstream_gemma4.Gemma4RMSNorm(dim, eps=1e-6)
+    n2 = upstream_gemma4.Gemma4RMSNorm(dim, eps=1e-6)
+    n_post = upstream_gemma4.Gemma4RMSNorm(dim, eps=1e-6)
+    with torch.no_grad():
+        n1.weight.data = w1.detach().clone()
+        n2.weight.data = w2.detach().clone()
+        n_post.weight.data = w_post.detach().clone()
+
+    out = gemma4_post_ffn_merge_norm_scale(res, h1, h2, w1, w2, w_post, scalar)
+    ref = (res_ref + n_post(n1(h1_ref) + n2(h2_ref))) * scalar_ref
+
+    tol = {"rtol": 1e-5, "atol": 1e-6} if dtype == torch.float32 else {"rtol": 1e-2, "atol": 1e-2}
+    torch.testing.assert_close(out, ref, **tol)
+
+    grad_out = torch.randn(2, 7, dim, generator=gen).to(dtype)
+    out.backward(grad_out)
+    ref.backward(grad_out)
+
+    for got_g, exp_g in (
+        (res.grad, res_ref.grad),
+        (h1.grad, h1_ref.grad),
+        (h2.grad, h2_ref.grad),
+        (w1.grad, n1.weight.grad),
+        (w2.grad, n2.weight.grad),
+        (w_post.grad, n_post.weight.grad),
+        (scalar.grad, scalar_ref.grad),
+    ):
+        torch.testing.assert_close(got_g, exp_g, **tol)
+
+    if dtype == torch.float32 and dim == 48:
+        g64 = torch.Generator().manual_seed(9)
+        r = torch.randn(1, 3, 8, dtype=torch.float64, generator=g64, requires_grad=True)
+        a = torch.randn(1, 3, 8, dtype=torch.float64, generator=g64, requires_grad=True)
+        b = torch.randn(1, 3, 8, dtype=torch.float64, generator=g64, requires_grad=True)
+        ws = tuple(torch.randn(8, dtype=torch.float64, generator=g64, requires_grad=True) for _ in range(3))
+        sc = torch.tensor([0.85], dtype=torch.float64, requires_grad=True)
+        assert torch.autograd.gradcheck(
+            lambda rr, aa, bb, ww1, ww2, wwp, ssc: gemma4_post_ffn_merge_norm_scale(rr, aa, bb, ww1, ww2, wwp, ssc),
+            (r, a, b, *ws, sc),
+            eps=1e-6,
+            atol=1e-5,
+        )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(("head_dim", "k_eq_v"), [(256, False), (512, True)])
+@pytest.mark.parametrize("cos_batch", [1, 2])
+def test_gemma4_qk_norm_rope_parity_and_gradcheck(dtype, head_dim, k_eq_v, cos_batch):
+    """Fused Q/K/V RMSNorm + RoPE matches upstream norms + apply_rotary_pos_emb + transpose for sliding (D=256),
+    global k_eq_v (D=512), KV-shared (k_raw=None), and broadcast cos/sin, emitting contiguous [B, H, S, D]."""
+    batch, seq, h_q, h_kv = 2, 5, 4, 2
+    gen = torch.Generator().manual_seed(303 + head_dim + int(k_eq_v) * 10 + cos_batch)
+    q_raw = (torch.randn(batch, seq, h_q, head_dim, generator=gen) * 0.5).to(dtype).requires_grad_(True)
+    k_raw = (torch.randn(batch, seq, h_kv, head_dim, generator=gen) * 0.5).to(dtype).requires_grad_(True)
+    v_raw = (
+        None
+        if k_eq_v
+        else (torch.randn(batch, seq, h_kv, head_dim, generator=gen) * 0.5).to(dtype).requires_grad_(True)
+    )
+    wq = (1.0 + 0.2 * torch.randn(head_dim, generator=gen)).to(dtype).requires_grad_(True)
+    wk = (1.0 + 0.2 * torch.randn(head_dim, generator=gen)).to(dtype).requires_grad_(True)
+    angles = torch.randn(cos_batch, seq, head_dim, generator=gen)
+    cos = torch.cos(angles).to(dtype)
+    sin = torch.sin(angles).to(dtype)
+
+    q_out, k_out, v_out = gemma4_qk_norm_rope(q_raw, k_raw, v_raw, wq, wk, cos, sin, k_eq_v=k_eq_v)
+    assert q_out.shape == (batch, h_q, seq, head_dim) and q_out.is_contiguous()
+    assert k_out.shape == (batch, h_kv, seq, head_dim) and k_out.is_contiguous()
+    assert v_out.shape == (batch, h_kv, seq, head_dim) and v_out.is_contiguous()
+
+    q_ref_in = q_raw.detach().clone().requires_grad_(True)
+    k_ref_in = k_raw.detach().clone().requires_grad_(True)
+    v_ref_in = None if k_eq_v else v_raw.detach().clone().requires_grad_(True)
+    qn = upstream_gemma4.Gemma4RMSNorm(head_dim, eps=1e-6)
+    kn = upstream_gemma4.Gemma4RMSNorm(head_dim, eps=1e-6)
+    vn = upstream_gemma4.Gemma4RMSNorm(head_dim, eps=1e-6, with_scale=False)
+    with torch.no_grad():
+        qn.weight.data = wq.detach().clone()
+        kn.weight.data = wk.detach().clone()
+
+    q_ref = upstream_gemma4.apply_rotary_pos_emb(qn(q_ref_in), cos, sin, unsqueeze_dim=2).transpose(1, 2)
+    k_ref = upstream_gemma4.apply_rotary_pos_emb(kn(k_ref_in), cos, sin, unsqueeze_dim=2).transpose(1, 2)
+    v_ref = vn(k_ref_in if k_eq_v else v_ref_in).transpose(1, 2)
+
+    tol = {"rtol": 1e-5, "atol": 1e-6} if dtype == torch.float32 else {"rtol": 1e-2, "atol": 1e-2}
+    torch.testing.assert_close(q_out, q_ref, **tol)
+    torch.testing.assert_close(k_out, k_ref, **tol)
+    torch.testing.assert_close(v_out, v_ref, **tol)
+
+    gq = torch.randn(batch, h_q, seq, head_dim, generator=gen).to(dtype)
+    gk = torch.randn(batch, h_kv, seq, head_dim, generator=gen).to(dtype)
+    gv = torch.randn(batch, h_kv, seq, head_dim, generator=gen).to(dtype)
+    ((q_out * gq).sum() + (k_out * gk).sum() + (v_out * gv).sum()).backward()
+    ((q_ref * gq).sum() + (k_ref * gk).sum() + (v_ref * gv).sum()).backward()
+
+    torch.testing.assert_close(q_raw.grad, q_ref_in.grad, **tol)
+    torch.testing.assert_close(k_raw.grad, k_ref_in.grad, **tol)
+    torch.testing.assert_close(wq.grad, qn.weight.grad, **tol)
+    torch.testing.assert_close(wk.grad, kn.weight.grad, **tol)
+    if not k_eq_v:
+        torch.testing.assert_close(v_raw.grad, v_ref_in.grad, **tol)
+
+    # KV-shared mode (k_raw=None, v_raw=None) transforms only Q.
+    q_only, k_none, v_none = gemma4_qk_norm_rope(q_raw.detach(), None, None, wq.detach(), None, cos, sin)
+    assert k_none is None and v_none is None and q_only.is_contiguous()
+    torch.testing.assert_close(q_only, q_ref.detach(), **tol)
+
+    if dtype == torch.float32 and cos_batch == 1:
+        g64 = torch.Generator().manual_seed(17 + int(k_eq_v))
+        q64 = torch.randn(1, 3, 2, 8, dtype=torch.float64, generator=g64, requires_grad=True)
+        k64 = torch.randn(1, 3, 1, 8, dtype=torch.float64, generator=g64, requires_grad=True)
+        wq64 = torch.randn(8, dtype=torch.float64, generator=g64, requires_grad=True)
+        wk64 = torch.randn(8, dtype=torch.float64, generator=g64, requires_grad=True)
+        c64 = torch.cos(torch.randn(1, 3, 8, dtype=torch.float64, generator=g64))
+        s64 = torch.sin(torch.randn(1, 3, 8, dtype=torch.float64, generator=g64))
+        if k_eq_v:
+            assert torch.autograd.gradcheck(
+                lambda qq, kk, wwq, wwk: gemma4_qk_norm_rope(qq, kk, None, wwq, wwk, c64, s64, k_eq_v=True),
+                (q64, k64, wq64, wk64),
+                eps=1e-6,
+                atol=1e-5,
+            )
+        else:
+            v64 = torch.randn(1, 3, 1, 8, dtype=torch.float64, generator=g64, requires_grad=True)
+            assert torch.autograd.gradcheck(
+                lambda qq, kk, vv, wwq, wwk: gemma4_qk_norm_rope(qq, kk, vv, wwq, wwk, c64, s64, k_eq_v=False),
+                (q64, k64, v64, wq64, wk64),
+                eps=1e-6,
+                atol=1e-5,
+            )
+
+
+def _tiny_moe_gemma4_text_config(*, hidden_size_per_layer_input: int = 0) -> Gemma4TextConfig:
+    return Gemma4TextConfig(
+        vocab_size=64,
+        hidden_size=48,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        global_head_dim=32,
+        sliding_window=8,
+        layer_types=["sliding_attention", "full_attention"],
+        attention_k_eq_v=True,
+        enable_moe_block=True,
+        num_experts=4,
+        top_k_experts=2,
+        moe_intermediate_size=32,
+        hidden_size_per_layer_input=hidden_size_per_layer_input,
+        use_double_wide_mlp=False,
+        num_kv_shared_layers=0,
+        _attn_implementation="eager",
+    )
+
+
+@contextmanager
+def _patched_upstream_gemma4():
+    originals = {
+        cls: cls.forward
+        for cls in (
+            upstream_gemma4.Gemma4ForConditionalGeneration,
+            upstream_gemma4.Gemma4ForCausalLM,
+            upstream_gemma4.Gemma4TextDecoderLayer,
+            upstream_gemma4.Gemma4TextAttention,
+        )
+    }
+    try:
+        gemma4_family.apply_gemma4_patches()
+        yield
+    finally:
+        for cls, fn in originals.items():
+            cls.forward = fn
+
+
+def test_gemma4_patched_decoder_layer_and_attention_match_upstream(monkeypatch):
+    """Patched Gemma4TextDecoderLayer and Gemma4TextAttention match unpatched upstream outputs and every parameter
+    gradient on both sliding and k_eq_v global layers, preserve GradientCheckpointingLayer, and respect hook/DTensor
+    guards."""
+    torch.manual_seed(11)
+    cfg = _tiny_moe_gemma4_text_config()
+    rotary = upstream_gemma4.Gemma4TextRotaryEmbedding(cfg)
+    layers_ref = nn.ModuleList([upstream_gemma4.Gemma4TextDecoderLayer(cfg, i) for i in range(2)])
+    # Initialize expert weights (Gemma4TextExperts uses torch.empty) and non-unit norm/router/layer_scalar weights.
+    with torch.no_grad():
+        for layer in layers_ref:
+            for name, p in layer.named_parameters():
+                if "experts" in name:
+                    p.normal_(0.0, 0.05)
+                elif "norm" in name or "scale" in name:
+                    p.add_(0.25 * torch.randn_like(p))
+            layer.layer_scalar.fill_(0.82)
+
+    x_base = torch.randn(2, 6, cfg.hidden_size)
+    pos_ids = torch.arange(6).unsqueeze(0).expand(2, 6)
+    pos_emb = {lt: rotary(x_base, pos_ids, layer_type=lt) for lt in ("sliding_attention", "full_attention")}
+    grad_out = torch.randn_like(x_base)
+
+    # Unpatched upstream reference forward + backward.
+    x_ref = x_base.clone().requires_grad_(True)
+    h_ref = x_ref
+    shared_kv_ref = {}
+    for layer in layers_ref:
+        h_ref = layer(
+            h_ref,
+            shared_kv_states=shared_kv_ref,
+            position_embeddings=pos_emb[layer.self_attn.layer_type],
+        )
+    h_ref.backward(grad_out)
+
+    layers_fused = nn.ModuleList([upstream_gemma4.Gemma4TextDecoderLayer(cfg, i) for i in range(2)])
+    layers_fused.load_state_dict(layers_ref.state_dict())
+
+    fork_calls = []
+    merge_calls = []
+    qk_calls = []
+    real_fork = gemma4_family.gemma4_post_attn_fork_norm
+    real_merge = gemma4_family.gemma4_post_ffn_merge_norm_scale
+    real_qk = gemma4_family.gemma4_qk_norm_rope
+
+    monkeypatch.setattr(
+        gemma4_family,
+        "gemma4_post_attn_fork_norm",
+        lambda *a, **kw: (fork_calls.append(a[0].shape), real_fork(*a, **kw))[1],
+    )
+    monkeypatch.setattr(
+        gemma4_family,
+        "gemma4_post_ffn_merge_norm_scale",
+        lambda *a, **kw: (merge_calls.append(a[0].shape), real_merge(*a, **kw))[1],
+    )
+    monkeypatch.setattr(
+        gemma4_family,
+        "gemma4_qk_norm_rope",
+        lambda *a, **kw: (qk_calls.append((a[0].shape[-1], kw.get("k_eq_v"))), real_qk(*a, **kw))[1],
+    )
+    monkeypatch.setattr(kernel_warmups, "_warmups", [])
+
+    with _patched_upstream_gemma4():
+        x_fused = x_base.clone().requires_grad_(True)
+        h_fused = x_fused
+        shared_kv_fused = {}
+        for layer in layers_fused:
+            h_fused = layer(
+                h_fused,
+                shared_kv_states=shared_kv_fused,
+                position_embeddings=pos_emb[layer.self_attn.layer_type],
+            )
+        h_fused.backward(grad_out)
+
+        assert len(fork_calls) == 2
+        assert len(merge_calls) == 2
+        assert qk_calls == [(16, False), (32, True)]
+
+        torch.testing.assert_close(h_fused, h_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(x_fused.grad, x_ref.grad, rtol=1e-4, atol=1e-4)
+        for (name, p_fused), (_, p_ref) in zip(
+            layers_fused.named_parameters(), layers_ref.named_parameters(), strict=True
+        ):
+            torch.testing.assert_close(p_fused.grad, p_ref.grad, rtol=1e-4, atol=1e-4, msg=f"grad mismatch on {name}")
+
+        # GradientCheckpointingLayer hook remains active after patch_layer_forward.
+        gc_invoked = []
+        layers_fused[0].gradient_checkpointing = True
+        layers_fused[0]._gradient_checkpointing_func = lambda fn, *a, **kw: (gc_invoked.append(True), fn(*a, **kw))[1]
+        layers_fused[0](
+            x_base.clone().requires_grad_(True),
+            shared_kv_states={},
+            position_embeddings=pos_emb["sliding_attention"],
+        )
+        assert gc_invoked == [True]
+        layers_fused[0].gradient_checkpointing = False
+
+        # Hook on router (e.g. OutputRecorder) disables fused fork cleanly while preserving output parity.
+        fork_calls.clear()
+        hook_seen = []
+        handle = layers_fused[0].router.register_forward_hook(lambda m, i, o: hook_seen.append(True))
+        try:
+            h_hooked = layers_fused[0](x_base, shared_kv_states={}, position_embeddings=pos_emb["sliding_attention"])
+        finally:
+            handle.remove()
+        assert fork_calls == [] and hook_seen == [True]
+        h_unhooked = layers_fused[0](x_base, shared_kv_states={}, position_embeddings=pos_emb["sliding_attention"])
+        torch.testing.assert_close(h_hooked, h_unhooked, rtol=1e-5, atol=1e-5)
+
+        # DTensor-like weight (hasattr(..., "to_local")) disables norm fusions cleanly.
+        q_norm = layers_fused[0].self_attn.q_norm
+        orig_w = q_norm.weight
+        fake_dt = nn.Parameter(orig_w.detach().clone())
+        fake_dt.to_local = lambda: orig_w
+        assert gemma4_family._is_fused_qk_rope_eligible(layers_fused[0].self_attn, x_base) is True
+        q_norm.weight = fake_dt
+        assert gemma4_family._is_fused_qk_rope_eligible(layers_fused[0].self_attn, x_base) is False
+        q_norm.weight = orig_w
+
+        # hidden_size_per_layer_input > 0 bypasses post-FFN merge fusion cleanly.
+        cfg_ple = _tiny_moe_gemma4_text_config(hidden_size_per_layer_input=16)
+        layer_ple = upstream_gemma4.Gemma4TextDecoderLayer(cfg_ple, 0)
+        assert gemma4_family._is_fused_merge_eligible(layer_ple, x_base) is False
+
+
+def test_gemma4_mlp_ep_side_stream_gate_and_sync_order(monkeypatch):
+    """Side-stream dense-MLP overlap triggers only on CUDA EP layers without determinism or MLP FSDP wrapper, and
+    fences side/current strictly before post-FFN merge."""
+    cfg = _tiny_moe_gemma4_text_config()
+    layer = upstream_gemma4.Gemma4TextDecoderLayer(cfg, 0)
+    with torch.no_grad():
+        for p in layer.experts.parameters():
+            p.normal_(0.0, 0.05)
+    rotary = upstream_gemma4.Gemma4TextRotaryEmbedding(cfg)
+    x_cpu = torch.randn(1, 4, cfg.hidden_size)
+    pos_emb = rotary(x_cpu, torch.arange(4).unsqueeze(0), layer_type="sliding_attention")
+
+    # CPU or non-EP -> False.
+    assert gemma4_family._uses_mlp_ep_side_stream(layer, x_cpu) is False
+    x_cuda = CudaLike(x_cpu)
+    assert gemma4_family._uses_mlp_ep_side_stream(layer, x_cuda) is False
+
+    # EP layer on CUDA -> True unless deterministic or mlp has FSDP unshard.
+    layer.experts.ep_size = 4
+    assert gemma4_family._uses_mlp_ep_side_stream(layer, x_cuda) is True
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
+    assert gemma4_family._uses_mlp_ep_side_stream(layer, x_cuda) is False
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: False)
+    layer.mlp.unshard = lambda: None
+    assert gemma4_family._uses_mlp_ep_side_stream(layer, x_cuda) is False
+    del layer.mlp.unshard
+
+    # Verify strict sync order: side.wait_stream(current) -> mlp on side -> moe on current -> current.wait_stream(side)
+    # -> mlp_out.record_stream(current) -> post-FFN merge.
+    events = []
+
+    class _FakeStream:
+        def __init__(self, name: str):
+            self.name = name
+
+        def wait_stream(self, other):
+            events.append(f"{self.name}.wait({other.name})")
+
+    current_stream = _FakeStream("current")
+    side_stream = _FakeStream("side")
+    active_stream = [current_stream]
+
+    @contextmanager
+    def _fake_stream_ctx(s):
+        prev = active_stream[0]
+        active_stream[0] = s
+        try:
+            yield
+        finally:
+            active_stream[0] = prev
+
+    class _TrackedTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data):
+            return torch.Tensor._make_subclass(cls, data, require_grad=False)
+
+        def record_stream(self, s):
+            events.append(f"record({s.name})")
+
+    monkeypatch.setattr(gemma4_family, "_uses_mlp_ep_side_stream", lambda lyr, t: True)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: current_stream)
+    monkeypatch.setattr(gemma4_family, "_mlp_side_stream_for", lambda device: side_stream)
+    monkeypatch.setattr(torch.cuda, "stream", _fake_stream_ctx)
+
+    orig_fork = gemma4_family.gemma4_post_attn_fork_norm
+    orig_merge = gemma4_family.gemma4_post_ffn_merge_norm_scale
+    orig_mlp = layer.mlp.forward
+    orig_experts = layer.experts.forward
+
+    def _wrapped_fork(*a, **kw):
+        rm, f1, f2, ri = orig_fork(*a, **kw)
+        return rm, _TrackedTensor(f1), f2, ri
+
+    def _wrapped_mlp(inp):
+        events.append(f"mlp@{active_stream[0].name}")
+        return _TrackedTensor(orig_mlp(inp))
+
+    def _wrapped_experts(inp, idx, w):
+        events.append(f"moe@{active_stream[0].name}")
+        return orig_experts(inp, idx, w)
+
+    def _wrapped_merge(*a, **kw):
+        events.append(f"merge@{active_stream[0].name}")
+        return orig_merge(*a, **kw)
+
+    monkeypatch.setattr(gemma4_family, "gemma4_post_attn_fork_norm", _wrapped_fork)
+    monkeypatch.setattr(gemma4_family, "gemma4_post_ffn_merge_norm_scale", _wrapped_merge)
+    monkeypatch.setattr(layer.mlp, "forward", _wrapped_mlp)
+    monkeypatch.setattr(layer.experts, "forward", _wrapped_experts)
+    monkeypatch.setattr(kernel_warmups, "_warmups", [])
+
+    with _patched_upstream_gemma4():
+        layer(x_cpu, shared_kv_states={}, position_embeddings=pos_emb)
+
+    assert events == [
+        "side.wait(current)",
+        "record(side)",
+        "mlp@side",
+        "moe@current",
+        "current.wait(side)",
+        "record(current)",
+        "merge@current",
+    ]
+
+
+def _split_d512_reference_step(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, grad_out: torch.Tensor, scale: float
+):
+    """Exact algorithmic mirror of the Split-D D=512 4x128 quarter online-softmax fwd + atomic-free GQA bwd."""
+    b, h_q, s, d = q.shape
+    h_kv = k.shape[1]
+    gqa = h_q // h_kv
+    assert d == 512
+    log2e = 1.0 / math.log(2.0)
+    qk_scale = scale * log2e
+    bm, bn = 64, 64
+
+    out = torch.empty((b, s, h_q, d), dtype=torch.float32)
+    lse_log2 = torch.empty((b, h_q, s), dtype=torch.float32)
+
+    for bi in range(b):
+        for hq in range(h_q):
+            hkv = hq // gqa
+            for qs in range(0, s, bm):
+                qe = min(qs + bm, s)
+                ql = qe - qs
+                o_quarters = [torch.zeros((ql, 128), dtype=torch.float32) for _ in range(4)]
+                m_i = torch.full((ql,), float("-inf"), dtype=torch.float32)
+                l_i = torch.zeros((ql,), dtype=torch.float32)
+                q_pos = torch.arange(qs, qe)[:, None]
+                for ks in range(0, qe, bn):
+                    ke = min(ks + bn, s)
+                    k_pos = torch.arange(ks, ke)[None, :]
+                    scores = torch.zeros((ql, ke - ks), dtype=torch.float32)
+                    for q_idx in range(4):
+                        c0, c1 = q_idx * 128, (q_idx + 1) * 128
+                        scores = scores + q[bi, hq, qs:qe, c0:c1] @ k[bi, hkv, ks:ke, c0:c1].T
+                    scores = scores * qk_scale
+                    valid = k_pos <= q_pos
+                    s_masked = scores.masked_fill(~valid, float("-inf"))
+                    m_new = torch.maximum(m_i, s_masked.amax(dim=1))
+                    alpha = torch.where(m_i == float("-inf"), torch.zeros_like(m_i), torch.exp2(m_i - m_new))
+                    p = torch.where(valid, torch.exp2(s_masked - m_new[:, None]), torch.zeros_like(scores))
+                    l_i = l_i * alpha + p.sum(dim=1)
+                    m_i = m_new
+                    for q_idx in range(4):
+                        c0, c1 = q_idx * 128, (q_idx + 1) * 128
+                        o_quarters[q_idx] = o_quarters[q_idx] * alpha[:, None] + p @ v[bi, hkv, ks:ke, c0:c1]
+                inv_l = 1.0 / l_i
+                lse_log2[bi, hq, qs:qe] = m_i + torch.log2(l_i)
+                out[bi, qs:qe, hq] = torch.cat([oq * inv_l[:, None] for oq in o_quarters], dim=-1)
+
+    delta = (out * grad_out).sum(dim=-1).transpose(1, 2).contiguous()
+    dk = torch.zeros_like(k)
+    dv = torch.zeros_like(v)
+    bn_kv = 32
+    for bi in range(b):
+        for hkv in range(h_kv):
+            for ks in range(0, s, bn_kv):
+                ke = min(ks + bn_kv, s)
+                kl = ke - ks
+                dk_q = [torch.zeros((kl, 128), dtype=torch.float32) for _ in range(4)]
+                dv_q = [torch.zeros((kl, 128), dtype=torch.float32) for _ in range(4)]
+                q_begin = (ks // bm) * bm
+                k_pos = torch.arange(ks, ke)[None, :]
+                for g in range(gqa):
+                    hq = hkv * gqa + g
+                    for qs in range(q_begin, s, bm):
+                        qe = min(qs + bm, s)
+                        q_pos = torch.arange(qs, qe)[:, None]
+                        scores = sum(
+                            q[bi, hq, qs:qe, c0 : c0 + 128] @ k[bi, hkv, ks:ke, c0 : c0 + 128].T
+                            for c0 in (0, 128, 256, 384)
+                        )
+                        valid = k_pos <= q_pos
+                        p = torch.where(
+                            valid,
+                            torch.exp2(scores * qk_scale - lse_log2[bi, hq, qs:qe, None]),
+                            torch.zeros_like(scores),
+                        )
+                        dp = torch.zeros_like(scores)
+                        for q_idx in range(4):
+                            c0, c1 = q_idx * 128, (q_idx + 1) * 128
+                            do_t = grad_out[bi, qs:qe, hq, c0:c1]
+                            dv_q[q_idx] = dv_q[q_idx] + p.T @ do_t
+                            dp = dp + do_t @ v[bi, hkv, ks:ke, c0:c1].T
+                        ds = torch.where(
+                            valid, p * (dp - delta[bi, hq, qs:qe, None]) * scale, torch.zeros_like(scores)
+                        )
+                        for q_idx in range(4):
+                            c0, c1 = q_idx * 128, (q_idx + 1) * 128
+                            dk_q[q_idx] = dk_q[q_idx] + ds.T @ q[bi, hq, qs:qe, c0:c1]
+                dk[bi, hkv, ks:ke] = torch.cat(dk_q, dim=-1)
+                dv[bi, hkv, ks:ke] = torch.cat(dv_q, dim=-1)
+
+    dq = torch.zeros_like(q)
+    for bi in range(b):
+        for hq in range(h_q):
+            hkv = hq // gqa
+            for qs in range(0, s, bm):
+                qe = min(qs + bm, s)
+                ql = qe - qs
+                dq_q = [torch.zeros((ql, 128), dtype=torch.float32) for _ in range(4)]
+                q_pos = torch.arange(qs, qe)[:, None]
+                for ks in range(0, qe, bn):
+                    ke = min(ks + bn, s)
+                    k_pos = torch.arange(ks, ke)[None, :]
+                    scores = sum(
+                        q[bi, hq, qs:qe, c0 : c0 + 128] @ k[bi, hkv, ks:ke, c0 : c0 + 128].T
+                        for c0 in (0, 128, 256, 384)
+                    )
+                    valid = k_pos <= q_pos
+                    p = torch.where(
+                        valid,
+                        torch.exp2(scores * qk_scale - lse_log2[bi, hq, qs:qe, None]),
+                        torch.zeros_like(scores),
+                    )
+                    dp = sum(
+                        grad_out[bi, qs:qe, hq, c0 : c0 + 128] @ v[bi, hkv, ks:ke, c0 : c0 + 128].T
+                        for c0 in (0, 128, 256, 384)
+                    )
+                    ds = torch.where(valid, p * (dp - delta[bi, hq, qs:qe, None]) * scale, torch.zeros_like(scores))
+                    for q_idx in range(4):
+                        c0, c1 = q_idx * 128, (q_idx + 1) * 128
+                        dq_q[q_idx] = dq_q[q_idx] + ds @ k[bi, hkv, ks:ke, c0:c1]
+                dq[bi, hq, qs:qe] = torch.cat(dq_q, dim=-1)
+    return out, dq, dk, dv
+
+
+def test_split_d512_algorithm_matches_fp64_sdpa_and_dispatch_rules(monkeypatch):
+    """Split-D D=512 online-softmax fwd + GQA atomic-free bwd matches fp64 SDPA at non-aligned S=130, and
+    dispatch rules select Split-D only for CUDA D=512 with q_tile=None."""
+    gen = torch.Generator().manual_seed(404)
+    q = torch.randn(2, 8, 130, 512, generator=gen) * 0.15
+    k = torch.randn(2, 2, 130, 512, generator=gen) * 0.15
+    v = torch.randn(2, 2, 130, 512, generator=gen) * 0.15
+    grad_out = torch.randn(2, 130, 8, 512, generator=gen)
+
+    out, dq, dk, dv = _split_d512_reference_step(q, k, v, grad_out, scale=1.0)
+
+    q_ref = q.double().requires_grad_(True)
+    k_ref = k.double().requires_grad_(True)
+    v_ref = v.double().requires_grad_(True)
+    ref_out = _reference_causal_sdpa(q_ref, k_ref, v_ref, scale=1.0)
+    ref_out.backward(grad_out.double())
+
+    torch.testing.assert_close(out, ref_out.float(), rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(dq, q_ref.grad.float(), rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(dk, k_ref.grad.float(), rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(dv, v_ref.grad.float(), rtol=1e-4, atol=1e-5)
+
+    # Dispatch predicate checks.
+    monkeypatch.setattr(cwa_mod, "triton", types.SimpleNamespace())
+    q512 = CudaLike(torch.empty((1, 16, 128, 512), dtype=torch.bfloat16))
+    k512 = CudaLike(torch.empty((1, 2, 128, 512), dtype=torch.bfloat16))
+    v512 = CudaLike(torch.empty((1, 2, 128, 512), dtype=torch.bfloat16))
+    assert cwa_mod._uses_split_d512_flash(q512, k512, v512, None) is True
+    assert cwa_mod._uses_split_d512_flash(q512, k512, v512, 32) is False
+    assert cwa_mod._uses_split_d512_flash(q, k, v, None) is False  # CPU
+    q256 = CudaLike(torch.empty((1, 16, 128, 256), dtype=torch.bfloat16))
+    assert cwa_mod._uses_split_d512_flash(q256, q256, q256, None) is False
+
+    # Empty batch and empty sequence return clean empty tensors.
+    empty_b = causal_wide_attention(
+        torch.empty((0, 4, 8, 512)), torch.empty((0, 2, 8, 512)), torch.empty((0, 2, 8, 512)), scale=1.0
+    )
+    assert empty_b.shape == (0, 8, 4, 512)
+
+
+@pytest.mark.parametrize("chunk_size", [16, 4])
+def test_softcap_ce_chunk0_skips_weight_grad_zero_fill_and_matches_reference(chunk_size, monkeypatch):
+    """Trainable lm_head.weight skips allocating/zero-filling d_w_acc on chunk 0 (single-chunk and multi-chunk)
+    while matching exact eager softcap CE loss, accuracy, and gradients."""
+    gen = torch.Generator().manual_seed(505 + chunk_size)
+    hidden = torch.randn(10, 12, generator=gen, requires_grad=True)
+    weight = torch.randn(37, 12, generator=gen, requires_grad=True)
+    targets = torch.randint(0, 37, (10,), generator=gen)
+    targets[[1, 4, 7]] = -100
+
+    v_pad = sce_mod._aligned_vocab(37)
+    real_zeros = torch.zeros
+    zero_shapes = []
+
+    def _spy_zeros(shape, *a, **kw):
+        zero_shapes.append(tuple(shape) if isinstance(shape, (tuple, list)) else shape)
+        return real_zeros(shape, *a, **kw)
+
+    monkeypatch.setattr(torch, "zeros", _spy_zeros)
+    loss, acc = fused_softcap_linear_cross_entropy(hidden, weight, targets, softcap=30.0, chunk_size=chunk_size)
+    assert (v_pad, 12) not in zero_shapes
+    loss.backward()
+
+    h_ref = hidden.detach().clone().requires_grad_(True)
+    w_ref = weight.detach().clone().requires_grad_(True)
+    logits = torch.tanh((h_ref @ w_ref.T) / 30.0) * 30.0
+    ref_loss = F.cross_entropy(logits, targets, ignore_index=-100)
+    ref_loss.backward()
+    valid = targets != -100
+    ref_acc = (logits.argmax(dim=-1)[valid] == targets[valid]).float().mean()
+
+    torch.testing.assert_close(loss, ref_loss, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(acc, ref_acc, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(hidden.grad, h_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(weight.grad, w_ref.grad, rtol=1e-5, atol=1e-5)
+
+
+def test_gemma4_pre_backbone_valid_token_compaction(monkeypatch):
+    """Valid-token indices are computed before self.model(...) runs, skip gather when all rows are valid, compact
+    ignored -100 tokens with exact parity, and handle all-ignored batches cleanly."""
+    fake_mod = _make_fake_gemma4_module()
+    monkeypatch.setattr(gemma4_family, "gemma4_modeling", fake_mod)
+    monkeypatch.setattr(kernel_warmups, "_warmups", [])
+    gemma4_family.apply_gemma4_patches()
+
+    order = []
+    seen_ce_rows = []
+    real_prepare = gemma4_family._prepare_valid_token_indices
+    real_ce = gemma4_family.fused_softcap_linear_cross_entropy
+
+    def _spy_prepare(labels, vocab_size):
+        order.append("prepare")
+        return real_prepare(labels, vocab_size)
+
+    def _spy_ce(h, w, t, **kw):
+        order.append("ce")
+        seen_ce_rows.append(h.shape[0])
+        return real_ce(h, w, t, **kw)
+
+    monkeypatch.setattr(gemma4_family, "_prepare_valid_token_indices", _spy_prepare)
+    monkeypatch.setattr(gemma4_family, "fused_softcap_linear_cross_entropy", _spy_ce)
+
+    torch.manual_seed(606)
+    embeds = torch.randn(2, 10, 12)
+    labels_partial = torch.randint(0, 32, (2, 10))
+    labels_partial[0, 1:4] = -100
+    labels_partial[1, 5:8] = -100  # 6 of 18 shifted rows ignored -> 12 valid rows.
+
+    for cls in (fake_mod.Gemma4ForConditionalGeneration, fake_mod.Gemma4ForCausalLM):
+        model = cls(_fake_gemma4_config(liger_applied=True))
+        model.train()
+        ref_model = cls(_fake_gemma4_config(liger_applied=False))
+        ref_model.load_state_dict(model.state_dict())
+        ref_model.train()
+
+        orig_backbone = model.model.forward
+        monkeypatch.setattr(
+            model.model, "forward", lambda *a, _f=orig_backbone, **kw: (order.append("backbone"), _f(*a, **kw))[1]
+        )
+
+        order.clear()
+        seen_ce_rows.clear()
+        e1 = embeds.clone().requires_grad_(True)
+        out = model(inputs_embeds=e1, labels=labels_partial)
+        out.loss.backward()
+        assert order == ["prepare", "backbone", "ce"]
+        assert seen_ce_rows == [12]
+
+        e2 = embeds.clone().requires_grad_(True)
+        ref = ref_model(inputs_embeds=e2, labels=labels_partial)
+        ref.loss.backward()
+        torch.testing.assert_close(out.loss, ref.loss, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(e1.grad, e2.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(model.lm_head.weight.grad, ref_model.lm_head.weight.grad, rtol=1e-5, atol=1e-5)
+
+        # All-valid labels -> valid_idx is None -> full 18 shifted rows passed with zero index_select copy.
+        seen_ce_rows.clear()
+        labels_all_valid = torch.randint(0, 32, (2, 10))
+        model.zero_grad(set_to_none=True)
+        model(inputs_embeds=embeds.clone().requires_grad_(True), labels=labels_all_valid).loss.backward()
+        assert seen_ce_rows == [18]
+
+        # All-ignored labels -> compacted to 0 rows, zero loss, finite zero grads.
+        seen_ce_rows.clear()
+        labels_all_ignored = torch.full((2, 10), -100, dtype=torch.long)
+        e_ign = embeds.clone().requires_grad_(True)
+        model.zero_grad(set_to_none=True)
+        out_ign = model(inputs_embeds=e_ign, labels=labels_all_ignored)
+        assert seen_ce_rows == [0]
+        assert out_ign.loss.item() == 0.0
+        out_ign.loss.backward()
+        assert torch.equal(e_ign.grad, torch.zeros_like(e_ign))
+        assert torch.equal(model.lm_head.weight.grad, torch.zeros_like(model.lm_head.weight))
+
+
+def test_warm_gemma4_kernels_collects_per_layer_head_dims_without_reading_ambiguous_config():
+    """Heterogeneous Gemma 4 configs raise on config.head_dim; warm_gemma4_kernels collects head_dims per module."""
+    cfg = _tiny_moe_gemma4_text_config()
+    with pytest.raises(RuntimeError):
+        _ = cfg.head_dim
+    model = nn.Module()
+    model.layers = nn.ModuleList([upstream_gemma4.Gemma4TextDecoderLayer(cfg, i) for i in range(2)])
+    assert gemma4_family._collect_gemma4_head_dims(model) == (16, 32)
+    assert gemma4_ops_mod._next_pow2(2816) == 4096
 
 
 if __name__ == "__main__":
