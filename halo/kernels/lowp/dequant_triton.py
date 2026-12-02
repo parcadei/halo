@@ -132,10 +132,15 @@ def dequantize_bank_triton(
     grid = (triton.cdiv(total_rows, _DEQUANT_BLOCK_N), in_features // FUSED_DEQUANT_BLOCK)
     if quant_format == "nvfp4":
         scale_groups = global_scale.shape[1] if global_scale.dim() == 2 else 1
+        global_scale_f32 = (
+            global_scale
+            if global_scale.dtype == torch.float32 and global_scale.is_contiguous()
+            else global_scale.float().contiguous()
+        )
         _nvfp4_bank_kernel[grid](
             data.contiguous(),
             scales.contiguous(),
-            global_scale.float().contiguous(),
+            global_scale_f32,
             out,
             rows_per_expert // scale_groups,
             total_rows,

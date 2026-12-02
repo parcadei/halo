@@ -30,7 +30,7 @@ def supports_inkling2_residual() -> bool:
     return triton is not None
 
 
-def _can_use_triton(
+def _uses_triton(
     block_states: torch.Tensor,
     partial_state: torch.Tensor,
     queries: torch.Tensor,
@@ -754,7 +754,7 @@ def inkling2_attention_residual(
 ) -> torch.Tensor:
     """``[B, S, Q, H]`` fp32 attention residual over ``block_states`` ``[B, S, K, H]`` and ``partial_state``
     ``[B, S, H]`` with ``queries`` ``[Q, H]`` and unweighted RMSNorm ``eps``."""
-    if _can_use_triton(block_states, partial_state, queries):
+    if _uses_triton(block_states, partial_state, queries):
         return _Inkling2AttentionResidual.apply(block_states, partial_state, queries, float(eps))
     return _eager_attention_residual(block_states, partial_state, queries, float(eps))
 

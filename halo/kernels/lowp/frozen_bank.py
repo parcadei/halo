@@ -174,13 +174,15 @@ def _device_total_memory(device: torch.device) -> int:
     return total
 
 
-def _has_recompute_cache_headroom(device: torch.device, weight_nbytes: int) -> bool:
+def _has_recompute_cache_headroom(device: torch.device, weight_nbytes: int, sibling_nbytes: int | None = None) -> bool:
     """Host-only allocator check (no CUDA sync) guarding the recompute-to-backward weight cache. Uses live
-    ``memory_allocated`` (which already includes this ``weight``) plus an extra ``weight_nbytes`` margin for the
-    sibling projection so sticky peak ``memory_reserved`` never permanently disables caching under ``batch: max``."""
+    ``memory_allocated`` (which already includes this ``weight``) plus ``sibling_nbytes`` (defaulting to
+    ``weight_nbytes`` for a following sibling projection; ``0`` for the final ``down_proj``) so sticky peak
+    ``memory_reserved`` never permanently disables caching under ``batch: max``."""
     total_mem = _device_total_memory(device)
     headroom = max(_RECOMPUTE_CACHE_MIN_HEADROOM_BYTES, int(total_mem * _RECOMPUTE_CACHE_HEADROOM_FRACTION))
-    return torch.cuda.memory_allocated(device) + weight_nbytes + headroom < total_mem
+    margin = weight_nbytes if sibling_nbytes is None else sibling_nbytes
+    return torch.cuda.memory_allocated(device) + margin + headroom < total_mem
 
 
 class _FrozenBankGroupedMM(Function):
@@ -191,6 +193,7 @@ class _FrozenBankGroupedMM(Function):
         offs: torch.Tensor | None,
         bank: FrozenExpertBank,
         in_recompute: bool,
+        sibling_nbytes: int | None,
     ) -> torch.Tensor:
         offs = None if offs is None else offs.to(torch.int32)
         ctx.bank = bank
@@ -198,7 +201,12 @@ class _FrozenBankGroupedMM(Function):
         # 0-byte tag carries identical metadata across forward and recompute (avoiding non-reentrant CheckpointError)
         # while attaching the recomputed weight so both reentrant and non-reentrant backward reuse and auto-free it.
         recompute_tag = mat_a.new_empty(0, dtype=torch.uint8)
-        if in_recompute and _has_recompute_cache_headroom(mat_a.device, weight.nbytes):
+        effective_sibling = (
+            0
+            if sibling_nbytes is None and bank.global_scale is not None and bank.global_scale.ndim == 1
+            else sibling_nbytes
+        )
+        if in_recompute and _has_recompute_cache_headroom(mat_a.device, weight.nbytes, effective_sibling):
             recompute_tag._recompute_weight = weight
         ctx.save_for_backward(offs, recompute_tag)
         return F.grouped_mm(mat_a, weight, offs=offs)
@@ -210,19 +218,25 @@ class _FrozenBankGroupedMM(Function):
         if cached_weight is not None:
             recompute_tag._recompute_weight = None
         if not ctx.needs_input_grad[0]:
-            return None, None, None, None
+            return None, None, None, None, None
         if cached_weight is not None and cached_weight.dtype == grad_output.dtype:
             weight = cached_weight
         else:
             weight = ctx.bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
         grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs, needs_a=True, needs_b=False)
-        return grad_a, None, None, None
+        return grad_a, None, None, None, None
 
 
-def frozen_bank_grouped_mm(mat_a: torch.Tensor, bank: FrozenExpertBank, *, offs: torch.Tensor | None) -> torch.Tensor:
+def frozen_bank_grouped_mm(
+    mat_a: torch.Tensor,
+    bank: FrozenExpertBank,
+    *,
+    offs: torch.Tensor | None,
+    sibling_nbytes: int | None = None,
+) -> torch.Tensor:
     """``[total_tokens, K]`` activations stacked by expert times the bank's ``[E, K, N]`` weights."""
     # Checked outside ``Function.forward`` because autograd disables grad mode inside ``forward``.
     in_recompute = (
         torch.is_grad_enabled() and mat_a.requires_grad and mat_a.is_cuda and torch._C._current_graph_task_id() != -1
     )
-    return _FrozenBankGroupedMM.apply(mat_a, offs, bank, in_recompute)
+    return _FrozenBankGroupedMM.apply(mat_a, offs, bank, in_recompute, sibling_nbytes)

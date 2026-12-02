@@ -15,6 +15,17 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.kernels.inkling2_relative_attn import (
+    MAX_REL_EXTENT,
+    REL_BIAS_DIM,
+    SUPPORTED_REL_ATTN_HEAD_DIMS,
+    RelativePositionBiasFactors,
+    inkling2_relative_attention,
+    is_supported_relative_attn_call,
+    supports_inkling2_relative_attn,
+    warm_inkling2_relative_attn_kernels,
+)
+
 logger = logging.getLogger(__name__)
 
 INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
@@ -45,6 +56,8 @@ _MIN_ROW_LENGTH = _TILE + 1
 # inputs requiring grad or none), so it compiles twice per signature, a training and a forward-only graph, both at
 # warm-up. Dynamic, so each micro-batch's length reuses the graph.
 _compiled_flex = torch.compile(flex_attention, dynamic=True)
+# Batched CUDA fallback when a raw position_bias tensor arrives with B > 1 and a shared mask.
+_compiled_flex_batched = torch.compile(flex_attention, dynamic=True)
 # Compiled, the mask function fuses into the block reduction, so no dense ``[q_len, kv_len]`` mask is built.
 _compiled_block_mask = torch.compile(create_block_mask, dynamic=True)
 
@@ -57,6 +70,8 @@ class _WarmupCall(NamedTuple):
     head_dim: int
     extent: int
     scaling: float
+    d_rel: int
+    proj_requires_grad: bool
 
 
 def _first_keys(position_ids: torch.Tensor, window: int | None, batch: int, length: int) -> torch.Tensor:
@@ -143,18 +158,15 @@ def inkling2_relative_flex_attention(
     scaling: float,
     dropout: float = 0.0,
     sliding_window: int | None = None,
-    position_bias: torch.Tensor | None = None,
+    position_bias: torch.Tensor | RelativePositionBiasFactors | None = None,
     sinks: torch.Tensor | None = None,
     position_ids: torch.Tensor | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
-    """``query`` ``[B, H, Q, D]``, ``key``/``value`` ``[B, KV, Q, D]``, ``position_bias`` the compact
-    ``[B, H, Q, rel_extent]`` logits, ``sinks`` ``[B, H, Q, 1]``, ``attention_mask`` the 2D padding mask or None.
-
-    The ``score_mod`` adds the bias entry at each score's distance, none at or past ``rel_extent``, so no
-    ``[q_len, kv_len]`` bias or score plane is built. The sink column, logit ``sink`` and value zero, takes the share
-    ``exp(sink) / (exp(lse) + exp(sink))`` of the softmax mass, so the output is the sink-free attention scaled by
-    ``sigmoid(lse - sink)``.
+    """``query`` ``[B, H, Q, D]``, ``key``/``value`` ``[B, KV, Q, D]``, ``position_bias`` either a
+    :class:`RelativePositionBiasFactors` carrier (dispatched to the fused batched Triton kernel on CUDA) or the compact
+    ``[B, H, Q, rel_extent]`` logits (compiled FlexAttention), ``sinks`` ``[B, H, Q, 1]``, ``attention_mask`` the 2D
+    padding mask or None.
 
     A KV-cache decode step (fewer queries than keys) arrives with the eager mask and the dense relative bias, and runs
     the eager attention. So does the composite's vision tower, whose config carries the same implementation name and
@@ -164,6 +176,36 @@ def inkling2_relative_flex_attention(
             module, query, key, value, attention_mask, scaling, dropout=dropout, **kwargs
         )
     batch, _, length, _ = query.shape
+    if isinstance(position_bias, RelativePositionBiasFactors):
+        if dropout:
+            raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes no attention dropout, got {dropout}.")
+        if sinks is None:
+            raise ValueError(
+                f"{INKLING2_RELATIVE_FLEX} serves Inkling 2's text attention layers, which pass both a relative bias "
+                "and sinks; this call passes one of them."
+            )
+        if attention_mask is not None and attention_mask.dim() != 2:
+            raise ValueError(
+                f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}."
+            )
+        if key.shape[2] == length and is_supported_relative_attn_call(
+            query, key, value, position_bias.relative_states, position_bias.proj, sinks
+        ):
+            out = inkling2_relative_attention(
+                query,
+                key,
+                value,
+                position_bias.relative_states,
+                position_bias.proj,
+                sinks,
+                scaling,
+                position_ids=position_ids,
+                attention_mask=attention_mask,
+                sliding_window=sliding_window,
+            )
+            return out, None
+        position_bias = (position_bias.relative_states @ position_bias.proj).transpose(1, 2)
+
     if key.shape[2] != length:
         return inkling2_modeling.eager_attention_forward(
             module,
@@ -210,24 +252,40 @@ def inkling2_relative_flex_attention(
         query, key, value, position_bias = (
             t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value, position_bias)
         )
-    outputs, normalizers = [], []
+    kernel_options = None if query.dtype == torch.float32 else _KERNEL_OPTIONS
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
-        for row, block_mask in enumerate(block_masks):
-            out, aux = _compiled_flex(
-                query[row : row + 1],
-                key[row : row + 1],
-                value[row : row + 1],
-                score_mod=_relative_score_mod(position_bias[row : row + 1]),
-                block_mask=block_mask,
+        if batch > 1 and query.is_cuda and attention_mask is None and position_ids.shape[0] == 1:
+            out, aux = _compiled_flex_batched(
+                query,
+                key,
+                value,
+                score_mod=_relative_score_mod(position_bias),
+                block_mask=block_masks[0],
                 scale=scaling,
                 enable_gqa=key.shape[1] != query.shape[1],
                 return_aux=AuxRequest(lse=True),
-                kernel_options=None if query.dtype == torch.float32 else _KERNEL_OPTIONS,
+                kernel_options=kernel_options,
             )
-            outputs.append(out)
-            normalizers.append(aux.lse)
-    out = torch.cat(outputs)[:, :, :length]
-    lse = torch.cat(normalizers)[:, :, :length]
+            out = out[:, :, :length]
+            lse = aux.lse[:, :, :length]
+        else:
+            outputs, normalizers = [], []
+            for row, block_mask in enumerate(block_masks):
+                row_out, aux = _compiled_flex(
+                    query[row : row + 1],
+                    key[row : row + 1],
+                    value[row : row + 1],
+                    score_mod=_relative_score_mod(position_bias[row : row + 1]),
+                    block_mask=block_mask,
+                    scale=scaling,
+                    enable_gqa=key.shape[1] != query.shape[1],
+                    return_aux=AuxRequest(lse=True),
+                    kernel_options=kernel_options,
+                )
+                outputs.append(row_out)
+                normalizers.append(aux.lse)
+            out = torch.cat(outputs)[:, :, :length]
+            lse = torch.cat(normalizers)[:, :, :length]
     # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
     sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
     out = (out.float() * sink_share.unsqueeze(-1)).to(query.dtype)
@@ -253,6 +311,8 @@ def _warmup_calls(model: torch.nn.Module) -> set[_WarmupCall]:
             module.head_dim,
             module.rel_extent,
             module.scaling,
+            module.relative_position_bias.proj.shape[0],
+            module.relative_position_bias.proj.requires_grad,
         )
         for module in model.modules()
         if isinstance(module, _ATTENTION_CLASSES) and module.config._attn_implementation == INKLING2_RELATIVE_FLEX
@@ -262,14 +322,32 @@ def _warmup_calls(model: torch.nn.Module) -> set[_WarmupCall]:
 def warm_inkling2_relative_flex_kernels(
     model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
 ) -> None:
-    """Compile the block-mask graph and, per attention signature of the model, the training and forward-only graphs,
-    so no rank compiles one mid-run. Rank-local; the caller fences it."""
+    """Compile the fused relative-bias attention Triton kernels (on CUDA when supported) or the FlexAttention
+    block-mask and training/forward-only graphs, so no rank compiles mid-run. Rank-local; the caller fences it."""
     calls = _warmup_calls(model)
     if not calls:
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
     for call in sorted(calls, key=str):
+        if (
+            device.type == "cuda"
+            and supports_inkling2_relative_attn()
+            and call.head_dim in SUPPORTED_REL_ATTN_HEAD_DIMS
+            and call.d_rel == REL_BIAS_DIM
+            and call.extent <= MAX_REL_EXTENT
+        ):
+            warm_inkling2_relative_attn_kernels(
+                device,
+                dtype,
+                num_heads=call.heads,
+                num_kv_heads=call.kv_heads,
+                head_dim=call.head_dim,
+                extent=call.extent,
+                scaling=call.scaling,
+                proj_requires_grad=call.proj_requires_grad,
+            )
+            continue
         span = max(call.extent, _TILE)
         seq = 2 * span + 3  # past the relative extent (a sliding layer's window), off the tile edge; two documents
         position_ids = torch.cat([torch.arange(span), torch.arange(seq - span)]).to(device).unsqueeze(0)
@@ -293,6 +371,5 @@ def warm_inkling2_relative_flex_kernels(
             if records_grad:
                 out.sum().backward()
     logger.info(
-        f"Compiled the {INKLING2_RELATIVE_FLEX} FlexAttention kernels of {len(calls)} call(s) (training and "
-        "forward-only)"
+        f"Compiled the {INKLING2_RELATIVE_FLEX} attention kernels of {len(calls)} call(s) (training and forward-only)"
     )

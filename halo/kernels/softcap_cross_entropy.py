@@ -28,6 +28,8 @@ _LARGE_VOCAB_CHUNK_ROWS = 1024
 _SMALL_VOCAB_CHUNK_ROWS = 2048
 _MAX_BLOCK_V = 4096
 _MIN_BLOCK_V = 128
+_LOG2E = tl.constexpr(1.4426950408889634) if triton is not None else 1.4426950408889634
+_LN2 = tl.constexpr(0.6931471805599453) if triton is not None else 0.6931471805599453
 
 
 def supports_softcap_cross_entropy() -> bool:
@@ -90,21 +92,22 @@ if triton is not None:
                 cols = col0 + tl.arange(0, BLOCK_V)
                 col_mask = cols < V
                 z = tl.load(logits_ptr + row_offset + cols, mask=col_mask, other=0.0).to(tl.float32)
-                capped = softcap * _tl_tanh(z * inv_softcap)
-                capped_masked = tl.where(col_mask, capped, float("-inf"))
+                capped_log2 = softcap * _tl_tanh(z * inv_softcap) * _LOG2E
+                capped_masked = tl.where(col_mask, capped_log2, float("-inf"))
                 block_max, block_argmax_rel = tl.max(capped_masked, axis=0, return_indices=True)
                 block_argmax = (col0 + block_argmax_rel).to(tl.int64)
                 is_new_max = block_max > row_max
                 new_max = tl.where(is_new_max, block_max, row_max)
                 row_argmax = tl.where(is_new_max, block_argmax, row_argmax)
-                rescale = tl.where(row_sum_exp == 0.0, 0.0, tl.exp(row_max - new_max))
+                rescale = tl.where(row_sum_exp == 0.0, 0.0, tl.exp2(row_max - new_max))
                 row_sum_exp = row_sum_exp * rescale + tl.sum(
-                    tl.where(col_mask, tl.exp(capped_masked - new_max), 0.0),
+                    tl.where(col_mask, tl.exp2(capped_masked - new_max), 0.0),
                     axis=0,
                 )
                 row_max = new_max
 
-            log_z = row_max + tl.log(row_sum_exp)
+            log2_z = row_max + tl.log2(row_sum_exp)
+            log_z = log2_z * _LN2
             z_y = tl.load(logits_ptr + row_offset + y).to(tl.float32)
             capped_y = softcap * _tl_tanh(z_y * inv_softcap)
             tl.store(loss_ptr + row, log_z - capped_y)
@@ -116,8 +119,8 @@ if triton is not None:
                     col_mask = cols < V
                     z = tl.load(logits_ptr + row_offset + cols, mask=col_mask, other=0.0).to(tl.float32)
                     t = _tl_tanh(z * inv_softcap)
-                    capped = softcap * t
-                    p = tl.exp(capped - log_z)
+                    capped_log2 = softcap * t * _LOG2E
+                    p = tl.exp2(capped_log2 - log2_z)
                     is_target = cols.to(tl.int64) == y
                     grad = (p - tl.where(is_target, 1.0, 0.0)) * (1.0 - t * t)
                     tl.store(logits_ptr + row_offset + cols, grad.to(logits_ptr.dtype.element_ty), mask=col_mask)
@@ -152,6 +155,14 @@ def _chunk_softcap_ce_eager(
     return row_loss.sum(), row_correct.sum()
 
 
+def _write_first_chunk_dw(a: torch.Tensor, b: torch.Tensor, dst: torch.Tensor) -> None:
+    """Write ``a @ b`` directly into an uninitialized fp32 slice ``dst`` without an initial zero-fill pass."""
+    if b.is_cuda and b.dtype in (torch.bfloat16, torch.float16):
+        torch.mm(a.to(b.dtype), b, out_dtype=torch.float32, out=dst)
+    else:
+        torch.mm(a.float(), b.float(), out=dst)
+
+
 class _SoftcapLinearCrossEntropy(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -159,6 +170,7 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
         hidden_states: torch.Tensor,
         weight: torch.Tensor,
         labels: torch.Tensor,
+        valid_idx: torch.Tensor | None,
         vocab_size: int,
         softcap: float,
         ignore_index: int,
@@ -178,7 +190,7 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
         if b_size == 0 or s_size <= 1 or vocab_size == 0:
             loss = torch.zeros((), device=device, dtype=torch.float32)
             token_accuracy = torch.zeros((), device=device, dtype=torch.float32)
-            ctx.save_for_backward(None, None, token_accuracy)
+            ctx.save_for_backward(None, None, None, token_accuracy)
             ctx.mark_non_differentiable(token_accuracy)
             return loss, token_accuracy
 
@@ -186,7 +198,31 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
         target_shift = labels[:, 1:].reshape(-1).to(device=device, dtype=torch.int64)
         n_shift = hidden_shift.shape[0]
 
-        chunk_rows = min(_chunk_rows_for_vocab(vocab_size), n_shift)
+        compact_idx: torch.Tensor | None = None
+        if valid_idx is not None:
+            idx = valid_idx.to(device=device, dtype=torch.int64)
+            n_valid = idx.numel()
+            if n_valid == 0:
+                loss = torch.zeros((), device=device, dtype=torch.float32)
+                token_accuracy = torch.zeros((), device=device, dtype=torch.float32)
+                ctx.save_for_backward(None, None, None, token_accuracy)
+                ctx.mark_non_differentiable(token_accuracy)
+                return loss, token_accuracy
+            if n_valid < n_shift:
+                compact_idx = idx
+                work_hidden = hidden_shift.index_select(0, compact_idx)
+                work_targets = target_shift.index_select(0, compact_idx)
+                n_work = n_valid
+            else:
+                work_hidden = hidden_shift
+                work_targets = target_shift
+                n_work = n_shift
+        else:
+            work_hidden = hidden_shift
+            work_targets = target_shift
+            n_work = n_shift
+
+        chunk_rows = min(_chunk_rows_for_vocab(vocab_size), n_work)
         v_pad = aligned_vocab_stride(vocab_size)
         # Split unaligned vocab (e.g. V=200058 -> 200056 + 2) so 99.999% of GEMM FLOPs stay GEMM_ALIGNMENT-aligned
         # on Tensor Cores with zero weight copy and without touching any padded weight rows >= vocab_size.
@@ -212,10 +248,12 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
             weight_tail_t = weight_tail.t() if weight_tail is not None else None
             logits_buf = torch.empty((chunk_rows, v_pad), device=device, dtype=compute_dtype)
             d_hidden_unscaled = (
-                torch.empty((n_shift, hidden_dim), device=device, dtype=compute_dtype) if compute_d_hidden else None
+                torch.empty((n_work, hidden_dim), device=device, dtype=compute_dtype) if compute_d_hidden else None
             )
             d_weight_fp32 = (
-                torch.zeros((vocab_size, hidden_dim), device=device, dtype=torch.float32) if compute_d_weight else None
+                torch.empty((vocab_size, hidden_dim), device=device, dtype=torch.float32)
+                if (compute_d_weight and split_tail)
+                else None
             )
 
             loss_sum = torch.zeros((), device=device, dtype=torch.float32)
@@ -228,15 +266,15 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
                 num_warps = 8 if block_v >= 1024 else 4
 
             logits_view = None
-            for lo in range(0, n_shift, chunk_rows):
-                hi = min(lo + chunk_rows, n_shift)
+            for lo in range(0, n_work, chunk_rows):
+                hi = min(lo + chunk_rows, n_work)
                 c = hi - lo
-                h_chunk = hidden_shift[lo:hi]
+                h_chunk = work_hidden[lo:hi]
                 if h_chunk.dtype != compute_dtype:
                     h_chunk = h_chunk.to(compute_dtype)
                 elif not h_chunk.is_contiguous():
                     h_chunk = h_chunk.contiguous()
-                t_chunk = target_shift[lo:hi].contiguous()
+                t_chunk = work_targets[lo:hi].contiguous()
                 logits_view = logits_buf[:c, :vocab_size]
                 if split_tail:
                     torch.mm(h_chunk, weight_main_t, out=logits_buf[:c, :v_main])
@@ -280,14 +318,27 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
                         torch.mm(logits_view, weight_proj, out=d_hidden_unscaled[lo:hi])
                 if compute_d_weight:
                     if split_tail:
-                        mm_fp32(logits_buf[:c, :v_main].t(), h_chunk, out=d_weight_fp32[:v_main])
-                        mm_fp32(logits_buf[:c, v_main:vocab_size].t(), h_chunk, out=d_weight_fp32[v_main:vocab_size])
+                        if lo == 0:
+                            _write_first_chunk_dw(logits_buf[:c, :v_main].t(), h_chunk, d_weight_fp32[:v_main])
+                            _write_first_chunk_dw(
+                                logits_buf[:c, v_main:vocab_size].t(), h_chunk, d_weight_fp32[v_main:vocab_size]
+                            )
+                        else:
+                            mm_fp32(logits_buf[:c, :v_main].t(), h_chunk, out=d_weight_fp32[:v_main])
+                            mm_fp32(
+                                logits_buf[:c, v_main:vocab_size].t(), h_chunk, out=d_weight_fp32[v_main:vocab_size]
+                            )
+                    elif lo == 0:
+                        d_weight_fp32 = mm_fp32(logits_view.t(), h_chunk)
                     else:
                         mm_fp32(logits_view.t(), h_chunk, out=d_weight_fp32)
 
             del logits_view, logits_buf
 
-            valid_count = (target_shift != ignore_index).sum().to(torch.float32)
+            if valid_idx is not None:
+                valid_count = torch.tensor(float(n_work), device=device, dtype=torch.float32)
+            else:
+                valid_count = (target_shift != ignore_index).sum().to(torch.float32)
             if num_items_in_batch is None:
                 denom = valid_count
             elif isinstance(num_items_in_batch, torch.Tensor):
@@ -301,14 +352,14 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
             loss = loss_sum * safe_inv_denom
             token_accuracy = correct_sum * safe_inv_valid
 
-        ctx.save_for_backward(d_hidden_unscaled, d_weight_fp32, safe_inv_denom)
+        ctx.save_for_backward(d_hidden_unscaled, d_weight_fp32, compact_idx, safe_inv_denom)
         ctx.mark_non_differentiable(token_accuracy)
         return loss, token_accuracy
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_loss: torch.Tensor, _grad_accuracy: torch.Tensor | None):
-        d_hidden_unscaled, d_weight_fp32, safe_inv_denom = ctx.saved_tensors
+        d_hidden_unscaled, d_weight_fp32, compact_idx, safe_inv_denom = ctx.saved_tensors
         scale = grad_loss.to(torch.float32) * safe_inv_denom
         b_size, s_size, hidden_dim = ctx.hidden_shape
 
@@ -316,9 +367,12 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
         if ctx.needs_input_grad[0]:
             d_hidden = torch.zeros(ctx.hidden_shape, device=grad_loss.device, dtype=ctx.hidden_dtype)
             if d_hidden_unscaled is not None and b_size > 0 and s_size > 1:
-                d_hidden[:, :-1, :] = (
-                    (d_hidden_unscaled.float() * scale).to(ctx.hidden_dtype).view(b_size, s_size - 1, hidden_dim)
-                )
+                scaled_dh = (d_hidden_unscaled.float() * scale).to(ctx.hidden_dtype)
+                if compact_idx is not None:
+                    flat_idx = compact_idx + torch.div(compact_idx, s_size - 1, rounding_mode="floor")
+                    d_hidden.view(-1, hidden_dim).index_copy_(0, flat_idx, scaled_dh)
+                else:
+                    d_hidden[:, :-1, :] = scaled_dh.view(b_size, s_size - 1, hidden_dim)
 
         d_weight = None
         if ctx.needs_input_grad[1]:
@@ -334,7 +388,7 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
             else:
                 d_weight = torch.zeros((ctx.weight_rows, hidden_dim), device=grad_loss.device, dtype=ctx.weight_dtype)
 
-        return d_hidden, d_weight, None, None, None, None, None, None, None, None
+        return d_hidden, d_weight, None, None, None, None, None, None, None, None, None
 
 
 def softcap_linear_cross_entropy(
@@ -346,10 +400,12 @@ def softcap_linear_cross_entropy(
     vocab_size: int | None = None,
     ignore_index: int = LABEL_IGNORE_INDEX,
     num_items_in_batch: int | torch.Tensor | None = None,
+    valid_idx: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Shifted softcapped LM-head cross-entropy ``(loss, token_accuracy)`` over ``hidden_states`` ``[B, S, H]``,
     ``weight`` ``[W_V, H]``, and ``labels`` ``[B, S]`` with logical ``vocab_size <= W_V`` and
-    ``softcap * tanh(z / softcap)``."""
+    ``softcap * tanh(z / softcap)``. When ``valid_idx`` lists the non-ignored shifted token indices, ignored rows skip
+    all LM-head GEMMs and CE work."""
     if softcap <= 0:
         raise ValueError(f"softcap must be positive, got {softcap}")
     logical_v = weight.shape[0] if vocab_size is None else int(vocab_size)
@@ -371,6 +427,7 @@ def softcap_linear_cross_entropy(
         hidden_states,
         weight,
         labels,
+        valid_idx,
         logical_v,
         float(softcap),
         int(ignore_index),

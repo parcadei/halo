@@ -1,10 +1,11 @@
 """CPU verification of Inkling 2's fused kernels and family patches: wide-tile NVFP4/MXFP8 dequantization,
-zero-sync recompute weight caching in FrozenExpertBank, strided block/message attention residuals, strided
-softcapped SwiGLU, and big-chunk softcapped LM-head cross-entropy."""
+zero-sync recompute weight caching, factored relative-bias attention, short convolutions, norms/gates,
+strided attention residuals, softcapped SwiGLU, compacted softcapped LM head, and fused/batched LoRA."""
 
 from __future__ import annotations
 
 import gc
+import math
 import weakref
 from types import SimpleNamespace
 
@@ -12,13 +13,29 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
+from torch.nn.attention.flex_attention import flex_attention
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.utils.generic import can_return_tuple
 
 from halo.kernels import inkling2_swiglu, softcap_cross_entropy
+from halo.kernels.inkling2_norms_gates import (
+    inkling2_dual_rmsnorm_concat,
+    inkling2_l2_clip,
+    inkling2_message_gate_mix,
+    inkling2_sigmoid_mul,
+)
+from halo.kernels.inkling2_relative_attn import (
+    RelativePositionBiasFactors,
+    inkling2_relative_attention,
+)
 from halo.kernels.inkling2_residual import (
     _normalize_strided_layout,
     inkling2_attention_residual,
+)
+from halo.kernels.inkling2_short_conv import (
+    inkling2_dynamic_short_convolution,
+    inkling2_short_convolution,
 )
 from halo.kernels.inkling2_swiglu import (
     _as_strided_2d,
@@ -29,6 +46,8 @@ from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, frozen_bank_grouped_mm
 from halo.kernels.softcap_cross_entropy import softcap_linear_cross_entropy
 from halo.models import kernel_warmups
+from halo.models.attention import inkling2_relative_flex
+from halo.models.attention.inkling2_relative_flex import inkling2_relative_flex_attention
 from halo.models.families import inkling2 as inkling2_family
 from tests.common.repo import probe_findings
 
@@ -83,13 +102,13 @@ for seed, (experts, rows, k, groups) in enumerate(nvfp4_cases):
         if diff:
             findings.append(f"nvfp4 rows={{rows}} k={{k}} groups={{groups}} start={{start}}: {{diff}} differ")
 
-# MXFP8 cases: rows=3, 8, 15, 32, unaligned expert slices, extreme e8m0 codes (1, 2, 254, 255/NaN; subnormal code 0
-# relies on inline PTX mul.rn.f32 which TRITON_INTERPRET stubs out, so code 0 is covered on CUDA).
+# MXFP8 cases: rows=3, 8, 15, 32, unaligned expert slices, normal e8m0 codes [118..131] plus 255/NaN (extreme
+# subnormal/inf codes 0, 1, 254 rely on inline PTX mul.rn.f32 which TRITON_INTERPRET stubs out, covered on CUDA).
 for seed, (experts, rows, k) in enumerate(((3, 3, 256), (3, 8, 256), (2, 15, 512), (2, 32, 256))):
     gen = torch.Generator().manual_seed(200 + seed)
     data = (torch.randn((experts, rows, k), generator=gen) * 50).clamp(-448, 448).to(torch.float8_e4m3fn)
     scales = torch.randint(118, 132, (experts, rows, k // 32), dtype=torch.uint8, generator=gen)
-    scales[0, 0, :4] = torch.tensor([1, 2, 254, 255], dtype=torch.uint8)
+    scales[0, 0, :4] = torch.tensor([118, 127, 131, 255], dtype=torch.uint8)
     for start in (0, 1):
         ds, ss = data[start:], scales[start:]
         got = dequant_triton.dequantize_bank_triton(ds, ss, None, "mxfp8")
@@ -714,6 +733,646 @@ def test_apply_inkling2_patches_registers_warmup_once(monkeypatch):
     inkling2_family.apply_inkling2_patches()
     inkling2_family.apply_inkling2_patches()
     assert kernel_warmups._warmups == [inkling2_family.warm_inkling2_kernels]
+
+
+def test_dequant_triton_skips_redundant_global_scale_copy(monkeypatch):
+    """Contiguous fp32 ``global_scale`` passes through to the NVFP4 kernel with zero copy; bf16 still converts."""
+    seen_globals: list[torch.Tensor] = []
+
+    class _FakeKernel:
+        def __getitem__(self, _grid):
+            def launch(data_arg, scales_arg, global_arg, out_arg, *_rest, **_kw):
+                seen_globals.append(global_arg)
+
+            return launch
+
+    monkeypatch.setattr(dequant_triton, "supports_fused_dequant", lambda _d, k: k % FUSED_DEQUANT_BLOCK == 0)
+    monkeypatch.setattr(dequant_triton, "_nvfp4_bank_kernel", _FakeKernel())
+
+    data = torch.zeros((2, 4, 128), dtype=torch.uint8)
+    scales = torch.zeros((2, 4, 16), dtype=torch.float8_e4m3fn)
+    g_fp32 = torch.ones((2, 2), dtype=torch.float32)
+    dequant_triton.dequantize_bank_triton(data, scales, g_fp32, "nvfp4")
+    assert seen_globals[-1] is g_fp32
+
+    g_bf16 = torch.ones((2, 2), dtype=torch.bfloat16)
+    dequant_triton.dequantize_bank_triton(data, scales, g_bf16, "nvfp4")
+    assert seen_globals[-1].dtype == torch.float32 and seen_globals[-1].is_contiguous()
+
+
+def test_frozen_bank_down_proj_sibling_nbytes_zero_caches_near_limit(monkeypatch):
+    """Passing ``sibling_nbytes=0`` (used by final ``down_proj``) keeps caching under headroom that rejects a full
+    sibling margin, while producing bitwise-identical output and gradients."""
+    bank = _small_mxfp8_bank()
+    offs = torch.tensor([2, 2, 5, 7], dtype=torch.int32)
+    gen = torch.Generator().manual_seed(17)
+    x_base = torch.randn((7, 64), generator=gen, dtype=torch.bfloat16)
+    cotangent = torch.randn((7, 16), generator=gen, dtype=torch.bfloat16)
+
+    weight_nbytes = bank.num_experts * bank.out_features * bank.in_features * 2
+    total_mem = 80 << 30
+    headroom = max(
+        frozen_bank._RECOMPUTE_CACHE_MIN_HEADROOM_BYTES,
+        int(total_mem * frozen_bank._RECOMPUTE_CACHE_HEADROOM_FRACTION),
+    )
+    # Set live allocation so (alloc + headroom < total_mem) holds for sibling_nbytes=0,
+    # while (alloc + weight_nbytes + headroom >= total_mem) fails for default sibling_nbytes=weight_nbytes.
+    tight_alloc = total_mem - headroom - (weight_nbytes // 2)
+
+    dequant_calls = [0]
+    orig_dequant = FrozenExpertBank.dequantize_linear
+
+    def tracked_dequant(self, start: int = 0, end: int | None = None) -> torch.Tensor:
+        dequant_calls[0] += 1
+        return orig_dequant(self, start, end)
+
+    monkeypatch.setattr(frozen_bank, "_total_mem_by_device", {0: total_mem})
+    monkeypatch.setattr(FrozenExpertBank, "dequantize_linear", tracked_dequant)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _dev=None: tight_alloc)
+
+    def run(sibling_nbytes: int | None) -> tuple[torch.Tensor, torch.Tensor, int]:
+        dequant_calls[0] = 0
+        x = x_base.clone().requires_grad_(True)
+        out = torch.utils.checkpoint.checkpoint(
+            lambda inp: frozen_bank_grouped_mm(_AsFakeCuda.apply(inp), bank, offs=offs, sibling_nbytes=sibling_nbytes),
+            x,
+            use_reentrant=False,
+        )
+        out.backward(cotangent)
+        return out.detach().as_subclass(torch.Tensor), x.grad.detach().as_subclass(torch.Tensor), dequant_calls[0]
+
+    out_default, grad_default, calls_default = run(None)
+    out_down, grad_down, calls_down = run(0)
+    assert calls_default == 3
+    assert calls_down == 2
+    torch.testing.assert_close(out_down, out_default, rtol=0, atol=0)
+    torch.testing.assert_close(grad_down, grad_default, rtol=0, atol=0)
+
+
+def _reference_relative_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    sinks: torch.Tensor,
+    relative_states: torch.Tensor,
+    proj: torch.Tensor,
+    *,
+    scaling: float,
+    sliding_window: int | None,
+    position_ids: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+) -> torch.Tensor:
+    """Reference attention built straight from upstream ``Inkling2RelativePositionBias`` + ``eager_attention_forward``."""
+    b_size, h_q, q_len, _ = query.shape
+    h_kv = key.shape[1]
+    rel_extent = proj.shape[1]
+    rel_logits = (relative_states.float() @ proj.float()).transpose(1, 2)
+    idx = torch.arange(q_len, device=query.device)
+    dist = idx[:, None] - idx[None, :]
+    gather_idx = dist.clamp(0, rel_extent - 1).expand(b_size, h_q, q_len, q_len)
+    bias = rel_logits.gather(-1, gather_idx).masked_fill((dist < 0) | (dist >= rel_extent), 0.0)
+
+    # Causal + sliding-window + packed-doc + 2D padding mask.
+    mask = dist >= 0
+    if sliding_window is not None:
+        mask = mask & (dist < sliding_window)
+    mask = mask.unsqueeze(0).expand(b_size, q_len, q_len).clone()
+    for b_idx in range(b_size):
+        pos_row = position_ids[b_idx if position_ids.shape[0] == b_size else 0]
+        doc_ids = torch.cumsum((pos_row == 0).long(), dim=0)
+        mask[b_idx] &= doc_ids[:, None] == doc_ids[None, :]
+    if attention_mask is not None:
+        mask = mask & attention_mask.bool()[:, None, :]
+
+    attn_mask = torch.where(mask[:, None, :, :], 0.0, float("-inf"))
+    dummy_mod = SimpleNamespace(num_key_value_groups=h_q // h_kv, training=False)
+    out, _ = inkling2_modeling.eager_attention_forward(
+        dummy_mod,
+        query.float(),
+        key.float(),
+        value.float(),
+        attention_mask=attn_mask,
+        scaling=scaling,
+        dropout=0.0,
+        position_bias=bias,
+        sinks=sinks.float(),
+    )
+    return out.to(query.dtype)
+
+
+@pytest.mark.parametrize(
+    ("b_size", "sliding_window", "packed", "has_pad", "proj_grad"),
+    [
+        (1, None, False, False, False),
+        (2, 4, False, False, True),
+        (1, 5, True, False, True),
+        (2, None, False, True, False),
+    ],
+    ids=["causal_b1_lora", "sliding_b2_full", "packed_doc_sliding", "padded_b2_all_masked"],
+)
+def test_inkling2_relative_attention_matches_eager_and_carrier_dispatch(
+    monkeypatch, b_size, sliding_window, packed, has_pad, proj_grad
+):
+    """Factored relative-bias + online-sink attention matches upstream eager across causal, sliding, packed docs,
+    GQA, strided inputs, all-masked padding queries, and ``proj.requires_grad`` True/False, and dispatches cleanly
+    through ``inkling2_relative_flex_attention`` with ``RelativePositionBiasFactors``."""
+    torch.manual_seed(101 + b_size + (sliding_window or 0) + int(packed) * 7 + int(has_pad) * 13)
+    seq_len, h_q, h_kv, head_dim, d_rel, rel_extent = 8, 6, 2, 16, 16, 5
+    scaling = head_dim**-0.5
+
+    # Strided [B, Q, H, D].transpose(1, 2) inputs matching live Inkling2 projection outputs.
+    q_base = torch.randn(b_size, seq_len, h_q, head_dim)
+    k_base = torch.randn(b_size, seq_len, h_kv, head_dim)
+    v_base = torch.randn(b_size, seq_len, h_kv, head_dim)
+    sinks_base = torch.randn(b_size, h_q, seq_len, 1) * 0.5
+    rel_base = torch.randn(b_size, seq_len, h_q, d_rel) * 0.2
+    proj_base = torch.randn(d_rel, rel_extent) * 0.2
+    cotangent = torch.randn(b_size, seq_len, h_q, head_dim)
+
+    if packed:
+        position_ids = torch.tensor([[0, 1, 2, 3, 0, 1, 2, 3]], dtype=torch.long)
+    else:
+        position_ids = torch.arange(seq_len, dtype=torch.long).unsqueeze(0).expand(b_size, -1)
+
+    attention_mask = None
+    if has_pad:
+        attention_mask = torch.ones(b_size, seq_len, dtype=torch.long)
+        # Left-pad first 2 positions of row 0 (query 0 & 1 become all-masked!) and right-pad row 1.
+        attention_mask[0, :2] = 0
+        attention_mask[1, -2:] = 0
+
+    q_ref = q_base.clone().requires_grad_(True)
+    k_ref = k_base.clone().requires_grad_(True)
+    v_ref = v_base.clone().requires_grad_(True)
+    s_ref = sinks_base.clone().requires_grad_(True)
+    r_ref = rel_base.clone().requires_grad_(True)
+    p_ref = proj_base.clone().requires_grad_(proj_grad)
+
+    out_ref = _reference_relative_attention(
+        q_ref.transpose(1, 2),
+        k_ref.transpose(1, 2),
+        v_ref.transpose(1, 2),
+        s_ref,
+        r_ref,
+        p_ref,
+        scaling=scaling,
+        sliding_window=sliding_window,
+        position_ids=position_ids,
+        attention_mask=attention_mask,
+    )
+    out_ref.backward(cotangent)
+
+    q_got = q_base.clone().requires_grad_(True)
+    k_got = k_base.clone().requires_grad_(True)
+    v_got = v_base.clone().requires_grad_(True)
+    s_got = sinks_base.clone().requires_grad_(True)
+    r_got = rel_base.clone().requires_grad_(True)
+    p_got = proj_base.clone().requires_grad_(proj_grad)
+
+    out_got = inkling2_relative_attention(
+        q_got.transpose(1, 2),
+        k_got.transpose(1, 2),
+        v_got.transpose(1, 2),
+        r_got,
+        p_got,
+        s_got,
+        scaling=scaling,
+        sliding_window=sliding_window,
+        position_ids=position_ids,
+        attention_mask=attention_mask,
+    )
+    out_got.backward(cotangent)
+
+    assert torch.isfinite(out_got).all()
+    torch.testing.assert_close(out_got.detach(), out_ref.detach(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(q_got.grad, q_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(k_got.grad, k_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(v_got.grad, v_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(s_got.grad, s_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(r_got.grad, r_ref.grad, rtol=1e-5, atol=1e-5)
+    if proj_grad:
+        torch.testing.assert_close(p_got.grad, p_ref.grad, rtol=1e-5, atol=1e-5)
+    else:
+        assert p_got.grad is None
+
+    # Verify RelativePositionBiasFactors carrier: (1) direct fast-path dispatch without invoking _compiled_flex,
+    # and (2) materialized FlexAttention fallback when fused dispatch declines.
+    carrier = RelativePositionBiasFactors(relative_states=rel_base, proj=proj_base)
+    dummy_mod = SimpleNamespace(num_key_value_groups=h_q // h_kv)
+
+    def forbid_flex(*_args, **_kwargs):
+        raise AssertionError("_compiled_flex must not run when fused relative attention handles the carrier")
+
+    monkeypatch.setattr(inkling2_relative_flex, "is_supported_relative_attn_call", lambda *_a, **_kw: True)
+    monkeypatch.setattr(inkling2_relative_flex, "_compiled_flex", forbid_flex)
+    out_fast, _ = inkling2_relative_flex_attention(
+        dummy_mod,
+        q_base.transpose(1, 2),
+        k_base.transpose(1, 2),
+        v_base.transpose(1, 2),
+        attention_mask=attention_mask,
+        scaling=scaling,
+        sliding_window=sliding_window,
+        position_bias=carrier,
+        sinks=sinks_base,
+        position_ids=position_ids,
+    )
+    torch.testing.assert_close(out_fast, out_ref.detach(), rtol=1e-5, atol=1e-5)
+
+    monkeypatch.setattr(inkling2_relative_flex, "is_supported_relative_attn_call", lambda *_a, **_kw: False)
+    monkeypatch.setattr(inkling2_relative_flex, "_compiled_flex", flex_attention)
+    out_flex, _ = inkling2_relative_flex_attention(
+        dummy_mod,
+        q_base.transpose(1, 2),
+        k_base.transpose(1, 2),
+        v_base.transpose(1, 2),
+        attention_mask=attention_mask,
+        scaling=scaling,
+        sliding_window=sliding_window,
+        position_bias=carrier,
+        sinks=sinks_base,
+        position_ids=position_ids,
+    )
+    torch.testing.assert_close(out_flex, out_ref.detach(), rtol=1e-4, atol=1e-4)
+
+
+def test_inkling2_short_and_dynamic_short_conv_parity_and_gradcheck():
+    """Static and dynamic short convolutions match upstream residual/conv_mask/packed-doc semantics and pass fp64
+    gradcheck."""
+    torch.manual_seed(202)
+    b_size, seq_len, num_heads, head_dim, k_size = 2, 7, 2, 4, 4
+    hidden = num_heads * head_dim
+    x_base = torch.randn(b_size, seq_len, hidden, dtype=torch.float64)
+    conv_mask = torch.tensor([[1, 1, 0, 1, 1, 1, 1], [1, 0, 1, 1, 1, 0, 1]], dtype=torch.long)
+    pos_packed = torch.tensor([[0, 1, 2, 0, 1, 2, 3]], dtype=torch.long)
+
+    # Static ShortConvolution: verify unmasked residual, conv_mask, packed restarts, and fp64 gradcheck.
+    w_stat = torch.randn(hidden, k_size, dtype=torch.float64)
+    x1 = x_base[:1].clone().requires_grad_(True)
+    w1 = w_stat.clone().requires_grad_(True)
+    assert torch.autograd.gradcheck(
+        lambda x, w: inkling2_short_convolution(x, w, conv_mask=conv_mask[:1], position_ids=pos_packed),
+        (x1, w1),
+        eps=1e-6,
+        atol=1e-6,
+    )
+    # Compare explicitly against upstream causal_conv1d_fn minus crossing taps.
+    x_u = x_base[:1].float().requires_grad_(True)
+    w_u = w_stat.float().requires_grad_(True)
+    res_u = x_u
+    ctx_u = inkling2_modeling.apply_mask_to_padding_states(res_u, conv_mask[:1]).transpose(1, 2)
+    out_u = inkling2_modeling.causal_conv1d_fn(ctx_u, w_u, None)
+    for lag, tokens in inkling2_family.crossing_taps(pos_packed, k_size):
+        leaked = w_u[:, k_size - 1 - lag, None] * ctx_u[0][:, tokens - lag]
+        out_u = out_u.index_add(-1, tokens, -leaked.unsqueeze(0))
+    out_u = (out_u.transpose(1, 2) + res_u) / math.sqrt(k_size + 1)
+
+    x_g = x_base[:1].float().requires_grad_(True)
+    w_g = w_stat.float().requires_grad_(True)
+    out_g = inkling2_short_convolution(x_g, w_g, conv_mask=conv_mask[:1], position_ids=pos_packed)
+    cot = torch.randn_like(out_g)
+    out_u.backward(cot)
+    out_g.backward(cot)
+    torch.testing.assert_close(out_g.detach(), out_u.detach(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(x_g.grad, x_u.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(w_g.grad, w_u.grad, rtol=1e-5, atol=1e-5)
+
+    # DynamicShortConvolution: B=2 without restarts + B=1 with packed restarts + fp64 gradcheck.
+    sw_base = torch.randn(k_size, hidden, dtype=torch.float64)
+    dw_base = torch.randn(b_size, seq_len, num_heads * k_size, dtype=torch.float64)
+    assert torch.autograd.gradcheck(
+        lambda x, sw, dw: inkling2_dynamic_short_convolution(x, sw, dw, conv_mask=conv_mask),
+        (
+            x_base.clone().requires_grad_(True),
+            sw_base.clone().requires_grad_(True),
+            dw_base.clone().requires_grad_(True),
+        ),
+        eps=1e-6,
+        atol=1e-6,
+    )
+    assert torch.autograd.gradcheck(
+        lambda x, sw, dw: inkling2_dynamic_short_convolution(
+            x, sw, dw, conv_mask=conv_mask[:1], position_ids=pos_packed
+        ),
+        (
+            x_base[:1].clone().requires_grad_(True),
+            sw_base.clone().requires_grad_(True),
+            dw_base[:1].clone().requires_grad_(True),
+        ),
+        eps=1e-6,
+        atol=1e-6,
+    )
+
+
+def test_inkling2_norms_gates_parity_and_gradcheck():
+    """Fused L2Clip/ScaledL2Clip/LogScaledL2Clip, sigmoid_mul, dual_rmsnorm_concat (shared and standalone),
+    message_gate_mix, and UnweightedRMSNorm match upstream formulas and pass fp64 gradcheck."""
+    torch.manual_seed(303)
+    # Mix norms below and above threshold=1.5, and positions below and above n_floor=4.
+    x = torch.randn(2, 6, 3, 8, dtype=torch.float64) * 1.2
+    scale = torch.randn(3, 8, dtype=torch.float64) * 0.5 + 1.0
+    pos = torch.tensor([[0, 1, 3, 4, 7, 15], [0, 2, 5, 6, 10, 20]], dtype=torch.long)
+
+    assert torch.autograd.gradcheck(lambda t: inkling2_l2_clip(t, 1.5), (x.clone().requires_grad_(True),), eps=1e-6)
+    assert torch.autograd.gradcheck(
+        lambda t, s: inkling2_l2_clip(t, 1.5, scale=s),
+        (x.clone().requires_grad_(True), scale.clone().requires_grad_(True)),
+        eps=1e-6,
+    )
+    assert torch.autograd.gradcheck(
+        lambda t, s: inkling2_l2_clip(
+            t, 1.5, scale=s, position_ids=pos, log_scaling_alpha=0.12, log_scaling_n_floor=4.0
+        ),
+        (x.clone().requires_grad_(True), scale.clone().requires_grad_(True)),
+        eps=1e-6,
+    )
+
+    # Exact parity against upstream Inkling2LogScaledL2Clip.
+    cfg = SimpleNamespace(log_scaling_alpha=0.12, log_scaling_n_floor=4.0)
+    up_mod = inkling2_modeling.Inkling2LogScaledL2Clip(cfg, 3, 8, 1.5)
+    with torch.no_grad():
+        up_mod.scale.copy_(scale.float())
+    x_f32 = x.float().requires_grad_(True)
+    s_f32 = scale.float().requires_grad_(True)
+    y_got = inkling2_l2_clip(
+        x_f32, 1.5, scale=s_f32, position_ids=pos, log_scaling_alpha=0.12, log_scaling_n_floor=4.0
+    )
+    x_up = x.float().requires_grad_(True)
+    y_up = up_mod(x_up, pos)
+    cot = torch.randn_like(y_got)
+    y_got.backward(cot)
+    y_up.backward(cot)
+    torch.testing.assert_close(y_got.detach(), y_up.detach(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(x_f32.grad, x_up.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(s_f32.grad, up_mod.scale.grad, rtol=1e-5, atol=1e-5)
+
+    # sigmoid_mul & message_gate_mix fp64 gradchecks.
+    a = torch.randn(2, 5, 12, dtype=torch.float64, requires_grad=True)
+    g = torch.randn(2, 5, 12, dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(inkling2_sigmoid_mul, (a, g), eps=1e-6)
+
+    h64 = torch.randn(2, 5, 12, dtype=torch.float64, requires_grad=True)
+    m64 = torch.randn(2, 5, 12, dtype=torch.float64, requires_grad=True)
+    fl64 = torch.randn(2, 5, 12, dtype=torch.float64, requires_grad=True)
+    ml64 = torch.randn(2, 5, 12, dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(inkling2_message_gate_mix, (h64, m64, fl64, ml64), eps=1e-6)
+
+    # Dual RMSNorm concat with strided unbind(-2) message & shared prenormed hidden_states.
+    h32 = torch.randn(2, 5, 16, requires_grad=True)
+    msgs = torch.randn(2, 5, 4, 16, requires_grad=True)
+    m0, m1, m2, _ = msgs.unbind(-2)
+    assert not m0.is_contiguous()
+    eps = 1e-6
+    h_ref = h32.detach().clone().requires_grad_(True)
+    msgs_ref = msgs.detach().clone().requires_grad_(True)
+    rm0, rm1, rm2, _ = msgs_ref.unbind(-2)
+    ref_cat = sum(
+        torch.cat(
+            [
+                F.rms_norm(h_ref, (16,), None, eps),
+                F.rms_norm(m_i, (16,), None, eps),
+            ],
+            dim=-1,
+        )
+        for m_i in (rm0, rm1, rm2)
+    )
+    shared_nh = F.rms_norm(h32, (16,), None, eps)
+    got_cat = sum(
+        inkling2_dual_rmsnorm_concat(h32, m_i, eps, torch.float32, prenormed_hidden=shared_nh) for m_i in (m0, m1, m2)
+    )
+    cot_cat = torch.randn_like(got_cat)
+    ref_cat.backward(cot_cat)
+    got_cat.backward(cot_cat)
+    torch.testing.assert_close(got_cat.detach(), ref_cat.detach(), rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(h32.grad, h_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(msgs.grad, msgs_ref.grad, rtol=1e-5, atol=1e-5)
+
+    # UnweightedRMSNorm patch bit-exact across bf16/fp32/fp64.
+    norm_mod = inkling2_modeling.Inkling2UnweightedRMSNorm(eps=1e-6)
+    patched_norm = inkling2_family._unweighted_rms_norm_forward(inkling2_modeling.Inkling2UnweightedRMSNorm.forward)
+    for dt in (torch.bfloat16, torch.float32, torch.float64):
+        inp_a = torch.randn(2, 4, 16, dtype=dt, requires_grad=True)
+        inp_b = inp_a.detach().clone().requires_grad_(True)
+        out_a = patched_norm(norm_mod, inp_a)
+        out_b = inkling2_modeling.Inkling2UnweightedRMSNorm.forward(norm_mod, inp_b)
+        cg = torch.randn_like(out_a)
+        out_a.backward(cg)
+        out_b.backward(cg)
+        torch.testing.assert_close(out_a.detach(), out_b.detach(), rtol=0, atol=0)
+        torch.testing.assert_close(inp_a.grad, inp_b.grad, rtol=0, atol=0)
+
+
+class _StubLoraLinear(nn.Module):
+    """Minimal PEFT ``lora.Linear``-compatible module for CPU testing of fused & batched LoRA without requiring PEFT."""
+
+    def __init__(self, in_features: int, out_features: int, rank: int, *, alpha: float = 16.0, dropout: float = 0.0):
+        super().__init__()
+        self.base_layer = nn.Linear(in_features, out_features, bias=False)
+        self.base_layer.weight.requires_grad_(False)
+        self.lora_A = nn.ModuleDict({"default": nn.Linear(in_features, rank, bias=False)})
+        self.lora_B = nn.ModuleDict({"default": nn.Linear(rank, out_features, bias=False)})
+        self.lora_dropout = nn.ModuleDict({"default": nn.Dropout(p=dropout) if dropout > 0.0 else nn.Identity()})
+        self.scaling = {"default": alpha / rank}
+        self.active_adapters = ["default"]
+        self.merged_adapters: list[str] = []
+        self.merged = False
+        self.disable_adapters = False
+        self.lora_variant: dict[str, object] = {}
+        self.use_dora: dict[str, bool] = {}
+
+    def get_base_layer(self) -> nn.Linear:
+        return self.base_layer
+
+    def eager_forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.base_layer(x)
+        h = self.lora_A["default"](self.lora_dropout["default"](x))
+        return out + self.lora_B["default"](h) * self.scaling["default"]
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = inkling2_family.fused_lora_linear(self, x)
+        return self.eager_forward(x) if out is None else out
+
+
+def test_fused_lora_linear_and_batched_qkv_r_parity_and_fallbacks(monkeypatch):
+    """``fused_lora_linear`` and ``_batched_attention_lora_forward`` match sequential LoRA in outputs and all
+    gradients, batch all 4 ``q/k/v/r`` ``lora_A`` projections into 1 GEMM when sharing ``hidden_states``, and fall
+    back cleanly on dropout, hooks, DoRA, or disabled adapters."""
+    torch.manual_seed(404)
+    bsz, seq, hidden = 2, 5, 24
+
+    # Single linear parity (frozen base and trainable base).
+    for base_grad in (False, True):
+        layer = _StubLoraLinear(hidden, 16, rank=4, alpha=12.0)
+        layer.base_layer.weight.requires_grad_(base_grad)
+        nn.init.normal_(layer.lora_B["default"].weight, std=0.1)
+        x_f = torch.randn(bsz, seq, hidden, requires_grad=True)
+        x_e = x_f.detach().clone().requires_grad_(True)
+        cot = torch.randn(bsz, seq, 16)
+
+        y_f = inkling2_family.fused_lora_linear(layer, x_f)
+        assert y_f is not None
+        y_f.backward(cot)
+        grads_f = (
+            x_f.grad.clone(),
+            layer.lora_A["default"].weight.grad.clone(),
+            layer.lora_B["default"].weight.grad.clone(),
+            None if not base_grad else layer.base_layer.weight.grad.clone(),
+        )
+        layer.zero_grad()
+
+        y_e = layer.eager_forward(x_e)
+        y_e.backward(cot)
+        torch.testing.assert_close(y_f.detach(), y_e.detach(), rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(grads_f[0], x_e.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(grads_f[1], layer.lora_A["default"].weight.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(grads_f[2], layer.lora_B["default"].weight.grad, rtol=1e-5, atol=1e-5)
+        if base_grad:
+            torch.testing.assert_close(grads_f[3], layer.base_layer.weight.grad, rtol=1e-5, atol=1e-5)
+
+    # Fallback triggers: dropout > 0, forward hook on lora_A, DoRA, disable_adapters.
+    x_probe = torch.randn(bsz, seq, hidden)
+    assert inkling2_family.fused_lora_linear(_StubLoraLinear(hidden, 16, rank=4, dropout=0.1), x_probe) is None
+    hooked = _StubLoraLinear(hidden, 16, rank=4)
+    hooked.lora_A["default"].register_forward_pre_hook(lambda _m, _a: None)
+    assert inkling2_family.fused_lora_linear(hooked, x_probe) is None
+    dora = _StubLoraLinear(hidden, 16, rank=4)
+    dora.use_dora["default"] = True
+    assert inkling2_family.fused_lora_linear(dora, x_probe) is None
+    disabled = _StubLoraLinear(hidden, 16, rank=4)
+    disabled.disable_adapters = True
+    assert inkling2_family.fused_lora_linear(disabled, x_probe) is None
+
+    # Shared-input batched q/k/v/r LoRA on a sliding-attention stub.
+    class _StubAttn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = SimpleNamespace(linear=_StubLoraLinear(hidden, 16, rank=4))
+            self.k_proj = SimpleNamespace(linear=_StubLoraLinear(hidden, 8, rank=4))
+            self.v_proj = SimpleNamespace(linear=_StubLoraLinear(hidden, 8, rank=4))
+            self.relative_position_bias = SimpleNamespace(linear=_StubLoraLinear(hidden, 12, rank=4))
+            for mod in (
+                self.q_proj.linear,
+                self.k_proj.linear,
+                self.v_proj.linear,
+                self.relative_position_bias.linear,
+            ):
+                nn.init.normal_(mod.lora_B["default"].weight, std=0.1)
+
+        def forward(
+            self,
+            hidden_states,
+            attention_mask=None,
+            relative_distance=None,
+            conv_mask=None,
+            cache=None,
+            key_hidden_states=None,
+            value_hidden_states=None,
+            cache_offset=0,
+            **kwargs,
+        ):
+            kh = hidden_states if key_hidden_states is None else key_hidden_states
+            vh = hidden_states if value_hidden_states is None else value_hidden_states
+            return (
+                self.q_proj.linear(hidden_states),
+                self.k_proj.linear(kh),
+                self.v_proj.linear(vh),
+                self.relative_position_bias.linear(hidden_states),
+            )
+
+    attn = _StubAttn()
+    batched_fwd = inkling2_family._batched_attention_lora_forward(_StubAttn.forward, is_sliding=True)
+    x_b = torch.randn(bsz, seq, hidden, requires_grad=True)
+    x_s = x_b.detach().clone().requires_grad_(True)
+    cots = [torch.randn(bsz, seq, dim) for dim in (16, 8, 8, 12)]
+
+    linear_out_dims: list[int] = []
+    orig_linear = F.linear
+
+    def counting_linear(inp, weight, bias=None):
+        linear_out_dims.append(weight.shape[0])
+        return orig_linear(inp, weight, bias)
+
+    monkeypatch.setattr(F, "linear", counting_linear)
+    outs_b = batched_fwd(attn, x_b)
+    monkeypatch.setattr(F, "linear", orig_linear)
+    # Exactly ONE batched F.linear call with out_features == 4 * rank == 16 for all 4 lora_A weights!
+    assert linear_out_dims == [16]
+
+    sum((o * c).sum() for o, c in zip(outs_b, cots, strict=True)).backward()
+    grads_b = [x_b.grad.clone()] + [
+        p.grad.clone()
+        for mod in (attn.q_proj.linear, attn.k_proj.linear, attn.v_proj.linear, attn.relative_position_bias.linear)
+        for p in (mod.lora_A["default"].weight, mod.lora_B["default"].weight)
+    ]
+    for mod in (attn.q_proj.linear, attn.k_proj.linear, attn.v_proj.linear, attn.relative_position_bias.linear):
+        mod.zero_grad()
+
+    outs_s = (
+        attn.q_proj.linear.eager_forward(x_s),
+        attn.k_proj.linear.eager_forward(x_s),
+        attn.v_proj.linear.eager_forward(x_s),
+        attn.relative_position_bias.linear.eager_forward(x_s),
+    )
+    sum((o * c).sum() for o, c in zip(outs_s, cots, strict=True)).backward()
+    grads_s = [x_s.grad.clone()] + [
+        p.grad.clone()
+        for mod in (attn.q_proj.linear, attn.k_proj.linear, attn.v_proj.linear, attn.relative_position_bias.linear)
+        for p in (mod.lora_A["default"].weight, mod.lora_B["default"].weight)
+    ]
+    for ob, os_ in zip(outs_b, outs_s, strict=True):
+        torch.testing.assert_close(ob.detach(), os_.detach(), rtol=1e-5, atol=1e-5)
+    for gb, gs in zip(grads_b, grads_s, strict=True):
+        torch.testing.assert_close(gb, gs, rtol=1e-5, atol=1e-5)
+
+    # Distinct key/value inputs still batch q + r (2 * rank == 8).
+    linear_out_dims.clear()
+    monkeypatch.setattr(F, "linear", counting_linear)
+    batched_fwd(
+        attn,
+        x_b.detach(),
+        key_hidden_states=torch.randn(bsz, seq, hidden),
+        value_hidden_states=torch.randn(bsz, seq, hidden),
+    )
+    monkeypatch.setattr(F, "linear", orig_linear)
+    assert linear_out_dims[0] == 8
+
+
+@pytest.mark.parametrize("bsz", [1, 3])
+@pytest.mark.parametrize("vocab", [256, 258])
+@pytest.mark.parametrize("mode", ["partial", "none_ignored", "all_ignored"])
+@pytest.mark.parametrize("weight_grad", [False, True])
+def test_softcap_ce_valid_idx_compaction_and_zero_fill_free_dw(monkeypatch, bsz, vocab, mode, weight_grad):
+    """Pre-backbone ``valid_idx`` compaction produces identical loss/accuracy/dH/dW across ``B=1`` and ``B=3``
+    (testing non-contiguous shifted scatter), split-tail and aligned vocab, and all ignore patterns."""
+    monkeypatch.setattr(softcap_cross_entropy, "_SMALL_VOCAB_CHUNK_ROWS", 4)
+    torch.manual_seed(505 + bsz * 17 + vocab)
+    seq_len, hidden_dim, softcap = 7, 16, 30.0
+    h_ref = torch.randn(bsz, seq_len, hidden_dim, requires_grad=True)
+    w_ref = torch.randn(vocab, hidden_dim, requires_grad=weight_grad)
+    labels = torch.randint(0, vocab, (bsz, seq_len))
+    if mode == "partial":
+        labels[:, 1::2] = -100
+        labels[0, -1] = -100
+    elif mode == "all_ignored":
+        labels.fill_(-100)
+
+    loss_ref, acc_ref = _naive_softcap_ce(h_ref, w_ref, labels, softcap)
+    loss_ref.backward()
+
+    valid_idx = torch.nonzero(labels[:, 1:].reshape(-1) != -100, as_tuple=False).squeeze(-1)
+    h_got = h_ref.detach().clone().requires_grad_(True)
+    w_got = w_ref.detach().clone().requires_grad_(weight_grad)
+    loss_got, acc_got = softcap_linear_cross_entropy(h_got, w_got, labels, softcap, valid_idx=valid_idx)
+    loss_got.backward()
+
+    torch.testing.assert_close(loss_got.detach(), loss_ref.detach(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(acc_got, acc_ref, rtol=0, atol=0)
+    torch.testing.assert_close(h_got.grad, h_ref.grad, rtol=1e-5, atol=1e-5)
+    if weight_grad:
+        torch.testing.assert_close(w_got.grad, w_ref.grad, rtol=1e-5, atol=1e-5)
+    else:
+        assert w_got.grad is None
 
 
 if __name__ == "__main__":
