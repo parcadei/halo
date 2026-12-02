@@ -91,8 +91,8 @@ def _forward_backward(layer, tokens, experts, weights, *, grouped: bool, cotange
     weights = weights.clone().requires_grad_(True)
     grouped_calls = []
     grouped_compute = layer._compute_experts_grouped
-    layer._compute_experts_grouped = lambda *args, **kwargs: grouped_calls.append(1) or grouped_compute(
-        *args, **kwargs
+    layer._compute_experts_grouped = lambda *args, **kwargs: (
+        grouped_calls.append(1) or grouped_compute(*args, **kwargs)
     )
     try:
         out = layer._compute_experts(
@@ -235,7 +235,7 @@ def test_grouped_gemm_outside_etp_reads_the_gmm_pair():
     block = _block()
     for rank in range(LAYOUTS["ep2"][0]):
         layer = _rank_layer(block, "ep2", rank, grouped_at_build=True)
-        assert layer.expert_tp_size == 1 and hasattr(layer, "gate_proj_gmm")
+        assert layer.expert_tp_size == 1 and (hasattr(layer, "gate_up_proj_gmm") or hasattr(layer, "gate_proj_gmm"))
         tokens, experts, weights = _dispatched_view(layer, padded=False, seed=20 + rank)
         cotangent = torch.randn(tokens.shape, generator=torch.Generator().manual_seed(20 + rank))
         reference_block = copy.deepcopy(block)
@@ -253,8 +253,13 @@ def test_grouped_gemm_outside_etp_reads_the_gmm_pair():
         _assert_close(weight_grad, reference_weights.grad, f"{label} routing-weight grad")
         upstream = reference_block.experts.gate_up_proj.grad[layer.expert_start : layer.expert_end]
         gate, up = split_interleaved_gate_up(upstream)
-        _assert_close(grads["gate_proj_gmm"], gate, f"{label} gate_proj_gmm grad")
-        _assert_close(grads["up_proj_gmm"], up, f"{label} up_proj_gmm grad")
+        if "gate_up_proj_gmm" in grads:
+            got_gate, got_up = grads["gate_up_proj_gmm"].chunk(2, dim=-1)
+            _assert_close(got_gate, gate, f"{label} gate_up_proj_gmm gate half grad")
+            _assert_close(got_up, up, f"{label} gate_up_proj_gmm up half grad")
+        else:
+            _assert_close(grads["gate_proj_gmm"], gate, f"{label} gate_proj_gmm grad")
+            _assert_close(grads["up_proj_gmm"], up, f"{label} up_proj_gmm grad")
 
 
 if __name__ == "__main__":

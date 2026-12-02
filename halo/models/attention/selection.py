@@ -20,6 +20,7 @@ from halo.models.attention.gpt_oss_sinks import (
     SINK_CARRYING_ATTN_HINT,
     SinksPolicy,
     holds_unneutralized_sinks,
+    install_hopper_flash_sink_rescale,
     install_sdpa_for_reset_sinks,
     uses_gpt_oss_sinks,
 )
@@ -289,6 +290,13 @@ def select_supported_attn_implementation(
     sdpa_ok = supports_sdpa and not softcapped and (not has_sinks or recorded_reset is True)
 
     live_sinks = has_sinks and recorded_reset is False
+    if (
+        live_sinks
+        and is_hopper_gpu()
+        and attn_impl in ("flash_attention_3", "flash_attention_2")
+        and _flash_build_imports(attn_impl)
+    ):
+        install_hopper_flash_sink_rescale(attn_impl)
     if live_sinks and is_flash_attn_implementation(attn_impl) and not _flash_build_imports(attn_impl):
         raise ValueError(
             f"attn_implementation='{attn_impl}' is not installed in this environment (no build provides its "

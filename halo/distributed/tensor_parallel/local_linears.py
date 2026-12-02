@@ -92,10 +92,11 @@ def _tp_shard(param: DTensor, name: str) -> torch.Tensor:
     return param.to_local()
 
 
-def _colwise_forward(name: str, matmul, group, rank: int, world: int, gather: bool):
+def _colwise_forward(name: str, matmul, group, rank: int, world: int, gather: bool, *, sum_input_grad: bool = True):
     def forward(linear: nn.Linear, x: torch.Tensor) -> torch.Tensor:
         bias = _tp_shard(linear.bias, name) if linear.bias is not None else None
-        out = matmul(SumGradAcrossGroup.apply(x, group), _tp_shard(linear.weight, name), bias)
+        inp = SumGradAcrossGroup.apply(x, group) if sum_input_grad else x
+        out = matmul(inp, _tp_shard(linear.weight, name), bias)
         return _GatherLastDim.apply(out, group, rank, world) if gather else out
 
     return forward
@@ -144,7 +145,9 @@ def _require_tp_mesh(linear: nn.Linear, name: str, style_name: str) -> DeviceMes
     return meshes.pop()
 
 
-def install_local_forward(linear: nn.Linear, style_name: str, *, name: str = "linear") -> None:
+def install_local_forward(
+    linear: nn.Linear, style_name: str, *, name: str = "linear", sum_input_grad: bool = True
+) -> None:
     """Compute ``linear`` on its local shards under ``style_name``; raises off that style's placements."""
     matmul = _local_matmul(linear, name)
     style = LINEAR_TP_STYLES[style_name]
@@ -157,14 +160,21 @@ def install_local_forward(linear: nn.Linear, style_name: str, *, name: str = "li
                 f"{name}: TP style {style_name!r} keeps a {full}-wide activation full width, which "
                 f"tensor_parallel_size={world} does not divide."
             )
-    build = _colwise_forward if style.colwise else _rowwise_forward
+    if style.colwise:
+        forward_fn = _colwise_forward(
+            name, matmul, group, rank, world, style.full_width, sum_input_grad=sum_input_grad
+        )
+    else:
+        forward_fn = _rowwise_forward(name, matmul, group, rank, world, style.full_width)
     # Bound, not closed over ``linear``: a deepcopy rebinds a method, so the copy computes with its own parameters.
-    linear.forward = MethodType(build(name, matmul, group, rank, world, style.full_width), linear)
+    linear.forward = MethodType(forward_fn, linear)
     if style.colwise and not style.full_width:
         setattr(linear, TP_OUTPUT_SHARD_SIZE_ATTR, world)
 
 
-def shard_linear(linear: nn.Linear, style_name: str, tp_mesh: DeviceMesh, *, name: str = "linear") -> None:
+def shard_linear(
+    linear: nn.Linear, style_name: str, tp_mesh: DeviceMesh, *, name: str = "linear", sum_input_grad: bool = True
+) -> None:
     """COLLECTIVE over ``tp_mesh``: distribute ``linear``'s parameters into ``style_name``'s placements, rank 0's
     values as torch's own TP styles scatter them, then install the local-shard forward."""
     if not isinstance(linear, nn.Linear):
@@ -175,7 +185,7 @@ def shard_linear(linear: nn.Linear, style_name: str, tp_mesh: DeviceMesh, *, nam
             pname,
             nn.Parameter(distribute_tensor(param, tp_mesh, [placements[pname]]), requires_grad=param.requires_grad),
         )
-    install_local_forward(linear, style_name, name=name)
+    install_local_forward(linear, style_name, name=name, sum_input_grad=sum_input_grad)
 
 
 def runs_local_forward(module: nn.Module) -> bool:

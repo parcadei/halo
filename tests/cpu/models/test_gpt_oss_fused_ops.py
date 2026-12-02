@@ -1,0 +1,811 @@
+#!/usr/bin/env python
+"""Unit tests for GptOss Phase A/B optimizations: fused MoE bias+GLU/unpermute/wire-pad, aux-loss-aware compacted
+FLCE, single-pass sink-rescaled attention, half-width RoPE, TP2 QKV grad-sum coalescing, DeepEP combine GC drop,
+and deferred single-group EP expert gradient division."""
+
+from __future__ import annotations
+
+import ast
+import copy
+import inspect
+import math
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from transformers import GptOssConfig, GptOssForCausalLM, TrainerCallback
+
+try:
+    from halo.optimizers.adamw_bf16 import AdamWBF16
+except ImportError:
+    AdamWBF16 = None
+
+from halo.callbacks.model_flops import _is_expert_param
+from halo.checkpoint.tools.ep_shard_merge import group_expert_weights
+from halo.distributed.context_parallel.families import GptOssUlyssesAttention
+from halo.distributed.expert_parallel.deepep.backends import _ElasticBackend
+from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
+from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
+from halo.distributed.tensor_parallel import local_linears, parallelize_attention
+from halo.kernels.gptoss_moe_fused import (
+    GptOssFusedGluBiasPacked,
+    GptOssFusedGluBiasSplit,
+    GptOssGatherPermute,
+    GptOssWeightedUnpermuteBias,
+    segmented_sum_by_offs,
+)
+from halo.kernels.gptoss_rope import apply_gptoss_half_rope_qk
+from halo.kernels.gptoss_sink_rescale import sink_rescale_fwd, sink_rescale_grad_s
+from halo.models.attention.gpt_oss_sinks import _wrap_hopper_flash_entry
+from halo.models.families import gpt_oss as gpt_oss_family
+from halo.models.families.gpt_oss import apply_gpt_oss_patches, compute_compacted_flce_loss
+from halo.models.gradient_checkpointing import RecomputeScope
+from halo.models.moe.expert_layout import to_hub_expert_tensors
+from halo.models.moe.family_specs import GPT_OSS
+from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
+from halo.trainers.parallelism.grad_sync import GradientSyncMixin
+from tests.common.distributed import fake_process_group_mesh
+from tests.common.repo import REPO_ROOT
+
+
+def _tiny_gptoss_config(**overrides) -> GptOssConfig:
+    defaults = {
+        "hidden_size": 32,
+        "intermediate_size": 32,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 8,
+        "num_local_experts": 4,
+        "num_experts_per_tok": 2,
+        "vocab_size": 64,
+        "sliding_window": 8,
+        "layer_types": ["sliding_attention", "full_attention"],
+        "output_router_logits": True,
+        "router_aux_loss_coef": 0.05,
+    }
+    defaults.update(overrides)
+    if "layer_types" not in overrides:
+        n_layers = defaults["num_hidden_layers"]
+        defaults["layer_types"] = [("sliding_attention" if i % 2 == 0 else "full_attention") for i in range(n_layers)]
+    return GptOssConfig(**defaults)
+
+
+def _reference_gptoss_glu(gate: torch.Tensor, up: torch.Tensor, alpha: float = 1.702, limit: float = 7.0):
+    gate_c = gate.clamp(max=limit)
+    up_c = up.clamp(min=-limit, max=limit)
+    return (up_c + 1.0) * (gate_c * torch.sigmoid(gate_c * alpha))
+
+
+# ---------------------------------------------------------------------------
+# 1. Fused GptOss MoE GLU + bias + segmented d_bias + weighted unpermute + wire padding
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("bias_mode", ["trainable", "frozen", "none"])
+def test_gptoss_fused_glu_bias_packed_matches_reference_with_empty_experts(dtype, bias_mode):
+    torch.manual_seed(7)
+    num_experts, width = 5, 24
+    # Experts 1 and 4 are intentionally empty to verify exact 0.0 d_bias emission.
+    counts = [6, 0, 9, 4, 0]
+    offs = torch.tensor(counts, dtype=torch.int32).cumsum(0)
+    eids = torch.repeat_interleave(torch.arange(num_experts, dtype=torch.long), torch.tensor(counts))
+    n_rows = int(offs[-1].item())
+
+    raw_gu = (torch.randn(n_rows, 2 * width) * 5.0).to(dtype)
+    raw_bias = (torch.randn(num_experts, 2 * width) * 1.5).to(dtype) if bias_mode != "none" else None
+    cotangent = torch.randn(n_rows, width).to(dtype)
+
+    gu = raw_gu.clone().requires_grad_(True)
+    bias = None if raw_bias is None else raw_bias.clone().requires_grad_(bias_mode == "trainable")
+    out = GptOssFusedGluBiasPacked.apply(gu, bias, eids, offs, 1.702, 7.0)
+    out.backward(cotangent)
+
+    ref_gu = raw_gu.clone().requires_grad_(True)
+    ref_bias = None if raw_bias is None else raw_bias.clone().requires_grad_(bias_mode == "trainable")
+    ref_in = ref_gu + ref_bias.index_select(0, eids) if ref_bias is not None else ref_gu
+    ref_gate, ref_up = ref_in.chunk(2, dim=-1)
+    ref_out = _reference_gptoss_glu(ref_gate.float(), ref_up.float()).to(dtype)
+    ref_out.backward(cotangent)
+
+    atol = 1e-5 if dtype == torch.float32 else 2e-2
+    rtol = 1e-5 if dtype == torch.float32 else 2e-2
+    torch.testing.assert_close(out, ref_out, rtol=rtol, atol=atol)
+    torch.testing.assert_close(gu.grad, ref_gu.grad, rtol=rtol, atol=atol)
+    if bias_mode == "trainable":
+        assert bias.grad is not None
+        torch.testing.assert_close(bias.grad, ref_bias.grad, rtol=rtol, atol=atol)
+        assert torch.count_nonzero(bias.grad[1]) == 0 and torch.count_nonzero(bias.grad[4]) == 0
+    elif bias_mode == "frozen":
+        assert bias.grad is None
+
+
+def test_gptoss_fused_glu_bias_split_matches_reference():
+    torch.manual_seed(11)
+    num_experts, width = 4, 16
+    counts = [5, 0, 7, 3]
+    offs = torch.tensor(counts, dtype=torch.int32).cumsum(0)
+    eids = torch.repeat_interleave(torch.arange(num_experts, dtype=torch.long), torch.tensor(counts))
+    n_rows = int(offs[-1].item())
+
+    g0 = torch.randn(n_rows, width) * 4.0
+    u0 = torch.randn(n_rows, width) * 4.0
+    gb0 = torch.randn(num_experts, width)
+    ub0 = torch.randn(num_experts, width)
+    cotangent = torch.randn(n_rows, width)
+
+    g, u = g0.clone().requires_grad_(True), u0.clone().requires_grad_(True)
+    gb, ub = gb0.clone().requires_grad_(True), ub0.clone().requires_grad_(True)
+    out = GptOssFusedGluBiasSplit.apply(g, u, gb, ub, eids, offs, 1.702, 7.0)
+    out.backward(cotangent)
+
+    rg, ru = g0.clone().requires_grad_(True), u0.clone().requires_grad_(True)
+    rgb, rub = gb0.clone().requires_grad_(True), ub0.clone().requires_grad_(True)
+    ref_out = _reference_gptoss_glu(rg + rgb.index_select(0, eids), ru + rub.index_select(0, eids))
+    ref_out.backward(cotangent)
+
+    torch.testing.assert_close(out, ref_out, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(g.grad, rg.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(u.grad, ru.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(gb.grad, rgb.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(ub.grad, rub.grad, rtol=1e-5, atol=1e-5)
+    assert torch.count_nonzero(gb.grad[1]) == 0 and torch.count_nonzero(ub.grad[1]) == 0
+
+
+@pytest.mark.parametrize("wire_hidden", [24, 32], ids=["exact", "padded_tail"])
+@pytest.mark.parametrize("has_bias", [True, False], ids=["with_bias", "no_bias"])
+@pytest.mark.parametrize("weight_grad", [True, False], ids=["weight_grad", "frozen_weight"])
+def test_gptoss_weighted_unpermute_bias_and_wire_padding_parity(wire_hidden, has_bias, weight_grad):
+    torch.manual_seed(19)
+    n_tokens, top_k, num_experts, hidden = 10, 2, 4, 24
+    assignments = torch.randint(0, num_experts, (n_tokens, top_k))
+    # Force expert 2 to be empty.
+    assignments = torch.where(assignments == 2, torch.zeros_like(assignments), assignments)
+    raw_weights = F.softmax(torch.randn(n_tokens, top_k), dim=-1)
+
+    flat_e = assignments.reshape(-1)
+    order = torch.argsort(flat_e, stable=True)
+    sorted_eids = flat_e[order]
+    sorted_tok = order // top_k
+    sorted_w0 = raw_weights.reshape(-1)[order]
+    counts = torch.bincount(sorted_eids, minlength=num_experts)
+    offs = counts.to(torch.int32).cumsum(0)
+    n_sorted = sorted_tok.numel()
+
+    inv_map = torch.full((n_tokens, top_k), n_sorted, dtype=torch.long)
+    seen = [0] * n_tokens
+    for j, tok in enumerate(sorted_tok.tolist()):
+        inv_map[tok, seen[tok]] = j
+        seen[tok] += 1
+
+    down0 = torch.randn(n_sorted, hidden)
+    bias0 = torch.randn(num_experts, hidden) if has_bias else None
+    cotangent = torch.randn(n_tokens, wire_hidden)
+    # Put non-zero garbage in the padded tail to prove backward ignores cols >= hidden.
+    if wire_hidden > hidden:
+        cotangent[:, hidden:] = 1234.5
+
+    down = down0.clone().requires_grad_(True)
+    bias = None if bias0 is None else bias0.clone().requires_grad_(True)
+    w = sorted_w0.clone().requires_grad_(weight_grad)
+    out = GptOssWeightedUnpermuteBias.apply(down, bias, w, sorted_tok, sorted_eids, offs, inv_map, wire_hidden)
+    out.backward(cotangent)
+
+    r_down = down0.clone().requires_grad_(True)
+    r_bias = None if bias0 is None else bias0.clone().requires_grad_(True)
+    r_w = sorted_w0.clone().requires_grad_(weight_grad)
+    y = r_down if r_bias is None else r_down + r_bias.index_select(0, sorted_eids)
+    ref_out = torch.zeros(n_tokens, hidden)
+    ref_out.index_add_(0, sorted_tok, y * r_w.unsqueeze(-1))
+    ref_out.backward(cotangent[:, :hidden])
+
+    assert out.shape == (n_tokens, wire_hidden)
+    torch.testing.assert_close(out[:, :hidden], ref_out, rtol=1e-5, atol=1e-5)
+    if wire_hidden > hidden:
+        assert torch.count_nonzero(out[:, hidden:]) == 0
+    torch.testing.assert_close(down.grad, r_down.grad, rtol=1e-5, atol=1e-5)
+    if has_bias:
+        torch.testing.assert_close(bias.grad, r_bias.grad, rtol=1e-5, atol=1e-5)
+        assert torch.count_nonzero(bias.grad[2]) == 0
+    if weight_grad:
+        torch.testing.assert_close(w.grad, r_w.grad, rtol=1e-5, atol=1e-5)
+    else:
+        assert w.grad is None
+
+
+def test_gptoss_gather_permute_wire_padding_and_segmented_sum_empty():
+    torch.manual_seed(23)
+    n_tokens, top_k, hidden, wire_hidden = 8, 2, 20, 32
+    sorted_tok = torch.tensor([0, 2, 2, 5, 7, 1, 3, 6], dtype=torch.long)
+    n_sorted = sorted_tok.numel()
+    inv_map = torch.full((n_tokens, top_k), n_sorted, dtype=torch.long)
+    seen = [0] * n_tokens
+    for j, tok in enumerate(sorted_tok.tolist()):
+        inv_map[tok, seen[tok]] = j
+        seen[tok] += 1
+
+    wire_in = torch.randn(n_tokens, wire_hidden)
+    wire_in[:, hidden:] = 99.0
+    cotangent = torch.randn(n_sorted, hidden)
+
+    x = wire_in.clone().requires_grad_(True)
+    gathered = GptOssGatherPermute.apply(x, sorted_tok, inv_map, hidden)
+    gathered.backward(cotangent)
+
+    rx = wire_in[:, :hidden].clone().requires_grad_(True)
+    ref = rx.index_select(0, sorted_tok)
+    ref.backward(cotangent)
+
+    torch.testing.assert_close(gathered, ref, rtol=0, atol=0)
+    assert x.grad.shape == (n_tokens, wire_hidden)
+    torch.testing.assert_close(x.grad[:, :hidden], rx.grad, rtol=1e-5, atol=1e-5)
+    assert torch.count_nonzero(x.grad[:, hidden:]) == 0
+
+    empty = segmented_sum_by_offs(torch.empty(0, 8), torch.zeros(3, dtype=torch.int32))
+    assert empty.shape == (3, 8) and torch.count_nonzero(empty) == 0
+
+
+def test_gather_expert_tensors_unpacks_packed_gmm_to_exact_hub_interleaving():
+    torch.manual_seed(29)
+    experts, hidden, inter = 4, 16, 12
+    orig_gu = torch.randn(experts, hidden, 2 * inter)
+    orig_gb = torch.randn(experts, 2 * inter)
+    orig_down = torch.randn(experts, inter, hidden)
+    orig_db = torch.randn(experts, hidden)
+
+    packed_gu = torch.cat((orig_gu[..., ::2], orig_gu[..., 1::2]), dim=-1).contiguous()
+    packed_gb = torch.cat((orig_gb[..., ::2], orig_gb[..., 1::2]), dim=-1).contiguous()
+
+    stub = SimpleNamespace(
+        ep_config=SimpleNamespace(process_group=None, dispatch_ep_group=None, ep_size=1),
+        expert_tp_size=1,
+        expert_tp_group=None,
+        EXPERT_TP_SHARD_DIMS=EPGatherMixin.EXPERT_TP_SHARD_DIMS,
+    )
+    gathered = EPGatherMixin.gather_expert_tensors(
+        stub,
+        {
+            "gate_up_proj_gmm": packed_gu,
+            "gate_up_proj_gmm_bias": packed_gb,
+            "down_proj": orig_down,
+            "down_proj_bias": orig_db,
+        },
+    )
+    assert {
+        "gate_proj_gmm",
+        "up_proj_gmm",
+        "gate_proj_gmm_bias",
+        "up_proj_gmm_bias",
+        "down_proj",
+        "down_proj_bias",
+    } == set(gathered)
+    hub = to_hub_expert_tensors(GPT_OSS.expert_layout, gathered, device="cpu")
+    assert torch.equal(hub["experts.gate_up_proj"], orig_gu)
+    assert torch.equal(hub["experts.gate_up_proj_bias"], orig_gb)
+    assert torch.equal(hub["experts.down_proj"], orig_down)
+    assert torch.equal(hub["experts.down_proj_bias"], orig_db)
+
+    assert _is_expert_param("model.layers.0.mlp.gate_up_proj_gmm")
+    assert _is_expert_param("model.layers.0.mlp.gate_up_proj_gmm_bias")
+    groups, non_expert = group_expert_weights(
+        {"model.layers.0.mlp.gate_up_proj_gmm": 1, "model.layers.0.mlp.gate_up_proj_gmm_bias": 2}
+    )
+    assert not non_expert and set(groups["model.layers.0.mlp"]) == {"gate_up_proj_gmm", "gate_up_proj_gmm_bias"}
+
+
+# ---------------------------------------------------------------------------
+# 2. DeepEP zero-copy pad skip + pure-add GC slot["combined"] drop
+# ---------------------------------------------------------------------------
+
+
+def test_deepep_pad_passes_through_pre_padded_wire_width_without_copy():
+    backend = _ElasticBackend(SimpleNamespace(hidden_dim=2880))
+    pre_padded = torch.randn(7, 3072, dtype=torch.bfloat16)
+    assert backend._pad(pre_padded) is pre_padded
+    unpadded = torch.randn(7, 2880, dtype=torch.bfloat16)
+    padded = backend._pad(unpadded)
+    assert padded.shape == (7, 3072) and torch.equal(padded[:, :2880], unpadded)
+    assert torch.count_nonzero(padded[:, 2880:]) == 0
+
+
+def test_deepep_combine_drops_gc_cache_only_on_pure_add_owner():
+    class _FakeBackend:
+        wire_hidden = 16
+        needs_wire_pad = False
+
+        def combine_forward(self, x, topk_weights, handle):
+            return x * 2.0
+
+        def combine_backward(self, grad_combined_x, handle, *, keep_wire_width=False):
+            return grad_combined_x * 2.0
+
+    disp = object.__new__(DeepEPDispatcher)
+    disp._noop = False
+    disp.hidden_dim = 16
+    disp.backend = _FakeBackend()
+
+    pure_owner = SimpleNamespace(_pure_add_combine_recompute=True)
+    norm_owner = SimpleNamespace()
+    x = torch.randn(4, 16, requires_grad=True)
+    w = torch.ones(4, 2)
+
+    scope = RecomputeScope()
+    with scope:
+        out_pure = disp.combine(x, w, object(), owner=pure_owner)
+        out_norm = disp.combine(x, w, object(), owner=norm_owner)
+    assert scope._slots[(id(pure_owner), "combine")][0]["combined"] is None
+    assert scope._slots[(id(pure_owner), "combine")][0]["combined_meta"] == (
+        out_pure.shape,
+        out_pure.dtype,
+        out_pure.device,
+    )
+    assert torch.equal(scope._slots[(id(norm_owner), "combine")][0]["combined"], out_norm.detach())
+
+    with scope:
+        replay_pure = disp.combine(x, w, object(), owner=pure_owner)
+        replay_norm = disp.combine(x, w, object(), owner=norm_owner)
+    assert replay_pure.shape == out_pure.shape and torch.count_nonzero(replay_pure) == 0
+    assert torch.equal(replay_norm, out_norm.detach())
+
+
+# ---------------------------------------------------------------------------
+# 3. Aux-loss-aware compacted FLCE on GptOssForCausalLM
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("case", ["partial_ignore", "all_valid", "all_ignore", "shift_labels"])
+@pytest.mark.parametrize("use_num_items", [False, True], ids=["mean", "num_items"])
+def test_compacted_flce_loss_matches_standard_ce_autograd(case, use_num_items):
+    torch.manual_seed(31)
+    batch, seq, hidden, vocab = 2, 12, 16, 40
+    h0 = torch.randn(batch, seq, hidden)
+    w0 = torch.randn(vocab, hidden) * 0.2
+    labels = torch.randint(0, vocab, (batch, seq))
+    if case == "partial_ignore":
+        labels[:, :5] = -100
+        labels[1, -2:] = -100
+    elif case == "all_ignore":
+        labels.fill_(-100)
+
+    shift_labels = None
+    if case == "shift_labels":
+        shift_labels = F.pad(labels, (0, 1), value=-100)[:, 1:].contiguous()
+        labels_arg = None
+    else:
+        labels_arg = labels
+
+    valid_count = int(((shift_labels if shift_labels is not None else labels[:, 1:]) != -100).sum().item())
+    num_items = torch.tensor(max(valid_count + 3, 1)) if use_num_items else None
+
+    h = h0.clone().requires_grad_(True)
+    w = w0.clone().requires_grad_(True)
+    loss, acc = compute_compacted_flce_loss(
+        h,
+        w,
+        labels=labels_arg,
+        shift_labels=shift_labels,
+        num_items_in_batch=num_items,
+        return_token_accuracy=True,
+    )
+    loss.backward()
+
+    rh = h0.clone().requires_grad_(True)
+    rw = w0.clone().requires_grad_(True)
+    logits = F.linear(rh, rw).float()
+    if shift_labels is not None:
+        flat_logits = logits.reshape(-1, vocab)
+        flat_targets = shift_labels.reshape(-1)
+    else:
+        flat_logits = logits[:, :-1, :].reshape(-1, vocab)
+        flat_targets = labels[:, 1:].reshape(-1)
+    if valid_count == 0:
+        ref_loss = (flat_logits.sum() * 0.0) + (rw.sum() * 0.0)
+        ref_acc = torch.zeros(())
+    else:
+        ce_sum = F.cross_entropy(flat_logits, flat_targets, ignore_index=-100, reduction="sum")
+        ref_loss = ce_sum / (num_items.float() if num_items is not None else float(valid_count))
+        valid_mask = flat_targets != -100
+        ref_acc = (flat_logits.argmax(dim=-1)[valid_mask] == flat_targets[valid_mask]).float().mean()
+    ref_loss.backward()
+
+    torch.testing.assert_close(loss, ref_loss, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(acc, ref_acc, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(h.grad, rh.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(w.grad, rw.grad, rtol=1e-5, atol=1e-5)
+
+
+def test_gpt_oss_causal_lm_patch_computes_aux_loss_and_skips_logits(monkeypatch):
+    apply_gpt_oss_patches()
+    torch.manual_seed(37)
+    cfg = _tiny_gptoss_config()
+    model = GptOssForCausalLM(cfg)
+    ref_model = copy.deepcopy(model)
+    model.train()
+    ref_model.train()
+
+    ids = torch.randint(0, cfg.vocab_size, (2, 10))
+    labels = ids.clone()
+    labels[:, :4] = -100
+    mask = torch.ones_like(ids)
+
+    # Without Liger stamp, non-Liger callers still receive full logits.
+    non_liger_out = ref_model(input_ids=ids, attention_mask=mask, labels=labels, output_router_logits=True)
+    assert non_liger_out.logits is not None and non_liger_out.aux_loss is not None
+    non_liger_out.loss.backward()
+
+    # With Liger stamp and forced FLCE eligibility on CPU, verify logits=None + exact loss/aux_loss/grads.
+    model.config._halo_liger_applied_config = {"rms_norm": True, "cross_entropy": True}
+    monkeypatch.setattr(gpt_oss_family, "_uses_fused_ce", lambda *a, **k: True)
+    fused_out = model(
+        input_ids=ids, attention_mask=mask, labels=labels, output_router_logits=True, return_token_accuracy=True
+    )
+    assert fused_out.logits is None
+    assert fused_out.aux_loss is not None
+    assert fused_out.get("token_accuracy") is not None
+    torch.testing.assert_close(fused_out.aux_loss, non_liger_out.aux_loss, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(fused_out.loss, non_liger_out.loss, rtol=1e-5, atol=1e-5)
+    fused_out.loss.backward()
+    for (name, p), (_, rp) in zip(model.named_parameters(), ref_model.named_parameters(), strict=True):
+        if rp.grad is None:
+            assert p.grad is None, name
+        else:
+            torch.testing.assert_close(p.grad, rp.grad, rtol=1e-4, atol=1e-4)
+
+
+# ---------------------------------------------------------------------------
+# 4. Single-pass sink-rescaled attention math, -inf guard, and FA wrapper
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("layout", ["dense", "varlen"])
+def test_sink_rescale_exact_forward_backward_and_neg_inf_guard(layout):
+    torch.manual_seed(41)
+    batch, seq, heads, dim = (2, 8, 4, 16) if layout == "dense" else (1, 10, 4, 16)
+    scale = dim**-0.5
+
+    q0 = torch.randn(batch, seq, heads, dim)
+    k0 = torch.randn(batch, seq, heads, dim)
+    v0 = torch.randn(batch, seq, heads, dim)
+    s0 = torch.randn(heads) * 1.5
+    cotangent = torch.randn(batch, seq, heads, dim)
+
+    # Exact reference: attention with an extra sink column [scores, s_h] and zero value.
+    rq, rk, rv = q0.clone().requires_grad_(True), k0.clone().requires_grad_(True), v0.clone().requires_grad_(True)
+    rs = s0.clone().requires_grad_(True)
+    scores = torch.einsum("bshd,bthd->bhst", rq, rk) * scale
+    causal_mask = torch.triu(torch.ones(seq, seq, dtype=torch.bool), diagonal=1)
+    scores = scores.masked_fill(causal_mask.view(1, 1, seq, seq), float("-inf"))
+    sink_col = rs.view(1, heads, 1, 1).expand(batch, heads, seq, 1)
+    full_probs = F.softmax(torch.cat((scores, sink_col), dim=-1), dim=-1)[..., :-1]
+    ref_out = torch.einsum("bhst,bthd->bshd", full_probs, rv)
+    ref_out.backward(cotangent)
+
+    # Mock FlashAttnFunc implementing exact sinkless forward + exact FlashAttention backward formula.
+    class _MockFlashFunc(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, q, k, v, softmax_scale, causal):
+            if q.ndim == 3:
+                q4, k4, v4 = q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0)
+            else:
+                q4, k4, v4 = q, k, v
+            sc = torch.einsum("bshd,bthd->bhst", q4, k4) * softmax_scale
+            if causal:
+                m = torch.triu(torch.ones(q4.shape[1], k4.shape[1], dtype=torch.bool), diagonal=1)
+                sc = sc.masked_fill(m.view(1, 1, q4.shape[1], k4.shape[1]), float("-inf"))
+            lse = torch.logsumexp(sc, dim=-1).float()
+            p = torch.exp(sc - lse.unsqueeze(-1))
+            out4 = torch.einsum("bhst,bthd->bshd", p, v4)
+            out = out4.squeeze(0) if q.ndim == 3 else out4
+            lse_ret = lse.squeeze(0) if q.ndim == 3 else lse
+            ctx.softmax_scale = softmax_scale
+            ctx.causal = causal
+            ctx.save_for_backward(q, k, v, out, lse_ret)
+            return out
+
+        @staticmethod
+        def backward(ctx, dout):
+            q, k, v, out, lse = ctx.saved_tensors
+            is_varlen = q.ndim == 3
+            q4, k4, v4 = (q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0)) if is_varlen else (q, k, v)
+            out4, dout4 = (out.unsqueeze(0), dout.unsqueeze(0)) if is_varlen else (out, dout)
+            lse3 = lse.unsqueeze(0) if is_varlen else lse
+            sc = torch.einsum("bshd,bthd->bhst", q4, k4) * ctx.softmax_scale
+            if ctx.causal:
+                m = torch.triu(torch.ones(q4.shape[1], k4.shape[1], dtype=torch.bool), diagonal=1)
+                sc = sc.masked_fill(m.view(1, 1, q4.shape[1], k4.shape[1]), float("-inf"))
+            p = torch.exp(sc - lse3.unsqueeze(-1))
+            dv4 = torch.einsum("bhst,bshd->bthd", p, dout4)
+            dp = torch.einsum("bshd,bthd->bhst", dout4, v4)
+            d_vec = (dout4 * out4).sum(dim=-1).transpose(1, 2).unsqueeze(-1)
+            da = p * (dp - d_vec)
+            dq4 = torch.einsum("bhst,bthd->bshd", da, k4) * ctx.softmax_scale
+            dk4 = torch.einsum("bhst,bshd->bthd", da, q4) * ctx.softmax_scale
+            if is_varlen:
+                return dq4.squeeze(0), dk4.squeeze(0), dv4.squeeze(0), None, None
+            return dq4, dk4, dv4, None, None
+
+    def _mock_entry(q, k, v, softmax_scale=None, causal=False):
+        scale_val = q.shape[-1] ** (-0.5) if softmax_scale is None else softmax_scale
+        return _MockFlashFunc.apply(q, k, v, scale_val, causal)
+
+    wrapped = _wrap_hopper_flash_entry(_mock_entry, _MockFlashFunc)
+    assert wrapped is not None and "s_aux" in inspect.signature(wrapped).parameters
+
+    q = (q0.squeeze(0) if layout == "varlen" else q0).clone().requires_grad_(True)
+    k = (k0.squeeze(0) if layout == "varlen" else k0).clone().requires_grad_(True)
+    v = (v0.squeeze(0) if layout == "varlen" else v0).clone().requires_grad_(True)
+    s = s0.clone().requires_grad_(True)
+    out = wrapped(q, k, v, softmax_scale=scale, causal=True, s_aux=s)
+    out.backward(cotangent.squeeze(0) if layout == "varlen" else cotangent)
+
+    out_4d = out.unsqueeze(0) if layout == "varlen" else out
+    torch.testing.assert_close(out_4d, ref_out, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(q.grad.unsqueeze(0) if layout == "varlen" else q.grad, rq.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(k.grad.unsqueeze(0) if layout == "varlen" else k.grad, rk.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(v.grad.unsqueeze(0) if layout == "varlen" else v.grad, rv.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(s.grad, rs.grad, rtol=1e-5, atol=1e-5)
+
+    # -inf LSE row guard: even if raw O contains NaN on an empty/masked row, O_sink = 0, lse_sink = s, ds finite.
+    nan_o = torch.full((1, 2, heads, dim), float("nan"))
+    neg_inf_lse = torch.full((1, heads, 2), float("-inf"), dtype=torch.float32)
+    o_sink, lse_sink = sink_rescale_fwd(nan_o, neg_inf_lse, s0)
+    assert torch.isfinite(o_sink).all() and torch.count_nonzero(o_sink) == 0
+    torch.testing.assert_close(lse_sink, s0.view(1, heads, 1).expand_as(lse_sink))
+    ds_empty = sink_rescale_grad_s(torch.ones_like(o_sink), o_sink, lse_sink, s0)
+    assert torch.isfinite(ds_empty).all() and torch.count_nonzero(ds_empty) == 0
+
+
+# ---------------------------------------------------------------------------
+# 5. Half-width RoPE (Q + K fused) fwd/bwd parity
+# ---------------------------------------------------------------------------
+
+
+def test_gptoss_half_width_rope_qk_matches_split_halves_autograd():
+    torch.manual_seed(43)
+    batch, seq, n_qh, n_kh, head_dim = 2, 16, 8, 2, 16
+    q0 = torch.randn(batch, seq, n_qh, head_dim)
+    k0 = torch.randn(batch, seq, n_kh, head_dim)
+    cos = torch.randn(batch, seq, 1, head_dim // 2)
+    sin = torch.randn(batch, seq, 1, head_dim // 2)
+    gq, gk = torch.randn_like(q0), torch.randn_like(k0)
+
+    q, k = q0.clone().requires_grad_(True), k0.clone().requires_grad_(True)
+    oq, ok = apply_gptoss_half_rope_qk(q, k, cos, sin)
+    (oq * gq).sum().add((ok * gk).sum()).backward()
+
+    rq, rk = q0.clone().requires_grad_(True), k0.clone().requires_grad_(True)
+    roq = GptOssUlyssesAttention._rotate_split_halves(rq, cos, sin)
+    rok = GptOssUlyssesAttention._rotate_split_halves(rk, cos, sin)
+    (roq * gq).sum().add((rok * gk).sum()).backward()
+
+    torch.testing.assert_close(oq, roq, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(ok, rok, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(q.grad, rq.grad, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(k.grad, rk.grad, rtol=1e-6, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 6. TP2 QKV single SumGradAcrossGroup coalescing equivalence
+# ---------------------------------------------------------------------------
+
+
+def test_tp2_gptoss_qkv_uses_single_sum_grad_across_group(monkeypatch):
+    torch.manual_seed(47)
+    cfg = _tiny_gptoss_config(num_hidden_layers=1)
+    model = GptOssForCausalLM(cfg)
+    attn = model.model.layers[0].self_attn
+    ref_attn = copy.deepcopy(attn)
+
+    calls: list[int] = []
+
+    class _CountingSumGrad(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, group):
+            calls.append(1)
+            return x
+
+        @staticmethod
+        def backward(ctx, grad):
+            return grad * 2.0, None
+
+    with fake_process_group_mesh(rank=0, world_size=2) as tp_mesh:
+        parallelize_attention._parallelize_or_raise(
+            attn, tp_mesh, parallelize_attention._attention_tp_plan(attn), "gptoss"
+        )
+        # Reference: standard per-projection SumGradAcrossGroup (3 calls).
+        for name, style in parallelize_attention._attention_tp_plan(ref_attn).items():
+            local_linears.shard_linear(getattr(ref_attn, name), style, tp_mesh, name=name, sum_input_grad=True)
+        # Match parallelize_attention's head-sharded sinks slice on both modules.
+        local_heads = cfg.num_attention_heads // 2
+        attn.sinks = nn.Parameter(attn.sinks.detach()[:local_heads].clone())
+        ref_attn.sinks = nn.Parameter(ref_attn.sinks.detach()[:local_heads].clone())
+
+        monkeypatch.setattr(local_linears, "SumGradAcrossGroup", _CountingSumGrad)
+        monkeypatch.setattr(
+            local_linears,
+            "SumAcrossGroup",
+            type(
+                "_NoopSum",
+                (torch.autograd.Function,),
+                {"forward": staticmethod(lambda ctx, x, g: x), "backward": staticmethod(lambda ctx, g: (g, None))},
+            ),
+        )
+
+        x0 = torch.randn(2, 6, cfg.hidden_size)
+        cos = torch.ones(2, 6, cfg.head_dim // 2)
+        sin = torch.zeros(2, 6, cfg.head_dim // 2)
+
+        x = x0.clone().requires_grad_(True)
+        calls.clear()
+        out, _ = attn(hidden_states=x, position_embeddings=(cos, sin), attention_mask=None)
+        out.sum().backward()
+        assert len(calls) == 1, f"Expected 1 coalesced SumGradAcrossGroup call, got {len(calls)}"
+
+        rx = x0.clone().requires_grad_(True)
+        calls.clear()
+        ref_out, _ = ref_attn(hidden_states=rx, position_embeddings=(cos, sin), attention_mask=None)
+        ref_out.sum().backward()
+        assert len(calls) == 3
+
+        torch.testing.assert_close(out, ref_out, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(x.grad, rx.grad, rtol=1e-5, atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# 7. Deferred single-group EP expert gradient division + AdamWBF16 bit-exactness
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(AdamWBF16 is None, reason="triton not installed on host")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+@pytest.mark.parametrize("with_clip_scale", [False, True], ids=["no_clip", "with_clip"])
+def test_adamw_bf16_deferred_grad_divisor_is_bit_exact(dtype, with_clip_scale):
+    torch.manual_seed(53)
+    divisor = 8.0
+    p_exp0 = torch.randn(32, dtype=dtype)
+    p_den0 = torch.randn(32, dtype=dtype)
+    g_exp0 = (torch.randn(32) * 3.0).to(dtype)
+    g_den0 = (torch.randn(32) * 3.0).to(dtype)
+    clip = torch.tensor(0.37, dtype=torch.float32) if with_clip_scale else None
+
+    # Deferred path: expert grad left un-divided, divisor folded into AdamWBF16.
+    p_exp = nn.Parameter(p_exp0.clone())
+    p_den = nn.Parameter(p_den0.clone())
+    p_exp.grad = g_exp0.clone()
+    p_den.grad = g_den0.clone()
+    opt = AdamWBF16([("expert", p_exp), ("dense", p_den)], lr=1e-2, use_triton=False)
+    opt.defer_grad_divisor([p_exp], divisor)
+    if clip is not None:
+        opt.defer_grad_scale(clip)
+    opt.step()
+
+    # Reference path: in-place grad.div_(divisor), then AdamWBF16 with optional clip scale.
+    rp_exp = nn.Parameter(p_exp0.clone())
+    rp_den = nn.Parameter(p_den0.clone())
+    rp_exp.grad = g_exp0.clone()
+    rp_den.grad = g_den0.clone()
+    rp_exp.grad.div_(divisor)
+    ref_opt = AdamWBF16([("expert", rp_exp), ("dense", rp_den)], lr=1e-2, use_triton=False)
+    if clip is not None:
+        ref_opt.defer_grad_scale(clip)
+    ref_opt.step()
+
+    assert torch.equal(p_exp.detach(), rp_exp.detach())
+    assert torch.equal(p_den.detach(), rp_den.detach())
+    assert torch.equal(opt.state[p_exp]["exp_avg"], ref_opt.state[rp_exp]["exp_avg"])
+    assert torch.equal(opt.state[p_exp]["exp_avg_sq"], ref_opt.state[rp_exp]["exp_avg_sq"])
+
+
+@pytest.mark.skipif(AdamWBF16 is None, reason="triton not installed on host")
+def test_grad_sync_and_clipping_defer_expert_divide_and_scale_norm():
+    class _Host(GradientSyncMixin, GradientClippingMixin):
+        def __init__(self, expert: nn.Parameter, dense: nn.Parameter, optimizer, callbacks=()):
+            self.model = nn.Module()
+            self.model.expert = expert
+            self.model.dense = dense
+            self.optimizer = optimizer
+            self.state = SimpleNamespace(global_step=3)
+            self._ep_config = SimpleNamespace(
+                sweep_reduces_across_replicas=False,
+                runs_post_backward_sweep=True,
+                expert_replica_group=None,
+                stage_world_size=8,
+                expert_tp_size=1,
+                dispatch_ep_group=None,
+                fp32_grad_reduce=False,
+                expert_lora=None,
+            )
+            self._device_mesh = None
+            self._fsdp_wrapped = False
+            self._pp_chain_group = None
+            self.callback_handler = SimpleNamespace(callbacks=list(callbacks))
+
+        def _top_level_model(self):
+            return self.model
+
+        def _get_sharded_expert_param_ids(self):
+            return {id(self.model.expert)}
+
+        def _get_ep_param_ids(self):
+            return {id(self.model.expert)}
+
+        def _tp_sharded_plain_param_ids(self):
+            return set()
+
+    torch.manual_seed(59)
+    exp_p = nn.Parameter(torch.randn(16, dtype=torch.bfloat16))
+    den_p = nn.Parameter(torch.randn(16, dtype=torch.bfloat16))
+    exp_g = (torch.randn(16) * 4.0).to(torch.bfloat16)
+    den_g = (torch.randn(16) * 2.0).to(torch.bfloat16)
+    exp_p.grad = exp_g.clone()
+    den_p.grad = den_g.clone()
+
+    opt = AdamWBF16([("expert", exp_p), ("dense", den_p)], lr=1e-2, use_triton=False)
+    host = _Host(exp_p, den_p, opt)
+    host._defer_expert_divide_active = True
+    host._run_deferred_grad_sweep()
+    host._defer_expert_divide_active = False
+
+    # Expert grad stayed un-divided in place, and divisor was handed to optimizer.
+    assert torch.equal(exp_p.grad, exp_g)
+    assert opt._grad_divisors == {id(exp_p): 8.0}
+
+    norm = host._compute_global_grad_norm([exp_p, den_p])
+    expected_norm = math.sqrt(float((exp_g.float() / 8.0).pow(2).sum().item() + den_g.float().pow(2).sum().item()))
+    torch.testing.assert_close(norm, torch.tensor(expected_norm), rtol=1e-5, atol=1e-5)
+
+    # External callback overriding on_pre_optimizer_step blocks deferral and divides in place.
+    class _ExternalRecorder(TrainerCallback):
+        def on_pre_optimizer_step(self, args, state, control, **kwargs):
+            return control
+
+    exp_p2 = nn.Parameter(torch.randn(16, dtype=torch.bfloat16))
+    den_p2 = nn.Parameter(torch.randn(16, dtype=torch.bfloat16))
+    exp_p2.grad = exp_g.clone()
+    den_p2.grad = den_g.clone()
+    opt2 = AdamWBF16([("expert", exp_p2), ("dense", den_p2)], lr=1e-2, use_triton=False)
+    host2 = _Host(exp_p2, den_p2, opt2, callbacks=[_ExternalRecorder()])
+    host2._defer_expert_divide_active = True
+    host2._run_deferred_grad_sweep()
+    host2._defer_expert_divide_active = False
+    assert opt2._grad_divisors == {}
+    assert torch.equal(exp_p2.grad, exp_g / 8.0)
+
+
+# ---------------------------------------------------------------------------
+# 8. Static Triton 3.6.0 / int64 stride safety checks on new kernel files
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "rel_path",
+    [
+        "halo/kernels/gptoss_moe_fused.py",
+        "halo/kernels/gptoss_sink_rescale.py",
+        "halo/kernels/gptoss_rope.py",
+    ],
+)
+def test_new_triton_kernels_obey_int64_indexing_and_explicit_predicates(rel_path):
+    source = (Path(REPO_ROOT) / rel_path).read_text(encoding="utf-8")
+    assert ".to(tl.int64)" in source, f"{rel_path} must use int64 row indexing"
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and any("jit" in ast.unparse(d) for d in node.decorator_list):
+            constexpr_names = {
+                arg.arg
+                for arg in node.args.args
+                if arg.annotation is not None and "constexpr" in ast.unparse(arg.annotation)
+            }
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.If) and isinstance(sub.test, ast.Name):
+                    assert sub.test.id in constexpr_names, (
+                        f"{rel_path}:{sub.lineno} uses bare runtime `if {sub.test.id}:` inside @triton.jit"
+                    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

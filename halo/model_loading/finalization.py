@@ -13,8 +13,15 @@ from halo.log import warn_once
 from halo.model_loading.buffer_repair import apply_buffer_repairs
 from halo.model_loading.external_tables import attach_external_tables
 from halo.model_loading.lazy_safetensors.conversion import dequantizes_loop_experts
+from halo.model_loading.liger.dispatch import LIGER_APPLIED_CONFIG_ATTR, LIGER_CP_FUSED_LOSS_ATTR
 from halo.models.attention.layout import has_gated_delta_net_layers
-from halo.models.introspection.config_access import text_config
+from halo.models.families.gpt_oss import apply_gpt_oss_patches
+from halo.models.introspection.config_access import (
+    get_config_field,
+    model_type_matches,
+    set_config_field_run_scoped,
+    text_config,
+)
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, embedding_module
 from halo.models.kernel_warmups import warm_registered_kernels
 from halo.models.moe.family_specs import MODELOPT_QUANT_METHOD
@@ -110,6 +117,22 @@ def drop_dequantized_quantization_config(model: nn.Module) -> None:
         del config.quantization_config
 
 
+def _enable_gpt_oss_fused_loss(model: nn.Module) -> None:
+    """Ensure ``GptOssForCausalLM`` keeps aux-loss-aware compacted FLCE after any upstream Liger delegation, and
+    enable ``LIGER_CP_FUSED_LOSS_ATTR`` under CP when ``lm_head`` is a plain replicated bias-free linear."""
+    config = getattr(model, "config", None)
+    if config is None or not model_type_matches(config, "gpt_oss"):
+        return
+    apply_gpt_oss_patches()
+    if get_config_field(config, LIGER_APPLIED_CONFIG_ATTR, None) is None:
+        return
+    if get_config_field(config, LIGER_CP_FUSED_LOSS_ATTR, None) is not False:
+        return
+    head = getattr(model, "lm_head", None)
+    if type(head) is nn.Linear and head.bias is None and getattr(head.weight, "device_mesh", None) is None:
+        set_config_field_run_scoped(config, LIGER_CP_FUSED_LOSS_ATTR, True)
+
+
 def finalize_loaded_model(
     model: nn.Module, weights_dir: str | None = None, checkpoint_name: Callable[[str], str] | None = None
 ) -> None:
@@ -122,6 +145,7 @@ def finalize_loaded_model(
     apply_buffer_repairs(model)
     drop_dequantized_quantization_config(model)
     _retie_shared_weights(model)
+    _enable_gpt_oss_fused_loss(model)
     _warn_on_idle_mtp_tail(model)
     apply_fla_launch_options()
     _warn_on_torch_gated_backward(model)

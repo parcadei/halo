@@ -39,6 +39,9 @@ class RankFlopsModel:
     full_active_params: float
 
 
+_PACKED_GMM_EXPERT_ROOTS = frozenset({"gate_up_proj_gmm", "gate_up_proj_gmm_bias"})
+
+
 def _is_expert_param(name: str) -> bool:
     """The only parameters the sparsity factor scales; shared experts and router/gate parameters are always active."""
     name_lower = name.lower()
@@ -46,7 +49,8 @@ def _is_expert_param(name: str) -> bool:
         return False
     if ".gate." in name_lower or ".router." in name_lower:
         return False
-    if name.rsplit(".", 1)[-1] in expert_weight_roots():
+    suffix = name.rsplit(".", 1)[-1]
+    if suffix in expert_weight_roots() or suffix in _PACKED_GMM_EXPERT_ROOTS:
         return True
     return "shared" not in name_lower and any(f".{attr}." in name for attr in experts_container_attrs())
 

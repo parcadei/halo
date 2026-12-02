@@ -11,6 +11,7 @@ from transformers.models.mistral4.modeling_mistral4 import get_llama_4_attn_scal
 from halo.distributed.context_parallel.gated_delta import Qwen3_5UlyssesGatedDelta as Qwen3_5UlyssesGatedDelta
 from halo.distributed.context_parallel.sequence_layer import UlyssesSequenceLayerBase
 from halo.distributed.context_parallel.ulysses_attention import MLAUlyssesAttention, UlyssesAttention
+from halo.kernels.gptoss_rope import apply_gptoss_half_rope_qk
 from halo.models.attention.gpt_oss_sinks import neutralized_sink_floor
 from halo.subclass_registry import build_class_claim_map
 
@@ -143,7 +144,10 @@ class GptOssUlyssesAttention(UlyssesAttention):
         sin: torch.Tensor,
         position_ids: torch.LongTensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """``cos``/``sin`` cover half the head dim."""
+        """``cos``/``sin`` cover half the head dim; fused Q+K Triton kernel on CUDA unless ``_rotate_split_halves``
+        was overridden."""
+        if type(self)._rotate_split_halves is GptOssUlyssesAttention._rotate_split_halves and q.is_cuda and k.is_cuda:
+            return apply_gptoss_half_rope_qk(q, k, cos, sin)
         return self._rotate_split_halves(q, cos, sin), self._rotate_split_halves(k, cos, sin)
 
     @staticmethod

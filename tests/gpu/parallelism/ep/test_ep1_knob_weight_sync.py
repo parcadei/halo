@@ -104,7 +104,10 @@ def gather_is_full(reshard, tokenizer, rank, local_rank, output_dir):
     wrapped(input_ids=ids, attention_mask=torch.ones_like(ids), labels=ids.clone()).loss.backward()
 
     layer = next(m for m in ep_layers(wrapped) if hasattr(m, "gather_expert_state_dict"))
-    raw = getattr(layer, "gate_proj_gmm" if hasattr(layer, "gate_proj_gmm") else "gate_up_proj").data
+    raw = getattr(
+        layer,
+        next(a for a in ("gate_up_proj_gmm", "gate_proj_gmm", "gate_up_proj") if hasattr(layer, a)),
+    ).data
     raw_sharded = isinstance(raw, DTensor) and raw.to_local().numel() < raw.numel()
 
     gathered = layer.gather_expert_state_dict(device="cpu")

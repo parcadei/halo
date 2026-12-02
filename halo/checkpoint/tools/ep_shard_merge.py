@@ -40,6 +40,7 @@ EP_EXPERT_SUFFIXES = tuple(sorted(expert_weight_roots(), key=lambda s: (-len(s),
 # Captures (prefix_with_container, param_suffix); the container (mlp, feed_forward, the block itself) stays verbatim so
 # transforms re-emit experts under it.
 EP_EXPERT_PATTERN = re.compile(r"^(.+)\.(" + "|".join(re.escape(s) for s in EP_EXPERT_SUFFIXES) + r")$")
+_PACKED_GMM_PATTERN = re.compile(r"^(.+)\.(gate_up_proj_gmm_bias|gate_up_proj_gmm)$")
 
 
 def group_expert_weights(merged_weights: dict) -> tuple[dict, dict]:
@@ -50,7 +51,7 @@ def group_expert_weights(merged_weights: dict) -> tuple[dict, dict]:
 
     shared = shared_expert_attrs()
     for key, value in merged_weights.items():
-        match = EP_EXPERT_PATTERN.match(key)
+        match = EP_EXPERT_PATTERN.match(key) or _PACKED_GMM_PATTERN.match(key)
         # A shared expert's raw parameters can share a routed suffix; they are never sharded.
         if match and match.group(1).rsplit(".", 1)[-1] not in shared:
             layer_prefix = match.group(1)
@@ -220,7 +221,19 @@ def _write_merged_tensors(
         logger.info(f"Post-processing {len(expert_groups)} MoE layers for {model_type}")
     total_tensors = len(non_expert)
     for prefix, params in sorted(expert_groups.items()):
-        merged_params = {suffix: shards.read(f"{prefix}.{suffix}") for suffix in params}
+        merged_params = {}
+        for suffix in params:
+            tensor = shards.read(f"{prefix}.{suffix}")
+            if suffix == "gate_up_proj_gmm":
+                gate_t, up_t = tensor.chunk(2, dim=-1)
+                merged_params["gate_proj_gmm"] = gate_t.contiguous()
+                merged_params["up_proj_gmm"] = up_t.contiguous()
+            elif suffix == "gate_up_proj_gmm_bias":
+                gate_b, up_b = tensor.chunk(2, dim=-1)
+                merged_params["gate_proj_gmm_bias"] = gate_b.contiguous()
+                merged_params["up_proj_gmm_bias"] = up_b.contiguous()
+            else:
+                merged_params[suffix] = tensor
         transformed = {
             f"{prefix}.{key}": tensor
             for key, tensor in to_hub_expert_tensors(spec.expert_layout, merged_params, device="cpu").items()

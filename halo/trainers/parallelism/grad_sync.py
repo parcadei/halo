@@ -8,6 +8,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
+from transformers import TrainerCallback
 
 from halo.distributed.fsdp import (
     complete_fsdp2_post_backward,
@@ -56,6 +57,52 @@ def claim_optimizer_step(trainer, marker_attr: str) -> bool:
         return False
     setattr(trainer, marker_attr, (state, state.global_step))
     return True
+
+
+def _is_power_of_two(n: int) -> bool:
+    return n > 0 and (n & (n - 1)) == 0
+
+
+def _has_external_pre_optimizer_step_callback(trainer) -> bool:
+    """True if a non-Halo callback overrides ``on_pre_optimizer_step`` and may inspect expert ``param.grad``."""
+    handler = getattr(trainer, "callback_handler", None)
+    if handler is None:
+        return False
+    for cb in getattr(handler, "callbacks", ()):
+        cls = type(cb)
+        if cls.on_pre_optimizer_step is not TrainerCallback.on_pre_optimizer_step and not cls.__module__.startswith(
+            "halo."
+        ):
+            return True
+    return False
+
+
+def _deferrable_expert_divide_optimizer(trainer, ep_cfg, expert_params: list[nn.Parameter], expert_divisor: int):
+    """Return the underlying optimizer (``AdamWBF16``) when single-group EP expert gradient division can be deferred
+    into the optimizer launch and global norm scaling, else ``None``."""
+    if not getattr(trainer, "_defer_expert_divide_active", False):
+        return None
+    if getattr(trainer, "_materializing_optimizer_state", False):
+        return None
+    if expert_divisor <= 1 or not _is_power_of_two(expert_divisor):
+        return None
+    if getattr(ep_cfg, "expert_lora", None) is not None:
+        return None
+    if not expert_params:
+        return None
+    optimizer = getattr(trainer, "optimizer", None)
+    optimizer = getattr(optimizer, "optimizer", optimizer)
+    if optimizer is None or not hasattr(optimizer, "defer_grad_divisor"):
+        return None
+    if _has_external_pre_optimizer_step_callback(trainer):
+        return None
+    for param in expert_params:
+        if getattr(param, "_backward_hooks", None) or getattr(param, "_post_accumulate_grad_hooks", None):
+            return None
+    owned = {id(p) for group in optimizer.param_groups for p in group["params"]}
+    if not all(id(p) in owned for p in expert_params):
+        return None
+    return optimizer
 
 
 class GradientSyncMixin:
@@ -126,7 +173,11 @@ class GradientSyncMixin:
             # Gated on whether the sweep ran this step, never on max_grad_norm: at max_grad_norm == 0
             # transformers still calls _get_grad_norm -> the clip, which already swept.
             if not same_optimizer_step(getattr(self, "_deferred_sweep_last_step", None), self.state):
-                self._run_deferred_grad_sweep()
+                self._defer_expert_divide_active = True
+                try:
+                    self._run_deferred_grad_sweep()
+                finally:
+                    self._defer_expert_divide_active = False
 
         register_grad_sync_step_hook(
             self, "_tp_grad_sync_hook_registered", lambda: self.parallelism_config.is_tp_mode, sync_tp_replicated
@@ -177,11 +228,18 @@ class GradientSyncMixin:
 
         if not ep_cfg.sweep_reduces_across_replicas:
             # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
-            # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
-            # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
-            # grads train with.
-            for grad in (param.grad for param in expert_params if param.grad is not None):
-                grad.div_(expert_divisor)
+            # tokens, so the experts take only the divide, with no collective. When stepping with AdamWBF16 under a
+            # power-of-two divisor, fold ``1 / expert_divisor`` into the clip norm and optimizer launch (exact in
+            # exponent for bf16/fp32) to avoid an extra full-expert HBM pass; otherwise divide in place.
+            present = [param for param in expert_params if param.grad is not None]
+            deferred_opt = _deferrable_expert_divide_optimizer(self, ep_cfg, present, expert_divisor)
+            if deferred_opt is not None:
+                deferred_opt.defer_grad_divisor(present, float(expert_divisor))
+                self._deferred_expert_grad_divisor = (self.state, self.state.global_step, float(expert_divisor))
+                return
+            self._deferred_expert_grad_divisor = None
+            for param in present:
+                param.grad.div_(expert_divisor)
             return
 
         if replica_group is not None:

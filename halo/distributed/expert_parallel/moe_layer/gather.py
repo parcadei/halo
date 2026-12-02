@@ -117,7 +117,16 @@ class EPGatherMixin:
             elif get_global_rank() != dst:
                 tensor = None
             if retain and failure is None and tensor is not None:
-                gathered[attr] = tensor
+                if attr == "gate_up_proj_gmm":
+                    gate_t, up_t = tensor.chunk(2, dim=-1)
+                    gathered["gate_proj_gmm"] = gate_t.contiguous()
+                    gathered["up_proj_gmm"] = up_t.contiguous()
+                elif attr == "gate_up_proj_gmm_bias":
+                    gate_b, up_b = tensor.chunk(2, dim=-1)
+                    gathered["gate_proj_gmm_bias"] = gate_b.contiguous()
+                    gathered["up_proj_gmm_bias"] = up_b.contiguous()
+                else:
+                    gathered[attr] = tensor
         if failure is not None:
             raise failure
         return gathered

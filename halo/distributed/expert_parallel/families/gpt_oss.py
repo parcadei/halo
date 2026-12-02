@@ -1,4 +1,4 @@
-"""EP layer for GptOss MoE (interleaved fused experts with bias)."""
+"""EP layer for GptOss MoE (interleaved fused experts with bias, fused 2-GEMM grouped layout and bias-fused kernels)."""
 
 from __future__ import annotations
 
@@ -6,9 +6,18 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from halo.distributed.expert_parallel.moe_layer.compute import _WARMUP_TOKENS
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
+from halo.kernels.gptoss_moe_fused import (
+    GptOssFusedGluBiasPacked,
+    GptOssFusedGluBiasSplit,
+    GptOssGatherPermute,
+    GptOssWeightedUnpermuteBias,
+    warm_gptoss_moe_kernels,
+)
 from halo.kernels.moe_permute import MoEExpertBiasGather
+from halo.kernels.moe_route_sort import sort_routing_by_expert
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.expert_layout import split_interleaved_gate_up
 from halo.models.moe.family_specs import GPT_OSS
@@ -22,14 +31,45 @@ class EPGptOssMoELayer(EPMoELayerBase):
 
     _ROUTER_ATTR = "router"
 
+    # GptOssDecoderLayer.forward adds mlp output linearly to the residual stream with no post-MLP norm,
+    # so the recompute combine output's values are never read in backward and need not be cached across layers.
+    _pure_add_combine_recompute: bool = True
+
+    _BASE_EXPERT_ATTRS = (
+        "gate_up_proj_gmm",
+        "gate_up_proj_gmm_bias",
+        "gate_up_proj",
+        "gate_up_proj_bias",
+        "gate_proj_gmm",
+        "up_proj_gmm",
+        "gate_proj_gmm_bias",
+        "up_proj_gmm_bias",
+        "gate_proj",
+        "up_proj",
+        "gate_proj_bias",
+        "up_proj_bias",
+        "down_proj",
+        "down_proj_bias",
+    )
+
+    @property
+    def _accepts_wire_padded_tokens(self) -> bool:
+        return self._use_grouped_mm
+
+    def _base_expert_named_params(self) -> list:
+        return [(name, getattr(self, name)) for name in self._BASE_EXPERT_ATTRS if hasattr(self, name)]
+
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
         """GptOss latches its own interleaved clamped-SwiGLU combine instead of an activation. ``alpha`` and ``limit``
         are attributes, since a substituted default corrupts every expert's clamp."""
+        self._gptoss_alpha = float(experts.alpha)
+        self._gptoss_limit = float(experts.limit)
         self._gptoss_glu = GluCombine.gptoss(experts.alpha, experts.limit)
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False):
-        """``gate_up_proj`` is interleaved ``[g0,u0,g1,u1,...]``. Grouped GEMM and ETP store it de-interleaved, because
-        stride-2 slicing on grouped_mm outputs gives NaN backward gradients. Expert biases are optional."""
+        """``gate_up_proj`` is interleaved ``[g0,u0,g1,u1,...]``. Grouped GEMM stores it de-interleaved as contiguous
+        ``[gate | up]`` in ``gate_up_proj_gmm`` (2 GEMMs instead of 3); ETP and expert-LoRA keep separate halves.
+        Expert biases are optional."""
         self._require_fused_experts(experts)
         start, end = self._local_expert_range(weights_already_sharded)
 
@@ -38,7 +78,13 @@ class EPGptOssMoELayer(EPMoELayerBase):
             return
 
         local_gate_up = experts.gate_up_proj.data[start:end]
-        if self._use_grouped_mm:
+        if self._use_grouped_mm and self.ep_config.expert_lora is None:
+            gate, up = split_interleaved_gate_up(local_gate_up)
+            self.gate_up_proj_gmm = nn.Parameter(torch.cat((gate, up), dim=-1).contiguous())
+            if getattr(experts, "gate_up_proj_bias", None) is not None:
+                gate_bias, up_bias = split_interleaved_gate_up(experts.gate_up_proj_bias.data[start:end])
+                self.gate_up_proj_gmm_bias = nn.Parameter(torch.cat((gate_bias, up_bias), dim=-1).contiguous())
+        elif self._use_grouped_mm:
             gate, up = split_interleaved_gate_up(local_gate_up)
             self.gate_proj_gmm = nn.Parameter(gate.contiguous())
             self.up_proj_gmm = nn.Parameter(up.contiguous())
@@ -124,6 +170,10 @@ class EPGptOssMoELayer(EPMoELayerBase):
             gated = self._gptoss_glu(
                 self._proj_with_bias(idx, x, "gate_proj"), self._proj_with_bias(idx, x, "up_proj")
             )
+        elif hasattr(self, "gate_up_proj_gmm"):
+            gu = self._proj_with_bias(idx, x, "gate_up_proj_gmm")
+            gate, up = gu.chunk(2, dim=-1)
+            gated = self._gptoss_glu(gate, up)
         else:
             gated = self._gptoss_glu(*split_interleaved_gate_up(self._proj_with_bias(idx, x, "gate_up_proj")))
         return self._proj_with_bias(idx, gated, "down_proj")
@@ -136,6 +186,76 @@ class EPGptOssMoELayer(EPMoELayerBase):
     def _deinterleaved_gate_up_attrs(self) -> tuple[str, str]:
         return ("gate_proj_gmm", "up_proj_gmm") if hasattr(self, "gate_proj_gmm") else ("gate_proj", "up_proj")
 
+    def _warm_expert_kernels(self, device: torch.device, dtype: torch.dtype, hidden: int, top_k: int) -> None:
+        already_warmed = self._expert_kernels_warmed
+        super()._warm_expert_kernels(device, dtype, hidden, top_k)
+        if already_warmed or not self._use_grouped_mm:
+            return
+        wire_hidden = self.dispatcher.wire_hidden if self.dispatcher.needs_wire_pad else hidden
+        packed = hasattr(self, "gate_up_proj_gmm")
+        bias_param = (
+            getattr(self, "gate_up_proj_gmm_bias", None)
+            if packed
+            else getattr(self, f"{self._deinterleaved_gate_up_attrs()[0]}_bias", None)
+        )
+        down_bias = getattr(self, "down_proj_bias", None)
+        bias_dtype = (
+            bias_param.dtype if bias_param is not None else (down_bias.dtype if down_bias is not None else dtype)
+        )
+        with (
+            torch.inference_mode(False),
+            torch.enable_grad(),
+            torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
+        ):
+            warm_gptoss_moe_kernels(
+                _WARMUP_TOKENS,
+                self.experts_per_rank,
+                hidden,
+                wire_hidden,
+                self._expert_intermediate_width(),
+                top_k,
+                packed=packed,
+                has_gate_up_bias=bias_param is not None,
+                has_down_bias=down_bias is not None,
+                alpha=self._gptoss_alpha,
+                limit=self._gptoss_limit,
+                device=device,
+                dtype=dtype,
+                bias_dtype=bias_dtype,
+            )
+
+    def _compute_experts_grouped(
+        self,
+        tokens: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        output_dtype: torch.dtype,
+        *,
+        recv_counts: tuple[int, ...] | None,
+    ) -> torch.Tensor:
+        """Sort (reading wire-padded tokens in place) -> 2-GEMM bias-fused FFN -> bias-fused weighted unpermute
+        writing zero-tail wire-padded output directly."""
+        counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+        sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
+            experts, weights, self.experts_per_rank, counts
+        )
+        wire_hidden = tokens.shape[-1]
+        sorted_tokens = GptOssGatherPermute.apply(tokens, sorted_token_idx, inv_map, self.hidden_dim)
+
+        with torch.amp.autocast("cuda", dtype=output_dtype):
+            down_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
+
+        return GptOssWeightedUnpermuteBias.apply(
+            down_out.to(output_dtype),
+            getattr(self, "down_proj_bias", None),
+            sorted_weights.to(output_dtype),
+            sorted_token_idx,
+            sorted_expert_ids,
+            offs,
+            inv_map,
+            wire_hidden,
+        )
+
     def _grouped_expert_ffn(
         self,
         sorted_tokens: torch.Tensor,
@@ -143,20 +263,39 @@ class EPGptOssMoELayer(EPMoELayerBase):
         sorted_expert_ids: torch.Tensor,
         output_dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Three grouped GEMM calls (gate, up, down) with de-interleaved weights, each plus its expert bias."""
-        gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
-        gate = self._grouped_proj_with_bias(sorted_tokens, gate_attr, offs, output_dtype, sorted_expert_ids)
-        up = self._grouped_proj_with_bias(sorted_tokens, up_attr, offs, output_dtype, sorted_expert_ids)
-        gated = self._gptoss_glu(gate, up)
-        return self._grouped_proj_with_bias(gated.to(output_dtype), "down_proj", offs, output_dtype, sorted_expert_ids)
+        """Two grouped GEMMs (``gate_up_proj_gmm``, ``down_proj``) with bias-fused clamped SwiGLU; falls back to
+        three GEMMs for ETP / expert-LoRA while still fusing gate/up bias + GLU. ``down_proj_bias`` is fused into
+        :class:`GptOssWeightedUnpermuteBias`."""
+        if hasattr(self, "gate_up_proj_gmm"):
+            gate_up = self._expert_proj(sorted_tokens, "gate_up_proj_gmm", offs, output_dtype)
+            bias = getattr(self, "gate_up_proj_gmm_bias", None)
+            if fused_glu_enabled():
+                gated = GptOssFusedGluBiasPacked.apply(
+                    gate_up, bias, sorted_expert_ids, offs, self._gptoss_alpha, self._gptoss_limit
+                )
+            else:
+                if bias is not None:
+                    gate_up = gate_up + MoEExpertBiasGather.apply(bias, sorted_expert_ids)
+                gate, up = gate_up.chunk(2, dim=-1)
+                gated = self._gptoss_glu(gate, up)
+            return self._expert_proj(gated.to(output_dtype), "down_proj", offs, output_dtype)
 
-    def _grouped_proj_with_bias(
-        self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype, eids: torch.Tensor
-    ) -> torch.Tensor:
-        out = self._expert_proj(x, weight_attr, offs, out_dtype)
-        bias = getattr(self, f"{weight_attr}_bias", None)
-        # MoEExpertBiasGather's backward is an atomic-free GEMM: index_add's value, no bf16 atomic.
-        return out if bias is None else out + MoEExpertBiasGather.apply(bias, eids)
+        gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
+        gate = self._expert_proj(sorted_tokens, gate_attr, offs, output_dtype)
+        up = self._expert_proj(sorted_tokens, up_attr, offs, output_dtype)
+        gate_bias = getattr(self, f"{gate_attr}_bias", None)
+        up_bias = getattr(self, f"{up_attr}_bias", None)
+        if fused_glu_enabled():
+            gated = GptOssFusedGluBiasSplit.apply(
+                gate, up, gate_bias, up_bias, sorted_expert_ids, offs, self._gptoss_alpha, self._gptoss_limit
+            )
+        else:
+            if gate_bias is not None:
+                gate = gate + MoEExpertBiasGather.apply(gate_bias, sorted_expert_ids)
+            if up_bias is not None:
+                up = up + MoEExpertBiasGather.apply(up_bias, sorted_expert_ids)
+            gated = self._gptoss_glu(gate, up)
+        return self._expert_proj(gated.to(output_dtype), "down_proj", offs, output_dtype)
 
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
         """Every path runs the same Triton kernel and differs only in how the halves reach it: grouped-GEMM and ETP

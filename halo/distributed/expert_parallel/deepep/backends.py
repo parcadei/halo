@@ -236,12 +236,20 @@ class DeepEPBackend(ABC):
     def buffer(self):
         return self._arena.buffer if self._arena is not None else None
 
+    @property
+    def wire_hidden(self) -> int:
+        return self._d.hidden_dim
+
+    @property
+    def needs_wire_pad(self) -> bool:
+        return False
+
     @abstractmethod
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         """COLLECTIVE over the EP group. Build or grow the buffer to serve ``num_tokens`` per rank."""
 
     @abstractmethod
-    def dispatch_forward(self, x, topk_idx, topk_weights):
+    def dispatch_forward(self, x, topk_idx, topk_weights, *, keep_wire_width: bool = False):
         """Dispatch → ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts)``; ``recv_counts`` is the
         host-side (token, expert) slots per local expert, exact at DeepEP's default ``expert_alignment`` of 1."""
 
@@ -254,7 +262,7 @@ class DeepEPBackend(ABC):
         """Combine → ``combined_x``."""
 
     @abstractmethod
-    def combine_backward(self, grad_combined_x, handle):
+    def combine_backward(self, grad_combined_x, handle, *, keep_wire_width: bool = False):
         """A combine's backward, a dispatch reusing the routing layout ``handle`` carries → ``grad_x``."""
 
     def destroy(self, *, free_buffer: bool) -> None:
@@ -275,6 +283,14 @@ class _ElasticBackend(DeepEPBackend):
         self._resolved_num_sms = 0
         self._padded_hidden = padded_wire_hidden(dispatcher.hidden_dim)
         self._needs_pad = self._padded_hidden != dispatcher.hidden_dim
+
+    @property
+    def wire_hidden(self) -> int:
+        return self._padded_hidden
+
+    @property
+    def needs_wire_pad(self) -> bool:
+        return self._needs_pad
 
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         d = self._d
@@ -357,7 +373,7 @@ class _ElasticBackend(DeepEPBackend):
             f"{det_info}"
         )
 
-    def dispatch_forward(self, x, topk_idx, topk_weights):
+    def dispatch_forward(self, x, topk_idx, topk_weights, *, keep_wire_width: bool = False):
         recv_x, recv_topk_idx, recv_topk_weights, handle, _ = self.buffer.dispatch(
             self._pad(x),
             topk_idx=topk_idx,
@@ -368,7 +384,13 @@ class _ElasticBackend(DeepEPBackend):
             num_qps=DEEPEP_NUM_QPS,
         )
         recv_counts = tuple(handle.num_recv_tokens_per_expert_list)
-        return self._slice(recv_x), recv_topk_idx, recv_topk_weights, handle, recv_counts
+        return (
+            (recv_x if keep_wire_width else self._slice(recv_x)),
+            recv_topk_idx,
+            recv_topk_weights,
+            handle,
+            recv_counts,
+        )
 
     # ``num_qps`` is passed on the combines too: a combine inherits only ``num_sms`` from the handle and
     # recomputes the QP count, so without it the knob would cover only the dispatch half.
@@ -385,16 +407,16 @@ class _ElasticBackend(DeepEPBackend):
         )
         return self._slice(combined_x)
 
-    def combine_backward(self, grad_combined_x, handle):
+    def combine_backward(self, grad_combined_x, handle, *, keep_wire_width: bool = False):
         # num_sms must be explicit here: a handle-reuse dispatch resolves it too late, so 0 raises NoneType % int.
         grad_x, _, _, _, _ = self.buffer.dispatch(
             self._pad(grad_combined_x), handle=handle, num_sms=self._resolved_num_sms, num_qps=DEEPEP_NUM_QPS
         )
-        return self._slice(grad_x)
+        return grad_x if keep_wire_width else self._slice(grad_x)
 
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
-        """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
-        if not self._needs_pad:
+        """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two); skip when already padded."""
+        if not self._needs_pad or t.shape[-1] == self._padded_hidden:
             return t
         hidden = self._d.hidden_dim
         out = t.new_empty((*t.shape[:-1], self._padded_hidden))
@@ -469,7 +491,7 @@ class _LegacyBackend(DeepEPBackend):
                 f"(token-count-independent buffer)"
             )
 
-    def dispatch_forward(self, x, topk_idx, topk_weights):
+    def dispatch_forward(self, x, topk_idx, topk_weights, *, keep_wire_width: bool = False):
         n_per_rank, n_per_rdma, n_per_expert, is_in_rank, _ = self.buffer.get_dispatch_layout(
             topk_idx, self._d.num_experts
         )
@@ -492,7 +514,7 @@ class _LegacyBackend(DeepEPBackend):
         combined_x, _, _ = self.buffer.combine(x, handle=handle, topk_weights=topk_weights)
         return combined_x
 
-    def combine_backward(self, grad_combined_x, handle):
+    def combine_backward(self, grad_combined_x, handle, *, keep_wire_width: bool = False):
         grad_x, _, _, _, _, _ = self.buffer.dispatch(grad_combined_x, handle=handle)
         return grad_x
 

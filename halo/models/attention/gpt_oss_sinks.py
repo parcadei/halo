@@ -6,12 +6,18 @@ from __future__ import annotations
 import contextlib
 import enum
 import functools
+import importlib
+import inspect
 import logging
+import sys
 
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM, PreTrainedModel
+from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.models.gpt_oss.modeling_gpt_oss import GptOssPreTrainedModel
 
+from halo.hardware import is_hopper_gpu
+from halo.kernels.gptoss_sink_rescale import sink_rescale_fwd, sink_rescale_grad_s
 from halo.models.attention.fa4_entry_points import install_fa4_entry_point_wrapper
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.model_classes import mapped_model_class
@@ -39,6 +45,16 @@ NEUTRALIZED_TEACHER_SINKS_COST = (
 )
 
 _FA4_RESCALE_ATTR = "_halo_trainable_sink_rescale"
+_HOPPER_RESCALE_ATTR = "_halo_hopper_sink_rescale"
+_HOPPER_FLASH_MODULES = {
+    "flash_attention_3": ("flash_attn_interface", "flash_attn_3"),
+    "flash_attention_2": ("flash_attn",),
+}
+_HOPPER_ENTRY_POINTS = (
+    ("flash_attn_varlen_func", "FlashAttnVarlenFunc", "_flash_varlen_fn"),
+    ("flash_attn_func", "FlashAttnFunc", "_flash_fn"),
+)
+_NATIVE_SINK_PARAMS = ("s_aux", "learnable_sink")
 
 # A fraction of the dtype's minimum, as a bf16 dtype-min sink loaded at fp32 sits just above fp32's own minimum.
 _NEUTRALIZED_SINK_FRACTION = 0.99
@@ -210,6 +226,252 @@ def install_fa4_trainable_sink_rescale() -> bool:
     )
 
 
+class _SavedTensorProxyCtx:
+    """Lightweight context proxy letting ``FlashAttnFunc.forward`` populate its version-specific attributes and saved
+    tensors so ``_SinkRescaledFlashFunction`` can swap ``(out, lse)`` for ``(out_sink, lse_sink)`` in place."""
+
+    def __init__(self, real_ctx=None):
+        self._real_ctx = real_ctx
+        self._saved: list[torch.Tensor | None] = []
+        self.saved_tensors: tuple[torch.Tensor | None, ...] = ()
+        self.needs_input_grad: tuple[bool, ...] = ()
+
+    def save_for_backward(self, *tensors):
+        self._saved = list(tensors)
+
+    def set_materialize_grads(self, value: bool):
+        if self._real_ctx is not None:
+            self._real_ctx.set_materialize_grads(value)
+
+    def mark_non_differentiable(self, *args):
+        if self._real_ctx is not None:
+            self._real_ctx.mark_non_differentiable(*args)
+
+    def mark_dirty(self, *args):
+        if self._real_ctx is not None:
+            self._real_ctx.mark_dirty(*args)
+
+
+def _validate_flash_saved_tensors(saved: list, q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    if len(saved) < 5:
+        raise RuntimeError(f"Expected >=5 saved tensors from flash forward, got {len(saved)}")
+    out_saved, lse_saved = saved[3], saved[4]
+    if (
+        not isinstance(out_saved, torch.Tensor)
+        or not isinstance(lse_saved, torch.Tensor)
+        or out_saved.ndim != q.ndim
+        or out_saved.shape[:-1] != q.shape[:-1]
+        or lse_saved.dtype != torch.float32
+        or lse_saved.ndim != q.ndim - 1
+    ):
+        raise RuntimeError(
+            f"Unexpected flash saved tensor layout for sink rescale: "
+            f"out={getattr(out_saved, 'shape', None)}, lse={getattr(lse_saved, 'shape', None)}/{getattr(lse_saved, 'dtype', None)}"
+        )
+    return out_saved, lse_saved
+
+
+class _SinkRescaledFlashFunction(torch.autograd.Function):
+    """Single-pass sink-rescaled FlashAttention-3/2: runs sinkless forward, applies fused ``(O_sink, lse_sink)``, and
+    passes ``(dO_sink, Q, K, V, O_sink, lse_sink)`` straight into the sinkless backward plus exact ``ds``."""
+
+    @staticmethod
+    def forward(ctx, orig_func_cls, sink: torch.Tensor, *orig_args):
+        proxy = _SavedTensorProxyCtx(ctx)
+        orig_out = orig_func_cls.forward(proxy, *orig_args)
+        q = orig_args[0]
+        out_saved, lse_saved = _validate_flash_saved_tensors(proxy._saved, q)
+        out_sink, lse_sink = sink_rescale_fwd(out_saved, lse_saved, sink)
+        proxy._saved[3] = out_sink
+        proxy._saved[4] = lse_sink
+        ctx.save_for_backward(*proxy._saved, sink)
+        proxy._saved = []
+        ctx._proxy = proxy
+        ctx._orig_func_cls = orig_func_cls
+        head_dim = q.shape[-1]
+        out_ret = out_sink[..., :head_dim] if out_sink.shape[-1] != head_dim else out_sink
+        if isinstance(orig_out, tuple):
+            return (out_ret, lse_sink, *orig_out[2:])
+        return out_ret
+
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+        saved = ctx.saved_tensors
+        orig_saved, sink = saved[:-1], saved[-1]
+        out_sink, lse_sink = orig_saved[3], orig_saved[4]
+        dout_sink = grad_outputs[0]
+
+        ds = None
+        if ctx.needs_input_grad[1]:
+            if out_sink.shape[-1] > dout_sink.shape[-1]:
+                dout_for_ds = torch.nn.functional.pad(dout_sink, (0, out_sink.shape[-1] - dout_sink.shape[-1]))
+            else:
+                dout_for_ds = dout_sink
+            ds = sink_rescale_grad_s(dout_for_ds, out_sink, lse_sink, sink)
+
+        ctx._proxy.saved_tensors = orig_saved
+        ctx._proxy.needs_input_grad = ctx.needs_input_grad[2:]
+        try:
+            orig_grads = ctx._orig_func_cls.backward(ctx._proxy, *grad_outputs)
+        finally:
+            ctx._proxy.saved_tensors = ()
+        return (None, ds, *orig_grads)
+
+
+def _build_forward_arg_mapper(original_fn, orig_func_cls):
+    """Verify ``orig_func_cls.forward`` parameters can be derived from ``original_fn``'s signature; return a mapper
+    from ``(args, kwargs)`` to positional ``orig_func_cls.forward`` args, or ``None`` if incompatible."""
+    if not (isinstance(orig_func_cls, type) and issubclass(orig_func_cls, torch.autograd.Function)):
+        return None
+    try:
+        fn_sig = inspect.signature(original_fn)
+        fwd_sig = inspect.signature(orig_func_cls.forward)
+    except (TypeError, ValueError):
+        return None
+
+    fn_params = fn_sig.parameters
+    fwd_params = list(fwd_sig.parameters.values())[1:]  # skip ctx
+    if not fwd_params or any(
+        p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in fwd_params
+    ):
+        return None
+
+    plan: list[tuple[str, object]] = []
+    for p in fwd_params:
+        name = p.name
+        if name == "softmax_scale" and name in fn_params:
+            plan.append(("softmax_scale", None))
+        elif name in fn_params:
+            plan.append(("direct", name))
+        elif name == "window_size_left" and "window_size" in fn_params:
+            plan.append(("window_left", None))
+        elif name == "window_size_right" and "window_size" in fn_params:
+            plan.append(("window_right", None))
+        elif name == "return_softmax" and "return_attn_probs" in fn_params:
+            plan.append(("return_softmax", None))
+        elif name == "is_grad_enabled":
+            plan.append(("is_grad_enabled", None))
+        elif p.default is not inspect.Parameter.empty:
+            plan.append(("default", p.default))
+        else:
+            return None
+
+    def map_args(args: tuple, kwargs: dict) -> tuple:
+        bound = fn_sig.bind(*args, **kwargs)
+        bound.apply_defaults()
+        values = bound.arguments
+        q = values["q"]
+        out: list[object] = []
+        for kind, spec in plan:
+            if kind == "direct":
+                out.append(values[spec])
+            elif kind == "softmax_scale":
+                scale = values["softmax_scale"]
+                out.append(q.shape[-1] ** (-0.5) if scale is None else scale)
+            elif kind == "window_left":
+                out.append(values["window_size"][0])
+            elif kind == "window_right":
+                out.append(values["window_size"][1])
+            elif kind == "return_softmax":
+                out.append(values["return_attn_probs"])
+            elif kind == "is_grad_enabled":
+                out.append(torch.is_grad_enabled())
+            else:
+                out.append(spec)
+        return tuple(out)
+
+    return map_args
+
+
+def _wrap_hopper_flash_entry(original_fn, orig_func_cls):
+    """Wrap one FA3/FA2 entry point to expose ``s_aux=None`` and apply single-pass sink rescaling when live."""
+    arg_mapper = _build_forward_arg_mapper(original_fn, orig_func_cls)
+    if arg_mapper is None:
+        return None
+    orig_sig = inspect.signature(original_fn)
+    params = list(orig_sig.parameters.values())
+    s_aux_param = inspect.Parameter("s_aux", inspect.Parameter.KEYWORD_ONLY, default=None)
+    if params and params[-1].kind is inspect.Parameter.VAR_KEYWORD:
+        new_params = [*params[:-1], s_aux_param, params[-1]]
+    else:
+        new_params = [*params, s_aux_param]
+
+    @functools.wraps(original_fn)
+    def wrapped(*args, s_aux=None, **kwargs):
+        if s_aux is None:
+            return original_fn(*args, **kwargs)
+        orig_args = arg_mapper(args, kwargs)
+        if not torch.is_grad_enabled():
+            proxy = _SavedTensorProxyCtx(None)
+            orig_out = orig_func_cls.forward(proxy, *orig_args)
+            q = orig_args[0]
+            out_saved, lse_saved = _validate_flash_saved_tensors(proxy._saved, q)
+            out_sink, lse_sink = sink_rescale_fwd(out_saved, lse_saved, s_aux)
+            head_dim = q.shape[-1]
+            out_ret = out_sink[..., :head_dim] if out_sink.shape[-1] != head_dim else out_sink
+            return (out_ret, lse_sink, *orig_out[2:]) if isinstance(orig_out, tuple) else out_ret
+        return _SinkRescaledFlashFunction.apply(orig_func_cls, s_aux, *orig_args)
+
+    wrapped.__signature__ = orig_sig.replace(parameters=new_params)
+    setattr(wrapped, _HOPPER_RESCALE_ATTR, True)
+    return wrapped
+
+
+def install_hopper_flash_sink_rescale(attn_impl: str) -> bool:
+    """Install single-pass sink rescaling on Hopper FA3/FA2 entry points so live sinks run on FlashAttention instead
+    of falling back to uncompiled ``flex_attention``. Returns ``False`` if the build lacks verifiable signatures."""
+    module_names = _HOPPER_FLASH_MODULES.get(attn_impl)
+    if not module_names:
+        return False
+    target_mod = None
+    for module_name in module_names:
+        try:
+            candidate = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        if getattr(candidate, "flash_attn_varlen_func", None) is not None:
+            target_mod = candidate
+            break
+    if target_mod is None:
+        return False
+
+    varlen_fn = getattr(target_mod, "flash_attn_varlen_func", None)
+    if getattr(varlen_fn, _HOPPER_RESCALE_ATTR, False):
+        return True
+    try:
+        if any(name in inspect.signature(varlen_fn).parameters for name in _NATIVE_SINK_PARAMS):
+            return True
+    except (TypeError, ValueError):
+        return False
+
+    staged: list[tuple[str, str, object, object, object]] = []
+    for fn_name, cls_name, cached_attr in _HOPPER_ENTRY_POINTS:
+        original_fn = getattr(target_mod, fn_name, None)
+        if original_fn is None:
+            return False
+        defining_mod = sys.modules.get(getattr(original_fn, "__module__", ""), target_mod)
+        orig_func_cls = getattr(target_mod, cls_name, None) or getattr(defining_mod, cls_name, None)
+        wrapped = _wrap_hopper_flash_entry(original_fn, orig_func_cls)
+        if wrapped is None:
+            return False
+        staged.append((fn_name, cached_attr, defining_mod, original_fn, wrapped))
+
+    updated_varlen_cache = False
+    for fn_name, cached_attr, defining_mod, original_fn, wrapped in staged:
+        setattr(target_mod, fn_name, wrapped)
+        if defining_mod is not target_mod and getattr(defining_mod, fn_name, None) is original_fn:
+            setattr(defining_mod, fn_name, wrapped)
+        if getattr(flash_utils, cached_attr, None) is original_fn:
+            setattr(flash_utils, cached_attr, wrapped)
+            if cached_attr == "_flash_varlen_fn":
+                updated_varlen_cache = True
+    if updated_varlen_cache and flash_utils._flash_varlen_fn is not None:
+        flash_utils._process_flash_kwargs_fn = flash_utils._lazy_define_process_function(flash_utils._flash_varlen_fn)
+    if is_global_main_process():
+        logger.info(f"Installed single-pass sink rescale on {attn_impl} entry points")
+    return True
+
+
 def reject_trainable_sinks_without_sinks(model_config: AutoConfig, policy: SinksPolicy) -> None:
     if policy is SinksPolicy.TRAINABLE and not uses_gpt_oss_sinks(model_config):
         raise ValueError(
@@ -253,6 +515,8 @@ def apply_sinks_policy(
             "train_sinks: true under flash_attention_4 needs the sink-gradient rescale, but "
             "flash_attn.cute is not importable — the fused kernel alone would train nothing into the sinks."
         )
+    if policy.live and is_hopper_gpu() and attn_implementation in _HOPPER_FLASH_MODULES:
+        install_hopper_flash_sink_rescale(attn_implementation)
     if touched == 0:
         # Stamping an unapplied policy would silence the RL sink gate and record a false provenance.
         raise RuntimeError(

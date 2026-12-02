@@ -97,7 +97,11 @@ class GradientClippingMixin:
 
         def sync(params: list) -> None:
             # Before the norm, so the clip runs on fully-synced grads and matches on every rank.
-            self._run_deferred_grad_sweep()
+            self._defer_expert_divide_active = True
+            try:
+                self._run_deferred_grad_sweep()
+            finally:
+                self._defer_expert_divide_active = False
             # EP+TP: TP-average replicated grads first, else norms / the shared expert drift across the TP axis.
             if self.parallelism_config.is_tp_mode:
                 self._sync_tp_replicated_grads(self._non_expert_params(params))
@@ -191,6 +195,16 @@ class GradientClippingMixin:
         ep_cfg = self._ep_config
         if ep_cfg is not None:
             expert_norm_sq = norm_sq["expert"]
+            deferred_div = getattr(self, "_deferred_expert_grad_divisor", None)
+            state = getattr(self, "state", None)
+            if (
+                deferred_div is not None
+                and state is not None
+                and deferred_div[0] is state
+                and deferred_div[1] == state.global_step
+            ):
+                inv_divisor = 1.0 / deferred_div[2]
+                expert_norm_sq = expert_norm_sq * (inv_divisor * inv_divisor)
             if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
             if ep_cfg.dispatch_ep_group is not None:

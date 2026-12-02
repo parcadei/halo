@@ -12,6 +12,7 @@ from torch.distributed.device_mesh import DeviceMesh
 
 from halo.distributed.grad_reduce import SumGradAcrossGroup
 from halo.distributed.mesh import tp_submesh
+from halo.distributed.tensor_parallel import local_linears
 from halo.distributed.tensor_parallel.local_linears import shard_linear
 from halo.distributed.tensor_parallel.plain_params import register_hand_sliced, register_per_head_norm_params
 from halo.models.introspection.config_access import get_config_field
@@ -61,10 +62,42 @@ def _is_mla_attention(attn: nn.Module) -> bool:
     return getattr(attn, "q_b_proj", None) is not None or getattr(attn, "kv_b_proj", None) is not None
 
 
+_QKV_PROJECTIONS = ("q_proj", "k_proj", "v_proj")
+
+
+def _register_shared_qkv_input_grad_sum(attn: nn.Module, tp_mesh: DeviceMesh) -> None:
+    """Apply ``SumGradAcrossGroup`` once to ``hidden_states`` before ``q/k/v`` projections so their local input
+    gradients sum before a single TP all-reduce instead of three separate collectives per attention layer."""
+    group = tp_mesh.get_group()
+
+    def _sum_qkv_input_grad(_module, args, kwargs):
+        if args:
+            return (local_linears.SumGradAcrossGroup.apply(args[0], group), *args[1:]), kwargs
+        if "hidden_states" in kwargs and kwargs["hidden_states"] is not None:
+            return args, {
+                **kwargs,
+                "hidden_states": local_linears.SumGradAcrossGroup.apply(kwargs["hidden_states"], group),
+            }
+        return args, kwargs
+
+    attn.register_forward_pre_hook(_sum_qkv_input_grad, with_kwargs=True)
+
+
 def _parallelize_or_raise(attn: nn.Module, tp_mesh: DeviceMesh, plan: dict[str, str], what: str) -> None:
+    coalesce_qkv = (
+        type(attn).__name__ == "GptOssAttention"
+        and tp_mesh.size() > 1
+        and shard_linear is local_linears.shard_linear
+        and all(plan.get(proj) == "colwise" for proj in _QKV_PROJECTIONS)
+    )
     try:
         for name, style_name in plan.items():
-            shard_linear(getattr(attn, name), style_name, tp_mesh, name=name)
+            if coalesce_qkv and name in _QKV_PROJECTIONS:
+                shard_linear(getattr(attn, name), style_name, tp_mesh, name=name, sum_input_grad=False)
+            else:
+                shard_linear(getattr(attn, name), style_name, tp_mesh, name=name)
+        if coalesce_qkv:
+            _register_shared_qkv_input_grad_sum(attn, tp_mesh)
     except Exception as e:
         raise RuntimeError(f"TP sharding failed for {what}: {e}") from e
 

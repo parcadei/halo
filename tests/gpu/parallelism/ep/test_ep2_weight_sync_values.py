@@ -59,13 +59,17 @@ def _materialize(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def _local_fused_gate_up(module) -> torch.Tensor | None:
-    """Re-interleave the grouped-mm pair. On SM90+ the EP layer never sets ``gate_up_proj``, so probing it alone
-    silently narrows the order contract to ``down_proj``."""
-    gate = getattr(module, "gate_proj_gmm", None)
-    up = getattr(module, "up_proj_gmm", None)
-    if gate is None or up is None:
-        return None
-    gate, up = _materialize(gate.data), _materialize(up.data)
+    """Re-interleave the grouped-mm pair or packed ``gate_up_proj_gmm``. On SM90+ the EP layer never sets
+    ``gate_up_proj``, so probing it alone silently narrows the order contract to ``down_proj``."""
+    packed = getattr(module, "gate_up_proj_gmm", None)
+    if packed is not None:
+        gate, up = _materialize(packed.data).chunk(2, dim=-1)
+    else:
+        gate = getattr(module, "gate_proj_gmm", None)
+        up = getattr(module, "up_proj_gmm", None)
+        if gate is None or up is None:
+            return None
+        gate, up = _materialize(gate.data), _materialize(up.data)
     fused = torch.empty(*gate.shape[:-1], gate.shape[-1] * 2, dtype=gate.dtype, device=gate.device)
     fused[..., ::2] = gate
     fused[..., 1::2] = up
