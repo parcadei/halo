@@ -4,11 +4,17 @@ import hashlib
 import os
 import pickle
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict, NamedSplit, concatenate_datasets, load_dataset, load_from_disk
 from datasets.table import InMemoryTable
+
+try:
+    import xxhash
+except ImportError:
+    xxhash = None
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
@@ -144,8 +150,10 @@ def _parquet_uncompressed_bytes(path: str) -> int | None:
 
 
 def _parquet_content_fingerprint(path: str) -> str:
-    """Path- and mtime-independent SHA-256 content fingerprint over the bounded Parquet file."""
+    """Path- and mtime-independent 128-bit full-file content fingerprint over the bounded Parquet file."""
     with open(path, "rb") as fh:
+        if xxhash is not None:
+            return hashlib.file_digest(fh, xxhash.xxh3_128).hexdigest()
         return hashlib.file_digest(fh, "sha256").hexdigest()[:32]
 
 
@@ -169,10 +177,12 @@ def _supports_direct_parquet_load(path: str) -> tuple[bool, int]:
 
 
 def _load_local_parquet(path: str) -> DatasetDict:
-    """Read a local Parquet file via PyArrow with a SHA-256 content fingerprint, skipping HF's Arrow rewrite."""
+    """Read a local Parquet file via PyArrow overlapped with its content fingerprint, skipping HF's Arrow rewrite."""
     _clamp_pyarrow_threads()
-    table = pq.read_table(path, use_threads=True)
-    fingerprint = _parquet_content_fingerprint(path)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fp_future = pool.submit(_parquet_content_fingerprint, path)
+        table = pq.read_table(path, use_threads=True)
+        fingerprint = fp_future.result()
     return DatasetDict({"train": Dataset(InMemoryTable(table), split=NamedSplit("train"), fingerprint=fingerprint)})
 
 

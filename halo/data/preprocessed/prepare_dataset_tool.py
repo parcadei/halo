@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from accelerate import PartialState
@@ -81,9 +82,17 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
         tokenizer.pad_token = tokenizer.eos_token
 
 
+def _pretrained_kwargs(config: PreprocessingConfig) -> dict[str, bool]:
+    """``from_pretrained`` kwargs; pins ``local_files_only=True`` on local directories to skip Hub probes."""
+    kwargs: dict[str, bool] = {"trust_remote_code": config.trust_remote_code}
+    if os.path.isdir(config.model_name_or_path):
+        kwargs["local_files_only"] = True
+    return kwargs
+
+
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-    tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
+    tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, **_pretrained_kwargs(config))
     apply_tokenizer_overrides(tokenizer, config)
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
@@ -95,7 +104,7 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
 
 def load_vlm_processor(config: PreprocessingConfig):
     logger.info(f"Loading VLM processor from {config.model_name_or_path}")
-    processor = AutoProcessor.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
+    processor = AutoProcessor.from_pretrained(config.model_name_or_path, **_pretrained_kwargs(config))
     apply_image_pixel_bounds(processor, config.min_pixels, config.max_pixels)
     tokenizer = resolve_tokenizer(processor)
     apply_tokenizer_overrides(tokenizer, config)
@@ -300,7 +309,7 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
     if args.allow_cross_document_linear_attention and not config.pack_sequences:
         raise ValueError("--allow_cross_document_linear_attention needs --pack_sequences: only packed rows cross.")
     if config.pack_sequences:
-        hf_config = AutoConfig.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
+        hf_config = AutoConfig.from_pretrained(config.model_name_or_path, **_pretrained_kwargs(config))
         reject_unpackable_family(
             hf_config,
             allow_cross_document_linear_attention=args.allow_cross_document_linear_attention,
@@ -344,8 +353,12 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-        dataset = load_input_dataset(args)
+        load_model = load_vlm_processor if config.is_vlm else load_tokenizer
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            model_future = pool.submit(load_model, config)
+            dataset_future = pool.submit(load_input_dataset, args)
+            tokenizer_or_processor = model_future.result()
+            dataset = dataset_future.result()
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)

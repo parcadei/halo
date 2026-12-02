@@ -5,12 +5,17 @@ import contextlib
 import functools
 import hashlib
 import inspect
+import io
 import logging
 import os
+import selectors
 import shutil
+import signal
+import struct
+import sys
 import types
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -437,6 +442,335 @@ def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strate
 _DEFAULT_PACK_BATCHES = _pack_batches
 # Cap threaded packing below Python GIL futex saturation (benchmarks plateau at 4 threads).
 _MAX_IN_MEMORY_PACK_WORKERS = 4
+# Keeps the pre-loaded 4-byte task queue within POSIX PIPE_BUF (4096 bytes) so writes before fork never block.
+_MAX_PACK_TASK_PIPE_ITEMS = 1024
+# Coalesce multi-chunk packed tables past this threshold so ``save_to_disk`` writes large contiguous Arrow batches.
+_PACK_COALESCE_CHUNK_THRESHOLD = 16
+_PACK_TASK_ID_STRUCT = struct.Struct("<i")
+# Framing header for each forked pack result: (task_id, payload_nbytes); task_id=-1 signals error.
+_PACK_HEADER_STRUCT = struct.Struct("<iQ")
+_PACK_MAX_ERROR_BYTES = 4000
+_PACK_MISSING_TASK = object()
+
+
+def _write_all_fd(fd: int, data: bytes | bytearray | memoryview) -> None:
+    """Write every byte of ``data`` to blocking file descriptor ``fd``."""
+    view = memoryview(data).cast("B")
+    sent = 0
+    total = len(view)
+    while sent < total:
+        written = os.write(fd, view[sent:])
+        if written <= 0:
+            raise OSError("short write to packing worker pipe")
+        sent += written
+
+
+def _read_exact_fd(fd: int, n: int) -> bytes:
+    """Read exactly ``n`` bytes from blocking ``fd``; returns ``b""`` on clean EOF before any byte."""
+    first = os.read(fd, n)
+    if not first or len(first) == n:
+        return first
+    buf = bytearray(first)
+    while len(buf) < n:
+        chunk = os.read(fd, n - len(buf))
+        if not chunk:
+            raise EOFError(f"truncated packing task read ({len(buf)}/{n} bytes)")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _build_pack_task_ranges(num_batches: int) -> list[tuple[int, int]]:
+    """Contiguous ``(lo, hi)`` batch-index ranges, capped at ``_MAX_PACK_TASK_PIPE_ITEMS`` so the task pipe never blocks."""
+    if num_batches <= _MAX_PACK_TASK_PIPE_ITEMS:
+        return [(idx, idx + 1) for idx in range(num_batches)]
+    base, rem = divmod(num_batches, _MAX_PACK_TASK_PIPE_ITEMS)
+    ranges: list[tuple[int, int]] = []
+    pos = 0
+    for idx in range(_MAX_PACK_TASK_PIPE_ITEMS):
+        size = base + (1 if idx < rem else 0)
+        ranges.append((pos, pos + size))
+        pos += size
+    return ranges
+
+
+def _serialize_pack_task(res_w: int, task_id: int, table: pa.Table) -> None:
+    """Serialize ``table`` to an Arrow IPC stream buffer and stream ``(task_id, nbytes) + bytes`` to ``res_w``."""
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table)
+    raw_buf = sink.getvalue()
+    _write_all_fd(res_w, _PACK_HEADER_STRUCT.pack(task_id, len(raw_buf)))
+    if len(raw_buf):
+        _write_all_fd(res_w, memoryview(raw_buf))
+
+
+def _send_pack_error(res_w: int, exc: BaseException) -> None:
+    """Best-effort error frame write from a packing worker before exiting non-zero."""
+    err_bytes = f"{type(exc).__name__}: {exc}".encode("utf-8", errors="replace")[:_PACK_MAX_ERROR_BYTES]
+    with contextlib.suppress(OSError):
+        _write_all_fd(res_w, _PACK_HEADER_STRUCT.pack(-1, len(err_bytes)))
+        if err_bytes:
+            _write_all_fd(res_w, err_bytes)
+
+
+def _run_pack_worker(
+    task_r: int,
+    res_w: int,
+    task_ranges: list[tuple[int, int]],
+    starts: Sequence[int],
+    arrow_rows: Dataset,
+    seq_length: int,
+    packer: Callable[[pa.Table, int], pa.Table],
+) -> None:
+    """Child loop pulling batch task IDs from ``task_r``, packing exact TRL batches, and streaming Arrow IPC."""
+    try:
+        while True:
+            raw_id = _read_exact_fd(task_r, _PACK_TASK_ID_STRUCT.size)
+            if not raw_id:
+                break
+            (task_id,) = _PACK_TASK_ID_STRUCT.unpack(raw_id)
+            lo, hi = task_ranges[task_id]
+            if hi - lo == 1:
+                start = starts[lo]
+                chunk = packer(arrow_rows[start : start + _PACK_BATCH_ROWS], seq_length)
+            else:
+                parts = [
+                    packer(arrow_rows[starts[i] : starts[i] + _PACK_BATCH_ROWS], seq_length) for i in range(lo, hi)
+                ]
+                non_empty_parts = [part for part in parts if part.num_rows > 0]
+                chunk = pa.concat_tables(non_empty_parts) if non_empty_parts else parts[0]
+            _serialize_pack_task(res_w, task_id, chunk)
+    except BaseException as exc:
+        _send_pack_error(res_w, exc)
+        with contextlib.suppress(OSError):
+            os.close(task_r)
+        with contextlib.suppress(OSError):
+            os.close(res_w)
+        os._exit(1)
+    with contextlib.suppress(OSError):
+        os.close(task_r)
+    with contextlib.suppress(OSError):
+        os.close(res_w)
+    os._exit(0)
+
+
+class _PackPipeReader:
+    """Non-blocking state machine draining framed Arrow IPC tables from one packing worker pipe."""
+
+    def __init__(self, fd: int, num_tasks: int) -> None:
+        os.set_blocking(fd, False)
+        self.fd = fd
+        self._fio = io.FileIO(fd, "rb", closefd=False)
+        self._num_tasks = num_tasks
+        self._phase = "header"
+        self._hdr_buf = bytearray(_PACK_HEADER_STRUCT.size)
+        self._hdr_mv = memoryview(self._hdr_buf)
+        self._pos = 0
+        self._task_id = 0
+        self._payload_nbytes = 0
+        self._payload_buf: bytearray | None = None
+        self._active_mv: memoryview | None = None
+
+    def drain(self, results: list[Any]) -> bool:
+        """Read all currently available bytes; returns True once the pipe reaches clean EOF."""
+        while True:
+            if self._phase == "header":
+                n = self._fio.readinto(self._hdr_mv[self._pos :])
+                if n is None:
+                    return False
+                if n == 0:
+                    if self._pos == 0:
+                        return True
+                    raise RuntimeError(
+                        f"Packing worker pipe closed mid-header ({self._pos}/{_PACK_HEADER_STRUCT.size} bytes)"
+                    )
+                self._pos += n
+                if self._pos < _PACK_HEADER_STRUCT.size:
+                    continue
+                task_id, payload_nbytes = _PACK_HEADER_STRUCT.unpack(self._hdr_buf)
+                self._pos = 0
+                if task_id == -1:
+                    if payload_nbytes == 0:
+                        raise RuntimeError("Packing worker failed with an empty error message")
+                    self._payload_nbytes = payload_nbytes
+                    self._payload_buf = bytearray(payload_nbytes)
+                    self._active_mv = memoryview(self._payload_buf)
+                    self._phase = "error"
+                    continue
+                if not (0 <= task_id < self._num_tasks) or payload_nbytes == 0:
+                    raise RuntimeError(
+                        f"Packing worker sent invalid header (task_id={task_id}, payload_nbytes={payload_nbytes})"
+                    )
+                self._task_id = task_id
+                self._payload_nbytes = payload_nbytes
+                self._payload_buf = bytearray(payload_nbytes)
+                self._active_mv = memoryview(self._payload_buf)
+                self._phase = "payload"
+            elif self._phase == "payload":
+                n = self._fio.readinto(self._active_mv[self._pos :])
+                if n is None:
+                    return False
+                if n == 0:
+                    raise RuntimeError(
+                        f"Packing worker pipe closed mid-payload for task {self._task_id} "
+                        f"({self._pos}/{self._payload_nbytes} bytes)"
+                    )
+                self._pos += n
+                if self._pos < self._payload_nbytes:
+                    continue
+                self._active_mv.release()
+                self._active_mv = None
+                self._pos = 0
+                results[self._task_id] = pa.ipc.open_stream(pa.py_buffer(self._payload_buf)).read_all()
+                self._payload_buf = None
+                self._phase = "header"
+            else:
+                n = self._fio.readinto(self._active_mv[self._pos :])
+                if n is None:
+                    return False
+                if n == 0:
+                    msg = bytes(self._payload_buf[: self._pos]).decode("utf-8", errors="replace")
+                    raise RuntimeError(f"Packing worker failed: {msg}")
+                self._pos += n
+                if self._pos == self._payload_nbytes:
+                    msg = bytes(self._payload_buf).decode("utf-8", errors="replace")
+                    raise RuntimeError(f"Packing worker failed: {msg}")
+
+    def close(self) -> None:
+        """Release active buffer views and close the wrapper (caller owns the underlying fd)."""
+        if self._active_mv is not None:
+            self._active_mv.release()
+            self._active_mv = None
+        self._hdr_mv.release()
+        self._fio.close()
+
+
+def _drain_pack_pipes(fds: list[int], num_tasks: int) -> list[pa.Table]:
+    """Concurrently drain ``fds`` via ``selectors.DefaultSelector`` into exact ``0 .. num_tasks - 1`` order."""
+    results: list[Any] = [_PACK_MISSING_TASK] * num_tasks
+    readers: dict[int, _PackPipeReader] = {}
+    selector = selectors.DefaultSelector()
+    try:
+        for fd in fds:
+            reader = _PackPipeReader(fd, num_tasks)
+            readers[fd] = reader
+            selector.register(fd, selectors.EVENT_READ, reader)
+        while selector.get_map():
+            for key, _ in selector.select():
+                reader = key.data
+                if reader.drain(results):
+                    selector.unregister(key.fileobj)
+                    reader.close()
+                    readers.pop(reader.fd, None)
+    finally:
+        selector.close()
+        for reader in readers.values():
+            reader.close()
+    if any(item is _PACK_MISSING_TASK for item in results):
+        missing = sum(1 for item in results if item is _PACK_MISSING_TASK)
+        raise RuntimeError(f"Packing worker pool finished with {missing}/{num_tasks} missing task(s)")
+    return results
+
+
+def _reap_pack_workers(pids: list[int], *, terminate: bool) -> list[tuple[int, int]]:
+    """Wait for every forked packing worker pid, terminating stragglers on abort; returns non-zero statuses."""
+    if terminate:
+        for pid in pids:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.kill(pid, signal.SIGTERM)
+    failures: list[tuple[int, int]] = []
+    for pid in pids:
+        try:
+            _, status = os.waitpid(pid, 0)
+        except ChildProcessError:
+            continue
+        if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+            failures.append((pid, status))
+    return failures
+
+
+def _pack_forked(
+    arrow_rows: Dataset,
+    starts: Sequence[int],
+    seq_length: int,
+    packer: Callable[[pa.Table, int], pa.Table],
+    num_proc: int,
+) -> list[pa.Table]:
+    """Pack ``starts`` across copy-on-write forked workers sharing ``arrow_rows`` without pickling."""
+    task_ranges = _build_pack_task_ranges(len(starts))
+    num_tasks = len(task_ranges)
+    num_workers = min(num_proc, num_tasks)
+    task_payload = struct.pack(f"<{num_tasks}i", *range(num_tasks))
+
+    task_r, task_w = os.pipe()
+    pids: list[int] = []
+    res_fds: list[int] = []
+    aborted = False
+    worker_failures: list[tuple[int, int]] = []
+    try:
+        _write_all_fd(task_w, task_payload)
+        os.close(task_w)
+        task_w = -1
+
+        # Block SIGTERM across os.fork() so children never invoke a parent SIGTERM handler during Python atfork hooks.
+        prev_sigmask = (
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM}) if hasattr(signal, "pthread_sigmask") else None
+        )
+        try:
+            for _ in range(num_workers):
+                res_r, res_w = os.pipe()
+                try:
+                    pid = os.fork()
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.close(res_r)
+                    with contextlib.suppress(OSError):
+                        os.close(res_w)
+                    raise
+                if pid == 0:
+                    try:
+                        with contextlib.suppress(ValueError):
+                            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                            signal.signal(signal.SIGINT, signal.SIG_DFL)
+                        if hasattr(signal, "pthread_sigmask"):
+                            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+                        os.close(res_r)
+                        for fd in res_fds:
+                            with contextlib.suppress(OSError):
+                                os.close(fd)
+                        _run_pack_worker(task_r, res_w, task_ranges, starts, arrow_rows, seq_length, packer)
+                    finally:
+                        os._exit(1)
+                os.close(res_w)
+                pids.append(pid)
+                res_fds.append(res_r)
+        finally:
+            if prev_sigmask is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, prev_sigmask)
+
+        os.close(task_r)
+        task_r = -1
+
+        packed_chunks = _drain_pack_pipes(res_fds, num_tasks)
+    except BaseException:
+        aborted = True
+        raise
+    finally:
+        if task_w >= 0:
+            with contextlib.suppress(OSError):
+                os.close(task_w)
+        if task_r >= 0:
+            with contextlib.suppress(OSError):
+                os.close(task_r)
+        for fd in res_fds:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        worker_failures = _reap_pack_workers(pids, terminate=aborted)
+
+    if worker_failures:
+        pid, status = worker_failures[0]
+        raise RuntimeError(f"Packing worker pid {pid} exited abnormally (wait status {status})")
+    return packed_chunks
 
 
 def _pack_in_memory(
@@ -447,7 +781,7 @@ def _pack_in_memory(
     num_proc: int,
     cache_file_name: str,
 ) -> Dataset:
-    """Pack ``documents`` in ``_PACK_BATCH_ROWS`` chunks in process without pickling an ``InMemoryTable`` to workers."""
+    """Pack ``documents`` in ``_PACK_BATCH_ROWS`` chunks without pickling an ``InMemoryTable`` to workers."""
     total_rows = len(documents)
     if not total_rows:
         raise ValueError(f"Cannot pack the {split} split: it has no rows.")
@@ -458,14 +792,26 @@ def _pack_in_memory(
     def _pack_one(start: int) -> pa.Table:
         return packer(arrow_rows[start : start + _PACK_BATCH_ROWS], seq_length)
 
-    workers = max(1, min(_MAX_IN_MEMORY_PACK_WORKERS, num_proc, len(starts)))
-    if _maps_in_workers(workers) and len(starts) > 1:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            packed_chunks = list(pool.map(_pack_one, starts))
+    use_fork = (
+        sys.platform.startswith("linux") and hasattr(os, "fork") and _maps_in_workers(num_proc) and len(starts) > 1
+    )
+    if use_fork:
+        packed_chunks = _pack_forked(arrow_rows, starts, seq_length, packer, num_proc)
     else:
-        packed_chunks = [_pack_one(start) for start in starts]
+        workers = max(1, min(_MAX_IN_MEMORY_PACK_WORKERS, num_proc, len(starts)))
+        if _maps_in_workers(workers) and len(starts) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                packed_chunks = list(pool.map(_pack_one, starts))
+        else:
+            packed_chunks = [_pack_one(start) for start in starts]
     non_empty = [chunk for chunk in packed_chunks if chunk.num_rows > 0]
     packed_table = pa.concat_tables(non_empty) if non_empty else packed_chunks[0]
+    if (
+        packed_table.num_columns > 0
+        and max(col.num_chunks for col in packed_table.columns) > _PACK_COALESCE_CHUNK_THRESHOLD
+    ):
+        with contextlib.suppress(pa.ArrowCapacityError):
+            packed_table = packed_table.combine_chunks()
     fingerprint = hashlib.md5(cache_file_name.encode()).hexdigest()
     return Dataset(InMemoryTable(packed_table), fingerprint=fingerprint)
 
