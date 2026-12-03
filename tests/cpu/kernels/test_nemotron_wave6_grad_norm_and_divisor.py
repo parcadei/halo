@@ -323,3 +323,12 @@ def test_adamw_bf16_deferred_divisor_bit_exact_and_staging_pool_reuse(monkeypatc
     pb = torch.zeros(32, dtype=torch.bfloat16)
     u_bad = ab._FusedUpdate(pa, (pb, g2, ea, easq), hp2, 22, ab._divisibility((pb, g2, ea, easq)))
     assert layout.try_refresh([u_bad]) is None
+
+    # Packed launch table layout keeps BOTH index and hparam slices 16-byte aligned for odd & even tensor counts.
+    for k in (1, 2, 3, 5, 15, 16, 17, 255, 256):
+        idx_i64, hp_off_i64, hp_i64, total_i64 = ab._packed_i64_layout(k)
+        packed = torch.empty(total_i64, dtype=torch.int64)
+        idx_view = packed[:idx_i64]
+        hp_view = packed[hp_off_i64 : hp_off_i64 + hp_i64].view(torch.float32)
+        assert idx_view.data_ptr() % 16 == 0, f"k={k}: index view misaligned"
+        assert hp_view.data_ptr() % 16 == 0, f"k={k}: hparams view misaligned"

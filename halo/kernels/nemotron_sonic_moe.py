@@ -60,7 +60,10 @@ _SHARED_RELU2_NUM_WARPS = 4
 _GATHER_REDUCE_BLOCK_H = 1024
 _PAD_ZERO_TAIL_BLOCK_H = 1024
 _CU_LPT_POOL_SLOTS = 8
-_CU_LPT_MAX_I32 = 512
+# 64-byte (16 int32) stride between packed cu_seqlens and lpt_perm satisfies TVM FFI's 16-byte tensor alignment
+# requirement for every expert count E (including E=16 where E+1=17 int32 = 68 bytes would otherwise misalign).
+_CU_LPT_ALIGN_I32 = 16
+_CU_LPT_MAX_I32 = 1088
 _SCRATCH_BUCKET_ROWS = 256
 _QUACK_PROBE_ATOL_BF16 = 5e-2
 _QUACK_PROBE_ATOL_FP16 = 2e-3
@@ -264,9 +267,11 @@ class QuackCaps:
     gemm_act_fn: Callable[..., Any] | None = None
     gemm_act_mode: str = ""
     gemm_act_pass_tuned: bool = False
+    gemm_act_supports_bperm: bool = False
     gemm_dact_fn: Callable[..., Any] | None = None
     gemm_dact_mode: str = ""
     gemm_dact_pass_tuned: bool = False
+    gemm_dact_supports_bperm: bool = False
     # Per-operation SM90 2-WG winners selected on realistic Nemotron EP8 skewed shapes (fc1/fc2/dx2/dx1/dw1/dw2).
     cfg_fc1: Any = None
     cfg_fc2: Any = None
@@ -333,6 +338,16 @@ def reset_quack_caps_cache() -> None:
     _quack_direct_plan_cache.clear()
 
 
+def _ensure_16b_aligned(t: torch.Tensor | None) -> torch.Tensor | None:
+    """Ensure a 1D QuACK metadata tensor (``cu_seqlens_*``, ``A_idx``, ``batch_idx_permute``) is contiguous and
+    16-byte aligned for TVM FFI; zero-copy on already-aligned tensors."""
+    if t is None:
+        return None
+    if t.is_contiguous() and (t.data_ptr() & 15) == 0:
+        return t
+    return t.contiguous().clone()
+
+
 def _run_quack_direct_cached(
     cfg: _QuackTileConfig,
     a: torch.Tensor,
@@ -348,6 +363,10 @@ def _run_quack_direct_cached(
     """Launch QuACK directly via a symbolic-layout-cached ``_GemmPlan`` (``quack.gemm.gemm`` + ``run_gemm_plan``),
     applying explicit SM90 2-warpgroup tile/cluster configs and eliminating dynamic-shape plan cache misses."""
     raw_gemm, run_plan = direct_fns
+    cu_seqlens_m = _ensure_16b_aligned(cu_seqlens_m)
+    cu_seqlens_k = _ensure_16b_aligned(cu_seqlens_k)
+    a_idx = _ensure_16b_aligned(a_idx)
+    batch_idx_permute = _ensure_16b_aligned(batch_idx_permute)
     # quack.gemm.gemm expects B in (E, N, K) / (N, total_K) layout (transposed relative to gemm_interface).
     b_nk = b.mT
     varlen_kind = "m" if cu_seqlens_m is not None else "k"
@@ -509,6 +528,10 @@ def _call_quack_varlen_m(
         )
         return out
     assert gemm_fn is not None
+    cu_seqlens_m = _ensure_16b_aligned(cu_seqlens_m)
+    assert cu_seqlens_m is not None
+    a_idx = _ensure_16b_aligned(a_idx)
+    batch_idx_permute = _ensure_16b_aligned(batch_idx_permute)
     kw: dict[str, Any] = {"out": out, "cu_seqlens_m": cu_seqlens_m}
     if a_idx is not None:
         kw["A_idx"] = a_idx
@@ -548,6 +571,10 @@ def _call_quack_varlen_k(
         )
         return
     assert gemm_fn is not None
+    cu_seqlens_k = _ensure_16b_aligned(cu_seqlens_k)
+    assert cu_seqlens_k is not None
+    a_idx = _ensure_16b_aligned(a_idx)
+    batch_idx_permute = _ensure_16b_aligned(batch_idx_permute)
     kw: dict[str, Any] = {"out": out, "cu_seqlens_k": cu_seqlens_k}
     if a_idx is not None:
         kw["A_idx"] = a_idx
@@ -671,6 +698,10 @@ def _invoke_quack_gemm_act(
     postact_out: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dispatch verified ``quack.gemm_interface.gemm_act(..., activation='relu_sq')`` returning ``(preact, postact)``."""
+    cu_seqlens_m = _ensure_16b_aligned(cu_seqlens_m)
+    assert cu_seqlens_m is not None
+    a_idx = _ensure_16b_aligned(a_idx)
+    lpt_perm = _ensure_16b_aligned(lpt_perm)
     kw: dict[str, Any] = {"activation": "relu_sq", "cu_seqlens_m": cu_seqlens_m}
     if a_idx is not None:
         kw["A_idx"] = a_idx
@@ -709,19 +740,20 @@ def _probe_quack_gemm_act(
     atol: float,
     device: torch.device,
     dtype: torch.dtype,
-) -> tuple[Callable[..., Any] | None, str, bool]:
+) -> tuple[Callable[..., Any] | None, str, bool, bool]:
     """Multi-call distinct-buffer + dynamic-shape parity probe for fused WGMMA ``gemm_act(..., activation='relu_sq')``."""
     if act_fn is None:
-        return None, "", False
+        return None, "", False, False
     try:
         params = set(inspect.signature(act_fn).parameters)
     except (TypeError, ValueError):
-        return None, "", False
+        return None, "", False, False
     if "activation" not in params or "cu_seqlens_m" not in params or "A_idx" not in params:
-        return None, "", False
+        return None, "", False, False
     pass_tuned = "tuned" in params
     pass_cfg = None if isinstance(config, _QuackTileConfig) else (config if "config" in params else None)
-    perm = lpt_perm if "batch_idx_permute" in params else None
+    supports_bperm = "batch_idx_permute" in params
+    perm = lpt_perm if supports_bperm else None
     modes: list[str] = []
     if "out" in params and "postact_out" in params and "store_preact" in params:
         modes.append("out_pair_store_preact")
@@ -773,10 +805,10 @@ def _probe_quack_gemm_act(
                 ok = False
                 break
         if ok:
-            return act_fn, mode, pass_tuned
+            return act_fn, mode, pass_tuned, supports_bperm
     if device.type == "cuda" and is_global_main_process():
         logger.info("Nemotron QuACK gemm_act('relu_sq') probe skipped (%s)", last_reason)
-    return None, "", False
+    return None, "", False, False
 
 
 def _invoke_quack_gemm_dact(
@@ -796,6 +828,10 @@ def _invoke_quack_gemm_dact(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Dispatch verified ``quack.gemm_interface.gemm_dact(..., activation='relu_sq', colvec_scale=..., colvec_reduce=...)``
     returning ``(du, a_weighted, ds)`` directly from Hopper's WGMMA epilogue with zero ``da_unscaled`` HBM traffic."""
+    cu_seqlens_m = _ensure_16b_aligned(cu_seqlens_m)
+    assert cu_seqlens_m is not None
+    a_idx = _ensure_16b_aligned(a_idx)
+    lpt_perm = _ensure_16b_aligned(lpt_perm)
     kw: dict[str, Any] = {
         preact_kw: u,
         "activation": "relu_sq",
@@ -834,24 +870,25 @@ def _probe_quack_gemm_dact(
     lpt_perm: torch.Tensor | None,
     config: Any,
     atol: float,
-) -> tuple[Callable[..., Any] | None, str, bool]:
+) -> tuple[Callable[..., Any] | None, str, bool, bool]:
     """Multi-call distinct-buffer + dynamic-shape exact-adjoint parity probe for fused WGMMA ``gemm_dact('relu_sq')``
     verifying all three outputs ``(du, a_weighted, ds)``."""
     if dact_fn is None:
-        return None, "", False
+        return None, "", False, False
     try:
         params = set(inspect.signature(dact_fn).parameters)
     except (TypeError, ValueError):
-        return None, "", False
+        return None, "", False, False
     required = {"activation", "cu_seqlens_m", "A_idx", "colvec_scale", "colvec_reduce"}
     if not required.issubset(params):
-        return None, "", False
+        return None, "", False, False
     preact_kw = "PreAct" if "PreAct" in params else ("preact" if "preact" in params else "")
     if not preact_kw:
-        return None, "", False
+        return None, "", False, False
     pass_tuned = "tuned" in params
     pass_cfg = None if isinstance(config, _QuackTileConfig) else (config if "config" in params else None)
-    perm = lpt_perm if "batch_idx_permute" in params else None
+    supports_bperm = "batch_idx_permute" in params
+    perm = lpt_perm if supports_bperm else None
 
     for i in range(len(a_tok)):
         try:
@@ -870,7 +907,7 @@ def _probe_quack_gemm_dact(
                 need_ds=True,
             )
             if ds is None:
-                return None, "", False
+                return None, "", False, False
             ref_da = _grouped_mm_varlen_m_eager(
                 a_tok[i].index_select(0, tok_idx_long_list[i]), b_t_base[i].transpose(1, 2), offs_list[i]
             )
@@ -878,17 +915,17 @@ def _probe_quack_gemm_dact(
                 u_bufs[i], ref_da, weights_list[i], need_du=True, need_aw=True, need_ds=True, use_arena=False
             )
             if not (torch.isfinite(du).all() and torch.isfinite(aw).all() and torch.isfinite(ds).all()):
-                return None, "", False
+                return None, "", False, False
             if not torch.allclose(du.float(), ref_du.float(), rtol=3e-2, atol=atol):
-                return None, "", False
+                return None, "", False, False
             if not torch.allclose(aw.float(), ref_aw.float(), rtol=3e-2, atol=atol):
-                return None, "", False
+                return None, "", False, False
             ds_atol = max(atol, 0.05 * float(ref_ds.float().abs().mean().item()))
             if not torch.allclose(ds.float(), ref_ds.float(), rtol=3e-2, atol=ds_atol):
-                return None, "", False
+                return None, "", False, False
         except Exception:
-            return None, "", False
-    return dact_fn, preact_kw, pass_tuned
+            return None, "", False, False
+    return dact_fn, preact_kw, pass_tuned, supports_bperm
 
 
 def probe_quack_gemm(
@@ -1625,10 +1662,10 @@ def probe_quack_gemm(
 
         # 5. Probe & empirically arbitrate optional fused WGMMA ReLU^2 forward (gemm_act) & backward (gemm_dact)
         # against direct 2-WG gemm + Triton fused_relu2 so we ALWAYS run whichever is strictly faster on live H200.
-        probed_act_fn, probed_act_mode, probed_act_tuned = (None, "", False)
-        probed_dact_fn, probed_dact_mode, probed_dact_tuned = (None, "", False)
+        probed_act_fn, probed_act_mode, probed_act_tuned, probed_act_bperm = (None, "", False, False)
+        probed_dact_fn, probed_dact_mode, probed_dact_tuned, probed_dact_bperm = (None, "", False, False)
         if act_fn is not None:
-            probed_act_fn, probed_act_mode, probed_act_tuned = _probe_quack_gemm_act(
+            probed_act_fn, probed_act_mode, probed_act_tuned, probed_act_bperm = _probe_quack_gemm_act(
                 act_fn,
                 a_tok=a_tok,
                 b_std=b_std,
@@ -1687,7 +1724,7 @@ def probe_quack_gemm(
                         b_w,
                         b_cu_lg,
                         b_idx_lg,
-                        b_lpt_lg if supports_bperm_m else None,
+                        b_lpt_lg if (supports_bperm_m and probed_act_bperm) else None,
                         act_cfg if (not use_direct and pass_config) else None,
                         pass_tuned_false=probed_act_tuned,
                         preact_out=b_out_m_lg,
@@ -1697,7 +1734,7 @@ def probe_quack_gemm(
                     device,
                     label="fc1+relu2",
                 ):
-                    probed_act_fn, probed_act_mode, probed_act_tuned = None, "", False
+                    probed_act_fn, probed_act_mode, probed_act_tuned, probed_act_bperm = None, "", False, False
 
         if dact_fn is not None:
             probe_w_list = [
@@ -1708,7 +1745,7 @@ def probe_quack_gemm(
                 torch.randn((tok_idx_list[i].shape[0], n_dim), device=device, dtype=dtype, generator=gen) * 1.2 + 0.5
                 for i in range(len(case_specs))
             ]
-            probed_dact_fn, probed_dact_mode, probed_dact_tuned = _probe_quack_gemm_dact(
+            probed_dact_fn, probed_dact_mode, probed_dact_tuned, probed_dact_bperm = _probe_quack_gemm_dact(
                 dact_fn,
                 a_tok=[t * 3.0 for t in a_tok],
                 b_t_base=[t * 3.0 for t in b_t_base],
@@ -1786,7 +1823,7 @@ def probe_quack_gemm(
                         b_sw_lg,
                         b_cu_lg,
                         b_idx_lg,
-                        b_lpt_lg if supports_bperm_m else None,
+                        b_lpt_lg if (supports_bperm_m and probed_dact_bperm) else None,
                         dact_cfg if (not use_direct and pass_config) else None,
                         pass_tuned_false=probed_dact_tuned,
                         need_ds=True,
@@ -1795,7 +1832,7 @@ def probe_quack_gemm(
                     device,
                     label="bwd_dact",
                 ):
-                    probed_dact_fn, probed_dact_mode, probed_dact_tuned = None, "", False
+                    probed_dact_fn, probed_dact_mode, probed_dact_tuned, probed_dact_bperm = None, "", False, False
 
         if not (
             varlen_m_ok
@@ -1831,9 +1868,11 @@ def probe_quack_gemm(
             gemm_act_fn=probed_act_fn,
             gemm_act_mode=probed_act_mode,
             gemm_act_pass_tuned=probed_act_tuned,
+            gemm_act_supports_bperm=probed_act_bperm,
             gemm_dact_fn=probed_dact_fn,
             gemm_dact_mode=probed_dact_mode,
             gemm_dact_pass_tuned=probed_dact_tuned,
+            gemm_dact_supports_bperm=probed_dact_bperm,
             cfg_fc1=cfg_fc1,
             cfg_fc2=cfg_fc2,
             cfg_dx2=cfg_dx2,
@@ -1958,16 +1997,43 @@ def _build_cu_and_lpt(offs_i32: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
     return cu_offs, lpt_perm
 
 
+def _cu_lpt_packed_layout(num_experts: int) -> tuple[int, int, int]:
+    """Return ``(cu_len, lpt_off, total_i32)`` with ``lpt_off`` rounded up to a 64-byte (16 int32) boundary so both
+    ``dev_packed[:cu_len]`` and ``dev_packed[lpt_off:total_i32]`` satisfy TVM FFI's 16-byte tensor data alignment."""
+    cu_len = num_experts + 1
+    lpt_off = ((cu_len + _CU_LPT_ALIGN_I32 - 1) // _CU_LPT_ALIGN_I32) * _CU_LPT_ALIGN_I32
+    total_i32 = lpt_off + num_experts
+    return cu_len, lpt_off, total_i32
+
+
+def _pack_cu_and_lpt_i32(counts: tuple[int, ...]) -> tuple[list[int], int, int, int]:
+    """Pack ``cu_seqlens`` (``[E + 1]``) and stable LPT ``batch_idx_permute`` (``[E]``) into a 64-byte-aligned
+    ``int32`` payload list along with ``(cu_len, lpt_off, total_i32)``."""
+    num_experts = len(counts)
+    cu_len, lpt_off, total_i32 = _cu_lpt_packed_layout(num_experts)
+    packed = [0] * total_i32
+    running = 0
+    for i, c in enumerate(counts):
+        running += int(c)
+        packed[i + 1] = running
+    lpt_vals = sorted(range(num_experts), key=counts.__getitem__, reverse=True)
+    packed[lpt_off:total_i32] = lpt_vals
+    return packed, cu_len, lpt_off, total_i32
+
+
 def _build_cu_and_lpt_fast(
     offs_i32: torch.Tensor, counts: tuple[int, ...] | None
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """When host-side per-expert ``counts`` are already known (EP > 1 DeepEP dispatch), compute ``cu_seqlens`` and
     stable LPT ``batch_idx_permute`` on host and upload via one tiny reusable pinned async DMA (replacing 4 GPU ops
-    and 5 tensor allocations per layer); otherwise fall back to pure-GPU :func:`_build_cu_and_lpt`."""
+    and 5 tensor allocations per layer); otherwise fall back to pure-GPU :func:`_build_cu_and_lpt`.
+
+    Both returned slices start on 64-byte (16 int32) boundaries so TVM FFI's 16-byte alignment check always passes
+    regardless of whether ``num_experts + 1`` is a multiple of 4."""
     if counts is None or len(counts) == 0:
         return _build_cu_and_lpt(offs_i32)
     num_experts = len(counts)
-    total_i32 = 2 * num_experts + 1
+    cu_len, lpt_off, total_i32 = _cu_lpt_packed_layout(num_experts)
     device = offs_i32.device
     if (
         device.type != "cuda"
@@ -1977,19 +2043,13 @@ def _build_cu_and_lpt_fast(
     ):
         return _build_cu_and_lpt(offs_i32)
 
-    cu_vals = [0] * (num_experts + 1)
-    running = 0
-    for i, c in enumerate(counts):
-        running += int(c)
-        cu_vals[i + 1] = running
-    lpt_vals = sorted(range(num_experts), key=counts.__getitem__, reverse=True)
+    packed, cu_len, lpt_off, total_i32 = _pack_cu_and_lpt_i32(counts)
 
     pool = _CU_LPT_STAGING_POOLS.get(device)
     if pool is None:
         pool = _CuLptStagingPool(device)
         _CU_LPT_STAGING_POOLS[device] = pool
     slot = pool.acquire()
-    packed = cu_vals + lpt_vals
     slot.pinned_buf[:total_i32].copy_(torch.tensor(packed, dtype=torch.int32))
     # Copy into an independent tiny device buffer so subsequent layers in the same forward never overwrite saved
     # cu_offs/lpt_perm tensors before backward consumes them.
@@ -1997,8 +2057,8 @@ def _build_cu_and_lpt_fast(
     dev_packed.copy_(slot.pinned_buf[:total_i32], non_blocking=True)
     slot.event.record(torch.cuda.current_stream(device))
     slot.used = True
-    cu_offs = dev_packed[: num_experts + 1]
-    lpt_perm = dev_packed[num_experts + 1 :] if num_experts > 1 else None
+    cu_offs = dev_packed[:cu_len]
+    lpt_perm = dev_packed[lpt_off:total_i32] if num_experts > 1 else None
     return cu_offs, lpt_perm
 
 
@@ -2348,7 +2408,7 @@ def _sonic_up_relu2_fwd(
             w1,
             cu_offs,
             a_idx_i32,
-            lpt_perm if caps.supports_batch_permute_m else None,
+            lpt_perm if (caps.supports_batch_permute_m and caps.gemm_act_supports_bperm) else None,
             cfg_act,
             pass_tuned_false=caps.gemm_act_pass_tuned,
             preact_out=u,
@@ -2414,7 +2474,7 @@ def _sonic_bwd_da_and_relu2(
             sw_out,
             cu_offs,
             a_idx_i32,
-            lpt_perm if caps.supports_batch_permute_m else None,
+            lpt_perm if (caps.supports_batch_permute_m and caps.gemm_dact_supports_bperm) else None,
             cfg_dact,
             pass_tuned_false=caps.gemm_dact_pass_tuned,
             need_ds=need_ds,

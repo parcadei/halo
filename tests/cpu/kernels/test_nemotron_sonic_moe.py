@@ -1245,3 +1245,149 @@ def test_per_op_quack_mode_routing_and_cu_lpt_staging_pool(monkeypatch):
     s0.event.done = False
     s2 = pool.acquire()
     assert s2 is not s0 and len(created) == 2
+
+
+def test_cu_lpt_packed_alignment_and_quack_metadata_16b_guard():
+    """Verify every packed ``(cu_offs, lpt_perm)`` slice is 64-byte (and 16-byte) aligned for odd & even ``E``
+    (including ``E=16`` -> ``E+1=17`` int32s), ``_run_quack_direct_cached`` / ``_call_quack_varlen_{m,k}`` enforce
+    16-byte alignment on every TVM FFI metadata tensor, and ``gemm_act`` omits ``batch_idx_permute`` when unsupported."""
+    import halo.kernels.nemotron_sonic_moe as sm  # noqa: PLC0415
+
+    # 1. Packed (cu_seqlens, lpt_perm) alignment & exact parity across odd/even expert counts including E=16.
+    for num_experts in (1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 63, 64, 128, 256, 512):
+        counts = tuple(((i * 37 + 11) % 29) for i in range(num_experts))
+        packed, cu_len, lpt_off, total_i32 = sm._pack_cu_and_lpt_i32(counts)
+        assert cu_len == num_experts + 1
+        assert lpt_off >= cu_len
+        assert (lpt_off * 4) % 64 == 0 and (lpt_off * 4) % 16 == 0
+        assert total_i32 <= sm._CU_LPT_MAX_I32
+
+        buf = torch.tensor(packed, dtype=torch.int32)
+        cu_offs = buf[:cu_len]
+        lpt_perm = buf[lpt_off:total_i32] if num_experts > 1 else None
+        assert cu_offs.data_ptr() % 16 == 0
+        assert cu_offs.data_ptr() % 64 == 0
+
+        offs_i32 = torch.cumsum(torch.tensor(counts, dtype=torch.int32), dim=0, dtype=torch.int32)
+        ref_cu, ref_lpt = sm._build_cu_and_lpt(offs_i32)
+        assert torch.equal(cu_offs, ref_cu)
+        if num_experts > 1:
+            assert lpt_perm is not None and ref_lpt is not None
+            assert lpt_perm.data_ptr() % 16 == 0, f"E={num_experts}: lpt_perm misaligned ({lpt_perm.data_ptr() % 16})"
+            assert lpt_perm.data_ptr() % 64 == 0, f"E={num_experts}: lpt_perm not 64B aligned"
+            assert torch.equal(lpt_perm, ref_lpt)
+
+    # 2. _ensure_16b_aligned is zero-copy when aligned and realigns misaligned sub-slices (e.g. offset 17 int32 = 68B).
+    base = torch.arange(64, dtype=torch.int32)
+    assert base.data_ptr() % 16 == 0
+    assert sm._ensure_16b_aligned(base) is base
+    misaligned = base[17:33]
+    assert misaligned.data_ptr() % 16 == 4
+    fixed = sm._ensure_16b_aligned(misaligned)
+    assert fixed is not None and fixed is not misaligned
+    assert fixed.data_ptr() % 16 == 0 and fixed.is_contiguous()
+    assert torch.equal(fixed, misaligned)
+
+    # 3. _run_quack_direct_cached enforces 16-byte alignment on cu_seqlens_{m,k}, A_idx, and batch_idx_permute
+    # on BOTH plan creation (raw_gemm) and cached replay (run_plan).
+    sm.reset_quack_caps_cache()
+    seen_ptrs: list[tuple[str, int, int, int]] = []
+
+    def _check_meta(tag: str, cu: torch.Tensor | None, a_idx: torch.Tensor | None, bperm: torch.Tensor | None) -> None:
+        for name, t in (("cu", cu), ("a_idx", a_idx), ("batch_idx_permute", bperm)):
+            if t is not None:
+                assert t.data_ptr() % 16 == 0, f"{tag}.{name} misaligned: {t.data_ptr() % 16}"
+                assert t.is_contiguous()
+        seen_ptrs.append(
+            (
+                tag,
+                cu.data_ptr() if cu is not None else 0,
+                a_idx.data_ptr() if a_idx is not None else 0,
+                bperm.data_ptr() if bperm is not None else 0,
+            )
+        )
+
+    def _fake_raw_gemm(
+        a, b_nk, out, c, d, *args, cu_seqlens_m=None, cu_seqlens_k=None, A_idx=None, batch_idx_permute=None, **kw
+    ):
+        _check_meta("raw", cu_seqlens_m if cu_seqlens_m is not None else cu_seqlens_k, A_idx, batch_idx_permute)
+        return ("plan_obj",)
+
+    def _fake_run_plan(
+        plan, a, b_nk, out, c, *, cu_seqlens_m=None, cu_seqlens_k=None, A_idx=None, batch_idx_permute=None
+    ):
+        _check_meta("replay", cu_seqlens_m if cu_seqlens_m is not None else cu_seqlens_k, A_idx, batch_idx_permute)
+
+    cfg = sm._QuackTileConfig("128x192_pp", 128, 192, 2, 1, True)
+    a_t = torch.randn((8, 16), dtype=torch.bfloat16)
+    b_t = torch.randn((16, 16, 16), dtype=torch.bfloat16)
+    out_t = torch.empty((8, 16), dtype=torch.bfloat16)
+    bad_cu = torch.arange(32, dtype=torch.int32)[1:18]
+    bad_idx = torch.arange(32, dtype=torch.int32)[3:11]
+    bad_perm = torch.arange(48, dtype=torch.int32)[17:33]
+    assert bad_cu.data_ptr() % 16 != 0 and bad_idx.data_ptr() % 16 != 0 and bad_perm.data_ptr() % 16 != 0
+
+    sm._call_quack_varlen_m(
+        None,
+        a_t,
+        b_t,
+        bad_cu,
+        a_idx=bad_idx,
+        batch_idx_permute=bad_perm,
+        pass_tuned_false=False,
+        config=cfg,
+        out=out_t,
+        direct_fns=(_fake_raw_gemm, _fake_run_plan),
+    )
+    sm._call_quack_varlen_m(
+        None,
+        a_t,
+        b_t,
+        bad_cu,
+        a_idx=bad_idx,
+        batch_idx_permute=bad_perm,
+        pass_tuned_false=False,
+        config=cfg,
+        out=out_t,
+        direct_fns=(_fake_raw_gemm, _fake_run_plan),
+    )
+    assert [tag for tag, *_ in seen_ptrs] == ["raw", "replay"]
+    sm.reset_quack_caps_cache()
+
+    # 4. _probe_quack_gemm_act detects lack of batch_idx_permute cleanly and never triggers TypeError.
+    def _act_no_bperm(a, b, *, activation, cu_seqlens_m, A_idx=None, store_preact=True, tuned=False):
+        assert activation == "relu_sq" and store_preact is True
+        assert cu_seqlens_m.data_ptr() % 16 == 0
+        if A_idx is not None:
+            assert A_idx.data_ptr() % 16 == 0
+        offs = cu_seqlens_m[1:]
+        src = a.index_select(0, A_idx.long()) if A_idx is not None else a
+        pre = sm._grouped_mm_varlen_m_eager(src, b, offs)
+        post = F.relu(pre.float()).square().to(pre.dtype)
+        return pre, post
+
+    gen = torch.Generator(device="cpu").manual_seed(13)
+    a_list = [torch.randn((6, 16), dtype=torch.bfloat16, generator=gen)]
+    b_list = [torch.randn((2, 16, 16), dtype=torch.bfloat16, generator=gen)]
+    offs_list = [torch.tensor([3, 6], dtype=torch.int32)]
+    cu_list = [torch.tensor([0, 3, 6], dtype=torch.int32)]
+    idx_list = [torch.arange(6, dtype=torch.int32)]
+    idx_long_list = [torch.arange(6, dtype=torch.long)]
+    fn, mode, pass_tuned, supports_bperm = sm._probe_quack_gemm_act(
+        _act_no_bperm,
+        a_tok=a_list,
+        b_std=b_list,
+        offs_list=offs_list,
+        cu_list=cu_list,
+        tok_idx_list=idx_list,
+        tok_idx_long_list=idx_long_list,
+        lpt_perm=torch.tensor([1, 0], dtype=torch.int32),
+        config=None,
+        atol=5e-2,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+    )
+    assert fn is _act_no_bperm
+    assert mode == "store_preact_return"
+    assert pass_tuned is True
+    assert supports_bperm is False
