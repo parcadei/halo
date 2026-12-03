@@ -5,8 +5,9 @@ invisible to ATen and the low-precision weight cache keys on the counter."""
 import functools
 import logging
 import math
+import weakref
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any, NamedTuple
 
 import torch
@@ -14,6 +15,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from halo.env import env_flag
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -76,9 +78,39 @@ _DIVISIBILITY_VAL = _DIVISIBILITY.value
 _DIVISIBILITY_FLAGS = ("NUMEL_DIVISIBLE", "P_ALIGNED", "GRAD_ALIGNED", "EA_ALIGNED", "EASQ_ALIGNED")
 _PER_PROGRAM = SR_BLOCK_SIZE * _BLOCKS_PER_PROGRAM
 _PLAIN_TENSOR_TYPES = (Tensor, torch.nn.Parameter)
-# Ring size for reusable pinned+device packed launch staging buffers (~352 KiB pinned + ~352 KiB device per GPU).
-_STAGING_POOL_SLOTS = 16
+# Ring size for reusable pinned+device packed launch staging buffers (~1 MiB pinned + ~1 MiB device per GPU;
+# 48 slots accommodates 22+ layer-pipelined expert launches plus synchronous chunks without waiting on slots).
+_STAGING_POOL_SLOTS = 48
+_DEFAULT_PIPE_MIN_FREE_VRAM_BYTES = 12 * (1024**3)
 _inv_divisor_scalars: dict[tuple[torch.device, float], Tensor] = {}
+_pipelined_optimizers: weakref.WeakSet[Any] = weakref.WeakSet()
+_pipelined_param_registry: dict[int, tuple[weakref.ReferenceType[Any], int]] = {}
+
+
+def step_pipelined_adamw_enabled() -> bool:
+    """Opt-out switch for exact step-boundary layer-pipelined expert AdamW (on by default)."""
+    return env_flag("HALO_STEP_PIPELINED_ADAMW", True)
+
+
+def wait_pipelined_param_updates(param: Tensor) -> None:
+    """Wait on the current stream for any in-flight step-pipelined expert AdamW update targeting ``param``."""
+    if not _pipelined_param_registry:
+        return
+    entry = _pipelined_param_registry.get(id(param))
+    if entry is None:
+        return
+    opt_ref, layer_ord = entry
+    opt = opt_ref()
+    if opt is None:
+        _pipelined_param_registry.pop(id(param), None)
+        return
+    opt.wait_pipelined_layer(layer_ord)
+
+
+def flush_all_pipelined_optimizers() -> None:
+    """Flush every in-flight step-pipelined AdamW stream across all registered optimizers (eval/checkpoint safety)."""
+    for opt in list(_pipelined_optimizers):
+        opt.flush_pipelined_steps()
 
 
 def _inv_divisor_scalar(device: torch.device, divisor: float) -> Tensor:
@@ -1026,6 +1058,144 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._grad_scale: Tensor | None = None
         self._grad_divisors: dict[int, float] = {}
         self._static_chunk_layouts: dict[tuple, _StaticChunkLayout] = {}
+        self._param_index_cache: dict[str, int] = {}
+        # Step-boundary layer-pipelined expert updates (opt-in via configure_step_pipelining).
+        self._pipe_param_to_layer: dict[int, int] = {}
+        self._pipe_layer_params: dict[int, list[Tensor]] = {}
+        self._pipe_min_free_vram_bytes: int = _DEFAULT_PIPE_MIN_FREE_VRAM_BYTES
+        self._pipe_streams: dict[int, torch.cuda.Stream] = {}
+        self._pipe_pending: dict[int, tuple[Any, torch.device | None, list[Any], Callable[[], None] | None]] = {}
+        self._pipe_allow_cpu_for_test: bool = False
+
+    def configure_step_pipelining(
+        self,
+        layer_expert_params: Sequence[Sequence[Tensor]],
+        *,
+        min_free_vram_bytes: int = _DEFAULT_PIPE_MIN_FREE_VRAM_BYTES,
+        allow_cpu_for_test: bool = False,
+    ) -> int:
+        """Schedule local expert parameter updates for layers ``1..L-1`` onto a low-priority CUDA stream inside
+        :meth:`step` (overlapped with Step ``t+1`` forward), while Layer ``0`` and all non-expert parameters update
+        synchronously. Every pipelined update uses the exact finalized global clip coefficient, divisor, skip flag,
+        and Philox rounding seeds, and is awaited via :meth:`wait_pipelined_layer` before Layer ``k`` reads its
+        weights. Returns the number of pipelined layers."""
+        self.flush_pipelined_steps()
+        for pid in list(self._pipe_param_to_layer):
+            _pipelined_param_registry.pop(pid, None)
+        self._pipe_param_to_layer.clear()
+        self._pipe_layer_params.clear()
+        self._pipe_min_free_vram_bytes = max(0, int(min_free_vram_bytes))
+        self._pipe_allow_cpu_for_test = bool(allow_cpu_for_test)
+
+        if not step_pipelined_adamw_enabled() or len(layer_expert_params) < 2:
+            return 0
+
+        owned = {id(p) for group in self.param_groups for p in group["params"]}
+        opt_ref = weakref.ref(self)
+        pipelined_layers = 0
+        # Layer 0 runs synchronously so Step t+1 Forward can enter Layer 0 with zero stall.
+        for layer_ord in range(1, len(layer_expert_params)):
+            valid_params: list[Tensor] = []
+            for p in layer_expert_params[layer_ord]:
+                if (
+                    id(p) in owned
+                    and type(p) in _PLAIN_TENSOR_TYPES
+                    and p.dtype in (torch.bfloat16, torch.float32)
+                    and not (hasattr(p, "_local_tensor") or type(p).__name__ == "DTensor")
+                ):
+                    valid_params.append(p)
+            if not valid_params:
+                continue
+            self._pipe_layer_params[layer_ord] = valid_params
+            for p in valid_params:
+                pid = id(p)
+                self._pipe_param_to_layer[pid] = layer_ord
+                _pipelined_param_registry[pid] = (opt_ref, layer_ord)
+            pipelined_layers += 1
+
+        if pipelined_layers > 0:
+            _pipelined_optimizers.add(self)
+        return pipelined_layers
+
+    def _get_pipe_stream(self, device: torch.device) -> torch.cuda.Stream:
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        stream = self._pipe_streams.get(idx)
+        if stream is None:
+            # Priority 0 (least priority) lets high-priority NCCL/DeepEP collectives preempt smoothly.
+            stream = torch.cuda.Stream(device=idx, priority=0)
+            self._pipe_streams[idx] = stream
+        return stream
+
+    def _can_pipeline_this_step(self) -> bool:
+        if not self._pipe_param_to_layer or not step_pipelined_adamw_enabled():
+            return False
+        if self._pipe_allow_cpu_for_test:
+            return True
+        if not self._use_triton or not torch.cuda.is_available():
+            return False
+        sample_dev: torch.device | None = None
+        grad_bytes = 0
+        for params in self._pipe_layer_params.values():
+            for p in params:
+                if not p.is_cuda:
+                    return False
+                if sample_dev is None:
+                    sample_dev = p.device
+                elif p.device != sample_dev:
+                    return False
+                g = p.grad
+                if g is not None:
+                    grad_bytes += g.numel() * g.element_size()
+        if sample_dev is None or torch.cuda.is_current_stream_capturing():
+            return False
+        free_vram, _ = torch.cuda.mem_get_info(sample_dev)
+        cached_unused = max(
+            0, int(torch.cuda.memory_reserved(sample_dev)) - int(torch.cuda.memory_allocated(sample_dev))
+        )
+        return (int(free_vram) + cached_unused) >= (self._pipe_min_free_vram_bytes + grad_bytes)
+
+    def wait_pipelined_layer(self, layer_ord: int) -> None:
+        """Await any pending step-pipelined expert update for ``layer_ord`` and release its held gradient refs."""
+        entry = self._pipe_pending.pop(layer_ord, None)
+        if entry is None:
+            return
+        ev_done, dev, kept_refs, cpu_thunk = entry
+        if cpu_thunk is not None:
+            cpu_thunk()
+        elif ev_done is not None and dev is not None:
+            torch.cuda.current_stream(dev).wait_event(ev_done)
+        kept_refs.clear()
+
+    def wait_pipelined_params(self, params: Iterable[Tensor]) -> None:
+        """Await pending step-pipelined updates for any parameter in ``params``."""
+        if not self._pipe_pending:
+            return
+        seen: set[int] = set()
+        for p in params:
+            layer_ord = self._pipe_param_to_layer.get(id(p))
+            if layer_ord is not None and layer_ord not in seen:
+                seen.add(layer_ord)
+                self.wait_pipelined_layer(layer_ord)
+
+    def flush_pipelined_steps(self) -> None:
+        """Synchronize and drain all in-flight step-pipelined expert updates (called before checkpoints/eval/step)."""
+        if not self._pipe_pending:
+            return
+        for layer_ord in sorted(self._pipe_pending):
+            self.wait_pipelined_layer(layer_ord)
+
+    def state_dict(self) -> dict[str, Any]:
+        self.flush_pipelined_steps()
+        return super().state_dict()
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        self.flush_pipelined_steps()
+        super().load_state_dict(state_dict)
+
+    def settle_step(self, skipped: bool) -> None:
+        if skipped and self._pipe_pending:
+            self.flush_pipelined_steps()
+        super().settle_step(skipped)
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -1045,6 +1215,10 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             self._grad_divisors[id(param)] = value
 
     def zero_grad(self, set_to_none: bool = True) -> None:
+        # In-place zero_grad(set_to_none=False) mutates grad buffers in place and must wait for opt_stream;
+        # set_to_none=True drops attribute refs safely while _pipe_pending + record_stream keep buffers alive.
+        if not set_to_none and self._pipe_pending:
+            self.flush_pipelined_steps()
         # Scales/divisors deferred for gradients that are being discarded must not reach the next step's.
         self._grad_scale = None
         self._grad_divisors.clear()
@@ -1052,6 +1226,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
     @torch.no_grad()
     def step(self, closure=None):
+        if self._pipe_pending:
+            self.flush_pipelined_steps()
         loss = None
         if closure is not None:
             with torch.enable_grad():
@@ -1071,11 +1247,19 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 scale_cache[key] = inv if grad_scale is None else grad_scale * inv
             return scale_cache[key]
 
+        pipeline_active = self._can_pipeline_this_step()
+        pipe_map = self._pipe_param_to_layer if pipeline_active else None
+        pipe_triton_by_layer: dict[int, dict[tuple[str, tuple], list[_FusedUpdate]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
+        pipe_cpu_thunks_by_layer: dict[int, list[Callable[[], None]]] = defaultdict(list)
+
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         pending_fp32: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         chunk_ordinals: dict[tuple, int] = defaultdict(int)
         layout_cache = self._static_chunk_layouts
+        param_idx_cache = self._param_index_cache
         fused_params = []
         plain_types = _PLAIN_TENSOR_TYPES
         divisor = _DIVISIBILITY_VAL
@@ -1114,6 +1298,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     continue
 
                 grad_divisor = grad_divisors.get(id(p), 1.0) if has_divisors else 1.0
+                pipe_layer_ord = pipe_map.get(id(p)) if pipe_map is not None else None
 
                 if use_triton and p.is_cuda:
                     if p.dtype == torch.bfloat16:
@@ -1136,7 +1321,11 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                             )
                             bf16_hp_cache[step] = hp
                             step_mix_cache[step] = splitmix_fn(_SR_KEY ^ step)
-                        seed = splitmix_fn(step_mix_cache[step] ^ param_index_fn(name)) & seed_mask
+                        p_idx = param_idx_cache.get(name)
+                        if p_idx is None:
+                            p_idx = param_index_fn(name)
+                            param_idx_cache[name] = p_idx
+                        seed = splitmix_fn(step_mix_cache[step] ^ p_idx) & seed_mask
                         local_g = grad if type(grad) in plain_types else to_local(grad)
                         ea = state["exp_avg"]
                         easq = state["exp_avg_sq"]
@@ -1158,8 +1347,12 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                             div,
                         )
                         launch_key = (key, grad_divisor)
+                        update = _FusedUpdate(p, (local_p, local_g, local_ea, local_easq), hp, seed, div)
+                        if pipe_layer_ord is not None:
+                            pipe_triton_by_layer[pipe_layer_ord][("bf16", launch_key)].append(update)
+                            continue
                         launch = pending[launch_key]
-                        launch.append(_FusedUpdate(p, (local_p, local_g, local_ea, local_easq), hp, seed, div))
+                        launch.append(update)
                         cap = launch_caps.get(dev)
                         if cap is None:
                             cap = _tensors_per_launch(dev)
@@ -1217,8 +1410,12 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                             div,
                         )
                         launch_key = (key, grad_divisor)
+                        update = _FusedUpdate(p, (local_p, local_g, local_ea, local_easq), hp_f32, 0, div)
+                        if pipe_layer_ord is not None:
+                            pipe_triton_by_layer[pipe_layer_ord][("fp32", launch_key)].append(update)
+                            continue
                         launch = pending_fp32[launch_key]
-                        launch.append(_FusedUpdate(p, (local_p, local_g, local_ea, local_easq), hp_f32, 0, div))
+                        launch.append(update)
                         cap = launch_caps.get(dev)
                         if cap is None:
                             cap = _tensors_per_launch(dev)
@@ -1240,6 +1437,33 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 bc2_sqrt = math.sqrt(1.0 - beta2**step)
                 eff_scale = resolve_scale(to_local(grad).device, grad_divisor)
                 if p.dtype == torch.bfloat16:
+                    p_idx = param_idx_cache.get(name)
+                    if p_idx is None:
+                        p_idx = param_index_fn(name)
+                        param_idx_cache[name] = p_idx
+                    seeds = sr_seed_pair(_SR_KEY, step, p_idx)
+                    if pipe_layer_ord is not None and self._pipe_allow_cpu_for_test:
+                        # Capture strong ref to grad so zero_grad(set_to_none=True) can clear p.grad immediately.
+                        ea_ref = state["exp_avg"]
+                        easq_ref = state["exp_avg_sq"]
+                        pipe_cpu_thunks_by_layer[pipe_layer_ord].append(
+                            lambda _p=p,
+                            _g=grad,
+                            _ea=ea_ref,
+                            _easq=easq_ref,
+                            _ss=step_size,
+                            _bc=bc2_sqrt,
+                            _e=eps,
+                            _wf=wd_factor,
+                            _b1=beta1,
+                            _b2=beta2,
+                            _sd=seeds,
+                            _sc=eff_scale,
+                            _sk=skip: (
+                                _eager_adam_bf16_step(_p, _g, _ea, _easq, _ss, _bc, _e, _wf, _b1, _b2, _sd, _sc, _sk)
+                            )
+                        )
+                        continue
                     _eager_adam_bf16_step(
                         p,
                         grad,
@@ -1251,7 +1475,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         wd_factor,
                         beta1,
                         beta2,
-                        sr_seed_pair(_SR_KEY, step, sr_param_index(name)),
+                        seeds,
                         eff_scale,
                         skip,
                     )
@@ -1305,6 +1529,69 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     layout_cache=layout_cache,
                     cache_key=(ord_key, ord_idx),
                 )
+
+        # Launch pipelined expert layers (1..L-1) in forward order onto low-priority opt_stream so they overlap
+        # cleanly with Step t+1 Forward; wait_pipelined_layer(k) fences right before Layer k reads its weights.
+        if pipe_triton_by_layer:
+            first_group = next(iter(pipe_triton_by_layer.values()))
+            first_updates = next(iter(first_group.values()))
+            pipe_dev = first_updates[0].tensors[0].device
+            cur_stream = torch.cuda.current_stream(pipe_dev)
+            opt_stream = self._get_pipe_stream(pipe_dev)
+            ev_ready = torch.cuda.Event()
+            ev_ready.record(cur_stream)
+            opt_stream.wait_event(ev_ready)
+            if skip is not None:
+                skip.record_stream(opt_stream)
+            if grad_scale is not None:
+                grad_scale.record_stream(opt_stream)
+            for layer_ord in sorted(pipe_triton_by_layer):
+                kept_refs: list[Any] = []
+                if skip is not None:
+                    kept_refs.append(skip)
+                if grad_scale is not None:
+                    kept_refs.append(grad_scale)
+                layer_buckets = pipe_triton_by_layer[layer_ord]
+                with torch.cuda.stream(opt_stream):
+                    for (kind, launch_key), updates_k in layer_buckets.items():
+                        dev = updates_k[0].tensors[0].device
+                        eff_scale = resolve_scale(dev, launch_key[1])
+                        if eff_scale is not None:
+                            eff_scale.record_stream(opt_stream)
+                            kept_refs.append(eff_scale)
+                        cap = launch_caps.get(dev)
+                        if cap is None:
+                            cap = _tensors_per_launch(dev)
+                            launch_caps[dev] = cap
+                        for u in updates_k:
+                            for t in u.tensors:
+                                t.record_stream(opt_stream)
+                            kept_refs.append(u.tensors[1])
+                        for start in range(0, len(updates_k), cap):
+                            chunk = updates_k[start : start + cap]
+                            c_key = ("pipe", layer_ord, kind, launch_key, start)
+                            if kind == "bf16":
+                                _fused_adam_bf16_step(
+                                    chunk, eff_scale, skip, layout_cache=layout_cache, cache_key=c_key
+                                )
+                            else:
+                                _fused_adam_fp32_step(
+                                    chunk, eff_scale, skip, layout_cache=layout_cache, cache_key=c_key
+                                )
+                    ev_done = torch.cuda.Event()
+                    ev_done.record(opt_stream)
+                self._pipe_pending[layer_ord] = (ev_done, pipe_dev, kept_refs, None)
+
+        if pipe_cpu_thunks_by_layer:
+            for layer_ord in sorted(pipe_cpu_thunks_by_layer):
+                thunks = pipe_cpu_thunks_by_layer[layer_ord]
+
+                def _run_layer_thunks(_thunks=thunks) -> None:
+                    for fn in _thunks:
+                        fn()
+
+                self._pipe_pending[layer_ord] = (None, None, [], _run_layer_thunks)
+
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
         return loss

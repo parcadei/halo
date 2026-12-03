@@ -617,7 +617,8 @@ if triton is not None and tl is not None:
     def _ssd_chunk_scan_fwd_kernel(
         x_ptr,
         CB_ptr,
-        y_off_raw_ptr,
+        C_pack_ptr,
+        prev_states_ptr,
         D_ptr,
         dt_eff_ptr,
         dA_cs_ptr,
@@ -638,6 +639,8 @@ if triton is not None and tl is not None:
         L: tl.constexpr,
         P: tl.constexpr,
         P_PAD: tl.constexpr,
+        N: tl.constexpr,
+        BLOCK_N_OFF: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_K: tl.constexpr,
         HAS_D: tl.constexpr,
@@ -651,7 +654,6 @@ if triton is not None and tl is not None:
         b = pid_bc // nchunks_i64
         c = pid_bc % nchunks_i64
         g = h // H_PER_G
-        q = h % H_PER_G
         bcg = pid_bc * G + g
         t0 = c * L
         m0 = m_tile * BLOCK_M
@@ -676,14 +678,24 @@ if triton is not None and tl is not None:
 
         if c_in_i32 != 0:
             off_decay = _safe_exp(a_m, valid_off)
-            y_off_m = tl.load(
-                y_off_raw_ptr
-                + ((bcg * L + m_offs[:, None].to(tl.int64)) * H_PER_G + q) * P
-                + p_offs[None, :].to(tl.int64),
-                mask=valid_off[:, None] & in_p[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            y_acc = tl.where(valid_off[:, None], y_off_m * off_decay[:, None], 0.0)
+            y_off_acc = tl.zeros((BLOCK_M, P_PAD), dtype=tl.float32)
+            c_base = bcg * (L * N)
+            ps_base = (pid_bc * H + h) * (P * N)
+            for n0 in range(0, N, BLOCK_N_OFF):
+                n_offs = n0 + tl.arange(0, BLOCK_N_OFF)
+                in_n = n_offs < N
+                c_mn = tl.load(
+                    C_pack_ptr + c_base + m_offs[:, None].to(tl.int64) * N + n_offs[None, :].to(tl.int64),
+                    mask=valid_off[:, None] & in_n[None, :],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                ps_np = tl.load(
+                    prev_states_ptr + ps_base + p_offs[None, :].to(tl.int64) * N + n_offs[:, None].to(tl.int64),
+                    mask=in_n[:, None] & in_p[None, :],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                y_off_acc = tl.dot(c_mn, ps_np, y_off_acc)
+            y_acc = tl.where(valid_off[:, None], y_off_acc * off_decay[:, None], 0.0)
         else:
             y_acc = tl.zeros((BLOCK_M, P_PAD), dtype=tl.float32)
 
@@ -736,7 +748,8 @@ if triton is not None and tl is not None:
     @triton.jit(do_not_specialize=["T", "nchunks"])
     def _ssd_bwd_prep_doutw_ddAoff_kernel(
         dout_ptr,
-        y_off_raw_ptr,
+        C_pack_ptr,
+        prev_states_ptr,
         dA_cs_ptr,
         seg_id_ptr,
         carry_in_ptr,
@@ -753,6 +766,8 @@ if triton is not None and tl is not None:
         L: tl.constexpr,
         P: tl.constexpr,
         P_PAD: tl.constexpr,
+        N: tl.constexpr,
+        BLOCK_N_OFF: tl.constexpr,
         BLOCK_L: tl.constexpr,
         HAS_SEQ_IDX: tl.constexpr,
     ):
@@ -797,11 +812,23 @@ if triton is not None and tl is not None:
                 mask=valid_off[:, None] & in_p[None, :],
                 other=0.0,
             ).to(tl.float32)
-            y_off_l = tl.load(
-                y_off_raw_ptr + out_off,
-                mask=valid_off[:, None] & in_p[None, :],
-                other=0.0,
-            ).to(tl.float32)
+            y_off_l = tl.zeros((BLOCK_L, P_PAD), dtype=tl.float32)
+            c_base = bcg * (L * N)
+            ps_base = (pid_bc * H + h) * (P * N)
+            for n0 in range(0, N, BLOCK_N_OFF):
+                n_offs = n0 + tl.arange(0, BLOCK_N_OFF)
+                in_n = n_offs < N
+                c_ln = tl.load(
+                    C_pack_ptr + c_base + l_offs[:, None].to(tl.int64) * N + n_offs[None, :].to(tl.int64),
+                    mask=valid_off[:, None] & in_n[None, :],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                ps_np = tl.load(
+                    prev_states_ptr + ps_base + p_offs[None, :].to(tl.int64) * N + n_offs[:, None].to(tl.int64),
+                    mask=in_n[:, None] & in_p[None, :],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                y_off_l = tl.dot(c_ln, ps_np, y_off_l)
             dw_f32 = tl.where(valid_off[:, None], dout_l * off_decay[:, None], 0.0)
             ddA_off_l = tl.where(valid_off, tl.sum(dw_f32 * y_off_l, axis=1), 0.0)
             tl.store(dout_w_ptr + out_off, dw_f32.to(tl.bfloat16), mask=in_l[:, None] & in_p[None, :])
@@ -996,7 +1023,8 @@ if triton is not None and tl is not None:
     def _ssd_bwd_dx_ddt_kernel(
         x_ptr,
         CB_ptr,
-        du_state_raw_ptr,
+        B_pack_ptr,
+        dS_ptr,
         D_ptr,
         dout_ptr,
         dt_eff_ptr,
@@ -1025,6 +1053,8 @@ if triton is not None and tl is not None:
         L: tl.constexpr,
         P: tl.constexpr,
         P_PAD: tl.constexpr,
+        N: tl.constexpr,
+        BLOCK_N_OFF: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_K: tl.constexpr,
         NUM_M_TILES: tl.constexpr,
@@ -1065,14 +1095,27 @@ if triton is not None and tl is not None:
             valid_state = valid_s
 
         state_decay = _safe_exp(a_last - a_s, valid_state)
-        du_state_raw = tl.load(
-            du_state_raw_ptr
-            + ((bcg * L + s_offs[:, None].to(tl.int64)) * H_PER_G + q) * P
-            + p_offs[None, :].to(tl.int64),
-            mask=valid_state[:, None] & in_p[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        du_acc = tl.where(valid_state[:, None], du_state_raw * state_decay[:, None], 0.0)
+        if c < nchunks_i64 - 1:
+            du_state_acc = tl.zeros((BLOCK_M, P_PAD), dtype=tl.float32)
+            b_base = bcg * (L * N)
+            ds_base = (pid_bc * H + h) * (P * N)
+            for n0 in range(0, N, BLOCK_N_OFF):
+                n_offs = n0 + tl.arange(0, BLOCK_N_OFF)
+                in_n = n_offs < N
+                b_sn = tl.load(
+                    B_pack_ptr + b_base + s_offs[:, None].to(tl.int64) * N + n_offs[None, :].to(tl.int64),
+                    mask=valid_state[:, None] & in_n[None, :],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                ds_np = tl.load(
+                    dS_ptr + ds_base + p_offs[None, :].to(tl.int64) * N + n_offs[:, None].to(tl.int64),
+                    mask=in_n[:, None] & in_p[None, :],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                du_state_acc = tl.dot(b_sn, ds_np, du_state_acc)
+            du_acc = tl.where(valid_state[:, None], du_state_acc * state_decay[:, None], 0.0)
+        else:
+            du_acc = tl.zeros((BLOCK_M, P_PAD), dtype=tl.float32)
 
         # Fold state-term ddA_cs_state_neg and state_dot_partial via associativity (<B, dB_state> == <x*dt, du_state>).
         x_base = b * stride_xb + h * stride_xh
@@ -1485,6 +1528,56 @@ if triton is not None and tl is not None:
         if HAS_DT_BIAS:
             tl.store(ddt_bias_partial_ptr + pid_bc * H + h_offs, ddt_bias_part, mask=in_h)
 
+    @triton.jit(do_not_specialize=["bc_total"])
+    def _ssd_bwd_reduce_head_grads_kernel(
+        dA_partial_ptr,
+        ddt_bias_partial_ptr,
+        dD_partial_ptr,
+        dA_out_ptr,
+        ddt_bias_out_ptr,
+        dD_out_ptr,
+        bc_total,
+        H: tl.constexpr,
+        NUM_M_TILES: tl.constexpr,
+        M_TILES_PAD: tl.constexpr,
+        BLOCK_BC: tl.constexpr,
+        WRITE_DA: tl.constexpr,
+        WRITE_DDT_BIAS: tl.constexpr,
+        WRITE_DD: tl.constexpr,
+    ):
+        """Fuse the 3 tiny per-head backward partial reductions (``dA``, ``ddt_bias``, ``dD``) + target-dtype casts
+        into one single launch (eliminating 2 extra kernels + 2 ``aten::to`` calls per Mamba layer)."""
+        h = tl.program_id(0).to(tl.int64)
+        bc_total_i64 = tl.full((), 0, dtype=tl.int64) + bc_total
+        da_acc = tl.full((), 0.0, dtype=tl.float32)
+        db_acc = tl.full((), 0.0, dtype=tl.float32)
+        dd_acc = tl.full((), 0.0, dtype=tl.float32)
+        mt_offs = tl.arange(0, M_TILES_PAD).to(tl.int64)
+        in_mt = mt_offs < NUM_M_TILES
+
+        for bc0 in range(0, bc_total, BLOCK_BC):
+            bc_offs = bc0 + tl.arange(0, BLOCK_BC).to(tl.int64)
+            valid_bc = bc_offs < bc_total_i64
+            base_h = bc_offs * H + h
+            if WRITE_DA:
+                da_acc = da_acc + tl.sum(tl.load(dA_partial_ptr + base_h, mask=valid_bc, other=0.0), axis=0)
+            if WRITE_DDT_BIAS:
+                db_acc = db_acc + tl.sum(tl.load(ddt_bias_partial_ptr + base_h, mask=valid_bc, other=0.0), axis=0)
+            if WRITE_DD:
+                dd_vals = tl.load(
+                    dD_partial_ptr + base_h[:, None] * NUM_M_TILES + mt_offs[None, :],
+                    mask=valid_bc[:, None] & in_mt[None, :],
+                    other=0.0,
+                )
+                dd_acc = dd_acc + tl.sum(tl.sum(dd_vals, axis=1), axis=0)
+
+        if WRITE_DA:
+            tl.store(dA_out_ptr + h, da_acc.to(dA_out_ptr.dtype.element_ty))
+        if WRITE_DDT_BIAS:
+            tl.store(ddt_bias_out_ptr + h, db_acc.to(ddt_bias_out_ptr.dtype.element_ty))
+        if WRITE_DD:
+            tl.store(dD_out_ptr + h, dd_acc.to(dD_out_ptr.dtype.element_ty))
+
 
 _DUMMY_I32_CACHE: dict[torch.device, torch.Tensor] = {}
 
@@ -1534,7 +1627,8 @@ def _mamba2_ssd_fwd_impl(
         bcg = batch * nchunks * groups
         p_pad = max(_MIN_EXTENT, _next_pow2(head_dim))
         n_pad = max(_MIN_EXTENT, _next_pow2(dstate))
-        block_l = min(32, _next_pow2(chunk_size))
+        block_n_off = max(_MIN_EXTENT, min(64, n_pad))
+        block_l = max(_MIN_EXTENT, min(32, _next_pow2(chunk_size)))
         num_l_tiles = triton.cdiv(chunk_size, block_l)
         stages_scan, block_m_scan, block_k_scan = _scan_tile_config(device, chunk_size, p_pad)
 
@@ -1705,14 +1799,14 @@ def _mamba2_ssd_fwd_impl(
             del S_part, gamma_part, ct_part
         del chunk_states
 
-        # Stage F4: cuBLAS WGMMA y_off_raw + zero-spill causal chunk scan over shared CB.
-        y_off_raw = torch.bmm(C_pack, prev_states.view(bcg, heads_per_group * head_dim, dstate).transpose(1, 2))
+        # Stage F4: fused C_pack @ prev_states^T + zero-spill causal chunk scan over shared CB (no y_off_raw HBM).
         y = torch.empty(x.shape, device=device, dtype=x.dtype)
         num_m_tiles_scan = triton.cdiv(chunk_size, block_m_scan)
         _ssd_chunk_scan_fwd_kernel[(batch * nchunks, heads, num_m_tiles_scan)](
             x,
             CB,
-            y_off_raw,
+            C_pack,
+            prev_states,
             D_f32 if D_f32 is not None else A_f32,
             dt_eff,
             dA_cs,
@@ -1733,6 +1827,8 @@ def _mamba2_ssd_fwd_impl(
             L=chunk_size,
             P=head_dim,
             P_PAD=p_pad,
+            N=dstate,
+            BLOCK_N_OFF=block_n_off,
             BLOCK_M=block_m_scan,
             BLOCK_K=block_k_scan,
             HAS_D=D_f32 is not None,
@@ -1740,7 +1836,6 @@ def _mamba2_ssd_fwd_impl(
             num_warps=4,
             num_stages=stages_scan,
         )
-        del y_off_raw
 
     saved = (
         x,
@@ -1832,19 +1927,20 @@ def _mamba2_ssd_bwd_impl(
 
         p_pad = max(_MIN_EXTENT, _next_pow2(head_dim))
         n_pad = max(_MIN_EXTENT, _next_pow2(dstate))
-        block_l = min(32, _next_pow2(chunk_size))
+        block_n_off = max(_MIN_EXTENT, min(64, n_pad))
+        block_l = max(_MIN_EXTENT, min(32, _next_pow2(chunk_size)))
         num_l_tiles = triton.cdiv(chunk_size, block_l)
         stages_scan, block_m_scan, block_k_scan = _scan_tile_config(device, chunk_size, p_pad)
         stages_dcb, block_m_dcb, block_k_dcb = _dcb_tile_config(device, chunk_size)
 
-        # Stage B1: y_off_raw + fused dout_w / ddA_cs_off prep + fp32 dP via cuBLAS WGMMA.
+        # Stage B1: fused C_pack @ prev_states^T + dout_w / ddA_cs_off prep (no y_off_raw HBM) + fp32 dP via WGMMA.
         prev_g = prev_states.view(bcg, heads_per_group * head_dim, dstate)
-        y_off_raw = torch.bmm(C_pack, prev_g.transpose(1, 2))
         dout_w = torch.empty((bcg, chunk_size, heads_per_group * head_dim), device=device, dtype=x.dtype)
         ddA_cs_off = torch.empty((batch, nchunks, heads, chunk_size), device=device, dtype=torch.float32)
         _ssd_bwd_prep_doutw_ddAoff_kernel[(batch * nchunks, heads, num_l_tiles)](
             dout,
-            y_off_raw,
+            C_pack,
+            prev_states,
             dA_cs,
             seg_id_t,
             carry_in_t,
@@ -1861,11 +1957,12 @@ def _mamba2_ssd_bwd_impl(
             L=chunk_size,
             P=head_dim,
             P_PAD=p_pad,
+            N=dstate,
+            BLOCK_N_OFF=block_n_off,
             BLOCK_L=block_l,
             HAS_SEQ_IDX=has_seq_idx,
             num_warps=4,
         )
-        del y_off_raw
         dP = torch.bmm(dout_w.transpose(1, 2), C_pack)
 
         # Stage B2: reverse FP32 state passing (2-stage Intra-Card-CP when nchunks >= 16) -> BF16 dS + ddA_end partials.
@@ -1944,9 +2041,8 @@ def _mamba2_ssd_bwd_impl(
             del dS_part, gamma_part, ct_part
         del dP
 
-        # Stage B3: du_state_raw via cuBLAS WGMMA + transposed-read CB dx/ddt + fused x_w emission for Stage B4b.
+        # Stage B3: fused B_pack @ dS^T + transposed-read CB dx/ddt + fused x_w emission (no du_state_raw HBM).
         dS_g = dS.view(bcg, heads_per_group * head_dim, dstate)
-        du_state_raw = torch.bmm(B_pack, dS_g.transpose(1, 2))
 
         num_m_tiles_scan = triton.cdiv(chunk_size, block_m_scan)
         dx = dx_out if dx_out is not None else torch.empty(x.shape, device=device, dtype=x.dtype)
@@ -1963,7 +2059,8 @@ def _mamba2_ssd_bwd_impl(
         _ssd_bwd_dx_ddt_kernel[(batch * nchunks, heads, num_m_tiles_scan)](
             x,
             CB,
-            du_state_raw,
+            B_pack,
+            dS,
             D_c if has_D else A,
             dout,
             dt_eff,
@@ -1992,6 +2089,8 @@ def _mamba2_ssd_bwd_impl(
             L=chunk_size,
             P=head_dim,
             P_PAD=p_pad,
+            N=dstate,
+            BLOCK_N_OFF=block_n_off,
             BLOCK_M=block_m_scan,
             BLOCK_K=block_k_scan,
             NUM_M_TILES=num_m_tiles_scan,
@@ -2001,12 +2100,7 @@ def _mamba2_ssd_bwd_impl(
             num_warps=4,
             num_stages=stages_scan,
         )
-        del du_state_raw
-        if has_D and need_dD:
-            dD_f32 = dD_partial.sum(dim=(0, 1, 3))
-            dD = dD_f32 if dD_f32.dtype == d_dtype else dD_f32.to(d_dtype)
-        else:
-            dD = None
+        dD: torch.Tensor | None = None
 
         # Stage B4a: single lower-triangular dM = dout @ x^T -> group-summed dCB_g + cancellation-free ddA partials.
         num_m_tiles_dcb = triton.cdiv(chunk_size, block_m_dcb)
@@ -2107,12 +2201,15 @@ def _mamba2_ssd_bwd_impl(
             )
         del dB_acc, dC_acc
 
-        # Stage B5: fold all ddA_cs partials + segmented reverse cumsum -> dA, ddt, ddt_bias.
+        # Stage B5: fold all ddA_cs partials + segmented reverse cumsum -> ddt + single-launch head-grad reductions.
         ddt: torch.Tensor | None = None
         dA: torch.Tensor | None = None
         ddt_bias: torch.Tensor | None = None
         has_dt_bias = dt_bias_c is not None
-        if need_ddt or need_dA or (has_dt_bias and need_ddt_bias):
+        need_any_dt_stage = need_ddt or need_dA or (has_dt_bias and need_ddt_bias)
+        dA_partial = A
+        ddt_bias_partial = A
+        if need_any_dt_stage:
             has_dt_min, has_dt_max, dt_min_val, dt_max_val = _dt_clamp_flags(dt_softplus, dt_limit)
             ddt = torch.empty(dt.shape, device=device, dtype=dt.dtype)
             dA_partial = torch.empty((batch, nchunks, heads), device=device, dtype=torch.float32)
@@ -2162,16 +2259,37 @@ def _mamba2_ssd_bwd_impl(
                 HAS_SEQ_IDX=has_seq_idx,
                 num_warps=2,
             )
-            if need_dA:
-                dA_f32 = dA_partial.sum(dim=(0, 1))
-                dA = dA_f32 if dA_f32.dtype == a_dtype else dA_f32.to(a_dtype)
-            else:
-                dA = None
-            if has_dt_bias and need_ddt_bias:
-                ddt_b_f32 = ddt_bias_partial.sum(dim=(0, 1))
-                ddt_bias = ddt_b_f32 if ddt_b_f32.dtype == dt_bias_dtype else ddt_b_f32.to(dt_bias_dtype)
-            else:
-                ddt_bias = None
+
+        write_dA = need_dA
+        write_ddt_bias = has_dt_bias and need_ddt_bias
+        write_dD = has_D and need_dD
+        if write_dA or write_ddt_bias or write_dD:
+            if write_dA:
+                dA = torch.empty((heads,), device=device, dtype=a_dtype)
+            if write_ddt_bias:
+                ddt_bias = torch.empty((heads,), device=device, dtype=dt_bias_dtype)
+            if write_dD:
+                dD = torch.empty((heads,), device=device, dtype=d_dtype)
+            bc_total = batch * nchunks
+            block_bc = max(16, min(64, _next_pow2(bc_total)))
+            m_tiles_pad = max(2, _next_pow2(num_m_tiles_scan))
+            _ssd_bwd_reduce_head_grads_kernel[(heads,)](
+                dA_partial,
+                ddt_bias_partial,
+                dD_partial,
+                dA if dA is not None else A,
+                ddt_bias if ddt_bias is not None else A,
+                dD if dD is not None else A,
+                bc_total,
+                H=heads,
+                NUM_M_TILES=num_m_tiles_scan,
+                M_TILES_PAD=m_tiles_pad,
+                BLOCK_BC=block_bc,
+                WRITE_DA=write_dA,
+                WRITE_DDT_BIAS=write_ddt_bias,
+                WRITE_DD=write_dD,
+                num_warps=2,
+            )
 
     return (
         dx if need_dx else None,

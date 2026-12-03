@@ -2,6 +2,7 @@
 document, and the two values no serving engine reads the way upstream's trainer does. Idempotent; a moved upstream
 signature fails loud. The composite's head accessors, which change no forward, are set at import."""
 
+import contextlib
 import functools
 import logging
 import sys
@@ -41,6 +42,8 @@ from halo.kernels.nemotron_gated_norm import (
 from halo.kernels.nemotron_sonic_moe import (
     _SPLIT_SANDWICH_MIN_TOKENS,
     SONIC_MOE_DTYPES,
+    _wait_pipelined_expert_params,
+    flush_deferred_nemotron_dw1,
     nemotron_sonic_moe_enabled,
     nemotron_sonic_moe_grouped,
     nemotron_split_sandwich_moe_forward,
@@ -51,8 +54,11 @@ from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass, patch_layer_forward
 from halo.models.introspection.config_access import config_model_types
 from halo.models.kernel_warmups import register_kernel_warmup
+from halo.models.nemotron_cuda_graphs import active_mamba_graph_runner, get_mamba_graph_runner
+from halo.models.nemotron_ep_sync import flush_all_coalesced_dp_allreduce, install_coalesced_dp_allreduce
 from halo.models.row_documents import row_documents
 from halo.models.tape_sac import (
+    TIER_0,
     TIER_1,
     TIER_F,
     TIER_OFFLOAD,
@@ -490,6 +496,58 @@ def _patch_mamba_mixer() -> None:
             and hidden_states.dtype == torch.bfloat16
         ):
             dtype = hidden_states.dtype
+            seq_idx = kwargs.get("seq_idx")
+            graph_runner = active_mamba_graph_runner()
+            extra_kw = {k: v for k, v in kwargs.items() if k != "seq_idx"}
+            if (
+                graph_runner is not None
+                and attention_mask is None
+                and not extra_kw
+                and self.training
+                and torch.is_grad_enabled()
+                and not in_backward_pass()
+                and self.conv_dim == self.intermediate_size + 2 * self.n_groups * self.ssm_state_size
+                and 16 <= self.chunk_size <= 256
+                and 16 <= self.head_dim <= 128
+                and 16 <= self.ssm_state_size <= 128
+                and self.num_heads % self.n_groups == 0
+                and (seq_idx is None or (seq_idx.is_cuda and seq_idx.dtype == torch.int32 and seq_idx.ndim == 2))
+            ):
+
+                def _eager_mamba_body(h_in: torch.Tensor, s_idx: torch.Tensor | None) -> torch.Tensor:
+                    proj = self.in_proj(h_in)
+                    g_part, xbc_part, dt_part = proj.split(
+                        [self.intermediate_size, self.conv_dim, self.num_heads], dim=-1
+                    )
+                    conv_kw = {"seq_idx": s_idx} if s_idx is not None else {}
+                    xbc_part = nemotron_modeling.causal_conv1d_fn(
+                        xbc_part.transpose(1, 2),
+                        self.conv1d.weight.squeeze(1),
+                        self.conv1d.bias,
+                        activation=self.activation,
+                        **conv_kw,
+                    ).transpose(1, 2)
+                    a_vec = -torch.exp(self.A_log.float())
+                    scan_out = mamba2_ssd_packed_xbc(
+                        xbc_part,
+                        dt_part,
+                        a_vec,
+                        self.num_heads,
+                        self.head_dim,
+                        self.n_groups,
+                        self.ssm_state_size,
+                        self.chunk_size,
+                        D=self.D,
+                        dt_bias=self.dt_bias,
+                        dt_softplus=True,
+                        dt_limit=self.time_step_limit,
+                        seq_idx=s_idx,
+                    )
+                    scan_out = self.norm(scan_out, g_part)
+                    return self.out_proj(scan_out if scan_out.dtype == dtype else scan_out.to(dtype))
+
+                return graph_runner.run_mixer(self, hidden_states, seq_idx, _eager_mamba_body)
+
             masked_hidden = nemotron_modeling.apply_mask_to_padding_states(hidden_states, attention_mask)
             projected_states = self.in_proj(masked_hidden)
             gate, hidden_states_B_C, dt = projected_states.split(
@@ -506,7 +564,6 @@ def _patch_mamba_mixer() -> None:
                 hidden_states_B_C.transpose(1, 2), attention_mask
             )
             A = -torch.exp(self.A_log.float())
-            seq_idx = kwargs.get("seq_idx")
             if mamba2_ssd_packed_xbc_supported(
                 hidden_states_B_C,
                 dt,
@@ -959,6 +1016,7 @@ def _run_split_sandwich_moe(moe: nn.Module, normed_hidden: torch.Tensor) -> torc
         int(moe.ep_size),
         normed_hidden.dtype,
         allow_async=True,
+        defer_dw1=bool(moe.training and int(getattr(moe, "ep_size", 1)) > 1),
     )
     return out_flat.view(*orig_shape)
 
@@ -997,7 +1055,13 @@ def _patch_block_forward() -> None:
                         residual = residual.to(torch.float32)
                     if use_split and normed.dtype in SONIC_MOE_DTYPES:
                         return residual + _run_split_sandwich_moe(self.mixer, normed)
+                    up_proj = getattr(self.mixer, "up_proj", None)
+                    if isinstance(up_proj, torch.Tensor):
+                        _wait_pipelined_expert_params(up_proj)
                     return residual + _run_ep_shared_overlapped_moe(self.mixer, normed)
+                up_proj = getattr(self.mixer, "up_proj", None)
+                if isinstance(up_proj, torch.Tensor):
+                    _wait_pipelined_expert_params(up_proj)
             return original_forward(
                 self,
                 hidden_states,
@@ -1047,22 +1111,55 @@ def _patch_model_tape_sac() -> None:
             self._halo_tape_sac_controller = controller
         token_tensor = inputs_embeds if inputs_embeds is not None else input_ids
         effective_cache = cache if cache is not None else kwargs.get("past_key_values")
+        if self.training:
+            # Lazily replace per-parameter synchronous EP router/shared-expert AllReduce hooks with 4-layer
+            # coalesced async FP32 buckets (runs after PEFT reattach_dp_average_grad_hooks & FSDP2 wrap).
+            install_coalesced_dp_allreduce(self)
+        else:
+            opt_mod = sys.modules.get("halo.optimizers.adamw_bf16")
+            if opt_mod is not None:
+                flush_fn = getattr(opt_mod, "flush_all_pipelined_optimizers", None)
+                if flush_fn is not None:
+                    flush_fn()
         with controller.step_context(
             token_tensor,
             training=self.training,
             use_cache=use_cache,
             cache=effective_cache,
         ) as tiers:
-            out = original_forward(
-                self,
-                input_ids=input_ids,
-                inputs_embeds=inputs_embeds,
-                position_ids=position_ids,
-                cache=cache,
-                use_cache=use_cache,
-                attention_mask=attention_mask,
-                **kwargs,
+            use_mamba_graphs = (
+                self.training
+                and torch.is_grad_enabled()
+                and effective_cache is None
+                and not use_cache
+                and token_tensor is not None
+                and token_tensor.ndim >= 2
+                and attention_mask is None
             )
+            if use_mamba_graphs:
+                all_tier_0 = (tiers is not None and all(t == TIER_0 for t in tiers)) or (
+                    tiers is None and not any(getattr(layer, "gradient_checkpointing", False) for layer in self.layers)
+                )
+                graph_ctx = get_mamba_graph_runner(self).step_scope(
+                    self.layers,
+                    batch_size=int(token_tensor.shape[0]),
+                    seq_len=int(token_tensor.shape[1]),
+                    device=token_tensor.device,
+                    all_tier_0=all_tier_0,
+                )
+            else:
+                graph_ctx = contextlib.nullcontext()
+            with graph_ctx:
+                out = original_forward(
+                    self,
+                    input_ids=input_ids,
+                    inputs_embeds=inputs_embeds,
+                    position_ids=position_ids,
+                    cache=cache,
+                    use_cache=use_cache,
+                    attention_mask=attention_mask,
+                    **kwargs,
+                )
             if tiers is not None:
                 last_h = out[0] if isinstance(out, tuple) else getattr(out, "last_hidden_state", None)
                 controller.track_in_flight(last_h)
@@ -1374,6 +1471,65 @@ def _nemotron_deferrable_expert_optimizer(
     return optimizer
 
 
+def _maybe_configure_step_pipelined_adamw(trainer: Any) -> None:
+    """Idempotently wire Step-Boundary Layer-Pipelined Expert AdamW on ``NemotronH`` EP trainers (0 sensitive paths)."""
+    if getattr(trainer, "_materializing_optimizer_state", False):
+        return
+    optimizer = getattr(trainer, "optimizer", None)
+    optimizer = getattr(optimizer, "optimizer", optimizer)
+    if (
+        optimizer is None
+        or getattr(optimizer, "_halo_nemotron_pipe_configured", False)
+        or not hasattr(optimizer, "configure_step_pipelining")
+    ):
+        return
+    top_model_fn = getattr(trainer, "_top_level_model", None)
+    top_model = top_model_fn() if callable(top_model_fn) else getattr(trainer, "model", None)
+    if top_model is None or not _is_nemotron_h_model(top_model):
+        return
+    ep_cfg = getattr(trainer, "_ep_config", None)
+    if ep_cfg is None or getattr(ep_cfg, "expert_lora", None) is not None:
+        return
+    layer_expert_params: list[list[nn.Parameter]] = []
+    for mod in top_model.modules():
+        if type(mod).__name__ != "EPNemotronHMoELayer":
+            continue
+        up = getattr(mod, "up_proj", None)
+        down = getattr(mod, "down_proj", None)
+        if (
+            isinstance(up, nn.Parameter)
+            and isinstance(down, nn.Parameter)
+            and up.requires_grad
+            and down.requires_grad
+            and not _is_dtensor(up)
+            and not _is_dtensor(down)
+        ):
+            layer_expert_params.append([up, down])
+    optimizer._halo_nemotron_pipe_configured = True
+    if len(layer_expert_params) < 2:
+        return
+    n_piped = optimizer.configure_step_pipelining(layer_expert_params)
+    if n_piped > 0:
+        if not getattr(top_model, "_halo_nemotron_pipe_sd_hook", False):
+            # Ensure model.state_dict() / checkpoint saves always see completed expert parameter updates.
+            def _flush_before_state_dict(_mod: nn.Module, _prefix: str, _keep_vars: bool) -> None:
+                opt_mod = sys.modules.get("halo.optimizers.adamw_bf16")
+                if opt_mod is not None:
+                    flush_fn = getattr(opt_mod, "flush_all_pipelined_optimizers", None)
+                    if flush_fn is not None:
+                        flush_fn()
+
+            top_model.register_state_dict_pre_hook(_flush_before_state_dict)
+            top_model._halo_nemotron_pipe_sd_hook = True
+        if is_global_main_process():
+            logger.info(
+                "Nemotron-H step-boundary pipelined expert AdamWBF16 enabled: %d/%d MoE layers overlapped with next "
+                "forward",
+                n_piped,
+                len(layer_expert_params),
+            )
+
+
 def _patch_grad_norm_and_expert_divide() -> bool:
     """Install idempotent 0-sensitive-path hooks for fused Triton ``local_grad_norm_sq`` (replaces hundreds of
     ``multi_tensor_apply_kernel`` launches with ~2-3 fused launches) and Nemotron-H single-group EP power-of-two
@@ -1422,21 +1578,28 @@ def _patch_grad_norm_and_expert_divide() -> bool:
 
         @functools.wraps(orig_global_norm_clip)
         def _patched_global_norm_clip(self, path: str, sync, *, defer_to_optimizer: bool):
-            if not defer_to_optimizer:
-                return orig_global_norm_clip(self, path, sync, defer_to_optimizer=False)
-
             def _wrapped_sync(params: list) -> None:
+                # Guarantee any deferred dW1 and coalesced async replicated-param AllReduce buckets finish
+                # before global grad-norm computation and optimizer.step().
+                flush_deferred_nemotron_dw1()
+                flush_all_coalesced_dp_allreduce()
+                if not defer_to_optimizer:
+                    sync(params)
+                    return
                 can_defer = _defer_expert_divide_enabled() and self._grad_scale_deferring_optimizer(params) is not None
                 self._nemotron_defer_expert_divide_active = can_defer
+                _maybe_configure_step_pipelined_adamw(self)
                 try:
                     sync(params)
                 finally:
                     self._nemotron_defer_expert_divide_active = False
 
-            return orig_global_norm_clip(self, path, _wrapped_sync, defer_to_optimizer=True)
+            return orig_global_norm_clip(self, path, _wrapped_sync, defer_to_optimizer=defer_to_optimizer)
 
         @functools.wraps(orig_run_deferred_grad_sweep)
         def _patched_run_deferred_grad_sweep(self) -> None:
+            flush_deferred_nemotron_dw1()
+            flush_all_coalesced_dp_allreduce()
             if not getattr(self, "_nemotron_defer_expert_divide_active", False):
                 return orig_run_deferred_grad_sweep(self)
             ep_cfg = require_ep_config(self._ep_config)
@@ -1578,9 +1741,10 @@ def apply_nemotron_h_patches() -> None:
     register_kernel_warmup(warm_mamba2_ssd)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan (BF16 Triton SSD v4 with Intra-Card-CP and per-group fp32 fallback), "
-            "native F.rms_norm, gated RMSNorm, fused ReLU^2, zero-cast BF16 LoRA projections, TapeSAC (with "
-            "slack-bounded async PCIe offload), 4/4 Split-Sandwich and dual-stream shared-expert overlap, "
-            "fused grad norm and deferred EP expert grad division, time-step limit, Radio's lambda1, and PEFT's "
-            "Mamba target check to admit out_proj"
+            "Patched Nemotron-H's Mamba scan (fused BF16 Triton SSD with Intra-Card-CP, post-unshard Mamba CUDA "
+            "graphs, and per-group fp32 fallback), native F.rms_norm, gated RMSNorm, fused ReLU^2, zero-cast BF16 "
+            "LoRA projections, TapeSAC (with slack-bounded async PCIe offload), 4/4 Split-Sandwich (with cross-layer "
+            "deferred dW1 overlap) and dual-stream shared-expert overlap, coalesced async FP32 EP grad AllReduce, "
+            "step-pipelined expert AdamWBF16, fused grad norm and deferred EP expert grad division, time-step limit, "
+            "Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
         )

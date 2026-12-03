@@ -1,0 +1,858 @@
+"""Unit and multi-step parity tests for Nemotron-H coalesced EP grad sync, fused SSD, post-unshard Mamba graphs,
+QuACK gemm_dact multi-contract probing, cross-layer deferred dW1 overlap, and step-pipelined expert AdamWBF16."""
+
+from __future__ import annotations
+
+import types
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from halo.kernels.mamba2_ssd import (
+    mamba2_ssd_packed_xbc,
+    mamba2_ssd_reference,
+    mamba2_ssd_reference_backward,
+)
+from halo.kernels.nemotron_sonic_moe import (
+    _DISABLED_QUACK_CAPS,
+    _deferred_dw1_tls,
+    _invoke_quack_gemm_dact,
+    _probe_quack_gemm_dact,
+    _sonic_bwd_da_and_relu2,
+    flush_deferred_nemotron_dw1,
+    nemotron_split_sandwich_moe_forward,
+)
+from halo.models.nemotron_cuda_graphs import (
+    NemotronMambaGraphRunner,
+    vram_allows_mamba_cuda_graphs,
+)
+from halo.models.nemotron_ep_sync import (
+    CoalescedDPAllReduceCoordinator,
+    flush_all_coalesced_dp_allreduce,
+    install_coalesced_dp_allreduce,
+)
+
+# ---------------------------------------------------------------------------
+# 1. Coalesced Async FP32 Bucketed EP AllReduce (N1)
+# ---------------------------------------------------------------------------
+
+
+class _FakeWork:
+    def __init__(self, fn) -> None:
+        self._fn = fn
+        self.waited = False
+
+    def wait(self) -> None:
+        if not self.waited:
+            self.waited = True
+            self._fn()
+
+
+def _make_mock_ep_moe_layer(
+    hidden: int,
+    inter: int,
+    num_experts: int,
+    ep_config: types.SimpleNamespace,
+    *,
+    with_lora_stale_handles: bool = False,
+) -> nn.Module:
+    """Create a module named ``EPNemotronHMoELayer`` matching Halo's ``EPGradSyncMixin`` attributes."""
+    cls = type("EPNemotronHMoELayer", (nn.Module,), {})
+    mod = cls()
+    mod.ep_config = ep_config
+    mod.router_weight = nn.Parameter(torch.randn(num_experts, hidden, dtype=torch.float32) * 0.05)
+    mod.shared_up = nn.Parameter(torch.randn(inter, hidden, dtype=torch.bfloat16) * 0.05)
+    mod.shared_down = nn.Parameter(torch.randn(hidden, inter, dtype=torch.bfloat16) * 0.05)
+    mod._grad_sync_hooks = []
+
+    if with_lora_stale_handles:
+        # Simulate EPGradSyncMixin.__init__ registering hooks while trainable, then PEFT freezing base weights
+        # and attaching LoRA adapters with reattached hooks.
+        stale_h1 = mod.shared_up.register_post_accumulate_grad_hook(lambda _p: None)
+        stale_h2 = mod.shared_down.register_post_accumulate_grad_hook(lambda _p: None)
+        mod.shared_up.requires_grad_(False)
+        mod.shared_down.requires_grad_(False)
+        mod._grad_sync_hooks.extend([stale_h1, stale_h2])
+        mod.lora_a = nn.Parameter(torch.randn(4, hidden, dtype=torch.bfloat16) * 0.05)
+        mod.lora_b = nn.Parameter(torch.randn(inter, 4, dtype=torch.bfloat16) * 0.05)
+
+        def _dp_named():
+            return [
+                ("router.weight", mod.router_weight),
+                ("shared_experts.up_proj.weight", mod.shared_up),
+                ("shared_experts.down_proj.weight", mod.shared_down),
+                ("shared_experts.lora_A", mod.lora_a),
+                ("shared_experts.lora_B", mod.lora_b),
+            ]
+    else:
+
+        def _dp_named():
+            return [
+                ("router.weight", mod.router_weight),
+                ("shared_experts.up_proj.weight", mod.shared_up),
+                ("shared_experts.down_proj.weight", mod.shared_down),
+            ]
+
+    mod._dp_averaged_named_params = _dp_named
+    for _, p in _dp_named():
+        if p.requires_grad:
+            mod._grad_sync_hooks.append(p.register_post_accumulate_grad_hook(lambda _p: None))
+    return mod
+
+
+def test_coalesced_dp_allreduce_exact_fp32_parity_and_monotonic_order(monkeypatch) -> None:
+    torch.manual_seed(7)
+    ep_cfg = types.SimpleNamespace(
+        uses_backward_grad_hooks=True,
+        has_grad_sync_peers=True,
+        stage_world_size=8,
+        dp_scope_group="mock_dp_group",
+        fp32_grad_reduce=True,
+    )
+    model = nn.Sequential(*[_make_mock_ep_moe_layer(16, 24, 6, ep_cfg) for _ in range(10)])
+
+    coord = install_coalesced_dp_allreduce(model, layers_per_bucket=4)
+    assert isinstance(coord, CoalescedDPAllReduceCoordinator)
+    assert coord.num_buckets == 3  # 10 layers -> buckets of 4, 4, 2 layers in reverse (backward) order
+    assert coord.num_params == 30
+
+    # Verify idempotency returns the same coordinator.
+    assert install_coalesced_dp_allreduce(model, layers_per_bucket=4) is coord
+
+    # Replace coordinator's all_reduce_fn to simulate exact 8-rank FP32 sum (multiplying by factor 8 + deterministic offset)
+    # and record exact launch order & sizes.
+    launch_sizes: list[int] = []
+    scale_factor = 3.25  # simulates sum across 8 ranks != 8x
+
+    def _mock_all_reduce(buf: torch.Tensor, *, op, group, async_op: bool):
+        assert group == "mock_dp_group"
+        assert async_op is True
+        assert buf.dtype == torch.float32
+        launch_sizes.append(buf.numel())
+        return _FakeWork(lambda: buf.mul_(scale_factor))
+
+    coord._all_reduce_fn = _mock_all_reduce
+    coord._sync_check_fn = lambda: True
+
+    # Assign raw gradients to all 30 params and save reference copies.
+    ref_grads: dict[int, torch.Tensor] = {}
+    for bucket in coord._buckets:
+        for p in bucket.params:
+            g = torch.randn_like(p)
+            p.grad = g.clone()
+            # Exact per-param reduce_grad(op=SUM, divisor=8, fp32=True) semantics.
+            g_f32 = g.float() * scale_factor
+            g_f32.div_(8)
+            ref_grads[id(p)] = g_f32.to(p.dtype)
+
+    # Trigger bucket 1 BEFORE bucket 0 (simulating out-of-order C++ autograd AccumulateGrad jitter!).
+    # Monotonic watermark MUST hold bucket 1 until bucket 0 finishes, then launch [B0, B1] in canonical order!
+    b0_size = sum(p.numel() for p in coord._buckets[0].params)
+    b1_size = sum(p.numel() for p in coord._buckets[1].params)
+    b2_size = sum(p.numel() for p in coord._buckets[2].params)
+
+    for p in coord._buckets[1].params:
+        for hook in p._post_accumulate_grad_hooks.values():
+            hook(p)
+    assert launch_sizes == [], "Bucket 1 must wait for Bucket 0 watermark to prevent NCCL rank divergence"
+
+    for p in coord._buckets[0].params:
+        for hook in p._post_accumulate_grad_hooks.values():
+            hook(p)
+    assert launch_sizes == [b0_size, b1_size]
+
+    for p in coord._buckets[2].params:
+        for hook in p._post_accumulate_grad_hooks.values():
+            hook(p)
+    flush_all_coalesced_dp_allreduce()
+    assert launch_sizes == [b0_size, b1_size, b2_size]
+    assert coord.launches_completed == 3
+
+    # Every single parameter's gradient must match per-parameter FP32 reduction bit-for-bit.
+    for bucket in coord._buckets:
+        for p in bucket.params:
+            assert p.grad is not None
+            assert torch.equal(p.grad, ref_grads[id(p)])
+
+    coord.remove()
+
+
+def test_coalesced_dp_allreduce_lora_stale_handles_and_grad_accum_skip() -> None:
+    torch.manual_seed(11)
+    ep_cfg = types.SimpleNamespace(
+        uses_backward_grad_hooks=True,
+        has_grad_sync_peers=True,
+        stage_world_size=4,
+        dp_scope_group="mock_group",
+        fp32_grad_reduce=True,
+    )
+    model = nn.Sequential(
+        *[_make_mock_ep_moe_layer(16, 24, 6, ep_cfg, with_lora_stale_handles=True) for _ in range(5)]
+    )
+    coord = install_coalesced_dp_allreduce(model, layers_per_bucket=4)
+    assert isinstance(coord, CoalescedDPAllReduceCoordinator)
+    assert coord.num_buckets == 2
+    assert coord.num_params == 15  # 3 trainable params per layer (router + lora_A + lora_B)
+
+    calls = 0
+
+    def _mock_ar(buf, *, op, group, async_op):
+        nonlocal calls
+        calls += 1
+        return _FakeWork(lambda: buf.mul_(4.0))
+
+    coord._all_reduce_fn = _mock_ar
+
+    # Non-final grad accumulation microbatch: should_sync_gradients() == False -> ZERO AllReduces!
+    sync_flag = [False]
+    coord._sync_check_fn = lambda: sync_flag[0]
+    for bucket in coord._buckets:
+        for p in bucket.params:
+            p.grad = torch.ones_like(p)
+            for hook in p._post_accumulate_grad_hooks.values():
+                hook(p)
+    coord.flush()
+    assert calls == 0
+
+    # Final microbatch with partial bucket: flush must reduce only ready params and cleanly reset state.
+    sync_flag[0] = True
+    p0 = coord._buckets[0].params[0]
+    p0.grad = torch.full_like(p0, 2.0)
+    for hook in p0._post_accumulate_grad_hooks.values():
+        hook(p0)
+    coord.flush()
+    assert calls == 1
+    assert torch.allclose(p0.grad.float(), torch.full_like(p0, 2.0).float())
+    coord.remove()
+
+
+# ---------------------------------------------------------------------------
+# 2. Fused Mamba-2 SSD Reference Parity + Post-Unshard Mamba Graph Runner (N2)
+# ---------------------------------------------------------------------------
+
+
+def test_mamba2_ssd_packed_xbc_reference_parity_single_and_packed_docs() -> None:
+    torch.manual_seed(13)
+    B, T, H, P, G, N, L = 1, 32, 4, 16, 2, 16, 16
+    hp = H * P
+    gn = G * N
+    xbc = (torch.randn(B, T, hp + 2 * gn, dtype=torch.bfloat16) * 0.2).requires_grad_(True)
+    dt = (torch.randn(B, T, H, dtype=torch.bfloat16) * 0.3 - 1.0).requires_grad_(True)
+    A = (-torch.rand(H, dtype=torch.float32) - 0.1).requires_grad_(True)
+    D = (torch.randn(H, dtype=torch.float32) * 0.2).requires_grad_(True)
+    dt_bias = (torch.randn(H, dtype=torch.float32) * 0.1).requires_grad_(True)
+    seq_idx = torch.tensor([[0] * 11 + [1] * 10 + [2] * 11], dtype=torch.int32)
+
+    out_packed = mamba2_ssd_packed_xbc(xbc, dt, A, H, P, G, N, L, D=D, dt_bias=dt_bias, seq_idx=seq_idx)
+    dout = torch.randn_like(out_packed)
+    g_xbc, g_dt, g_A, g_D, g_dtb = torch.autograd.grad(out_packed, (xbc, dt, A, D, dt_bias), dout)
+
+    x_s, b_s, c_s = torch.split(xbc.detach(), [hp, gn, gn], dim=-1)
+    x_r = x_s.reshape(B, T, H, P)
+    b_r = b_s.reshape(B, T, G, N)
+    c_r = c_s.reshape(B, T, G, N)
+    out_ref = mamba2_ssd_reference(
+        x_r, dt.detach(), A.detach(), b_r, c_r, L, D=D.detach(), dt_bias=dt_bias.detach(), seq_idx=seq_idx
+    )
+    dx_r, ddt_r, dA_r, dB_r, dC_r, dD_r, ddtb_r = mamba2_ssd_reference_backward(
+        dout.reshape(B, T, H, P),
+        x_r,
+        dt.detach(),
+        A.detach(),
+        b_r,
+        c_r,
+        L,
+        D=D.detach(),
+        dt_bias=dt_bias.detach(),
+        seq_idx=seq_idx,
+    )
+    dxbc_ref = torch.cat([dx_r.reshape(B, T, hp), dB_r.reshape(B, T, gn), dC_r.reshape(B, T, gn)], dim=-1)
+
+    assert torch.allclose(out_packed.float(), out_ref.reshape(B, T, hp).float(), atol=1e-2, rtol=1e-2)
+    assert torch.allclose(g_xbc.float(), dxbc_ref.float(), atol=2e-2, rtol=2e-2)
+    assert torch.allclose(g_dt.float(), ddt_r.float(), atol=2e-2, rtol=2e-2)
+    assert torch.allclose(g_A.float(), dA_r.float(), atol=2e-2, rtol=2e-2)
+    assert torch.allclose(g_D.float(), dD_r.float(), atol=2e-2, rtol=2e-2)
+    assert torch.allclose(g_dtb.float(), ddtb_r.float(), atol=2e-2, rtol=2e-2)
+
+
+class _MockMambaMixer(nn.Module):
+    def __init__(self, dim: int, *, frozen_base: bool = False) -> None:
+        super().__init__()
+        self.w_in = nn.Parameter(torch.randn(dim, dim) * 0.1, requires_grad=not frozen_base)
+        self.w_out = nn.Parameter(torch.randn(dim, dim) * 0.1)
+        self.scale = nn.Parameter(torch.ones(dim))
+
+    def eager_body(self, hidden: torch.Tensor, seq_idx: torch.Tensor | None) -> torch.Tensor:
+        y = F.silu(hidden @ self.w_in.T) * self.scale
+        if seq_idx is not None:
+            y = y + (seq_idx.unsqueeze(-1).to(y.dtype) * 0.01)
+        return y @ self.w_out.T
+
+
+class _MockMambaBlock(nn.Module):
+    def __init__(self, dim: int, *, fsdp: bool = False, frozen_base: bool = False) -> None:
+        super().__init__()
+        self.block_type = "mamba"
+        self.mixer = _MockMambaMixer(dim, frozen_base=frozen_base)
+        if fsdp:
+            self.unshard = lambda: None
+
+
+def test_mamba_cuda_graph_runner_lifecycle_fsdp_moving_ptrs_and_invariants() -> None:
+    torch.manual_seed(23)
+    dim = 16
+    blocks = nn.ModuleList([_MockMambaBlock(dim, fsdp=True), _MockMambaBlock(dim, fsdp=True, frozen_base=True)])
+    runner = NemotronMambaGraphRunner(allow_cpu_for_test=True)
+
+    def _run_eager(h: torch.Tensor, s_idx: torch.Tensor) -> torch.Tensor:
+        cur = h
+        for blk in blocks:
+            cur = cur + blk.mixer.eager_body(cur, s_idx)
+        return cur
+
+    def _run_graphed(h: torch.Tensor, s_idx: torch.Tensor, *, all_tier_0: bool) -> torch.Tensor:
+        with runner.step_scope(
+            blocks, batch_size=h.shape[0], seq_len=h.shape[1], device=h.device, all_tier_0=all_tier_0
+        ):
+            cur = h
+            for blk in blocks:
+                cur = cur + runner.run_mixer(blk.mixer, cur, s_idx, blk.mixer.eager_body)
+            return cur
+
+    # Step 1: TapeSAC calibration (all_tier_0=False) observes shape without capturing.
+    h1 = torch.randn(1, 16, dim, requires_grad=True)
+    s1 = torch.zeros(1, 16, dtype=torch.int32)
+    out1 = _run_graphed(h1, s1, all_tier_0=False)
+    assert runner.replays_completed == 0
+    assert torch.allclose(out1, _run_eager(h1.detach(), s1), atol=1e-6)
+
+    # Step 2: First Tier-0 step captures both mixers & replays cleanly with exact fwd + bwd parity.
+    h2_g = torch.randn(1, 16, dim, requires_grad=True)
+    h2_e = h2_g.detach().clone().requires_grad_(True)
+    s2 = torch.cat([torch.zeros(1, 8, dtype=torch.int32), torch.ones(1, 8, dtype=torch.int32)], dim=1)
+    dout2 = torch.randn(1, 16, dim)
+
+    out2_g = _run_graphed(h2_g, s2, all_tier_0=True)
+    assert runner.replays_completed == 2
+    out2_g.backward(dout2)
+    g_grads = [h2_g.grad.clone()] + [p.grad.clone() for p in blocks.parameters() if p.requires_grad]
+
+    for p in blocks.parameters():
+        p.grad = None
+    out2_e = _run_eager(h2_e, s2)
+    out2_e.backward(dout2)
+    e_grads = [h2_e.grad.clone()] + [p.grad.clone() for p in blocks.parameters() if p.requires_grad]
+
+    assert torch.allclose(out2_g.detach(), out2_e.detach(), atol=1e-6)
+    for gg, eg in zip(g_grads, e_grads, strict=True):
+        assert torch.allclose(gg, eg, atol=1e-6)
+
+    # Step 3: Simulate FSDP2 unshard replacing live parameters with NEW buffers at different data_ptrs & values!
+    for blk in blocks:
+        for name, p in list(blk.mixer._parameters.items()):
+            new_data = p.detach().clone() + 0.03
+            blk.mixer._parameters[name] = nn.Parameter(new_data, requires_grad=p.requires_grad)
+
+    h3_g = torch.randn(1, 16, dim, requires_grad=True)
+    h3_e = h3_g.detach().clone().requires_grad_(True)
+    dout3 = torch.randn(1, 16, dim)
+
+    out3_g = _run_graphed(h3_g, s2, all_tier_0=True)
+    assert runner.replays_completed == 4
+    out3_g.backward(dout3)
+    # Accumulate a second microbatch on top to verify cloned grads never alias static grad buffers.
+    out3_g2 = _run_graphed(h3_g, s2, all_tier_0=True)
+    out3_g2.backward(dout3 * 0.5)
+    g3_grads = [h3_g.grad.clone()] + [p.grad.clone() for p in blocks.parameters() if p.requires_grad]
+
+    for p in blocks.parameters():
+        p.grad = None
+    out3_e = _run_eager(h3_e, s2)
+    out3_e.backward(dout3)
+    out3_e2 = _run_eager(h3_e, s2)
+    out3_e2.backward(dout3 * 0.5)
+    e3_grads = [h3_e.grad.clone()] + [p.grad.clone() for p in blocks.parameters() if p.requires_grad]
+
+    assert torch.allclose(out3_g.detach(), out3_e.detach(), atol=1e-6)
+    for gg, eg in zip(g3_grads, e3_grads, strict=True):
+        assert torch.allclose(gg, eg, atol=1e-6)
+
+    # Step 4: Shape drift permanently disables graphs cleanly without crashing.
+    h4 = torch.randn(1, 32, dim, requires_grad=True)
+    s4 = torch.zeros(1, 32, dtype=torch.int32)
+    out4 = _run_graphed(h4, s4, all_tier_0=True)
+    assert runner._disabled is True
+    assert torch.allclose(out4.detach(), _run_eager(h4.detach(), s4), atol=1e-6)
+
+    # Verify VRAM boundary gate math.
+    gb = 1024**3
+    assert vram_allows_mamba_cuda_graphs(avail_vram_bytes=95 * gb, static_weight_bytes=2 * gb, est_pool_bytes=2 * gb)
+    assert not vram_allows_mamba_cuda_graphs(
+        avail_vram_bytes=18 * gb, static_weight_bytes=2 * gb, est_pool_bytes=2 * gb
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. QuACK gemm_dact Multi-Contract Probe + Cross-Layer Deferred dW1 (N3)
+# ---------------------------------------------------------------------------
+
+
+def test_quack_gemm_dact_probe_both_scaled_and_unscaled_contracts() -> None:
+    torch.manual_seed(31)
+    e_cnt, hidden, inter = 4, 32, 48
+    counts_cases = [[4, 0, 5, 3], [2, 6, 1, 4]]
+    a_tok, b_t_base, u_bufs, weights_list, offs_list, cu_list, tok_idx_list, tok_idx_long_list = (
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+    )
+    for counts in counts_cases:
+        n_rows = sum(counts)
+        a_tok.append(torch.randn(n_rows, hidden, dtype=torch.bfloat16) * 0.25)
+        b_t_base.append(torch.randn(e_cnt, inter, hidden, dtype=torch.bfloat16) * 0.25)
+        u_bufs.append(torch.randn(n_rows, inter, dtype=torch.bfloat16) * 0.6)
+        weights_list.append(torch.rand(n_rows, dtype=torch.bfloat16) * 0.7 + 0.1)
+        offs = torch.tensor(counts, dtype=torch.int32).cumsum(0, dtype=torch.int32)
+        cu = torch.cat([torch.zeros(1, dtype=torch.int32), offs])
+        perm_idx = torch.randperm(n_rows, dtype=torch.int32)
+        offs_list.append(offs)
+        cu_list.append(cu)
+        tok_idx_list.append(perm_idx)
+        tok_idx_long_list.append(perm_idx.long())
+
+    def _compute_ref_dact(d_out, w2_t, PreAct, colvec_scale, cu_seqlens_m, A_idx, *, scale_postact: bool):
+        gathered = d_out.index_select(0, A_idx.long())
+        m = gathered.shape[0]
+        da = torch.empty((m, w2_t.shape[2]), dtype=d_out.dtype, device=d_out.device)
+        for e in range(w2_t.shape[0]):
+            s, t = int(cu_seqlens_m[e].item()), int(cu_seqlens_m[e + 1].item())
+            if t > s:
+                da[s:t] = (gathered[s:t].float() @ w2_t[e].float()).to(d_out.dtype)
+        u_f = PreAct.float()
+        da_f = da.float()
+        w_f = colvec_scale.float()
+        r = F.relu(u_f)
+        a_f = r * r
+        du = (da_f * (2.0 * r * w_f.unsqueeze(1))).to(PreAct.dtype)
+        pa = (a_f * w_f.unsqueeze(1) if scale_postact else a_f).to(PreAct.dtype)
+        ds = (da_f * a_f).sum(dim=1)
+        return du, pa, ds
+
+    # Contract A: native bf16 colvec_scale, postact already scaled, accepts dx_out / postact_out.
+    def _dact_contract_a(
+        A,
+        B,
+        PreAct,
+        *,
+        activation,
+        cu_seqlens_m,
+        A_idx,
+        colvec_scale,
+        colvec_reduce,
+        dx_out=None,
+        postact_out=None,
+        tuned=False,
+    ):
+        assert activation == "relu_sq"
+        du, pa, ds = _compute_ref_dact(A, B, PreAct, colvec_scale, cu_seqlens_m, A_idx, scale_postact=True)
+        if dx_out is not None:
+            dx_out.copy_(du)
+            du = dx_out
+        if postact_out is not None:
+            postact_out.copy_(pa)
+            pa = postact_out
+        return (du, pa, ds) if colvec_reduce else (du, pa)
+
+    res_a = _probe_quack_gemm_dact(
+        _dact_contract_a,
+        a_tok=a_tok,
+        b_t_base=b_t_base,
+        u_bufs=u_bufs,
+        weights_list=weights_list,
+        offs_list=offs_list,
+        cu_list=cu_list,
+        tok_idx_list=tok_idx_list,
+        tok_idx_long_list=tok_idx_long_list,
+        lpt_perm=None,
+        config=None,
+        atol=5e-2,
+    )
+    assert res_a[0] is _dact_contract_a
+    assert res_a[4] is True  # postact_scaled
+    assert res_a[5] is False  # scale_fp32
+    assert res_a[6] is True  # pass_out_bufs
+
+    # Contract B: requires fp32 colvec_scale, returns UNSCALED postact, rejects pre-allocated dx_out/postact_out.
+    def _dact_contract_b(
+        A,
+        B,
+        PreAct,
+        *,
+        activation,
+        cu_seqlens_m,
+        A_idx,
+        colvec_scale,
+        colvec_reduce,
+        dx_out=None,
+        postact_out=None,
+        tuned=False,
+    ):
+        if dx_out is not None or postact_out is not None:
+            raise ValueError("pre-allocated output buffers rejected")
+        if colvec_scale.dtype != torch.float32:
+            raise TypeError("colvec_scale must be float32")
+        du, pa, ds = _compute_ref_dact(A, B, PreAct, colvec_scale, cu_seqlens_m, A_idx, scale_postact=False)
+        return (du, pa, ds) if colvec_reduce else (du, pa)
+
+    res_b = _probe_quack_gemm_dact(
+        _dact_contract_b,
+        a_tok=a_tok,
+        b_t_base=b_t_base,
+        u_bufs=u_bufs,
+        weights_list=weights_list,
+        offs_list=offs_list,
+        cu_list=cu_list,
+        tok_idx_list=tok_idx_list,
+        tok_idx_long_list=tok_idx_long_list,
+        lpt_perm=None,
+        config=None,
+        atol=5e-2,
+    )
+    assert res_b[0] is _dact_contract_b
+    assert res_b[4] is False  # postact_scaled -> unscaled, triggers in-place mul_(w_col)!
+    assert res_b[5] is True  # scale_fp32
+    assert res_b[6] is False  # pass_out_bufs fell back cleanly to None!
+
+    # Verify _invoke_quack_gemm_dact under Contract B (unscaled postact + fp32 colvec_scale) matches eager reference!
+    du_b, aw_b, ds_b = _invoke_quack_gemm_dact(
+        _dact_contract_b,
+        "PreAct",
+        a_tok[0],
+        b_t_base[0].transpose(1, 2),
+        u_bufs[0],
+        weights_list[0],
+        cu_list[0],
+        tok_idx_list[0],
+        None,
+        None,
+        pass_tuned_false=True,
+        need_ds=True,
+        scale_fp32=True,
+        postact_scaled=False,
+        need_aw=True,
+    )
+    du_ref, aw_ref, ds_ref = _sonic_bwd_da_and_relu2(
+        a_tok[0],
+        b_t_base[0],
+        u_bufs[0],
+        weights_list[0],
+        offs_list[0],
+        cu_list[0],
+        None,
+        _DISABLED_QUACK_CAPS,
+        sorted_token_idx=tok_idx_long_list[0],
+        a_idx_i32=tok_idx_list[0],
+        need_du=True,
+        need_aw=True,
+        need_ds=True,
+        ds_dtype=torch.float32,
+    )
+    assert du_b is not None and aw_b is not None and ds_b is not None
+    assert torch.allclose(du_b.float(), du_ref.float(), atol=5e-2, rtol=3e-2)
+    assert torch.allclose(aw_b.float(), aw_ref.float(), atol=5e-2, rtol=3e-2)
+    assert torch.allclose(ds_b.float(), ds_ref.float(), atol=5e-2, rtol=3e-2)
+
+
+class _MockAsyncEPDispatcher:
+    """Deterministic single-process stand-in matching DeepEP's backend.buffer async dispatch/combine contract."""
+
+    class _Handle:
+        def __init__(self, counts: list[int]) -> None:
+            self.num_tokens_per_expert = counts
+            self.num_recv_tokens_per_expert_list = counts
+
+    class _Event:
+        def __init__(self, log: list[str], tag: str) -> None:
+            self._log = log
+            self._tag = tag
+
+        def current_stream_wait(self) -> None:
+            self._log.append(f"wait:{self._tag}")
+
+    class _Arena:
+        capacity = 4096
+
+    class _Buffer:
+        def __init__(self, parent: _MockAsyncEPDispatcher) -> None:
+            self._parent = parent
+
+        def capture(self):
+            return self._parent._Event(self._parent.events, "capture")
+
+        def dispatch(
+            self,
+            x: torch.Tensor,
+            topk_idx: torch.Tensor | None = None,
+            topk_weights: torch.Tensor | None = None,
+            *,
+            num_experts: int | None = None,
+            num_max_tokens_per_rank: int | None = None,
+            handle=None,
+            previous_event=None,
+            async_finish: bool = False,
+            allocate_on_comm_stream: bool = False,
+            num_sms: int = 20,
+            num_qps: int = 0,
+        ):
+            if async_finish:
+                assert allocate_on_comm_stream is True
+            assert previous_event is not None
+            if handle is not None:
+                self._parent.events.append("combine_bwd_async")
+                return x.clone(), None, None, None, self._parent._Event(self._parent.events, "combine_bwd")
+            self._parent.events.append("dispatch_fwd_async")
+            counts = [int((topk_idx == e).sum().item()) for e in range(self._parent.num_experts)]
+            h = self._parent._Handle(counts)
+            return (
+                x.clone(),
+                topk_idx.clone(),
+                topk_weights.clone(),
+                h,
+                self._parent._Event(self._parent.events, "dispatch_fwd"),
+            )
+
+        def combine(
+            self,
+            x: torch.Tensor,
+            *,
+            handle=None,
+            topk_weights: torch.Tensor | None = None,
+            previous_event=None,
+            async_finish: bool = False,
+            allocate_on_comm_stream: bool = False,
+            num_qps: int = 0,
+        ):
+            if async_finish:
+                assert allocate_on_comm_stream is True
+            assert previous_event is not None and handle is not None
+            if topk_weights is not None or self._parent._in_bwd:
+                self._parent.events.append("dispatch_bwd_async")
+                gw = topk_weights.clone() if topk_weights is not None else None
+                return x.clone(), gw, self._parent._Event(self._parent.events, "dispatch_bwd")
+            self._parent.events.append("combine_fwd_async")
+            return x.clone(), None, self._parent._Event(self._parent.events, "combine_fwd")
+
+    class _Backend:
+        def __init__(self, parent: _MockAsyncEPDispatcher) -> None:
+            self._d = parent
+            self.buffer = parent._Buffer(parent)
+            self._arena = parent._Arena()
+            self._resolved_num_sms = 22
+
+        @staticmethod
+        def _pad(x: torch.Tensor) -> torch.Tensor:
+            return x
+
+        @staticmethod
+        def _slice(x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    def __init__(self, num_experts: int) -> None:
+        self._noop = False
+        self.num_experts = num_experts
+        self.events: list[str] = []
+        self._in_bwd = False
+        self.backend = self._Backend(self)
+
+    def _ensure_buffer(self, num_tokens: int, topk: int) -> None:
+        return None
+
+
+def test_split_sandwich_deferred_dw1_two_layer_and_grad_accum_parity() -> None:
+    torch.manual_seed(41)
+    n_tok, hidden, inter, s_inter, n_exp, topk = 16, 32, 48, 24, 4, 2
+    dispatcher = _MockAsyncEPDispatcher(n_exp)
+
+    def _make_layer_params():
+        return (
+            nn.Parameter(torch.randn(n_exp, hidden, inter, dtype=torch.bfloat16) * 0.1),
+            nn.Parameter(torch.randn(n_exp, inter, hidden, dtype=torch.bfloat16) * 0.1),
+            nn.Parameter(torch.randn(s_inter, hidden, dtype=torch.bfloat16) * 0.1),
+            nn.Parameter(torch.randn(hidden, s_inter, dtype=torch.bfloat16) * 0.1),
+        )
+
+    l0_ref = _make_layer_params()
+    l1_ref = _make_layer_params()
+    l0_def = tuple(nn.Parameter(p.detach().clone()) for p in l0_ref)
+    l1_def = tuple(nn.Parameter(p.detach().clone()) for p in l1_ref)
+
+    idx0 = torch.randint(0, n_exp, (n_tok, topk), dtype=torch.long)
+    idx1 = torch.randint(0, n_exp, (n_tok, topk), dtype=torch.long)
+
+    def _run_two_microbatches(l0, l1, *, defer_dw1: bool):
+        outs = []
+        dxs = []
+        dtw0s = []
+        dtw1s = []
+        for mb in range(2):
+            torch.manual_seed(100 + mb)
+            x = (torch.randn(n_tok, hidden, dtype=torch.bfloat16) * 0.3).requires_grad_(True)
+            tw0 = F.softmax(torch.randn(n_tok, topk, dtype=torch.float32), dim=-1).requires_grad_(True)
+            tw1 = F.softmax(torch.randn(n_tok, topk, dtype=torch.float32), dim=-1).requires_grad_(True)
+            dispatcher._in_bwd = False
+            h0 = nemotron_split_sandwich_moe_forward(
+                x, idx0, tw0, *l0, dispatcher, n_exp, 2, torch.bfloat16, allow_async=True, defer_dw1=defer_dw1
+            )
+            h1 = nemotron_split_sandwich_moe_forward(
+                h0, idx1, tw1, *l1, dispatcher, n_exp, 2, torch.bfloat16, allow_async=True, defer_dw1=defer_dw1
+            )
+            grad_out = torch.randn_like(h1)
+            dispatcher._in_bwd = True
+            h1.backward(grad_out)
+            # queue_callback MUST have flushed Layer 0's deferred dW1 before backward() returned.
+            assert getattr(_deferred_dw1_tls, "pending", None) is None
+            outs.append(h1.detach())
+            dxs.append(x.grad.detach().clone())
+            dtw0s.append(tw0.grad.detach().clone())
+            dtw1s.append(tw1.grad.detach().clone())
+        return outs, dxs, dtw0s, dtw1s
+
+    outs_r, dxs_r, dtw0_r, dtw1_r = _run_two_microbatches(l0_ref, l1_ref, defer_dw1=False)
+    outs_d, dxs_d, dtw0_d, dtw1_d = _run_two_microbatches(l0_def, l1_def, defer_dw1=True)
+    flush_deferred_nemotron_dw1()
+
+    for a, b in zip(outs_r, outs_d, strict=True):
+        assert torch.equal(a, b)
+    for a, b in zip(dxs_r + dtw0_r + dtw1_r, dxs_d + dtw0_d + dtw1_d, strict=True):
+        assert torch.equal(a, b)
+    for pr, pd in zip(l0_ref + l1_ref, l0_def + l1_def, strict=True):
+        assert pr.grad is not None and pd.grad is not None
+        assert torch.equal(pr.grad, pd.grad)
+
+
+# ---------------------------------------------------------------------------
+# 4. Step-Boundary Layer-Pipelined Expert AdamWBF16 (N4)
+# ---------------------------------------------------------------------------
+
+
+def test_adamw_bf16_step_pipelined_five_steps_bit_exact_with_clip_and_divisor() -> None:
+    pytest.importorskip("triton")
+    from halo.optimizers.adamw_bf16 import (  # noqa: PLC0415
+        AdamWBF16,
+        flush_all_pipelined_optimizers,
+        wait_pipelined_param_updates,
+    )
+
+    torch.manual_seed(53)
+
+    def _build_model():
+        m = nn.Module()
+        m.embed = nn.Parameter(torch.randn(16, 16, dtype=torch.bfloat16) * 0.1)
+        m.router = nn.Parameter(torch.randn(8, 16, dtype=torch.float32) * 0.1)
+        m.layers = nn.ModuleList()
+        for _ in range(4):
+            layer = nn.Module()
+            layer.up = nn.Parameter(torch.randn(4, 16, 24, dtype=torch.bfloat16) * 0.1)
+            layer.down = nn.Parameter(torch.randn(4, 24, 16, dtype=torch.bfloat16) * 0.1)
+            m.layers.append(layer)
+        return m
+
+    m_sync = _build_model()
+    m_pipe = _build_model()
+    m_pipe.load_state_dict(m_sync.state_dict())
+
+    def _make_opt(m: nn.Module) -> AdamWBF16:
+        named = list(m.named_parameters())
+        return AdamWBF16(
+            [
+                {
+                    "params": [p for _, p in named],
+                    "param_names": [n for n, _ in named],
+                    "weight_decay": 0.01,
+                }
+            ],
+            lr=1e-2,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+            use_triton=False,
+        )
+
+    opt_sync = _make_opt(m_sync)
+    opt_pipe = _make_opt(m_pipe)
+    layer_expert_params = [[layer.up, layer.down] for layer in m_pipe.layers]
+    n_piped = opt_pipe.configure_step_pipelining(layer_expert_params, allow_cpu_for_test=True)
+    assert n_piped == 3  # Layer 0 runs synchronously; Layers 1..3 are pipelined.
+
+    sync_experts = [p for layer in m_sync.layers for p in (layer.up, layer.down)]
+    pipe_experts = [p for layer in m_pipe.layers for p in (layer.up, layer.down)]
+
+    for step_idx in range(5):
+        # Simulate Step t Forward: Layer k waits for its pipelined update RIGHT before reading weights!
+        if step_idx > 0:
+            # Before waiting, Layers 1..3 updates are still pending in-flight.
+            assert set(opt_pipe._pipe_pending.keys()) == {1, 2, 3}
+            for k in range(1, 4):
+                wait_pipelined_param_updates(m_pipe.layers[k].up)
+                assert k not in opt_pipe._pipe_pending
+            assert not opt_pipe._pipe_pending
+
+        # Generate identical deterministic gradients across both models (large enough to trigger clipping).
+        torch.manual_seed(200 + step_idx)
+        for p_s, p_p in zip(m_sync.parameters(), m_pipe.parameters(), strict=True):
+            g = torch.randn_like(p_s) * 2.5
+            p_s.grad = g.clone()
+            p_p.grad = g.clone()
+
+        clip_scale = torch.tensor(0.375, dtype=torch.float32)
+        opt_sync.defer_grad_scale(clip_scale)
+        opt_sync.defer_grad_divisor(sync_experts, 8.0)
+        opt_sync.step()
+        opt_sync.zero_grad(set_to_none=True)
+
+        opt_pipe.defer_grad_scale(clip_scale)
+        opt_pipe.defer_grad_divisor(pipe_experts, 8.0)
+        opt_pipe.step()
+        # Immediately clear param.grad refs (as Trainer does right after optimizer.step()) BEFORE waiting!
+        opt_pipe.zero_grad(set_to_none=True)
+        assert set(opt_pipe._pipe_pending.keys()) == {1, 2, 3}
+
+        # Non-expert + Layer 0 params must already be bit-exact immediately after step().
+        for p_s, p_p in zip(
+            [m_sync.embed, m_sync.router, m_sync.layers[0].up, m_sync.layers[0].down],
+            [m_pipe.embed, m_pipe.router, m_pipe.layers[0].up, m_pipe.layers[0].down],
+            strict=True,
+        ):
+            assert torch.equal(p_s, p_p)
+
+    # Flush final step via state_dict() and verify ALL parameters & optimizer moments are 100% bit-exact!
+    sd_pipe = opt_pipe.state_dict()
+    assert not opt_pipe._pipe_pending
+    sd_sync = opt_sync.state_dict()
+    for p_s, p_p in zip(m_sync.parameters(), m_pipe.parameters(), strict=True):
+        assert torch.equal(p_s, p_p)
+    for k_id in sd_sync["state"]:
+        assert sd_sync["state"][k_id]["step"] == sd_pipe["state"][k_id]["step"] == 5
+        assert torch.equal(sd_sync["state"][k_id]["exp_avg"], sd_pipe["state"][k_id]["exp_avg"])
+        assert torch.equal(sd_sync["state"][k_id]["exp_avg_sq"], sd_pipe["state"][k_id]["exp_avg_sq"])
+
+    # Verify zero_grad(set_to_none=False) and flush_all_pipelined_optimizers drain pending updates cleanly.
+    for p in m_pipe.parameters():
+        p.grad = torch.ones_like(p)
+    opt_pipe.step()
+    assert len(opt_pipe._pipe_pending) == 3
+    opt_pipe.zero_grad(set_to_none=False)
+    assert not opt_pipe._pipe_pending
+    for p in m_pipe.parameters():
+        p.grad = torch.ones_like(p)
+    opt_pipe.step()
+    assert len(opt_pipe._pipe_pending) == 3
+    flush_all_pipelined_optimizers()
+    assert not opt_pipe._pipe_pending

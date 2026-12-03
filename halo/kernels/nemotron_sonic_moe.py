@@ -22,6 +22,8 @@ import functools
 import inspect
 import logging
 import os
+import sys
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, NamedTuple
@@ -126,6 +128,33 @@ def quack_grouped_mm_enabled() -> bool:
 
 def split_sandwich_enabled() -> bool:
     return os.environ.get("HALO_NEMOTRON_SPLIT_SANDWICH", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def nemotron_defer_dw1_enabled() -> bool:
+    """Opt-out switch for deferring Split-Sandwich ``dW1(L)`` into Layer ``L-1``'s ``combine_bwd`` overlap window."""
+    return os.environ.get("HALO_NEMOTRON_DEFER_DW1", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+_deferred_dw1_tls = threading.local()
+
+
+def flush_deferred_nemotron_dw1() -> None:
+    """Execute any pending cross-layer deferred ``dW1`` computation and accumulate into ``w1.grad``."""
+    fn = getattr(_deferred_dw1_tls, "pending", None)
+    if fn is not None:
+        _deferred_dw1_tls.pending = None
+        fn()
+
+
+def _wait_pipelined_expert_params(param: torch.Tensor) -> None:
+    """Fence current CUDA stream against any in-flight step-pipelined expert ``AdamWBF16`` update for ``param``."""
+    if not param.is_cuda:
+        return
+    mod = sys.modules.get("halo.optimizers.adamw_bf16")
+    if mod is not None:
+        fn = getattr(mod, "wait_pipelined_param_updates", None)
+        if fn is not None:
+            fn(param)
 
 
 # ---------------------------------------------------------------------------
@@ -272,6 +301,9 @@ class QuackCaps:
     gemm_dact_mode: str = ""
     gemm_dact_pass_tuned: bool = False
     gemm_dact_supports_bperm: bool = False
+    gemm_dact_postact_scaled: bool = True
+    gemm_dact_scale_fp32: bool = False
+    gemm_dact_pass_out_bufs: bool = False
     # Per-operation SM90 2-WG winners selected on realistic Nemotron EP8 skewed shapes (fc1/fc2/dx2/dx1/dw1/dw2).
     cfg_fc1: Any = None
     cfg_fc2: Any = None
@@ -825,6 +857,11 @@ def _invoke_quack_gemm_dact(
     *,
     pass_tuned_false: bool,
     need_ds: bool,
+    scale_fp32: bool = False,
+    postact_scaled: bool = True,
+    dx_out: torch.Tensor | None = None,
+    postact_out: torch.Tensor | None = None,
+    need_aw: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Dispatch verified ``quack.gemm_interface.gemm_dact(..., activation='relu_sq', colvec_scale=..., colvec_reduce=...)``
     returning ``(du, a_weighted, ds)`` directly from Hopper's WGMMA epilogue with zero ``da_unscaled`` HBM traffic."""
@@ -832,13 +869,18 @@ def _invoke_quack_gemm_dact(
     assert cu_seqlens_m is not None
     a_idx = _ensure_16b_aligned(a_idx)
     lpt_perm = _ensure_16b_aligned(lpt_perm)
+    w_scale = weights.float() if (scale_fp32 and weights.dtype != torch.float32) else weights
     kw: dict[str, Any] = {
         preact_kw: u,
         "activation": "relu_sq",
         "cu_seqlens_m": cu_seqlens_m,
-        "colvec_scale": weights,
+        "colvec_scale": w_scale,
         "colvec_reduce": need_ds,
     }
+    if dx_out is not None:
+        kw["dx_out"] = dx_out
+    if postact_out is not None:
+        kw["postact_out"] = postact_out
     if a_idx is not None:
         kw["A_idx"] = a_idx
     if lpt_perm is not None:
@@ -852,6 +894,10 @@ def _invoke_quack_gemm_dact(
         raise RuntimeError(f"Unexpected gemm_dact return type: {type(res).__name__}")
     du = res[0]
     a_weighted = res[1]
+    if need_aw and not postact_scaled:
+        # QuACK's dact epilogue returns unscaled postact = relu(u)^2; apply row routing weights in place.
+        w_col = (weights if weights.dtype == a_weighted.dtype else weights.to(a_weighted.dtype)).unsqueeze(1)
+        a_weighted = a_weighted.mul_(w_col)
     ds = res[2] if (need_ds and len(res) >= 3) else None
     return du, a_weighted, ds
 
@@ -870,62 +916,139 @@ def _probe_quack_gemm_dact(
     lpt_perm: torch.Tensor | None,
     config: Any,
     atol: float,
-) -> tuple[Callable[..., Any] | None, str, bool, bool]:
+) -> tuple[Callable[..., Any] | None, str, bool, bool, bool, bool, bool]:
     """Multi-call distinct-buffer + dynamic-shape exact-adjoint parity probe for fused WGMMA ``gemm_dact('relu_sq')``
-    verifying all three outputs ``(du, a_weighted, ds)``."""
+    verifying all three outputs ``(du, a_weighted, ds)`` across both native/fp32 ``colvec_scale`` dtypes and
+    scaled/unscaled ``postact_out`` contracts.
+
+    Returns ``(fn, preact_kw, pass_tuned, supports_bperm, postact_scaled, scale_fp32, pass_out_bufs)``."""
+    empty_res = (None, "", False, False, True, False, False)
     if dact_fn is None:
-        return None, "", False, False
+        return empty_res
+    device = a_tok[0].device
     try:
         params = set(inspect.signature(dact_fn).parameters)
     except (TypeError, ValueError):
-        return None, "", False, False
+        return empty_res
     required = {"activation", "cu_seqlens_m", "A_idx", "colvec_scale", "colvec_reduce"}
-    if not required.issubset(params):
-        return None, "", False, False
+    missing = required - params
+    if missing:
+        if device.type == "cuda" and is_global_main_process():
+            logger.info("Nemotron QuACK gemm_dact('relu_sq') probe skipped (missing params: %s)", sorted(missing))
+        return empty_res
     preact_kw = "PreAct" if "PreAct" in params else ("preact" if "preact" in params else "")
     if not preact_kw:
-        return None, "", False, False
+        if device.type == "cuda" and is_global_main_process():
+            logger.info("Nemotron QuACK gemm_dact('relu_sq') probe skipped (no PreAct/preact parameter)")
+        return empty_res
     pass_tuned = "tuned" in params
     pass_cfg = None if isinstance(config, _QuackTileConfig) else (config if "config" in params else None)
     supports_bperm = "batch_idx_permute" in params
+    has_out_buf_params = "dx_out" in params and "postact_out" in params
     perm = lpt_perm if supports_bperm else None
 
+    # Precompute reference (ref_du, ref_aw, ref_a, ref_ds) once across all probe cases.
+    refs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
     for i in range(len(a_tok)):
-        try:
-            du, aw, ds = _invoke_quack_gemm_dact(
-                dact_fn,
-                preact_kw,
-                a_tok[i],
-                b_t_base[i].transpose(1, 2),
-                u_bufs[i],
-                weights_list[i],
-                cu_list[i],
-                tok_idx_list[i],
-                perm,
-                pass_cfg,
-                pass_tuned_false=pass_tuned,
-                need_ds=True,
-            )
-            if ds is None:
-                return None, "", False, False
-            ref_da = _grouped_mm_varlen_m_eager(
-                a_tok[i].index_select(0, tok_idx_long_list[i]), b_t_base[i].transpose(1, 2), offs_list[i]
-            )
-            ref_du, ref_aw, ref_ds = _sonic_relu2_bwd_fused(
-                u_bufs[i], ref_da, weights_list[i], need_du=True, need_aw=True, need_ds=True, use_arena=False
-            )
-            if not (torch.isfinite(du).all() and torch.isfinite(aw).all() and torch.isfinite(ds).all()):
-                return None, "", False, False
-            if not torch.allclose(du.float(), ref_du.float(), rtol=3e-2, atol=atol):
-                return None, "", False, False
-            if not torch.allclose(aw.float(), ref_aw.float(), rtol=3e-2, atol=atol):
-                return None, "", False, False
-            ds_atol = max(atol, 0.05 * float(ref_ds.float().abs().mean().item()))
-            if not torch.allclose(ds.float(), ref_ds.float(), rtol=3e-2, atol=ds_atol):
-                return None, "", False, False
-        except Exception:
-            return None, "", False, False
-    return dact_fn, preact_kw, pass_tuned, supports_bperm
+        ref_da = _grouped_mm_varlen_m_eager(
+            a_tok[i].index_select(0, tok_idx_long_list[i]), b_t_base[i].transpose(1, 2), offs_list[i]
+        )
+        ref_du, ref_aw, ref_ds = _sonic_relu2_bwd_fused(
+            u_bufs[i], ref_da, weights_list[i], need_du=True, need_aw=True, need_ds=True, use_arena=False
+        )
+        assert ref_du is not None and ref_aw is not None and ref_ds is not None
+        ref_a = F.relu(u_bufs[i].float()).square().to(u_bufs[i].dtype)
+        refs.append((ref_du, ref_aw, ref_a, ref_ds))
+
+    last_reason = "no_candidate_matched"
+    out_buf_modes = (True, False) if has_out_buf_params else (False,)
+    for pass_out_bufs in out_buf_modes:
+        for scale_fp32 in (False, True):
+            # Detect whether gemm_dact returns postact already scaled by colvec_scale or unscaled act(PreAct).
+            detected_postact_scaled: bool | None = None
+            ok = True
+            for i in range(len(a_tok)):
+                try:
+                    dx_buf = torch.empty_like(u_bufs[i]) if pass_out_bufs else None
+                    pa_buf = torch.empty_like(u_bufs[i]) if pass_out_bufs else None
+                    du, raw_pa, ds = _invoke_quack_gemm_dact(
+                        dact_fn,
+                        preact_kw,
+                        a_tok[i],
+                        b_t_base[i].transpose(1, 2),
+                        u_bufs[i],
+                        weights_list[i],
+                        cu_list[i],
+                        tok_idx_list[i],
+                        perm,
+                        pass_cfg,
+                        pass_tuned_false=pass_tuned,
+                        need_ds=True,
+                        scale_fp32=scale_fp32,
+                        postact_scaled=True,
+                        dx_out=dx_buf,
+                        postact_out=pa_buf,
+                        need_aw=True,
+                    )
+                    if ds is None:
+                        last_reason = f"out_bufs={pass_out_bufs},fp32_scale={scale_fp32}[{i}]:ds_is_None"
+                        ok = False
+                        break
+                    ref_du, ref_aw, ref_a, ref_ds = refs[i]
+                    if not (torch.isfinite(du).all() and torch.isfinite(raw_pa).all() and torch.isfinite(ds).all()):
+                        last_reason = f"out_bufs={pass_out_bufs},fp32_scale={scale_fp32}[{i}]:nonfinite"
+                        ok = False
+                        break
+                    if not torch.allclose(du.float(), ref_du.float(), rtol=3e-2, atol=atol):
+                        du_err = (du.float() - ref_du.float()).abs().max().item()
+                        last_reason = f"out_bufs={pass_out_bufs},fp32_scale={scale_fp32}[{i}]:du_err={du_err:.4f}"
+                        ok = False
+                        break
+                    ds_atol = max(atol, 0.05 * float(ref_ds.float().abs().mean().item()))
+                    if not torch.allclose(ds.float(), ref_ds.float(), rtol=3e-2, atol=ds_atol):
+                        ds_err = (ds.float() - ref_ds.float()).abs().max().item()
+                        last_reason = f"out_bufs={pass_out_bufs},fp32_scale={scale_fp32}[{i}]:ds_err={ds_err:.4f}"
+                        ok = False
+                        break
+                    matches_scaled = torch.allclose(raw_pa.float(), ref_aw.float(), rtol=3e-2, atol=atol)
+                    matches_unscaled = torch.allclose(raw_pa.float(), ref_a.float(), rtol=3e-2, atol=atol)
+                    if not (matches_scaled or matches_unscaled):
+                        aw_err = (raw_pa.float() - ref_aw.float()).abs().max().item()
+                        a_err = (raw_pa.float() - ref_a.float()).abs().max().item()
+                        last_reason = (
+                            f"out_bufs={pass_out_bufs},fp32_scale={scale_fp32}[{i}]:"
+                            f"pa_err(aw={aw_err:.4f},a={a_err:.4f})"
+                        )
+                        ok = False
+                        break
+                    case_scaled = (
+                        bool(matches_scaled and not matches_unscaled) if matches_scaled != matches_unscaled else True
+                    )
+                    if detected_postact_scaled is None:
+                        detected_postact_scaled = case_scaled
+                    elif detected_postact_scaled != case_scaled:
+                        last_reason = (
+                            f"out_bufs={pass_out_bufs},fp32_scale={scale_fp32}[{i}]:inconsistent_postact_scale"
+                        )
+                        ok = False
+                        break
+                except Exception as exc:
+                    last_reason = f"out_bufs={pass_out_bufs},fp32_scale={scale_fp32}[{i}]:{type(exc).__name__}:{exc}"
+                    ok = False
+                    break
+            if ok and detected_postact_scaled is not None:
+                return (
+                    dact_fn,
+                    preact_kw,
+                    pass_tuned,
+                    supports_bperm,
+                    detected_postact_scaled,
+                    scale_fp32,
+                    pass_out_bufs,
+                )
+    if device.type == "cuda" and is_global_main_process():
+        logger.info("Nemotron QuACK gemm_dact('relu_sq') probe skipped (%s)", last_reason)
+    return empty_res
 
 
 def probe_quack_gemm(
@@ -1663,7 +1786,15 @@ def probe_quack_gemm(
         # 5. Probe & empirically arbitrate optional fused WGMMA ReLU^2 forward (gemm_act) & backward (gemm_dact)
         # against direct 2-WG gemm + Triton fused_relu2 so we ALWAYS run whichever is strictly faster on live H200.
         probed_act_fn, probed_act_mode, probed_act_tuned, probed_act_bperm = (None, "", False, False)
-        probed_dact_fn, probed_dact_mode, probed_dact_tuned, probed_dact_bperm = (None, "", False, False)
+        (
+            probed_dact_fn,
+            probed_dact_mode,
+            probed_dact_tuned,
+            probed_dact_bperm,
+            probed_dact_pa_scaled,
+            probed_dact_scale_fp32,
+            probed_dact_out_bufs,
+        ) = (None, "", False, False, True, False, False)
         if act_fn is not None:
             probed_act_fn, probed_act_mode, probed_act_tuned, probed_act_bperm = _probe_quack_gemm_act(
                 act_fn,
@@ -1745,7 +1876,15 @@ def probe_quack_gemm(
                 torch.randn((tok_idx_list[i].shape[0], n_dim), device=device, dtype=dtype, generator=gen) * 1.2 + 0.5
                 for i in range(len(case_specs))
             ]
-            probed_dact_fn, probed_dact_mode, probed_dact_tuned, probed_dact_bperm = _probe_quack_gemm_dact(
+            (
+                probed_dact_fn,
+                probed_dact_mode,
+                probed_dact_tuned,
+                probed_dact_bperm,
+                probed_dact_pa_scaled,
+                probed_dact_scale_fp32,
+                probed_dact_out_bufs,
+            ) = _probe_quack_gemm_dact(
                 dact_fn,
                 a_tok=[t * 3.0 for t in a_tok],
                 b_t_base=[t * 3.0 for t in b_t_base],
@@ -1827,12 +1966,25 @@ def probe_quack_gemm(
                         dact_cfg if (not use_direct and pass_config) else None,
                         pass_tuned_false=probed_dact_tuned,
                         need_ds=True,
+                        scale_fp32=probed_dact_scale_fp32,
+                        postact_scaled=probed_dact_pa_scaled,
+                        dx_out=b_out_m_lg if probed_dact_out_bufs else None,
+                        postact_out=b_out_m_lg2 if probed_dact_out_bufs else None,
+                        need_aw=True,
                     ),
                     dcomp_fn,
                     device,
                     label="bwd_dact",
                 ):
-                    probed_dact_fn, probed_dact_mode, probed_dact_tuned, probed_dact_bperm = None, "", False, False
+                    (
+                        probed_dact_fn,
+                        probed_dact_mode,
+                        probed_dact_tuned,
+                        probed_dact_bperm,
+                        probed_dact_pa_scaled,
+                        probed_dact_scale_fp32,
+                        probed_dact_out_bufs,
+                    ) = (None, "", False, False, True, False, False)
 
         if not (
             varlen_m_ok
@@ -1873,6 +2025,9 @@ def probe_quack_gemm(
             gemm_dact_mode=probed_dact_mode,
             gemm_dact_pass_tuned=probed_dact_tuned,
             gemm_dact_supports_bperm=probed_dact_bperm,
+            gemm_dact_postact_scaled=probed_dact_pa_scaled,
+            gemm_dact_scale_fp32=probed_dact_scale_fp32,
+            gemm_dact_pass_out_bufs=probed_dact_out_bufs,
             cfg_fc1=cfg_fc1,
             cfg_fc2=cfg_fc2,
             cfg_dx2=cfg_dx2,
@@ -2465,6 +2620,16 @@ def _sonic_bwd_da_and_relu2(
         small_m = total_m <= _QUACK_SMALL_M_AVG_THRESHOLD * max(int(offs_i32.shape[0]), 1)
         cfg = caps.cfg_varlen_m_gather_small if small_m else caps.cfg_varlen_m_gather
         cfg_dact = None if isinstance(cfg, _QuackTileConfig) else (cfg if caps.pass_config else None)
+        du_buf = (
+            _MOE_SCRATCH_ARENA.alloc_2d("du", total_m, u.shape[1], device=u.device, dtype=u.dtype)
+            if caps.gemm_dact_pass_out_bufs
+            else None
+        )
+        aw_buf = (
+            _MOE_SCRATCH_ARENA.alloc_2d("aw", total_m, u.shape[1], device=u.device, dtype=u.dtype)
+            if caps.gemm_dact_pass_out_bufs
+            else None
+        )
         du, aw, ds = _invoke_quack_gemm_dact(
             caps.gemm_dact_fn,
             caps.gemm_dact_mode,
@@ -2478,6 +2643,11 @@ def _sonic_bwd_da_and_relu2(
             cfg_dact,
             pass_tuned_false=caps.gemm_dact_pass_tuned,
             need_ds=need_ds,
+            scale_fp32=caps.gemm_dact_scale_fp32,
+            postact_scaled=caps.gemm_dact_postact_scaled,
+            dx_out=du_buf,
+            postact_out=aw_buf,
+            need_aw=need_aw,
         )
         if need_ds and ds is not None and ds_dtype is not None and ds.dtype != ds_dtype:
             ds = ds.to(ds_dtype)
@@ -3387,6 +3557,7 @@ class _NemotronSonicMoEFunction(torch.autograd.Function):
         tok_c = tokens if tokens.dtype == output_dtype else tokens.to(output_dtype)
         if tok_c.is_cuda and not _tma_row_aligned(tok_c):
             tok_c = tok_c.contiguous()
+        _wait_pipelined_expert_params(w1)
         w1_c = w1 if w1.dtype == output_dtype else w1.to(output_dtype)
         w2_c = w2 if w2.dtype == output_dtype else w2.to(output_dtype)
         sw_out = sorted_weights if sorted_weights.dtype == output_dtype else sorted_weights.to(output_dtype)
@@ -3431,6 +3602,7 @@ class _NemotronSonicMoEFunction(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
+        flush_deferred_nemotron_dw1()
         need_dx, need_dw1, need_dw2, need_ds = ctx.needs_input_grad[:4]
         (
             tok_c,
@@ -3621,9 +3793,16 @@ class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
         ep_size: int,
         output_dtype: torch.dtype,
         allow_async: bool,
+        defer_dw1: bool,
     ) -> torch.Tensor:
         x_flat = normed_flat if normed_flat.is_contiguous() else normed_flat.contiguous()
         x_c = x_flat if x_flat.dtype == output_dtype else x_flat.to(output_dtype)
+        # If expert weights need a dtype cast, fence any pipelined AdamW update before reading them; otherwise
+        # defer the fence until right before _sonic_up_relu2_fwd so AdamW overlaps with dispatch + shared[:T0]!
+        fenced_pipe = False
+        if w1_exp.dtype != output_dtype or w2_exp.dtype != output_dtype:
+            _wait_pipelined_expert_params(w1_exp)
+            fenced_pipe = True
         w1_c = w1_exp if w1_exp.dtype == output_dtype else w1_exp.to(output_dtype)
         w2_c = w2_exp if w2_exp.dtype == output_dtype else w2_exp.to(output_dtype)
         wsu_c = w_shared_up if w_shared_up.dtype == output_dtype else w_shared_up.to(output_dtype)
@@ -3639,6 +3818,8 @@ class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
         ctx.ep_size = ep_size
         ctx.output_dtype = output_dtype
         ctx.allow_async = allow_async
+        ctx.defer_dw1 = bool(defer_dw1)
+        ctx.w1_param = w1_exp if defer_dw1 else None
         ctx.x_dtype = normed_flat.dtype
         ctx.w_dtype = topk_weights.dtype
         ctx.w1_dtype = w1_exp.dtype
@@ -3727,6 +3908,8 @@ class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
                     if caps.gemm_fn is not None
                     else None
                 )
+                if not fenced_pipe:
+                    _wait_pipelined_expert_params(w1_exp)
                 u_exp, a_exp = _sonic_up_relu2_fwd(
                     tok_c,
                     w1_c,
@@ -3834,10 +4017,12 @@ class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
         handle = ctx.handle
 
         with torch.amp.autocast("cuda", enabled=False) if do_c.is_cuda else _null_ctx():
-            # Window 3: DeepEP combine_bwd_async (22 SMs) || shared_experts_bwd[T0:] (110 SMs).
+            # Window 3: DeepEP combine_bwd_async (22 SMs) || deferred dW1(L+1) + shared_experts_bwd[T0:] (110 SMs).
             d_expert_out, cb_evt, _keep_cb = _deepep_combine_bwd_async(
                 dispatcher, do_c, handle, allow_async=allow_async
             )
+            # Execute prior layer's deferred dW1 concurrently with combine_bwd_async BEFORE Layer L touches arena["du"].
+            flush_deferred_nemotron_dw1()
             dx_s1, dwsu_acc, dwsd_acc = _shared_mlp_half_bwd(
                 do1,
                 x1,
@@ -3949,20 +4134,80 @@ class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
                     del a_weighted
                     dw2 = dw2_c if dw2_c.dtype == ctx.w2_dtype else dw2_c.to(ctx.w2_dtype)
                 if need_dw1 and du is not None:
-                    dw1_c = _sonic_varlen_k_dw1(
-                        tok_c,
-                        du,
-                        offs_i32,
-                        cu_offs,
-                        lpt_perm,
-                        caps,
-                        sorted_token_idx=sorted_token_idx,
-                        a_idx_i32=a_idx_i32,
-                        may_have_empty=ctx.may_have_empty,
-                        empty_experts=ctx.empty_experts,
+                    w1_param = getattr(ctx, "w1_param", None)
+                    ctx.w1_param = None
+                    can_defer_now = (
+                        bool(getattr(ctx, "defer_dw1", False))
+                        and nemotron_defer_dw1_enabled()
+                        and allow_async
+                        and ctx.ep_size > 1
+                        and isinstance(w1_param, torch.nn.Parameter)
+                        and w1_param.requires_grad
+                        and not (hasattr(w1_param, "_local_tensor") or type(w1_param).__name__ == "DTensor")
+                        and not getattr(w1_param, "_backward_hooks", None)
+                        and not getattr(w1_param, "_post_accumulate_grad_hooks", None)
+                        and getattr(_deferred_dw1_tls, "pending", None) is None
                     )
-                    del du
-                    dw1 = dw1_c if dw1_c.dtype == ctx.w1_dtype else dw1_c.to(ctx.w1_dtype)
+                    if can_defer_now:
+                        # Defer dW1(L) into Layer L-1's combine_bwd Window 3; queue_callback guarantees Layer 0 flushes.
+                        _w1_ref = w1_param
+                        _tok_ref = tok_c
+                        _du_ref = du
+                        _offs_ref = offs_i32
+                        _cu_ref = cu_offs
+                        _lpt_ref = lpt_perm
+                        _caps_ref = caps
+                        _idx_ref = sorted_token_idx
+                        _aidx_ref = a_idx_i32
+                        _mhe_ref = ctx.may_have_empty
+                        _emp_ref = ctx.empty_experts
+                        _w1_dt = ctx.w1_dtype
+
+                        def _run_deferred_dw1() -> None:
+                            with (
+                                torch.no_grad(),
+                                torch.amp.autocast("cuda", enabled=False) if _du_ref.is_cuda else _null_ctx(),
+                            ):
+                                dw1_c = _sonic_varlen_k_dw1(
+                                    _tok_ref,
+                                    _du_ref,
+                                    _offs_ref,
+                                    _cu_ref,
+                                    _lpt_ref,
+                                    _caps_ref,
+                                    sorted_token_idx=_idx_ref,
+                                    a_idx_i32=_aidx_ref,
+                                    may_have_empty=_mhe_ref,
+                                    empty_experts=_emp_ref,
+                                )
+                                dw1_t = dw1_c if dw1_c.dtype == _w1_dt else dw1_c.to(_w1_dt)
+                                if _w1_ref.grad is None:
+                                    _w1_ref.grad = dw1_t
+                                else:
+                                    _w1_ref.grad.add_(dw1_t)
+
+                        _deferred_dw1_tls.pending = _run_deferred_dw1
+                        try:
+                            torch.autograd.Variable._execution_engine.queue_callback(flush_deferred_nemotron_dw1)
+                        except Exception:
+                            # If no active backward execution engine, run immediately.
+                            flush_deferred_nemotron_dw1()
+                        dw1 = None
+                    else:
+                        dw1_c = _sonic_varlen_k_dw1(
+                            tok_c,
+                            du,
+                            offs_i32,
+                            cu_offs,
+                            lpt_perm,
+                            caps,
+                            sorted_token_idx=sorted_token_idx,
+                            a_idx_i32=a_idx_i32,
+                            may_have_empty=ctx.may_have_empty,
+                            empty_experts=ctx.empty_experts,
+                        )
+                        del du
+                        dw1 = dw1_c if dw1_c.dtype == ctx.w1_dtype else dw1_c.to(ctx.w1_dtype)
 
             dx_s0, dwsu_c, dwsd_c = _shared_mlp_half_bwd(
                 do0,
@@ -4005,7 +4250,7 @@ class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
                 else None
             )
 
-        return dx_out, None, dtw_out, dw1, dw2, dwsu_out, dwsd_out, None, None, None, None, None
+        return dx_out, None, dtw_out, dw1, dw2, dwsu_out, dwsd_out, None, None, None, None, None, None
 
 
 # ---------------------------------------------------------------------------
@@ -4072,6 +4317,7 @@ def nemotron_split_sandwich_moe_forward(
     output_dtype: torch.dtype,
     *,
     allow_async: bool = True,
+    defer_dw1: bool = False,
 ) -> torch.Tensor:
     """4/4 Shared-Expert Split-Sandwich DeepEP + SonicMoE forward/backward (0 sensitive paths, zero 3rd stream)."""
     return _NemotronSplitSandwichMoEFunction.apply(
@@ -4087,6 +4333,7 @@ def nemotron_split_sandwich_moe_forward(
         ep_size,
         output_dtype,
         allow_async,
+        defer_dw1,
     )
 
 
