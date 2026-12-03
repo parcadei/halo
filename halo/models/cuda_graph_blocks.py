@@ -59,8 +59,9 @@ def static_cuda_graphs_enabled() -> bool:
 
 
 def static_cuda_graphs_fsdp_enabled() -> bool:
-    """Opt-out switch for post-unshard inner-body CUDA Graphs under FSDP2 (enabled by default)."""
-    return env_flag("HALO_STATIC_CUDA_GRAPHS_FSDP", True)
+    """Opt-in switch for post-unshard inner-body CUDA Graphs under FSDP2 (off by default: live FSDP2 runs incur
+    static weight-copy overhead and extra VRAM; single-GPU non-FSDP graphs remain enabled by default)."""
+    return env_flag("HALO_STATIC_CUDA_GRAPHS_FSDP", False)
 
 
 def _safe_strided_view(t: torch.Tensor) -> torch.Tensor:
@@ -541,7 +542,9 @@ class StaticBlockGraphRunner:
             self._disabled = True
             if is_global_main_process() and not self._logged_capture:
                 self._logged_capture = True
-                logger.info("Gemma4 StaticBlockGraphRunner disabled under FSDP2 (HALO_STATIC_CUDA_GRAPHS_FSDP=0).")
+                logger.info(
+                    "Gemma4 StaticBlockGraphRunner skipped under FSDP2 (set HALO_STATIC_CUDA_GRAPHS_FSDP=1 to opt in)."
+                )
             yield None
             return
 

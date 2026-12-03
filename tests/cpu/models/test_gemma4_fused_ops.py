@@ -3169,8 +3169,20 @@ def test_gemma4_static_cuda_graph_runner_gates_and_fallbacks(monkeypatch):
     runner.invalidate()
     assert runner.num_captured_slots == 0
 
-    # FSDP2 post-unshard inner-body graphs: enabled by default with _copy_params=True (skipping un-unsharded DTensors
-    # inside run_or_capture), and cleanly disabled via HALO_STATIC_CUDA_GRAPHS_FSDP=0.
+    # FSDP2 post-unshard inner-body graphs: OFF by default (avoids FSDP2 copy overhead & VRAM bloat),
+    # and cleanly opt-in via HALO_STATIC_CUDA_GRAPHS_FSDP=1 with _copy_params=True.
+    monkeypatch.delenv("HALO_STATIC_CUDA_GRAPHS_FSDP", raising=False)
+    assert cgb.static_cuda_graphs_fsdp_enabled() is False
+    dtensor_layer = nn.Linear(4, 4)
+    dtensor_layer.weight.to_local = lambda: dtensor_layer.weight
+    dtensor_runner = cgb.StaticBlockGraphRunner(allow_cpu_for_test=True)
+    with dtensor_runner.step_scope(
+        [dtensor_layer], batch_size=1, seq_len=16, device=torch.device("cpu"), all_tier_0=True
+    ) as rdt:
+        assert rdt is None
+    assert dtensor_runner._disabled is True
+
+    monkeypatch.setenv("HALO_STATIC_CUDA_GRAPHS_FSDP", "1")
     fsdp_layer = nn.Linear(4, 4)
     fsdp_layer.unshard = lambda: None
     fsdp_runner = cgb.StaticBlockGraphRunner(allow_cpu_for_test=True)
@@ -3184,16 +3196,6 @@ def test_gemma4_static_cuda_graph_runner_gates_and_fallbacks(monkeypatch):
     ) as rf2:
         assert rf2 is fsdp_runner
         assert fsdp_runner._copy_params is True
-
-    monkeypatch.setenv("HALO_STATIC_CUDA_GRAPHS_FSDP", "0")
-    dtensor_layer = nn.Linear(4, 4)
-    dtensor_layer.weight.to_local = lambda: dtensor_layer.weight
-    dtensor_runner = cgb.StaticBlockGraphRunner(allow_cpu_for_test=True)
-    with dtensor_runner.step_scope(
-        [dtensor_layer], batch_size=1, seq_len=16, device=torch.device("cpu"), all_tier_0=True
-    ) as rdt:
-        assert rdt is None
-    assert dtensor_runner._disabled is True
     monkeypatch.delenv("HALO_STATIC_CUDA_GRAPHS_FSDP", raising=False)
 
 
@@ -5285,6 +5287,151 @@ def test_gemma4_wave7b_step_pipelined_settle_skip_and_mixed_dtype_hook_order():
     assert hook_fired[0] is True
     # If w1_c/w2_c had been cast before pre_expert_gemm_hook, moe_out would be identically zero!
     assert moe_out.abs().max().item() > 0.1
+
+
+def test_gemma4_wave7c_coalesced_5bucket_pipelined_adamw_and_gated_discovery(monkeypatch):
+    """29 pipelined expert layers coalesce into 5 forward-order buckets with shared wait state, bit-exact 5-step
+    parity against synchronous AdamWBF16, default-off FSDP2 graphs, and gated-only QuACK activation discovery."""
+    from halo.optimizers import adamw_bf16 as adamw_mod  # noqa: PLC0415
+
+    # 1. Verify exact 5-bucket schedule for 29 pipelined Gemma 4 expert layers (1..29).
+    buckets_29 = adamw_mod._build_pipeline_layer_buckets(list(range(1, 30)))
+    assert buckets_29 == [
+        [1, 2],
+        [3, 4, 5, 6],
+        [7, 8, 9, 10, 11, 12],
+        [13, 14, 15, 16, 17, 18, 19, 20],
+        [21, 22, 23, 24, 25, 26, 27, 28, 29],
+    ]
+    assert adamw_mod._STAGING_POOL_SLOTS >= 128
+
+    # 2. Verify 30-layer coalesced bucket deferral, sibling pop/no-op, and 5-step bit-exact parity vs sync AdamWBF16.
+    class _Tiny30LayerMoE(nn.Module):
+        def __init__(self, seed: int):
+            super().__init__()
+            gen = torch.Generator().manual_seed(seed)
+            self.layers = nn.ModuleList()
+            for _ in range(30):
+                lyr = nn.Module()
+                lyr.dense = nn.Parameter(torch.randn((4, 4), generator=gen).to(torch.bfloat16) * 0.2)
+                lyr.experts = nn.Module()
+                lyr.experts.gate_up_proj = nn.Parameter(torch.randn((2, 4, 8), generator=gen).to(torch.bfloat16) * 0.2)
+                lyr.experts.down_proj = nn.Parameter(torch.randn((2, 4, 4), generator=gen).to(torch.bfloat16) * 0.2)
+                self.layers.append(lyr)
+
+    m_sync = _Tiny30LayerMoE(771)
+    m_pipe = _Tiny30LayerMoE(771)
+    m_pipe.load_state_dict(m_sync.state_dict())
+
+    def _groups(m: nn.Module):
+        named = list(m.named_parameters())
+        return [{"params": [p for _, p in named], "param_names": [n for n, _ in named]}]
+
+    opt_sync = adamw_mod.AdamWBF16(_groups(m_sync), lr=1e-2, weight_decay=0.01, use_triton=False)
+    opt_pipe = adamw_mod.AdamWBF16(_groups(m_pipe), lr=1e-2, weight_decay=0.01, use_triton=False)
+    assert opt_pipe.configure_expert_pipeline(m_pipe, min_layer_idx=1, min_step_to_pipeline=1) == 29
+
+    g_gen = torch.Generator().manual_seed(772)
+    for step_idx in range(5):
+        for (ns, ps), (np, pp) in zip(m_sync.named_parameters(), m_pipe.named_parameters(), strict=True):
+            assert ns == np
+            g = (torch.randn(ps.shape, generator=g_gen) * 0.5).to(torch.bfloat16)
+            ps.grad = g.clone()
+            pp.grad = g.clone()
+        scale = torch.tensor(0.37, dtype=torch.float32)
+        opt_sync.defer_grad_scale(scale)
+        opt_pipe.defer_grad_scale(scale)
+
+        l1_before = m_pipe.layers[1].experts.gate_up_proj.detach().clone()
+        l2_before = m_pipe.layers[2].experts.gate_up_proj.detach().clone()
+        opt_sync.step()
+        opt_pipe.step()
+        opt_sync.zero_grad(set_to_none=True)
+        opt_pipe.zero_grad(set_to_none=True)
+
+        # Exactly 5 distinct shared bucket entries must cover all 29 pipelined layers!
+        assert len(opt_pipe._pending_pipelined) == 29
+        assert len({id(v) for v in opt_pipe._pending_pipelined.values()}) == 5
+        assert torch.equal(m_pipe.layers[1].experts.gate_up_proj.detach(), l1_before)
+        assert torch.equal(m_pipe.layers[2].experts.gate_up_proj.detach(), l2_before)
+
+        # Waiting on Layer 1 executes Bucket 0 ([1, 2]) once; Layer 2 wait is an instant no-op!
+        assert adamw_mod.wait_pipelined_expert_layer(m_pipe.layers[1]) is True
+        assert adamw_mod.wait_pipelined_expert_layer(m_pipe.layers[2]) is False
+        assert not torch.equal(m_pipe.layers[1].experts.gate_up_proj.detach(), l1_before)
+        assert not torch.equal(m_pipe.layers[2].experts.gate_up_proj.detach(), l2_before)
+
+        # Drain remaining layers in forward order (mirrors Step t+1 Forward).
+        for idx in range(3, 30):
+            adamw_mod.wait_pipelined_expert_layer(m_pipe.layers[idx])
+        assert not opt_pipe.has_pending_pipelined_steps
+
+        for (ns, ps), (_np, pp) in zip(m_sync.named_parameters(), m_pipe.named_parameters(), strict=True):
+            assert torch.equal(ps.detach(), pp.detach()), f"step {step_idx} mismatch on {ns}"
+
+    # 3. Verify _discover_quack_geglu_activations ignores unary act_fn_map (e.g., 'gelu_tanh_approx').
+    fake_act_mod = types.ModuleType("quack.activation")
+    fake_act_mod.act_fn_map = {"gelu_tanh_approx": object(), "gelu": object()}
+    fake_act_mod.gate_fn_map = {"geglu": object(), "swiglu": object()}
+    orig_import = sonic_moe_mod.importlib.import_module
+    monkeypatch.setattr(
+        sonic_moe_mod.importlib,
+        "import_module",
+        lambda name, *a, **kw: fake_act_mod if name == "quack.activation" else orig_import(name, *a, **kw),
+    )
+    cands = sonic_moe_mod._discover_quack_geglu_activations()
+    assert "gelu_tanh_approx" not in cands
+    assert "geglu" in cands
+
+    # 4. Verify default static CUDA graphs policy: single-GPU on, FSDP2 off by default.
+    monkeypatch.delenv("HALO_STATIC_CUDA_GRAPHS", raising=False)
+    monkeypatch.delenv("HALO_STATIC_CUDA_GRAPHS_FSDP", raising=False)
+    assert cgb.static_cuda_graphs_enabled() is True
+    assert cgb.static_cuda_graphs_fsdp_enabled() is False
+
+    # 5. Verify _stage_packed_chunks packs 5 buckets into ONE 16-byte-aligned slot with exact values.
+    chunk_inputs = []
+    for c_idx, k in enumerate((4, 8, 12, 16, 18)):
+        idx_t = torch.arange(adamw_mod._INDEX_ROWS * k, dtype=torch.int64).view(adamw_mod._INDEX_ROWS, k) + c_idx * 100
+        hp_t = torch.linspace(0.1, 1.0, adamw_mod._HPARAM_ROWS * k, dtype=torch.float32).view(
+            adamw_mod._HPARAM_ROWS, k
+        )
+        chunk_inputs.append((k, idx_t, hp_t, None))
+
+    class _FakeSlot:
+        def __init__(self, cap_k: int):
+            _, _, _, total = adamw_mod._packed_i64_layout(cap_k)
+            self.pinned_packed = torch.zeros(total, dtype=torch.int64)
+            self.dev_packed = torch.zeros(total, dtype=torch.int64)
+            self.capacity = cap_k
+            self.used = False
+
+    class _FakePool:
+        def __init__(self):
+            self.acquires = 0
+            self.slot = _FakeSlot(256)
+
+        def acquire(self, needed: int):
+            self.acquires += 1
+            assert needed <= self.slot.capacity
+            return self.slot
+
+    fake_pool = _FakePool()
+    fake_dev = torch.device("cuda", 0)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setitem(adamw_mod._staging_pools, fake_dev, fake_pool)
+
+    views, used_slot = adamw_mod._stage_packed_chunks(fake_dev, chunk_inputs)
+    assert fake_pool.acquires == 1
+    assert used_slot is fake_pool.slot
+    assert len(views) == len(chunk_inputs)
+    for (_, exp_idx, exp_hp, _), (got_idx, got_hp) in zip(chunk_inputs, views, strict=True):
+        # Every view's byte offset from dev_packed base MUST be 16-byte aligned (even int64 offset).
+        assert (got_idx.data_ptr() - fake_pool.slot.dev_packed.data_ptr()) % 16 == 0
+        assert (got_hp.data_ptr() - fake_pool.slot.dev_packed.data_ptr()) % 16 == 0
+        assert torch.equal(got_idx, exp_idx)
+        assert torch.equal(got_hp, exp_hp)
 
 
 if __name__ == "__main__":

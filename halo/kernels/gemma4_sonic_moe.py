@@ -2790,21 +2790,24 @@ def _benchmark_quack_2wg_configs(
 
 
 def _discover_quack_geglu_activations() -> tuple[str, ...]:
-    """Discover candidate tanh-GeGLU activation names from installed ``quack`` tables (tanh-explicit names first)."""
-    preferred = ("geglu_tanh", "gelu_tanh_glu", "gelu_tanh_gated", "gelu_tanh", "geglu")
+    """Discover candidate gated tanh-GeGLU activation names from installed ``quack`` gated tables only (never unary
+    ``act_fn_map`` entries like ``gelu_tanh_approx``, prioritizing tanh-explicit gated names first)."""
+    preferred = ("geglu_tanh", "gelu_tanh_glu", "gelu_tanh_gated", "geglu")
     discovered: list[str] = []
     for mod_name in ("quack.activation", "quack.gemm_act", "quack.gemm_interface"):
         try:
             mod = importlib.import_module(mod_name)
         except Exception:
             continue
-        for attr in ("gate_fn_map", "dgate_fn_map", "act_fn_map", "dact_fn_map", "GATED_ACTIVATIONS", "ACTIVATIONS"):
+        for attr in ("gate_fn_map", "dgate_fn_map", "GATED_ACTIVATIONS"):
             table = getattr(mod, attr, None)
             if isinstance(table, (dict, set, frozenset, tuple, list)):
                 for item in table:
                     if isinstance(item, str):
                         low = item.lower()
-                        if ("geglu" in low or ("gelu" in low and "tanh" in low)) and item not in discovered:
+                        if ("geglu" in low or ("gelu" in low and ("glu" in low or "gated" in low))) and (
+                            item not in discovered
+                        ):
                             discovered.append(item)
     ordered: list[str] = []
     for cand in (*discovered, *preferred):
@@ -3612,7 +3615,7 @@ def _get_quack_caps(
                         f"ilv={caps.gemm_gated_preact_interleaved})"
                         if caps.gemm_gated_fn is not None
                         else (
-                            f"False[{'; '.join(caps.gated_probe_errors[:2])}]" if caps.gated_probe_errors else "False"
+                            f"False[{'; '.join(caps.gated_probe_errors[:3])}]" if caps.gated_probe_errors else "False"
                         )
                     )
                     logger.info(
