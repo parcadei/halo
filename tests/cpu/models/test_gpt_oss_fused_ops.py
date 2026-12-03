@@ -33,7 +33,10 @@ try:
         _cached_param_index,
         _fused_update,
         _launch_tables,
+        _select_pipeline_start_idx,
         _StaticChunkLayout,
+        flush_all_pipelined_optimizers,
+        wait_for_pipelined_layer,
     )
 except ImportError:
     adamw_bf16 = None
@@ -42,7 +45,10 @@ except ImportError:
     _cached_param_index = None
     _fused_update = None
     _launch_tables = None
+    _select_pipeline_start_idx = None
     _StaticChunkLayout = None
+    flush_all_pipelined_optimizers = None
+    wait_for_pipelined_layer = None
 
 from halo.callbacks import gradient_checkpointing_plan as gc_plan_cb
 from halo.callbacks.gradient_checkpointing_plan import (
@@ -73,8 +79,9 @@ from halo.distributed.fsdp import (
 )
 from halo.distributed.tensor_parallel import local_linears, parallelize_attention
 from halo.kernels import fused_grad_norm, gptoss_sonic_moe
+from halo.kernels import gptoss_quack_epilogue as qe
 from halo.kernels.fused_add_rmsnorm import fused_add_rmsnorm, fused_add_rmsnorm_eager
-from halo.kernels.fused_grad_norm import _build_norm_index_table, fused_grad_norm_sq
+from halo.kernels.fused_grad_norm import _build_norm_index_table, accumulate_direct_grad_norm_sq, fused_grad_norm_sq
 from halo.kernels.gptoss_linear_ce import (
     CP_HEAD_CHUNK_BUDGET_BYTES,
     _scale_tensor_inplace_fp32,
@@ -1580,6 +1587,9 @@ def test_sonic_moe_ep_dispatch_compute_combine_async_deferred_dw_order_and_parit
     x0 = torch.randn(2, 6, 24) * 0.4
     cotangent = torch.randn(2, 6, 24) * 0.5
 
+    # Disable cross-layer dW1 deferral here to assert the intra-layer dispatch_bwd_async || (dW2 + dW1) order
+    # and legacy per-layer norm record; cross-layer dW1 deferral + shared norm acc are verified in dedicated tests.
+    monkeypatch.setenv("HALO_GPTOSS_DEFER_DW1", "0")
     x = x0.clone().requires_grad_(True)
     layer._sonic_norm_step_token = 42
     layer._sonic_norm_sq_record = None
@@ -2075,7 +2085,6 @@ def test_sonic_kernel_restored_fast_tile_and_split_schedule():
     assert set(gptoss_sonic_moe._SM90_QUACK_BY_NAME) == {
         "128x192_pp",
         "128x160_pp",
-        "128x256_pp",
         "128x128_pp",
         "256x192_coop",
         "256x160_coop",
@@ -2975,7 +2984,7 @@ def test_one_wave_deferred_bias_reduction_exact_parity():
     sorted_tok, sorted_w, sorted_exp, offs, cu_offs, lpt, inv_map, _ = gptoss_sonic_moe.sort_routing_by_expert_sonic(
         experts, scores, n_exp, counts
     )
-    _, gate_up, cu_offs, lpt, a_idx, _, _ = gptoss_sonic_moe._sonic_expert_forward_body(
+    _, gate_up, cu_offs, lpt, a_idx, _, _, _ = gptoss_sonic_moe._sonic_expert_forward_body(
         x,
         sorted_w,
         w1,
@@ -3535,6 +3544,565 @@ def test_auto_tapesac_additive_fragmentation_budget_and_probe_preservation():
     assert reading2.peak == bwd_p2 + 50_000
     assert reading2.peak > reading2.backward_peak
     assert reading2.reserved_peak == bwd_p2 + 60_000
+
+
+def test_adamw_bf16_step_boundary_pipelined_5step_exact_parity_and_flush_guards():
+    """Step-boundary layer-pipelined expert AdamWBF16 matches synchronous AdamWBF16 bit-for-bit across 5 steps
+    with deferred grad scale/divisor, zero_grad(set_to_none=True/False), per-layer wait, state_dict auto-flush,
+    and VRAM-headroom tiering."""
+    assert AdamWBF16 is not None
+    gib = 1024**3
+    # VRAM tiering: uninitialized moments -> sync; high headroom -> pipeline 1..L-1; mid -> upper half; tight -> sync.
+    assert _select_pipeline_start_idx(24, 60 * gib, 9 * gib, any_uninitialized=True) is None
+    assert _select_pipeline_start_idx(1, 60 * gib, 1 * gib, any_uninitialized=False) is None
+    assert _select_pipeline_start_idx(24, 60 * gib, 9 * gib, any_uninitialized=False) == 1
+    assert _select_pipeline_start_idx(24, 22 * gib, 9 * gib, any_uninitialized=False) == 12
+    assert _select_pipeline_start_idx(24, 10 * gib, 9 * gib, any_uninitialized=False) is None
+
+    torch.manual_seed(2026)
+
+    def _build_model_and_opt(pipelined: bool):
+        dense = nn.Parameter(torch.randn(16, 16, dtype=torch.bfloat16))
+        layers = [nn.Module() for _ in range(4)]
+        params_ref = [dense]
+        names_ref = ["embed.weight"]
+        layer_entries = []
+        for idx, layer in enumerate(layers):
+            w1 = nn.Parameter(torch.randn(4, 16, 32, dtype=torch.bfloat16))
+            w2 = nn.Parameter(torch.randn(4, 16, 16, dtype=torch.bfloat16))
+            b1 = nn.Parameter(torch.randn(4, 32, dtype=torch.float32))
+            layer.w1 = w1
+            layer.w2 = w2
+            layer.b1 = b1
+            params_ref.extend([w1, w2, b1])
+            names_ref.extend([f"layers.{idx}.w1", f"layers.{idx}.w2", f"layers.{idx}.b1"])
+            layer_entries.append((layer, [w1, w2, b1]))
+        opt = AdamWBF16(
+            [{"params": params_ref, "param_names": names_ref}],
+            lr=1e-2,
+            betas=(0.9, 0.99),
+            eps=1e-8,
+            weight_decay=0.05,
+            use_triton=False,
+        )
+        if pipelined:
+            assert opt.configure_pipelined_expert_layers(layer_entries, enabled=True) == 4
+            opt._defer_eager_for_test = True
+        return dense, layers, params_ref, opt
+
+    d_ref, layers_ref, p_ref, opt_ref = _build_model_and_opt(False)
+    d_pipe, layers_pipe, p_pipe, opt_pipe = _build_model_and_opt(True)
+    with torch.no_grad():
+        for pr, pp in zip(p_ref, p_pipe, strict=True):
+            pp.copy_(pr)
+
+    gen = torch.Generator().manual_seed(77)
+    for step_idx in range(5):
+        # Before forward of steps 2 and 3, layers 1..3 are pending until wait_for_pipelined_layer(layer);
+        # before step 4, step 3's state_dict() already auto-flushed them.
+        if step_idx in (2, 3):
+            assert len(opt_pipe._pending_pipe_layers) == 3
+            assert not wait_for_pipelined_layer(layers_pipe[0])  # Layer 0 stepped synchronously
+            for k in range(1, 4):
+                assert wait_for_pipelined_layer(layers_pipe[k]) is True
+                assert wait_for_pipelined_layer(layers_pipe[k]) is False
+            assert len(opt_pipe._pending_pipe_layers) == 0
+        elif step_idx == 4:
+            assert len(opt_pipe._pending_pipe_layers) == 0
+
+        for pr, pp in zip(p_ref, p_pipe, strict=True):
+            g = torch.randn(pr.shape, dtype=pr.dtype, generator=gen) * 0.3
+            pr.grad = g.clone()
+            pp.grad = g.clone()
+
+        clip_scale = torch.tensor(0.5 if step_idx % 2 == 0 else 1.0, dtype=torch.float32)
+        opt_ref.defer_grad_scale(clip_scale)
+        opt_pipe.defer_grad_scale(clip_scale)
+        opt_ref.defer_grad_divisor([p for l in layers_ref for p in (l.w1, l.w2, l.b1)], 2.0)
+        opt_pipe.defer_grad_divisor([p for l in layers_pipe for p in (l.w1, l.w2, l.b1)], 2.0)
+
+        opt_ref.step()
+        opt_pipe.step()
+
+        # Exercise both set_to_none=True and set_to_none=False right after step while pipelined updates are in flight.
+        set_to_none = (step_idx % 2) == 0
+        opt_ref.zero_grad(set_to_none=set_to_none)
+        opt_pipe.zero_grad(set_to_none=set_to_none)
+
+        if step_idx == 0:
+            # Step 1 allocates moments synchronously: zero pending pipelined layers.
+            assert len(opt_pipe._pending_pipe_layers) == 0
+        else:
+            assert len(opt_pipe._pending_pipe_layers) == 3
+
+        # On step 3, verify state_dict() auto-flushes all pending layers and matches reference bit-for-bit.
+        if step_idx == 3:
+            sd_pipe = opt_pipe.state_dict()
+            sd_ref = opt_ref.state_dict()
+            assert len(opt_pipe._pending_pipe_layers) == 0
+            for idx_k in sd_ref["state"]:
+                assert sd_pipe["state"][idx_k]["step"] == sd_ref["state"][idx_k]["step"]
+                assert torch.equal(sd_pipe["state"][idx_k]["exp_avg"], sd_ref["state"][idx_k]["exp_avg"])
+                assert torch.equal(sd_pipe["state"][idx_k]["exp_avg_sq"], sd_ref["state"][idx_k]["exp_avg_sq"])
+            # Re-check weights after flush.
+            for pr, pp in zip(p_ref, p_pipe, strict=True):
+                assert torch.equal(pp.data, pr.data)
+
+    # Final global flush (mirrors gather_and_send_weights / on_train_end / save_model).
+    assert flush_all_pipelined_optimizers() == 3
+    assert flush_all_pipelined_optimizers() == 0
+    for pr, pp in zip(p_ref, p_pipe, strict=True):
+        assert torch.equal(pp.data, pr.data)
+    for pr, pp in zip(p_ref, p_pipe, strict=True):
+        assert torch.equal(opt_pipe.state[pp]["exp_avg"], opt_ref.state[pr]["exp_avg"])
+        assert torch.equal(opt_pipe.state[pp]["exp_avg_sq"], opt_ref.state[pr]["exp_avg_sq"])
+
+
+def test_zero_h2d_direct_grad_norm_and_shared_accumulator_clip_parity():
+    """accumulate_direct_grad_norm_sq matches fused_grad_norm_sq across mixed dtypes, and the shared 1-scalar
+    accumulator integrates cleanly with split partial/deferred recording and fail-closed clip guards."""
+    torch.manual_seed(303)
+    t_bf16_a = torch.randn(4, 32, 64, dtype=torch.bfloat16)
+    t_bf16_b = torch.randn(4, 32, 32, dtype=torch.bfloat16)
+    t_fp32_c = torch.randn(4, 64, dtype=torch.float32)
+    t_fp32_d = torch.randn(4, 32, dtype=torch.float32)
+
+    acc = torch.zeros((), dtype=torch.float32)
+    accumulate_direct_grad_norm_sq([t_bf16_a, t_bf16_b], acc)
+    accumulate_direct_grad_norm_sq([t_fp32_c, t_fp32_d], acc)
+    ref = fused_grad_norm_sq([t_bf16_a, t_bf16_b, t_fp32_c, t_fp32_d], device=torch.device("cpu"))
+    torch.testing.assert_close(acc, ref, rtol=1e-5, atol=1e-5)
+
+    # Verify split-layer recording (dW2+db1+db2 then deferred dW1) passes _try_cached_expert_norm_sq.
+    w1 = nn.Parameter(torch.randn(4, 16, 32, dtype=torch.bfloat16))
+    w2 = nn.Parameter(torch.randn(4, 16, 16, dtype=torch.bfloat16))
+    b1 = nn.Parameter(torch.randn(4, 32, dtype=torch.bfloat16))
+    b2 = nn.Parameter(torch.randn(4, 16, dtype=torch.bfloat16))
+    w1.grad = torch.randn_like(w1)
+    w2.grad = torch.randn_like(w2)
+    b1.grad = torch.randn_like(b1)
+    b2.grad = torch.randn_like(b2)
+
+    shared_acc = torch.zeros((), dtype=torch.float32)
+    layer = SimpleNamespace(
+        _sonic_norm_step_token=9,
+        _sonic_norm_acc=shared_acc,
+        _sonic_norm_seen_ids=set(),
+        _sonic_norm_failed=False,
+        _sonic_norm_sq_record=None,
+    )
+    gptoss_sonic_moe._record_partial_expert_norm_sq(
+        layer, ((w2, w2.grad), (b1, b1.grad), (b2, b2.grad)), had_prior_grad=False
+    )
+    gptoss_sonic_moe._record_partial_expert_norm_sq(layer, ((w1, w1.grad),), had_prior_grad=False)
+
+    trainer = SimpleNamespace(
+        _active_sonic_norm_token=9,
+        _sonic_norm_acc=shared_acc,
+        _ep_config=SimpleNamespace(sweep_reduces_across_replicas=False, expert_tp_size=1),
+        args=SimpleNamespace(gradient_accumulation_steps=1),
+        callback_handler=None,
+        _ep_layers=lambda: [layer],
+    )
+    params = [w1, w2, b1, b2]
+    expert_ids = {id(p) for p in params}
+    got = GradientClippingMixin._try_cached_expert_norm_sq(trainer, params, expert_ids, torch.device("cpu"))
+    assert got is not None
+    expected = fused_grad_norm_sq([p.grad for p in params], device=torch.device("cpu"))
+    torch.testing.assert_close(got, expected, rtol=1e-5, atol=1e-5)
+
+    # Prior accumulated grad (grad_accum > 1) must mark layer failed and return None (fail-closed).
+    shared_acc.zero_()
+    layer._sonic_norm_step_token = 10
+    layer._sonic_norm_acc = shared_acc
+    layer._sonic_norm_seen_ids = set()
+    layer._sonic_norm_failed = False
+    trainer._active_sonic_norm_token = 10
+    gptoss_sonic_moe._record_partial_expert_norm_sq(layer, ((w1, w1.grad),), had_prior_grad=True)
+    assert layer._sonic_norm_failed is True
+    assert GradientClippingMixin._try_cached_expert_norm_sq(trainer, params, expert_ids, torch.device("cpu")) is None
+
+
+def test_quack_epilogue_interleaved_clamp_boundary_parity_and_guards(monkeypatch):
+    """Interleaved SwiGLU+bias forward and dSwiGLU adjoint backward references match GptOssSonicExpertFFN
+    (interleaved=True) across clamp saturation (|x| > 7.0, |y| > 7.0), empty experts, and bias/no-bias, while
+    supports_gptoss_quack_epilogue rejects non-default alpha/limit, packed layout, and opt-out env cleanly."""
+    assert not qe.supports_gptoss_quack_epilogue(torch.device("cpu"), torch.bfloat16, 1.702, 7.0, interleaved=True)
+    assert not qe.supports_gptoss_quack_epilogue(torch.device("cuda"), torch.bfloat16, 1.5, 7.0, interleaved=True)
+    assert not qe.supports_gptoss_quack_epilogue(torch.device("cuda"), torch.bfloat16, 1.702, 5.0, interleaved=True)
+    assert not qe.supports_gptoss_quack_epilogue(torch.device("cuda"), torch.bfloat16, 1.702, 7.0, interleaved=False)
+    monkeypatch.setenv("HALO_GPTOSS_QUACK_EPILOGUE", "0")
+    assert not qe.quack_epilogue_enabled()
+    monkeypatch.delenv("HALO_GPTOSS_QUACK_EPILOGUE", raising=False)
+
+    torch.manual_seed(509)
+    n_tokens, num_experts, hidden, inter, top_k = 10, 4, 24, 16, 2
+    # Expert 1 is intentionally empty (count == 0).
+    experts = torch.tensor(
+        [[0, 2], [2, 3], [0, 3], [3, 2], [0, 2], [2, 0], [3, 0], [2, 3], [0, 3], [3, 2]],
+        dtype=torch.long,
+    )
+    scores = torch.softmax(torch.randn(n_tokens, top_k), dim=-1)
+    counts = tuple(int((experts == e).sum().item()) for e in range(num_experts))
+    sorted_tok, sorted_w, sorted_eids, offs, cu_offs, _lpt, inv_map, _dest = (
+        gptoss_sonic_moe.sort_routing_by_expert_sonic(experts, scores, num_experts, counts)
+    )
+    # Large input/bias magnitudes deliberately push gate and up well past +/-7.0 clamp limits.
+    x0 = torch.randn(n_tokens, hidden) * 3.0
+    w1_0 = torch.randn(num_experts, hidden, 2 * inter) * 0.8
+    w2_0 = torch.randn(num_experts, inter, hidden) * 0.4
+    b1_0 = torch.randn(num_experts, 2 * inter) * 2.5
+    b2_0 = torch.randn(num_experts, hidden) * 0.5
+    cotangent = torch.randn(n_tokens, hidden) * 0.7
+
+    for has_bias in (True, False):
+        x = x0.clone().requires_grad_(True)
+        sw = sorted_w.clone().requires_grad_(True)
+        w1 = w1_0.clone().requires_grad_(True)
+        w2 = w2_0.clone().requires_grad_(True)
+        b1 = b1_0.clone().requires_grad_(True) if has_bias else None
+        b2 = b2_0.clone().requires_grad_(True) if has_bias else None
+
+        out = GptOssSonicExpertFFN.apply(
+            x,
+            sw,
+            w1,
+            w2,
+            b1,
+            b2,
+            sorted_tok,
+            sorted_eids,
+            offs,
+            inv_map,
+            counts,
+            hidden,
+            1.702,
+            7.0,
+            torch.float32,
+            "grouped_mm",
+            None,
+            True,
+        )
+        out.backward(cotangent)
+
+        # Verify against standalone interleaved epilogue reference helpers (including preact_has_bias=True).
+        src = x0.index_select(0, sorted_tok.long())
+        raw_gu = torch.empty((sorted_tok.shape[0], 2 * inter), dtype=torch.float32)
+        start = 0
+        for e, end in enumerate(offs.tolist()):
+            if end > start:
+                raw_gu[start:end] = src[start:end] @ w1_0[e]
+            start = end
+        pre_q, post_ref = qe._ref_gptoss_swiglu_oai_interleaved(raw_gu, b1_0 if has_bias else None, offs)
+        dh_ref, ap_ref, ds_act_ref, db1_ref = qe._ref_gptoss_dswiglu_oai_interleaved(
+            cotangent, w2_0, pre_q, sorted_w, offs, sorted_tok, has_bias=has_bias
+        )
+        # Also verify _sonic_dglu_ds_aprime_db1 with preact_has_bias=True matches exactly without double-adding bias.
+        da_tilde = torch.empty((sorted_tok.shape[0], inter), dtype=torch.float32)
+        g_rows = cotangent.index_select(0, sorted_tok.long())
+        start = 0
+        for e, end in enumerate(offs.tolist()):
+            if end > start:
+                da_tilde[start:end] = g_rows[start:end] @ w2_0[e].T
+            start = end
+        dh_pre, ap_pre, db1_pre, ds_pre = gptoss_sonic_moe._sonic_dglu_ds_aprime_db1(
+            pre_q,
+            b1_0 if has_bias else None,
+            da_tilde,
+            sorted_w,
+            None,
+            sorted_eids,
+            offs,
+            1.702,
+            7.0,
+            False,
+            need_db1=has_bias,
+            need_ds=True,
+            interleaved=True,
+            preact_has_bias=has_bias,
+        )
+        torch.testing.assert_close(dh_pre, dh_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(ap_pre, ap_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(ds_pre, ds_act_ref, rtol=1e-5, atol=1e-5)
+        if has_bias:
+            torch.testing.assert_close(db1_pre, db1_ref, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(b1.grad, db1_ref, rtol=1e-5, atol=1e-5)
+            assert torch.count_nonzero(b1.grad[1]) == 0
+        assert torch.count_nonzero(w1.grad[1]) == 0
+        assert torch.count_nonzero(w2.grad[1]) == 0
+
+
+def test_cross_layer_deferred_dw1_overlap_order_grad_accum_and_hook_guards(monkeypatch):
+    """Cross-layer deferred dW1(L+1) overlaps inside combine_backward_async(L), flushes Layer 0 via autograd
+    queue_callback, matches synchronous gradients bit-for-bit across grad_accum=2 and empty experts, populates
+    shared L2-warm norm accumulator, and auto-disables when a param hook is attached."""
+    torch.manual_seed(613)
+    cfg = _tiny_gptoss_config(num_hidden_layers=2, hidden_size=24, intermediate_size=16, num_local_experts=4)
+    model = GptOssForCausalLM(cfg)
+    monkeypatch.setattr(ep_cfg_mod, "supports_grouped_mm", lambda: True)
+    ep_cfg = EPConfig(1, stage_world_size=1, nvlink_domain_size=1, experts_fsdp_managed=False, use_grouped_gemm=True)
+    ep_cfg.finalize_expert_assignment(4)
+    layers_def = [EPGptOssMoELayer(model.model.layers[i].mlp, ep_cfg) for i in range(2)]
+    layers_ref = [copy.deepcopy(l) for l in layers_def]
+
+    events: list[str] = []
+
+    class _NamedEvent:
+        def __init__(self, label: str):
+            self.label = label
+
+        def current_stream_wait(self, release_handle: bool = False):
+            assert release_handle is True
+            events.append(self.label)
+
+    def _attach_mock_backend(layer_list, record_events: bool):
+        for idx, lyr in enumerate(layer_list):
+
+            class _Backend:
+                wire_hidden = 32
+                needs_wire_pad = True
+
+                def __init__(self, layer_idx: int):
+                    self.layer_idx = layer_idx
+
+                def dispatch_forward(self, x, topk_idx, topk_weights, *, keep_wire_width=False):
+                    counts = tuple(int((topk_idx == e).sum().item()) for e in range(4))
+                    recv_x = pad_last_dim_zero(x, self.wire_hidden) if keep_wire_width else x
+                    return recv_x, topk_idx, topk_weights, {"n": x.shape[0]}, counts
+
+                def combine_forward(self, x, topk_weights, handle):
+                    return x[:, :24]
+
+                def combine_backward(self, grad_combined_x, handle, *, keep_wire_width=False):
+                    if record_events:
+                        events.append(f"combine_bwd_sync_L{self.layer_idx}")
+                    return pad_last_dim_zero(grad_combined_x, self.wire_hidden) if keep_wire_width else grad_combined_x
+
+                def combine_backward_async(self, grad_combined_x, handle, *, keep_wire_width=False):
+                    if record_events:
+                        events.append(f"combine_bwd_async_L{self.layer_idx}")
+                    out = pad_last_dim_zero(grad_combined_x, self.wire_hidden) if keep_wire_width else grad_combined_x
+                    return out, _NamedEvent(f"wait_combine_L{self.layer_idx}") if record_events else None
+
+                def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+                    if record_events:
+                        events.append(f"dispatch_bwd_async_L{self.layer_idx}")
+                    evt = _NamedEvent(f"wait_dispatch_L{self.layer_idx}") if record_events else None
+                    return grad_recv_x[:, :24], grad_recv_topk_weights, evt
+
+            lyr.ep_size = 2
+            lyr.dispatcher._noop = False
+            lyr.dispatcher.backend = _Backend(idx)
+            lyr.dispatcher._ensure_buffer = lambda *_a, **_k: None
+
+    _attach_mock_backend(layers_def, record_events=True)
+    _attach_mock_backend(layers_ref, record_events=False)
+
+    orig_vk = gptoss_sonic_moe.sonic_varlen_k_gemm
+
+    def _spy_vk(*args, **kwargs):
+        op_kind = kwargs.get("op_kind", "dw")
+        events.append(op_kind)
+        return orig_vk(*args, **kwargs)
+
+    # Run 1: single microbatch with shared zero-H2D norm accumulator + verify exact overlap ordering!
+    monkeypatch.setenv("HALO_GPTOSS_DEFER_DW1", "1")
+    monkeypatch.setattr(gptoss_sonic_moe, "sonic_varlen_k_gemm", _spy_vk)
+    shared_acc = torch.zeros((), dtype=torch.float32)
+    for lyr in layers_def:
+        lyr._sonic_norm_step_token = 77
+        lyr._sonic_norm_acc = shared_acc
+        lyr._sonic_norm_seen_ids = set()
+        lyr._sonic_norm_failed = False
+
+    x0 = torch.randn(2, 6, 24) * 0.4
+    cot0 = torch.randn(2, 6, 24) * 0.5
+    x_def = x0.clone().requires_grad_(True)
+    h_def, _ = layers_def[0](x_def)
+    y_def, _ = layers_def[1](h_def)
+    y_def.backward(cot0)
+
+    # Exact cross-layer overlap schedule:
+    # L1: combine_bwd_sync -> dispatch_bwd_async -> dw2 -> wait_dispatch
+    # L0: combine_bwd_async -> dw1 (from L1!) -> wait_combine -> dispatch_bwd_async -> dw2 -> wait_dispatch
+    # queue_callback: dw1 (from L0!)
+    assert events == [
+        "combine_bwd_sync_L1",
+        "dispatch_bwd_async_L1",
+        "dw2",
+        "wait_dispatch_L1",
+        "combine_bwd_async_L0",
+        "dw1",
+        "wait_combine_L0",
+        "dispatch_bwd_async_L0",
+        "dw2",
+        "wait_dispatch_L0",
+        "dw1",
+    ]
+    assert getattr(gptoss_sonic_moe._deferred_dw1_state, "task", None) is None
+
+    # Compare against HALO_GPTOSS_DEFER_DW1=0 reference.
+    monkeypatch.setattr(gptoss_sonic_moe, "sonic_varlen_k_gemm", orig_vk)
+    monkeypatch.setenv("HALO_GPTOSS_DEFER_DW1", "0")
+    x_ref = x0.clone().requires_grad_(True)
+    h_ref, _ = layers_ref[0](x_ref)
+    y_ref, _ = layers_ref[1](h_ref)
+    y_ref.backward(cot0)
+
+    torch.testing.assert_close(y_def, y_ref, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(x_def.grad, x_ref.grad, rtol=1e-6, atol=1e-6)
+    all_expert_params = []
+    for l_def, l_ref in zip(layers_def, layers_ref, strict=True):
+        for (name, p_d), (_, p_r) in zip(l_def.named_parameters(), l_ref.named_parameters(), strict=True):
+            torch.testing.assert_close(p_d.grad, p_r.grad, rtol=1e-6, atol=1e-6, msg=name)
+        all_expert_params.extend([p for _, p in l_def.expert_named_params() if p.grad is not None])
+    expected_norm_sq = sum(p.grad.float().pow(2).sum() for p in all_expert_params)
+    torch.testing.assert_close(shared_acc, expected_norm_sq, rtol=1e-5, atol=1e-6)
+    all_seen = set().union(*(lyr._sonic_norm_seen_ids for lyr in layers_def))
+    assert all_seen == {id(p) for p in all_expert_params}
+
+    # Run 2: grad_accum=2 second microbatch accumulates identically into existing w1.grad!
+    monkeypatch.setenv("HALO_GPTOSS_DEFER_DW1", "1")
+    x1 = torch.randn(2, 6, 24) * 0.3
+    cot1 = torch.randn(2, 6, 24) * 0.4
+    xd2 = x1.clone().requires_grad_(True)
+    hd2, _ = layers_def[0](xd2)
+    yd2, _ = layers_def[1](hd2)
+    yd2.backward(cot1)
+
+    monkeypatch.setenv("HALO_GPTOSS_DEFER_DW1", "0")
+    xr2 = x1.clone().requires_grad_(True)
+    hr2, _ = layers_ref[0](xr2)
+    yr2, _ = layers_ref[1](hr2)
+    yr2.backward(cot1)
+    for l_def, l_ref in zip(layers_def, layers_ref, strict=True):
+        for (name, p_d), (_, p_r) in zip(l_def.named_parameters(), l_ref.named_parameters(), strict=True):
+            torch.testing.assert_close(p_d.grad, p_r.grad, rtol=1e-5, atol=1e-5, msg=f"ga2 {name}")
+
+    # Guard: attaching a post-accumulate-grad hook on w1 disables deferral automatically.
+    monkeypatch.setenv("HALO_GPTOSS_DEFER_DW1", "1")
+    hook_handle = layers_def[1].gate_up_proj.register_post_accumulate_grad_hook(lambda _p: None)
+    try:
+        assert not gptoss_sonic_moe._can_defer_dw1(layers_def[1].gate_up_proj, 64, 32, 2, layers_def[1])
+    finally:
+        hook_handle.remove()
+    assert gptoss_sonic_moe._can_defer_dw1(layers_def[1].gate_up_proj, 64, 32, 2, layers_def[1])
+
+
+def test_selective_gate_up_remat_thresholds_and_exact_parity(monkeypatch):
+    """Selective FC1-only gate_up rematerialization stays off for 1K-16K EP2 shapes (~22-450 MiB/layer),
+    triggers automatically at 32K EP2 (~720 MiB/layer) or low free VRAM, drops gate_up from autograd saved_tensors,
+    and produces identical forward outputs and backward gradients on both 1-wave and GptOssSonicExpertFFN."""
+    gib = 1024**3
+    cpu = torch.device("cpu")
+    monkeypatch.delenv("HALO_GPTOSS_REMAT_GATE_UP", raising=False)
+
+    # 16K EP2: 32768 rows * 5760 cols * 2 B = 360 MiB -> stays saved when headroom >= 18 GiB, remats when tight.
+    assert not gptoss_sonic_moe._should_remat_gate_up(32768, 5760, 2, cpu, effective_free_bytes=35 * gib)
+    assert gptoss_sonic_moe._should_remat_gate_up(32768, 5760, 2, cpu, effective_free_bytes=12 * gib)
+    # 32K EP2: 65536 rows * 5760 cols * 2 B = 720 MiB >= 576 MiB -> always remats (frees ~18-21 GiB across 24L).
+    assert gptoss_sonic_moe._should_remat_gate_up(65536, 5760, 2, cpu, effective_free_bytes=60 * gib)
+    # 4K / 8K EP2: 8192 / 16384 rows -> never remats automatically.
+    assert not gptoss_sonic_moe._should_remat_gate_up(16384, 5760, 2, cpu, effective_free_bytes=8 * gib)
+
+    torch.manual_seed(719)
+    n_tokens, num_experts, hidden, inter, top_k = 10, 4, 24, 16, 2
+    experts = torch.tensor(
+        [[0, 2], [2, 3], [0, 3], [3, 2], [0, 2], [2, 0], [3, 0], [2, 3], [0, 3], [3, 2]],
+        dtype=torch.long,
+    )
+    scores = torch.softmax(torch.randn(n_tokens, top_k), dim=-1)
+    counts = tuple(int((experts == e).sum().item()) for e in range(num_experts))
+    sorted_tok, sorted_w, sorted_eids, offs, _cu, _lpt, inv_map, _dest = gptoss_sonic_moe.sort_routing_by_expert_sonic(
+        experts, scores, num_experts, counts
+    )
+    x0 = torch.randn(n_tokens, hidden) * 0.5
+    w1_0 = torch.randn(num_experts, hidden, 2 * inter) * 0.4
+    w2_0 = torch.randn(num_experts, inter, hidden) * 0.4
+    b1_0 = torch.randn(num_experts, 2 * inter) * 0.2
+    b2_0 = torch.randn(num_experts, hidden) * 0.2
+    cot = torch.randn(n_tokens, hidden) * 0.5
+
+    for interleaved in (True, False):
+        saved_gate_up_flags: list[bool] = []
+        orig_fwd = gptoss_sonic_moe._sonic_expert_forward_body
+
+        def _spy_fwd(*args, **kwargs):
+            res = orig_fwd(*args, **kwargs)
+            saved_gate_up_flags.append(res[1] is not None)
+            return res
+
+        monkeypatch.setattr(gptoss_sonic_moe, "_sonic_expert_forward_body", _spy_fwd)
+
+        # Saved gate_up baseline.
+        monkeypatch.setenv("HALO_GPTOSS_REMAT_GATE_UP", "0")
+        xr = x0.clone().requires_grad_(True)
+        swr = sorted_w.clone().requires_grad_(True)
+        w1r = w1_0.clone().requires_grad_(True)
+        w2r = w2_0.clone().requires_grad_(True)
+        b1r = b1_0.clone().requires_grad_(True)
+        b2r = b2_0.clone().requires_grad_(True)
+        out_r = GptOssSonicExpertFFN.apply(
+            xr,
+            swr,
+            w1r,
+            w2r,
+            b1r,
+            b2r,
+            sorted_tok,
+            sorted_eids,
+            offs,
+            inv_map,
+            counts,
+            hidden,
+            1.702,
+            7.0,
+            torch.float32,
+            "grouped_mm",
+            None,
+            interleaved,
+        )
+        out_r.backward(cot)
+
+        # Rematerialized gate_up (gate_up dropped -> None in saved_tensors).
+        monkeypatch.setenv("HALO_GPTOSS_REMAT_GATE_UP", "1")
+        xm = x0.clone().requires_grad_(True)
+        swm = sorted_w.clone().requires_grad_(True)
+        w1m = w1_0.clone().requires_grad_(True)
+        w2m = w2_0.clone().requires_grad_(True)
+        b1m = b1_0.clone().requires_grad_(True)
+        b2m = b2_0.clone().requires_grad_(True)
+        out_m = GptOssSonicExpertFFN.apply(
+            xm,
+            swm,
+            w1m,
+            w2m,
+            b1m,
+            b2m,
+            sorted_tok,
+            sorted_eids,
+            offs,
+            inv_map,
+            counts,
+            hidden,
+            1.702,
+            7.0,
+            torch.float32,
+            "grouped_mm",
+            None,
+            interleaved,
+        )
+        out_m.backward(cot)
+        monkeypatch.setattr(gptoss_sonic_moe, "_sonic_expert_forward_body", orig_fwd)
+
+        assert saved_gate_up_flags == [True, False]
+        torch.testing.assert_close(out_m, out_r, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(xm.grad, xr.grad, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(swm.grad, swr.grad, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(w1m.grad, w1r.grad, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(w2m.grad, w2r.grad, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(b1m.grad, b1r.grad, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(b2m.grad, b2r.grad, rtol=1e-6, atol=1e-6)
 
 
 if __name__ == "__main__":

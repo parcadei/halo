@@ -7,6 +7,8 @@ from typing import Any, ClassVar, Literal
 
 import torch
 import torch.nn as nn
+from torch.distributed.tensor import DTensor
+from transformers import TrainerCallback
 
 from halo.callbacks.gradient_checkpointing_plan import maybe_build_auto_tapesac_callback
 from halo.checkpoint.parallel.ep import reject_unmergeable_ep_sharded_save
@@ -51,6 +53,7 @@ from halo.models.introspection.context_window import bounded_row_length
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
+from halo.optimizers.adamw_bf16 import AdamWBF16, flush_all_pipelined_optimizers
 from halo.optimizers.registry import (
     NAMED_OPTIMIZER_BUILDERS,
     optim_name,
@@ -650,17 +653,17 @@ class DistributedTrainerMixin(
         super().log(logs, start_time)
 
     def _arm_sonic_expert_norm_capture(self) -> None:
-        """Stamp a per-step token on EP layers so SonicMoE backward records L2-warm expert gradient squared
-        norms concurrently with deferred ``dW`` GEMMs when safe (single-microbatch, single-EP-group, no ETP/TP)."""
+        """Stamp a per-step token and shared 1-scalar device accumulator on EP layers so SonicMoE backward records
+        L2-warm expert gradient squared norms with zero H2D staging copies when safe (single-microbatch, single-EP,
+        no ETP/TP, non-deterministic)."""
         self._active_sonic_norm_token = None
         ep_layers = self._ep_layers()
         if not ep_layers:
             return
         ep_cfg = self._ep_config
-        # Opt-in only: on large MoE layers (>200-800 MB of dW/layer, exceeding L2 cache), a single batched
-        # fused_grad_norm_sq in clip_grad_norm_ saturates HBM3e with 1 launch and 0 per-layer H2D staging copies.
         enabled = (
-            os.environ.get("HALO_EXPERT_NORM_OVERLAP", "0").strip().lower() not in ("0", "false", "no", "off")
+            os.environ.get("HALO_EXPERT_NORM_OVERLAP", "1").strip().lower() not in ("0", "false", "no", "off")
+            and not torch.are_deterministic_algorithms_enabled()
             and getattr(self.args, "gradient_accumulation_steps", 1) == 1
             and ep_cfg is not None
             and not ep_cfg.sweep_reduces_across_replicas
@@ -671,13 +674,35 @@ class DistributedTrainerMixin(
         if not enabled:
             for layer in ep_layers:
                 layer._sonic_norm_step_token = None
+                layer._sonic_norm_acc = None
+                layer._sonic_norm_seen_ids = None
+                layer._sonic_norm_failed = False
                 layer._sonic_norm_sq_record = None
             return
+        acc_device = None
+        for layer in ep_layers:
+            for _, p in layer.expert_named_params():
+                if p.requires_grad:
+                    acc_device = p.device
+                    break
+            if acc_device is not None:
+                break
+        if acc_device is None:
+            return
+        acc = getattr(self, "_sonic_norm_acc", None)
+        if acc is None or acc.device != acc_device or acc.dtype != torch.float32:
+            acc = torch.zeros((), device=acc_device, dtype=torch.float32)
+            self._sonic_norm_acc = acc
+        else:
+            acc.zero_()
         token = getattr(self, "_sonic_norm_token_seq", 0) + 1
         self._sonic_norm_token_seq = token
         self._active_sonic_norm_token = token
         for layer in ep_layers:
             layer._sonic_norm_step_token = token
+            layer._sonic_norm_acc = acc
+            layer._sonic_norm_seen_ids = set()
+            layer._sonic_norm_failed = False
             layer._sonic_norm_sq_record = None
 
     def training_step(self, model, inputs, num_items_in_batch=None):
@@ -730,9 +755,49 @@ class DistributedTrainerMixin(
 
     def prediction_step(self, model, inputs, prediction_loss_only=True, ignore_keys=None):
         """Under PP the eval step must run through the schedule (no rank holds the whole model)."""
+        flush_all_pipelined_optimizers()
         if self._pp_runner is not None:
             return self._pp_prediction_step(inputs, prediction_loss_only)
         return super().prediction_step(model, inputs, prediction_loss_only, ignore_keys=ignore_keys)
+
+    def _configure_pipelined_expert_optimizer(self) -> None:
+        """Wire step-boundary layer-pipelined expert updates on ``AdamWBF16`` for local non-FSDP EP layers and
+        attach a flush callback so save, evaluation, and training exit always observe finalized weights."""
+        opt = getattr(self.optimizer, "optimizer", self.optimizer)
+        if not isinstance(opt, AdamWBF16):
+            return
+        ep_layers = self._ep_layers()
+        ep_cfg = self._ep_config
+        if len(ep_layers) < 2 or ep_cfg is None or ep_cfg.experts_fsdp_managed or self.parallelism_config.is_tp_mode:
+            return
+        layer_entries = []
+        for layer in ep_layers:
+            local_params = [
+                p for _, p in layer.expert_named_params() if p.requires_grad and not isinstance(p, DTensor)
+            ]
+            if local_params:
+                layer_entries.append((layer, local_params))
+        configured = opt.configure_pipelined_expert_layers(layer_entries)
+        if configured >= 2:
+            if hasattr(self, "add_callback") and not getattr(self, "_pipelined_opt_flush_callback_added", False):
+
+                class _PipelinedOptimizerFlushCallback(TrainerCallback):
+                    def on_save(self, args, state, control, **kwargs):
+                        flush_all_pipelined_optimizers()
+
+                    def on_evaluate(self, args, state, control, **kwargs):
+                        flush_all_pipelined_optimizers()
+
+                    def on_train_end(self, args, state, control, **kwargs):
+                        flush_all_pipelined_optimizers()
+
+                self.add_callback(_PipelinedOptimizerFlushCallback())
+                self._pipelined_opt_flush_callback_added = True
+            if is_global_main_process():
+                logger.info(
+                    f"  Pipelined expert AdamWBF16 enabled across {configured} local EP layers "
+                    f"(layer 0 + dense synchronous; layers 1..{configured - 1} overlapped with next-step forward)"
+                )
 
     def create_optimizer(self, model=None):  # base Trainer passes it; the mixin builds from self
         if self.optimizer is None:
@@ -756,6 +821,7 @@ class DistributedTrainerMixin(
 
         self._register_grad_sync_step_hooks()
         self._install_nonfinite_step_skip()
+        self._configure_pipelined_expert_optimizer()
         return self.optimizer
 
     def cleanup_ep(self):

@@ -192,7 +192,32 @@ class GradientClippingMixin:
             expected_ids = {id(p) for p in params if id(p) in expert_ids and p.grad is not None}
             if not expected_ids:
                 return None
-            seen_ids: set[int] = set()
+            shared_acc = getattr(self, "_sonic_norm_acc", None)
+            if shared_acc is not None and shared_acc.device == device:
+                seen_ids: set[int] = set()
+                all_shared = True
+                for layer in ep_layers:
+                    if (
+                        getattr(layer, "_sonic_norm_step_token", None) != token
+                        or getattr(layer, "_sonic_norm_failed", False)
+                        or getattr(layer, "_sonic_norm_acc", None) is not shared_acc
+                    ):
+                        all_shared = False
+                        break
+                    layer_seen = getattr(layer, "_sonic_norm_seen_ids", None)
+                    if not layer_seen:
+                        all_shared = False
+                        break
+                    for pid in layer_seen:
+                        if pid in seen_ids:
+                            all_shared = False
+                            break
+                        seen_ids.add(pid)
+                    if not all_shared:
+                        break
+                if all_shared and seen_ids == expected_ids:
+                    return shared_acc.clone()
+            seen_ids = set()
             layer_norms: list[torch.Tensor] = []
             for layer in ep_layers:
                 rec = getattr(layer, "_sonic_norm_sq_record", None)
@@ -212,6 +237,9 @@ class GradientClippingMixin:
         finally:
             for layer in ep_layers:
                 layer._sonic_norm_step_token = None
+                layer._sonic_norm_acc = None
+                layer._sonic_norm_seen_ids = None
+                layer._sonic_norm_failed = False
                 layer._sonic_norm_sq_record = None
 
     def _compute_global_grad_norm(self, params: list[nn.Parameter]) -> torch.Tensor:

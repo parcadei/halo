@@ -39,6 +39,7 @@ from halo.models.moe.balancing import (
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.family_specs import find_moe_family_spec, moe_family_spellings
 from halo.models.peft_adapters import LoraFolds, adapted_tied_embeddings, lora_fold_targets
+from halo.optimizers.adamw_bf16 import flush_all_pipelined_optimizers
 from halo.runtime.collectives import collective_side_stream
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
 from halo.runtime.dtensor import materialize_dtensor
@@ -581,6 +582,8 @@ def gather_and_send_weights(
     mid-loop would leave every peer blocked in the next gather until the watchdog fires. The caller closes the
     update. ``fold_adapters=False`` sends the frozen base alone, for an engine that serves the adapters apart.
     ``precision="fp8_block"`` quantizes the selected weights after the adapters are folded."""
+    # Finalize any step-boundary pipelined expert AdamW updates before reading local expert weights.
+    flush_all_pipelined_optimizers()
     # Read the shards the optimizer steps, not the unsharded copies a forward can leave registered.
     reshard_fsdp2_modules(model)
     guard = DeferredRankFailure("weight-sync push to the rollout engine")

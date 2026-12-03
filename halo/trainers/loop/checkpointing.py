@@ -39,6 +39,7 @@ from halo.model_loading.tokenizer_setup import pristine_model_max_length
 from halo.models.attention.gpt_oss_sinks import gpt_oss_sinks_restored
 from halo.models.introspection.config_access import config_export_ready, restore_config_fields
 from halo.models.introspection.unwrapping import base_transformers_model
+from halo.optimizers.adamw_bf16 import flush_all_pipelined_optimizers
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_save_rank
 from halo.runtime.ranks import is_global_main_process
@@ -68,6 +69,7 @@ class CheckpointingMixin:
     def save_model(self, output_dir: str = None, _internal_call: bool = False):
         """Save under ``pristine_model_max_length``, or the run's sequence budget pinned on the tokenizer would persist
         as the exported model's served context."""
+        flush_all_pipelined_optimizers()
         output_dir = output_dir or self.args.output_dir
         # A mid-training save can see the transient unsharded params of a forward, which the optimizer never stepped.
         # Every writer would read them, and the PEFT path's DTensor probe would mis-route to rank-0 save_pretrained.
@@ -191,6 +193,7 @@ class CheckpointingMixin:
     def _save_checkpoint(self, model, trial):
         """COLLECTIVE. Hold rotation, the Hub push and ``trainer_state.json`` until the resume adapter, sidecars and
         optimizer shards are written, so a preemption leaves this checkpoint passed over on resume."""
+        flush_all_pipelined_optimizers()
         # The trainer state this save writes carries the input tokens of the steps since the last log.
         self._sum_input_tokens()
         checkpoint_folder = f"{PREFIX_CHECKPOINT_DIR}-{self.state.global_step}"

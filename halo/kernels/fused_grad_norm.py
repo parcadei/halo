@@ -190,6 +190,84 @@ if triton is not None:
 
         tl.store(partials_ptr + pid, tl.sum(acc, axis=0))
 
+    @triton.jit(
+        do_not_specialize=[
+            "n0",
+            "n1",
+            "n2",
+            "n3",
+            "b1",
+            "b2",
+            "b3",
+        ]
+    )
+    def _fused_direct_norm_sq_accum_kernel(
+        p0,
+        p1,
+        p2,
+        p3,
+        n0,
+        n1,
+        n2,
+        n3,
+        b1,
+        b2,
+        b3,
+        acc_ptr,
+        BLOCKS_PER_PROGRAM: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+        VEC_ALIGNED: tl.constexpr,
+        ALIGN_ELEMS: tl.constexpr,
+    ):
+        """Zero-H2D squared L2 norm accumulator for up to 4 same-dtype contiguous tensors into a single fp32 device
+        scalar via one ``tl.atomic_add`` per CTA — zero host index tables, zero pinned staging, zero partials buffer."""
+        pid32 = tl.program_id(0)
+        pid = pid32.to(tl.int64)
+        b1_i64 = tl.cast(b1, tl.int64)
+        b2_i64 = tl.cast(b2, tl.int64)
+        b3_i64 = tl.cast(b3, tl.int64)
+
+        if pid < b1_i64:
+            tensor_ptr = p0
+            n_elements = tl.cast(n0, tl.int64)
+            first_prog = tl.cast(0, tl.int64)
+        elif pid < b2_i64:
+            tensor_ptr = p1
+            n_elements = tl.cast(n1, tl.int64)
+            first_prog = b1_i64
+        elif pid < b3_i64:
+            tensor_ptr = p2
+            n_elements = tl.cast(n2, tl.int64)
+            first_prog = b2_i64
+        else:
+            tensor_ptr = p3
+            n_elements = tl.cast(n3, tl.int64)
+            first_prog = b3_i64
+
+        if VEC_ALIGNED:
+            n_elements = tl.multiple_of(n_elements, ALIGN_ELEMS)
+
+        first_block = (pid - first_prog) * BLOCKS_PER_PROGRAM
+        n_full_blocks = n_elements // BLOCK_SIZE
+        total_blocks = tl.cdiv(n_elements, BLOCK_SIZE)
+        end_block = tl.minimum(first_block + BLOCKS_PER_PROGRAM, total_blocks)
+        full_end = tl.minimum(end_block, n_full_blocks)
+
+        acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+        lane = tl.arange(0, BLOCK_SIZE)
+        for block in range(first_block, full_end):
+            offsets = block * BLOCK_SIZE + lane
+            vals = tl.load(tensor_ptr + offsets, eviction_policy="evict_first").to(tl.float32)
+            acc += vals * vals
+
+        if end_block > full_end:
+            offsets = full_end * BLOCK_SIZE + lane
+            mask = offsets < n_elements
+            vals = tl.load(tensor_ptr + offsets, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            acc += vals * vals
+
+        tl.atomic_add(acc_ptr, tl.sum(acc, axis=0))
+
 
 def _foreach_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     if not shards:
@@ -266,3 +344,75 @@ def fused_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     if total is None:
         return torch.zeros((), device=device, dtype=torch.float32)
     return total
+
+
+def accumulate_direct_grad_norm_sq(shards: Sequence[torch.Tensor], out_acc: torch.Tensor) -> None:
+    """Accumulate the summed fp32 squared L2 norm of ``shards`` directly into the 0-dim fp32 scalar ``out_acc`` with
+    zero H2D staging copies and zero intermediate partials allocations.
+
+    Intended for L2-warm per-layer expert gradients (1–4 tensors per call) when deterministic atomic ordering is not
+    required. Falls back cleanly to exact fp32 summation on CPU, non-contiguous tensors, or when Triton is unavailable."""
+    if not shards:
+        return
+    if triton is None or not out_acc.is_cuda or torch.are_deterministic_algorithms_enabled():
+        for shard in shards:
+            if shard.numel() > 0:
+                out_acc.add_(shard.float().pow(2).sum().to(out_acc.device))
+        return
+
+    groups: dict[tuple[torch.dtype, bool], list[torch.Tensor]] = defaultdict(list)
+    fallback: list[torch.Tensor] = []
+    target_device = out_acc.device
+    for shard in shards:
+        n = shard.numel()
+        if n <= 0:
+            continue
+        if (
+            shard.is_cuda
+            and shard.device == target_device
+            and shard.is_contiguous()
+            and shard.dtype in _SUPPORTED_DTYPES
+            and n < _MAX_SINGLE_TENSOR_NUMEL
+        ):
+            align_elems = _VEC_ALIGN_BYTES // shard.element_size()
+            is_aligned = (shard.data_ptr() % _VEC_ALIGN_BYTES == 0) and (n % align_elems == 0)
+            groups[(shard.dtype, is_aligned)].append(shard)
+        else:
+            fallback.append(shard)
+
+    for (_dtype, is_aligned), group in groups.items():
+        align_elems = (_VEC_ALIGN_BYTES // group[0].element_size()) if is_aligned else 1
+        for start in range(0, len(group), 4):
+            batch = group[start : start + 4]
+            dummy = batch[0]
+            ptrs = [batch[i] if i < len(batch) else dummy for i in range(4)]
+            ns = [int(batch[i].numel()) if i < len(batch) else 0 for i in range(4)]
+            progs = [(n + _ELEMS_PER_PROGRAM - 1) // _ELEMS_PER_PROGRAM if n > 0 else 0 for n in ns]
+            b1 = progs[0]
+            b2 = b1 + progs[1]
+            b3 = b2 + progs[2]
+            total_progs = b3 + progs[3]
+            if total_progs == 0:
+                continue
+            _fused_direct_norm_sq_accum_kernel[(total_progs,)](
+                ptrs[0],
+                ptrs[1],
+                ptrs[2],
+                ptrs[3],
+                ns[0],
+                ns[1],
+                ns[2],
+                ns[3],
+                b1,
+                b2,
+                b3,
+                out_acc,
+                BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
+                BLOCK_SIZE=_BLOCK_SIZE,
+                VEC_ALIGNED=is_aligned,
+                ALIGN_ELEMS=align_elems,
+                num_warps=_NUM_WARPS,
+            )
+
+    for shard in fallback:
+        out_acc.add_(shard.float().pow(2).sum().to(target_device))

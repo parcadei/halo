@@ -19,6 +19,7 @@ from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
 from halo.models.moe.expert_layout import ExpertLayoutKind
+from halo.optimizers.adamw_bf16 import wait_for_pipelined_layer
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -229,6 +230,7 @@ class EPExpertComputeMixin:
     ) -> torch.Tensor:
         """Grouped GEMM when enabled and non-empty, else the per-expert loop. ``experts``/``weights`` are
         ``[T, top_k]`` local ids and gate weights; ``recv_counts`` counts per local expert, None at ``ep_size`` 1."""
+        wait_for_pipelined_layer(self)
         if self._use_grouped_mm and tokens.shape[0] > 0:
             return self._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
         return self._compute_experts_loop(tokens, experts, weights, output_dtype, recv_counts=recv_counts)

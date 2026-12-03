@@ -17,6 +17,7 @@ from transformers.trainer_pt_utils import LengthGroupedSampler
 from trl.trainer.utils import RepeatSampler
 
 from halo.distributed.fsdp import reshard_fsdp2_modules
+from halo.optimizers.adamw_bf16 import flush_all_pipelined_optimizers
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import rank_consensus, rank_max
 from halo.runtime.ranks import get_global_world_size, has_process_group, is_global_main_process, is_multi_rank_run
@@ -102,6 +103,7 @@ class EvaluationMixin:
         """COLLECTIVE. Swap the eval gather for the identity where ranks hold unequal batch counts, since the per-step
         ``gather_for_metrics`` deadlocks there; each rank scores its own shard and the logged metrics are rank 0's. A
         dict ``eval_dataset`` is measured split by split, when HF re-enters here for each."""
+        flush_all_pipelined_optimizers()
         eval_dataset = kwargs.get("eval_dataset", args[0] if args else None)
         if isinstance(self.eval_dataset if eval_dataset is None else eval_dataset, dict):
             return super().evaluate(*args, **kwargs)
