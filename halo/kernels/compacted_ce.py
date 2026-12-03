@@ -57,10 +57,7 @@ def compacted_ce_chunk_rows(vocab_size: int, dtype: torch.dtype = torch.bfloat16
 
 if triton is not None:
 
-    @triton.jit(
-        do_not_specialize=["vocab_size", "stride_row", "ignore_index", "label_smoothing"],
-        do_not_specialize_on_alignment=["logits_ptr", "targets_ptr", "losses_ptr", "correct_ptr", "inv_denom_ptr"],
-    )
+    @triton.jit(do_not_specialize=["vocab_size", "ignore_index", "label_smoothing"])
     def _compacted_ce_chunk_kernel(
         logits_ptr,
         targets_ptr,

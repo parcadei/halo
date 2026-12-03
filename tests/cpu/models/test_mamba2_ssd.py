@@ -17,6 +17,8 @@ from halo.kernels.mamba2_ssd import (
     _dt_clamp_flags,
     mamba2_ssd,
     mamba2_ssd_enabled,
+    mamba2_ssd_packed_xbc,
+    mamba2_ssd_packed_xbc_supported,
     mamba2_ssd_reference,
     mamba2_ssd_reference_backward,
     mamba2_ssd_supported,
@@ -456,10 +458,16 @@ def test_dispatch_guard_rejects_fp16_fp32_tiny_shapes_and_cache(monkeypatch):
 
 @pytest.mark.parametrize(
     "rel_path",
-    ["halo/kernels/mamba2_ssd.py", "halo/kernels/nemotron_gated_norm.py", "halo/kernels/fused_relu2.py"],
+    [
+        "halo/kernels/mamba2_ssd.py",
+        "halo/kernels/nemotron_gated_norm.py",
+        "halo/kernels/fused_relu2.py",
+        "halo/kernels/compacted_ce.py",
+    ],
 )
 def test_triton_kernels_satisfy_static_safety_invariants(rel_path):
-    """Zero make_block_ptr, zero atomic_add, zero tl.trans, and every do_not_specialize arg matches its signature."""
+    """Zero make_block_ptr, zero atomic_add, zero tl.trans, zero alignment-blocking pointer flags, valid
+    do_not_specialize lists, zero non-constexpr module globals, and zero range-int .to() calls inside @triton.jit."""
     source = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
     tree = ast.parse(source)
 
@@ -468,25 +476,59 @@ def test_triton_kernels_satisfy_static_safety_invariants(rel_path):
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "tl":
             assert node.attr not in banned_attrs, f"{rel_path}:{node.lineno} calls banned tl.{node.attr}"
 
+    mod_globals: dict[str, str] = {}
+    for top in tree.body:
+        if isinstance(top, ast.Assign):
+            val_src = ast.get_source_segment(source, top.value) or ""
+            kind = "constexpr" if "constexpr(" in val_src else "plain_global"
+            for tgt in top.targets:
+                if isinstance(tgt, ast.Name):
+                    mod_globals[tgt.id] = kind
+
     jit_kernels = 0
     for node in ast.walk(tree):
         if not isinstance(node, ast.FunctionDef):
             continue
+        is_jit = False
         for dec in node.decorator_list:
-            if not isinstance(dec, ast.Call):
-                continue
-            func = dec.func
+            func = dec.func if isinstance(dec, ast.Call) else dec
             if isinstance(func, ast.Attribute) and func.attr == "jit":
+                is_jit = True
                 jit_kernels += 1
-                param_names = {arg.arg for arg in node.args.args}
-                for kw in dec.keywords:
-                    if kw.arg in ("do_not_specialize", "do_not_specialize_on_alignment") and isinstance(
-                        kw.value, ast.List
-                    ):
-                        names = [elt.value for elt in kw.value.elts if isinstance(elt, ast.Constant)]
-                        unknown = set(names) - param_names
-                        assert not unknown, f"{node.name} lists unknown {kw.arg}: {unknown}"
-    assert jit_kernels >= 2
+                if isinstance(dec, ast.Call):
+                    param_names = {arg.arg for arg in node.args.args}
+                    for kw in dec.keywords:
+                        assert kw.arg != "do_not_specialize_on_alignment", (
+                            f"{rel_path}:{node.name} blocks 128-bit alignment vectorization"
+                        )
+                        if kw.arg == "do_not_specialize" and isinstance(kw.value, ast.List):
+                            names = [elt.value for elt in kw.value.elts if isinstance(elt, ast.Constant)]
+                            unknown = set(names) - param_names
+                            assert not unknown, f"{node.name} lists unknown {kw.arg}: {unknown}"
+        if not is_jit:
+            continue
+        locals_ = {a.arg for a in node.args.args}
+        range_vars: set[str] = set()
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                locals_.add(sub.id)
+            elif isinstance(sub, ast.For) and isinstance(sub.target, ast.Name):
+                iter_src = ast.get_source_segment(source, sub.iter) or ""
+                if iter_src.startswith(("range(", "tl.range(", "tl.static_range(")):
+                    range_vars.add(sub.target.id)
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                if sub.id not in locals_ and mod_globals.get(sub.id) == "plain_global":
+                    raise AssertionError(f"{rel_path}:{sub.lineno} ({node.name}): non-constexpr global {sub.id!r}")
+            elif (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr == "to"
+                and isinstance(sub.func.value, ast.Name)
+                and sub.func.value.id in range_vars
+            ):
+                raise AssertionError(f"{rel_path}:{sub.lineno} ({node.name}): range var {sub.func.value.id}.to(...)")
+    assert jit_kernels >= 1
 
 
 @pytest.mark.parametrize("group_size", [32, 64, 512])
@@ -557,29 +599,70 @@ def test_nemotron_gated_rms_norm_gradcheck_and_strided_view():
     assert gated_norm_mod.nemotron_gated_rms_norm_supported(packed, weight.float(), None, 16) is False
 
 
-def test_dot_tile_config_prevents_hopper_wgmma_and_uses_64_on_blackwell(monkeypatch):
-    """Hopper SM90 pins BLOCK_M/BLOCK_P <= 32 (MMAv2, zero WGMMA); Blackwell SM100+ uses full 64-row tiles."""
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (9, 0))
-    assert ssd_mod._dot_tile_config(torch.device("cpu"), 128, 64) == (1, 32, 32)
-    assert ssd_mod._dot_tile_config(torch.device("cpu"), 128, 128) == (1, 32, 32)
-
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (10, 0))
-    assert ssd_mod._dot_tile_config(torch.device("cpu"), 128, 64) == (2, 64, 64)
-    assert ssd_mod._dot_tile_config(torch.device("cpu"), 128, 128) == (2, 64, 64)
-
-
-def test_bwd_bc_tile_config_tiles_n64_with_sm90_pipelining_and_zero_wgmma(monkeypatch):
-    """dB/dC backward pins BLOCK_M <= 32 (zero WGMMA on Hopper), BLOCK_N <= 64, and 2-stage pipelining on SM90+."""
+def test_scan_tile_config_prevents_hopper_wgmma_and_pipelines_sm90_plus(monkeypatch):
+    """Hopper SM90 pins BLOCK_M <= 32 (MMAv2, zero WGMMA) with 2-stage pipelining and BK=32 when P > 64; Blackwell
+    SM100+ uses 64-row tiles for P <= 64."""
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (8, 0))
-    assert ssd_mod._bwd_bc_tile_config(torch.device("cpu"), 128, 128) == (1, 32, 64, 64)
-    assert ssd_mod._bwd_bc_tile_config(torch.device("cpu"), 16, 16) == (1, 16, 16, 16)
+    assert ssd_mod._scan_tile_config(torch.device("cpu"), 128, 64) == (1, 32, 64)
+    assert ssd_mod._scan_tile_config(torch.device("cpu"), 128, 128) == (1, 32, 32)
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (9, 0))
-    assert ssd_mod._bwd_bc_tile_config(torch.device("cpu"), 128, 128) == (2, 32, 64, 64)
-    assert ssd_mod._bwd_bc_tile_config(torch.device("cpu"), 256, 64) == (2, 32, 64, 64)
+    assert ssd_mod._scan_tile_config(torch.device("cpu"), 128, 64) == (2, 32, 64)
+    assert ssd_mod._scan_tile_config(torch.device("cpu"), 128, 128) == (2, 32, 32)
+    assert ssd_mod._scan_tile_config(torch.device("cpu"), 16, 64) == (2, 16, 16)
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (10, 0))
-    assert ssd_mod._bwd_bc_tile_config(torch.device("cpu"), 128, 128) == (2, 32, 64, 64)
+    assert ssd_mod._scan_tile_config(torch.device("cpu"), 128, 64) == (2, 64, 64)
+    assert ssd_mod._scan_tile_config(torch.device("cpu"), 128, 128) == (2, 32, 32)
+
+
+def test_dcb_tile_config_uses_32x32_zero_wgmma_with_sm90_pipelining(monkeypatch):
+    """dCB backward pins BLOCK_M <= 32 and BLOCK_K <= 32 with 2-stage HBM pipelining on SM90+."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (8, 0))
+    assert ssd_mod._dcb_tile_config(torch.device("cpu"), 128) == (1, 32, 32)
+    assert ssd_mod._dcb_tile_config(torch.device("cpu"), 16) == (1, 16, 16)
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (9, 0))
+    assert ssd_mod._dcb_tile_config(torch.device("cpu"), 128) == (2, 32, 32)
+    assert ssd_mod._dcb_tile_config(torch.device("cpu"), 256) == (2, 32, 32)
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (10, 0))
+    assert ssd_mod._dcb_tile_config(torch.device("cpu"), 128) == (2, 32, 32)
+
+
+def test_packed_xbc_entry_matches_reference_fwd_and_bwd_and_guards(monkeypatch):
+    """``mamba2_ssd_packed_xbc`` matches ``mamba2_ssd_reference`` on packed varlen rows and guards invalid layouts."""
+    seq_idx = _seq_idx_from_lengths(((11, 8),))
+    x, dt, A, B, C, D, dt_bias = _make_inputs(1, 19, heads=4, groups=2, head_dim=4, dstate=6, dtype=torch.float64)
+    xbc = torch.cat([x.detach().reshape(1, 19, 16), B.detach().reshape(1, 19, 12), C.detach().reshape(1, 19, 12)], -1)
+    xbc.requires_grad_(True)
+    dt_p = dt.detach().clone().requires_grad_(True)
+    A_p = A.detach().clone().requires_grad_(True)
+    D_p = D.detach().clone().requires_grad_(True)
+    bias_p = dt_bias.detach().clone().requires_grad_(True)
+
+    packed_out = mamba2_ssd_packed_xbc(xbc, dt_p, A_p, 4, 4, 2, 6, 8, D=D_p, dt_bias=bias_p, seq_idx=seq_idx)
+    ref_out = mamba2_ssd_reference(x, dt, A, B, C, 8, D=D, dt_bias=dt_bias, seq_idx=seq_idx).reshape(1, 19, 16)
+    torch.testing.assert_close(packed_out, ref_out, rtol=1e-11, atol=1e-11)
+
+    grad_out = torch.randn(packed_out.shape, generator=torch.Generator().manual_seed(_SEED + 91), dtype=torch.float64)
+    packed_grads = torch.autograd.grad(packed_out, (xbc, dt_p, A_p, D_p, bias_p), grad_out)
+    ref_grads = torch.autograd.grad(ref_out, (x, dt, A, B, C, D, dt_bias), grad_out)
+    ref_dxbc = torch.cat(
+        [ref_grads[0].reshape(1, 19, 16), ref_grads[3].reshape(1, 19, 12), ref_grads[4].reshape(1, 19, 12)], -1
+    )
+    torch.testing.assert_close(packed_grads[0], ref_dxbc, rtol=1e-10, atol=1e-10)
+    for got, expected in zip(packed_grads[1:], (ref_grads[1], ref_grads[2], ref_grads[5], ref_grads[6]), strict=True):
+        torch.testing.assert_close(got, expected, rtol=1e-10, atol=1e-10)
+
+    monkeypatch.setattr(ssd_mod, "mamba2_ssd_triton_available", lambda: True)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _self: True))
+    valid_xbc = torch.zeros((1, 32, 4 * 16 + 2 * 2 * 16), dtype=torch.bfloat16)
+    valid_dt = torch.zeros((1, 32, 4), dtype=torch.bfloat16)
+    valid_A = torch.zeros((4,), dtype=torch.float32)
+    assert mamba2_ssd_packed_xbc_supported(valid_xbc, valid_dt, valid_A, 4, 16, 2, 16, 16) is True
+    assert mamba2_ssd_packed_xbc_supported(valid_xbc[:, :, :-1], valid_dt, valid_A, 4, 16, 2, 16, 16) is False
+    assert mamba2_ssd_packed_xbc_supported(valid_xbc.transpose(1, 2), valid_dt, valid_A, 4, 16, 2, 16, 16) is False
 
 
 def test_in_place_forward_state_passing_is_bit_exact():

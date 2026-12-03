@@ -23,6 +23,8 @@ from halo.kernels.fused_relu2 import FusedReLUSquaredActivation, warm_fused_relu
 from halo.kernels.mamba2_ssd import (
     mamba2_ssd,
     mamba2_ssd_enabled,
+    mamba2_ssd_packed_xbc,
+    mamba2_ssd_packed_xbc_supported,
     mamba2_ssd_supported,
     mamba2_ssd_triton_available,
     warm_mamba2_ssd_kernels,
@@ -343,14 +345,96 @@ def _patch_mamba_mixer() -> None:
         self.time_step_limit = tuple(config.time_step_limit)
 
     @functools.wraps(original_forward)
-    def forward(self, *args, **kwargs):
+    def forward(self, hidden_states, cache=None, attention_mask=None, **kwargs):
         if not isinstance(self.conv1d, nn.Conv1d):
             raise TypeError(
                 f"Nemotron-H's Mamba mixer reads conv1d.weight directly, so the {type(self.conv1d).__name__} on it "
                 f"would be bypassed. Leave conv1d out of lora_target_modules; in_proj and out_proj take adapters."
             )
         _install_fused_lora_projections((self.in_proj, self.out_proj))
-        return original_forward(self, *args, **kwargs)
+        if (
+            cache is None
+            and "cache_params" not in kwargs
+            and not hasattr(self.conv1d, "_hf_hook")
+            and nemotron_modeling.mamba2_chunk_scan is _document_chunk_scan
+            and nemotron_modeling.mamba2_split_conv1d_scan_combined is _no_fused_scan
+            and mamba2_ssd_enabled()
+            and mamba2_ssd_triton_available()
+            and type(hidden_states) is torch.Tensor
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            dtype = hidden_states.dtype
+            masked_hidden = nemotron_modeling.apply_mask_to_padding_states(hidden_states, attention_mask)
+            projected_states = self.in_proj(masked_hidden)
+            gate, hidden_states_B_C, dt = projected_states.split(
+                [self.intermediate_size, self.conv_dim, self.num_heads], dim=-1
+            )
+            hidden_states_B_C = nemotron_modeling.causal_conv1d_fn(
+                hidden_states_B_C.transpose(1, 2),
+                self.conv1d.weight.squeeze(1),
+                self.conv1d.bias,
+                activation=self.activation,
+                **kwargs,
+            )
+            hidden_states_B_C = nemotron_modeling.apply_mask_to_padding_states(
+                hidden_states_B_C.transpose(1, 2), attention_mask
+            )
+            A = -torch.exp(self.A_log.float())
+            seq_idx = kwargs.get("seq_idx")
+            if mamba2_ssd_packed_xbc_supported(
+                hidden_states_B_C,
+                dt,
+                A,
+                self.num_heads,
+                self.head_dim,
+                self.n_groups,
+                self.ssm_state_size,
+                self.chunk_size,
+                D=self.D,
+                dt_bias=self.dt_bias,
+                seq_idx=seq_idx,
+            ):
+                scan_output = mamba2_ssd_packed_xbc(
+                    hidden_states_B_C,
+                    dt,
+                    A,
+                    self.num_heads,
+                    self.head_dim,
+                    self.n_groups,
+                    self.ssm_state_size,
+                    self.chunk_size,
+                    D=self.D,
+                    dt_bias=self.dt_bias,
+                    dt_softplus=True,
+                    dt_limit=self.time_step_limit,
+                    seq_idx=seq_idx,
+                )
+            else:
+                batch_size, seq_len, _ = hidden_states_B_C.shape
+                x_part, B_part, C_part = torch.split(
+                    hidden_states_B_C,
+                    [self.intermediate_size, self.n_groups * self.ssm_state_size, self.n_groups * self.ssm_state_size],
+                    dim=-1,
+                )
+                scan_output = _document_chunk_scan(
+                    x_part.reshape(batch_size, seq_len, self.num_heads, self.head_dim),
+                    dt,
+                    A,
+                    B_part.reshape(batch_size, seq_len, self.n_groups, self.ssm_state_size),
+                    C_part.reshape(batch_size, seq_len, self.n_groups, self.ssm_state_size),
+                    chunk_size=self.chunk_size,
+                    D=self.D,
+                    dt_bias=self.dt_bias,
+                    initial_states=None,
+                    dt_softplus=True,
+                    dt_limit=self.time_step_limit,
+                    return_final_states=False,
+                    **kwargs,
+                ).reshape(batch_size, seq_len, self.intermediate_size)
+            scan_output = self.norm(scan_output, gate)
+            return self.out_proj(scan_output.to(dtype))
+        return original_forward(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
 
     mixer_cls.__init__ = __init__
     patch_layer_forward(mixer_cls, forward)
@@ -366,6 +450,18 @@ def _patch_attention_lora() -> None:
         return original_forward(self, *args, **kwargs)
 
     patch_layer_forward(attn_cls, forward)
+
+
+def _patch_mlp_lora() -> None:
+    mlp_cls = nemotron_modeling.NemotronHMLP
+    original_forward = mlp_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, x, *args, **kwargs):
+        _install_fused_lora_projections((self.up_proj, self.down_proj))
+        return original_forward(self, x, *args, **kwargs)
+
+    patch_layer_forward(mlp_cls, forward)
 
 
 def _patch_relu_squared_activations() -> None:
@@ -687,6 +783,16 @@ def apply_nemotron_h_patches() -> None:
         ),
         patch,
     )
+    verify_upstream_parameters(
+        nemotron_modeling.causal_conv1d_fn,
+        ("hidden_states", "weight", "bias", "activation", "kwargs"),
+        patch,
+    )
+    verify_upstream_parameters(
+        nemotron_modeling.apply_mask_to_padding_states,
+        ("hidden_states", "attention_mask"),
+        patch,
+    )
     mixer_cls = nemotron_modeling.NemotronHMamba2Mixer
     verify_upstream_parameters(mixer_cls.__init__, ("self", "config", "layer_idx", "initialize_mixer_weights"), patch)
     verify_upstream_parameters(
@@ -701,6 +807,7 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(
         nemotron_modeling.NemotronHMLP.__init__, ("self", "config", "intermediate_size", "kwargs"), patch
     )
+    verify_upstream_parameters(nemotron_modeling.NemotronHMLP.forward, ("self", "x"), patch)
     verify_upstream_parameters(nemotron_modeling.NemotronHRMSNorm.forward, ("self", "hidden_states"), patch)
     verify_upstream_parameters(
         nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
@@ -712,6 +819,7 @@ def apply_nemotron_h_patches() -> None:
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
     _patch_attention_lora()
+    _patch_mlp_lora()
     _patch_relu_squared_activations()
     _patch_rms_norm()
     _patch_gated_rms_norm()

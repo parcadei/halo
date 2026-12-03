@@ -64,10 +64,7 @@ def nemotron_gated_rms_norm_supported(
 
 if triton is not None and tl is not None:
 
-    @triton.jit(
-        do_not_specialize=["n_rows", "stride_x", "stride_gate", "stride_y"],
-        do_not_specialize_on_alignment=["x_ptr", "gate_ptr", "y_ptr"],
-    )
+    @triton.jit(do_not_specialize=["n_rows"])
     def _gated_rms_norm_fwd_kernel(
         x_ptr,
         gate_ptr,
@@ -136,10 +133,7 @@ if triton is not None and tl is not None:
                 y = (z * rstd) * w
                 tl.store(y_ptr + y_row + cols, y.to(y_ptr.dtype.element_ty), mask=in_col)
 
-    @triton.jit(
-        do_not_specialize=["n_rows", "stride_x", "stride_gate", "stride_dout", "stride_dx", "stride_dgate"],
-        do_not_specialize_on_alignment=["x_ptr", "gate_ptr", "dout_ptr", "dx_ptr", "dgate_ptr"],
-    )
+    @triton.jit(do_not_specialize=["n_rows"])
     def _gated_rms_norm_bwd_dx_kernel(
         dout_ptr,
         x_ptr,
@@ -234,10 +228,7 @@ if triton is not None and tl is not None:
                     dz = (dout * w) * rstd - x * coeff
                     tl.store(dx_ptr + dx_row + cols, dz.to(dx_ptr.dtype.element_ty), mask=in_col)
 
-    @triton.jit(
-        do_not_specialize=["n_rows", "rows_per_chunk", "stride_x", "stride_gate", "stride_dout"],
-        do_not_specialize_on_alignment=["x_ptr", "gate_ptr", "dout_ptr"],
-    )
+    @triton.jit(do_not_specialize=["n_rows", "rows_per_chunk"])
     def _gated_rms_norm_bwd_dw_partial_kernel(
         dout_ptr,
         x_ptr,

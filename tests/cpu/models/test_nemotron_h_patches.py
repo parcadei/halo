@@ -53,6 +53,7 @@ _STOCK_ATTRIBUTES = {
     (_ATTN, "forward"): _ATTN.forward,
     (_EXPERTS, "__init__"): _EXPERTS.__init__,
     (_MLP, "__init__"): _MLP.__init__,
+    (_MLP, "forward"): _MLP.forward,
     (_RMS_NORM, "forward"): _RMS_NORM.forward,
     (_GATED_NORM, "forward"): _GATED_NORM.forward,
     (_SCALE, "__init__"): _SCALE.__init__,
@@ -595,6 +596,7 @@ def test_a_training_step_leaves_the_layer_scale_alone(patched):
         (_ATTN, "forward"),
         (_EXPERTS, "__init__"),
         (_MLP, "__init__"),
+        (_MLP, "forward"),
         (_RMS_NORM, "forward"),
         (_GATED_NORM, "forward"),
         (_SCALE, "__init__"),
@@ -607,6 +609,7 @@ def test_a_training_step_leaves_the_layer_scale_alone(patched):
         "attn_forward",
         "experts_init",
         "mlp_init",
+        "mlp_forward",
         "rms_norm_forward",
         "gated_norm_forward",
         "layer_scale_init",
@@ -643,6 +646,7 @@ def test_the_patches_apply_once(stock):
         _ATTN.forward,
         _EXPERTS.__init__,
         _MLP.__init__,
+        _MLP.forward,
         _RMS_NORM.forward,
         _GATED_NORM.forward,
         _SCALE.__init__,
@@ -655,6 +659,7 @@ def test_the_patches_apply_once(stock):
         _ATTN.forward,
         _EXPERTS.__init__,
         _MLP.__init__,
+        _MLP.forward,
         _RMS_NORM.forward,
         _GATED_NORM.forward,
         _SCALE.__init__,
@@ -691,7 +696,11 @@ def test_bf16_lora_projections_use_fused_path_and_respect_hooks(patched, monkeyp
     base = NemotronHForCausalLM(NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)).to(torch.bfloat16)
     adapted = get_peft_model(
         base,
-        LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "in_proj", "out_proj"]),
+        LoraConfig(
+            r=4,
+            lora_alpha=8,
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "in_proj", "out_proj", "up_proj", "down_proj"],
+        ),
     ).train()
     with torch.no_grad():
         for name, param in adapted.named_parameters():
