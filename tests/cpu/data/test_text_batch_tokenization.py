@@ -2645,5 +2645,234 @@ def test_native_c99_split_libraries_decoupled_parquet_unpack_and_early_reject(tm
     assert native_text_engine.try_load_native_bpe(str(bad_tok), eos_token=None, specials=(), num_proc=2) is None
 
 
+@pytest.mark.parametrize("compression", ["SNAPPY", "NONE", "ZSTD"])
+@pytest.mark.parametrize("is_large", [False, True], ids=["string", "large_string"])
+def test_native_c99_snappy_zstd_fused_parquet_unpack_and_corrupt_fail_closed(
+    tmp_path, monkeypatch, compression, is_large
+):
+    if not native_text_engine.is_compiler_available():
+        pytest.skip("C compiler unavailable")
+
+    rng = random.Random(808)
+    # Include long literals (>60B), repeating RLE runs (off < len), dict prefix, and varied ASCII/UTF-8 text.
+    dict_prefix = [f"dict-row-{i % 4} " + ("xyz " * 20) for i in range(300)]
+    rle_and_lit = [
+        "a" * 512,
+        "abc" * 180,
+        "".join(chr(33 + (k % 90)) for k in range(250)),
+        "café naïve 🚀 " * 25,
+    ]
+    plain_rows = [f"plain-{i}-" + " ".join(rng.choice(_WORDS) for _ in range(30)) for i in range(1200)]
+    texts = dict_prefix + rle_and_lit + plain_rows
+    str_type = pa.large_string() if is_large else pa.string()
+    path = tmp_path / f"fused_{compression}_{is_large}.parquet"
+    pq.write_table(
+        pa.table({"id": pa.array(range(len(texts)), type=pa.int64()), "text": pa.array(texts, type=str_type)}),
+        path,
+        compression=compression,
+        use_dictionary=True,
+        data_page_size=8192,
+        dictionary_pagesize_limit=4096,
+        write_batch_size=256,
+        data_page_version="1.0",
+    )
+
+    # Force multi-chunk output (>1 chunks) to exercise zero-copy multi-chunk Arrow assembly + multi-chunk BPE.
+    monkeypatch.setattr(loading, "_MIN_PARALLEL_PARQUET_COL_BYTES", 1024)
+    monkeypatch.setattr(loading, "available_cpu_count", lambda: 8)
+    monkeypatch.setattr(native_text_engine, "_PARQUET_MULTI_CHUNK_MIN_BYTES", 1024)
+    ref_table = pq.read_table(path)
+    loaded = loading._load_local_parquet(str(path))
+    assert loaded["train"].data.table.equals(ref_table)
+    assert loaded["train"].data.table.column("text").num_chunks >= 2
+
+    # Multi-chunk SIMD BPE matches single-chunk HF tokenizer bit-for-bit across all chunks.
+    hf_tok = _build_tekken_bpe_tokenizer(ignore_merges=True)
+    tok_json = tmp_path / f"tok_{compression}_{is_large}.json"
+    tok_json.write_text(hf_tok.backend_tokenizer.to_str(), encoding="utf-8")
+    native_model = native_text_engine.try_load_native_bpe(
+        str(tok_json), eos_token=_EOS, specials=list(hf_tok.all_special_tokens), num_proc=4
+    )
+    assert native_model is not None
+    try:
+        out_chunks = native_text_engine.encode_native_bpe_chunks(
+            native_model,
+            list(loaded["train"].data.table.column("text").chunks),
+            eos_id=native_model.eos_id,
+            add_eos=True,
+            truncate=False,
+            cap=0,
+            num_proc=4,
+        )
+        assert out_chunks is not None
+        actual = [row for c in out_chunks for row in c.to_pylist()]
+        expected = [
+            [*hf_tok.backend_tokenizer.encode(t, add_special_tokens=False).ids, native_model.eos_id] for t in texts
+        ]
+        assert actual == expected
+    finally:
+        native_model.close()
+
+    # Fail-closed Snappy corruption guards: wrong varint length, truncated literal, zero copy offset.
+    for corrupt in (b"\x10\x00a", b"\x04\x0cabc", b"\x04\x00a\x01\x00"):
+        assert (
+            native_text_engine.unpack_parquet_compressed_plain_pages_native(
+                corrupt,
+                [0],
+                [len(corrupt)],
+                [4],
+                [1],
+                codec_name="snappy",
+                has_def_levels=False,
+                is_large=is_large,
+                num_threads=2,
+            )
+            is None
+        )
+
+
+def test_native_c99_lockfree_bpe_load_duplicate_merges_deterministic(tmp_path):
+    if not native_text_engine.is_compiler_available():
+        pytest.skip("C compiler unavailable")
+
+    hf_tok = _build_tekken_bpe_tokenizer(ignore_merges=False)
+    raw_obj = json.loads(hf_tok.backend_tokenizer.to_str())
+    # Duplicate an early merge at the end so parallel lock-free insert must deterministically keep the lower rank.
+    merges = raw_obj["model"]["merges"]
+    assert len(merges) >= 8
+    raw_obj["model"]["merges"] = [*merges, merges[0], merges[1], merges[2]]
+    tok_json = tmp_path / "dup_merges.json"
+    tok_json.write_text(json.dumps(raw_obj, indent=2), encoding="utf-8")
+
+    ref_backend = Tokenizer.from_file(str(tok_json))
+    ref_backend.no_truncation()
+    ref_backend.no_padding()
+    probes = _sample_texts(64, seed=909)
+    expected = [ref_backend.encode(t, add_special_tokens=False).ids for t in probes]
+
+    for _ in range(3):
+        model = native_text_engine.try_load_native_bpe(
+            str(tok_json), eos_token=_EOS, specials=list(hf_tok.all_special_tokens), num_proc=8
+        )
+        assert model is not None
+        try:
+            chunks = native_text_engine.encode_native_bpe_chunks(
+                model,
+                [pa.array(probes, type=pa.string())],
+                eos_id=None,
+                add_eos=False,
+                truncate=False,
+                cap=0,
+                num_proc=4,
+            )
+            assert chunks is not None
+            assert [row for c in chunks for row in c.to_pylist()] == expected
+        finally:
+            model.close()
+
+
+@pytest.mark.parametrize("append_eos", [True, False], ids=["eos", "no_eos"])
+def test_native_c99_zero_mat_streaming_parquet_to_ipc_parity_and_guards(tmp_path, monkeypatch, append_eos):
+    if not native_text_engine.is_compiler_available() or prepare_dataset_tool._DEFERRED_LOCAL_TOKENIZER_CLS is None:
+        pytest.skip("C compiler or TokenizersBackend unavailable")
+
+    hf_tok = _build_tekken_bpe_tokenizer(ignore_merges=True)
+    model_dir = _write_clean_local_tokenizer_dir(tmp_path, hf_tok, f"stream_ipc_{append_eos}")
+    rng = random.Random(1010)
+    dict_prefix = [f"dict-stream-{i % 4} " + ("alpha beta " * 8) for i in range(300)]
+    plain_rows = [f"stream-{i}-" + " ".join(rng.choice(_WORDS) for _ in range(24)) for i in range(2050)]
+    rows = [
+        *dict_prefix,
+        *plain_rows,
+        "alpha " * 32,
+        "alpha " * 80,
+        "beta <|ab|> gamma [INST] delta [/INST]",
+        "中文 🚀 e\u0301",
+    ]
+    pq_path = tmp_path / f"stream_{append_eos}.parquet"
+    pq.write_table(
+        pa.table({"id": [str(i) for i in range(len(rows))], "text": rows}),
+        pq_path,
+        compression="SNAPPY",
+        use_dictionary=True,
+        data_page_size=8192,
+        dictionary_pagesize_limit=4096,
+        write_batch_size=256,
+        data_page_version="1.0",
+    )
+
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / f"cache_{append_eos}"))
+    monkeypatch.setattr(prepare_dataset_tool, "PartialState", lambda: types.SimpleNamespace(num_processes=1))
+    monkeypatch.setattr(
+        prepare_dataset_tool.AutoConfig,
+        "from_pretrained",
+        staticmethod(lambda *a, **kw: types.SimpleNamespace(model_type="mistral3")),
+    )
+    monkeypatch.setattr(prepare_dataset_tool, "reject_unpackable_family", lambda *a, **kw: None)
+
+    out_dir = tmp_path / f"stream_out_{append_eos}"
+    cfg = PreprocessingConfig(
+        model_name_or_path=str(model_dir),
+        mode="text",
+        text_field="text",
+        max_length=32,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        append_eos=append_eos,
+        num_proc=4,
+    )
+
+    # Confirm the zero-materialization streaming path runs end-to-end without materializing the full input table.
+    called_stream = {"count": 0}
+    real_stream = prepare_dataset_tool._try_stream_bake_local_parquet_native
+
+    def _spy_stream(*a, **kw):
+        res = real_stream(*a, **kw)
+        if res:
+            called_stream["count"] += 1
+        return res
+
+    monkeypatch.setattr(prepare_dataset_tool, "_try_stream_bake_local_parquet_native", _spy_stream)
+    prepare_dataset_tool.run_dataset_preparation(
+        PrepareDatasetArguments(input=str(pq_path), output=str(out_dir), overwrite=True), cfg
+    )
+    assert called_stream["count"] == 1
+
+    baked = load_from_disk(str(out_dir))["train"]
+    ref_tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+    ref_tokenized = Dataset.from_list(_stock_tokenize_rows(rows, ref_tok, cfg)).remove_columns(["attention_mask"])
+    ref_packed = pack_dataset(ref_tokenized, seq_length=cfg.max_length, strategy="bfd")
+    assert baked["input_ids"] == ref_packed["input_ids"]
+    assert baked["seq_lengths"] == ref_packed["seq_lengths"]
+
+    # Guard: missing text_field falls back and raises missing-column error cleanly.
+    bad_cfg = PreprocessingConfig(
+        model_name_or_path=str(model_dir),
+        mode="text",
+        text_field="missing_col",
+        max_length=32,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        append_eos=append_eos,
+        num_proc=2,
+    )
+    with pytest.raises(ValueError, match="missing_col"):
+        prepare_dataset_tool.run_dataset_preparation(
+            PrepareDatasetArguments(
+                input=str(pq_path), output=str(tmp_path / f"bad_col_{append_eos}"), overwrite=True
+            ),
+            bad_cfg,
+        )
+
+    # Guard: unconsumed image column falls back and refuses the bake cleanly.
+    img_pq = tmp_path / f"img_{append_eos}.parquet"
+    pq.write_table(pa.table({"text": ["hello world"] * 8, "images": [b"x"] * 8}), img_pq)
+    with pytest.raises(ValueError, match="images"):
+        prepare_dataset_tool.run_dataset_preparation(
+            PrepareDatasetArguments(input=str(img_pq), output=str(tmp_path / f"img_out_{append_eos}"), overwrite=True),
+            cfg,
+        )
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
