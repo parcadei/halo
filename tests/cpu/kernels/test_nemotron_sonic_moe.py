@@ -379,11 +379,13 @@ def test_quack_probe_auto_import_and_explicit_2wg_config_selection(monkeypatch):
         raster_order: int = 1
 
     mock = _StrictMockQuackGemm()
+    monkeypatch.setattr(sm, "_quack_direct_loader", lambda: None)
     monkeypatch.setattr(sm, "_quack_gemm_loader", lambda: mock)
     monkeypatch.setattr(sm, "_quack_config_cls_loader", lambda: _MockGemmConfig)
     monkeypatch.setattr(sm, "_quack_act_loader", lambda: (None, None))
 
     caps = probe_quack_gemm(device=torch.device("cpu"), dtype=torch.bfloat16)
+    assert caps.direct_fns is None
     assert caps.gemm_fn is mock
     assert caps.varlen_m_ok is True
     assert caps.varlen_m_gather_a_ok is True
@@ -768,3 +770,235 @@ def test_split_sandwich_moe_empty_rank_and_no_grad_eval():
             allow_async=True,
         )
     assert torch.allclose(out_eval.float(), out_ref.detach().float(), atol=2e-2, rtol=2e-2)
+
+
+class _StrictMockDirectQuack:
+    """Strict mock of ``(quack.gemm.gemm, quack.gemm.run_gemm_plan)`` enforcing exact SM90 direct plan ABI:
+    - ``B_nk`` MUST be transposed relative to ``gemm_interface`` (``(E, N, K)`` for ``varlen_m``, ``(N, K_tot)`` for
+      ``varlen_k``).
+    - Positional ``(tile_m, tile_n, cluster_m, cluster_n, 1)`` with ``cluster_n == 1`` and ``persistent=True``.
+    - Strict ``torch.int32`` metadata tensors.
+    - Tracks ``plan_builds`` vs ``plan_replays`` to prove symbolic plan caching across dynamic shapes."""
+
+    def __init__(self, *, fail_all: bool = False) -> None:
+        self.fail_all = fail_all
+        self.plan_builds: list[dict] = []
+        self.plan_replays: list[dict] = []
+
+    def _exec(
+        self,
+        a: torch.Tensor,
+        b_nk: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        cu_seqlens_m: torch.Tensor | None = None,
+        cu_seqlens_k: torch.Tensor | None = None,
+        A_idx: torch.Tensor | None = None,
+        batch_idx_permute: torch.Tensor | None = None,
+    ) -> None:
+        if cu_seqlens_m is not None and cu_seqlens_m.dtype != torch.int32:
+            raise ValueError("cu_seqlens_m must be int32")
+        if cu_seqlens_k is not None and cu_seqlens_k.dtype != torch.int32:
+            raise ValueError("cu_seqlens_k must be int32")
+        if A_idx is not None and A_idx.dtype != torch.int32:
+            raise ValueError("A_idx must be int32")
+        if batch_idx_permute is not None and batch_idx_permute.dtype != torch.int32:
+            raise ValueError("batch_idx_permute must be int32")
+        b_orig = b_nk.mT
+        if cu_seqlens_m is not None:
+            offs = cu_seqlens_m[1:]
+            src = a.index_select(0, A_idx.long()) if A_idx is not None else a
+            out.copy_(_grouped_mm_varlen_m_eager(src, b_orig, offs))
+            return
+        assert cu_seqlens_k is not None
+        offs = cu_seqlens_k[1:]
+        src_rows = a.T.index_select(0, A_idx.long()) if A_idx is not None else a.T
+        out.copy_(_grouped_mm_varlen_k_eager(src_rows.T, b_orig, offs))
+
+    def raw_gemm(
+        self,
+        a: torch.Tensor,
+        b_nk: torch.Tensor,
+        out: torch.Tensor,
+        c: torch.Tensor | None,
+        d_bias: torch.Tensor | None,
+        tile_m: int,
+        tile_n: int,
+        cluster_m: int,
+        cluster_n: int,
+        cluster_k: int,
+        *,
+        pingpong: bool = False,
+        persistent: bool = False,
+        is_dynamic_persistent: bool = False,
+        max_swizzle_size: int = 8,
+        cu_seqlens_m: torch.Tensor | None = None,
+        cu_seqlens_k: torch.Tensor | None = None,
+        A_idx: torch.Tensor | None = None,
+        batch_idx_permute: torch.Tensor | None = None,
+        use_tma_gather: bool = False,
+    ) -> dict:
+        if self.fail_all:
+            raise RuntimeError("simulated direct plan failure")
+        assert c is None and d_bias is None
+        assert cluster_n == 1 and cluster_k == 1
+        assert persistent is True and is_dynamic_persistent is False
+        assert tile_m in (128, 256) and tile_n in (128, 160, 192, 256)
+        plan = {
+            "tile": (tile_m, tile_n, cluster_m, cluster_n, pingpong),
+            "mode": "varlen_m" if cu_seqlens_m is not None else "varlen_k",
+            "has_a_idx": A_idx is not None,
+            "has_bperm": batch_idx_permute is not None,
+        }
+        self.plan_builds.append(plan)
+        self._exec(
+            a,
+            b_nk,
+            out,
+            cu_seqlens_m=cu_seqlens_m,
+            cu_seqlens_k=cu_seqlens_k,
+            A_idx=A_idx,
+            batch_idx_permute=batch_idx_permute,
+        )
+        return plan
+
+    def run_gemm_plan(
+        self,
+        plan: dict,
+        a: torch.Tensor,
+        b_nk: torch.Tensor,
+        out: torch.Tensor,
+        c: torch.Tensor | None,
+        *,
+        cu_seqlens_m: torch.Tensor | None = None,
+        cu_seqlens_k: torch.Tensor | None = None,
+        A_idx: torch.Tensor | None = None,
+        batch_idx_permute: torch.Tensor | None = None,
+    ) -> None:
+        assert c is None
+        self.plan_replays.append(plan)
+        self._exec(
+            a,
+            b_nk,
+            out,
+            cu_seqlens_m=cu_seqlens_m,
+            cu_seqlens_k=cu_seqlens_k,
+            A_idx=A_idx,
+            batch_idx_permute=batch_idx_permute,
+        )
+
+
+def test_quack_direct_gemm_and_run_gemm_plan_symbolic_cache_and_2wg_dispatch(monkeypatch):
+    """Direct ``quack.gemm.gemm`` + ``run_gemm_plan`` passes B.mT + explicit 2-WG ``128x192_pp`` tiles, passes all
+    varlen_m/varlen_k/dw2_view checks, and replays cached symbolic plans with zero rebuilds across dynamic shapes."""
+    import halo.kernels.nemotron_sonic_moe as sm  # noqa: PLC0415
+
+    reset_quack_caps_cache()
+    direct = _StrictMockDirectQuack()
+    monkeypatch.setattr(sm, "_quack_direct_loader", lambda: (direct.raw_gemm, direct.run_gemm_plan))
+    monkeypatch.setattr(sm, "_quack_gemm_loader", lambda: None)
+    monkeypatch.setattr(sm, "_quack_act_loader", lambda: (None, None))
+
+    caps = probe_quack_gemm(device=torch.device("cpu"), dtype=torch.bfloat16)
+    assert caps.direct_fns == (direct.raw_gemm, direct.run_gemm_plan)
+    assert caps.varlen_m_ok is True
+    assert caps.varlen_m_gather_a_ok is True
+    assert caps.varlen_k_plain_ok is True
+    assert caps.varlen_k_gather_a_ok is True
+    assert caps.varlen_k_dw2_view_ok is True
+    assert caps.zeros_empty_varlen_k is True
+    assert caps.zeros_empty_varlen_k_plain is True
+    assert caps.supports_batch_permute_m is True
+    assert caps.supports_batch_permute_k is True
+    assert isinstance(caps.cfg_varlen_m, sm._QuackTileConfig)
+    assert caps.cfg_varlen_m.name == "128x192_pp"
+    assert caps.cfg_varlen_k_gather.name == "128x192_pp"
+    assert len(direct.plan_replays) > 0, "Expected Call 1 & Call 2 dynamic shapes to replay cached symbolic plans."
+
+    # Verify a brand-new dynamic shape (total_m=96) reuses the cached symbolic plan with ZERO new raw_gemm builds!
+    builds_before = len(direct.plan_builds)
+    replays_before = len(direct.plan_replays)
+    a_dyn = torch.randn((96, QUACK_MIN_GEMM_DIM), dtype=torch.bfloat16) * 0.1
+    b_dyn = torch.randn((4, QUACK_MIN_GEMM_DIM, QUACK_MIN_GEMM_DIM), dtype=torch.bfloat16) * 0.1
+    cu_dyn = torch.tensor([0, 0, 32, 32, 96], dtype=torch.int32)
+    lpt_dyn = torch.tensor([3, 1, 0, 2], dtype=torch.int32)
+    out_dyn = sm._call_quack_varlen_m(
+        caps.gemm_fn,
+        a_dyn,
+        b_dyn,
+        cu_dyn,
+        a_idx=None,
+        batch_idx_permute=lpt_dyn,
+        pass_tuned_false=caps.pass_tuned_false,
+        config=caps.cfg_varlen_m,
+        direct_fns=caps.direct_fns,
+    )
+    ref_dyn = _grouped_mm_varlen_m_eager(a_dyn, b_dyn, cu_dyn[1:])
+    assert torch.allclose(out_dyn.float(), ref_dyn.float(), atol=5e-2, rtol=5e-2)
+    assert len(direct.plan_builds) == builds_before, "Dynamic shape change must NOT rebuild cached symbolic plan!"
+    assert len(direct.plan_replays) == replays_before + 1
+    reset_quack_caps_cache()
+
+
+def test_quack_direct_gemm_act_arbitration_and_fallback(monkeypatch):
+    """probe_quack_gemm keeps ``gemm_act('relu_sq')`` (store_preact_return) with ``gemm_act_pass_tuned=True`` under
+    direct plan replay, and falls back to ``gemm_interface.gemm`` cleanly if direct plan replay fails."""
+    import halo.kernels.nemotron_sonic_moe as sm  # noqa: PLC0415
+
+    reset_quack_caps_cache()
+    direct = _StrictMockDirectQuack()
+
+    def _mock_gemm_act_return(
+        A,
+        B,
+        *,
+        activation="relu_sq",
+        store_preact=True,
+        cu_seqlens_m=None,
+        A_idx=None,
+        batch_idx_permute=None,
+        tuned=True,
+    ):
+        assert tuned is False and activation == "relu_sq" and store_preact is True
+        offs = cu_seqlens_m[1:]
+        src = A.index_select(0, A_idx.long()) if A_idx is not None else A
+        u = _grouped_mm_varlen_m_eager(src, B, offs)
+        return u, F.relu(u.float()).square().to(u.dtype)
+
+    monkeypatch.setattr(sm, "_quack_direct_loader", lambda: (direct.raw_gemm, direct.run_gemm_plan))
+    monkeypatch.setattr(sm, "_quack_gemm_loader", lambda: None)
+    monkeypatch.setattr(sm, "_quack_act_loader", lambda: (_mock_gemm_act_return, None))
+
+    caps = probe_quack_gemm(device=torch.device("cpu"), dtype=torch.bfloat16)
+    assert caps.direct_fns == (direct.raw_gemm, direct.run_gemm_plan)
+    assert caps.gemm_act_fn is _mock_gemm_act_return
+    assert caps.gemm_act_mode == "store_preact_return"
+    assert caps.gemm_act_pass_tuned is True
+
+    # If direct fails every mode while gemm_interface works, probe falls back seamlessly to gemm_interface.
+    reset_quack_caps_cache()
+    broken_direct = _StrictMockDirectQuack(fail_all=True)
+    fallback_gemm = _StrictMockQuackGemm()
+    monkeypatch.setattr(sm, "_quack_direct_loader", lambda: (broken_direct.raw_gemm, broken_direct.run_gemm_plan))
+    monkeypatch.setattr(sm, "_quack_gemm_loader", lambda: fallback_gemm)
+    monkeypatch.setattr(sm, "_quack_config_cls_loader", lambda: None)
+    monkeypatch.setattr(sm, "_quack_act_loader", lambda: (None, None))
+
+    caps_fb = probe_quack_gemm(device=torch.device("cpu"), dtype=torch.bfloat16)
+    assert caps_fb.direct_fns is None
+    assert caps_fb.gemm_fn is fallback_gemm
+    assert caps_fb.varlen_m_ok is True
+    assert caps_fb.varlen_k_gather_a_ok is True
+
+    # Verify empirical arbitration selects strictly faster path (fused vs 2-WG+Triton) and fails closed on error.
+    timings = iter([420.0, 510.0, 540.0, 410.0])
+    monkeypatch.setattr(sm, "_time_cuda_callable_us", lambda _fn, _dev: next(timings))
+    assert sm._arbitrate_fused_epilogue(lambda: None, lambda: None, torch.device("cpu"), label="fc1+relu2") is True
+    assert sm._arbitrate_fused_epilogue(lambda: None, lambda: None, torch.device("cpu"), label="fc1+relu2") is False
+
+    def _boom(_fn, _dev):
+        raise RuntimeError("timing failure")
+
+    monkeypatch.setattr(sm, "_time_cuda_callable_us", _boom)
+    assert sm._arbitrate_fused_epilogue(lambda: None, lambda: None, torch.device("cpu"), label="fc1+relu2") is False
+    reset_quack_caps_cache()
