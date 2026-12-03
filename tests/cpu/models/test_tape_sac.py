@@ -61,7 +61,7 @@ def test_budget_and_knapsack_tiers_across_vram_regimes():
     assert all(t == TIER_0 for t in plan_q3.tiers)
     assert plan_q3.predicted_peak <= plan_q3.budget_alloc
 
-    # 2. Qwen3.5-35B-A3B EP8 4k (140 GiB total, 71.6 GiB alloc, 82.6 GiB res -> EP 0.72 cap).
+    # 2. Qwen3.5-35B-A3B EP8 4k (140 GiB total, 71.6 GiB alloc, 82.6 GiB res -> EP 0.84 additive cap).
     kinds_q35 = [KIND_GDN if (i + 1) % 4 != 0 else KIND_FULL_ATTN for i in range(40)]
     h_bytes_4k = [64 * MIB if k == KIND_GDN else 0 for k in kinds_q35]
     snap_q35_4k = CalibrationSnapshot(
@@ -76,17 +76,17 @@ def test_budget_and_knapsack_tiers_across_vram_regimes():
         cal_tokens=4096,
     )
     plan_4k = solve_tape_sac_policy(snap_q35_4k, kinds_q35, h_bytes_4k, is_ep=True)
-    assert plan_4k.budget_alloc < int(0.72 * 140 * GIB)
+    assert plan_4k.budget_alloc < int(0.84 * 140 * GIB)
     assert plan_4k.predicted_peak <= plan_4k.budget_alloc
     assert sum(t != TIER_F for t in plan_4k.tiers) >= 35
     assert sum(plan_4k.save_gdn_h) > 0
 
     # 3. Medium/tight 8k-16k EP8: knapsack mixes Tier-2 (token mixer unckpt, MoE ckpt) and never exceeds budget.
     snap_q35_16k = CalibrationSnapshot(
-        peak=int(74.0 * GIB),
-        head_phase_peak=int(72.0 * GIB),
-        backward_peak=int(74.0 * GIB),
-        reserved_peak=int(83.0 * GIB),
+        peak=int(88.0 * GIB),
+        head_phase_peak=int(86.0 * GIB),
+        backward_peak=int(88.0 * GIB),
+        reserved_peak=int(96.0 * GIB),
         non_torch_bytes=3 * GIB,
         total_device_bytes=140 * GIB,
         layer_input_bytes=64 * MIB,
@@ -118,7 +118,7 @@ def test_budget_and_knapsack_tiers_across_vram_regimes():
     assert all(not sh for sh in plan_tight.save_gdn_h)
     assert plan_tight.extra_bytes == 0
 
-    # 5. Absolute headroom floor (max(8 GiB, 12%)) overrides a permissive custom budget_fraction_override.
+    # 5. Absolute headroom floor (max(10 GiB, 9%)) overrides a permissive custom budget_fraction_override.
     snap_small_gpu = CalibrationSnapshot(
         peak=10 * GIB,
         head_phase_peak=10 * GIB,
@@ -130,8 +130,8 @@ def test_budget_and_knapsack_tiers_across_vram_regimes():
         recompute_bytes_by_kind={KIND_DENSE: 100 * MIB},
         cal_tokens=1024,
     )
-    # 0.90 * 24 = 21.6 GiB, but 24 - 8 GiB min headroom = 16 GiB strictly caps it.
-    assert compute_budget_alloc_bytes(snap_small_gpu, is_ep=False, budget_fraction_override=0.90) == 16 * GIB
+    # 0.90 * 24 = 21.6 GiB, but 24 - 10 GiB min headroom = 14 GiB strictly caps it.
+    assert compute_budget_alloc_bytes(snap_small_gpu, is_ep=False, budget_fraction_override=0.90) == 14 * GIB
 
 
 def test_tier1_tape_sac_region_actually_evicts_and_replays_bit_identically():
@@ -572,10 +572,10 @@ def test_gdn_offload_knapsack_assignment_host_cap_and_pool_roundtrip(monkeypatch
     kinds = [KIND_GDN, KIND_GDN, KIND_GDN, KIND_FULL_ATTN] * 4  # 12 GDN + 4 FullAttn
     h_bytes = [256 * MIB if k == KIND_GDN else 0 for k in kinds]
     snap_no_offload = CalibrationSnapshot(
-        peak=84 * GIB,
-        head_phase_peak=84 * GIB,
-        backward_peak=84 * GIB,
-        reserved_peak=86 * GIB,
+        peak=98 * GIB,
+        head_phase_peak=98 * GIB,
+        backward_peak=98 * GIB,
+        reserved_peak=100 * GIB,
         non_torch_bytes=2 * GIB,
         total_device_bytes=140 * GIB,
         layer_input_bytes=16 * MIB,
@@ -638,3 +638,89 @@ def test_gdn_offload_knapsack_assignment_host_cap_and_pool_roundtrip(monkeypatch
     assert len(pool._step_handles) == 0
     # Next step succeeds cleanly after backward drained all handles!
     assert pool.begin_step(4 * 4096, torch.device("cpu"))
+
+
+def test_step2_external_peak_reset_and_ep8_additive_budget_uncheckpoint_layers(monkeypatch):
+    # 1. Exact live 8xH200 EP8 telemetry (139.8 GiB total, 72.01 GiB bwd peak, 83.05 GiB reserved, 2.62 GiB non-torch):
+    # additive fragmentation budget leaves ~103.8 GiB alloc ceiling (+28.3 GiB extra) -> uncheckpoints >=38/40 layers!
+    kinds_40 = [KIND_GDN if (i + 1) % 4 != 0 else KIND_FULL_ATTN for i in range(40)]
+    h_bytes_40 = [64 * MIB if k == KIND_GDN else 0 for k in kinds_40]
+    snap_live_ep8 = CalibrationSnapshot(
+        peak=int(72.01 * GIB),
+        head_phase_peak=int(67.32 * GIB),
+        backward_peak=int(72.01 * GIB),
+        reserved_peak=int(83.05 * GIB),
+        non_torch_bytes=int(2.62 * GIB),
+        total_device_bytes=int(139.8 * GIB),
+        layer_input_bytes=16 * MIB,
+        recompute_bytes_by_kind={KIND_GDN: 480 * MIB, KIND_FULL_ATTN: 380 * MIB},
+        cal_tokens=4096,
+    )
+    budget = compute_budget_alloc_bytes(snap_live_ep8, is_ep=True)
+    assert 102 * GIB <= budget <= 106 * GIB
+    plan = solve_tape_sac_policy(snap_live_ep8, kinds_40, h_bytes_40, is_ep=True)
+    assert plan.predicted_peak <= plan.budget_alloc
+    assert sum(t != TIER_F for t in plan.tiers) >= 38
+    assert sum(plan.save_gdn_h) > 0
+
+    # 2. Simulate EfficiencyMetricsCallback calling reset_peak_memory_stats() AFTER Step 2 backward BEFORE Step 3:
+    # _finalize_calibration must preserve Step 2's recorded bwd_peak and reserved_peak rather than dropping to resting!
+    torch.manual_seed(41)
+    model = _ToyBackbone(4, 16, use_reentrant=True)
+    state = {"alloc": 55 * GIB, "peak": 55 * GIB, "res": 83 * GIB, "total": int(139.8 * GIB)}
+
+    reader = MemoryReader(
+        allocated=lambda: state["alloc"],
+        peak=lambda: state["peak"],
+        reserved_peak=lambda: state["res"],
+        reset_peak=lambda: state.__setitem__("peak", state["alloc"]),
+        non_torch=lambda: int(2.62 * GIB),
+        total_bytes=lambda: state["total"],
+    )
+
+    def _on_fwd():
+        if torch._C._current_graph_task_id() != -1:
+            state["alloc"] += 400 * MIB
+            state["peak"] = max(state["peak"], int(72.01 * GIB))
+            state["res"] = max(state["res"], int(83.05 * GIB))
+
+    for layer in model.layers:
+        layer.on_forward = _on_fwd
+
+    monkeypatch.setattr("halo.models.tape_sac._should_sync_gradients", lambda: True)
+    ctrl = TapeSACController(reader=reader, allow_cpu_for_test=True)
+
+    def _run_step():
+        x = torch.randn(1, 8, 16, requires_grad=True)
+        out = ctrl.run_backbone_forward(
+            model,
+            list(model.layers),
+            batch_size=1,
+            seq_len=8,
+            device=x.device,
+            call_orig=lambda: model(x),
+            extract_output_tensor=lambda o: o,
+        )
+        out.sum().backward()
+
+    # Step 1 (warmup) + Step 2 (calibration probe).
+    _run_step()
+    state["alloc"] = 55 * GIB
+    _run_step()
+    assert ctrl._sync_steps_done == 2
+    assert ctrl._probe_bwd_peak >= int(72.01 * GIB)
+    assert ctrl._probe_reserved_peak >= int(83.05 * GIB)
+
+    # External callback resets peak stats to resting memory BEFORE Step 3 enters _finalize_calibration!
+    state["alloc"] = int(55.73 * GIB)
+    state["peak"] = int(55.73 * GIB)
+    state["res"] = int(56.0 * GIB)
+    for layer in model.layers:
+        layer.mixer_calls = 0
+    _run_step()
+
+    assert ctrl.calibrated and ctrl.snapshot is not None and ctrl.plan is not None
+    assert ctrl.snapshot.peak >= int(72.01 * GIB)
+    assert ctrl.snapshot.reserved_peak >= int(83.05 * GIB)
+    assert all(t == TIER_0 for t in ctrl.plan.tiers)
+    assert all(layer.mixer_calls == 1 for layer in model.layers)

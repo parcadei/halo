@@ -208,6 +208,7 @@ def test_quack_probe_verifies_capabilities_catches_stale_tma_and_empty_99_sentin
     assert caps.available
     assert caps.supports_varlen_m_a_idx is True
     assert caps.supports_varlen_k_a_idx is True
+    assert caps.supports_dw2_mmajor is True
     assert caps.zeros_empty_varlen_k is True
     assert caps.supports_gemm_gated_swiglu is True
     assert caps.default_varlen_m_cfg is not None and caps.default_varlen_k_cfg is not None
@@ -496,3 +497,299 @@ def test_sm90_sonic_moe_triton_kernels_ptx_zero_spills() -> None:
             if match:
                 stores, loads = int(match.group(1)), int(match.group(2))
                 assert stores == 0 and loads == 0, f"{name} spilled registers under ptxas -v:\n{out}"
+
+
+def test_dw2_mmajor_probe_rejects_allocating_impl_and_compute_dw2_matches_reference() -> None:
+    sonic._reset_quack_caches()
+    dev = torch.device("cpu")
+
+    # 1. Mock that returns a freshly allocated buffer instead of writing into out.transpose(-2, -1) MUST fail m-major!
+    base_gemm = _make_mock_quack_gemm(support_m_a_idx=True, support_k_a_idx=True, zero_empty_k=True)
+
+    def _allocating_mmajor_gemm(a, b, **kw):
+        if "cu_seqlens_k" in kw and kw["out"].stride(-1) != 1:
+            fresh = torch.empty_like(kw["out"]).contiguous()
+            kw2 = dict(kw, out=fresh)
+            return base_gemm(a, b, **kw2)
+        return base_gemm(a, b, **kw)
+
+    caps_no_mm = sonic.probe_quack_capabilities(
+        dev, torch.bfloat16, api_override=(_allocating_mmajor_gemm, None, _MockGemmConfig), require_hopper=False
+    )
+    assert caps_no_mm.available and caps_no_mm.supports_varlen_k_a_idx is True
+    assert caps_no_mm.supports_dw2_mmajor is False
+
+    # 2. Verify _compute_sonic_dw2 writes directly in m-major mode (and fuses transpose+cast in fallback mode).
+    torch.manual_seed(53)
+    num_experts, n_recv, hidden_dim, mid_dim = 4, 12, 32, 16
+    counts = (8, 0, 12, 4)
+    total_m = sum(counts)
+    cu = torch.tensor([0, 8, 8, 20, 24], dtype=torch.int32)
+    offs = cu[1:]
+    do = torch.randn((n_recv, hidden_dim), dtype=torch.bfloat16) * 0.25
+    a_prime = torch.randn((total_m, mid_dim), dtype=torch.bfloat16) * 0.25
+    s_tok = torch.randint(0, n_recv, (total_m,), dtype=torch.long)
+
+    ref_dw2 = sonic._ref_varlen_k_fp32(do, a_prime, cu, a_idx=s_tok).transpose(-2, -1).contiguous()
+    caps_mm = sonic.probe_quack_capabilities(
+        dev, torch.bfloat16, api_override=(base_gemm, None, _MockGemmConfig), require_hopper=False
+    )
+    assert caps_mm.supports_dw2_mmajor is True
+
+    for caps_case, w2_dtype in (
+        (caps_mm, torch.bfloat16),
+        (caps_mm, torch.float32),
+        (caps_no_mm, torch.float32),
+        (caps_no_mm, torch.bfloat16),
+    ):
+        dw2, _ = sonic._compute_sonic_dw2(
+            do,
+            a_prime,
+            cu,
+            offs,
+            s_tok,
+            None,
+            num_experts=num_experts,
+            hidden_dim=hidden_dim,
+            mid_dim=mid_dim,
+            compute_dtype=torch.bfloat16,
+            w2_dtype=w2_dtype,
+            caps=caps_case,
+            has_quack=True,
+        )
+        assert dw2.shape == (num_experts, mid_dim, hidden_dim)
+        assert dw2.dtype == w2_dtype
+        assert dw2.is_contiguous()
+        torch.testing.assert_close(dw2.float(), ref_dw2, atol=3e-2, rtol=3e-2)
+        assert (dw2[1] == 0).all()
+
+
+@pytest.mark.parametrize(
+    ("compute_dtype", "param_dtype"),
+    [
+        (torch.float32, torch.float32),
+        (torch.bfloat16, torch.bfloat16),
+        (torch.bfloat16, torch.float32),
+    ],
+)
+def test_qwen3_5_split_sandwich_moe_autograd_parity_and_async_deepep(
+    compute_dtype: torch.dtype, param_dtype: torch.dtype
+) -> None:
+    torch.manual_seed(61)
+    num_experts = 6
+    n_tok = 18
+    hidden_dim = 32
+    mid_dim = 16
+    shared_mid = 24
+    top_k = 3
+
+    # Leave experts 1 and 4 empty to verify empty-expert zero gradients across Split-Sandwich too.
+    active_ids = torch.tensor([0, 2, 3, 5], dtype=torch.long)
+    topk_idx = torch.zeros((n_tok, top_k), dtype=torch.long)
+    for r in range(n_tok):
+        topk_idx[r] = active_ids[torch.randperm(len(active_ids))[:top_k]]
+    topk_w0 = F.softmax(torch.randn(n_tok, top_k, dtype=torch.float32), dim=-1)
+
+    x0 = torch.randn((n_tok, hidden_dim), dtype=compute_dtype) * 0.35
+    w1_0 = torch.randn((num_experts, hidden_dim, 2 * mid_dim), dtype=param_dtype) * 0.15
+    w2_0 = torch.randn((num_experts, mid_dim, hidden_dim), dtype=param_dtype) * 0.15
+    sg_0 = torch.randn((shared_mid, hidden_dim), dtype=param_dtype) * 0.15
+    su_0 = torch.randn((shared_mid, hidden_dim), dtype=param_dtype) * 0.15
+    sd_0 = torch.randn((hidden_dim, shared_mid), dtype=param_dtype) * 0.15
+    ssg_0 = torch.randn((1, hidden_dim), dtype=param_dtype) * 0.15
+    dy = torch.randn((n_tok, hidden_dim), dtype=compute_dtype) * 0.35
+
+    # Reference: stock routed MoE + stock sigmoid-gated SwiGLU shared expert.
+    x_r = x0.clone().requires_grad_(True)
+    tw_r = topk_w0.clone().requires_grad_(True)
+    w1_r, w2_r, sg_r, su_r, sd_r, ssg_r = (
+        t.clone().requires_grad_(True) for t in (w1_0, w2_0, sg_0, su_0, sd_0, ssg_0)
+    )
+    routed_r = _stock_moe_reference(x_r, w1_r, w2_r, topk_idx, tw_r, num_experts, compute_dtype)
+    u1_r = F.linear(x_r, sg_r.to(compute_dtype))
+    u2_r = F.linear(x_r, su_r.to(compute_dtype))
+    se_r = F.linear(F.silu(u1_r) * u2_r, sd_r.to(compute_dtype))
+    shared_r = (se_r.float() * torch.sigmoid(F.linear(x_r, ssg_r.to(compute_dtype)).float())).to(compute_dtype)
+    y_r = routed_r + shared_r
+    (y_r * dy).sum().backward()
+
+    # Mock ElasticBackend recording async_finish=True, allocate_on_comm_stream=True, previous_event, and waits.
+    events_log: list[str] = []
+
+    class _MockEvent:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+            self.event = object()
+
+        def current_stream_wait(self) -> None:
+            events_log.append(f"wait:{self.tag}")
+
+    class _MockElasticBuffer:
+        def capture(self):
+            events_log.append("capture")
+            return _MockEvent("prev")
+
+        def dispatch(
+            self,
+            x,
+            *,
+            topk_idx=None,
+            topk_weights=None,
+            num_experts=None,
+            num_max_tokens_per_rank=None,
+            num_sms=None,
+            num_qps=None,
+            handle=None,
+            previous_event=None,
+            async_finish=False,
+            allocate_on_comm_stream=False,
+        ):
+            assert async_finish is True and allocate_on_comm_stream is True and previous_event is not None
+            if handle is None:
+                events_log.append("dispatch_fwd")
+                counts = [int((topk_idx == e).sum().item()) for e in range(num_experts)]
+                h = types.SimpleNamespace(num_recv_tokens_per_expert_list=counts)
+                return x.clone(), topk_idx.clone(), topk_weights.clone(), h, _MockEvent("dispatch_fwd")
+            events_log.append("combine_bwd")
+            return x.clone(), None, None, None, _MockEvent("combine_bwd")
+
+        def combine(
+            self,
+            x,
+            *,
+            handle=None,
+            topk_weights=None,
+            num_qps=None,
+            previous_event=None,
+            async_finish=False,
+            allocate_on_comm_stream=False,
+        ):
+            assert async_finish is True and allocate_on_comm_stream is True and previous_event is not None
+            tag = "combine_fwd" if "combine_bwd" not in events_log else "dispatch_bwd"
+            events_log.append(tag)
+            return x.clone(), (topk_weights.clone() if topk_weights is not None else None), _MockEvent(tag)
+
+    mock_backend = types.SimpleNamespace(
+        buffer=_MockElasticBuffer(),
+        _arena=types.SimpleNamespace(capacity=64),
+        _resolved_num_sms=14,
+        _d=types.SimpleNamespace(num_experts=num_experts),
+        _pad=lambda t: t,
+        _slice=lambda t: t,
+    )
+    mock_dispatcher = types.SimpleNamespace(_noop=False, backend=mock_backend)
+
+    x_s = x0.clone().requires_grad_(True)
+    tw_s = topk_w0.clone().requires_grad_(True)
+    w1_s, w2_s, sg_s, su_s, sd_s, ssg_s = (
+        t.clone().requires_grad_(True) for t in (w1_0, w2_0, sg_0, su_0, sd_0, ssg_0)
+    )
+    y_s = sonic.qwen3_5_split_sandwich_moe_forward(
+        x_s,
+        topk_idx,
+        tw_s,
+        w1_s,
+        w2_s,
+        sg_s,
+        su_s,
+        sd_s,
+        ssg_s,
+        mock_dispatcher,
+        num_experts,
+        2,
+        compute_dtype,
+        allow_async=True,
+    )
+    (y_s * dy).sum().backward()
+
+    tol = 3e-2 if compute_dtype == torch.bfloat16 else 1e-4
+    torch.testing.assert_close(y_s, y_r, atol=tol, rtol=tol)
+    torch.testing.assert_close(x_s.grad, x_r.grad, atol=tol, rtol=tol)
+    torch.testing.assert_close(tw_s.grad, tw_r.grad, atol=tol, rtol=tol)
+    torch.testing.assert_close(w1_s.grad, w1_r.grad, atol=tol, rtol=tol)
+    torch.testing.assert_close(w2_s.grad, w2_r.grad, atol=tol, rtol=tol)
+    torch.testing.assert_close(sg_s.grad, sg_r.grad, atol=tol, rtol=tol)
+    torch.testing.assert_close(su_s.grad, su_r.grad, atol=tol, rtol=tol)
+    torch.testing.assert_close(sd_s.grad, sd_r.grad, atol=tol, rtol=tol)
+    torch.testing.assert_close(ssg_s.grad, ssg_r.grad, atol=tol, rtol=tol)
+    for t in (w1_s.grad, w2_s.grad, sg_s.grad, su_s.grad, sd_s.grad, ssg_s.grad):
+        assert t.dtype == param_dtype
+    for empty_e in (1, 4):
+        assert (w1_s.grad[empty_e] == 0).all()
+        assert (w2_s.grad[empty_e] == 0).all()
+
+    # All 4/4 async collectives must have launched and been waited on!
+    for tag in ("dispatch_fwd", "combine_fwd", "combine_bwd", "dispatch_bwd"):
+        assert tag in events_log and f"wait:{tag}" in events_log, events_log
+
+    # Empty local rank (0 received tokens on this rank, shared expert still runs on all n_tok local rows!).
+    class _EmptyRecvBuffer(_MockElasticBuffer):
+        def dispatch(
+            self,
+            x,
+            *,
+            topk_idx=None,
+            topk_weights=None,
+            num_experts=None,
+            num_max_tokens_per_rank=None,
+            num_sms=None,
+            num_qps=None,
+            handle=None,
+            previous_event=None,
+            async_finish=False,
+            allocate_on_comm_stream=False,
+        ):
+            assert async_finish is True and allocate_on_comm_stream is True and previous_event is not None
+            if handle is None:
+                h = types.SimpleNamespace(num_recv_tokens_per_expert_list=[0] * num_experts)
+                return (
+                    x.new_empty((0, hidden_dim)),
+                    topk_idx.new_empty((0, top_k)),
+                    topk_weights.new_empty((0, top_k)),
+                    h,
+                    _MockEvent("empty_disp"),
+                )
+            return x.new_empty((0, hidden_dim)), None, None, None, _MockEvent("empty_cb")
+
+        def combine(
+            self,
+            x,
+            *,
+            handle=None,
+            topk_weights=None,
+            num_qps=None,
+            previous_event=None,
+            async_finish=False,
+            allocate_on_comm_stream=False,
+        ):
+            assert async_finish is True and allocate_on_comm_stream is True and previous_event is not None
+            return (
+                torch.zeros((n_tok, hidden_dim), dtype=x.dtype),
+                torch.zeros((n_tok, top_k), dtype=torch.float32) if topk_weights is not None else None,
+                _MockEvent("empty_comb"),
+            )
+
+    empty_dispatcher = types.SimpleNamespace(
+        _noop=False,
+        backend=types.SimpleNamespace(
+            buffer=_EmptyRecvBuffer(),
+            _arena=types.SimpleNamespace(capacity=64),
+            _resolved_num_sms=14,
+            _d=types.SimpleNamespace(num_experts=num_experts),
+            _pad=lambda t: t,
+            _slice=lambda t: t,
+        ),
+    )
+    x_e = x0.clone().requires_grad_(True)
+    tw_e = topk_w0.clone().requires_grad_(True)
+    w1_e, w2_e, sg_e, su_e, sd_e, ssg_e = (
+        t.clone().requires_grad_(True) for t in (w1_0, w2_0, sg_0, su_0, sd_0, ssg_0)
+    )
+    y_e = sonic.qwen3_5_split_sandwich_moe_forward(
+        x_e, topk_idx, tw_e, w1_e, w2_e, sg_e, su_e, sd_e, ssg_e, empty_dispatcher, num_experts, 2, compute_dtype
+    )
+    (y_e * dy).sum().backward()
+    torch.testing.assert_close(y_e, shared_r, atol=tol, rtol=tol)
+    assert (w1_e.grad == 0).all() and (w2_e.grad == 0).all()
+    assert (tw_e.grad == 0).all()
+    assert torch.isfinite(x_e.grad).all() and torch.isfinite(sg_e.grad).all()

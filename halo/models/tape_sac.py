@@ -31,14 +31,14 @@ TIER_1 = 1  # Outer uncheckpointed + TapeSACRegion cheap-op saved_tensors_hooks 
 TIER_2 = 2  # Token mixer uncheckpointed; MLP/MoE sub-block checkpointed via scoped _gradient_checkpointing_func
 TIER_F = 3  # Full stock whole-layer GradientCheckpointingLayer checkpointing (0 extra bytes)
 
-# Stricter than Halo's own planner (0.85 dense / 0.75 EP) plus an absolute headroom floor.
-DENSE_BUDGET_FRACTION = 0.80
-EP_BUDGET_FRACTION = 0.72
-MIN_HEADROOM_BYTES = 8 * (1 << 30)  # 8 GiB
-MIN_HEADROOM_FRACTION = 0.12
+# Additive-fragmentation VRAM ceilings plus an absolute headroom floor.
+DENSE_BUDGET_FRACTION = 0.86
+EP_BUDGET_FRACTION = 0.84
+MIN_HEADROOM_BYTES = 10 * (1 << 30)  # 10 GiB
+MIN_HEADROOM_FRACTION = 0.09
+MAX_FRAG_OVERHEAD_FRACTION = 0.18
 EXTRA_SAFETY_MARGIN = 1.12
-EMERGENCY_ALLOC_FRACTION = 0.86
-RESERVED_RATIO_SCALE = 10**6
+EMERGENCY_ALLOC_FRACTION = 0.88
 TOKEN_RESCALE_TOLERANCE = 1.05
 
 # Layer kinds for per-type calibration and FLOP/launch-per-byte ranking.
@@ -652,7 +652,7 @@ def compute_budget_alloc_bytes(
     is_ep: bool,
     budget_fraction_override: float | None = None,
 ) -> int:
-    """Safe allocator-byte ceiling net of non-torch memory, fragmentation ratio, and absolute headroom floor."""
+    """Safe allocator-byte ceiling net of non-torch memory, additive fragmentation overhead, and headroom floor."""
     total = snapshot.total_device_bytes
     if total <= 0:
         return 0
@@ -663,10 +663,11 @@ def compute_budget_alloc_bytes(
     )
     min_headroom = max(MIN_HEADROOM_BYTES, int(total * MIN_HEADROOM_FRACTION))
     max_device_share = min(int(total * frac), max(0, total - min_headroom))
-    device_share = max(0, max_device_share - max(0, snapshot.non_torch_bytes))
-    peak = max(snapshot.peak, 1)
-    reserved_peak = max(snapshot.reserved_peak, peak)
-    return (device_share * peak) // reserved_peak
+    usable_reserved = max(0, max_device_share - max(0, snapshot.non_torch_bytes))
+    base_peak = max(snapshot.peak, snapshot.head_phase_peak, snapshot.backward_peak, 1)
+    reserved_peak = max(snapshot.reserved_peak, base_peak)
+    frag_overhead = min(max(0, reserved_peak - base_peak), int(total * MAX_FRAG_OVERHEAD_FRACTION))
+    return max(0, usable_reserved - frag_overhead)
 
 
 def solve_tape_sac_policy(
@@ -682,8 +683,8 @@ def solve_tape_sac_policy(
     """Deterministic Pareto-optimal continuous knapsack across ``TIER_F -> TIER_2 -> TIER_1 -> TIER_0``."""
     num_calls = len(layer_kinds)
     budget_alloc = compute_budget_alloc_bytes(snapshot, is_ep=is_ep, budget_fraction_override=budget_fraction_override)
-    base_active_peak = max(snapshot.head_phase_peak, snapshot.backward_peak)
-    if num_calls == 0 or snapshot.peak > budget_alloc or base_active_peak >= budget_alloc:
+    base_active_peak = max(snapshot.peak, snapshot.head_phase_peak, snapshot.backward_peak)
+    if num_calls == 0 or base_active_peak >= budget_alloc:
         return TapeSACPlan(
             tiers=(TIER_F,) * num_calls,
             save_gdn_h=(False,) * num_calls,
@@ -849,13 +850,14 @@ def _world_consensus_snapshot(
             host_offload_cap_bytes=local.host_offload_cap_bytes,
         )
 
-    ratio_fp = -(-local.reserved_peak * RESERVED_RATIO_SCALE // max(local.peak, 1))
+    local_base = max(local.peak, local.head_phase_peak, local.backward_peak, 1)
+    local_frag = max(0, local.reserved_peak - local_base)
     vec = torch.tensor(
         [
             local.peak,
             local.head_phase_peak,
             local.backward_peak,
-            ratio_fp,
+            local_frag,
             local.non_torch_bytes,
             -local.total_device_bytes,
             -local.layer_input_bytes,
@@ -874,7 +876,7 @@ def _world_consensus_snapshot(
     w_peak = vals[0]
     w_head = vals[1]
     w_bwd = vals[2]
-    w_ratio = vals[3]
+    w_frag = vals[3]
     w_non_torch = vals[4]
     w_total = -vals[5]
     w_input = -vals[6]
@@ -886,12 +888,13 @@ def _world_consensus_snapshot(
     w_max_tok = vals[10]
     w_min_tok = -vals[11]
     w_host_cap = -vals[12]
-    w_reserved = (w_peak * w_ratio + RESERVED_RATIO_SCALE - 1) // RESERVED_RATIO_SCALE
+    w_base = max(w_peak, w_head, w_bwd)
+    w_reserved = w_base + max(0, w_frag)
     return CalibrationSnapshot(
         peak=w_peak,
         head_phase_peak=w_head,
         backward_peak=w_bwd,
-        reserved_peak=max(w_reserved, w_peak),
+        reserved_peak=max(w_reserved, w_base),
         non_torch_bytes=w_non_torch,
         total_device_bytes=w_total,
         layer_input_bytes=w_input,
@@ -939,6 +942,7 @@ class TapeSACController:
         self._probe_in_bwd: bool = False
         self._probe_head_peak: int = 0
         self._probe_bwd_peak: int = 0
+        self._probe_reserved_peak: int = 0
         self._probe_min_input_bytes: int | None = None
         self._probe_recomp_by_kind: dict[str, int] = dict.fromkeys(_ALL_KINDS, 0)
         self._max_tokens_seen: int = 0
@@ -988,6 +992,7 @@ class TapeSACController:
         self._probe_in_bwd = False
         self._probe_head_peak = 0
         self._probe_bwd_peak = 0
+        self._probe_reserved_peak = 0
         self._probe_min_input_bytes = None
         self._probe_recomp_by_kind = dict.fromkeys(_ALL_KINDS, 0)
         self._probe_orig_funcs = {}
@@ -1019,10 +1024,12 @@ class TapeSACController:
 
         if not self._probe_in_bwd:
             self._probe_head_peak = max(self._probe_head_peak, self._reader.peak())
+            self._probe_reserved_peak = max(self._probe_reserved_peak, self._reader.reserved_peak())
             self._probe_in_bwd = True
         start = self._reader.allocated()
         out = function(*args, **kwargs)
         delta = max(0, self._reader.allocated() - start)
+        self._probe_reserved_peak = max(self._probe_reserved_peak, self._reader.reserved_peak())
         if delta > self._probe_recomp_by_kind[kind]:
             self._probe_recomp_by_kind[kind] = delta
         return out
@@ -1045,12 +1052,13 @@ class TapeSACController:
             self._restore_step2_probe()
         self.calibrated = True
 
-        peak = self._reader.peak()
-        reserved_peak = self._reader.reserved_peak()
+        raw_peak = self._reader.peak()
+        bwd_peak = max(self._probe_bwd_peak, raw_peak) if self._probe_bwd_peak > 0 else raw_peak
+        head_peak = self._probe_head_peak if self._probe_head_peak > 0 else min(raw_peak, bwd_peak)
+        peak = max(raw_peak, head_peak, bwd_peak)
+        reserved_peak = max(self._reader.reserved_peak(), self._probe_reserved_peak, peak)
         non_torch = self._reader.non_torch()
         total_bytes = self._reader.total_bytes()
-        bwd_peak = self._probe_bwd_peak if self._probe_bwd_peak > 0 else peak
-        head_peak = self._probe_head_peak if self._probe_head_peak > 0 else min(peak, bwd_peak)
         input_bytes = self._probe_min_input_bytes or 0
 
         if not any(v > 0 for v in self._probe_recomp_by_kind.values()):
@@ -1210,6 +1218,7 @@ class TapeSACController:
                 def _on_backward_end() -> None:
                     if was_calibrating:
                         self._probe_bwd_peak = max(self._probe_bwd_peak, self._reader.peak())
+                        self._probe_reserved_peak = max(self._probe_reserved_peak, self._reader.reserved_peak())
                         self._restore_step2_probe()
                     self._sync_steps_done += 1
 
@@ -1358,6 +1367,7 @@ class TapeSACController:
                 def _on_backward_end() -> None:
                     if was_calibrating:
                         self._probe_bwd_peak = max(self._probe_bwd_peak, self._reader.peak())
+                        self._probe_reserved_peak = max(self._probe_reserved_peak, self._reader.reserved_peak())
                         self._restore_step2_probe()
                     self._sync_steps_done += 1
 

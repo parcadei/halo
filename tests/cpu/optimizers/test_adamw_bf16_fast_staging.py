@@ -168,3 +168,93 @@ def test_adamw_bf16_step_uses_cached_group_hparams_across_steps() -> None:
     assert not torch.equal(lin_fp32.weight, w_fp32_0)
     assert opt.state[lin_bf16.weight]["step"] == 2
     assert opt.state[lin_fp32.weight]["step"] == 2
+
+
+def test_defer_grad_divisor_matches_inplace_division_bit_for_bit_and_clears_properly() -> None:
+    torch.manual_seed(19)
+    p_bf16_ref = nn.Parameter(torch.randn(64, dtype=torch.bfloat16))
+    p_fp32_ref = nn.Parameter(torch.randn(64, dtype=torch.float32))
+    p_bf16_def = nn.Parameter(p_bf16_ref.detach().clone())
+    p_fp32_def = nn.Parameter(p_fp32_ref.detach().clone())
+
+    def _make_opt(pb, pf):
+        return adamw_bf16.AdamWBF16(
+            [
+                {
+                    "params": [pb, pf],
+                    "param_names": ["expert.w_bf16", "expert.w_fp32"],
+                    "lr": 1e-3,
+                    "betas": (0.9, 0.999),
+                    "eps": 1e-8,
+                    "weight_decay": 0.01,
+                }
+            ],
+            use_triton=False,
+        )
+
+    opt_ref = _make_opt(p_bf16_ref, p_fp32_ref)
+    opt_def = _make_opt(p_bf16_def, p_fp32_def)
+
+    g_bf16 = torch.randn(64, dtype=torch.bfloat16)
+    g_fp32 = torch.randn(64, dtype=torch.float32)
+    clip_scale = torch.tensor(0.5, dtype=torch.float32)
+
+    # Reference: eager in-place grad.div_(8.0) + deferred clip scale.
+    p_bf16_ref.grad = g_bf16.clone().div_(8.0)
+    p_fp32_ref.grad = g_fp32.clone().div_(8.0)
+    opt_ref.defer_grad_scale(clip_scale)
+    opt_ref.step()
+
+    # Deferred: zero in-place div, folded into optimizer launch scale.
+    p_bf16_def.grad = g_bf16.clone()
+    p_fp32_def.grad = g_fp32.clone()
+    opt_def.defer_grad_divisor([p_bf16_def, p_fp32_def], 8.0)
+    opt_def.defer_grad_scale(clip_scale)
+    opt_def.step()
+
+    assert torch.equal(p_bf16_def, p_bf16_ref)
+    assert torch.equal(p_fp32_def, p_fp32_ref)
+    assert not opt_def._grad_divisors
+
+    # zero_grad must discard any unused deferred divisor cleanly.
+    opt_def.defer_grad_divisor([p_bf16_def], 8.0)
+    assert len(opt_def._grad_divisors) == 1
+    opt_def.zero_grad()
+    assert not opt_def._grad_divisors
+
+
+def test_static_chunk_layout_refreshes_and_invalidates_matching_fresh_launch_tables() -> None:
+    torch.manual_seed(29)
+    hp1 = (0.9, 0.999, 1e-3 / 0.1, 0.0316, 1e-8, 0.999, 0.1, 0.001)
+    hp2 = (0.9, 0.999, 1e-3 / 0.19, 0.0447, 1e-8, 0.999, 0.1, 0.001)
+    params = [torch.randn(32 + i * 16, dtype=torch.bfloat16) for i in range(4)]
+    eas = [torch.zeros_like(p) for p in params]
+    easqs = [torch.zeros_like(p) for p in params]
+
+    def _make_updates(grads, hp, seed_base):
+        out = []
+        for i, (p, g, ea, easq) in enumerate(zip(params, grads, eas, easqs, strict=True)):
+            tensors = (p, g, ea, easq)
+            out.append(adamw_bf16._FusedUpdate(p, tensors, hp, seed_base + i, adamw_bf16._divisibility(tensors)))
+        return out
+
+    cache: dict[tuple, adamw_bf16._StaticChunkLayout] = {}
+    u1 = _make_updates([torch.randn_like(p) for p in params], hp1, 10)
+    idx1, hp_t1, progs1 = adamw_bf16._resolve_chunk_tables(u1, cache, ("k", 0), torch.device("cpu"))
+    ref_idx1, ref_hp1, ref_progs1 = adamw_bf16._launch_tables(u1)
+    assert progs1 == ref_progs1 and torch.equal(idx1, ref_idx1) and torch.equal(hp_t1, ref_hp1)
+    cached_obj = cache[("k", 0)]
+
+    # Step 2: fresh grad tensors + updated LR hparams -> refreshes cached layout in place, matching fresh build bit-for-bit!
+    u2 = _make_updates([torch.randn_like(p) for p in params], hp2, 20)
+    idx2, hp_t2, progs2 = adamw_bf16._resolve_chunk_tables(u2, cache, ("k", 0), torch.device("cpu"))
+    ref_idx2, ref_hp2, ref_progs2 = adamw_bf16._launch_tables(u2)
+    assert cache[("k", 0)] is cached_obj
+    assert progs2 == ref_progs2 and torch.equal(idx2, ref_idx2) and torch.equal(hp_t2, ref_hp2)
+
+    # Step 3: parameter list shrinks -> cleanly invalidates and rebuilds layout!
+    u3 = u2[:-1]
+    idx3, hp_t3, progs3 = adamw_bf16._resolve_chunk_tables(u3, cache, ("k", 0), torch.device("cpu"))
+    ref_idx3, ref_hp3, ref_progs3 = adamw_bf16._launch_tables(u3)
+    assert cache[("k", 0)] is not cached_obj
+    assert progs3 == ref_progs3 and torch.equal(idx3, ref_idx3) and torch.equal(hp_t3, ref_hp3)

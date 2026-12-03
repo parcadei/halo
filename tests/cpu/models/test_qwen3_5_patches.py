@@ -16,10 +16,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from peft import LoraConfig
+from transformers import TrainerCallback
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.models.qwen3 import configuration_qwen3 as qwen3_cfg
 from transformers.models.qwen3 import modeling_qwen3 as qwen3_modeling
 
+import halo.trainers.parallelism.grad_clipping as gc_mod
+import halo.trainers.parallelism.grad_sync as gs_mod
+from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPSharedExpertsMoELayerBase
 from halo.kernels.partial_rope import (
     _supports_triton_gated_attn,
     _supports_triton_partial_rope,
@@ -51,7 +55,9 @@ from halo.models.families.qwen3_5 import (
     rebind_qwen3_5_and_qwen3_norms,
     warm_qwen3_5_kernels,
 )
+from halo.models.gradient_checkpointing import RecomputeScope, _stack
 from halo.models.moe.router_logits import honors_router_logits_flag
+from halo.optimizers.adamw_bf16 import AdamWBF16
 from tests.common.repo import probe_findings
 
 _INTERPRET_MARKER = "QWEN35_KERNELS_MISMATCHES:"
@@ -1389,6 +1395,165 @@ def test_is_plain_uniform_causal_batch_and_split_sandwich_shared_expert_parity()
     torch.testing.assert_close(uw_s.grad, uw_r.grad, atol=1e-3, rtol=1e-3)
     torch.testing.assert_close(dw_s.grad, dw_r.grad, atol=1e-3, rtol=1e-3)
     torch.testing.assert_close(sg_s.grad, sg_r.grad, atol=1e-3, rtol=1e-3)
+
+
+def test_patch_grad_norm_and_expert_divide_hooks_and_guards(monkeypatch: pytest.MonkeyPatch):
+    # Ensure hooks are installed idempotently.
+    qwen3_5._patch_grad_norm_and_expert_divide()
+    assert getattr(gc_mod.local_grad_norm_sq, qwen3_5._FUSED_GRAD_NORM_ATTR, False)
+    assert getattr(gs_mod.GradientSyncMixin._run_deferred_grad_sweep, qwen3_5._DEFER_EXPERT_DIV_ATTR, False)
+
+    torch.manual_seed(101)
+    p_exp = nn.Parameter(torch.randn(32, dtype=torch.float32))
+    p_dense = nn.Parameter(torch.randn(32, dtype=torch.float32))
+    p_exp.grad = torch.randn(32, dtype=torch.float32)
+    p_dense.grad = torch.randn(32, dtype=torch.float32)
+
+    class _DummyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = types.SimpleNamespace(model_type="qwen3_5_moe")
+            self.p_exp = p_exp
+            self.p_dense = p_dense
+
+    model = _DummyModel()
+    opt = AdamWBF16(
+        [{"params": [p_exp, p_dense], "param_names": ["e", "d"], "lr": 1e-3, "betas": (0.9, 0.999), "eps": 1e-8}],
+        use_triton=False,
+    )
+    ep_cfg = types.SimpleNamespace(
+        runs_post_backward_sweep=True,
+        sweep_reduces_across_replicas=False,
+        stage_world_size=8,
+        expert_tp_size=1,
+        expert_lora=None,
+        dispatch_ep_group=None,
+    )
+
+    class _DummyTrainer(gc_mod.GradientClippingMixin, gs_mod.GradientSyncMixin):
+        def __init__(self):
+            self.model = model
+            self.optimizer = opt
+            self._ep_config = ep_cfg
+            self._device_mesh = None
+            self._fsdp_wrapped = False
+            self._pp_chain_group = None
+            self._pp_stage_group = None
+            self.state = types.SimpleNamespace(global_step=1)
+            self.callback_handler = types.SimpleNamespace(callbacks=[])
+            self._qwen3_5_defer_expert_divide_active = True
+
+        def _top_level_model(self):
+            return self.model
+
+        def _get_sharded_expert_param_ids(self):
+            return {id(p_exp)}
+
+        def _tp_sharded_plain_param_ids(self):
+            return set()
+
+        def _classify_deferred_params(self, _cfg):
+            return [p_exp], [], []
+
+    trainer = _DummyTrainer()
+    # Eligible single-group EP=8 defers divisor to AdamWBF16 and scales only expert norm^2 by (1/8)^2!
+    assert qwen3_5._qwen3_5_deferrable_expert_optimizer(trainer, ep_cfg, [p_exp], 8) is opt
+    # Non-power-of-two divisor (6) or external pre-optimizer callback must refuse cleanly!
+    assert qwen3_5._qwen3_5_deferrable_expert_optimizer(trainer, ep_cfg, [p_exp], 6) is None
+
+    class _ExtCb(TrainerCallback):
+        def on_pre_optimizer_step(self, args, state, control, **kwargs):
+            return control
+
+    trainer.callback_handler.callbacks = [_ExtCb()]
+    assert qwen3_5._qwen3_5_deferrable_expert_optimizer(trainer, ep_cfg, [p_exp], 8) is None
+    trainer.callback_handler.callbacks = []
+
+    monkeypatch.setattr(gc_mod, "current_device", lambda: torch.device("cpu"))
+    raw_exp_grad = p_exp.grad.clone()
+    trainer._run_deferred_grad_sweep()
+    # Expert grad was NOT modified in place; divisor=8 was deferred to optimizer!
+    assert torch.equal(p_exp.grad, raw_exp_grad)
+    assert opt._grad_divisors == {id(p_exp): 8.0}
+
+    # Global norm with deferred expert divisor MUST match eager (grad / 8) global norm!
+    got_norm = trainer._compute_global_grad_norm([p_exp, p_dense])
+    expected_norm = torch.sqrt((raw_exp_grad / 8.0).pow(2).sum() + p_dense.grad.pow(2).sum())
+    torch.testing.assert_close(got_norm, expected_norm, atol=1e-5, rtol=1e-5)
+
+
+def test_run_qwen3_5_ep_moe_overlap_uses_split_sandwich_only_outside_recompute_scope(monkeypatch: pytest.MonkeyPatch):
+    calls: list[str] = []
+
+    class _MockEPMoE(EPSharedExpertsMoELayerBase):
+        _shared_expert_attr = "shared_expert"
+
+        def __init__(self):
+            nn.Module.__init__(self)
+            self.ep_size = 8
+            self.experts_per_rank = 4
+            self.expert_tp_size = 1
+            self._use_grouped_mm = True
+            self._lowp = None
+            self._expert_lora_attrs = frozenset()
+            self._fused_glu_mul = qwen3_5.GluCombine.silu()
+            self.gate_up_proj = nn.Parameter(torch.zeros((4, 32, 32), dtype=torch.bfloat16))
+            self.down_proj = nn.Parameter(torch.zeros((4, 16, 32), dtype=torch.bfloat16))
+            self.shared_expert = nn.Module()
+            self.shared_expert.gate_proj = nn.Linear(32, 16, bias=False, dtype=torch.bfloat16)
+            self.shared_expert.up_proj = nn.Linear(32, 16, bias=False, dtype=torch.bfloat16)
+            self.shared_expert.down_proj = nn.Linear(16, 32, bias=False, dtype=torch.bfloat16)
+            self.shared_expert.act_fn = nn.SiLU()
+            self.shared_expert_gate = nn.Linear(32, 1, bias=False, dtype=torch.bfloat16)
+            self.dispatcher = types.SimpleNamespace(_noop=False, _ensure_buffer=lambda n, k: calls.append("ensure"))
+            self._capture_routing = False
+
+        def _route_hidden_states(self, flat):
+            return torch.zeros((flat.shape[0], 2), dtype=torch.long), torch.full((flat.shape[0], 2), 0.5)
+
+        def _warm_expert_kernels(self, *_a):
+            calls.append("warm")
+
+        def _record_expert_load(self, *_a):
+            calls.append("load")
+
+        def _rank_uniform_dispatch_input(self, flat, _w):
+            return flat
+
+        def _shared_expert_output(self, h):
+            return torch.zeros_like(h)
+
+    moe = _MockEPMoE()
+    x = _as_fake_cuda(torch.zeros((1, 64, 32), dtype=torch.bfloat16))
+    monkeypatch.setattr(qwen3_5, "_SHARED_OVERLAP_ENABLED", False)
+    monkeypatch.setattr(qwen3_5, "supports_qwen3_5_sonic_moe", lambda m, f: True)
+    monkeypatch.setattr(
+        qwen3_5,
+        "qwen3_5_split_sandwich_moe_forward",
+        lambda flat_in, *_a, **_kw: calls.append("split_sandwich") or torch.zeros_like(flat_in),
+    )
+    monkeypatch.setattr(
+        qwen3_5,
+        "_run_qwen3_5_routed_dispatch_compute_combine",
+        lambda m, flat, *_a, **_kw: calls.append("fallback_routed") or torch.zeros_like(flat),
+    )
+
+    # Outside RecomputeScope (Tier-0 / Tier-1): activates 4/4 Split-Sandwich!
+    out1 = qwen3_5._run_qwen3_5_ep_moe_overlap(moe, x)
+    assert out1.shape == (1, 64, 32)
+    assert calls == ["warm", "load", "ensure", "split_sandwich"]
+
+    # Inside RecomputeScope (Tier-F / Tier-2): MUST bypass Split-Sandwich cleanly so RecomputeScope replay works!
+    calls.clear()
+    monkeypatch.setenv("HALO_EP_SHARED_DUAL_STREAM", "0")
+    scope_stack = _stack()
+    scope_stack.append(RecomputeScope())
+    try:
+        out2 = qwen3_5._run_qwen3_5_ep_moe_overlap(moe, x)
+    finally:
+        scope_stack.pop()
+    assert out2.shape == (1, 64, 32)
+    assert calls == ["fallback_routed"]
 
 
 if __name__ == "__main__":

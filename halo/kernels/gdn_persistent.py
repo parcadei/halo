@@ -901,7 +901,7 @@ if triton is not None:
         m_k0 = o_k0 < K
         o_k1 = 64 + o_k0
         m_k1 = o_k1 < K
-        o_half = tl.arange(0, 32).to(tl.int64)
+        o_half = tl.arange(0, 32)
 
         b_ht0 = tl.zeros([BV, 64], dtype=tl.float32)
         if K > 64:
@@ -940,58 +940,56 @@ if triton is not None:
                         mask=m_k1[:, None] & m_v[None, :],
                     )
 
-            t_lo = c_idx * BT + o_half
-            t_hi = c_idx * BT + 32 + o_half
-            m_lo = t_lo < doc_len
-            m_hi = t_hi < doc_len
+            last_idx = tl.minimum((c_idx + 1) * BT, doc_len) - 1
+            b_g_last = tl.load(g_base + last_idx * HV).to(tl.float32)
 
-            h0_t = tl.trans(b_ht0).to(w_ptr.dtype.element_ty)
+            # Serialize lo-half and hi-half live ranges so wh/u/v FP32 tiles never coexist across halves (0 SM90 spills).
+            t_lo = c_idx * BT + o_half.to(tl.int64)
+            m_lo = t_lo < doc_len
             w_lo0 = tl.load(
                 w_base + t_lo[:, None] * (HV * K) + o_k0[None, :], mask=m_lo[:, None] & m_k0[None, :], other=0.0
             )
-            wh_lo = tl.dot(w_lo0, h0_t)
-            w_hi0 = tl.load(
-                w_base + t_hi[:, None] * (HV * K) + o_k0[None, :], mask=m_hi[:, None] & m_k0[None, :], other=0.0
-            )
-            wh_hi = tl.dot(w_hi0, h0_t)
+            wh_lo = tl.dot(w_lo0, tl.trans(b_ht0).to(w_ptr.dtype.element_ty))
             if K > 64:
-                h1_t = tl.trans(b_ht1).to(w_ptr.dtype.element_ty)
                 w_lo1 = tl.load(
                     w_base + t_lo[:, None] * (HV * K) + o_k1[None, :], mask=m_lo[:, None] & m_k1[None, :], other=0.0
                 )
-                wh_lo = tl.dot(w_lo1, h1_t, wh_lo)
-                w_hi1 = tl.load(
-                    w_base + t_hi[:, None] * (HV * K) + o_k1[None, :], mask=m_hi[:, None] & m_k1[None, :], other=0.0
-                )
-                wh_hi = tl.dot(w_hi1, h1_t, wh_hi)
-
+                wh_lo = tl.dot(w_lo1, tl.trans(b_ht1).to(w_ptr.dtype.element_ty), wh_lo)
             u_lo = tl.load(
                 u_base + t_lo[:, None] * (HV * V) + o_v[None, :], mask=m_lo[:, None] & m_v[None, :], other=0.0
             ).to(tl.float32)
-            u_hi = tl.load(
-                u_base + t_hi[:, None] * (HV * V) + o_v[None, :], mask=m_hi[:, None] & m_v[None, :], other=0.0
-            ).to(tl.float32)
             v_lo = u_lo - wh_lo
-            v_hi = u_hi - wh_hi
-
             if do_write:
                 tl.store(
                     vn_base + t_lo[:, None] * (HV * V) + o_v[None, :],
                     v_lo.to(v_new_ptr.dtype.element_ty),
                     mask=m_lo[:, None] & m_v[None, :],
                 )
+            b_g_lo = tl.load(g_base + t_lo * HV, mask=m_lo, other=0.0).to(tl.float32)
+            v_lo_s = (v_lo * tl.where(m_lo, tl.exp2(b_g_last - b_g_lo), 0.0)[:, None]).to(k_ptr.dtype.element_ty)
+
+            t_hi = c_idx * BT + 32 + o_half.to(tl.int64)
+            m_hi = t_hi < doc_len
+            w_hi0 = tl.load(
+                w_base + t_hi[:, None] * (HV * K) + o_k0[None, :], mask=m_hi[:, None] & m_k0[None, :], other=0.0
+            )
+            wh_hi = tl.dot(w_hi0, tl.trans(b_ht0).to(w_ptr.dtype.element_ty))
+            if K > 64:
+                w_hi1 = tl.load(
+                    w_base + t_hi[:, None] * (HV * K) + o_k1[None, :], mask=m_hi[:, None] & m_k1[None, :], other=0.0
+                )
+                wh_hi = tl.dot(w_hi1, tl.trans(b_ht1).to(w_ptr.dtype.element_ty), wh_hi)
+            u_hi = tl.load(
+                u_base + t_hi[:, None] * (HV * V) + o_v[None, :], mask=m_hi[:, None] & m_v[None, :], other=0.0
+            ).to(tl.float32)
+            v_hi = u_hi - wh_hi
+            if do_write:
                 tl.store(
                     vn_base + t_hi[:, None] * (HV * V) + o_v[None, :],
                     v_hi.to(v_new_ptr.dtype.element_ty),
                     mask=m_hi[:, None] & m_v[None, :],
                 )
-
-            last_idx = tl.minimum((c_idx + 1) * BT, doc_len) - 1
-            b_g_last = tl.load(g_base + last_idx * HV).to(tl.float32)
-            b_g_lo = tl.load(g_base + t_lo * HV, mask=m_lo, other=0.0).to(tl.float32)
             b_g_hi = tl.load(g_base + t_hi * HV, mask=m_hi, other=0.0).to(tl.float32)
-
-            v_lo_s = (v_lo * tl.where(m_lo, tl.exp2(b_g_last - b_g_lo), 0.0)[:, None]).to(k_ptr.dtype.element_ty)
             v_hi_s = (v_hi * tl.where(m_hi, tl.exp2(b_g_last - b_g_hi), 0.0)[:, None]).to(k_ptr.dtype.element_ty)
 
             decay = tl.exp2(b_g_last)
@@ -999,20 +997,20 @@ if triton is not None:
             k_lo0 = tl.load(
                 k_base + t_lo[:, None] * (H * K) + o_k0[None, :], mask=m_lo[:, None] & m_k0[None, :], other=0.0
             )
+            b_ht0 = tl.dot(tl.trans(v_lo_s), k_lo0, b_ht0)
             k_hi0 = tl.load(
                 k_base + t_hi[:, None] * (H * K) + o_k0[None, :], mask=m_hi[:, None] & m_k0[None, :], other=0.0
             )
-            b_ht0 = tl.dot(tl.trans(v_lo_s), k_lo0, b_ht0)
             b_ht0 = tl.dot(tl.trans(v_hi_s), k_hi0, b_ht0)
             if K > 64:
                 b_ht1 *= decay
                 k_lo1 = tl.load(
                     k_base + t_lo[:, None] * (H * K) + o_k1[None, :], mask=m_lo[:, None] & m_k1[None, :], other=0.0
                 )
+                b_ht1 = tl.dot(tl.trans(v_lo_s), k_lo1, b_ht1)
                 k_hi1 = tl.load(
                     k_base + t_hi[:, None] * (H * K) + o_k1[None, :], mask=m_hi[:, None] & m_k1[None, :], other=0.0
                 )
-                b_ht1 = tl.dot(tl.trans(v_lo_s), k_lo1, b_ht1)
                 b_ht1 = tl.dot(tl.trans(v_hi_s), k_hi1, b_ht1)
 
         if STORE_FINAL_B:
