@@ -1678,6 +1678,47 @@ def _run_layer_mlp(layer: nn.Module, mlp_in: torch.Tensor) -> torch.Tensor:
     return _exec_mlp(mlp_in)
 
 
+_MASK_ALL_ONES_ATTR = "_inkling2_mask_all_ones"
+
+
+def _attention_mask_is_unpadded(attention_mask: object) -> bool:
+    """True when ``attention_mask`` imposes zero padding (``None``, dict of ``None``s, or an all-nonzero tensor,
+    cached once per batch tensor so steady-state replays incur zero host syncs)."""
+    if attention_mask is None:
+        return True
+    if isinstance(attention_mask, dict):
+        return all(v is None for v in attention_mask.values())
+    if isinstance(attention_mask, torch.Tensor):
+        cached = getattr(attention_mask, _MASK_ALL_ONES_ATTR, None)
+        if isinstance(cached, bool):
+            return cached
+        all_ones = bool((attention_mask != 0).all().item())
+        with contextlib.suppress(AttributeError, RuntimeError):
+            setattr(attention_mask, _MASK_ALL_ONES_ATTR, all_ones)
+        return all_ones
+    return False
+
+
+def _monolithic_call_skip_reason(attention_mask: object, kwargs: dict) -> str | None:
+    """Return ``None`` if this backbone call's top-level kwargs are eligible for monolithic CUDA Graph execution,
+    otherwise a concise diagnostic string."""
+    if not monolithic_cuda_graphs_enabled():
+        return "disabled via HALO_MONOLITHIC_CUDA_GRAPHS=0 or HALO_STATIC_CUDA_GRAPHS=0"
+    if not _attention_mask_is_unpadded(attention_mask):
+        return f"padded attention_mask ({type(attention_mask).__name__})"
+    if kwargs.get("seq_idx") is not None:
+        return "seq_idx!=None"
+    if kwargs.get("output_hidden_states", False):
+        return "output_hidden_states=True"
+    if kwargs.get("output_attentions", False):
+        return "output_attentions=True"
+    if kwargs.get("output_router_logits", False):
+        return "output_router_logits=True"
+    if kwargs.get("return_dict", True) is False:
+        return "return_dict=False"
+    return None
+
+
 def _replace_call_arg(
     args: tuple,
     kwargs: dict,
@@ -1719,18 +1760,12 @@ def _text_model_tape_sac_forward(upstream):
         position_ids = (
             args[pos_ids_idx] if (pos_ids_idx >= 0 and len(args) > pos_ids_idx) else kwargs.get("position_ids")
         )
-        can_try_mono = (
-            monolithic_cuda_graphs_enabled()
-            and attention_mask is None
-            and kwargs.get("seq_idx") is None
-            and not kwargs.get("output_hidden_states", False)
-            and not kwargs.get("output_attentions", False)
-            and not kwargs.get("output_router_logits", False)
-            and kwargs.get("return_dict", True) is not False
-        )
+        mono_skip_reason = _monolithic_call_skip_reason(attention_mask, kwargs)
         fb_args, fb_kwargs = args, kwargs
-        if can_try_mono:
-            mono_runner = get_or_create_inkling2_monolithic_runner(self)
+        mono_runner = get_or_create_inkling2_monolithic_runner(self)
+        if mono_skip_reason is not None:
+            mono_runner._log_skip_once(mono_skip_reason)
+        else:
             mono_eligible_env = (
                 not mono_runner._disabled
                 and not mono_runner._failed
@@ -2553,49 +2588,61 @@ def _build_inkling2_backbone_schedule(
     return tuple(ops), save_pre_loop_at_start, pre_k, k_bs
 
 
-def _is_monolithic_sonic_moe_eligible(mlp: nn.Module, x_dtype: torch.dtype, device: torch.device) -> bool:
-    """Verify ``mlp`` runs strictly through single-GPU static-shape SonicMoE with warmed kernels and materialized
-    router load counters (no dynamic ``.nonzero()`` / ``torch.where()`` host syncs during CUDA Graph capture)."""
-    if not (
-        inkling2_sonic_moe_enabled()
-        and supports_inkling2_sonic_moe()
-        and x_dtype in SONIC_MOE_DTYPES
-        and hasattr(mlp, "dispatcher")
-        and getattr(mlp, "ep_size", 0) == 1
-        and getattr(mlp, "_use_grouped_mm", False)
-        and getattr(mlp, "_lowp", None) is None
-        and not getattr(mlp, "_expert_lora_attrs", None)
-        and getattr(mlp, "expert_tp_size", 0) == 1
-        and not getattr(mlp, "_capture_routing", False)
-        and not getattr(mlp, "fp32_experts", False)
-        and getattr(mlp, "gate_up_proj_bias", None) is None
-        and getattr(mlp, "down_proj_bias", None) is None
-        and not (torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") != x_dtype)
-        and not _has_hooks(mlp)
-        and "forward" not in mlp.__dict__
-        and bool(getattr(mlp, "_expert_kernels_warmed", False))
-    ):
-        return False
+def _monolithic_sonic_moe_ineligibility_reason(
+    mlp: nn.Module, x_dtype: torch.dtype, device: torch.device
+) -> str | None:
+    """Return ``None`` iff ``mlp`` runs strictly through single-GPU static-shape SonicMoE with warmed kernels and
+    materialized router load counters, otherwise a concise diagnostic reason."""
+    if not inkling2_sonic_moe_enabled():
+        return "HALO_INKLING2_SONIC_MOE=0"
+    if not supports_inkling2_sonic_moe():
+        return "supports_inkling2_sonic_moe=False"
+    if x_dtype not in SONIC_MOE_DTYPES:
+        return f"unsupported SonicMoE dtype {x_dtype}"
+    if not hasattr(mlp, "dispatcher"):
+        return f"non-EP mlp ({type(mlp).__name__})"
+    if getattr(mlp, "ep_size", 0) != 1:
+        return f"ep_size={getattr(mlp, 'ep_size', 0)} != 1"
+    if not getattr(mlp, "_use_grouped_mm", False):
+        return "_use_grouped_mm=False"
+    if getattr(mlp, "_lowp", None) is not None:
+        return f"_lowp={getattr(mlp, '_lowp', None)!r}"
+    if getattr(mlp, "_expert_lora_attrs", None):
+        return "expert LoRA active"
+    if getattr(mlp, "expert_tp_size", 0) != 1:
+        return f"expert_tp_size={getattr(mlp, 'expert_tp_size', 0)} != 1"
+    if getattr(mlp, "_capture_routing", False):
+        return "_capture_routing=True"
+    if getattr(mlp, "fp32_experts", False):
+        return "fp32_experts=True"
+    if getattr(mlp, "gate_up_proj_bias", None) is not None or getattr(mlp, "down_proj_bias", None) is not None:
+        return "expert bias present"
+    if torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") != x_dtype:
+        return f"autocast dtype {torch.get_autocast_dtype('cuda')} != {x_dtype}"
+    if _has_hooks(mlp) or "forward" in mlp.__dict__:
+        return "mlp hook or forward override"
+    if not bool(getattr(mlp, "_expert_kernels_warmed", False)):
+        return "_expert_kernels_warmed=False"
     if getattr(mlp, "balancing_biases", None) is not None and not isinstance(
         getattr(mlp, "expert_load_counter", None), torch.Tensor
     ):
-        return False
+        return "expert_load_counter not materialized"
     shared_attr = getattr(mlp, "_shared_expert_attr", None)
     if shared_attr and getattr(mlp, shared_attr, None) is not None:
-        return False
+        return f"shared expert {shared_attr} present"
     gate = getattr(mlp, "gate", None)
     act_fn = getattr(mlp, "act_fn", None)
     if gate is None or act_fn is None or _has_hooks(gate) or _has_hooks(act_fn):
-        return False
+        return "mlp gate/act_fn missing or hooked"
     gate_softcap = getattr(getattr(act_fn, "gate_softcap", None), "softcap", None)
     up_softcap = getattr(getattr(act_fn, "up_softcap", None), "softcap", None)
     if gate_softcap is None or up_softcap is None or gate_softcap <= 0 or up_softcap <= 0:
-        return False
+        return "missing positive SwiGLU softcap"
     if bool(getattr(mlp, "has_frozen_banks", False)):
-        return True
+        return None
     w1_param = getattr(mlp, "gate_up_proj", None)
     w2_param = getattr(mlp, "down_proj", None)
-    return bool(
+    if not (
         isinstance(w1_param, torch.Tensor)
         and isinstance(w2_param, torch.Tensor)
         and w1_param.is_cuda
@@ -2606,25 +2653,31 @@ def _is_monolithic_sonic_moe_eligible(mlp: nn.Module, x_dtype: torch.dtype, devi
         and w2_param.dtype in _FAST_LORA_DTYPES
         and not hasattr(w1_param, "to_local")
         and not hasattr(w2_param, "to_local")
-    )
+    ):
+        return "expert weights non-CUDA/unsupported dtype/DTensor"
+    return None
 
 
-def _can_run_monolithic_backbone(
+def _is_monolithic_sonic_moe_eligible(mlp: nn.Module, x_dtype: torch.dtype, device: torch.device) -> bool:
+    return _monolithic_sonic_moe_ineligibility_reason(mlp, x_dtype, device) is None
+
+
+def _check_monolithic_backbone_with_reason(
     backbone: nn.Module,
     x_dtype: torch.dtype,
     device: torch.device,
     *,
     allow_cpu_for_test: bool = False,
-) -> tuple[tuple[_BackboneStepOp, ...], bool, int, int] | None:
-    """Validate full-backbone monolithic / full-seam-chained capture eligibility, returning the unrolled schedule or
-    ``None`` to fall back cleanly to piecewise or eager execution."""
+) -> tuple[tuple[tuple[_BackboneStepOp, ...], bool, int, int] | None, str]:
+    """Validate full-backbone monolithic / full-seam-chained capture eligibility, returning ``(schedule, '')`` or
+    ``(None, exact_reason)`` for clear rank-0 diagnostics."""
     sched = _build_inkling2_backbone_schedule(backbone)
     if sched is None:
-        return None
+        return None, f"unsupported backbone schedule ({type(backbone).__name__})"
     ops, save_pre_loop_at_start, num_pre_loop_blocks, final_k_blocks = sched
     is_cuda = device.type == "cuda"
     if not is_cuda and not allow_cpu_for_test:
-        return None
+        return None, f"non-CUDA device ({device})"
     if is_cuda and not (
         supports_inkling2_relative_attn()
         and supports_inkling2_short_conv()
@@ -2633,22 +2686,22 @@ def _can_run_monolithic_backbone(
         and x_dtype in FUSED_RESIDUAL_DTYPES
         and x_dtype in FUSED_NORM_GATE_DTYPES
     ):
-        return None
+        return None, f"fused Inkling2 kernels unavailable for {x_dtype}"
 
     final_input = getattr(backbone, "final_input", None)
     final_norm = getattr(backbone, "norm", None)
     if final_input is None or final_norm is None or _has_hooks(final_input) or _has_hooks(final_norm):
-        return None
+        return None, "final_input or norm missing/hooked"
     if is_cuda and not (
         _is_fusable_residual(final_input, device, num_queries=1) and _is_fusable_rms_norm(final_norm, device)
     ):
-        return None
+        return None, "final_input or norm not fusable on CUDA"
 
     needs_messages = any(op.has_messages for op in ops)
     if needs_messages:
         msg_in = getattr(backbone, "message_input", None)
         if msg_in is None or _has_hooks(msg_in):
-            return None
+            return None, "message_input missing/hooked"
         if is_cuda:
             msg_norm = getattr(msg_in, "norm", None)
             msg_q = getattr(msg_in, "query", None)
@@ -2663,7 +2716,7 @@ def _can_run_monolithic_backbone(
                 and hasattr(msg_norm, "eps")
                 and not _has_hooks(msg_norm)
             ):
-                return None
+                return None, "message_input not fusable on CUDA"
 
     checked_layers: set[int] = set()
     for op in ops:
@@ -2683,7 +2736,7 @@ def _can_run_monolithic_backbone(
                 or (attn.training and attn.attention_dropout)
                 or rpb.proj.shape != (REL_BIAS_DIM, rpb.rel_extent)
             ):
-                return None
+                return None, f"call[{op.call_idx}] attention/conv hooked or unsupported rpb shape"
             for sub in (
                 attn.q_proj,
                 attn.k_proj,
@@ -2694,30 +2747,35 @@ def _can_run_monolithic_backbone(
                 attn.o_proj.gate_proj,
             ):
                 if _has_hooks(sub) or "forward" in sub.__dict__:
-                    return None
+                    return None, f"call[{op.call_idx}] attention submodule hooked or forward overridden"
             if is_cuda:
+                if attn.config._attn_implementation != INKLING2_RELATIVE_FLEX:
+                    return None, f"call[{op.call_idx}] attn_impl={attn.config._attn_implementation!r}"
                 if (
-                    attn.config._attn_implementation != INKLING2_RELATIVE_FLEX
-                    or not rpb.proj.is_cuda
+                    not rpb.proj.is_cuda
                     or rpb.proj.device != device
                     or rpb.proj.dtype not in FUSED_REL_ATTN_DTYPES
                     or hasattr(rpb.proj, "to_local")
-                    or not _is_fusable_residual(layer.attention_input, device, num_queries=3 if is_full else 1)
-                    or not _is_fusable_residual(layer.mlp_input, device, num_queries=1)
-                    or not _is_fusable_rms_norm(layer.post_attention_layernorm, device)
                 ):
-                    return None
+                    return None, f"call[{op.call_idx}] rpb.proj ineligible ({rpb.proj.device}, {rpb.proj.dtype})"
+                if not _is_fusable_residual(layer.attention_input, device, num_queries=3 if is_full else 1):
+                    return None, f"call[{op.call_idx}] attention_input not fusable"
+                if not _is_fusable_residual(layer.mlp_input, device, num_queries=1):
+                    return None, f"call[{op.call_idx}] mlp_input not fusable"
+                if not _is_fusable_rms_norm(layer.post_attention_layernorm, device):
+                    return None, f"call[{op.call_idx}] post_attention_layernorm not fusable"
                 if is_full:
                     if not (
                         _is_fusable_rms_norm(layer.q_input_layernorm, device)
                         and _is_fusable_rms_norm(layer.k_input_layernorm, device)
                         and _is_fusable_rms_norm(layer.v_input_layernorm, device)
                     ):
-                        return None
+                        return None, f"call[{op.call_idx}] q/k/v_input_layernorm not fusable"
                 elif not _is_fusable_rms_norm(layer.input_layernorm, device):
-                    return None
-                if not _is_monolithic_sonic_moe_eligible(layer.mlp, x_dtype, device):
-                    return None
+                    return None, f"call[{op.call_idx}] input_layernorm not fusable"
+                mlp_reason = _monolithic_sonic_moe_ineligibility_reason(layer.mlp, x_dtype, device)
+                if mlp_reason is not None:
+                    return None, f"call[{op.call_idx}] mlp ineligible: {mlp_reason}"
         if (
             op.has_messages
             and is_cuda
@@ -2728,9 +2786,20 @@ def _can_run_monolithic_backbone(
                 and _is_fusable_message_gate(layer.mlp_message_gate, device)
             )
         ):
-            return None
+            return None, f"call[{op.call_idx}] message_gate not fusable"
 
-    return ops, save_pre_loop_at_start, num_pre_loop_blocks, final_k_blocks
+    return (ops, save_pre_loop_at_start, num_pre_loop_blocks, final_k_blocks), ""
+
+
+def _can_run_monolithic_backbone(
+    backbone: nn.Module,
+    x_dtype: torch.dtype,
+    device: torch.device,
+    *,
+    allow_cpu_for_test: bool = False,
+) -> tuple[tuple[_BackboneStepOp, ...], bool, int, int] | None:
+    sched, _ = _check_monolithic_backbone_with_reason(backbone, x_dtype, device, allow_cpu_for_test=allow_cpu_for_test)
+    return sched
 
 
 def _plan_inkling2_monolithic_meta(
@@ -2740,11 +2809,14 @@ def _plan_inkling2_monolithic_meta(
     device: torch.device,
     *,
     allow_cpu_for_test: bool = False,
-) -> tuple[int, int, int] | None:
-    """Return ``(num_calls, max_compressible_sliding_calls, num_full_attn_seams)`` for VRAM headroom solving."""
-    sched = _can_run_monolithic_backbone(backbone, x_dtype, device, allow_cpu_for_test=allow_cpu_for_test)
+) -> tuple[int, int, int] | tuple[None, str]:
+    """Return ``(num_calls, max_compressible_sliding_calls, num_full_attn_seams)`` for VRAM headroom solving, or
+    ``(None, exact_reason)`` when ineligible."""
+    sched, reason = _check_monolithic_backbone_with_reason(
+        backbone, x_dtype, device, allow_cpu_for_test=allow_cpu_for_test
+    )
     if sched is None:
-        return None
+        return None, reason
     ops, _, _, _ = sched
     n_seams = sum(1 for op in ops if op.is_full and seq_len > op.rel_extent)
     max_compressible = sum(1 for op in ops if not op.is_full)

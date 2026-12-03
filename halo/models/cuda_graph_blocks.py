@@ -49,7 +49,7 @@ _EST_POOL_PER_X_BYTES_MULT = 50
 # and 54.91 GiB at 8k (~32.5x sum(x_bytes)). Monolithic / segment capture eliminates the 96 piecewise d_block_states
 # boundary buffers, so ~36x x_bytes per uncompressed call plus ~8x x_bytes per compressed (in-graph checkpointed) call
 # plus ~10x x_bytes per full-attention seam bounds total pool usage conservatively with >=20 GiB safety reserve.
-_MONO_UNCOMPRESSED_CALL_MULT = 36
+_MONO_UNCOMPRESSED_CALL_MULT = 38
 _MONO_COMPRESSED_CALL_MULT = 8
 _MONO_SEAM_MULT = 10
 _MONO_BASE_SCRATCH_MULT = 48
@@ -1557,6 +1557,11 @@ class Inkling2MonolithicBackboneRunner:
 
         self._in_flight_replay: bool = False
         self._replay_gen: int = 0
+        self._replay_count: int = 0
+
+    @property
+    def replay_count(self) -> int:
+        return self._replay_count
 
     @property
     def is_captured(self) -> bool:
@@ -1605,6 +1610,7 @@ class Inkling2MonolithicBackboneRunner:
             )
         self._captured = False
         self._in_flight_replay = False
+        self._replay_count = 0
         self._captured_sig = None
         self._captured_pool_bytes = 0
         self._captured_extra_bytes = 0
@@ -1627,6 +1633,12 @@ class Inkling2MonolithicBackboneRunner:
             gen = self._replay_gen
             self._in_flight_replay = True
             weakref.finalize(output.grad_fn, self._clear_in_flight, gen)
+
+            def _on_backward_start(_grad, _gen: int = gen):
+                torch.autograd.Variable._execution_engine.queue_callback(lambda: self._clear_in_flight(_gen))
+                return None
+
+            output.register_hook(_on_backward_start)
 
     def _available_vram_bytes(self, device: torch.device) -> int | None:
         if device.type != "cuda":
@@ -1671,7 +1683,7 @@ class Inkling2MonolithicBackboneRunner:
         backbone: nn.Module,
         sig: MonolithicBackboneSignature,
         *,
-        plan_meta_fn: Callable[[nn.Module, int], tuple[int, int, int] | None],
+        plan_meta_fn: Callable[[nn.Module, int], tuple[int, int, int] | tuple[None, str] | None],
         build_plan_fn: Callable[
             [nn.Module, MonolithicBackboneSignature, torch.Tensor, int], MonolithicBuildPlan | None
         ],
@@ -1680,7 +1692,10 @@ class Inkling2MonolithicBackboneRunner:
         if meta is None:
             self._log_skip_once("backbone schedule ineligible for monolithic capture")
             return False
-        num_calls, max_compressible, n_seams = meta
+        if len(meta) == 2 and meta[0] is None:
+            self._log_skip_once(str(meta[1]))
+            return False
+        num_calls, max_compressible, n_seams = meta  # type: ignore[misc]
         x_bytes = sig.batch_size * sig.seq_len * sig.hidden_size * sig.x_dtype.itemsize
         avail = self._available_vram_bytes(sig.device)
         if avail is None:
@@ -1738,6 +1753,9 @@ class Inkling2MonolithicBackboneRunner:
         except Exception as exc:
             self._failed = True
             self.invalidate()
+            if device.type == "cuda" and torch.cuda.is_available():
+                with contextlib.suppress(Exception):
+                    torch.cuda.empty_cache()
             if is_global_main_process():
                 logger.warning(f"Inkling2MonolithicBackboneRunner capture failed ({exc!r}); falling back.")
             return False
@@ -1791,6 +1809,7 @@ class Inkling2MonolithicBackboneRunner:
             )
 
         assert isinstance(out, torch.Tensor)
+        self._replay_count += 1
         self._track_step_output(out)
         return out
 

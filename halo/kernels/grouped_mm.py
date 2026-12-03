@@ -168,6 +168,19 @@ _SM90_QUACK_CANDIDATES: tuple[_QuackTileConfig, ...] = (
 )
 _SM90_QUACK_BY_NAME: dict[str, _QuackTileConfig] = {cfg.name: cfg for cfg in _SM90_QUACK_CANDIDATES}
 _SM90_QUACK_TMA_GATHER_CFG = _QuackTileConfig("128x192_pp_tmag", 128, 192, 2, 1, True, use_tma_gather=True)
+# High-upside SM90 2-WG ping-pong tile/cluster presets probed once per shape bucket on real CUDA (varlen_m, A_idx=None):
+# c11 eliminates 50% wasted M-cluster CTAs when expert M <= 128; c12 adds hardware TMA multicast of A along N.
+_SM90_QUACK_FAST_PROBE_PLAIN: tuple[_QuackTileConfig, ...] = (
+    _SM90_QUACK_BY_NAME["128x192_pp"],
+    _QuackTileConfig("128x192_pp_c11", 128, 192, 1, 1, True),
+    _QuackTileConfig("128x192_pp_c12", 128, 192, 1, 2, True),
+    _QuackTileConfig("128x128_pp_c12", 128, 128, 1, 2, True),
+)
+_SM90_QUACK_FAST_PROBE_GATHER: tuple[_QuackTileConfig, ...] = (
+    _SM90_QUACK_BY_NAME["128x192_pp"],
+    _QuackTileConfig("128x192_pp_c11", 128, 192, 1, 1, True),
+)
+_quack_sm90_plain_winner_cache: dict[tuple[Any, ...], _QuackDirectDecision] = {}
 
 
 @dataclass(frozen=True)
@@ -583,6 +596,128 @@ def _make_direct_quack_runner(
     return _runner
 
 
+def _quack_sm90_probe_enabled() -> bool:
+    """Whether the fast 4-way SM90 ping-pong cluster/tile micro-probe (c21/c11/c12) is enabled (default on)."""
+    return os.environ.get("HALO_QUACK_SM90_PROBE", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _quack_outputs_close(got: torch.Tensor, ref: torch.Tensor) -> tuple[bool, float]:
+    """Scale-aware BF16/FP16 GEMM parity check (``rtol=2e-2, atol=5e-2``) so real layer activations with
+    ``|y| > 6.4`` (where 1 BF16 ULP exceeds ``5e-2``) are not falsely rejected while real numerical errors fail."""
+    got_f = got.float()
+    ref_f = ref.float()
+    if not (torch.isfinite(got_f).all() and torch.isfinite(ref_f).all()):
+        return False, float("inf")
+    diff = (got_f - ref_f).abs()
+    max_diff = float(diff.max().item()) if diff.numel() > 0 else 0.0
+    tol = _QUACK_PROBE_ATOL + 2e-2 * ref_f.abs()
+    return bool((diff <= tol).all().item()), max_diff
+
+
+def _probe_sm90_plain_varlen_m(
+    caps: QuackGroupedCaps,
+    *,
+    a_plain: torch.Tensor,
+    b: torch.Tensor,
+    out_buf: torch.Tensor,
+    offs_i32: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    lpt_perm: torch.Tensor | None,
+    m_bucket: int,
+    k_dim: int,
+    n_dim: int,
+    b_n_major: bool,
+) -> tuple[_QuackDirectDecision, float, str]:
+    """Parity-verify and time the 4 SM90 ping-pong cluster/tile configs (c21/c11/c12) vs ``F.grouped_mm`` once per
+    plain ``varlen_m`` shape bucket, returning ``(best_decision, best_ms, timing_summary)``."""
+    assert caps.direct_fns is not None
+    dev_idx = a_plain.device.index if a_plain.device.index is not None else torch.cuda.current_device()
+    plain_key = (id(caps.direct_fns[0]), dev_idx, a_plain.dtype, m_bucket, k_dim, n_dim, b_n_major)
+    cached_dec = _quack_sm90_plain_winner_cache.get(plain_key)
+    perm_arg = lpt_perm if caps.supports_batch_permute else None
+    if cached_dec is not None:
+        return cached_dec, 0.0, f"cached:{cached_dec.cfg.name if cached_dec.cfg is not None else cached_dec.mode}"
+
+    best_dec = _QuackDirectDecision("grouped_mm", None)
+    best_ms = float("inf")
+    timings: list[str] = []
+
+    with torch.no_grad(), torch.amp.autocast("cuda", enabled=False):
+        ref = _ref_varlen_m(a_plain, b, offs_i32, None)
+        t0 = torch.cuda.Event(enable_timing=True)
+        t1 = torch.cuda.Event(enable_timing=True)
+        if hasattr(F, "grouped_mm"):
+            try:
+                F.grouped_mm(a_plain, b, offs=offs_i32)
+                torch.cuda.synchronize(a_plain.device)
+                t0.record()
+                for _ in range(3):
+                    F.grouped_mm(a_plain, b, offs=offs_i32)
+                t1.record()
+                torch.cuda.synchronize(a_plain.device)
+                gmm_ms = t0.elapsed_time(t1) / 3.0
+                best_ms = gmm_ms
+                timings.append(f"gmm={gmm_ms * 1000.0:.1f}us")
+            except Exception:
+                pass
+
+        for cfg in _SM90_QUACK_FAST_PROBE_PLAIN:
+            if cfg.cluster_n > 1 and n_dim < cfg.cluster_n * cfg.tile_n:
+                continue
+            try:
+                got = _run_quack_direct_cached(
+                    cfg,
+                    a_plain,
+                    b,
+                    out_buf,
+                    direct_fns=caps.direct_fns,
+                    cu_seqlens_m=cu_seqlens,
+                    a_idx_i32=None,
+                    batch_idx_permute=perm_arg,
+                )
+                ok_close, max_diff = _quack_outputs_close(got, ref)
+                if not ok_close:
+                    timings.append(f"{cfg.name}=fail({max_diff:.3g})")
+                    continue
+                # One warm replay on the cached symbolic plan before timing 3 steady-state replays.
+                _run_quack_direct_cached(
+                    cfg,
+                    a_plain,
+                    b,
+                    out_buf,
+                    direct_fns=caps.direct_fns,
+                    cu_seqlens_m=cu_seqlens,
+                    a_idx_i32=None,
+                    batch_idx_permute=perm_arg,
+                )
+                torch.cuda.synchronize(a_plain.device)
+                t0.record()
+                for _ in range(3):
+                    _run_quack_direct_cached(
+                        cfg,
+                        a_plain,
+                        b,
+                        out_buf,
+                        direct_fns=caps.direct_fns,
+                        cu_seqlens_m=cu_seqlens,
+                        a_idx_i32=None,
+                        batch_idx_permute=perm_arg,
+                    )
+                t1.record()
+                torch.cuda.synchronize(a_plain.device)
+                ms = t0.elapsed_time(t1) / 3.0
+                timings.append(f"{cfg.name}={ms * 1000.0:.1f}us")
+                if ms < best_ms:
+                    best_ms = ms
+                    best_dec = _QuackDirectDecision("direct", cfg)
+            except Exception as exc:
+                timings.append(f"{cfg.name}=err({type(exc).__name__})")
+                continue
+
+    _quack_sm90_plain_winner_cache[plain_key] = best_dec
+    return best_dec, best_ms, ", ".join(timings)
+
+
 def _select_quack_direct_tile(
     caps: QuackGroupedCaps,
     *,
@@ -636,19 +771,149 @@ def _select_quack_direct_tile(
     if key in _quack_direct_choice_cache:
         return _quack_direct_choice_cache[key]
 
-    # Zero-search SM90 fast path using live-verified Hopper winners (eliminates ~20 s TMA-gather cold JIT while
-    # preserving every live speedup: grouped_mm at m_bkt<=64, direct 128x192_pp at gather_a=False & m_bkt>=512, and
-    # gather+128x192_pp at m_bkt=256 gather_a=True reusing the already-compiled gather_a=False plan).
+    # SM90 fast path: m_bkt <= 64 routes straight to grouped_mm; on real CUDA m_bkt >= 128 runs a fast 4-way
+    # ping-pong cluster/tile micro-probe (c21/c11/c12) once per shape bucket so fc1/fc2/dx2/dx1 pick the fastest
+    # Hopper tile (including cluster_n=2 TMA multicast of A and cluster_m=1 zero-waste on skewed experts).
     if caps.device_major == 9 and not full_search:
+        capturing = _is_cuda_graph_capturing()
         sm90_pp = _SM90_QUACK_BY_NAME["128x192_pp"]
         can_plain = caps.varlen_m_ok if op_kind == "m" else caps.varlen_k_ok
         can_gather = caps.varlen_m_gather_a_ok if op_kind == "m" else caps.varlen_k_gather_a_ok
         aligned_16b = _has_quack_16b_alignment(
             a, b, out_buf, op_kind=op_kind, cu_seqlens=cu_seqlens, a_idx_i32=a_idx_i32, batch_idx_permute=lpt_perm
         )
+        run_live_probe = (
+            op_kind == "m"
+            and m_bucket > 64
+            and can_plain
+            and aligned_16b
+            and a.device.type == "cuda"
+            and torch.cuda.is_available()
+            and _quack_sm90_probe_enabled()
+            and not capturing
+        )
         if m_bucket <= 64 or not can_plain or not aligned_16b:
             decision = _QuackDirectDecision("grouped_mm", None)
             label = "grouped_mm (zero-search small-M or alignment fallback)"
+        elif run_live_probe and not gather_a:
+            decision, _best_ms, summary = _probe_sm90_plain_varlen_m(
+                caps,
+                a_plain=a,
+                b=b,
+                out_buf=out_buf,
+                offs_i32=offs_i32,
+                cu_seqlens=cu_seqlens,
+                lpt_perm=lpt_perm,
+                m_bucket=m_bucket,
+                k_dim=k_dim,
+                n_dim=n_dim,
+                b_n_major=b_n_major,
+            )
+            win_name = decision.cfg.name if decision.cfg is not None else decision.mode
+            label = f"quack_direct/{win_name} ({summary})"
+        elif run_live_probe and gather_a:
+            assert a_idx_i32 is not None
+            if _quack_tma_gather_enabled() and can_gather and a.stride(-1) == 1:
+                decision = _QuackDirectDecision("direct", _SM90_QUACK_TMA_GATHER_CFG)
+                label = f"quack_direct/{_SM90_QUACK_TMA_GATHER_CFG.name} (SM90 opt-in TMA gather)"
+            else:
+                src_g = gather_rows_i32(a, a_idx_i32)
+                plain_dec, _plain_ms, summary = _probe_sm90_plain_varlen_m(
+                    caps,
+                    a_plain=src_g,
+                    b=b,
+                    out_buf=out_buf,
+                    offs_i32=offs_i32,
+                    cu_seqlens=cu_seqlens,
+                    lpt_perm=lpt_perm,
+                    m_bucket=m_bucket,
+                    k_dim=k_dim,
+                    n_dim=n_dim,
+                    b_n_major=b_n_major,
+                )
+                if plain_dec.cfg is None:
+                    decision = _QuackDirectDecision("grouped_mm", None)
+                    label = f"grouped_mm ({summary})"
+                elif m_bucket < 512 or not can_gather:
+                    decision = _QuackDirectDecision("gather_then_direct", plain_dec.cfg)
+                    label = f"gather_i32+quack_direct/{plain_dec.cfg.name} ({summary})"
+                else:
+                    # Large-M gather_a (8k+): compare gather_i32 + winning plain tile vs direct A_idx (c21/c11).
+                    perm_arg = lpt_perm if caps.supports_batch_permute else None
+                    t0 = torch.cuda.Event(enable_timing=True)
+                    t1 = torch.cuda.Event(enable_timing=True)
+                    with torch.no_grad(), torch.amp.autocast("cuda", enabled=False):
+                        ref_g = _ref_varlen_m(a, b, offs_i32, a_idx_i32)
+                        torch.cuda.synchronize(a.device)
+                        t0.record()
+                        for _ in range(3):
+                            sg = gather_rows_i32(a, a_idx_i32)
+                            _run_quack_direct_cached(
+                                plain_dec.cfg,
+                                sg,
+                                b,
+                                out_buf,
+                                direct_fns=caps.direct_fns,
+                                cu_seqlens_m=cu_seqlens,
+                                a_idx_i32=None,
+                                batch_idx_permute=perm_arg,
+                            )
+                        t1.record()
+                        torch.cuda.synchronize(a.device)
+                        best_ms_g = t0.elapsed_time(t1) / 3.0
+                        decision = _QuackDirectDecision("gather_then_direct", plain_dec.cfg)
+                        g_timings = [f"gather+{plain_dec.cfg.name}={best_ms_g * 1000.0:.1f}us"]
+                        for g_cfg in _SM90_QUACK_FAST_PROBE_GATHER:
+                            try:
+                                got_g = _run_quack_direct_cached(
+                                    g_cfg,
+                                    a,
+                                    b,
+                                    out_buf,
+                                    direct_fns=caps.direct_fns,
+                                    cu_seqlens_m=cu_seqlens,
+                                    a_idx_i32=a_idx_i32,
+                                    batch_idx_permute=perm_arg,
+                                )
+                                ok_g, max_diff_g = _quack_outputs_close(got_g, ref_g)
+                                if not ok_g:
+                                    g_timings.append(f"direct/{g_cfg.name}=fail({max_diff_g:.3g})")
+                                    continue
+                                _run_quack_direct_cached(
+                                    g_cfg,
+                                    a,
+                                    b,
+                                    out_buf,
+                                    direct_fns=caps.direct_fns,
+                                    cu_seqlens_m=cu_seqlens,
+                                    a_idx_i32=a_idx_i32,
+                                    batch_idx_permute=perm_arg,
+                                )
+                                torch.cuda.synchronize(a.device)
+                                t0.record()
+                                for _ in range(3):
+                                    _run_quack_direct_cached(
+                                        g_cfg,
+                                        a,
+                                        b,
+                                        out_buf,
+                                        direct_fns=caps.direct_fns,
+                                        cu_seqlens_m=cu_seqlens,
+                                        a_idx_i32=a_idx_i32,
+                                        batch_idx_permute=perm_arg,
+                                    )
+                                t1.record()
+                                torch.cuda.synchronize(a.device)
+                                ms_g = t0.elapsed_time(t1) / 3.0
+                                g_timings.append(f"direct/{g_cfg.name}={ms_g * 1000.0:.1f}us")
+                                if ms_g < best_ms_g:
+                                    best_ms_g = ms_g
+                                    decision = _QuackDirectDecision("direct", g_cfg)
+                            except Exception as exc:
+                                g_timings.append(f"direct/{g_cfg.name}=err({type(exc).__name__})")
+                                continue
+                    win_g = decision.cfg.name if decision.cfg is not None else decision.mode
+                    label = f"{decision.mode}/{win_g} ({', '.join(g_timings)})"
         elif not gather_a:
             decision = _QuackDirectDecision("direct", sm90_pp)
             label = f"quack_direct/{sm90_pp.name} (zero-search SM90 default)"
@@ -661,13 +926,14 @@ def _select_quack_direct_tile(
         else:
             decision = _QuackDirectDecision("gather_then_direct", sm90_pp)
             label = f"gather_i32+quack_direct/{sm90_pp.name} (zero-search SM90 mid-M gather default)"
-        _quack_direct_choice_cache[key] = decision
-        if key not in _quack_direct_choice_logged:
-            _quack_direct_choice_logged.add(key)
-            logger.info(
-                f"QuACK direct SM90 default for varlen_{op_kind} (K={k_dim}, N={n_dim}, m_bkt={m_bucket}, "
-                f"b_nmaj={b_n_major}, gather_a={gather_a}): {label}"
-            )
+        if not capturing:
+            _quack_direct_choice_cache[key] = decision
+            if key not in _quack_direct_choice_logged:
+                _quack_direct_choice_logged.add(key)
+                logger.info(
+                    f"QuACK direct SM90 selected for varlen_{op_kind} (K={k_dim}, N={n_dim}, m_bkt={m_bucket}, "
+                    f"b_nmaj={b_n_major}, gather_a={gather_a}): {label}"
+                )
         return decision
 
     if _is_cuda_graph_capturing():
@@ -733,9 +999,7 @@ def _select_quack_direct_tile(
                     a_idx_i32=a_idx_i32,
                     batch_idx_permute=perm_arg,
                 )
-                if not torch.isfinite(got).all():
-                    continue
-                if float((got.float() - ref.float()).abs().max().item()) > _QUACK_PROBE_ATOL:
+                if not _quack_outputs_close(got, ref)[0]:
                     continue
                 # One warm replay on cached plan before timing 3 steady-state replays.
                 _run_quack_direct_cached(
@@ -927,9 +1191,7 @@ def _select_quack_config_kwargs(
                     a_idx_i32=a_idx_i32,
                     batch_idx_permute=perm_arg,
                 )
-                if not torch.isfinite(got).all():
-                    continue
-                if float((got.float() - ref.float()).abs().max().item()) > _QUACK_PROBE_ATOL:
+                if not _quack_outputs_close(got, ref)[0]:
                     continue
                 torch.cuda.synchronize(a.device)
                 t0.record()

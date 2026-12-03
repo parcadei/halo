@@ -6,6 +6,7 @@ an exact eager fallback off CUDA."""
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 from torch.autograd.function import once_differentiable
@@ -59,10 +60,20 @@ def _can_single_pass(m_pad: int, hidden: int) -> bool:
     return m_pad <= _SINGLE_PASS_MAX_M and 1 <= hidden <= _SINGLE_PASS_MAX_H
 
 
+def _attn_res_m8_stream_enabled() -> bool:
+    """Opt-in gate for the experimental ``4 < M <= 8`` scalar-streaming AttnRes kernel (disabled by default:
+    measured slower than the vectorized tiled path on Hopper H200)."""
+    return os.environ.get("HALO_ATTN_RES_M8_STREAM", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _can_m8_stream(m_pad: int, q_pad: int, hidden: int) -> bool:
-    """Register-only scalar-accumulator streaming path for ``4 < M_PAD <= 8, Q_PAD <= 4`` (zero 3D spill buffers,
-    L2-hot second pass, and optional fused trailing Gemma-mode RMSNorm + cast)."""
-    return _SINGLE_PASS_MAX_M < m_pad <= _STREAM_M8_MAX_M and 1 <= q_pad <= _STREAM_M8_MAX_Q and hidden >= 1
+    """Opt-in scalar-accumulator streaming path for ``4 < M_PAD <= 8, Q_PAD <= 4``."""
+    return (
+        _attn_res_m8_stream_enabled()
+        and _SINGLE_PASS_MAX_M < m_pad <= _STREAM_M8_MAX_M
+        and 1 <= q_pad <= _STREAM_M8_MAX_Q
+        and hidden >= 1
+    )
 
 
 def _can_fused_norm_residual(m_pad: int, q_pad: int, hidden: int) -> bool:

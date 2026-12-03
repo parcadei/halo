@@ -2888,24 +2888,25 @@ def apply_token_sink_fwd(
     return _apply_token_sink_fwd_ref(out_nosink, lse_nosink, sinks_3d)
 
 
-def _make_cute_local_candidate() -> _CuteLocalRelAttnBackend | None:
+def _make_cute_local_candidate() -> tuple[_CuteLocalRelAttnBackend | None, str]:
     """Build a CuTeDSL SM90+ ``flash_attn.cute`` local-window relative-bias candidate via runtime introspection.
 
     Requires ``_flash_attn_fwd`` accepting ``score_mod``, ``aux_tensors``, and ``window_size`` plus ``cutlass.cute``
     for the additive bias ``score_mod`` reading precomputed ``bias_rev`` (clamped to ``[0, E - 1]`` with
-    ``pack_gqa=False`` when exposed)."""
+    ``pack_gqa=False`` when exposed). Returns ``(candidate, detail)``."""
     try:
         ensure_fa4_kernel_cache_env()
         fa_mod = importlib.import_module("flash_attn.cute.interface")
         cute = importlib.import_module("cutlass.cute")
-    except Exception:
-        return None
+    except Exception as exc:
+        return None, f"import failed: {exc!r}"
     fwd = getattr(fa_mod, "_flash_attn_fwd", None)
     if fwd is None:
-        return None
+        return None, "flash_attn.cute.interface._flash_attn_fwd missing"
     fwd_params = _op_param_names(fwd)
-    if not ({"score_mod", "aux_tensors", "window_size"} <= fwd_params):
-        return None
+    missing = sorted({"score_mod", "aux_tensors", "window_size"} - fwd_params)
+    if missing:
+        return None, f"_flash_attn_fwd missing kwargs {missing}"
     has_pack_gqa = "pack_gqa" in fwd_params
 
     # Precomputed bias_rev has layout [B, H_q, S, E]; dist = q_idx - kv_idx in [0, E - 1] -> col = E - 1 - dist.
@@ -2952,17 +2953,17 @@ def _make_cute_local_candidate() -> _CuteLocalRelAttnBackend | None:
         out_ns, lse_ns = res[0], res[1]
         return apply_token_sink_fwd(out_ns, lse_ns, sinks_3d)
 
-    return _CuteLocalRelAttnBackend(name="flash_attn_cute_score_mod", forward_fn=_fwd, supports_bwd=False)
+    return _CuteLocalRelAttnBackend(name="flash_attn_cute_score_mod", forward_fn=_fwd, supports_bwd=False), ""
 
 
-def _probe_cute_local_backend(
+def _probe_cute_local_backend_with_reason(
     cand: _CuteLocalRelAttnBackend,
     device: torch.device,
     dtype: torch.dtype,
     head_dim: int,
-) -> bool:
+) -> tuple[bool, str]:
     """Live 2-call distinct-buffer GQA 4:1 numerical parity gate (single-doc + packed multi-doc, checking both
-    ``O`` and ``LSE``) + latency gate vs Triton ``_rel_attn_fwd_kernel``."""
+    ``O`` and ``LSE``) + latency gate vs Triton ``_rel_attn_fwd_kernel``, returning ``(passed, detail)``."""
     b_size, h_q, h_kv, seq_len, extent = 1, 8, 2, 128, 64
     scale = head_dim**-0.5
     gen = torch.Generator(device="cpu").manual_seed(707)
@@ -2978,7 +2979,7 @@ def _probe_cute_local_backend(
                     ]
                 ).unsqueeze(0),
             )
-            for pos_ids in pos_cases:
+            for case_idx, pos_ids in enumerate(pos_cases):
                 q = (torch.randn((b_size, h_q, seq_len, head_dim), generator=gen) * 0.2).to(device=device, dtype=dtype)
                 k = (torch.randn((b_size, h_kv, seq_len, head_dim), generator=gen) * 0.2).to(
                     device=device, dtype=dtype
@@ -2999,15 +3000,17 @@ def _probe_cute_local_backend(
                 )
                 ref_o, ref_lse = _eager_local_window_fwd_and_bwd(q, k, v, r, proj, sinks, fk_case, scale)
                 if not (torch.isfinite(got_o).all() and torch.isfinite(got_lse).all()):
-                    return False
-                if float((got_o.float() - ref_o.float()).abs().max().item()) > _CUTE_REL_ATTN_PARITY_ATOL:
-                    return False
-                if float((got_lse.float() - ref_lse.float()).abs().max().item()) > _CUTE_REL_ATTN_PARITY_ATOL:
-                    return False
+                    return False, f"non-finite output on case {case_idx}"
+                max_o = float((got_o.float() - ref_o.float()).abs().max().item())
+                if max_o > _CUTE_REL_ATTN_PARITY_ATOL:
+                    return False, f"O parity fail on case {case_idx} (max_diff={max_o:.4g})"
+                max_lse = float((got_lse.float() - ref_lse.float()).abs().max().item())
+                if max_lse > _CUTE_REL_ATTN_PARITY_ATOL:
+                    return False, f"LSE parity fail on case {case_idx} (max_diff={max_lse:.4g})"
 
             # Head-to-head latency gate at realistic local window (S=1024, H_q=16, H_kv=4, E=1024).
             if triton is None:
-                return True
+                return True, "parity ok (triton absent)"
             sb, sh_q, sh_kv, s_len, s_ext = 1, 16, 4, 1024, 1024
             q_b = torch.randn((sb, sh_q, s_len, head_dim), device=device, dtype=dtype) * 0.1
             k_b = torch.randn((sb, sh_kv, s_len, head_dim), device=device, dtype=dtype) * 0.1
@@ -3072,9 +3075,20 @@ def _probe_cute_local_backend(
             t1.record()
             torch.cuda.synchronize(device)
             tri_ms = t0.elapsed_time(t1) / 3.0
-            return cute_ms < 0.95 * tri_ms
-    except Exception:
-        return False
+            detail = f"cute={cute_ms * 1000.0:.1f} us vs triton={tri_ms * 1000.0:.1f} us"
+            return (cute_ms < 0.95 * tri_ms), detail
+    except Exception as exc:
+        return False, f"probe exception: {exc!r}"
+
+
+def _probe_cute_local_backend(
+    cand: _CuteLocalRelAttnBackend,
+    device: torch.device,
+    dtype: torch.dtype,
+    head_dim: int,
+) -> bool:
+    ok, _ = _probe_cute_local_backend_with_reason(cand, device, dtype, head_dim)
+    return ok
 
 
 def _resolve_cute_local_backend(
@@ -3095,22 +3109,25 @@ def _resolve_cute_local_backend(
         return None
     sm_major, _ = _device_capability(device)
     chosen: _CuteLocalRelAttnBackend | None = None
+    reason = f"sm_major={sm_major} < 9"
     if sm_major >= 9:
-        cand = _make_cute_local_candidate()
-        if cand is not None and _probe_cute_local_backend(cand, device, dtype, head_dim):
-            chosen = cand
+        cand, reason = _make_cute_local_candidate()
+        if cand is not None:
+            ok, reason = _probe_cute_local_backend_with_reason(cand, device, dtype, head_dim)
+            if ok:
+                chosen = cand
     _CUTE_LOCAL_BACKEND_CACHE[key] = chosen
     if key not in _CUTE_LOCAL_BACKEND_LOGGED:
         _CUTE_LOCAL_BACKEND_LOGGED.add(key)
         if chosen is not None:
             logger.info(
                 f"Inkling 2 local relative-attention CuTeDSL SM90+ enabled via {chosen.name} on "
-                f"(cuda:{idx}, {dtype}, D={head_dim})."
+                f"(cuda:{idx}, {dtype}, D={head_dim}) ({reason})."
             )
         else:
             logger.info(
-                f"Inkling 2 local relative-attention CuTeDSL unavailable or not faster on "
-                f"(cuda:{idx}, {dtype}, D={head_dim}); using Triton local kernel."
+                f"Inkling 2 local relative-attention CuTeDSL declined on "
+                f"(cuda:{idx}, {dtype}, D={head_dim}): {reason}; using Triton local kernel."
             )
     return chosen
 

@@ -5597,9 +5597,16 @@ def test_wave6b_quack_sm90_zero_search_table(monkeypatch):
     assert d1024_gather == gmm_mod._QuackDirectDecision("direct", default_cfg)
 
 
-def test_wave7_attn_res_m8_stream_config_and_parity():
-    """Wave 7 register-only ``M <= 8`` AttnRes streaming gate enables ``M in {5..8}`` (including fused trailing
-    RMSNorm + cast up to ``M = 8``) and matches exact fp32 reference outputs and gradients."""
+def test_wave7_attn_res_m8_stream_config_and_parity(monkeypatch):
+    """Wave 7B keeps ``M <= 8`` scalar-streaming AttnRes opt-in (``HALO_ATTN_RES_M8_STREAM=0`` default so
+    ``4 < M <= 8`` uses the fast vectorized tiled path), activates cleanly when opted in, and matches exact fp32
+    reference outputs and gradients."""
+    monkeypatch.delenv("HALO_ATTN_RES_M8_STREAM", raising=False)
+    assert res_mod._attn_res_m8_stream_enabled() is False
+    for m in range(5, 9):
+        assert not res_mod._can_m8_stream(m, 1, 2304)
+        assert not res_mod._can_fused_norm_residual(m, 1, 2304)
+    monkeypatch.setenv("HALO_ATTN_RES_M8_STREAM", "1")
     for m in range(1, 5):
         assert not res_mod._can_m8_stream(m, 1, 2304)
         assert res_mod._can_fused_norm_residual(m, 1, 2304)
@@ -5613,6 +5620,7 @@ def test_wave7_attn_res_m8_stream_config_and_parity():
     assert not res_mod._can_fused_norm_residual(9, 1, 2304)
     assert res_mod._m8_stream_block_cfg(2304) == (512, 8)
     assert res_mod._m8_stream_block_cfg(256) == (256, 4)
+    monkeypatch.delenv("HALO_ATTN_RES_M8_STREAM", raising=False)
 
     # Exact forward + backward parity at M in {5, 7, 8} across Q in {1, 3, 4}, with/without fused RMSNorm.
     eps, norm_eps = 1e-6, 1e-5
@@ -6111,13 +6119,15 @@ def test_wave7_monolithic_backbone_2graph_segment_chained_and_compression(monkey
 
     mono_a = cuda_graph_blocks.Inkling2MonolithicBackboneRunner(allow_cpu_for_test=True)
     bb_a._halo_inkling2_monolithic_runner = mono_a
-    # Step 1: observe.
+    # Step 1: observe (with all-1s attention_mask matching Halo's packed SFT collator!).
+    mask_a1 = torch.ones_like(ids_a1)
+    mask_a2 = torch.ones_like(ids_a2)
     m_a.zero_grad(set_to_none=True)
-    m_a(input_ids=ids_a1, position_ids=pos_a1, use_cache=False).logits.backward(cot_a1)
+    m_a(input_ids=ids_a1, attention_mask=mask_a1, position_ids=pos_a1, use_cache=False).logits.backward(cot_a1)
     assert not mono_a.is_captured and mono_a._observed_sig is not None
-    # Step 2: capture + replay (1 segment, 0 seams!).
+    # Step 2: capture + replay (1 segment, 0 seams!) with all-1s attention_mask!
     m_a.zero_grad(set_to_none=True)
-    out_a1 = m_a(input_ids=ids_a1, position_ids=pos_a1, use_cache=False).logits
+    out_a1 = m_a(input_ids=ids_a1, attention_mask=mask_a1, position_ids=pos_a1, use_cache=False).logits
     out_a1.backward(cot_a1)
     assert mono_a.is_captured and mono_a.num_segments == 1 and mono_a.num_seams == 0
     assert mono_a.compressed_calls == ()
@@ -6126,8 +6136,9 @@ def test_wave7_monolithic_backbone_2graph_segment_chained_and_compression(monkey
         torch.testing.assert_close(dict(m_a.named_parameters())[n].grad, rg, rtol=1e-4, atol=1e-4)
     # Step 3: replay with DIFFERENT packed doc restarts & inputs — exact parity, zero re-capture!
     m_a.zero_grad(set_to_none=True)
-    out_a2 = m_a(input_ids=ids_a2, position_ids=pos_a2, use_cache=False).logits
+    out_a2 = m_a(input_ids=ids_a2, attention_mask=mask_a2, position_ids=pos_a2, use_cache=False).logits
     out_a2.backward(cot_a2)
+    assert mono_a.replay_count == 2
     torch.testing.assert_close(out_a2.detach(), ref_a2, rtol=1e-4, atol=1e-4)
     for n, rg in ref_ga2.items():
         torch.testing.assert_close(dict(m_a.named_parameters())[n].grad, rg, rtol=1e-4, atol=1e-4)
@@ -6160,6 +6171,7 @@ def test_wave7_monolithic_backbone_2graph_segment_chained_and_compression(monkey
     m_b.zero_grad(set_to_none=True)
     out_b2 = m_b(input_ids=ids_b2, position_ids=pos_b2, use_cache=False).logits
     out_b2.backward(cot_b2)
+    assert mono_b.replay_count == 2
     torch.testing.assert_close(out_b2.detach(), ref_b2, rtol=1e-4, atol=1e-4)
     for n, rg in ref_gb2.items():
         torch.testing.assert_close(dict(m_b.named_parameters())[n].grad, rg, rtol=1e-4, atol=1e-4)
@@ -6339,8 +6351,8 @@ def test_wave7_monolithic_vram_solver_h200_and_80gb():
         n_seams=8,
     )
     assert fits_1k and comp_1k == 0 and est_1k < 10 * gib
-    assert fits_4k and comp_4k == 0 and 30 * gib <= est_4k <= 35 * gib
-    assert fits_8k and comp_8k == 0 and 60 * gib <= est_8k <= 68 * gib
+    assert fits_4k and comp_4k == 0 and 30 * gib <= est_4k <= 36 * gib
+    assert fits_8k and comp_8k == 0 and 64 * gib <= est_8k <= 70 * gib
 
     # Tighter H200 state (80 GiB free -> 60 GiB budget @ 8k): solves exact minimum sliding calls to fit <= 60 GiB!
     fits_8k_tight, comp_8k_tight, est_8k_tight = cuda_graph_blocks._solve_monolithic_compression(
@@ -6351,7 +6363,7 @@ def test_wave7_monolithic_vram_solver_h200_and_80gb():
         reserve_bytes=reserve,
         n_seams=8,
     )
-    assert fits_8k_tight and 1 <= comp_8k_tight <= 10 and est_8k_tight <= 60 * gib
+    assert fits_8k_tight and 1 <= comp_8k_tight <= 12 and est_8k_tight <= 60 * gib
 
     # 80 GB GPU (29 GiB free -> 9 GiB budget @ 4k): even full 40/40 compression exceeds 9 GiB -> cleanly declines!
     fits_80g, comp_80g, _ = cuda_graph_blocks._solve_monolithic_compression(
@@ -6363,6 +6375,50 @@ def test_wave7_monolithic_vram_solver_h200_and_80gb():
         n_seams=8,
     )
     assert not fits_80g and comp_80g == max_comp
+
+
+def test_wave7b_unpadded_mask_diag_reasons_and_quack_sm90_probe(monkeypatch):
+    """Wave 7B regression checks: all-1s ``attention_mask`` unlocks monolithic capture (caching the check once per
+    tensor), padded masks cleanly report a skip reason, CuTeDSL probe returns diagnostic failure details, and the
+    SM90 QuACK 4-way ping-pong probe exposes c21/c11/c12 divisors of Inkling-2-Mini dims (1152/2304)."""
+    # 1. Unpadded vs padded attention_mask handling.
+    assert inkling2_family._attention_mask_is_unpadded(None) is True
+    assert inkling2_family._attention_mask_is_unpadded({"full_attention": None, "sliding_attention": None}) is True
+    ones = torch.ones((1, 16), dtype=torch.long)
+    assert inkling2_family._attention_mask_is_unpadded(ones) is True
+    assert getattr(ones, inkling2_family._MASK_ALL_ONES_ATTR, None) is True
+    padded = torch.ones((1, 16), dtype=torch.long)
+    padded[0, -1] = 0
+    assert inkling2_family._attention_mask_is_unpadded(padded) is False
+    assert inkling2_family._monolithic_call_skip_reason(ones, {}) is None
+    reason_pad = inkling2_family._monolithic_call_skip_reason(padded, {})
+    assert reason_pad is not None and "padded attention_mask" in reason_pad
+
+    # 2. CuTeDSL diagnostic reason on probe failure.
+    bad_cand = rel_mod._CuteLocalRelAttnBackend(
+        "mock_boom", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom_cute")), False
+    )
+    ok_c, detail_c = rel_mod._probe_cute_local_backend_with_reason(bad_cand, torch.device("cpu"), torch.bfloat16, 16)
+    assert ok_c is False and "boom_cute" in detail_c
+
+    # 3. SM90 QuACK 4-way fast probe presets cover c21, c11, and c12 (all dividing 1152 & 2304).
+    names = [c.name for c in gmm_mod._SM90_QUACK_FAST_PROBE_PLAIN]
+    assert names == ["128x192_pp", "128x192_pp_c11", "128x192_pp_c12", "128x128_pp_c12"]
+    for cfg in gmm_mod._SM90_QUACK_FAST_PROBE_PLAIN:
+        assert 1152 % cfg.tile_n == 0 and 2304 % cfg.tile_n == 0
+    monkeypatch.delenv("HALO_QUACK_SM90_PROBE", raising=False)
+    assert gmm_mod._quack_sm90_probe_enabled() is True
+    monkeypatch.setenv("HALO_QUACK_SM90_PROBE", "0")
+    assert gmm_mod._quack_sm90_probe_enabled() is False
+
+    # 4. Scale-aware BF16 parity helper passes 1-ULP diffs on large real layer activations while catching real errors.
+    ref_large = torch.tensor([20.0, -16.0, 0.25], dtype=torch.bfloat16)
+    got_1ulp = torch.tensor([20.125, -16.125, 0.25], dtype=torch.bfloat16)
+    got_bad = torch.tensor([21.0, -16.0, 0.25], dtype=torch.bfloat16)
+    got_nan = torch.tensor([float("nan"), -16.0, 0.25], dtype=torch.bfloat16)
+    assert gmm_mod._quack_outputs_close(got_1ulp, ref_large)[0] is True
+    assert gmm_mod._quack_outputs_close(got_bad, ref_large)[0] is False
+    assert gmm_mod._quack_outputs_close(got_nan, ref_large)[0] is False
 
 
 if __name__ == "__main__":
