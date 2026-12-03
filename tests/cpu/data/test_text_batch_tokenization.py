@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import random
@@ -18,8 +19,8 @@ import pyarrow.parquet as pq
 import pytest
 from datasets import Dataset, DatasetDict, Features, Sequence, Value, load_from_disk
 from datasets.table import InMemoryTable, MemoryMappedTable
-from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
-from transformers import PreTrainedTokenizerFast
+from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers, trainers
+from transformers import AutoTokenizer, PreTrainedTokenizerFast
 from trl.data_utils import pack_dataset
 
 from halo.data.collators.packing import DataCollatorWithPacking
@@ -27,10 +28,16 @@ from halo.data.pipeline import coordinated_map as coordinated_map_module
 from halo.data.pipeline.coordinated_map import coordinated_pack, scratch_dataset_maps
 from halo.data.pipeline.rejected_rows import is_valid_example
 from halo.data.pipeline.text_rows import build_text_row_processor
-from halo.data.preprocessed import prepare_dataset_tool, text_batch
+from halo.data.preprocessed import preparation, prepare_dataset_tool, text_batch
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.preprocessed.prepare_dataset_tool import PrepareDatasetArguments
-from halo.data.preprocessed.text_batch import supports_fast_text_dataset, supports_fast_text_tokenization
+from halo.data.preprocessed.text_batch import (
+    fast_tokenize_and_pack_text_dataset,
+    supports_fast_text_dataset,
+    supports_fast_text_pack,
+    supports_fast_text_tokenization,
+)
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.data.sources import loading
 from halo.data.sources.loading import load_dataset_from_source
@@ -939,6 +946,489 @@ def test_prepare_dataset_tool_local_files_only_and_overlapped_loads(tmp_path, mo
         prepare_dataset_tool.run_dataset_preparation(args_err, cfg_err)
     assert "local_files_only" not in cfg_calls[1]
     assert peer_finished.is_set()
+
+
+# ---------------- Wave 2C: verified gigatoken, fused tokenize+BFD pack, fast BFD, fast local load ----------------
+
+
+@pytest.mark.parametrize("pack_sequences", [True, False], ids=["packed", "unpacked"])
+@pytest.mark.parametrize("append_eos", [True, False], ids=["with-eos", "no-eos"])
+def test_gigatoken_bulk_tokenization_parity_across_arrow_layouts_and_modes(
+    bpe_tokenizer, monkeypatch, pack_sequences, append_eos
+):
+    if text_batch.gigatoken is None or text_batch._get_awkward() is None:
+        pytest.skip("gigatoken / awkward unavailable")
+
+    rng = random.Random(101)
+    rows: list[str | None] = [
+        "alpha beta gamma",
+        "",
+        None,
+        "   ",
+        "Ünïcodé — em—dashes… 🚀🔥 alpha",
+        f"alpha {_SPECIAL} beta",
+        " ".join(_WORDS) * 5,
+    ]
+    for i in range(300):
+        if i % 43 == 0:
+            rows.append("")
+        elif i % 61 == 0:
+            rows.append(None)
+        else:
+            rows.append(" ".join(rng.choice(_WORDS) for _ in range(rng.randrange(1, 30))))
+
+    # Exercise multi-chunk, sliced (offset > 0), and large_string Arrow inputs.
+    chunk_a = pa.array(rows[:100], type=pa.string()).slice(5, 95)
+    chunk_b = pa.array(rows[100:], type=pa.string())
+    sliced_rows = rows[5:]
+    multi_chunk_ds = Dataset(InMemoryTable(pa.table({"text": pa.chunked_array([chunk_a, chunk_b])})))
+    large_str_ds = Dataset(InMemoryTable(pa.table({"text": pa.array(sliced_rows, type=pa.large_string())})))
+
+    gt_calls: list[int] = []
+    real_encode_flat = text_batch._encode_gigatoken_flat
+
+    def _spy_encode_flat(*args, **kwargs):
+        gt_calls.append(1)
+        return real_encode_flat(*args, **kwargs)
+
+    monkeypatch.setattr(text_batch, "_encode_gigatoken_flat", _spy_encode_flat)
+
+    for num_proc in (1, 2, text_batch.available_cpu_count()):
+        config = PreprocessingConfig(
+            model_name_or_path="fake/model",
+            mode="text",
+            text_field="text",
+            max_length=12,
+            pack_sequences=pack_sequences,
+            append_eos=append_eos,
+            num_proc=num_proc,
+        )
+        ref = _stock_tokenize_rows(sliced_rows, _fresh_tokenizer(bpe_tokenizer), config)
+        expected_ids = [row["input_ids"] for row in ref]
+        expected_masks = [row["attention_mask"] for row in ref]
+
+        fast_multi = tokenize_dataset(multi_chunk_ds, _fresh_tokenizer(bpe_tokenizer), config, split_name="train")
+        assert fast_multi["input_ids"] == expected_ids
+        assert fast_multi["attention_mask"] == expected_masks
+
+        fast_large = tokenize_dataset(
+            large_str_ds, _fresh_tokenizer(bpe_tokenizer), config, split_name="train", include_attention_mask=False
+        )
+        assert "attention_mask" not in fast_large.column_names
+        assert fast_large["input_ids"] == expected_ids
+
+    assert len(gt_calls) == 6
+
+    # Selected _indices subset on a >256-row table stays bit-exact too.
+    selected = multi_chunk_ds.select([250, 0, 12, 43, 61, 199, 5])
+    cfg_sel = PreprocessingConfig(
+        model_name_or_path="fake/model",
+        mode="text",
+        max_length=12,
+        pack_sequences=pack_sequences,
+        append_eos=append_eos,
+        num_proc=2,
+    )
+    monkeypatch.setattr(text_batch, "_MIN_ROWS_FOR_GIGATOKEN", 1)
+    fast_sel = tokenize_dataset(selected, _fresh_tokenizer(bpe_tokenizer), cfg_sel, split_name="train")
+    ref_sel = _stock_tokenize_rows(selected["text"], _fresh_tokenizer(bpe_tokenizer), cfg_sel)
+    assert fast_sel["input_ids"] == [row["input_ids"] for row in ref_sel]
+
+
+def test_gigatoken_parity_guard_rejects_split_specials_single_word_and_divergent_backend(bpe_tokenizer, monkeypatch):
+    if text_batch.gigatoken is None or text_batch._get_awkward() is None:
+        pytest.skip("gigatoken / awkward unavailable")
+
+    monkeypatch.setattr(text_batch, "_MIN_ROWS_FOR_GIGATOKEN", 1)
+    rows = [f"alpha {_SPECIAL} beta", "x<sw>y", " <sw> ", "gamma delta"] * 10
+    ds = Dataset.from_dict({"text": rows})
+    cfg = PreprocessingConfig(
+        model_name_or_path="fake/model", mode="text", max_length=32, pack_sequences=False, append_eos=True, num_proc=2
+    )
+
+    # 1. split_special_tokens=True must never select gigatoken and must match stock bit-for-bit.
+    tok_split = _fresh_tokenizer(bpe_tokenizer, split_special_tokens=True)
+    raw_col = ds.data.column("text")
+    shared_split, _ = text_batch._resolve_clean_tokenizer(tok_split.backend_tokenizer, split_special_tokens=True)
+    assert (
+        text_batch._try_resolve_verified_gigatoken(
+            tok_split, shared_split, raw_col, None, original_len=len(ds), split_special_tokens=True
+        )
+        is None
+    )
+    fast_split = tokenize_dataset(ds, tok_split, cfg, split_name="train")
+    ref_split = _stock_tokenize_rows(rows, _fresh_tokenizer(bpe_tokenizer, split_special_tokens=True), cfg)
+    assert fast_split["input_ids"] == [row["input_ids"] for row in ref_split]
+
+    # 2. single_word=True added token diverges in gigatoken -> parity guard rejects and falls back cleanly.
+    sw_backend = Tokenizer.from_str(bpe_tokenizer.backend_tokenizer.to_str())
+    sw_backend.add_tokens([AddedToken("<sw>", single_word=True, special=True)])
+    tok_sw = PreTrainedTokenizerFast(tokenizer_object=sw_backend, eos_token=_EOS, pad_token=_PAD)
+    assert (
+        text_batch._try_resolve_verified_gigatoken(
+            tok_sw, sw_backend, raw_col, None, original_len=len(ds), split_special_tokens=False
+        )
+        is None
+    )
+    fast_sw = tokenize_dataset(ds, tok_sw, cfg, split_name="train")
+    ref_sw = _stock_tokenize_rows(rows, tok_sw, cfg)
+    assert fast_sw["input_ids"] == [row["input_ids"] for row in ref_sw]
+
+    # 3. Divergent gigatoken backend is caught by _verify_gigatoken_parity and falls back transparently to HF.
+    real_gt_cls = text_batch.gigatoken.Tokenizer
+
+    class _CorruptGigatoken:
+        def __init__(self, source):
+            self._inner = real_gt_cls(source)
+            self.vocab_size = self._inner.vocab_size
+
+        def encode(self, text: str):
+            out = self._inner.encode(text)
+            return out[:-1] if len(out) > 0 else out
+
+        def encode_batch(self, *args, **kwargs):
+            raise AssertionError("divergent gigatoken backend must never be called for encode_batch")
+
+    monkeypatch.setattr(text_batch.gigatoken, "Tokenizer", _CorruptGigatoken)
+    tok_clean = _fresh_tokenizer(bpe_tokenizer)
+    fast_fallback = tokenize_dataset(ds, tok_clean, cfg, split_name="train")
+    ref_clean = _stock_tokenize_rows(rows, _fresh_tokenizer(bpe_tokenizer), cfg)
+    assert fast_fallback["input_ids"] == [row["input_ids"] for row in ref_clean]
+
+
+@pytest.mark.parametrize("append_eos", [True, False], ids=["with-eos", "no-eos"])
+def test_gigatoken_max_length_one_and_empty_token_compaction(bpe_tokenizer, monkeypatch, append_eos):
+    if text_batch.gigatoken is None or text_batch._get_awkward() is None:
+        pytest.skip("gigatoken / awkward unavailable")
+
+    monkeypatch.setattr(text_batch, "_MIN_ROWS_FOR_GIGATOKEN", 1)
+    rows = ["alpha beta", "gamma", "delta epsilon zeta"]
+    ds = Dataset.from_dict({"text": rows})
+    cfg = PreprocessingConfig(
+        model_name_or_path="fake/model",
+        mode="text",
+        max_length=1,
+        pack_sequences=False,
+        append_eos=append_eos,
+        num_proc=2,
+    )
+    fast = tokenize_dataset(ds, _fresh_tokenizer(bpe_tokenizer), cfg, split_name="train")
+    ref = _stock_tokenize_rows(rows, _fresh_tokenizer(bpe_tokenizer), cfg)
+    assert fast["input_ids"] == [row["input_ids"] for row in ref]
+    assert fast["attention_mask"] == [row["attention_mask"] for row in ref]
+
+    # Compaction of 0-token outputs when add_eos=False vs preserving [eos] when add_eos=True.
+    ak = text_batch._get_awkward()
+
+    class _ZeroMiddleGT:
+        def encode_batch(self, arr, parallel=False):
+            return ak.Array([[10, 11], [], [12]])
+
+    offs_no_eos, vals_no_eos = text_batch._encode_gigatoken_flat(
+        _ZeroMiddleGT(), [pa.array(["a", "b", "c"])], num_proc=1, add_eos=False
+    )
+    assert offs_no_eos.tolist() == [0, 2, 3]
+    assert vals_no_eos.tolist() == [10, 11, 12]
+
+    offs_with_eos, vals_with_eos = text_batch._encode_gigatoken_flat(
+        _ZeroMiddleGT(), [pa.array(["a", "b", "c"])], num_proc=1, add_eos=True
+    )
+    assert offs_with_eos.tolist() == [0, 2, 2, 3]
+    assert vals_with_eos.tolist() == [10, 11, 12]
+
+
+@pytest.mark.parametrize("use_gigatoken", [True, False], ids=["gigatoken", "hf-fallback"])
+@pytest.mark.parametrize("append_eos", [True, False], ids=["with-eos", "no-eos"])
+def test_fused_tokenize_and_pack_matches_stock_and_trl_bfd_bit_for_bit(
+    tmp_path, bpe_tokenizer, monkeypatch, caplog, use_gigatoken, append_eos
+):
+    if use_gigatoken and (text_batch.gigatoken is None or text_batch._get_awkward() is None):
+        pytest.skip("gigatoken / awkward unavailable")
+
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    if not use_gigatoken:
+        monkeypatch.setattr(text_batch, "gigatoken", None)
+
+    rng = random.Random(2026)
+    max_length = 16
+    # Include >2 _PACK_BATCH_ROWS (2,250 rows) with exact boundary lengths (15, 16, 17, >32), ties, nulls & empties.
+    rows: list[str | None] = [
+        " ".join(["alpha"] * 7),
+        " ".join(["alpha"] * 8),
+        " ".join(["alpha"] * 9),
+        " ".join(_WORDS) * 4,
+        "",
+        None,
+        f"beta {_SPECIAL} gamma",
+    ]
+    for i in range(2_243):
+        if i % 71 == 0:
+            rows.append("")
+        elif i % 97 == 0:
+            rows.append(None)
+        elif i % 13 == 0:
+            rows.append(" ".join(rng.choice(_WORDS) for _ in range(rng.randrange(14, 40))))
+        else:
+            rows.append(" ".join(rng.choice(_WORDS) for _ in range(rng.randrange(1, 10))))
+
+    ds = Dataset(
+        InMemoryTable(
+            pa.table(
+                {
+                    "text": pa.chunked_array(
+                        [
+                            pa.array(rows[:600], type=pa.string()),
+                            pa.array(rows[600:], type=pa.string()),
+                        ]
+                    )
+                }
+            )
+        )
+    )
+    config = PreprocessingConfig(
+        model_name_or_path="fake/model",
+        mode="text",
+        text_field="text",
+        max_length=max_length,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        append_eos=append_eos,
+        num_proc=4,
+    )
+    assert supports_fast_text_pack(ds, _fresh_tokenizer(bpe_tokenizer), config)
+
+    # Stock reference: per-row tokenize -> TRL pack_dataset(strategy="bfd").
+    stock_rows = _stock_tokenize_rows(rows, _fresh_tokenizer(bpe_tokenizer), config)
+    stock_tok_ds = Dataset.from_dict(
+        {"input_ids": [r["input_ids"] for r in stock_rows]},
+        features=Features({"input_ids": Sequence(Value("int32"))}),
+    )
+    reference = pack_dataset(stock_tok_ds, max_length, "bfd", map_kwargs={"keep_in_memory": True})
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="halo"):
+        fused = fast_tokenize_and_pack_text_dataset(ds, _fresh_tokenizer(bpe_tokenizer), config, split_name="train")
+
+    assert isinstance(fused._data, InMemoryTable)
+    assert fused.column_names == ["input_ids", "seq_lengths"]
+    assert fused.features == reference.features
+    assert fused.with_format(None)[:] == reference.with_format(None)[:]
+    messages = [record.getMessage() for record in caplog.records]
+    assert "[tokenizing and packing train] Main (rank 0)..." in messages
+    assert "[tokenizing and packing train] Main (rank 0) completed" in messages
+
+    # Selected _indices subset also matches bit-for-bit.
+    sel = ds.select([2200, 0, 1, 2, 3, 4, 5, 6, 500, 1500])
+    fused_sel = fast_tokenize_and_pack_text_dataset(sel, _fresh_tokenizer(bpe_tokenizer), config, split_name="train")
+    sel_stock = _stock_tokenize_rows(sel["text"], _fresh_tokenizer(bpe_tokenizer), config)
+    sel_ref = pack_dataset(
+        Dataset.from_dict(
+            {"input_ids": [r["input_ids"] for r in sel_stock]},
+            features=Features({"input_ids": Sequence(Value("int32"))}),
+        ),
+        max_length,
+        "bfd",
+        map_kwargs={"keep_in_memory": True},
+    )
+    assert fused_sel.with_format(None)[:] == sel_ref.with_format(None)[:]
+
+    # All-rejected split raises the standard ValueError.
+    empty_ds = Dataset.from_dict({"text": ["", None, ""]})
+    with pytest.raises(ValueError, match="Every example in the 'train' split was dropped"):
+        fast_tokenize_and_pack_text_dataset(empty_ds, _fresh_tokenizer(bpe_tokenizer), config, split_name="train")
+
+
+def test_preprocess_dataset_routes_to_fused_pack_and_respects_monkeypatch(tmp_path, bpe_tokenizer, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    ds = DatasetDict({"train": Dataset.from_dict({"text": _sample_texts(32, seed=5)})})
+    config = PreprocessingConfig(
+        model_name_or_path="fake/model",
+        mode="text",
+        max_length=24,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        num_proc=2,
+    )
+
+    fused_calls: list[str] = []
+    real_fused = preparation.fast_tokenize_and_pack_text_dataset
+
+    def _spy_fused(*args, **kwargs):
+        fused_calls.append("fused")
+        return real_fused(*args, **kwargs)
+
+    monkeypatch.setattr(preparation, "fast_tokenize_and_pack_text_dataset", _spy_fused)
+    out_dir = tmp_path / "baked_fused"
+    preprocess_dataset(ds, _fresh_tokenizer(bpe_tokenizer), config, str(out_dir))
+    assert fused_calls == ["fused"]
+
+    # Monkeypatching preparation.coordinated_pack bypasses the fused shortcut.
+    pack_calls: list[str] = []
+    real_pack = preparation.coordinated_pack
+
+    def _patched_pack(*args, **kwargs):
+        pack_calls.append("pack")
+        return real_pack(*args, **kwargs)
+
+    monkeypatch.setattr(preparation, "coordinated_pack", _patched_pack)
+    out_dir_patched = tmp_path / "baked_patched"
+    preprocess_dataset(ds, _fresh_tokenizer(bpe_tokenizer), config, str(out_dir_patched))
+    assert len(fused_calls) == 1
+    assert pack_calls == ["pack"]
+    assert load_from_disk(str(out_dir))["train"][:] == load_from_disk(str(out_dir_patched))["train"][:]
+
+
+@pytest.mark.parametrize(
+    "list_type",
+    [pa.list_(pa.int32()), pa.list_(pa.int64()), pa.large_list(pa.int32()), pa.large_list(pa.int64())],
+    ids=["list-int32", "list-int64", "large-list-int32", "large-list-int64"],
+)
+def test_fast_bfd_in_memory_multi_column_large_list_and_fallback(tmp_path, monkeypatch, list_type):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    rng = np.random.default_rng(77)
+    seq_length = 32
+    num_docs = 2_150
+    lengths = np.where(
+        rng.random(num_docs) < 0.15, rng.integers(seq_length, seq_length * 2, num_docs), rng.integers(0, 20, num_docs)
+    )
+    ids = [rng.integers(1, 500, int(n)).tolist() for n in lengths]
+    labels = [[-100 if j < len(row) // 2 else row[j] for j in range(len(row))] for row in ids]
+
+    # Split into 2 Arrow chunks to test chunk-combining inside _try_fast_pack_bfd_in_memory.
+    table = pa.table(
+        {
+            "input_ids": pa.chunked_array([pa.array(ids[:700], type=list_type), pa.array(ids[700:], type=list_type)]),
+            "labels": pa.chunked_array(
+                [pa.array(labels[:700], type=list_type), pa.array(labels[700:], type=list_type)]
+            ),
+        }
+    )
+    ds = Dataset(InMemoryTable(table))
+    reference = pack_dataset(ds, seq_length, "bfd", map_kwargs={"keep_in_memory": True})
+
+    packed = coordinated_pack(ds, seq_length=seq_length, strategy="bfd", split="train", num_proc=4)
+    assert packed._data.table.schema == reference._data.table.schema
+    assert packed.with_format(None)[:] == reference.with_format(None)[:]
+
+    # Mismatching column lengths fall back cleanly to TRL _pack_bfd, which raises ValueError.
+    bad_tbl = pa.table(
+        {
+            "input_ids": pa.array([[1, 2, 3]], type=list_type),
+            "labels": pa.array([[1, 2]], type=list_type),
+        }
+    )
+    bad_ds = Dataset(InMemoryTable(bad_tbl))
+    assert (
+        coordinated_map_module._try_fast_pack_bfd_in_memory(bad_ds.with_format("arrow"), range(0, 1, 1000), 8, 1)
+        is None
+    )
+    with pytest.raises(ValueError):
+        coordinated_pack(bad_ds, seq_length=8, strategy="bfd", split="train", num_proc=1)
+
+    # All-empty batch falls back to TRL _pack_bfd (exact TRL behavior).
+    all_empty = Dataset(InMemoryTable(pa.table({"input_ids": pa.array([[], []], type=list_type)})))
+    assert (
+        coordinated_map_module._try_fast_pack_bfd_in_memory(all_empty.with_format("arrow"), range(0, 2, 1000), 8, 1)
+        is None
+    )
+
+
+def test_fast_local_tokenizer_load_parity_guards_and_gigatoken_prefetch(tmp_path, bpe_tokenizer, monkeypatch):
+    if prepare_dataset_tool._TOKENIZERS_BACKEND is None:
+        pytest.skip("TokenizersBackend not available in this transformers version")
+
+    model_dir = tmp_path / "clean_local_tok"
+    model_dir.mkdir()
+    bpe_tokenizer.backend_tokenizer.save(str(model_dir / "tokenizer.json"))
+    chat_tmpl = "{% for m in messages %}{{ m['content'] }}{% endfor %}"
+    (model_dir / "chat_template.jinja").write_text(chat_tmpl, encoding="utf-8")
+    tok_cfg = {
+        "tokenizer_class": "TokenizersBackend",
+        "backend": "tokenizers",
+        "eos_token": _EOS,
+        "pad_token": _PAD,
+        "extra_special_tokens": [_SPECIAL],
+        "model_max_length": 4096,
+    }
+    (model_dir / "tokenizer_config.json").write_text(json.dumps(tok_cfg), encoding="utf-8")
+
+    cfg = PreprocessingConfig(model_name_or_path=str(model_dir), mode="text")
+    fast_tok = prepare_dataset_tool._try_fast_load_local_tokenizer(cfg)
+    assert fast_tok is not None
+    ref_tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+
+    assert fast_tok.eos_token == ref_tok.eos_token
+    assert fast_tok.pad_token == ref_tok.pad_token
+    assert fast_tok.all_special_tokens == ref_tok.all_special_tokens
+    assert fast_tok.special_tokens_map == ref_tok.special_tokens_map
+    assert fast_tok.chat_template == ref_tok.chat_template
+    assert len(fast_tok) == len(ref_tok)
+    assert fast_tok.backend_tokenizer.to_str() == ref_tok.backend_tokenizer.to_str()
+
+    # trust_remote_code=True disables the shortcut.
+    assert (
+        prepare_dataset_tool._try_fast_load_local_tokenizer(
+            PreprocessingConfig(model_name_or_path=str(model_dir), trust_remote_code=True)
+        )
+        is None
+    )
+
+    # Override files disable the shortcut.
+    for override_file in prepare_dataset_tool._TOKENIZER_OVERRIDE_FILES:
+        override_path = model_dir / override_file
+        override_path.write_text("{}", encoding="utf-8")
+        try:
+            assert prepare_dataset_tool._try_fast_load_local_tokenizer(cfg) is None
+        finally:
+            override_path.unlink()
+
+    # auto_map or serialized AddedToken dicts disable the shortcut.
+    for extra in (
+        {"auto_map": {"AutoTokenizer": ["mod.Cls", None]}},
+        {"eos_token": {"__type": "AddedToken", "content": _EOS, "special": True}},
+    ):
+        alt_dir = tmp_path / f"alt_{next(iter(extra))}"
+        alt_dir.mkdir()
+        (alt_dir / "tokenizer.json").write_text(
+            (model_dir / "tokenizer.json").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        merged = {**tok_cfg, **extra}
+        (alt_dir / "tokenizer_config.json").write_text(json.dumps(merged), encoding="utf-8")
+        assert (
+            prepare_dataset_tool._try_fast_load_local_tokenizer(PreprocessingConfig(model_name_or_path=str(alt_dir)))
+            is None
+        )
+
+    # Gigatoken prefetch path applies only to local text bakes, and corrupt JSON errors are swallowed cleanly.
+    if prepare_dataset_tool.gigatoken is not None:
+        assert prepare_dataset_tool._gigatoken_prefetch_path(cfg) == str(model_dir / "tokenizer.json")
+        assert (
+            prepare_dataset_tool._gigatoken_prefetch_path(
+                PreprocessingConfig(model_name_or_path=str(model_dir), mode="chat")
+            )
+            is None
+        )
+        bad_json = tmp_path / "corrupt_tokenizer.json"
+        bad_json.write_text("{not valid json", encoding="utf-8")
+        assert prepare_dataset_tool._try_load_gigatoken_from_json(str(bad_json)) is None
+
+        # Verify run_dataset_preparation overlaps gigatoken prefetch and attaches it to the loaded tokenizer.
+        monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+        monkeypatch.setattr(prepare_dataset_tool, "PartialState", lambda: types.SimpleNamespace(num_processes=1))
+        monkeypatch.setattr(prepare_dataset_tool, "require_declared_columns", lambda *a: None)
+        monkeypatch.setattr(prepare_dataset_tool, "publish_local_output", lambda *a: None)
+        monkeypatch.setattr(
+            prepare_dataset_tool,
+            "load_input_dataset",
+            lambda a: DatasetDict({"train": Dataset.from_dict({"text": ["alpha beta"]})}),
+        )
+        captured: list[object] = []
+        monkeypatch.setattr(prepare_dataset_tool, "bake", lambda ds, tok, *a: captured.append(tok))
+        args = PrepareDatasetArguments(input="in.parquet", output=str(tmp_path / "prefetched_out"), overwrite=True)
+        prepare_dataset_tool.run_dataset_preparation(args, cfg)
+        assert len(captured) == 1
+        assert getattr(captured[0], "_halo_gigatoken", None) is not None
+        assert getattr(captured[0], "_halo_gigatoken_backend_id", None) == id(captured[0].backend_tokenizer)
 
 
 if __name__ == "__main__":

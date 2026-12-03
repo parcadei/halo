@@ -3,6 +3,7 @@ arguments, input, staging and the publish to a local path, S3 or the Hub."""
 
 import contextlib
 import hashlib
+import json
 import logging
 import os
 import shutil
@@ -10,12 +11,18 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+import transformers
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
 from filelock import FileLock, Timeout
 from huggingface_hub import HfApi, upload_folder
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
 from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTokenizer
+
+try:
+    import gigatoken
+except ImportError:
+    gigatoken = None
 
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
@@ -82,6 +89,110 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
         tokenizer.pad_token = tokenizer.eos_token
 
 
+# Preserves test monkeypatching of ``AutoTokenizer``: direct local loading runs only while it is unmodified.
+_DEFAULT_AUTO_TOKENIZER = AutoTokenizer
+_TOKENIZERS_BACKEND = getattr(transformers, "TokenizersBackend", None)
+_TOKENIZER_OVERRIDE_FILES = ("special_tokens_map.json", "added_tokens.json", "chat_template.json")
+
+
+def _has_serialized_added_token(value: object) -> bool:
+    """Whether ``value`` carries a serialized ``AddedToken`` dict that needs ``AutoTokenizer`` deserialization."""
+    if isinstance(value, dict):
+        return "__type" in value or any(_has_serialized_added_token(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_has_serialized_added_token(item) for item in value)
+    return False
+
+
+def _try_fast_load_local_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer | None:
+    """Direct ``TokenizersBackend`` load for clean local ``tokenizer.json`` directories, skipping redundant JSON passes."""
+    model_dir = getattr(config, "model_name_or_path", None)
+    if (
+        _TOKENIZERS_BACKEND is None
+        or AutoTokenizer is not _DEFAULT_AUTO_TOKENIZER
+        or getattr(config, "trust_remote_code", False)
+        or not isinstance(model_dir, str)
+        or not os.path.isdir(model_dir)
+    ):
+        return None
+    tok_cfg_path = os.path.join(model_dir, "tokenizer_config.json")
+    tok_json_path = os.path.join(model_dir, "tokenizer.json")
+    if not (os.path.isfile(tok_cfg_path) and os.path.isfile(tok_json_path)):
+        return None
+    if any(os.path.exists(os.path.join(model_dir, name)) for name in _TOKENIZER_OVERRIDE_FILES):
+        return None
+    try:
+        with open(tok_cfg_path, encoding="utf-8") as fh:
+            tok_cfg = json.load(fh)
+        if not isinstance(tok_cfg, dict):
+            return None
+        if (
+            tok_cfg.get("tokenizer_class") != "TokenizersBackend"
+            or tok_cfg.get("backend", "tokenizers") != "tokenizers"
+        ):
+            return None
+        if "auto_map" in tok_cfg or _has_serialized_added_token(tok_cfg):
+            return None
+        init_kwargs = {k: v for k, v in tok_cfg.items() if k not in ("tokenizer_class", "backend")}
+        chat_template_path = os.path.join(model_dir, "chat_template.jinja")
+        if "chat_template" not in init_kwargs and os.path.isfile(chat_template_path):
+            with open(chat_template_path, encoding="utf-8") as fh:
+                init_kwargs["chat_template"] = fh.read()
+        init_kwargs["name_or_path"] = model_dir
+        return _TOKENIZERS_BACKEND(tokenizer_file=tok_json_path, **init_kwargs)
+    except Exception:
+        return None
+
+
+def _record_local_tokenizer_source(tokenizer: object, model_dir: str) -> None:
+    """Attach the clean local ``tokenizer.json`` path on this instance (never cached across loads)."""
+    if not os.path.isdir(model_dir):
+        return
+    tok_json_path = os.path.join(model_dir, "tokenizer.json")
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is not None and os.path.isfile(tok_json_path):
+        with contextlib.suppress(AttributeError, TypeError):
+            tokenizer._halo_tokenizer_json_path = tok_json_path
+            tokenizer._halo_tokenizer_backend_id = id(backend)
+
+
+def _gigatoken_prefetch_path(config: PreprocessingConfig) -> str | None:
+    """Local ``tokenizer.json`` eligible for overlapped ``gigatoken`` construction during raw-text bakes."""
+    model_dir = getattr(config, "model_name_or_path", None)
+    if (
+        gigatoken is None
+        or getattr(config, "is_vlm", False)
+        or getattr(config, "mode", None) != "text"
+        or getattr(config, "train_on_completions_only", False)
+        or not isinstance(model_dir, str)
+        or not os.path.isdir(model_dir)
+    ):
+        return None
+    tok_json_path = os.path.join(model_dir, "tokenizer.json")
+    return tok_json_path if os.path.isfile(tok_json_path) else None
+
+
+def _try_load_gigatoken_from_json(tok_json_path: str) -> object | None:
+    """Best-effort ``gigatoken.Tokenizer`` construction from a local ``tokenizer.json``; returns ``None`` if unsupported."""
+    try:
+        return gigatoken.Tokenizer(tok_json_path)
+    except Exception:
+        return None
+
+
+def _attach_prefetched_gigatoken(tokenizer: object, gt_tokenizer: object | None, tok_json_path: str) -> None:
+    """Attach a per-instance prefetched ``gigatoken.Tokenizer`` when ``tokenizer`` loaded that same backend."""
+    if gt_tokenizer is None:
+        return
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is None:
+        return
+    with contextlib.suppress(AttributeError, TypeError):
+        tokenizer._halo_gigatoken = gt_tokenizer
+        tokenizer._halo_gigatoken_source_path = tok_json_path
+        tokenizer._halo_gigatoken_backend_id = id(backend)
+
+
 def _pretrained_kwargs(config: PreprocessingConfig) -> dict[str, bool]:
     """``from_pretrained`` kwargs; pins ``local_files_only=True`` on local directories to skip Hub probes."""
     kwargs: dict[str, bool] = {"trust_remote_code": config.trust_remote_code}
@@ -92,8 +203,11 @@ def _pretrained_kwargs(config: PreprocessingConfig) -> dict[str, bool]:
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-    tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, **_pretrained_kwargs(config))
+    tokenizer = _try_fast_load_local_tokenizer(config)
+    if tokenizer is None:
+        tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, **_pretrained_kwargs(config))
     apply_tokenizer_overrides(tokenizer, config)
+    _record_local_tokenizer_source(tokenizer, config.model_name_or_path)
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
     logger.info(f"Pad token: {tokenizer.pad_token}")
@@ -354,11 +468,15 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
         load_model = load_vlm_processor if config.is_vlm else load_tokenizer
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        prefetch_gt_path = _gigatoken_prefetch_path(config)
+        with ThreadPoolExecutor(max_workers=3 if prefetch_gt_path else 2) as pool:
             model_future = pool.submit(load_model, config)
             dataset_future = pool.submit(load_input_dataset, args)
+            gt_future = pool.submit(_try_load_gigatoken_from_json, prefetch_gt_path) if prefetch_gt_path else None
             tokenizer_or_processor = model_future.result()
             dataset = dataset_future.result()
+            if gt_future is not None:
+                _attach_prefetched_gigatoken(tokenizer_or_processor, gt_future.result(), prefetch_gt_path)
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)

@@ -181,7 +181,7 @@ def _load_local_parquet(path: str) -> DatasetDict:
     _clamp_pyarrow_threads()
     with ThreadPoolExecutor(max_workers=1) as pool:
         fp_future = pool.submit(_parquet_content_fingerprint, path)
-        table = pq.read_table(path, use_threads=True)
+        table = pq.read_table(path, use_threads=True, memory_map=True)
         fingerprint = fp_future.result()
     return DatasetDict({"train": Dataset(InMemoryTable(table), split=NamedSplit("train"), fingerprint=fingerprint)})
 

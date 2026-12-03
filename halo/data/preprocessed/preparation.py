@@ -11,12 +11,16 @@ from halo.data.chat_render import resolve_final_turn_closers
 from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig, is_chat_bake
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, ShardInfo, write_stamped_sidecar
+from halo.data.preprocessed.text_batch import fast_tokenize_and_pack_text_dataset, supports_fast_text_pack
 from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tokenize_dataset, tokenize_vlm_dataset
 from halo.data.sources.paths import METADATA_FILE, eval_split_name
 from halo.data.vlm_detection import carried_image_columns
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 
 logger = logging.getLogger(__name__)
+# Preserves test monkeypatching of ``tokenize_dataset`` or ``coordinated_pack`` on this module.
+_DEFAULT_TOKENIZE_DATASET = tokenize_dataset
+_DEFAULT_COORDINATED_PACK = coordinated_pack
 
 
 def shard_dataset(
@@ -130,6 +134,12 @@ def _tokenize_splits(
             continue
         if config.is_vlm:
             rows = tokenize_vlm_dataset(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
+        elif (
+            tokenize_dataset is _DEFAULT_TOKENIZE_DATASET
+            and coordinated_pack is _DEFAULT_COORDINATED_PACK
+            and supports_fast_text_pack(split_data, tokenizer_or_processor, config)
+        ):
+            rows = fast_tokenize_and_pack_text_dataset(split_data, tokenizer_or_processor, config, split)
         else:
             rows = tokenize_dataset(
                 split_data,
@@ -139,14 +149,14 @@ def _tokenize_splits(
                 eos_token_ids=eos_token_ids,
                 include_attention_mask=not config.pack_sequences,
             )
-        if config.pack_sequences:
-            rows = coordinated_pack(
-                rows,
-                seq_length=config.max_length,
-                strategy=config.packing_strategy,
-                split=split,
-                num_proc=resolve_map_num_proc(config.num_proc),
-            )
+            if config.pack_sequences:
+                rows = coordinated_pack(
+                    rows,
+                    seq_length=config.max_length,
+                    strategy=config.packing_strategy,
+                    split=split,
+                    num_proc=resolve_map_num_proc(config.num_proc),
+                )
         tokenized[split] = rows
     return tokenized
 

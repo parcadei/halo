@@ -1,6 +1,7 @@
 """Rank-coordinated dataset map, filter, whole-dataset transform and pack: the load rank runs each operation to a
 deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` to a directory all ranks share."""
 
+import bisect
 import contextlib
 import functools
 import hashlib
@@ -15,6 +16,7 @@ import struct
 import sys
 import types
 import uuid
+from collections import defaultdict, deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -451,6 +453,172 @@ _PACK_TASK_ID_STRUCT = struct.Struct("<i")
 _PACK_HEADER_STRUCT = struct.Struct("<iQ")
 _PACK_MAX_ERROR_BYTES = 4000
 _PACK_MISSING_TASK = object()
+_FAST_BFD_INT32_MAX = (1 << 31) - 1
+# Benchmarks on 100k FineWeb-Edu docs peak at 8 GIL-free NumPy gather threads (77 ms vs 201 ms single-threaded).
+_MAX_FAST_BFD_GATHER_WORKERS = 8
+
+
+def plan_bfd_batch(trunc_lens: np.ndarray, seq_length: int) -> tuple[list[list[int]], list[int]]:
+    """Exact TRL best-fit-decreasing bin assignment over positive truncated document lengths ``<= seq_length``."""
+    order = np.argsort(-trunc_lens, kind="stable")
+    sorted_lens = trunc_lens[order].tolist()
+    sorted_idx = order.tolist()
+
+    active_spaces: list[int] = []
+    space_to_bins: dict[int, deque[int]] = defaultdict(deque)
+    bins_ids: list[list[int]] = []
+    bins_len: list[int] = []
+
+    for length, idx in zip(sorted_lens, sorted_idx, strict=True):
+        if length == seq_length:
+            bins_ids.append([idx])
+            bins_len.append(seq_length)
+            continue
+        pos = bisect.bisect_left(active_spaces, length)
+        if pos < len(active_spaces):
+            space = active_spaces[pos]
+            queue = space_to_bins[space]
+            bin_idx = queue.popleft()
+            if not queue:
+                del active_spaces[pos]
+            bins_ids[bin_idx].append(idx)
+            bins_len[bin_idx] += length
+            remaining = space - length
+        else:
+            bin_idx = len(bins_ids)
+            bins_ids.append([idx])
+            bins_len.append(length)
+            remaining = seq_length - length
+        if remaining > 0:
+            rem_queue = space_to_bins[remaining]
+            if not rem_queue:
+                bisect.insort(active_spaces, remaining)
+            rem_queue.append(bin_idx)
+    return bins_ids, bins_len
+
+
+def _supports_fast_bfd_table(table: pa.Table, seq_length: int) -> bool:
+    """Whether every column of ``table`` is a non-null integer list eligible for vectorized BFD packing."""
+    if seq_length <= 0 or table.num_columns == 0:
+        return False
+    for column in table.columns:
+        col_type = column.type
+        if not (pa.types.is_list(col_type) or pa.types.is_large_list(col_type)):
+            return False
+        if not pa.types.is_integer(col_type.value_type) or column.null_count != 0:
+            return False
+    return True
+
+
+def _empty_bfd_batch_table(names: list[str], col_types: list[pa.DataType]) -> pa.Table:
+    """Zero-row Arrow table matching TRL ``_pack_bfd`` output schema for an all-empty input batch."""
+    seq_val_type = pa.int64() if pa.types.is_large_list(col_types[0]) else pa.int32()
+    arrays = [pa.array([], type=col_type) for col_type in col_types]
+    arrays.append(pa.array([], type=pa.list_(seq_val_type)))
+    return pa.Table.from_arrays(arrays, names=[*names, "seq_lengths"])
+
+
+def _extract_batch_column_buffers(col: pa.Array) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return ``(rel_offsets, values)`` views for a single non-null integer list array, or ``None`` if values have nulls."""
+    if col.null_count != 0:
+        return None
+    offs = col.offsets.to_numpy(zero_copy_only=False)
+    base = int(offs[0])
+    end = int(offs[-1])
+    sliced_vals = col.values.slice(base, end - base)
+    if sliced_vals.null_count != 0:
+        return None
+    return offs - base, sliced_vals.to_numpy(zero_copy_only=False)
+
+
+def _materialize_fast_bfd_batch(plan: tuple[Any, ...]) -> pa.Table:
+    """Gather all columns of one planned BFD batch into a single packed Arrow table (releases the GIL in NumPy)."""
+    names, col_types, col_buffers, bins_ids, bins_len, trunc_lens, valid_idx = plan
+    if not bins_ids:
+        return _empty_bfd_batch_table(names, col_types)
+
+    n_valid = len(trunc_lens)
+    flat_order = np.fromiter((idx for bin_ids in bins_ids for idx in bin_ids), dtype=np.int32, count=n_valid)
+    src_rows = valid_idx[flat_order] if valid_idx is not None else flat_order
+    packed_lengths = trunc_lens[flat_order]
+    total_tokens = int(packed_lengths.sum())
+
+    use_int64_idx = total_tokens > _FAST_BFD_INT32_MAX or any(
+        len(vals) > _FAST_BFD_INT32_MAX for _, vals in col_buffers
+    )
+    idx_dtype = np.int64 if use_int64_idx else np.int32
+    lens_idx = packed_lengths.astype(idx_dtype, copy=False)
+    dst_ends = np.cumsum(lens_idx, dtype=idx_dtype)
+    dst_starts = dst_ends - lens_idx
+    pos_arange = np.arange(total_tokens, dtype=idx_dtype)
+
+    out_arrays: list[pa.Array] = []
+    for col_type, (rel_offs, vals) in zip(col_types, col_buffers, strict=True):
+        src_starts = rel_offs[:-1][src_rows].astype(idx_dtype, copy=False)
+        gather_idx = pos_arange - np.repeat(dst_starts - src_starts, lens_idx)
+        gathered = vals[gather_idx]
+        is_large = pa.types.is_large_list(col_type)
+        off_dtype = np.int64 if is_large else np.int32
+        row_offs = np.empty(len(bins_len) + 1, dtype=off_dtype)
+        row_offs[0] = 0
+        np.cumsum(bins_len, dtype=off_dtype, out=row_offs[1:])
+        list_cls = pa.LargeListArray if is_large else pa.ListArray
+        out_arrays.append(list_cls.from_arrays(pa.array(row_offs), pa.array(gathered, type=col_type.value_type)))
+
+    seq_val_type = pa.int64() if pa.types.is_large_list(col_types[0]) else pa.int32()
+    seq_offs = np.empty(len(bins_ids) + 1, dtype=np.int32)
+    seq_offs[0] = 0
+    np.cumsum([len(bin_ids) for bin_ids in bins_ids], dtype=np.int32, out=seq_offs[1:])
+    seq_vals = pa.array(packed_lengths.astype(seq_val_type.to_pandas_dtype(), copy=False), type=seq_val_type)
+    out_arrays.append(pa.ListArray.from_arrays(pa.array(seq_offs, type=pa.int32()), seq_vals))
+    return pa.Table.from_arrays(out_arrays, names=[*names, "seq_lengths"])
+
+
+def _try_fast_pack_bfd_in_memory(
+    arrow_rows: Dataset,
+    starts: Sequence[int],
+    seq_length: int,
+    num_proc: int,
+) -> list[pa.Table] | None:
+    """Vectorized in-memory BFD matching TRL ``_pack_bfd`` without a 2nd fork or IPC pipes; ``None`` falls back."""
+    plans: list[tuple[Any, ...]] = []
+    for start in starts:
+        batch = arrow_rows[start : start + _PACK_BATCH_ROWS]
+        if any(col.num_chunks != 1 for col in batch.columns):
+            batch = batch.combine_chunks()
+        names = list(batch.column_names)
+        col_types = [col.type for col in batch.columns]
+        col_buffers: list[tuple[np.ndarray, np.ndarray]] = []
+        for col in batch.columns:
+            extracted = _extract_batch_column_buffers(col.chunks[0])
+            if extracted is None:
+                return None
+            col_buffers.append(extracted)
+        base_lens = np.diff(col_buffers[0][0])
+        for rel_offs, _ in col_buffers[1:]:
+            if not np.array_equal(np.diff(rel_offs), base_lens):
+                return None
+        non_empty = base_lens > 0
+        if np.all(non_empty):
+            valid_idx = None
+            valid_lens = base_lens
+        else:
+            valid_idx = np.nonzero(non_empty)[0].astype(np.int32)
+            valid_lens = base_lens[valid_idx]
+        if len(valid_lens) == 0:
+            return None
+        trunc_lens = np.minimum(valid_lens, seq_length)
+        batch_tokens = int(trunc_lens.sum())
+        if batch_tokens > _FAST_BFD_INT32_MAX and any(not pa.types.is_large_list(t) for t in col_types):
+            return None
+        bins_ids, bins_len = plan_bfd_batch(trunc_lens, seq_length)
+        plans.append((names, col_types, col_buffers, bins_ids, bins_len, trunc_lens, valid_idx))
+
+    gather_workers = max(1, min(_MAX_FAST_BFD_GATHER_WORKERS, num_proc, len(plans)))
+    if _maps_in_workers(gather_workers) and len(plans) > 1:
+        with ThreadPoolExecutor(max_workers=gather_workers) as pool:
+            return list(pool.map(_materialize_fast_bfd_batch, plans))
+    return [_materialize_fast_bfd_batch(plan) for plan in plans]
 
 
 def _write_all_fd(fd: int, data: bytes | bytearray | memoryview) -> None:
@@ -792,18 +960,22 @@ def _pack_in_memory(
     def _pack_one(start: int) -> pa.Table:
         return packer(arrow_rows[start : start + _PACK_BATCH_ROWS], seq_length)
 
-    use_fork = (
-        sys.platform.startswith("linux") and hasattr(os, "fork") and _maps_in_workers(num_proc) and len(starts) > 1
-    )
-    if use_fork:
-        packed_chunks = _pack_forked(arrow_rows, starts, seq_length, packer, num_proc)
-    else:
-        workers = max(1, min(_MAX_IN_MEMORY_PACK_WORKERS, num_proc, len(starts)))
-        if _maps_in_workers(workers) and len(starts) > 1:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                packed_chunks = list(pool.map(_pack_one, starts))
+    packed_chunks: list[pa.Table] | None = None
+    if strategy == "bfd" and _supports_fast_bfd_table(documents.data, seq_length):
+        packed_chunks = _try_fast_pack_bfd_in_memory(arrow_rows, starts, seq_length, num_proc)
+    if packed_chunks is None:
+        use_fork = (
+            sys.platform.startswith("linux") and hasattr(os, "fork") and _maps_in_workers(num_proc) and len(starts) > 1
+        )
+        if use_fork:
+            packed_chunks = _pack_forked(arrow_rows, starts, seq_length, packer, num_proc)
         else:
-            packed_chunks = [_pack_one(start) for start in starts]
+            workers = max(1, min(_MAX_IN_MEMORY_PACK_WORKERS, num_proc, len(starts)))
+            if _maps_in_workers(workers) and len(starts) > 1:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    packed_chunks = list(pool.map(_pack_one, starts))
+            else:
+                packed_chunks = [_pack_one(start) for start in starts]
     non_empty = [chunk for chunk in packed_chunks if chunk.num_rows > 0]
     packed_table = pa.concat_tables(non_empty) if non_empty else packed_chunks[0]
     if (
