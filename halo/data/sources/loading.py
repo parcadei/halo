@@ -31,7 +31,6 @@ from halo.data.preprocessed.metadata import is_preprocessed_dataset, load_prepro
 from halo.data.preprocessed.native_text_engine import (
     ensure_pq_unpack_lib_async,
     is_compiler_available,
-    unpack_parquet_compressed_plain_pages_native,
     unpack_parquet_plain_pages_native,
 )
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE
@@ -415,7 +414,6 @@ def _scan_parquet_column_pages(
     start: int,
     end: int,
     expected_rows: int,
-    min_pages: int = _MIN_PARALLEL_PARQUET_PAGES,
 ) -> list[tuple[tuple[object, ...], int, int]] | None:
     """Scan Thrift v1 page headers for a non-null string column chunk; returns ``None`` on any unsupported page."""
     if start < 0 or end > len(mv) or start >= end:
@@ -452,7 +450,7 @@ def _scan_parquet_column_pages(
             pos += comp
     except (IndexError, ValueError):
         return None
-    if pos != end or total_rows != expected_rows or len(pages) < min_pages:
+    if pos != end or total_rows != expected_rows or len(pages) < _MIN_PARALLEL_PARQUET_PAGES:
         return None
     return pages
 
@@ -734,136 +732,20 @@ def _try_read_parquet_parallel_pages(path: str, file_mm: mmap.mmap) -> tuple[pa.
         if not parallel_specs:
             return None
 
-        # Fast 1-pass C99 Snappy/NONE/ZSTD decompress + PLAIN unpack directly from mmap (zero intermediate page copies).
-        native_stream_specs: list[
-            tuple[
-                str,
-                str | None,
-                bool,
-                bool,
-                list[tuple[tuple[object, ...], int, int]],
-                list[tuple[tuple[object, ...], int, int]],
-            ]
-        ] = []
-        if use_native:
-            all_native_streamable = True
-            for _, col_name, codec_name, is_large, has_def, pages in parallel_specs:
-                if codec_name not in (None, "snappy", "zstd"):
-                    all_native_streamable = False
-                    break
-                has_dict = bool(pages) and pages[0][0][0] == 2
-                plain_start = 1 if has_dict else 0
-                while plain_start < len(pages) and pages[plain_start][0][0] == 0 and pages[plain_start][0][3][1] != 0:
-                    plain_start += 1
-                plain_pages = pages[plain_start:]
-                if len(plain_pages) < _MIN_PARALLEL_PARQUET_PAGES or any(
-                    h[0] != 0 or h[3][1] != 0 for h, _, _ in plain_pages
-                ):
-                    all_native_streamable = False
-                    break
-                native_stream_specs.append((col_name, codec_name, is_large, has_def, pages[:plain_start], plain_pages))
-            if not all_native_streamable:
-                native_stream_specs.clear()
-
-        if native_stream_specs:
-
-            def _decode_dict_prefix(
-                dict_pages: list[tuple[tuple[object, ...], int, int]],
-                cname: str | None,
-                is_large: bool,
-                has_def: bool,
-            ) -> pa.Array | None:
-                if not dict_pages:
-                    return None
-                codec = pa.Codec(cname) if cname is not None else None
-                raw_dict: list[pa.Buffer] = []
-                for hdr, s, e in dict_pages:
-                    smv = mv[s:e]
-                    try:
-                        if codec is None:
-                            raw_dict.append(pa.py_buffer(smv.tobytes()))
-                        else:
-                            raw_dict.append(codec.decompress(pa.py_buffer(smv), int(hdr[1])))
-                    finally:
-                        smv.release()
-                chunked = _unpack_string_column_pages(dict_pages, raw_dict, is_large=is_large, has_def_levels=has_def)
-                return chunked.combine_chunks() if chunked is not None else None
-
-            n_bg = 1 + (1 if other_col_names else 0) + sum(1 for s in native_stream_specs if s[4])
-            n_c99_threads = max(1, cpus - min(2, 1 + (1 if other_col_names else 0)))
-            with ThreadPoolExecutor(max_workers=max(1, n_bg)) as pool:
-                fp_future = pool.submit(_parquet_content_fingerprint_from_mm, file_mm)
-                other_future = (
-                    pool.submit(_read_parquet_table_fast, path, columns=other_col_names) if other_col_names else None
-                )
-                dict_futures = {
-                    col_name: pool.submit(_decode_dict_prefix, dict_pages, cname, is_large, has_def)
-                    for col_name, cname, is_large, has_def, dict_pages, _ in native_stream_specs
-                    if dict_pages
-                }
-                native_plain_by_col: dict[str, list[pa.Array]] = {}
-                native_ok = True
-                for col_name, cname, is_large, has_def, _, plain_pages in native_stream_specs:
-                    plain_chunks = unpack_parquet_compressed_plain_pages_native(
-                        file_mm,
-                        [s for _, s, _ in plain_pages],
-                        [e - s for _, s, e in plain_pages],
-                        [int(h[1]) for h, _, _ in plain_pages],
-                        [int(h[3][0]) for h, _, _ in plain_pages],
-                        codec_name=cname,
-                        has_def_levels=has_def,
-                        is_large=is_large,
-                        num_threads=n_c99_threads,
-                    )
-                    if plain_chunks is None:
-                        native_ok = False
-                        break
-                    native_plain_by_col[col_name] = plain_chunks
-
-                other_table = other_future.result() if other_future is not None else None
-                fingerprint = fp_future.result()
-                dict_arr_by_col = {col_name: fut.result() for col_name, fut in dict_futures.items()}
-
-            if native_ok:
-                decoded_native: dict[str, pa.ChunkedArray] = {}
-                for col_name, _, is_large, _, dict_pages, _ in native_stream_specs:
-                    arrow_type = pa.large_string() if is_large else pa.string()
-                    col_chunks: list[pa.Array] = []
-                    if dict_pages:
-                        d_arr = dict_arr_by_col.get(col_name)
-                        if d_arr is None:
-                            native_ok = False
-                            break
-                        if len(d_arr) > 0:
-                            col_chunks.append(d_arr)
-                    col_chunks.extend(native_plain_by_col[col_name])
-                    if len(col_chunks) == 2 and len(native_plain_by_col[col_name]) == 1 and dict_pages:
-                        col_chunks = [pa.concat_arrays(col_chunks)]
-                    decoded_native[col_name] = pa.chunked_array(col_chunks, type=arrow_type)
-                if native_ok:
-                    columns: list[pa.ChunkedArray] = [
-                        decoded_native[field.name] if field.name in decoded_native else other_table.column(field.name)
-                        for field in arrow_schema
-                    ]
-                    return pa.Table.from_arrays(columns, schema=arrow_schema), fingerprint
-
-        # Flatten all page decompression tasks across eligible columns into one GIL-free C++ pool.
+        # Flatten all page decompression tasks across eligible columns into one dynamic GIL-free C++ pool.
         flat_tasks: list[tuple[int, int, str | None, int, int, int]] = []
         for spec_idx, (_, _, codec_name, _, _, pages) in enumerate(parallel_specs):
             for page_idx, (hdr, s, e) in enumerate(pages):
                 flat_tasks.append((spec_idx, page_idx, codec_name, s, e, int(hdr[1])))
 
-        # Reserve slots for the content fingerprint and any non-string columns so all tasks start with zero queueing.
-        n_decomp_slots = max(1, cpus - 1 - (1 if other_col_names else 0))
-        n_workers = min(n_decomp_slots, len(flat_tasks))
-        buckets = [flat_tasks[i::n_workers] for i in range(n_workers)]
+        # Dynamic work-stealing lets fp/other threads join Snappy immediately once finished and avoids stragglers.
+        task_iter = iter(flat_tasks)
+        n_workers = min(cpus, len(flat_tasks))
 
-        def _decompress_bucket(
-            items: list[tuple[int, int, str | None, int, int, int]],
-        ) -> list[tuple[int, int, pa.Buffer]]:
+        def _decompress_dynamic() -> list[tuple[int, int, pa.Buffer]]:
             codecs: dict[str, pa.Codec] = {}
             out: list[tuple[int, int, pa.Buffer]] = []
-            for spec_idx, page_idx, cname, s, e, uncomp in items:
+            for spec_idx, page_idx, cname, s, e, uncomp in task_iter:
                 slice_mv = mv[s:e]
                 try:
                     if cname is None:
@@ -883,7 +765,7 @@ def _try_read_parquet_parallel_pages(path: str, file_mm: mmap.mmap) -> tuple[pa.
             other_future = (
                 pool.submit(_read_parquet_table_fast, path, columns=other_col_names) if other_col_names else None
             )
-            decomp_futures = [pool.submit(_decompress_bucket, bucket) for bucket in buckets]
+            decomp_futures = [pool.submit(_decompress_dynamic) for _ in range(n_workers)]
             decomp_buckets = [fut.result() for fut in decomp_futures]
             other_table = other_future.result() if other_future is not None else None
             fingerprint = fp_future.result()

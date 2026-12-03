@@ -5,19 +5,15 @@ import contextlib
 import hashlib
 import json
 import logging
-import mmap
 import os
 import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 
-import pyarrow as pa
-import pyarrow.parquet as pq
 import transformers
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
-from datasets.table import InMemoryTable
 from filelock import FileLock, Timeout
 from huggingface_hub import HfApi, upload_folder
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
@@ -32,52 +28,26 @@ from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import (
-    _PACK_BATCH_ROWS,
     dataset_num_proc_override,
     ensure_cache_dir,
     resolve_map_num_proc,
-    run_load_rank_first,
     scratch_dataset_maps,
 )
-from halo.data.pipeline.rejected_rows import report_rejected_rows
-from halo.data.preprocessed import preparation as _preparation_module
-from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig
+from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.native_text_engine import (
-    build_2list_i32_ipc_templates,
-    ensure_bpe_lib_async,
+    ensure_native_lib_async,
     is_compiler_available,
     is_native_bpe_eligible_json,
-    stream_parquet_bpe_bfd_to_ipc_native,
 )
 from halo.data.preprocessed.preparation import preprocess_dataset
-from halo.data.preprocessed.shard_index import write_stamped_sidecar
-from halo.data.preprocessed.text_batch import (
-    _get_awkward,
-    _try_resolve_native_bpe_model,
-    start_bfd_planner_pool,
-    start_hf_parity_session,
-)
+from halo.data.preprocessed.text_batch import _get_awkward, start_bfd_planner_pool, start_hf_parity_session
 from halo.data.render_columns import reject_missing_render_column
-from halo.data.sources.loading import (
-    _PARQUET_CODEC_MAP,
-    _parquet_content_fingerprint_from_mm,
-    _scan_parquet_column_pages,
-    _unpack_string_column_pages,
-    load_dataset_from_source,
-    split_train_test,
-    start_overlapped_local_parquet_load,
-)
+from halo.data.sources.loading import load_dataset_from_source, split_train_test, start_overlapped_local_parquet_load
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
 from halo.data.sources.s3_client import S3Client
-from halo.data.vlm_detection import VLM_IMAGE_COLUMNS
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
-from halo.model_loading.tokenizer_setup import (
-    adopt_tokenizer_chat_template,
-    reject_unrendered_reasoning_effort,
-    resolve_tokenizer,
-    set_run_chat_template,
-)
+from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
 
 logger = logging.getLogger(__name__)
 
@@ -362,7 +332,7 @@ def _try_fast_load_local_tokenizer(config: PreprocessingConfig) -> PreTrainedTok
         init_kwargs["name_or_path"] = model_dir
         if _can_defer_local_tokenizer(config, init_kwargs):
             if is_compiler_available() and is_native_bpe_eligible_json(tok_json_path):
-                ensure_bpe_lib_async()
+                ensure_native_lib_async()
             return _DEFERRED_LOCAL_TOKENIZER_CLS._create_deferred(tok_json_path, init_kwargs)
         return _TOKENIZERS_BACKEND(tokenizer_file=tok_json_path, **init_kwargs)
     except Exception:
@@ -647,262 +617,6 @@ def bake(
     logger.info("=" * 60)
 
 
-_DEFAULT_BAKE = bake
-_DEFAULT_PREPROCESS_DATASET = preprocess_dataset
-_STREAM_INT32_MAX = (1 << 31) - 1
-
-
-def _try_stream_bake_local_parquet_native(
-    args: PrepareDatasetArguments,
-    config: PreprocessingConfig,
-    tokenizer,
-    staged: str,
-) -> bool:
-    """Zero-materialization C99 streaming Parquet -> Snappy/ZSTD -> SIMD BPE -> BFD -> direct ``writev`` Arrow IPC."""
-    if (
-        not isinstance(args.input, str)
-        or not args.input.lower().endswith(".parquet")
-        or not os.path.isfile(args.input)
-        or args.test_size is not None
-        or not getattr(config, "pack_sequences", False)
-        or getattr(config, "packing_strategy", None) != "bfd"
-        or getattr(config, "num_shards", 1) != 1
-        or getattr(config, "is_vlm", False)
-        or getattr(config, "mode", None) != "text"
-        or getattr(config, "train_on_completions_only", False)
-        or getattr(config, "images_field", None)
-        or any(getattr(config, knob, None) for knob in TEMPLATE_COLUMN_KNOBS)
-    ):
-        return False
-
-    try:
-        pf = pq.ParquetFile(args.input)
-        meta = pf.metadata
-        if meta.num_row_groups != 1 or meta.num_rows <= 0:
-            return False
-        rg = meta.row_group(0)
-        arrow_schema = pf.schema_arrow
-        pq_schema = pf.schema
-        if len(arrow_schema) != rg.num_columns or len(pq_schema) != rg.num_columns:
-            return False
-        col_names = arrow_schema.names
-        if config.text_field not in col_names or any(name in VLM_IMAGE_COLUMNS for name in col_names):
-            return False
-        col_idx = col_names.index(config.text_field)
-        field = arrow_schema.field(col_idx)
-        col_meta = rg.column(col_idx)
-        pq_col = pq_schema.column(col_idx)
-        is_str = pa.types.is_string(field.type)
-        is_large_str = pa.types.is_large_string(field.type)
-        codec_key = col_meta.compression
-        if not (
-            (is_str or is_large_str)
-            and codec_key in _PARQUET_CODEC_MAP
-            and pq_col.max_repetition_level == 0
-            and pq_col.max_definition_level in (0, 1)
-            and (
-                pq_col.max_definition_level == 0
-                or (
-                    col_meta.statistics is not None
-                    and col_meta.statistics.has_null_count
-                    and col_meta.statistics.null_count == 0
-                )
-            )
-        ):
-            return False
-        codec_name = _PARQUET_CODEC_MAP[codec_key]
-        if codec_name not in (None, "snappy", "zstd"):
-            return False
-    except (OSError, ValueError, pa.ArrowException):
-        return False
-
-    reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
-    list_i32 = pa.list_(pa.int32())
-    empty_ds = Dataset(
-        InMemoryTable(pa.table({"input_ids": pa.array([], type=list_i32), "seq_lengths": pa.array([], type=list_i32)}))
-    )
-    templates = build_2list_i32_ipc_templates(empty_ds._data.table.schema)
-    if templates is None:
-        return False
-    schema_hdr, rb_tmpl = templates
-
-    has_def = pq_col.max_definition_level == 1
-    col_start = col_meta.dictionary_page_offset if col_meta.has_dictionary_page else col_meta.data_page_offset
-    col_end = col_start + col_meta.total_compressed_size
-    num_proc = resolve_map_num_proc(config.num_proc)
-    split_special_tokens = bool(getattr(tokenizer, "split_special_tokens", False))
-
-    with open(args.input, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as file_mm:
-        mv = memoryview(file_mm)
-        try:
-            pages = _scan_parquet_column_pages(mv, col_start, col_end, meta.num_rows, min_pages=1)
-            if pages is None:
-                return False
-            has_dict = bool(pages) and pages[0][0][0] == 2
-            plain_start = 1 if has_dict else 0
-            while plain_start < len(pages) and pages[plain_start][0][0] == 0 and pages[plain_start][0][3][1] != 0:
-                plain_start += 1
-            dict_pages = pages[:plain_start]
-            plain_pages = pages[plain_start:]
-            if any(h[0] != 0 or h[3][1] != 0 for h, _, _ in plain_pages):
-                return False
-
-            # Overlap 128-bit file content fingerprint with dict-prefix decode (zero wall-clock cost).
-            with ThreadPoolExecutor(max_workers=1) as fp_pool:
-                fp_future = fp_pool.submit(_parquet_content_fingerprint_from_mm, file_mm)
-                dict_arr: pa.Array | None = None
-                if dict_pages:
-                    codec = pa.Codec(codec_name) if codec_name is not None else None
-                    raw_dict: list[pa.Buffer] = []
-                    for hdr, s, e in dict_pages:
-                        smv = mv[s:e]
-                        try:
-                            if codec is None:
-                                raw_dict.append(pa.py_buffer(smv.tobytes()))
-                            else:
-                                raw_dict.append(codec.decompress(pa.py_buffer(smv), int(hdr[1])))
-                        finally:
-                            smv.release()
-                    dict_chunked = _unpack_string_column_pages(
-                        dict_pages, raw_dict, is_large=is_large_str, has_def_levels=has_def
-                    )
-                    if dict_chunked is None:
-                        return False
-                    dict_arr = dict_chunked.combine_chunks()
-                file_fp = fp_future.result()
-
-            page_comp_offs = [s for _, s, _ in plain_pages]
-            page_comp_lens = [e - s for _, s, e in plain_pages]
-            page_uncomp_lens = [int(h[1]) for h, _, _ in plain_pages]
-            page_n_vals = [int(h[3][0]) for h, _, _ in plain_pages]
-            page_row_starts: list[int] = []
-            cur_row = len(dict_arr) if dict_arr is not None else 0
-            for nv in page_n_vals:
-                page_row_starts.append(cur_row)
-                cur_row += nv
-            if cur_row != meta.num_rows:
-                return False
-
-            logger.info(f"Loading dataset from {args.input}")
-            logger.info("No test split, using entire dataset as train")
-            logger.info(f"  train: {meta.num_rows} examples")
-            logger.info(f"    columns: {col_names}")
-            logger.info(f"Processing dataset into {staged}")
-            logger.info(f"Tokenizing and packing train split ({meta.num_rows} examples)...")
-
-            train_dir = os.path.join(staged, "train")
-
-            def _run_stream():
-                native_model = _try_resolve_native_bpe_model(
-                    tokenizer, split_special_tokens=split_special_tokens, num_proc=num_proc
-                )
-                if native_model is None:
-                    return None
-                eos_id = native_model.eos_id if is_deferred_local_tokenizer(tokenizer) else tokenizer.eos_token_id
-                add_eos = config.append_eos and eos_id is not None
-                if eos_id is not None and not (0 <= eos_id <= _STREAM_INT32_MAX):
-                    return None
-                os.makedirs(train_dir, exist_ok=True)
-                streamed = stream_parquet_bpe_bfd_to_ipc_native(
-                    native_model,
-                    file_buf=file_mm,
-                    codec_name=codec_name,
-                    has_def_levels=has_def,
-                    page_comp_offs=page_comp_offs,
-                    page_comp_lens=page_comp_lens,
-                    page_uncomp_lens=page_uncomp_lens,
-                    page_n_vals=page_n_vals,
-                    page_row_starts=page_row_starts,
-                    dict_arr=dict_arr,
-                    n_docs=meta.num_rows,
-                    seq_length=config.max_length,
-                    batch_rows=_PACK_BATCH_ROWS,
-                    eos_id=eos_id,
-                    add_eos=add_eos,
-                    num_proc=num_proc,
-                    out_dir=train_dir,
-                    schema_hdr=schema_hdr,
-                    rb_tmpl=rb_tmpl,
-                )
-                if streamed is None:
-                    shutil.rmtree(train_dir, ignore_errors=True)
-                    return None
-                total_bins, total_kept, shard_files = streamed
-                if meta.num_rows > 0 and total_kept == 0:
-                    raise ValueError(
-                        f"Every example in the 'train' split was dropped during tokenization "
-                        f"({meta.num_rows} → 0). The usual cause is a wrong field name (check conversation_field / text_field) "
-                        f"or an assistant_message_template that does not match the rendered assistant turn, "
-                        f"not max_length={config.max_length}. Inspect one raw example against the config."
-                    )
-                report_rejected_rows(
-                    meta.num_rows,
-                    total_kept,
-                    f"tokenization of 'train' (rows over max_length={config.max_length})",
-                )
-                return total_bins, total_kept, shard_files, native_model.backend_hash, eos_id
-
-            stream_res = run_load_rank_first(_run_stream, operation_name="tokenizing and packing train")
-            if stream_res is None:
-                return False
-            total_bins, total_kept, shard_files, backend_hash, eos_id = stream_res
-        finally:
-            mv.release()
-
-    if not shard_files:
-        shutil.rmtree(staged, ignore_errors=True)
-        return False
-
-    fp_payload = (
-        f"ds:{file_fp}|{meta.num_rows}|{total_kept}|{config.text_field}"
-        f"|{config.max_length}|{config.append_eos}|bfd|{eos_id}|{split_special_tokens}|{backend_hash}"
-    )
-    fingerprint = hashlib.sha256(fp_payload.encode("utf-8")).hexdigest()[:32]
-    state = {
-        "_data_files": [{"filename": fname} for fname in shard_files],
-        "_fingerprint": fingerprint,
-        "_format_columns": None,
-        "_format_kwargs": {},
-        "_format_type": None,
-        "_output_all_columns": False,
-        "_split": "train",
-    }
-    with open(os.path.join(train_dir, "state.json"), "w", encoding="utf-8") as state_fh:
-        json.dump(state, state_fh, indent=2, sort_keys=True)
-    empty_ds._info.write_to_directory(train_dir)
-    with open(os.path.join(staged, "dataset_dict.json"), "w", encoding="utf-8") as dict_fh:
-        json.dump({"splits": ["train"]}, dict_fh)
-
-    metadata = PreprocessedDatasetMetadata(
-        model_name=config.model_name_or_path,
-        tokenizer_vocab_size=len(tokenizer),
-        rendered_chat_template=None,
-        eos_token_ids=None,
-        final_turn_closer_ids=None,
-        max_length=config.max_length,
-        packed=True,
-        packing_strategy="bfd",
-        train_on_completions_only=False,
-        is_vlm=False,
-        has_pixel_values=False,
-        num_shards=1,
-        total_train_examples=total_bins,
-        total_test_examples=0,
-        config=asdict(config),
-    )
-    write_stamped_sidecar(os.path.join(staged, METADATA_FILE), metadata)
-    logger.info(f"Saved metadata to {os.path.join(staged, METADATA_FILE)}")
-    logger.info("=" * 60)
-    logger.info("Preprocessing Complete")
-    logger.info("=" * 60)
-    logger.info(f"Train examples: {metadata.total_train_examples}")
-    logger.info(f"Test examples: {metadata.total_test_examples}")
-    logger.info(f"Num shards: {metadata.num_shards}")
-    logger.info(f"Packed: {metadata.packed}")
-    logger.info("=" * 60)
-    return True
-
-
 def run_dataset_preparation(args: PrepareDatasetArguments, config: PreprocessingConfig) -> None:
     """Refused under a multi-process launch and while another run bakes the same output; a dry run stops after the
     summary. The destination is checked before the input loads; a local output is baked beside it and swapped in."""
@@ -927,7 +641,7 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
         and os.path.isdir(config.model_name_or_path)
         and is_native_bpe_eligible_json(os.path.join(config.model_name_or_path, "tokenizer.json"))
     ):
-        ensure_bpe_lib_async()
+        ensure_native_lib_async()
     if config.pack_sequences:
         hf_config = AutoConfig.from_pretrained(config.model_name_or_path, **_pretrained_kwargs(config))
         reject_unpackable_family(
@@ -1038,24 +752,8 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
         tokenizer_or_processor = None
         try:
             if use_native_bpe:
-                # Native C99 Tekken BPE + fused BFD run in-process without forks, gigatoken, or awkward.
+                # Native C99 Parquet unpack + Tekken BPE + fused BFD run in-process without forks, gigatoken, or awkward.
                 tokenizer_or_processor = load_model(config)
-                can_stream_local = (
-                    output_type == "local"
-                    and bake is _DEFAULT_BAKE
-                    and preprocess_dataset is _DEFAULT_PREPROCESS_DATASET
-                    and _preparation_module.tokenize_dataset is _preparation_module._DEFAULT_TOKENIZE_DATASET
-                    and _preparation_module.coordinated_pack is _preparation_module._DEFAULT_COORDINATED_PACK
-                )
-                if can_stream_local:
-                    try:
-                        if _try_stream_bake_local_parquet_native(args, config, tokenizer_or_processor, staged):
-                            publish_local_output(staged, destination)
-                            logger.info("Done!")
-                            return
-                    except BaseException:
-                        shutil.rmtree(staged, ignore_errors=True)
-                        raise
                 dataset = load_input_dataset(args)
             else:
                 # Fork on the single-threaded main thread before any worker threads or Rayon pools exist:
