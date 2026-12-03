@@ -8,9 +8,11 @@ impossible and register pressure stays spill-free."""
 from __future__ import annotations
 
 import math
+import weakref
 from dataclasses import dataclass
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 try:
@@ -190,6 +192,7 @@ _varlen_plan_memo = TensorMemo(
     )
 )
 _dense_plan_cache: dict[tuple[int, int, str, int | None], PartitionPlan] = {}
+_cpu_cu_plan_cache: dict[tuple[int, int, str, int | None], tuple[weakref.ref, PartitionPlan]] = {}
 
 
 def get_partition_plan(
@@ -201,7 +204,7 @@ def get_partition_plan(
     chunk_indices: torch.Tensor | None,
     device: torch.device,
 ) -> PartitionPlan:
-    """Memoized partition plan: zero D2H syncs on dense batches and at most one per step on packed ``cu_seqlens``."""
+    """Memoized partition plan: zero D2H syncs on dense batches and at most one build per step on packed ``cu_seqlens``."""
     if cu_seqlens is None:
         key = (batch_size, seq_len, device.type, device.index)
         plan = _dense_plan_cache.get(key)
@@ -219,7 +222,15 @@ def get_partition_plan(
             _dense_plan_cache[key] = plan
         return plan
     if cu_seqlens_cpu is not None:
-        return build_partition_plan(
+        cpu_key = (id(cu_seqlens_cpu), int(cu_seqlens_cpu._version), device.type, device.index)
+        cached = _cpu_cu_plan_cache.get(cpu_key)
+        if cached is not None and cached[0]() is cu_seqlens_cpu:
+            plan = cached[1]
+            if chunk_indices is None or plan.chunk_indices is chunk_indices:
+                return plan
+        if len(_cpu_cu_plan_cache) > 64:
+            _cpu_cu_plan_cache.clear()
+        plan = build_partition_plan(
             batch_size=batch_size,
             seq_len=seq_len,
             cu_seqlens=cu_seqlens,
@@ -227,6 +238,8 @@ def get_partition_plan(
             chunk_indices=chunk_indices,
             device=device,
         )
+        _cpu_cu_plan_cache[cpu_key] = (weakref.ref(cu_seqlens_cpu), plan)
+        return plan
     return _varlen_plan_memo(cu_seqlens)
 
 
@@ -2559,7 +2572,7 @@ def persistent_gated_delta_rule(
     )
 
 
-def warm_persistent_gdn_kernels(
+def _warm_one_persistent_gdn_layout(
     *,
     key_dim: int,
     value_dim: int,
@@ -2569,12 +2582,11 @@ def warm_persistent_gdn_kernels(
     gate_dtype: torch.dtype,
     device: torch.device,
 ) -> None:
-    """Rank-local startup warmup compiling dense + varlen + multi-partition + save_h=True/False Triton kernels."""
     if triton is None or not _HAS_FLA_KERNELS or device.type != "cuda" or dtype not in _SUPPORTED_DTYPES:
         return
     num_v = value_dim // head_v_dim
     # Probe 1: short single-partition varlen + dense (save_h=True & False).
-    # Probe 2: 2048-token multi-partition (P=2, interior=0) and 2560-token (P=3, interior=1) to compile M_p + scan!
+    # Probe 2: 2048-token multi-partition (P=2, interior=0) and 2560-token (P=3, interior=1) to compile M_p + scan.
     for seq_len, cu_vals, save_h in (
         (128, None, True),
         (128, [0, 64, 128], True),
@@ -2605,3 +2617,87 @@ def warm_persistent_gdn_kernels(
                 save_h=save_h,
             )
             out.sum().backward()
+
+
+def warm_persistent_gdn_kernels(
+    model: nn.Module | None = None,
+    *,
+    key_dim: int = 2048,
+    value_dim: int = 4096,
+    head_k_dim: int = 128,
+    head_v_dim: int = 128,
+    dtype: torch.dtype = torch.bfloat16,
+    gate_dtype: torch.dtype = torch.float32,
+    device: torch.device | str | None = None,
+) -> None:
+    """Rank-local startup warmup compiling dense + varlen + multi-partition + ``save_h=True/False`` Triton kernels.
+
+    Accepts either a ``model`` (scanning all GDN modules for unique layouts) or explicit / default Qwen3.5 layout
+    dimensions (defaulting to Qwen3.5-35B-A3B ``key_dim=2048, value_dim=4096, head_k_dim=128, head_v_dim=128``)."""
+    if model is not None:
+        layouts: set[tuple[int, int, int, int, torch.dtype, torch.dtype, torch.device]] = set()
+        for module in model.modules():
+            if (
+                hasattr(module, "key_dim")
+                and hasattr(module, "value_dim")
+                and hasattr(module, "head_k_dim")
+                and hasattr(module, "head_v_dim")
+                and hasattr(module, "A_log")
+            ):
+                params = list(module.parameters())
+                if not params or params[0].device.type != "cuda":
+                    continue
+                mod_dev = params[0].device
+                mod_dt = next(
+                    (p.dtype for p in params if p.ndim >= 2 and p.dtype in _SUPPORTED_DTYPES), torch.bfloat16
+                )
+                mod_gdt = module.A_log.dtype if module.A_log.dtype in _SUPPORTED_DTYPES else torch.float32
+                layouts.add(
+                    (
+                        int(module.key_dim),
+                        int(module.value_dim),
+                        int(module.head_k_dim),
+                        int(module.head_v_dim),
+                        mod_dt,
+                        mod_gdt,
+                        mod_dev,
+                    )
+                )
+                if mod_dt == torch.float32:
+                    layouts.add(
+                        (
+                            int(module.key_dim),
+                            int(module.value_dim),
+                            int(module.head_k_dim),
+                            int(module.head_v_dim),
+                            torch.bfloat16,
+                            mod_gdt,
+                            mod_dev,
+                        )
+                    )
+        for kd, vd, hkd, hvd, dt, gdt, dev in sorted(layouts, key=str):
+            _warm_one_persistent_gdn_layout(
+                key_dim=kd,
+                value_dim=vd,
+                head_k_dim=hkd,
+                head_v_dim=hvd,
+                dtype=dt,
+                gate_dtype=gdt,
+                device=dev,
+            )
+        return
+
+    resolved_device = (
+        torch.device(device)
+        if device is not None
+        else (torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu"))
+    )
+    _warm_one_persistent_gdn_layout(
+        key_dim=int(key_dim),
+        value_dim=int(value_dim),
+        head_k_dim=int(head_k_dim),
+        head_v_dim=int(head_v_dim),
+        dtype=dtype,
+        gate_dtype=gate_dtype,
+        device=resolved_device,
+    )

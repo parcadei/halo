@@ -32,6 +32,7 @@ from halo.models.tape_sac import (
     _ReplayToken,
     can_subblock_checkpoint,
     compute_budget_alloc_bytes,
+    is_active_all_tier_0,
     layer_sac_context,
     register_tape_sac_replay,
     solve_tape_sac_policy,
@@ -498,3 +499,59 @@ def test_tape_sac_opt_out_guards(monkeypatch):
         extract_output_tensor=lambda o: o,
     )
     assert ctrl_probe.disabled
+
+
+def test_is_active_all_tier_0_tracks_active_controller_and_plain_uncheckpointed_layers():
+    m = _ToyBackbone(3, 8, use_reentrant=False)
+    layers = list(m.layers)
+    # With no active TapeSAC controller, reflects whether all layers are uncheckpointed.
+    assert not is_active_all_tier_0(layers)
+    for layer in layers:
+        layer.gradient_checkpointing = False
+    assert is_active_all_tier_0(layers)
+
+    # Inside an active TapeSAC controller, reflects exact assigned tier specs.
+    for layer in layers:
+        layer.gradient_checkpointing = True
+    ctrl = TapeSACController(allow_cpu_for_test=True)
+    ctrl._checked_eligibility = True
+    ctrl.calibrated = True
+    ctrl._is_ep = False
+    ctrl._layer_kinds = (KIND_GDN,) * 3
+    ctrl._allow_tier_2 = (True,) * 3
+    ctrl.snapshot = CalibrationSnapshot(
+        peak=10 * GIB,
+        head_phase_peak=10 * GIB,
+        backward_peak=10 * GIB,
+        reserved_peak=10 * GIB,
+        non_torch_bytes=0,
+        total_device_bytes=140 * GIB,
+        layer_input_bytes=0,
+        recompute_bytes_by_kind={KIND_GDN: 100 * MIB},
+        cal_tokens=8,
+    )
+    observed: list[bool] = []
+    for tiers in ((TIER_0, TIER_0, TIER_0), (TIER_0, TIER_1, TIER_0)):
+        ctrl.plan = types.SimpleNamespace(
+            tiers=tiers,
+            save_gdn_h=(True, True, True),
+            predicted_peak=11 * GIB,
+            budget_alloc=100 * GIB,
+            extra_bytes=1 * GIB,
+        )
+        x = torch.randn(1, 8, 8, requires_grad=True)
+
+        def _call():
+            observed.append(is_active_all_tier_0(layers))
+            return m(x)
+
+        ctrl.run_backbone_forward(
+            m,
+            layers,
+            batch_size=1,
+            seq_len=8,
+            device=x.device,
+            call_orig=_call,
+            extract_output_tensor=lambda o: o,
+        )
+    assert observed == [True, False]

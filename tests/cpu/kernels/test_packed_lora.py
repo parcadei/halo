@@ -22,9 +22,12 @@ except ImportError:  # pragma: no cover - CPU-only hosts without Triton
     _SILU_COMBINE = None
 
 from halo.kernels.packed_lora import (
+    _can_use_fused_lora_dx_1bit,
     _FusedMultiLinearFunction,
+    _next_graph_seed_and_salts,
     _PackedBaseCache,
     fused_single_lora_linear,
+    lora_graph_seed_context,
     try_fused_multi_linear,
     try_fused_packed_lora_linear,
 )
@@ -37,9 +40,11 @@ os.environ["TRITON_INTERPRET"] = "1"
 import torch
 from halo.kernels.packed_lora import (
     _split_3way_kernel,
+    _triton_fused_lora_dx_masked_add_1bit,
     _triton_multi_branch_dropout_fwd,
     _triton_multi_branch_masked_scale_add_1bit,
     _triton_multi_branch_masked_scale_add_u8,
+    lora_graph_seed_context,
 )
 import triton
 
@@ -102,6 +107,35 @@ _split_3way_kernel[(triton.cdiv(7, 4), 3)](
 )
 if not (torch.equal(o0, src[:, :48]) and torch.equal(o1, src[:, 48:64]) and torch.equal(o2, src[:, 64:])):
     findings.append("split_3way mismatch")
+
+# 3. GPU-seeded Philox4x32-7 dropout changes masks when gpu_seed advances and stays exact vs bitmask.
+gpu_seed = torch.tensor(1, dtype=torch.int64)
+xg = torch.randn((33, 64), dtype=torch.float32) + 2.5
+with lora_graph_seed_context(gpu_seed, base_salt=17):
+    xd1, bm1 = _triton_multi_branch_dropout_fwd(xg, [0.25, 0.25], need_mask=True)
+gpu_seed.add_(1)
+with lora_graph_seed_context(gpu_seed, base_salt=17):
+    xd2, bm2 = _triton_multi_branch_dropout_fwd(xg, [0.25, 0.25], need_mask=True)
+if torch.equal(bm1, bm2):
+    findings.append("gpu_seed dropout mask did not change after seed increment")
+
+# 4. Fused register-level dX += sum_b (mask_b ? eff_scale_b * (dH_b @ A_b) : 0) matches reference.
+for n_b, r_val, k_val in ((1, 16, 64), (2, 48, 72), (3, 64, 128)):
+    n_rows = 35
+    dx0 = torch.randn((n_rows, k_val), dtype=torch.float32)
+    dh_b = torch.randn((n_b, n_rows, r_val), dtype=torch.float32)
+    a_b = torch.randn((n_b, r_val, k_val), dtype=torch.float32)
+    scales_f = [1.0 / (1.0 - 0.1 * (i + 1)) for i in range(n_b)]
+    _, bm_f = _triton_multi_branch_dropout_fwd(dx0, [0.2] * n_b, need_mask=True, seeds=[11 + i for i in range(n_b)])
+    dx_got = dx0.clone()
+    _triton_fused_lora_dx_masked_add_1bit(dx_got, dh_b, a_b, bm_f, scales_f)
+    dx_ref = dx0.clone()
+    for b_i in range(n_b):
+        bits = ((bm_f[b_i].unsqueeze(-1) >> torch.arange(8, dtype=torch.uint8)) & 1).reshape(n_rows, k_val).bool()
+        dx_ref = dx_ref + torch.where(bits, torch.mm(dh_b[b_i], a_b[b_i]) * scales_f[b_i], torch.zeros_like(dx_ref))
+    if not torch.allclose(dx_got, dx_ref, rtol=1e-3, atol=1e-3):
+        err = (dx_got - dx_ref).abs().max().item()
+        findings.append(f"fused_dx nb={{n_b}} r={{r_val}} k={{k_val}} err={{err:.2e}}")
 
 print({_INTERPRET_MARKER!r} + "|".join(findings))
 """
@@ -456,6 +490,33 @@ def test_single_lora_linear_matches_reference_with_no_grad_and_bias():
         )
     ref = _ref_peft_linear_no_dropout(mod, x)
     torch.testing.assert_close(got.float(), ref.float(), rtol=2e-2, atol=2e-2)
+
+
+def test_lora_graph_seed_context_and_fused_dx_guards():
+    dev = torch.device("cpu")
+    assert _next_graph_seed_and_salts(2, dev) == (None, None)
+    seed = torch.tensor(5, dtype=torch.int64, device=dev)
+    with lora_graph_seed_context(seed, base_salt=100):
+        st1, salts1 = _next_graph_seed_and_salts(2, dev)
+        st2, salts2 = _next_graph_seed_and_salts(2, dev)
+        assert st1 is seed and st2 is seed
+        assert salts1 is not None and salts2 is not None
+        assert len(salts1) == 2 and len(set(salts1 + salts2)) == 4
+    assert _next_graph_seed_and_salts(2, dev) == (None, None)
+
+    # Exception inside context still cleans up thread-local state.
+    with pytest.raises(RuntimeError, match="boom"):
+        with lora_graph_seed_context(seed, base_salt=7):
+            assert _next_graph_seed_and_salts(1, dev)[0] is seed
+            raise RuntimeError("boom")
+    assert _next_graph_seed_and_salts(1, dev) == (None, None)
+
+    # CPU tensors rejected by fused 1-bit dX guard.
+    dx = torch.randn(8, 64, dtype=torch.bfloat16)
+    dh = torch.randn(2, 8, 16, dtype=torch.bfloat16)
+    a = torch.randn(2, 16, 64, dtype=torch.bfloat16)
+    assert not _can_use_fused_lora_dx_1bit(dx, dh, a, True)
+    assert not _can_use_fused_lora_dx_1bit(dx, dh, a, False)
 
 
 def test_packed_lora_triton_kernels_match_reference_interpreted():

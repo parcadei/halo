@@ -1050,6 +1050,25 @@ def get_or_create_tape_sac_controller(backbone: nn.Module) -> TapeSACController:
     return ctrl
 
 
+def is_active_all_tier_0(layers: Sequence[nn.Module]) -> bool:
+    """Whether the current backbone forward runs every layer in ``layers`` fully uncheckpointed (Tier-0):
+    either TapeSAC has assigned ``TIER_0`` to every layer, or no TapeSAC controller is active and no layer has
+    ``gradient_checkpointing=True``."""
+    if not layers:
+        return False
+    ctrl: TapeSACController | None = getattr(_local, "active_controller", None)
+    if ctrl is not None:
+        specs = ctrl._active_layer_specs
+        if len(specs) != len(layers):
+            return False
+        for layer in layers:
+            spec = specs.get(id(layer))
+            if spec is None or spec[1] != TIER_0:
+                return False
+        return True
+    return not any(bool(getattr(layer, "gradient_checkpointing", False)) for layer in layers)
+
+
 def can_subblock_checkpoint(layer: nn.Module, hidden_states: torch.Tensor) -> bool:
     """Whether ``layer._gradient_checkpointing_func`` can safely wrap an inner MLP/MoE sub-block (preserves
     ``RecomputeScope`` and satisfies reentrant input-grad requirements)."""

@@ -26,6 +26,7 @@ from fla.ops.utils import index as fla_index
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 from liger_kernel.transformers.model.loss_utils import unpack_cross_entropy_result
 from transformers import modeling_flash_attention_utils as flash_utils
+from transformers.integrations import flash_attention as fa_integrations
 from transformers.modeling_outputs import CausalLMOutputWithPast, MoeCausalLMOutputWithPast
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
@@ -40,7 +41,9 @@ from halo.kernels.fla_launch import (
     warm_fla_l2norm_layout,
 )
 from halo.kernels.fp32_matmul import mm_fp32
+from halo.kernels.fused_add_rmsnorm import fused_add_rmsnorm, warm_fused_add_rmsnorm_kernels
 from halo.kernels.fused_glu import GluCombine, is_silu_activation
+from halo.kernels.fused_qkv_qk_rope import fused_qkv_qk_norm_rope, warm_fused_qkv_qk_norm_rope_kernels
 from halo.kernels.gdn_ops import split_qkv_contiguous, warm_gdn_ops_kernels
 from halo.kernels.gdn_persistent import (
     persistent_gated_delta_rule,
@@ -57,6 +60,7 @@ from halo.kernels.packed_lora import (
 )
 from halo.kernels.partial_rope import gated_attn_output, partial_rope
 from halo.kernels.zero_centered_rmsnorm import zero_centered_rmsnorm
+from halo.models.attention.packed_position_ids import get_stashed_position_ids
 from halo.models.attention.selection import (
     _flash_build_imports,
     flash_attention_deterministic,
@@ -64,6 +68,7 @@ from halo.models.attention.selection import (
 )
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
+from halo.models.cuda_graph_blocks import active_static_graph_runner, get_or_create_static_graph_runner
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import config_model_types, text_config
 from halo.models.tape_sac import (
@@ -72,6 +77,7 @@ from halo.models.tape_sac import (
     can_subblock_checkpoint,
     current_layer_sac_state,
     get_or_create_tape_sac_controller,
+    is_active_all_tier_0,
     layer_sac_context,
     register_tape_sac_replay,
 )
@@ -988,9 +994,282 @@ def _build_fused_qwen3_5_attn_forward(modeling_module: ModuleType, orig_forward)
     return forward
 
 
+def _linear_out_features(proj: nn.Module) -> int:
+    base = proj.get_base_layer() if hasattr(proj, "get_base_layer") else proj
+    return int(base.out_features)
+
+
+def _norm_eps(module: nn.Module) -> float:
+    eps = getattr(module, "variance_epsilon", None)
+    if eps is None:
+        eps = module.eps
+    return float(eps)
+
+
+def _can_use_fused_qwen3_norm(module: nn.Module) -> bool:
+    return _is_rebindable_norm(module) and _is_qwen3_llama_norm_instance(module)
+
+
+def _can_use_fused_qwen3_5_norm(module: nn.Module) -> bool:
+    return _is_rebindable_norm(module) and _is_zero_centered_norm_instance(module)
+
+
+def _can_use_direct_bshd_fa_for_qwen3(
+    attn: nn.Module,
+    hidden_states: torch.Tensor,
+    cache,
+    kwargs: dict,
+) -> bool:
+    """Whether ``Qwen3Attention`` can call ``flash_utils._flash_attention_forward`` directly in contiguous BSHD
+    without BHSD/BSHD transpose round-trips, preserving custom attention registries and tree-attention semantics."""
+    if (
+        cache is not None
+        or not hidden_states.is_cuda
+        or hidden_states.device.type != "cuda"
+        or hidden_states.numel() == 0
+        or TREE_ATTENTION_KEY in kwargs
+        or kwargs.get("output_attentions", False)
+    ):
+        return False
+    impl = getattr(getattr(attn, "config", None), "_attn_implementation", None)
+    if impl not in ("flash_attention_2", "flash_attention_3", "flash_attention_4"):
+        return False
+    iface = qwen3_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(impl, None)
+    return iface is not None and inspect.unwrap(iface) is fa_integrations.flash_attention_forward
+
+
+def _can_use_fused_qwen3_qkv_qk_rope(
+    attn: nn.Module,
+    packed_qkv: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[int, int, int] | None:
+    if (
+        not packed_qkv.is_cuda
+        or packed_qkv.device.type != "cuda"
+        or packed_qkv.dtype not in _LORA_FAST_DTYPES
+        or packed_qkv.ndim != 3
+        or packed_qkv.numel() == 0
+    ):
+        return None
+    q_norm = getattr(attn, "q_norm", None)
+    k_norm = getattr(attn, "k_norm", None)
+    if q_norm is None or k_norm is None:
+        return None
+    if not (_can_use_fused_qwen3_norm(q_norm) and _can_use_fused_qwen3_norm(k_norm)):
+        return None
+    head_dim = int(attn.head_dim)
+    if head_dim <= 0 or (head_dim & 1) != 0:
+        return None
+    q_dim = _linear_out_features(attn.q_proj)
+    k_dim = _linear_out_features(attn.k_proj)
+    v_dim = _linear_out_features(attn.v_proj)
+    if k_dim != v_dim or q_dim % head_dim != 0 or k_dim % head_dim != 0:
+        return None
+    if q_dim + 2 * k_dim != packed_qkv.shape[-1]:
+        return None
+    if (
+        not cos.is_cuda
+        or not sin.is_cuda
+        or cos.ndim != 3
+        or sin.ndim != 3
+        or cos.shape[-1] != head_dim
+        or sin.shape[-1] != head_dim
+        or cos.shape[1] != packed_qkv.shape[1]
+        or sin.shape[1] != packed_qkv.shape[1]
+        or cos.shape[0] not in (1, packed_qkv.shape[0])
+        or sin.shape[0] not in (1, packed_qkv.shape[0])
+    ):
+        return None
+    return q_dim // head_dim, k_dim // head_dim, head_dim
+
+
+def _run_qwen3_qkv_qk_rope_bshd(
+    attn: nn.Module,
+    hidden_states: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute Qwen3 ``(q_bshd, k_bshd, v_bshd)`` directly in contiguous ``[B, S, H, D]`` layout, fusing
+    ``PackedQKV -> Q/K RMSNorm + Full RoPE + V`` in one Triton pass for packed LoRA projections."""
+    projs = (attn.q_proj, attn.k_proj, attn.v_proj)
+    packed_qkv = try_fused_packed_lora_linear(attn, "_halo_packed_qkv", projs, hidden_states, return_packed=True)
+    if packed_qkv is not None:
+        dims = _can_use_fused_qwen3_qkv_qk_rope(attn, packed_qkv, cos, sin)
+        if dims is not None:
+            num_q_heads, num_kv_heads, head_dim = dims
+            return fused_qkv_qk_norm_rope(
+                packed_qkv,
+                attn.q_norm.weight,
+                attn.k_norm.weight,
+                cos,
+                sin,
+                num_q_heads=num_q_heads,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                q_eps=_norm_eps(attn.q_norm),
+                k_eps=_norm_eps(attn.k_norm),
+            )
+        q_dim = _linear_out_features(attn.q_proj)
+        k_dim = _linear_out_features(attn.k_proj)
+        v_dim = _linear_out_features(attn.v_proj)
+        q_raw, k_raw, v_raw = packed_qkv.split((q_dim, k_dim, v_dim), dim=-1)
+    else:
+        projected = try_fused_multi_linear(projs, hidden_states)
+        if projected is not None:
+            q_raw, k_raw, v_raw = projected
+        else:
+            q_raw = attn.q_proj(hidden_states)
+            k_raw = attn.k_proj(hidden_states)
+            v_raw = attn.v_proj(hidden_states)
+
+    input_shape = hidden_states.shape[:-1]
+    hidden_shape = (*input_shape, -1, attn.head_dim)
+    q_bhsd = attn.q_norm(q_raw.reshape(hidden_shape)).transpose(1, 2)
+    k_bhsd = attn.k_norm(k_raw.reshape(hidden_shape)).transpose(1, 2)
+    q_bhsd, k_bhsd = qwen3_modeling.apply_rotary_pos_emb(q_bhsd, k_bhsd, cos, sin)
+    return (
+        q_bhsd.transpose(1, 2).contiguous(),
+        k_bhsd.transpose(1, 2).contiguous(),
+        v_raw.reshape(hidden_shape).contiguous(),
+    )
+
+
+def _run_qwen3_direct_bshd_fa(
+    attn: nn.Module,
+    q_bshd: torch.Tensor,
+    k_bshd: torch.Tensor,
+    v_bshd: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    **kwargs,
+) -> torch.Tensor:
+    """Direct BSHD FlashAttention dispatch matching ``transformers.integrations.flash_attention_forward`` without
+    BHSD/BSHD transpose round-trips."""
+    fa_kwargs = dict(kwargs)
+    if "position_ids" not in fa_kwargs:
+        stashed_pos = get_stashed_position_ids(attn)
+        if stashed_pos is not None:
+            fa_kwargs["position_ids"] = stashed_pos
+    is_causal = fa_kwargs.pop("is_causal", None)
+    if is_causal is None:
+        is_causal = attn.is_causal
+    sliding_window = fa_kwargs.pop("sliding_window", getattr(attn, "sliding_window", None))
+    softcap = fa_kwargs.pop("softcap", None)
+    s_aux = fa_kwargs.pop("s_aux", None)
+    for key in (
+        "dropout",
+        "softmax_scale",
+        "use_top_left_mask",
+        "target_dtype",
+        "attn_implementation",
+        "query_length",
+        "layer_idx",
+    ):
+        fa_kwargs.pop(key, None)
+    dropout = 0.0 if not attn.training else attn.attention_dropout
+    target_dtype = fa_integrations.get_target_dtype(q_bshd, attn)
+    return flash_utils._flash_attention_forward(
+        q_bshd,
+        k_bshd,
+        v_bshd,
+        attention_mask,
+        query_length=q_bshd.shape[1],
+        is_causal=is_causal,
+        dropout=dropout,
+        softmax_scale=attn.scaling,
+        sliding_window=sliding_window,
+        softcap=softcap,
+        use_top_left_mask=_USE_TOP_LEFT_MASK,
+        target_dtype=target_dtype,
+        attn_implementation=attn.config._attn_implementation,
+        layer_idx=getattr(attn, "layer_idx", None),
+        s_aux=(s_aux.to(q_bshd.dtype) if s_aux is not None else None),
+        **fa_kwargs,
+    )
+
+
+def _run_qwen3_attn_pre(
+    layer: nn.Module,
+    hidden_states: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Subgraph A for ``Qwen3DecoderLayer``: ``input_layernorm -> QKV + QK-RMSNorm + RoPE`` in contiguous BSHD."""
+    normed = layer.input_layernorm(hidden_states)
+    return _run_qwen3_qkv_qk_rope_bshd(layer.self_attn, normed, cos, sin)
+
+
+def _run_qwen3_post_attn_mlp(
+    layer: nn.Module,
+    residual: torch.Tensor,
+    attn_output: torch.Tensor,
+) -> torch.Tensor:
+    """Subgraph B for ``Qwen3DecoderLayer``: ``o_proj -> fused_add_rmsnorm -> SwiGLU MLP -> residual_add``."""
+    input_shape = residual.shape[:-1]
+    o_in = attn_output.reshape(*input_shape, -1)
+    if not o_in.is_contiguous():
+        o_in = o_in.contiguous()
+    o_out = layer.self_attn.o_proj(o_in)
+    post_norm = layer.post_attention_layernorm
+    if residual.is_cuda and residual.dtype in _LORA_FAST_DTYPES and _can_use_fused_qwen3_norm(post_norm):
+        residual2, normed = fused_add_rmsnorm(
+            residual, o_out, post_norm.weight, _norm_eps(post_norm), zero_centered=False
+        )
+    else:
+        residual2 = residual + o_out
+        normed = post_norm(residual2)
+    mlp_out = layer.mlp(normed)
+    return residual2 + mlp_out
+
+
+def _build_qwen3_graph_layer_fns(layer: nn.Module):
+    attn = layer.self_attn
+    mods_a = (layer.input_layernorm, attn.q_proj, attn.k_proj, attn.v_proj, attn.q_norm, attn.k_norm)
+    mods_b = (attn.o_proj, layer.post_attention_layernorm, layer.mlp)
+    return (
+        functools.partial(_run_qwen3_attn_pre, layer),
+        mods_a,
+        functools.partial(_run_qwen3_post_attn_mlp, layer),
+        mods_b,
+    )
+
+
+def _supports_qwen3_static_graphs(layers: list[nn.Module]) -> bool:
+    for layer in layers:
+        if type(layer) is not qwen3_modeling.Qwen3DecoderLayer:
+            return False
+        attn = getattr(layer, "self_attn", None)
+        if type(attn) is not qwen3_modeling.Qwen3Attention or "forward" in attn.__dict__:
+            return False
+        mods_a = (layer.input_layernorm, attn.q_proj, attn.k_proj, attn.v_proj, attn.q_norm, attn.k_norm)
+        mods_b = (attn.o_proj, layer.post_attention_layernorm, layer.mlp)
+        ids_a = {id(p) for m in mods_a for p in m.parameters()}
+        ids_b = {id(p) for m in mods_b for p in m.parameters()}
+        all_ids = {id(p) for p in layer.parameters()}
+        if not ids_a.isdisjoint(ids_b) or (ids_a | ids_b) != all_ids:
+            return False
+    return True
+
+
+def _can_use_qwen3_layer_split_path(
+    layer: nn.Module,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+    cache,
+    kwargs: dict,
+) -> bool:
+    if position_embeddings is None or cache is not None:
+        return False
+    attn = layer.self_attn
+    if type(attn) is not qwen3_modeling.Qwen3Attention or "forward" in attn.__dict__ or _has_any_hooks(attn):
+        return False
+    return _can_use_direct_bshd_fa_for_qwen3(attn, hidden_states, cache, kwargs)
+
+
 def _build_fused_qwen3_attn_forward(orig_forward):
-    """Fused ``Qwen3Attention.forward`` using zero-extra-VRAM packed frozen-base LoRA QKV projections (or full-SFT
-    shared-input multi-linear backward ``addmm``), preserving Liger RoPE, sliding window, and cache semantics."""
+    """Fused ``Qwen3Attention.forward`` using packed frozen-base LoRA QKV -> single-pass QK-RMSNorm+RoPE -> direct
+    contiguous BSHD FlashAttention when eligible (zero split/transpose/cat overhead), preserving Liger RoPE, sliding
+    window, custom attention registries, and cache semantics."""
 
     @takes_legacy_cache_names
     @functools.wraps(orig_forward)
@@ -1003,8 +1282,16 @@ def _build_fused_qwen3_attn_forward(orig_forward):
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         input_shape = hidden_states.shape[:-1]
-        hidden_shape = (*input_shape, -1, self.head_dim)
+        cos, sin = position_embeddings
+        if _can_use_direct_bshd_fa_for_qwen3(self, hidden_states, cache, kwargs):
+            q_bshd, k_bshd, v_bshd = _run_qwen3_qkv_qk_rope_bshd(self, hidden_states, cos, sin)
+            attn_output = _run_qwen3_direct_bshd_fa(self, q_bshd, k_bshd, v_bshd, attention_mask, **kwargs)
+            o_in = attn_output.reshape(*input_shape, -1)
+            if not o_in.is_contiguous():
+                o_in = o_in.contiguous()
+            return self.o_proj(o_in), None
 
+        hidden_shape = (*input_shape, -1, self.head_dim)
         projs = (self.q_proj, self.k_proj, self.v_proj)
         projected = try_fused_packed_lora_linear(
             self, "_halo_packed_qkv", projs, hidden_states, contiguous_outputs=True
@@ -1022,7 +1309,6 @@ def _build_fused_qwen3_attn_forward(orig_forward):
         key_states = self.k_norm(k_raw.view(hidden_shape)).transpose(1, 2)
         value_states = v_raw.view(hidden_shape).transpose(1, 2)
 
-        cos, sin = position_embeddings
         query_states, key_states = qwen3_modeling.apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
         if cache is not None:
@@ -1376,7 +1662,10 @@ def warm_qwen3_5_kernels(model: nn.Module) -> None:
     attn_layouts: set[tuple[int, int, torch.dtype, torch.device]] = set()
     fa3_probe_layouts: set[tuple[int, torch.dtype, torch.device]] = set()
     lora_warm_targets: set[tuple[torch.device, torch.dtype]] = set()
+    lora_ranks_by_key: dict[tuple[torch.device, torch.dtype], set[int]] = {}
     split3_dims_by_key: dict[tuple[torch.device, torch.dtype], set[tuple[int, int, int]]] = {}
+    add_norm_layouts: set[tuple[int, torch.dtype, torch.dtype, bool, bool, torch.device]] = set()
+    qkv_rope_layouts: set[tuple[int, int, int, torch.dtype, torch.dtype, bool, torch.device]] = set()
 
     text_cfg = text_config(getattr(model, "config", None))
     rope_params = getattr(text_cfg, "rope_parameters", None) or {}
@@ -1442,6 +1731,52 @@ def warm_qwen3_5_kernels(model: nn.Module) -> None:
                     if probe_dt in _LORA_FAST_DTYPES:
                         fa3_probe_layouts.add((head_dim, probe_dt, w.device))
 
+        lora_a_map = getattr(module, "lora_A", None)
+        if isinstance(lora_a_map, nn.ModuleDict):
+            for adapter_mod in lora_a_map.values():
+                aw = getattr(adapter_mod, "weight", None)
+                if isinstance(aw, torch.Tensor) and aw.is_cuda and aw.ndim == 2:
+                    warm_dt = torch.bfloat16 if aw.dtype == torch.float32 else aw.dtype
+                    if warm_dt in _TRITON_WARM_DTYPES:
+                        lora_ranks_by_key.setdefault((aw.device, warm_dt), set()).add(int(aw.shape[0]))
+
+        post_norm = getattr(module, "post_attention_layernorm", None)
+        if isinstance(post_norm, nn.Module) and _is_rebindable_norm(post_norm):
+            w = post_norm.weight
+            zc = _is_zero_centered_norm_instance(post_norm)
+            if zc or _is_qwen3_llama_norm_instance(post_norm):
+                x_dt = torch.bfloat16 if w.dtype == torch.float32 else w.dtype
+                if x_dt in _LORA_FAST_DTYPES:
+                    add_norm_layouts.add((int(w.shape[0]), x_dt, w.dtype, zc, bool(w.requires_grad), w.device))
+
+        if type(module).__name__ == "Qwen3Attention":
+            q_norm = getattr(module, "q_norm", None)
+            k_norm = getattr(module, "k_norm", None)
+            if (
+                isinstance(q_norm, nn.Module)
+                and isinstance(k_norm, nn.Module)
+                and _can_use_fused_qwen3_norm(q_norm)
+                and _can_use_fused_qwen3_norm(k_norm)
+            ):
+                qw = q_norm.weight
+                x_dt = torch.bfloat16 if qw.dtype == torch.float32 else qw.dtype
+                hd = int(module.head_dim)
+                if x_dt in _LORA_FAST_DTYPES and hd > 0 and (hd & 1) == 0:
+                    q_dim = _linear_out_features(module.q_proj)
+                    k_dim = _linear_out_features(module.k_proj)
+                    if q_dim % hd == 0 and k_dim % hd == 0:
+                        qkv_rope_layouts.add(
+                            (
+                                q_dim // hd,
+                                k_dim // hd,
+                                hd,
+                                x_dt,
+                                qw.dtype,
+                                bool(qw.requires_grad or k_norm.weight.requires_grad),
+                                qw.device,
+                            )
+                        )
+
         if type(module).__name__ in ("Qwen3Attention", *_QWEN3_5_ATTN_NAMES):
             q_w = getattr(getattr(module, "q_proj", None), "weight", None)
             k_w = getattr(getattr(module, "k_proj", None), "weight", None)
@@ -1496,6 +1831,27 @@ def warm_qwen3_5_kernels(model: nn.Module) -> None:
     for dim, x_dtype, w_dtype, device in sorted(norm_layouts, key=str):
         _warm_zero_centered_norm(dim, x_dtype, w_dtype, device)
 
+    for dim, x_dtype, w_dtype, zc, w_rg, device in sorted(add_norm_layouts, key=str):
+        warm_fused_add_rmsnorm_kernels(
+            dim=dim,
+            x_dtype=x_dtype,
+            w_dtype=w_dtype,
+            device=device,
+            zero_centered=zc,
+            weight_requires_grad=w_rg,
+        )
+
+    for nqh, nkvh, hd, x_dtype, w_dtype, w_rg, device in sorted(qkv_rope_layouts, key=str):
+        warm_fused_qkv_qk_norm_rope_kernels(
+            num_q_heads=nqh,
+            num_kv_heads=nkvh,
+            head_dim=hd,
+            dtype=x_dtype,
+            w_dtype=w_dtype,
+            device=device,
+            weight_requires_grad=w_rg,
+        )
+
     for head_dim, rotary_dim, dtype, device in sorted(attn_layouts, key=str):
         _warm_partial_rope_and_gate(head_dim, rotary_dim, dtype, device)
 
@@ -1508,6 +1864,7 @@ def warm_qwen3_5_kernels(model: nn.Module) -> None:
             dtype,
             branch_counts=(1, 2, 3, 4),
             split3_dims=tuple(sorted(split3_dims_by_key.get((device, dtype), ()))),
+            lora_ranks=tuple(sorted(lora_ranks_by_key.get((device, dtype), ()))),
         )
         # Warm packed and unpacked SwiGLU Triton kernels for both <=1024 and >1024 tile buckets.
         if dtype in _LORA_FAST_DTYPES:
@@ -1834,14 +2191,35 @@ def _build_tape_sac_text_model_forward(orig_forward):
                 else src.device
             )
         )
+        batch_size = int(src.shape[0])
+        seq_len = int(src.shape[1])
+        is_qwen3_backbone = isinstance(self, qwen3_modeling.Qwen3Model)
+
+        def _call_with_static_graphs():
+            if not is_qwen3_backbone or not _supports_qwen3_static_graphs(layers):
+                return _call_orig()
+            runner = get_or_create_static_graph_runner(self)
+            with runner.step_scope(
+                layers,
+                batch_size=batch_size,
+                seq_len=seq_len,
+                device=device,
+                all_tier_0=is_active_all_tier_0(layers),
+                build_layer_fns=_build_qwen3_graph_layer_fns,
+            ) as active_runner:
+                out = _call_orig()
+                if active_runner is not None:
+                    active_runner.track_step_output(_extract_backbone_hidden(out))
+                return out
+
         ctrl = get_or_create_tape_sac_controller(self)
         return ctrl.run_backbone_forward(
             self,
             layers,
-            batch_size=int(src.shape[0]),
-            seq_len=int(src.shape[1]),
+            batch_size=batch_size,
+            seq_len=seq_len,
             device=device,
-            call_orig=_call_orig,
+            call_orig=_call_with_static_graphs,
             extract_output_tensor=_extract_backbone_hidden,
         )
 
@@ -1885,25 +2263,41 @@ def _build_qwen3_5_decoder_layer_forward(orig_forward, *, is_moe: bool):
                     **kwargs,
                 )
 
-            hidden_states = residual + hidden_states
-            residual = hidden_states
-
-            def _run_mlp(h: torch.Tensor) -> torch.Tensor:
-                normed = self.post_attention_layernorm(h)
-                if is_moe:
-                    return _run_qwen3_5_ep_moe_overlap(self.mlp, normed)
-                out = self.mlp(normed)
-                return out[0] if isinstance(out, tuple) else out
-
             if (
                 tier == TIER_2
                 and self.training
                 and torch.is_grad_enabled()
                 and can_subblock_checkpoint(self, hidden_states)
             ):
+                hidden_states = residual + hidden_states
+                residual = hidden_states
+
+                def _run_mlp(h: torch.Tensor) -> torch.Tensor:
+                    normed = self.post_attention_layernorm(h)
+                    if is_moe:
+                        return _run_qwen3_5_ep_moe_overlap(self.mlp, normed)
+                    out = self.mlp(normed)
+                    return out[0] if isinstance(out, tuple) else out
+
                 mlp_out = self._gradient_checkpointing_func(_run_mlp, hidden_states)
             else:
-                mlp_out = _run_mlp(hidden_states)
+                post_norm = self.post_attention_layernorm
+                if (
+                    hidden_states.is_cuda
+                    and hidden_states.dtype in _LORA_FAST_DTYPES
+                    and _can_use_fused_qwen3_5_norm(post_norm)
+                ):
+                    residual, normed = fused_add_rmsnorm(
+                        residual, hidden_states, post_norm.weight, _norm_eps(post_norm), zero_centered=True
+                    )
+                else:
+                    residual = residual + hidden_states
+                    normed = post_norm(residual)
+                if is_moe:
+                    mlp_out = _run_qwen3_5_ep_moe_overlap(self.mlp, normed)
+                else:
+                    out = self.mlp(normed)
+                    mlp_out = out[0] if isinstance(out, tuple) else out
 
             return residual + mlp_out
 
@@ -1912,7 +2306,8 @@ def _build_qwen3_5_decoder_layer_forward(orig_forward, *, is_moe: bool):
 
 
 def _build_qwen3_decoder_layer_forward(orig_forward):
-    """``Qwen3DecoderLayer`` wrapper supporting TapeSAC Tier-0/1/2/F."""
+    """``Qwen3DecoderLayer`` wrapper supporting TapeSAC Tier-0/1/2/F, fused QKV+QK-Norm+RoPE + direct BSHD
+    FlashAttention + fused residual-add RMSNorm, and Tier-0 static-shape CUDA Graph subgraph replay."""
 
     @takes_legacy_cache_names
     @functools.wraps(orig_forward)
@@ -1927,6 +2322,40 @@ def _build_qwen3_decoder_layer_forward(orig_forward):
         **kwargs,
     ) -> torch.Tensor:
         with layer_sac_context(self) as (tier, _save_h):
+            if tier != TIER_2 and _can_use_qwen3_layer_split_path(
+                self, hidden_states, position_embeddings, cache, kwargs
+            ):
+                assert position_embeddings is not None
+                cos, sin = position_embeddings
+                runner = active_static_graph_runner()
+                fa_kwargs = dict(kwargs)
+                if position_ids is not None and "position_ids" not in fa_kwargs:
+                    fa_kwargs["position_ids"] = position_ids
+                if runner is not None and runner.is_replaying:
+                    layer_idx = runner.layer_index(self)
+                    if layer_idx is not None and runner.can_replay_layer(layer_idx, hidden_states, cos, sin):
+                        q_bshd, k_bshd, v_bshd = runner.replay_subgraph_a(layer_idx, hidden_states, cos, sin)
+                        attn_out = _run_qwen3_direct_bshd_fa(
+                            self.self_attn, q_bshd, k_bshd, v_bshd, attention_mask, **fa_kwargs
+                        )
+                        return runner.replay_subgraph_b(layer_idx, hidden_states, attn_out)
+
+                q_bshd, k_bshd, v_bshd = _run_qwen3_attn_pre(self, hidden_states, cos, sin)
+                attn_out = _run_qwen3_direct_bshd_fa(
+                    self.self_attn, q_bshd, k_bshd, v_bshd, attention_mask, **fa_kwargs
+                )
+                if runner is not None and runner.is_observing:
+                    layer_idx = runner.layer_index(self)
+                    if layer_idx is not None:
+                        runner.record_observation(
+                            layer_idx,
+                            hidden_states=hidden_states,
+                            cos=cos,
+                            sin=sin,
+                            attn_out=attn_out,
+                        )
+                return _run_qwen3_post_attn_mlp(self, hidden_states, attn_out)
+
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
             hidden_states, _ = self.self_attn(
@@ -1938,11 +2367,6 @@ def _build_qwen3_decoder_layer_forward(orig_forward):
                 position_embeddings=position_embeddings,
                 **kwargs,
             )
-            hidden_states = residual + hidden_states
-            residual = hidden_states
-
-            def _run_mlp(h: torch.Tensor) -> torch.Tensor:
-                return self.mlp(self.post_attention_layernorm(h))
 
             if (
                 tier == TIER_2
@@ -1950,9 +2374,27 @@ def _build_qwen3_decoder_layer_forward(orig_forward):
                 and torch.is_grad_enabled()
                 and can_subblock_checkpoint(self, hidden_states)
             ):
+                hidden_states = residual + hidden_states
+                residual = hidden_states
+
+                def _run_mlp(h: torch.Tensor) -> torch.Tensor:
+                    return self.mlp(self.post_attention_layernorm(h))
+
                 mlp_out = self._gradient_checkpointing_func(_run_mlp, hidden_states)
             else:
-                mlp_out = _run_mlp(hidden_states)
+                post_norm = self.post_attention_layernorm
+                if (
+                    hidden_states.is_cuda
+                    and hidden_states.dtype in _LORA_FAST_DTYPES
+                    and _can_use_fused_qwen3_norm(post_norm)
+                ):
+                    residual, normed = fused_add_rmsnorm(
+                        residual, hidden_states, post_norm.weight, _norm_eps(post_norm), zero_centered=False
+                    )
+                else:
+                    residual = residual + hidden_states
+                    normed = post_norm(residual)
+                mlp_out = self.mlp(normed)
 
             return residual + mlp_out
 

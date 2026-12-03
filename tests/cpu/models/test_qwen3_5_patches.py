@@ -6,6 +6,7 @@ bypass, fused GDN gate/beta/memo dispatch, post-load norm rebinding, and kernel 
 from __future__ import annotations
 
 import functools
+import inspect
 import math
 import types
 
@@ -16,6 +17,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from peft import LoraConfig
 from transformers.modeling_outputs import BaseModelOutputWithPast
+from transformers.models.qwen3 import configuration_qwen3 as qwen3_cfg
+from transformers.models.qwen3 import modeling_qwen3 as qwen3_modeling
 
 from halo.kernels.partial_rope import (
     _supports_triton_gated_attn,
@@ -30,6 +33,7 @@ from halo.kernels.zero_centered_rmsnorm import (
     zero_centered_rmsnorm,
     zero_centered_rmsnorm_eager,
 )
+from halo.models.attention.packed_position_ids import PositionIdsInjectingRegistry
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.families import qwen3_5
 from halo.models.families.qwen3_5 import (
@@ -1112,7 +1116,7 @@ def test_rebind_swiglu_mlps_and_qwen3_attention_packed_lora_integration(monkeypa
     monkeypatch.setattr(
         qwen3_5.ALL_ATTENTION_FUNCTIONS,
         "get_interface",
-        lambda impl, default: (lambda mod, q, k, v, mask, **kw: (q.transpose(1, 2).contiguous(), None)),
+        lambda impl, default: lambda mod, q, k, v, mask, **kw: (q.transpose(1, 2).contiguous(), None),
     )
 
     class _FakeQwen3Attn(nn.Module):
@@ -1230,6 +1234,68 @@ def test_liger_qwen3_moe_swiglu_rebind_and_decoder_layer_patches():
     qwen3_5.rebind_qwen3_5_and_qwen3_norms(m)
     assert isinstance(m.shared_expert.forward, functools.partial)
     assert m.shared_expert.forward.func is qwen3_5._fused_swiglu_mlp_forward
+
+
+def test_qwen3_split_subgraphs_parity_and_static_graph_guards(monkeypatch: pytest.MonkeyPatch):
+    torch.manual_seed(77)
+    cfg = qwen3_cfg.Qwen3Config(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        vocab_size=128,
+    )
+    cfg._attn_implementation = "eager"
+    layer = qwen3_modeling.Qwen3DecoderLayer(cfg, layer_idx=0)
+    assert qwen3_5._supports_qwen3_static_graphs([layer])
+
+    # Custom extra parameter on layer must fail _supports_qwen3_static_graphs cleanly.
+    layer_extra = qwen3_modeling.Qwen3DecoderLayer(cfg, layer_idx=0)
+    layer_extra.extra_p = nn.Parameter(torch.zeros(1))
+    assert not qwen3_5._supports_qwen3_static_graphs([layer_extra])
+
+    # Parity of _run_qwen3_attn_pre + eager attention + _run_qwen3_post_attn_mlp vs stock Qwen3DecoderLayer.
+    bsz, seq_len = 2, 7
+    x0 = torch.randn(bsz, seq_len, 32)
+    angles = torch.randn(1, seq_len, 4)
+    cos = torch.cat([angles.cos(), angles.cos()], dim=-1)
+    sin = torch.cat([angles.sin(), angles.sin()], dim=-1)
+
+    x_ref = x0.clone().requires_grad_(True)
+    y_ref = layer(x_ref, position_embeddings=(cos, sin))
+    y_ref.sum().backward()
+    ref_grads = {n: p.grad.clone() for n, p in layer.named_parameters()}
+    x_ref_grad = x_ref.grad.clone()
+
+    layer.zero_grad(set_to_none=True)
+    x_got = x0.clone().requires_grad_(True)
+    q_bshd, k_bshd, v_bshd = qwen3_5._run_qwen3_attn_pre(layer, x_got, cos, sin)
+    attn_out, _ = qwen3_modeling.eager_attention_forward(
+        layer.self_attn,
+        q_bshd.transpose(1, 2),
+        k_bshd.transpose(1, 2),
+        v_bshd.transpose(1, 2),
+        attention_mask=None,
+        scaling=layer.self_attn.scaling,
+    )
+    y_got = qwen3_5._run_qwen3_post_attn_mlp(layer, x_got, attn_out)
+    y_got.sum().backward()
+
+    torch.testing.assert_close(y_got, y_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(x_got.grad, x_ref_grad, atol=1e-5, rtol=1e-5)
+    for n, p in layer.named_parameters():
+        torch.testing.assert_close(p.grad, ref_grads[n], atol=1e-5, rtol=1e-5)
+
+    # _can_use_direct_bshd_fa_for_qwen3 rejects CPU, eager, tree attention, and custom monkeypatched registries.
+    assert not qwen3_5._can_use_direct_bshd_fa_for_qwen3(layer.self_attn, x0, None, {})
+    assert not qwen3_5._can_use_direct_bshd_fa_for_qwen3(layer.self_attn, x0, None, {TREE_ATTENTION_KEY: object()})
+    # Wrapped PositionIdsInjectingRegistry unwraps cleanly to transformers.integrations.flash_attention_forward.
+    wrapped_reg = PositionIdsInjectingRegistry(qwen3_modeling.ALL_ATTENTION_FUNCTIONS)
+    monkeypatch.setattr(qwen3_modeling, "ALL_ATTENTION_FUNCTIONS", wrapped_reg)
+    iface = qwen3_modeling.ALL_ATTENTION_FUNCTIONS.get_interface("flash_attention_2", None)
+    assert inspect.unwrap(iface) is qwen3_5.fa_integrations.flash_attention_forward
 
 
 if __name__ == "__main__":

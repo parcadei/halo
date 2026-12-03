@@ -421,3 +421,42 @@ def test_sm90_persistent_gdn_kernels_ptx_zero_wgmma_and_zero_local_spills():
         ptx = triton.compile(src, target=target, options={"num_warps": 4, "num_stages": 1}).asm["ptx"]
         assert "wgmma." not in ptx, f"{name} emitted SM90 wgmma instruction!"
         assert "st.local" not in ptx and "ld.local" not in ptx, f"{name} spilled registers to local memory!"
+
+
+def test_partition_plan_memoizes_cu_seqlens_cpu_and_warm_accepts_model_or_defaults():
+    cu = torch.tensor([0, 64, 192, 512], dtype=torch.int64)
+    p1 = gdn_persistent.get_partition_plan(
+        batch_size=1,
+        seq_len=512,
+        cu_seqlens=cu,
+        cu_seqlens_cpu=cu,
+        chunk_indices=None,
+        device=torch.device("cpu"),
+    )
+    p2 = gdn_persistent.get_partition_plan(
+        batch_size=1,
+        seq_len=512,
+        cu_seqlens=cu,
+        cu_seqlens_cpu=cu,
+        chunk_indices=None,
+        device=torch.device("cpu"),
+    )
+    assert p1 is p2
+    assert p1.part_meta.shape[0] == 3
+
+    # In-place mutation bumps tensor version and invalidates memoized plan.
+    cu[1] = 128
+    p3 = gdn_persistent.get_partition_plan(
+        batch_size=1,
+        seq_len=512,
+        cu_seqlens=cu,
+        cu_seqlens_cpu=cu,
+        chunk_indices=None,
+        device=torch.device("cpu"),
+    )
+    assert p3 is not p1
+    assert int(p3.part_meta[0, 2].item()) == 128
+
+    # warm_persistent_gdn_kernels must accept both model positional arg and keyword defaults cleanly on CPU.
+    gdn_persistent.warm_persistent_gdn_kernels(device=torch.device("cpu"))
+    gdn_persistent.warm_persistent_gdn_kernels(torch.nn.Linear(4, 4), device="cpu")
