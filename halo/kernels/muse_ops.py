@@ -9,6 +9,8 @@ import math
 import torch
 from torch.autograd.function import once_differentiable
 
+from halo.models.tape_sac import active_tape_sac_region
+
 try:
     import triton
     import triton.language as tl
@@ -2752,6 +2754,33 @@ class _CenteredRMSNormResidualAddAndNorm(torch.autograd.Function):
             scale2 = _centered_scale_torch(w2, add_in_weight_dtype)
             ffn_2d = (mid_f32 * rstd2.unsqueeze(-1) * scale2).to(residual.dtype)
 
+        region = active_tape_sac_region()
+        if region is not None and n_rows > 0:
+            if region.dry_run:
+                region.register_many((mid_2d, ffn_2d), None)
+                region.record_dry_run_saved(mid_2d)
+            else:
+                res_handle = region.capture(res_2d)
+                x_ref = x_2d.detach()
+                w1_ref = w1.detach()
+                w2_ref = w2.detach()
+                pe1 = float(post_eps)
+                pe2 = float(pre_eps)
+                aiwd = bool(add_in_weight_dtype)
+                region.register_many(
+                    (mid_2d, ffn_2d),
+                    lambda rh=res_handle,
+                    xr=x_ref,
+                    a1=w1_ref,
+                    e1=pe1,
+                    a2=w2_ref,
+                    e2=pe2,
+                    ad=aiwd: centered_rms_norm_residual_add_and_norm(
+                        rh.materialize(), xr, a1, e1, a2, e2, add_in_weight_dtype=ad
+                    ),
+                    deps=(res_handle,),
+                )
+
         ctx.save_for_backward(x_2d, mid_2d, w1, w2, rstd1, rstd2)
         ctx.orig_shape = orig_shape
         ctx.res_dtype = residual.dtype
@@ -2953,6 +2982,33 @@ class _RMSNormResidualGateAndCenteredNorm(torch.autograd.Function):
             rstd2 = torch.rsqrt(mid_f32.pow(2).mean(dim=-1) + float(pre_eps))
             scale2 = (1.0 + w2).float()
             ffn_2d = (mid_f32 * rstd2.unsqueeze(-1) * scale2).to(residual.dtype)
+
+        region = active_tape_sac_region()
+        if region is not None and n_rows > 0:
+            if region.dry_run:
+                region.register_many((mid_2d, ffn_2d), None)
+                region.record_dry_run_saved(mid_2d)
+            else:
+                res_handle = region.capture(res_2d)
+                x_ref = x_2d.detach()
+                g_ref = g.detach()
+                w2_ref = w2.detach()
+                pe1 = float(post_eps)
+                pe2 = float(pre_eps)
+                tp = temp
+                ge = g_eps
+                region.register_many(
+                    (mid_2d, ffn_2d),
+                    lambda rh=res_handle,
+                    xr=x_ref,
+                    gr=g_ref,
+                    a2=w2_ref,
+                    e1=pe1,
+                    t=tp,
+                    g_e=ge,
+                    e2=pe2: rms_norm_residual_gate_and_centered_norm(rh.materialize(), xr, gr, a2, e1, t, g_e, e2),
+                    deps=(res_handle,),
+                )
 
         ctx.save_for_backward(res_2d if save_res else None, x_2d, mid_2d, g, w2, rstd1, rstd2)
         ctx.orig_shape = orig_shape

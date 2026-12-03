@@ -1997,5 +1997,23 @@ def test_cpu_patches_preserve_bit_exact_upstream_outputs():
     assert torch.equal(spark_norm(x), spark_ref)
 
 
+def test_triton_apply_bitmask_scale_matches_dropout_fwd_bit_exact_cuda():
+    """On CUDA, zero-Philox ``_triton_apply_bitmask_scale`` reconstructs ``_triton_multi_branch_dropout_fwd``
+    bit-for-bit across 1..4 branches, aligned/odd tails, and uniform/heterogeneous dropout probabilities."""
+    if not torch.cuda.is_available() or fused_lora.triton is None:
+        pytest.skip("CUDA + Triton required")
+    device = torch.device("cuda")
+    for dtype in (torch.bfloat16, torch.float16, torch.float32):
+        for n_b in (1, 2, 3, 4):
+            for shape in ((7, 19), (16, 64), (32, 130)):
+                for ps in ([0.05] * n_b, [0.05 + 0.04 * k for k in range(n_b)]):
+                    torch.manual_seed(200 + n_b)
+                    x = torch.randn(*shape, device=device, dtype=dtype)
+                    x_drop_b, bm_b = fused_lora._triton_multi_branch_dropout_fwd(x, ps, need_mask=True)
+                    assert bm_b is not None
+                    replayed = fused_lora._triton_apply_bitmask_scale(x, bm_b, tuple(ps))
+                    assert torch.equal(replayed, x_drop_b)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

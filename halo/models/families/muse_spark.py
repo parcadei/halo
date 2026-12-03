@@ -47,6 +47,17 @@ from halo.kernels.softcap_cross_entropy import (
 )
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
+from halo.models.tape_sac import (
+    LayerTier,
+    TapeSACRegion,
+    active_calibration_probe,
+    active_tape_sac_controller,
+    active_tape_sac_region,
+    can_checkpoint_subblock,
+    get_tape_sac_controller,
+    infer_batch_tokens,
+    layer_tape_sac_tier,
+)
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
 
@@ -353,6 +364,25 @@ def _build_attention_forward(upstream):
             query_states, key_states = fused_qk_norm_scale_rope(
                 q_bshd, k_bshd, cos, sin, self.qk_scale_factor, self.qk_norm.eps
             )
+            region = active_tape_sac_region()
+            if region is not None and cache is None:
+                if region.dry_run:
+                    region.register_many((query_states, key_states), None)
+                    region.record_dry_run_saved(query_states)
+                    region.record_dry_run_saved(key_states)
+                else:
+                    qb_ref = q_bshd.detach()
+                    kb_ref = k_bshd.detach()
+                    cos_ref = None if cos is None else cos.detach()
+                    sin_ref = None if sin is None else sin.detach()
+                    qk_scale = self.qk_scale_factor
+                    qk_eps = self.qk_norm.eps
+                    region.register_many(
+                        (query_states, key_states),
+                        lambda qb=qb_ref, kb=kb_ref, c=cos_ref, s=sin_ref, sc=qk_scale, ep=qk_eps: (
+                            fused_qk_norm_scale_rope(qb, kb, c, s, sc, ep)
+                        ),
+                    )
         else:
             query_states = self.qk_norm(q_bshd.transpose(1, 2)) * self.qk_scale_factor
             key_states = self.qk_norm(k_bshd.transpose(1, 2))
@@ -382,7 +412,19 @@ def _build_attention_forward(upstream):
         if gate_logits is None:
             gate_logits = fused_lora_linear(self.gate_proj, hidden_states)
         if _supports_fused_o_norm_sigmoid_mul(self.o_norm, attn_output, gate_logits):
-            attn_output = fused_rms_norm_sigmoid_mul(attn_output, gate_logits, self.o_norm.eps)
+            attn_raw = attn_output
+            attn_output = fused_rms_norm_sigmoid_mul(attn_raw, gate_logits, self.o_norm.eps)
+            region = active_tape_sac_region()
+            if region is not None:
+                if region.dry_run:
+                    region.register(attn_output, None)
+                else:
+                    ao_ref = attn_raw.detach()
+                    gl_ref = gate_logits.detach()
+                    o_eps = float(self.o_norm.eps)
+                    region.register(
+                        attn_output, lambda a=ao_ref, g=gl_ref, ep=o_eps: fused_rms_norm_sigmoid_mul(a, g, ep)
+                    )
         else:
             attn_output = self.o_norm(attn_output)
             if (
@@ -392,7 +434,16 @@ def _build_attention_forward(upstream):
                 and not hasattr(attn_output, "to_local")
                 and not hasattr(gate_logits, "to_local")
             ):
-                attn_output = fused_sigmoid_mul(attn_output, gate_logits)
+                attn_raw = attn_output
+                attn_output = fused_sigmoid_mul(attn_raw, gate_logits)
+                region = active_tape_sac_region()
+                if region is not None:
+                    if region.dry_run:
+                        region.register(attn_output, None)
+                    else:
+                        ao_ref = attn_raw.detach()
+                        gl_ref = gate_logits.detach()
+                        region.register(attn_output, lambda a=ao_ref, g=gl_ref: fused_sigmoid_mul(a, g))
             else:
                 attn_output = attn_output.reshape(*input_shape, -1).contiguous()
                 attn_output = attn_output * torch.sigmoid(gate_logits)
@@ -401,6 +452,54 @@ def _build_attention_forward(upstream):
 
     setattr(forward, _PATCHED_ATTR, True)
     return forward
+
+
+def _register_spark_centered_norm_recipe(
+    region: TapeSACRegion,
+    norm: nn.Module,
+    x_in: torch.Tensor,
+    x_out: torch.Tensor,
+) -> None:
+    if not (
+        isinstance(norm, modeling_muse_spark.MuseSparkTextCenteredRMSNorm)
+        and "forward" not in norm.__dict__
+        and not _has_hooks(norm)
+        and not hasattr(norm.weight, "to_local")
+        and x_in.is_cuda
+        and x_in.dtype in _FUSED_DTYPES
+        and norm.weight.dtype in _FUSED_DTYPES
+    ):
+        return
+    if region.dry_run:
+        region.register(x_out, None)
+        return
+    x_handle = region.capture(x_in)
+    w_ref = norm.weight.detach()
+    eps = float(norm.eps)
+    region.register(
+        x_out,
+        lambda xh=x_handle, w=w_ref, e=eps: centered_rms_norm(xh.materialize(), w, e, add_in_weight_dtype=True),
+        deps=(x_handle,),
+    )
+
+
+def _run_spark_mlp_subblock(layer: nn.Module, residual: torch.Tensor) -> torch.Tensor:
+    hidden_states = layer.pre_feedforward_layernorm(residual)
+    hidden_states = layer.mlp(hidden_states)
+    post_ffn_norm = layer.post_feedforward_layernorm
+    ffn_gate = layer.post_feedforward_residual_gate
+    if _supports_spark_ffn_post_fuse(post_ffn_norm, ffn_gate, residual, hidden_states):
+        return input_scaled_rms_norm_residual_gate(
+            residual,
+            hidden_states,
+            post_ffn_norm.weight,
+            ffn_gate.gate,
+            post_ffn_norm.eps,
+            ffn_gate.temperature,
+            ffn_gate.eps,
+        )
+    hidden_states = post_ffn_norm(hidden_states)
+    return ffn_gate(residual, hidden_states)
 
 
 def _build_decoder_layer_forward(upstream):
@@ -425,6 +524,101 @@ def _build_decoder_layer_forward(upstream):
                 cache=cache,
                 **kwargs,
             )
+
+        cal_ctx = active_calibration_probe()
+        tier = layer_tape_sac_tier(self)
+        ctrl = active_tape_sac_controller()
+        if cal_ctx is None and ctrl is not None and tier != LayerTier.TIER_F:
+            tier = ctrl.maybe_trigger_emergency_brake(self)
+
+        # Tier-2: Attention uncheckpointed under Tier-1 eviction; MLP/MoE sub-block checkpointed via scoped checkpoint
+        # (preserving EP RecomputeScope around ``self.mlp``).
+        if cal_ctx is None and tier == LayerTier.TIER_2 and self.training and torch.is_grad_enabled():
+            with TapeSACRegion(dry_run=False) as region:
+                residual = hidden_states
+                region.mark_kept(residual)
+                x_norm = self.input_layernorm(residual)
+                _register_spark_centered_norm_recipe(region, self.input_layernorm, residual, x_norm)
+                attn_out, _ = self.self_attn(
+                    hidden_states=x_norm,
+                    position_embeddings=position_embeddings,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    cache=cache,
+                    **kwargs,
+                )
+                region.end_subblock()
+                attn_normed = self.post_attention_layernorm(attn_out)
+                residual = self.post_attention_residual_gate(residual, attn_normed)
+            if can_checkpoint_subblock(self, residual):
+                return self._gradient_checkpointing_func(functools.partial(_run_spark_mlp_subblock, self), residual)
+            return _run_spark_mlp_subblock(self, residual)
+
+        # Tier-1 (active eviction) or Step 2 dry-run calibration probe.
+        region_ctx: TapeSACRegion | None = None
+        if cal_ctx is not None:
+            region_ctx = cal_ctx.region
+        elif tier == LayerTier.TIER_1 and self.training and torch.is_grad_enabled():
+            region_ctx = TapeSACRegion(dry_run=False)
+
+        if region_ctx is not None:
+            with region_ctx as region:
+                residual = hidden_states
+                region.mark_kept(residual)
+                hidden_states = self.input_layernorm(residual)
+                _register_spark_centered_norm_recipe(region, self.input_layernorm, residual, hidden_states)
+                hidden_states, _ = self.self_attn(
+                    hidden_states=hidden_states,
+                    position_embeddings=position_embeddings,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    cache=cache,
+                    **kwargs,
+                )
+                if cal_ctx is not None:
+                    cal_ctx.mark_attention_end()
+                else:
+                    region.end_subblock()
+                post_attn_norm = self.post_attention_layernorm
+                attn_gate = self.post_attention_residual_gate
+                pre_ffn_norm = self.pre_feedforward_layernorm
+                if _supports_spark_attn_post_fuse(post_attn_norm, attn_gate, pre_ffn_norm, residual, hidden_states):
+                    residual, hidden_states = rms_norm_residual_gate_and_centered_norm(
+                        residual,
+                        hidden_states,
+                        attn_gate.gate,
+                        pre_ffn_norm.weight,
+                        post_attn_norm.eps,
+                        attn_gate.temperature,
+                        attn_gate.eps,
+                        pre_ffn_norm.eps,
+                    )
+                else:
+                    hidden_states = post_attn_norm(hidden_states)
+                    hidden_states = attn_gate(residual, hidden_states)
+                    residual = hidden_states
+                    hidden_states = pre_ffn_norm(hidden_states)
+                    _register_spark_centered_norm_recipe(region, pre_ffn_norm, residual, hidden_states)
+
+                hidden_states = self.mlp(hidden_states)
+                post_ffn_norm = self.post_feedforward_layernorm
+                ffn_gate = self.post_feedforward_residual_gate
+                if _supports_spark_ffn_post_fuse(post_ffn_norm, ffn_gate, residual, hidden_states):
+                    hidden_states = input_scaled_rms_norm_residual_gate(
+                        residual,
+                        hidden_states,
+                        post_ffn_norm.weight,
+                        ffn_gate.gate,
+                        post_ffn_norm.eps,
+                        ffn_gate.temperature,
+                        ffn_gate.eps,
+                    )
+                else:
+                    hidden_states = post_ffn_norm(hidden_states)
+                    hidden_states = ffn_gate(residual, hidden_states)
+                return hidden_states
+
+        # Tier-0 (plain uncheckpointed) or Tier-F (outer GradientCheckpointingLayer checkpoints whole layer).
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
         hidden_states, _ = self.self_attn(
@@ -499,6 +693,14 @@ def _build_conditional_generation_forward(upstream):
         mm_encoder_outputs=None,
         **kwargs,
     ):
+        tokens = infer_batch_tokens(input_ids, inputs_embeds)
+        is_multimodal = (
+            pixel_values is not None
+            or pixel_values_videos is not None
+            or input_values is not None
+            or mm_encoder_outputs is not None
+        )
+        tape_sac = get_tape_sac_controller(self)
         if not can_fuse_lm_head(
             self,
             labels=labels,
@@ -508,25 +710,26 @@ def _build_conditional_generation_forward(upstream):
             kwargs=kwargs,
             inputs_embeds=inputs_embeds,
         ):
-            return upstream(
-                self,
-                input_ids=input_ids,
-                pixel_values=pixel_values,
-                image_grid_thw=image_grid_thw,
-                pixel_values_videos=pixel_values_videos,
-                video_grid_thw=video_grid_thw,
-                input_values=input_values,
-                input_values_mask=input_values_mask,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                cache=cache,
-                inputs_embeds=inputs_embeds,
-                labels=labels,
-                use_cache=use_cache,
-                logits_to_keep=logits_to_keep,
-                mm_encoder_outputs=mm_encoder_outputs,
-                **kwargs,
-            )
+            with tape_sac.step_context(tokens=tokens, is_multimodal=is_multimodal):
+                return upstream(
+                    self,
+                    input_ids=input_ids,
+                    pixel_values=pixel_values,
+                    image_grid_thw=image_grid_thw,
+                    pixel_values_videos=pixel_values_videos,
+                    video_grid_thw=video_grid_thw,
+                    input_values=input_values,
+                    input_values_mask=input_values_mask,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    cache=cache,
+                    inputs_embeds=inputs_embeds,
+                    labels=labels,
+                    use_cache=use_cache,
+                    logits_to_keep=logits_to_keep,
+                    mm_encoder_outputs=mm_encoder_outputs,
+                    **kwargs,
+                )
 
         model_kwargs = dict(kwargs)
         num_items_in_batch = model_kwargs.pop("num_items_in_batch", None)
@@ -542,23 +745,24 @@ def _build_conditional_generation_forward(upstream):
             shift_labels = shift_causal_labels(labels, ignore_index=ignore_index)
         valid_idx = resolve_valid_label_indices(shift_labels, ignore_index=ignore_index)
 
-        outputs = self.model(
-            input_ids=input_ids,
-            pixel_values=pixel_values,
-            image_grid_thw=image_grid_thw,
-            pixel_values_videos=pixel_values_videos,
-            video_grid_thw=video_grid_thw,
-            input_values=input_values,
-            input_values_mask=input_values_mask,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            cache=cache,
-            inputs_embeds=inputs_embeds,
-            use_cache=use_cache,
-            mm_encoder_outputs=mm_encoder_outputs,
-            return_dict=True,
-            **model_kwargs,
-        )
+        with tape_sac.step_context(tokens=tokens, is_multimodal=is_multimodal):
+            outputs = self.model(
+                input_ids=input_ids,
+                pixel_values=pixel_values,
+                image_grid_thw=image_grid_thw,
+                pixel_values_videos=pixel_values_videos,
+                video_grid_thw=video_grid_thw,
+                input_values=input_values,
+                input_values_mask=input_values_mask,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                mm_encoder_outputs=mm_encoder_outputs,
+                return_dict=True,
+                **model_kwargs,
+            )
 
         hidden_states = outputs.last_hidden_state
         text_cfg = self.config.text_config

@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import math
+import sys
 from typing import Any
 
 import torch
@@ -20,6 +21,7 @@ import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
 from halo.kernels.fp32_matmul import bmm_fp32, mm_fp32
+from halo.models.tape_sac import active_tape_sac_region
 
 logger = logging.getLogger(__name__)
 
@@ -564,6 +566,70 @@ if triton is not None:
         do_not_specialize=[
             "numel",
             "n_lanes",
+            "inv_keep0",
+            "inv_keep1",
+            "inv_keep2",
+            "inv_keep3",
+        ]
+    )
+    def _apply_bitmask_scale_kernel(
+        x_ptr,
+        mask_ptr,
+        out_ptr,
+        numel,
+        n_lanes,
+        inv_keep0,
+        inv_keep1,
+        inv_keep2,
+        inv_keep3,
+        N_BRANCHES: tl.constexpr,
+        SAME_P: tl.constexpr,
+        NUMEL_DIV8: tl.constexpr,
+        BLOCK_LANES: tl.constexpr,
+    ):
+        """Zero-Philox pure-bandwidth 1-bit mask replay: ``out[b] = bitmask[b] ? x * inv_keep[b] : 0``."""
+        pid = tl.program_id(0)
+        lane_offs = pid * BLOCK_LANES + tl.arange(0, BLOCK_LANES)
+        lane_mask = lane_offs < n_lanes
+        lane_i64 = lane_offs.to(tl.int64)
+        numel_i64 = tl.full([], 1, tl.int64) * numel
+        n_lanes_i64 = tl.full([], 1, tl.int64) * n_lanes
+        elem_offs = lane_i64[:, None] * 8 + tl.arange(0, 8)[None, :]
+        elem_mask = lane_mask[:, None] if NUMEL_DIV8 else (elem_offs < numel_i64)
+        bit_shifts = tl.arange(0, 8).to(tl.uint8)
+
+        x_vec = tl.load(x_ptr + elem_offs, mask=elem_mask, other=0.0)
+        x_f32 = x_vec.to(tl.float32)
+        zero_val = tl.zeros((1, 1), dtype=x_vec.dtype)
+        x_scaled_shared = (x_f32 * inv_keep0).to(x_vec.dtype) if SAME_P else x_vec
+
+        mb0 = tl.load(mask_ptr + lane_i64, mask=lane_mask, other=0)
+        keep0 = ((mb0[:, None] >> bit_shifts[None, :]) & 1) != 0
+        y0 = tl.where(keep0, x_scaled_shared if SAME_P else (x_f32 * inv_keep0).to(x_vec.dtype), zero_val)
+        tl.store(out_ptr + elem_offs, y0, mask=elem_mask)
+
+        if N_BRANCHES >= 2:
+            mb1 = tl.load(mask_ptr + n_lanes_i64 + lane_i64, mask=lane_mask, other=0)
+            keep1 = ((mb1[:, None] >> bit_shifts[None, :]) & 1) != 0
+            y1 = tl.where(keep1, x_scaled_shared if SAME_P else (x_f32 * inv_keep1).to(x_vec.dtype), zero_val)
+            tl.store(out_ptr + numel_i64 + elem_offs, y1, mask=elem_mask)
+
+        if N_BRANCHES >= 3:
+            mb2 = tl.load(mask_ptr + 2 * n_lanes_i64 + lane_i64, mask=lane_mask, other=0)
+            keep2 = ((mb2[:, None] >> bit_shifts[None, :]) & 1) != 0
+            y2 = tl.where(keep2, x_scaled_shared if SAME_P else (x_f32 * inv_keep2).to(x_vec.dtype), zero_val)
+            tl.store(out_ptr + 2 * numel_i64 + elem_offs, y2, mask=elem_mask)
+
+        if N_BRANCHES >= 4:
+            mb3 = tl.load(mask_ptr + 3 * n_lanes_i64 + lane_i64, mask=lane_mask, other=0)
+            keep3 = ((mb3[:, None] >> bit_shifts[None, :]) & 1) != 0
+            y3 = tl.where(keep3, x_scaled_shared if SAME_P else (x_f32 * inv_keep3).to(x_vec.dtype), zero_val)
+            tl.store(out_ptr + 3 * numel_i64 + elem_offs, y3, mask=elem_mask)
+
+    @triton.jit(
+        do_not_specialize=[
+            "numel",
+            "n_lanes",
             "eff_scale0",
             "eff_scale1",
             "eff_scale2",
@@ -891,6 +957,73 @@ def _triton_multi_branch_dropout_fwd(
         num_warps=_DROPOUT_NUM_WARPS,
     )
     return x_drop_batched, bitmask_batched
+
+
+def _triton_apply_bitmask_scale(
+    x_2d: torch.Tensor,
+    bitmask_batched: torch.Tensor,
+    drop_ps: tuple[float, ...],
+) -> torch.Tensor:
+    """Reconstruct contiguous ``(B, M, K)`` dropped activations from ``x_2d`` and saved 1-bit masks with zero Philox."""
+    n_branches = len(drop_ps)
+    assert 1 <= n_branches <= _MAX_DROPOUT_BRANCHES
+    n_rows, in_features = x_2d.shape
+    numel = n_rows * in_features
+    n_lanes = bitmask_batched.shape[1]
+    out = torch.empty((n_branches, n_rows, in_features), device=x_2d.device, dtype=x_2d.dtype)
+    if numel == 0:
+        return out
+
+    ik0 = 1.0 / (1.0 - drop_ps[0])
+    ik1 = (1.0 / (1.0 - drop_ps[1])) if n_branches >= 2 else 1.0
+    ik2 = (1.0 / (1.0 - drop_ps[2])) if n_branches >= 3 else 1.0
+    ik3 = (1.0 / (1.0 - drop_ps[3])) if n_branches >= 4 else 1.0
+    same_p = n_branches >= 2 and all(p == drop_ps[0] for p in drop_ps)
+    numel_div8 = (numel % 8 == 0) and (x_2d.data_ptr() % 16 == 0) and (out.data_ptr() % 16 == 0)
+    grid = (triton.cdiv(n_lanes, _DROPOUT_BLOCK_LANES),)
+    _apply_bitmask_scale_kernel[grid](
+        x_2d,
+        bitmask_batched,
+        out,
+        numel,
+        n_lanes,
+        ik0,
+        ik1,
+        ik2,
+        ik3,
+        N_BRANCHES=n_branches,
+        SAME_P=same_p,
+        NUMEL_DIV8=numel_div8,
+        BLOCK_LANES=_DROPOUT_BLOCK_LANES,
+        num_warps=_DROPOUT_NUM_WARPS,
+    )
+    return out
+
+
+def _replay_masked_dropout_group(
+    x_in: torch.Tensor,
+    mask_batched: torch.Tensor,
+    drop_ps: tuple[float, ...],
+    *,
+    is_bitmask: bool,
+    compute_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Bit-for-bit replay of ``x_drop_batched`` from parent ``x_in`` and saved mask during TapeSAC Tier-1 unpack."""
+    in_features = x_in.shape[-1]
+    n_rows = x_in.numel() // in_features if in_features else 0
+    x_2d = _as_contiguous_2d(x_in, n_rows, in_features, compute_dtype)
+    if is_bitmask:
+        return _triton_apply_bitmask_scale(x_2d, mask_batched, drop_ps)
+    n_branches = len(drop_ps)
+    out = torch.empty((n_branches, n_rows, in_features), device=x_2d.device, dtype=compute_dtype)
+    if x_2d.is_cuda:
+        for k, p in enumerate(drop_ps):
+            out[k].copy_(torch._masked_scale(x_2d, mask_batched[k], 1.0 / (1.0 - p)))
+    else:
+        x_f32 = x_2d.float()
+        for k, p in enumerate(drop_ps):
+            out[k].copy_((x_f32 * mask_batched[k].to(torch.float32) * (1.0 / (1.0 - p))).to(compute_dtype))
+    return out
 
 
 def _triton_multi_branch_masked_scale_add_1bit(
@@ -1246,13 +1379,36 @@ class _FusedLoraLinear(torch.autograd.Function):
 
             use_dropout = training and dropout_p > 0.0
             mask_batched: torch.Tensor | None = None
+            region = active_tape_sac_region() if needs_a else None
+            x_handle = region.capture(x_2d) if (use_dropout and region is not None) else None
+            can_evict_drop = x_handle is not None and x_handle.is_free_to_capture
             if use_dropout:
-                x_drop_b, mask_batched, is_bitmask = _apply_dropout_group_fwd(x_2d, [dropout_p], need_mask=needs_x)
+                need_mask = needs_x or (can_evict_drop and region is not None and region.evict_enabled)
+                x_drop_b, mask_batched, is_bitmask = _apply_dropout_group_fwd(x_2d, [dropout_p], need_mask=need_mask)
                 ctx.is_bitmask = is_bitmask
+                if can_evict_drop and region is not None and x_handle is not None:
+                    if region.dry_run:
+                        region.register(x_drop_b, None)
+                        region.record_dry_run_saved(x_drop_b)
+                    elif mask_batched is not None:
+                        drop_ps_t = (dropout_p,)
+                        _m = mask_batched
+                        _bm = is_bitmask
+                        _dt = compute_dtype
+                        _h = x_handle
+                        region.register(
+                            x_drop_b,
+                            lambda h=_h, m=_m, ps=drop_ps_t, bm=_bm, dt=_dt: _replay_masked_dropout_group(
+                                h.materialize(), m, ps, is_bitmask=bm, compute_dtype=dt
+                            ),
+                            deps=(x_handle,),
+                        )
                 x_drop = x_drop_b[0]
                 h = torch.mm(x_drop, a_c.t())
                 x_saved = x_drop
             else:
+                if region is not None and region.dry_run and region.is_registered(x_2d):
+                    region.record_dry_run_saved(x_2d)
                 h = torch.mm(x_2d, a_c.t())
                 x_saved = x_2d
 
@@ -1515,11 +1671,44 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                         r_off += rj
 
                 # Dropout branches read x_2d once per group (1..4 branches) + batched cuBLAS bmm for LoRA-A.
+                region = active_tape_sac_region() if any(needs_a) else None
+                if (
+                    region is not None
+                    and region.dry_run
+                    and any(needs_a[j] for j in nodrop_idx)
+                    and region.is_registered(x_2d)
+                ):
+                    region.record_dry_run_saved(x_2d)
+                x_handle = region.capture(x_2d) if (region is not None and drop_groups) else None
                 for grp in drop_groups:
-                    x_drop_b, mask_b, is_bitmask = _apply_dropout_group_fwd(
-                        x_2d, [lora_meta[j][3] for j in grp], need_mask=needs_x
+                    grp_needs_a = any(needs_a[j] for j in grp)
+                    can_evict_grp = (
+                        region is not None
+                        and x_handle is not None
+                        and grp_needs_a
+                        and (len(grp) >= 2 or x_handle.is_free_to_capture)
                     )
+                    need_mask = needs_x or (can_evict_grp and region is not None and region.evict_enabled)
+                    drop_ps_list = [lora_meta[j][3] for j in grp]
+                    x_drop_b, mask_b, is_bitmask = _apply_dropout_group_fwd(x_2d, drop_ps_list, need_mask=need_mask)
                     drop_is_bitmask.append(is_bitmask)
+                    if can_evict_grp and region is not None and x_handle is not None:
+                        if region.dry_run:
+                            region.register(x_drop_b, None)
+                            region.record_dry_run_saved(x_drop_b)
+                        elif mask_b is not None:
+                            drop_ps_t = tuple(drop_ps_list)
+                            _m = mask_b
+                            _bm = is_bitmask
+                            _dt = compute_dtype
+                            _h = x_handle
+                            region.register(
+                                x_drop_b,
+                                lambda h=_h, m=_m, ps=drop_ps_t, bm=_bm, dt=_dt: _replay_masked_dropout_group(
+                                    h.materialize(), m, ps, is_bitmask=bm, compute_dtype=dt
+                                ),
+                                deps=(x_handle,),
+                            )
                     if len(grp) == 1:
                         j = grp[0]
                         h_list[j] = torch.mm(x_drop_b[0], a_cs[j].t())
@@ -1532,7 +1721,7 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                         for k, j in enumerate(grp):
                             h_list[j] = torch.mm(x_drop_b[k], a_cs[j].t())
 
-                    saved_x_drop_groups.append(x_drop_b if any(needs_a[j] for j in grp) else None)
+                    saved_x_drop_groups.append(x_drop_b if grp_needs_a else None)
                     saved_mask_groups.append(mask_b if (mask_b is not None and needs_x) else None)
 
                 # Fold each branch's LoRA-B update directly into its strided output slice (zero copy).
@@ -2007,6 +2196,7 @@ def warm_fused_lora_kernels(
         _triton_multi_branch_dropout_fwd(x_aligned, ps, need_mask=False)
         x_drop_b, bitmask_b = _triton_multi_branch_dropout_fwd(x_aligned, ps, need_mask=True)
         assert bitmask_b is not None
+        _triton_apply_bitmask_scale(x_aligned, bitmask_b, tuple(ps))
         _triton_multi_branch_masked_scale_add_1bit(dx_aligned, x_drop_b, bitmask_b, eff_scales)
 
 
@@ -2035,6 +2225,7 @@ def _bench_lora_dropout_shape_cuda(
     dtype: torch.dtype,
     warmup: int,
     iters: int,
+    emit_stdout: bool,
 ) -> dict[str, float]:
     device = torch.device("cuda")
     keep_p = 1.0 - dropout_p
@@ -2108,22 +2299,33 @@ def _bench_lora_dropout_shape_cuda(
         _triton_multi_branch_masked_scale_add_u8(dx, dxl_b, m_b, effs)
         return dx
 
+    _, bm_fixed = _triton_multi_branch_dropout_fwd(x, ps, need_mask=True)
+    assert bm_fixed is not None
+    ps_tuple = tuple(ps)
+
+    def _run_w3_bitmask_replay():
+        return _triton_apply_bitmask_scale(x, bm_fixed, ps_tuple)
+
     row = {
         "w2b_torch_ms": _time_cuda_ms(_run_w2b_torch, warmup=warmup, iters=iters),
         "w2d_default_1bit_bmm_ms": _time_cuda_ms(_run_w2d_default, warmup=warmup, iters=iters),
         "w2d_cand_fused_1bit_dx_ms": _time_cuda_ms(_run_w2d_fused_1bit_dx, warmup=warmup, iters=iters),
         "w2d_cand_torch_drop_u8_add_ms": _time_cuda_ms(_run_torch_drop_u8_add, warmup=warmup, iters=iters),
+        "w3_bitmask_replay_ms": _time_cuda_ms(_run_w3_bitmask_replay, warmup=warmup, iters=iters),
     }
-    logger.info(
-        "%s | w2b_torch=%.3fms | w2d_default=%.3fms (%.2fx) | cand_fused_1bit_dx=%.3fms (%.2fx) | cand_torch_u8=%.3fms",
-        label,
-        row["w2b_torch_ms"],
-        row["w2d_default_1bit_bmm_ms"],
-        row["w2b_torch_ms"] / row["w2d_default_1bit_bmm_ms"],
-        row["w2d_cand_fused_1bit_dx_ms"],
-        row["w2b_torch_ms"] / row["w2d_cand_fused_1bit_dx_ms"],
-        row["w2d_cand_torch_drop_u8_add_ms"],
+    summary = (
+        f"{label} | w2b_torch={row['w2b_torch_ms']:.3f}ms | "
+        f"w2d_default={row['w2d_default_1bit_bmm_ms']:.3f}ms "
+        f"({row['w2b_torch_ms'] / row['w2d_default_1bit_bmm_ms']:.2f}x) | "
+        f"cand_fused_1bit_dx={row['w2d_cand_fused_1bit_dx_ms']:.3f}ms "
+        f"({row['w2b_torch_ms'] / row['w2d_cand_fused_1bit_dx_ms']:.2f}x) | "
+        f"cand_torch_u8={row['w2d_cand_torch_drop_u8_add_ms']:.3f}ms | "
+        f"w3_replay={row['w3_bitmask_replay_ms']:.3f}ms"
     )
+    logger.info(summary)
+    if emit_stdout:
+        sys.stdout.write(summary + "\n")
+        sys.stdout.flush()
     return row
 
 
@@ -2139,9 +2341,10 @@ def bench_fused_lora_dropout_cuda(
     dtype: torch.dtype = torch.bfloat16,
     warmup: int = 10,
     iters: int = 40,
+    emit_stdout: bool = True,
 ) -> dict[str, dict[str, float]]:
     """Microbenchmark CUDA LoRA dropout+GEMM+dX variants (Wave 2B torch baseline, Wave 2D default 1-bit+bmm, opt-in
-    fused 1-bit dX, and torch dropout + u8 fused add) on live GPU silicon."""
+    fused 1-bit dX, torch dropout + u8 fused add, and Wave 3 zero-Philox bitmask replay) on live GPU silicon."""
     if not torch.cuda.is_available() or triton is None:
         raise RuntimeError("bench_fused_lora_dropout_cuda requires CUDA and Triton.")
 
@@ -2157,6 +2360,7 @@ def bench_fused_lora_dropout_cuda(
             dtype=dtype,
             warmup=warmup,
             iters=iters,
+            emit_stdout=emit_stdout,
         )
         for label, n_rows, in_features, rank, n_b in shapes
     }
