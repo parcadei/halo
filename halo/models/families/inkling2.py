@@ -21,9 +21,12 @@ from halo.kernels.fp32_matmul import mm_fp32
 from halo.kernels.inkling2_norms_gates import (
     FUSED_NORM_GATE_DTYPES,
     MAX_FUSED_L2_CLIP_DIM,
+    inkling2_add_cast,
     inkling2_dual_rmsnorm_concat,
     inkling2_l2_clip,
     inkling2_message_gate_mix,
+    inkling2_message_gate_mix_rmsnorm,
+    inkling2_rmsnorm_cast,
     inkling2_sigmoid_mul,
     supports_inkling2_norms_gates,
     warm_inkling2_norms_gates_kernels,
@@ -89,9 +92,10 @@ _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
 _HALF_LORA_DTYPES = (torch.bfloat16, torch.float16)
 _FAST_LORA_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-# Materializing ``position_bias`` ``[B, H, Q, E]`` is faster via cuBLAS + compiled FlexAttention until it exceeds 2 GiB,
-# above which the factored relative-bias Triton kernel avoids OOM.
-_FACTORED_REL_BIAS_THRESHOLD_BYTES = 2 * 1024 * 1024 * 1024
+_RMS_NORM_CLASSES = (
+    inkling2_modeling.Inkling2RMSNorm,
+    inkling2_loop_modeling.Inkling2LoopRMSNorm,
+)
 
 
 def _has_hooks(module: nn.Module) -> bool:
@@ -188,34 +192,54 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
             if entry is not None and entry[0] is hidden_states:
                 prenormed_hidden = entry[1]
             else:
-                prenormed_hidden = F.rms_norm(hidden_states.float(), (hidden_states.shape[-1],), None, eps).to(
-                    down_dtype
-                )
+                prenormed_hidden = inkling2_rmsnorm_cast(hidden_states, None, eps, down_dtype)
                 shared_cache[cache_key] = (hidden_states, prenormed_hidden)
 
         gate_hidden_states = inkling2_dual_rmsnorm_concat(
             hidden_states, message, eps, down_dtype, prenormed_hidden=prenormed_hidden
         )
         gate_hidden_states = self.down_proj(gate_hidden_states)
-        forget_logits = self.forget_gate_proj(gate_hidden_states.to(self.forget_gate_proj.weight.dtype))
-        message_logits = self.message_gate_proj(gate_hidden_states.to(self.message_gate_proj.weight.dtype))
+        f_dtype = self.forget_gate_proj.weight.dtype
+        m_dtype = self.message_gate_proj.weight.dtype
+        if f_dtype == m_dtype:
+            gate_up_in = gate_hidden_states if gate_hidden_states.dtype == f_dtype else gate_hidden_states.to(f_dtype)
+            forget_logits = self.forget_gate_proj(gate_up_in)
+            message_logits = self.message_gate_proj(gate_up_in)
+        else:
+            forget_logits = self.forget_gate_proj(gate_hidden_states.to(f_dtype))
+            message_logits = self.message_gate_proj(gate_hidden_states.to(m_dtype))
+        fused_out_norm = getattr(self, "_fused_out_norm", None)
         if (
             forget_logits.is_cuda
             and message_logits.is_cuda
             and forget_logits.dtype in FUSED_NORM_GATE_DTYPES
             and message_logits.dtype in FUSED_NORM_GATE_DTYPES
         ):
+            if fused_out_norm is not None:
+                norm_weight, norm_eps, out_dtype = fused_out_norm
+                return inkling2_message_gate_mix_rmsnorm(
+                    hidden_states, message, forget_logits, message_logits, norm_weight, norm_eps, out_dtype
+                )
             return inkling2_message_gate_mix(hidden_states, message, forget_logits, message_logits)
-        return (1 - torch.tanh(forget_logits.float())) * hidden_states.float() + torch.tanh(
+        mixed = (1 - torch.tanh(forget_logits.float())) * hidden_states.float() + torch.tanh(
             message_logits.float()
         ) * message.float()
+        if fused_out_norm is not None:
+            norm_weight, norm_eps, out_dtype = fused_out_norm
+            return inkling2_rmsnorm_cast(mixed, norm_weight, norm_eps, out_dtype)
+        return mixed
 
     hidden_states, message = hidden_states.float(), message.float()
     gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
     gate_hidden_states = self.down_proj(gate_hidden_states.to(down_dtype)).float()
     forget_gate = torch.tanh(_gate_projection(self.forget_gate_proj, gate_hidden_states))
     message_gate = torch.tanh(_gate_projection(self.message_gate_proj, gate_hidden_states))
-    return (1 - forget_gate) * hidden_states + message_gate * message
+    mixed = (1 - forget_gate) * hidden_states + message_gate * message
+    fused_out_norm = getattr(self, "_fused_out_norm", None)
+    if fused_out_norm is not None:
+        norm_weight, norm_eps, out_dtype = fused_out_norm
+        return inkling2_rmsnorm_cast(mixed, norm_weight, norm_eps, out_dtype)
+    return mixed
 
 
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
@@ -426,14 +450,135 @@ class _FusedBaseAddLoraB(torch.autograd.Function):
         )
         d_lora_b_w = None
         if ctx.needs_input_grad[3]:
-            h_scaled = h_2d * ctx.scaling
             if ctx.lora_b_dtype == torch.float32 and base_w.dtype in _HALF_LORA_DTYPES:
-                d_lora_b_w = mm_fp32(grad_out_2d.t(), h_scaled)
+                d_lora_b_w = mm_fp32(grad_out_2d.t(), h_2d).mul_(ctx.scaling)
             else:
-                d_lora_b_w = torch.mm(grad_out_2d.t(), h_scaled)
+                d_lora_b_w = torch.mm(grad_out_2d.t(), h_2d).mul_(ctx.scaling)
                 if d_lora_b_w.dtype != ctx.lora_b_dtype:
                     d_lora_b_w = d_lora_b_w.to(ctx.lora_b_dtype)
         return dx, d_base_w, dh, d_lora_b_w, None
+
+
+class _FusedLoraLinear(torch.autograd.Function):
+    """Fuses ``lora_A``, ``base``, and ``lora_B`` into one autograd Function: uses in-place ``addmm_`` in forward for
+    ``base + scaling * lora_B(h)`` and in-place ``addmm_`` in backward for ``dx = grad @ base + dh @ lora_A``,
+    eliminating temporary ``dx_lora`` allocations, bf16 elementwise adds, and ``ToCopyBackward0`` adapter casts."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        base_w: torch.Tensor,
+        lora_a_w: torch.Tensor,
+        lora_b_w: torch.Tensor,
+        scaling: float,
+    ) -> torch.Tensor:
+        x_shape = x.shape
+        x_2d = x.reshape(-1, x_shape[-1])
+        lora_a_compute = lora_a_w if lora_a_w.dtype == base_w.dtype else lora_a_w.to(base_w.dtype)
+        lora_b_compute = lora_b_w if lora_b_w.dtype == base_w.dtype else lora_b_w.to(base_w.dtype)
+        h_2d = torch.mm(x_2d, lora_a_compute.t())
+        out = torch.mm(x_2d, base_w.t())
+        out.addmm_(h_2d, lora_b_compute.t(), alpha=scaling)
+        need_x = base_w.requires_grad or lora_a_w.requires_grad
+        ctx.save_for_backward(x_2d if need_x else None, base_w, h_2d, lora_a_compute, lora_b_compute)
+        ctx.x_shape = x_shape
+        ctx.scaling = scaling
+        ctx.lora_a_dtype = lora_a_w.dtype
+        ctx.lora_b_dtype = lora_b_w.dtype
+        return out.view(*x_shape[:-1], base_w.shape[0])
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        x_2d, base_w, h_2d, lora_a_compute, lora_b_compute = ctx.saved_tensors
+        grad_out_2d = grad_out.reshape(-1, grad_out.shape[-1])
+        if grad_out_2d.dtype != base_w.dtype:
+            grad_out_2d = grad_out_2d.to(base_w.dtype)
+
+        dh_2d = (
+            torch.mm(grad_out_2d, lora_b_compute).mul_(ctx.scaling)
+            if (ctx.needs_input_grad[0] or ctx.needs_input_grad[2])
+            else None
+        )
+        dx = None
+        if ctx.needs_input_grad[0]:
+            dx_2d = torch.mm(grad_out_2d, base_w)
+            dx_2d.addmm_(dh_2d, lora_a_compute)
+            dx = dx_2d.view(ctx.x_shape)
+        d_base_w = torch.mm(grad_out_2d.t(), x_2d) if ctx.needs_input_grad[1] else None
+        d_lora_a_w = None
+        if ctx.needs_input_grad[2]:
+            if ctx.lora_a_dtype == torch.float32 and base_w.dtype in _HALF_LORA_DTYPES:
+                d_lora_a_w = mm_fp32(dh_2d.t(), x_2d)
+            else:
+                d_lora_a_w = torch.mm(dh_2d.t(), x_2d)
+                if d_lora_a_w.dtype != ctx.lora_a_dtype:
+                    d_lora_a_w = d_lora_a_w.to(ctx.lora_a_dtype)
+        d_lora_b_w = None
+        if ctx.needs_input_grad[3]:
+            if ctx.lora_b_dtype == torch.float32 and base_w.dtype in _HALF_LORA_DTYPES:
+                d_lora_b_w = mm_fp32(grad_out_2d.t(), h_2d).mul_(ctx.scaling)
+            else:
+                d_lora_b_w = torch.mm(grad_out_2d.t(), h_2d).mul_(ctx.scaling)
+                if d_lora_b_w.dtype != ctx.lora_b_dtype:
+                    d_lora_b_w = d_lora_b_w.to(ctx.lora_b_dtype)
+        return dx, d_base_w, d_lora_a_w, d_lora_b_w, None
+
+
+class _FusedBatchedLoraA(torch.autograd.Function):
+    """Batched ``lora_A`` projection across projections sharing ``x``, eliminating ``ToCopyBackward0``,
+    ``CatBackward0``, and ``SplitWithSizesBackward0`` while computing fp32-accumulated ``d_lora_A`` in one GEMM."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, *lora_a_weights: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        compute_dtype = x.dtype
+        weights_a = [w if w.dtype == compute_dtype else w.to(compute_dtype) for w in lora_a_weights]
+        ranks = tuple(w.shape[0] for w in weights_a)
+        w_cat = torch.cat(weights_a, dim=0)
+        h_cat = F.linear(x, w_cat)
+        need_x = any(w.requires_grad for w in lora_a_weights)
+        ctx.save_for_backward(x.reshape(-1, x.shape[-1]) if need_x else None, w_cat)
+        ctx.x_shape = x.shape
+        ctx.ranks = ranks
+        ctx.weight_dtypes = tuple(w.dtype for w in lora_a_weights)
+        return h_cat.split(ranks, dim=-1)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, *grad_hs: torch.Tensor):
+        x_2d, w_cat = ctx.saved_tensors
+        needs_x = ctx.needs_input_grad[0]
+        needs_ws = ctx.needs_input_grad[1:]
+        if not needs_x and not any(needs_ws):
+            return (None,) * (1 + len(needs_ws))
+
+        n_rows = math.prod(ctx.x_shape[:-1])
+        dh_parts = []
+        for dh, rank in zip(grad_hs, ctx.ranks, strict=True):
+            if dh is None:
+                dh_parts.append(w_cat.new_zeros((n_rows, rank)))
+            else:
+                dh_2d = dh.reshape(n_rows, rank)
+                if dh_2d.dtype != w_cat.dtype:
+                    dh_2d = dh_2d.to(w_cat.dtype)
+                dh_parts.append(dh_2d)
+        dh_cat = torch.cat(dh_parts, dim=-1)
+
+        dx = torch.mm(dh_cat, w_cat).view(ctx.x_shape) if needs_x else None
+        if not any(needs_ws):
+            return (dx,) + (None,) * len(needs_ws)
+
+        wants_fp32 = w_cat.dtype in _HALF_LORA_DTYPES and any(
+            need and dt == torch.float32 for need, dt in zip(needs_ws, ctx.weight_dtypes, strict=True)
+        )
+        dw_cat = mm_fp32(dh_cat.t(), x_2d) if wants_fp32 else torch.mm(dh_cat.t(), x_2d)
+        dw_splits = dw_cat.split(ctx.ranks, dim=0)
+        dw_out = tuple(
+            None if not need else (dw if dw.dtype == dt else dw.to(dt))
+            for need, dw, dt in zip(needs_ws, dw_splits, ctx.weight_dtypes, strict=True)
+        )
+        return (dx, *dw_out)
 
 
 def _extract_fast_lora(
@@ -517,20 +662,19 @@ def _extract_fast_lora(
 
 
 def fused_lora_linear(module: nn.Module, x: torch.Tensor) -> torch.Tensor | None:
-    """Run ``module(x)`` via in-place ``addmm_`` (and any precomputed batched ``lora_A`` hidden state attached to
-    ``module``) when eligible; returns ``None`` if ``module`` should fall back to stock PEFT."""
+    """Run ``module(x)`` via fused ``_FusedLoraLinear`` (or ``_FusedBaseAddLoraB`` using any precomputed batched
+    ``lora_A`` state attached to ``module``) when eligible; returns ``None`` if ``module`` should fall back to stock
+    PEFT."""
+    batched = getattr(module, "_batched_lora_h", None)
+    if batched is not None and batched[0] is x:
+        module._batched_lora_h = None
+        _, h, base_w, lora_b_w, scaling = batched
+        return _FusedBaseAddLoraB.apply(x, base_w, h, lora_b_w, scaling)
     extracted = _extract_fast_lora(module, x)
     if extracted is None:
         return None
     base_w, lora_a_w, lora_b_w, scaling = extracted
-    batched = getattr(module, "_batched_lora_h", None)
-    if batched is not None and batched[0] is x:
-        h = batched[1]
-        module._batched_lora_h = None
-    else:
-        lora_a_compute = lora_a_w if lora_a_w.dtype == x.dtype else lora_a_w.to(x.dtype)
-        h = F.linear(x, lora_a_compute)
-    return _FusedBaseAddLoraB.apply(x, base_w, h, lora_b_w, scaling)
+    return _FusedLoraLinear.apply(x, base_w, lora_a_w, lora_b_w, scaling)
 
 
 def _peft_lora_linear_forward(upstream):
@@ -577,26 +721,23 @@ def _batched_attention_lora_forward(upstream, *, is_sliding: bool):
         if (is_sliding and value_hidden is None) or value_hidden is hidden_states:
             candidates.append(self.v_proj.linear)
 
-        eligible: list[tuple[nn.Module, torch.Tensor]] = []
+        eligible: list[tuple[nn.Module, torch.Tensor, torch.Tensor, torch.Tensor, float]] = []
         for mod in candidates:
             extracted = _extract_fast_lora(mod, hidden_states)
             if extracted is not None:
-                eligible.append((mod, extracted[1]))
+                base_w, lora_a_w, lora_b_w, scaling = extracted
+                eligible.append((mod, base_w, lora_a_w, lora_b_w, scaling))
 
         if len(eligible) < 2:
             return upstream(self, *args, **kwargs)
 
-        compute_dtype = hidden_states.dtype
-        weights_a = [w_a if w_a.dtype == compute_dtype else w_a.to(compute_dtype) for _, w_a in eligible]
-        ranks = [w_a.shape[0] for w_a in weights_a]
-        h_cat = F.linear(hidden_states, torch.cat(weights_a, dim=0))
-        splits = h_cat.split(ranks, dim=-1)
-        for (mod, _), h_part in zip(eligible, splits, strict=True):
-            mod._batched_lora_h = (hidden_states, h_part)
+        splits = _FusedBatchedLoraA.apply(hidden_states, *(item[2] for item in eligible))
+        for (mod, base_w, _, lora_b_w, scaling), h_part in zip(eligible, splits, strict=True):
+            mod._batched_lora_h = (hidden_states, h_part, base_w, lora_b_w, scaling)
         try:
             return upstream(self, *args, **kwargs)
         finally:
-            for mod, _ in eligible:
+            for mod, *_ in eligible:
                 mod._batched_lora_h = None
 
     return forward
@@ -782,16 +923,8 @@ def _relative_position_bias_forward(upstream):
             return upstream(self, hidden_states, relative_distance, position_ids)
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         relative_states = self.norm(relative_states, position_ids)
-        materialized_bytes = (
-            relative_states.shape[0]
-            * relative_states.shape[1]
-            * self.num_heads
-            * self.rel_extent
-            * relative_states.element_size()
-        )
         if (
-            materialized_bytes > _FACTORED_REL_BIAS_THRESHOLD_BYTES
-            and supports_inkling2_relative_attn()
+            supports_inkling2_relative_attn()
             and relative_states.is_cuda
             and self.proj.is_cuda
             and relative_states.device == self.proj.device
@@ -810,20 +943,367 @@ def _relative_position_bias_forward(upstream):
     return forward
 
 
-def _decoder_layer_forward(upstream):
-    """Sets what the layer's patched modules read for this call: whether the relative logits stay compact, each short
-    convolution's ``position_ids`` of a full-sequence forward (None under a KV cache), and on Mini's sliding loop
-    layers a per-call shared ``norm(hidden_states)`` cache for ``q/k/v_message_gate``. Set per layer call so gradient
-    checkpoint recompute and each pass of a looped layer see a clean scope."""
+def _rms_eps(norm: nn.Module) -> float:
+    eps = getattr(norm, "variance_epsilon", None)
+    if eps is None:
+        eps = getattr(norm, "eps", None)
+    return float(eps)
 
-    @takes_legacy_cache_names
-    @functools.wraps(upstream)
-    def forward(self, *args, **kwargs):
+
+def _is_fusable_rms_norm(norm: nn.Module, device: torch.device) -> bool:
+    if not isinstance(norm, _RMS_NORM_CLASSES):
+        return False
+    weight = getattr(norm, "weight", None)
+    return (
+        isinstance(weight, torch.Tensor)
+        and weight.ndim == 1
+        and weight.is_cuda
+        and weight.device == device
+        and weight.dtype in FUSED_NORM_GATE_DTYPES
+        and not hasattr(weight, "to_local")
+        and getattr(norm, "with_scale", True)
+        and not _has_hooks(norm)
+        and (getattr(norm, "variance_epsilon", None) is not None or getattr(norm, "eps", None) is not None)
+    )
+
+
+def _is_fusable_residual(res: nn.Module | None, device: torch.device, *, num_queries: int) -> bool:
+    if res is None:
+        return True
+    if not isinstance(res, _RESIDUAL_CLASSES) or "forward" in res.__dict__:
+        return False
+    query = getattr(res, "query", None)
+    norm = getattr(res, "norm", None)
+    return (
+        isinstance(query, torch.Tensor)
+        and query.is_cuda
+        and query.device == device
+        and query.dtype in FUSED_RESIDUAL_DTYPES
+        and not hasattr(query, "to_local")
+        and not _has_hooks(res)
+        and norm is not None
+        and getattr(norm, "weight", None) is None
+        and hasattr(norm, "eps")
+        and not _has_hooks(norm)
+        and num_queries <= MAX_FUSED_RESIDUAL_BLOCKS
+    )
+
+
+def _is_fusable_message_gate(gate: nn.Module, device: torch.device) -> bool:
+    if not isinstance(gate, inkling2_loop_modeling.Inkling2LoopMessageGate) or "forward" in gate.__dict__:
+        return False
+    norm = getattr(gate, "norm", None)
+    down_proj = getattr(gate, "down_proj", None)
+    down_w = getattr(down_proj, "weight", None)
+    return (
+        norm is not None
+        and getattr(norm, "weight", None) is None
+        and hasattr(norm, "eps")
+        and not _has_hooks(gate)
+        and not _has_hooks(norm)
+        and isinstance(down_w, torch.Tensor)
+        and down_w.is_cuda
+        and down_w.device == device
+        and down_w.dtype in FUSED_NORM_GATE_DTYPES
+    )
+
+
+def _can_run_fused_decoder_layer(
+    self: nn.Module,
+    hidden_states: torch.Tensor,
+    block_states: torch.Tensor,
+    messages: torch.Tensor | None,
+    *,
+    is_full: bool,
+    is_loop: bool,
+) -> bool:
+    if not (
+        supports_inkling2_residual()
+        and supports_inkling2_norms_gates()
+        and isinstance(hidden_states, torch.Tensor)
+        and isinstance(block_states, torch.Tensor)
+        and hidden_states.is_cuda
+        and block_states.is_cuda
+        and hidden_states.device == block_states.device
+        and hidden_states.dtype in FUSED_RESIDUAL_DTYPES
+        and block_states.dtype in FUSED_RESIDUAL_DTYPES
+        and hidden_states.dtype in FUSED_NORM_GATE_DTYPES
+        and hidden_states.ndim >= 2
+        and block_states.ndim == hidden_states.ndim + 1
+        and block_states.shape[-2] + 1 <= MAX_FUSED_RESIDUAL_BLOCKS
+        and (not self.is_block_boundary or block_states.shape[-2] + 2 <= MAX_FUSED_RESIDUAL_BLOCKS)
+    ):
+        return False
+    device = hidden_states.device
+    if not _is_fusable_residual(self.attention_input, device, num_queries=3 if is_full else 1):
+        return False
+    if not _is_fusable_residual(self.mlp_input, device, num_queries=1):
+        return False
+    if not _is_fusable_rms_norm(self.post_attention_layernorm, device):
+        return False
+    if is_full:
+        if not (
+            _is_fusable_rms_norm(self.q_input_layernorm, device)
+            and _is_fusable_rms_norm(self.k_input_layernorm, device)
+            and _is_fusable_rms_norm(self.v_input_layernorm, device)
+        ):
+            return False
+    else:
+        if not _is_fusable_rms_norm(self.input_layernorm, device):
+            return False
+    return not (
+        is_loop
+        and messages is not None
+        and not (
+            isinstance(messages, torch.Tensor)
+            and messages.is_cuda
+            and messages.device == device
+            and messages.dtype in FUSED_NORM_GATE_DTYPES
+            and messages.ndim == hidden_states.ndim + 1
+            and messages.shape[-2] == 4
+            and _is_fusable_message_gate(self.q_message_gate, device)
+            and _is_fusable_message_gate(self.k_message_gate, device)
+            and _is_fusable_message_gate(self.v_message_gate, device)
+            and _is_fusable_message_gate(self.mlp_message_gate, device)
+        )
+    )
+
+
+def _run_fused_decoder_layer(
+    self: nn.Module,
+    hidden_states: torch.Tensor,
+    block_states: torch.Tensor,
+    messages: torch.Tensor | None,
+    attention_mask: torch.Tensor | None,
+    relative_distance: torch.Tensor | None,
+    conv_mask: torch.Tensor | None,
+    cache,
+    cache_offset: int,
+    kwargs: dict,
+    *,
+    is_full: bool,
+    is_loop: bool,
+) -> torch.Tensor:
+    """Uncached CUDA fast path for Inkling 2 decoder layers: fuses AttnRes + Gemma-mode RMSNorm + cast directly to the
+    run dtype (and MessageGate mix + RMSNorm + cast on looped passes), passes one shared bf16 ``q_in`` on pass-1
+    sliding loop layers so ``_batched_attention_lora_forward`` batches all 4 ``q/k/v/r`` LoRA_A GEMMs, and fuses the
+    mixed-dtype post-attention and post-MLP residual additions."""
+    dtype = hidden_states.dtype
+    block_residual = hidden_states
+    hidden_size = hidden_states.shape[-1]
+
+    if not is_full:
+        in_ln = self.input_layernorm
+        in_eps = _rms_eps(in_ln)
+        if is_loop and messages is not None:
+            query_message, key_message, value_message, mlp_message = messages.unbind(-2)
+            if self.attention_input is not None:
+                attn_h = inkling2_attention_residual(
+                    block_states,
+                    hidden_states,
+                    self.attention_input.query.view(1, hidden_size),
+                    float(self.attention_input.norm.eps),
+                ).squeeze(-2)
+            else:
+                attn_h = hidden_states
+            fused_norm_spec = (in_ln.weight, in_eps, dtype)
+            self.q_message_gate._fused_out_norm = fused_norm_spec
+            self.k_message_gate._fused_out_norm = fused_norm_spec
+            self.v_message_gate._fused_out_norm = fused_norm_spec
+            try:
+                q_in = self.q_message_gate(attn_h, query_message)
+                k_in = self.k_message_gate(attn_h, key_message)
+                v_in = self.v_message_gate(attn_h, value_message)
+            finally:
+                self.q_message_gate._fused_out_norm = None
+                self.k_message_gate._fused_out_norm = None
+                self.v_message_gate._fused_out_norm = None
+        else:
+            if self.attention_input is not None:
+                q_in = inkling2_attention_residual(
+                    block_states,
+                    hidden_states,
+                    self.attention_input.query.view(1, hidden_size),
+                    float(self.attention_input.norm.eps),
+                    norm_weights=in_ln.weight.unsqueeze(0),
+                    norm_eps=in_eps,
+                    out_dtype=dtype,
+                ).squeeze(-2)
+            else:
+                q_in = inkling2_rmsnorm_cast(hidden_states, in_ln.weight, in_eps, dtype)
+            k_in = v_in = q_in
+
+        if is_loop:
+            hidden_states, _ = self.self_attn(
+                hidden_states=q_in,
+                key_hidden_states=k_in,
+                value_hidden_states=v_in,
+                attention_mask=attention_mask,
+                relative_distance=relative_distance,
+                conv_mask=conv_mask,
+                cache=cache,
+                cache_offset=cache_offset,
+                **kwargs,
+            )
+        else:
+            hidden_states, _ = self.self_attn(
+                hidden_states=q_in,
+                attention_mask=attention_mask,
+                relative_distance=relative_distance,
+                conv_mask=conv_mask,
+                cache=cache,
+                **kwargs,
+            )
+    else:
+        q_ln, k_ln, v_ln = self.q_input_layernorm, self.k_input_layernorm, self.v_input_layernorm
+        q_eps, k_eps, v_eps = _rms_eps(q_ln), _rms_eps(k_ln), _rms_eps(v_ln)
+        if is_loop and messages is not None:
+            query_message, key_message, value_message, mlp_message = messages.unbind(-2)
+            if self.attention_input is not None:
+                q_h, k_h, v_h = inkling2_attention_residual(
+                    block_states,
+                    hidden_states,
+                    self.attention_input.query.view(3, hidden_size),
+                    float(self.attention_input.norm.eps),
+                    q_first=True,
+                ).unbind(0)
+            else:
+                q_h = k_h = v_h = hidden_states
+            self.q_message_gate._fused_out_norm = (q_ln.weight, q_eps, dtype)
+            self.k_message_gate._fused_out_norm = (k_ln.weight, k_eps, dtype)
+            self.v_message_gate._fused_out_norm = (v_ln.weight, v_eps, dtype)
+            try:
+                q_in = self.q_message_gate(q_h, query_message)
+                k_in = self.k_message_gate(k_h, key_message)
+                v_in = self.v_message_gate(v_h, value_message)
+            finally:
+                self.q_message_gate._fused_out_norm = None
+                self.k_message_gate._fused_out_norm = None
+                self.v_message_gate._fused_out_norm = None
+        else:
+            if self.attention_input is not None:
+                if q_eps == k_eps == v_eps and q_ln.weight.dtype == k_ln.weight.dtype == v_ln.weight.dtype:
+                    q_in, k_in, v_in = inkling2_attention_residual(
+                        block_states,
+                        hidden_states,
+                        self.attention_input.query.view(3, hidden_size),
+                        float(self.attention_input.norm.eps),
+                        norm_weights=torch.stack([q_ln.weight, k_ln.weight, v_ln.weight], dim=0),
+                        norm_eps=q_eps,
+                        out_dtype=dtype,
+                        q_first=True,
+                    ).unbind(0)
+                else:
+                    q_h, k_h, v_h = inkling2_attention_residual(
+                        block_states,
+                        hidden_states,
+                        self.attention_input.query.view(3, hidden_size),
+                        float(self.attention_input.norm.eps),
+                        q_first=True,
+                    ).unbind(0)
+                    q_in = inkling2_rmsnorm_cast(q_h, q_ln.weight, q_eps, dtype)
+                    k_in = inkling2_rmsnorm_cast(k_h, k_ln.weight, k_eps, dtype)
+                    v_in = inkling2_rmsnorm_cast(v_h, v_ln.weight, v_eps, dtype)
+            else:
+                q_in = inkling2_rmsnorm_cast(hidden_states, q_ln.weight, q_eps, dtype)
+                k_in = inkling2_rmsnorm_cast(hidden_states, k_ln.weight, k_eps, dtype)
+                v_in = inkling2_rmsnorm_cast(hidden_states, v_ln.weight, v_eps, dtype)
+
+        if is_loop:
+            hidden_states, _ = self.self_attn(
+                hidden_states=q_in,
+                key_hidden_states=k_in,
+                value_hidden_states=v_in,
+                attention_mask=attention_mask,
+                relative_distance=relative_distance,
+                conv_mask=conv_mask,
+                cache=cache,
+                cache_offset=cache_offset,
+                **kwargs,
+            )
+        else:
+            hidden_states, _ = self.self_attn(
+                hidden_states=q_in,
+                key_hidden_states=k_in,
+                value_hidden_states=v_in,
+                attention_mask=attention_mask,
+                relative_distance=relative_distance,
+                conv_mask=conv_mask,
+                cache=cache,
+                **kwargs,
+            )
+
+    if is_loop:
+        hidden_states = self.post_attention_convolution(
+            hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+        )
+    else:
+        hidden_states = self.post_attention_convolution(hidden_states, cache=cache, conv_mask=conv_mask, **kwargs)
+
+    if self.is_block_boundary:
+        residual = hidden_states
+        block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
+    else:
+        residual = hidden_states = inkling2_add_cast(block_residual, hidden_states, torch.float32)
+
+    post_ln = self.post_attention_layernorm
+    post_eps = _rms_eps(post_ln)
+    if is_loop and messages is not None:
+        mlp_h = inkling2_attention_residual(
+            block_states,
+            hidden_states,
+            self.mlp_input.query.view(1, hidden_size),
+            float(self.mlp_input.norm.eps),
+        ).squeeze(-2)
+        self.mlp_message_gate._fused_out_norm = (post_ln.weight, post_eps, dtype)
+        try:
+            mlp_in = self.mlp_message_gate(mlp_h, mlp_message)
+        finally:
+            self.mlp_message_gate._fused_out_norm = None
+    else:
+        mlp_in = inkling2_attention_residual(
+            block_states,
+            hidden_states,
+            self.mlp_input.query.view(1, hidden_size),
+            float(self.mlp_input.norm.eps),
+            norm_weights=post_ln.weight.unsqueeze(0),
+            norm_eps=post_eps,
+            out_dtype=dtype,
+        ).squeeze(-2)
+
+    hidden_states = self.mlp(mlp_in)
+    if is_loop:
+        hidden_states = self.post_mlp_convolution(
+            hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+        )
+    else:
+        hidden_states = self.post_mlp_convolution(hidden_states, cache=cache, conv_mask=conv_mask, **kwargs)
+    return inkling2_add_cast(residual, hidden_states, dtype)
+
+
+def _decoder_layer_forward(upstream, *, is_full: bool, is_loop: bool):
+    """Sets per-call context on the layer's patched submodules (compact relative logits, short-conv ``position_ids``,
+    shared ``norm(hidden_states)`` cache on sliding loop layers) and dispatches uncached CUDA calls through the fused
+    AttnRes+RMSNorm / MessageGate+RMSNorm / mixed-dtype residual fast path while falling back verbatim to ``upstream``
+    for cached decode, CPU, fp64, DTensor, or hooked submodules."""
+
+    def _run_with_scope(
+        self,
+        hidden_states,
+        block_states,
+        messages,
+        attention_mask,
+        relative_distance,
+        conv_mask,
+        cache,
+        cache_offset,
+        extra_kwargs,
+    ):
         attention = self.self_attn
         attention.relative_position_bias.emits_compact_logits = (
             attention.config._attn_implementation == INKLING2_RELATIVE_FLEX
         )
-        positions = kwargs.get("position_ids") if kwargs.get("cache") is None else None
+        positions = extra_kwargs.get("position_ids") if cache is None else None
         convolutions = (
             attention.k_proj.sconv,
             attention.v_proj.sconv,
@@ -842,12 +1322,107 @@ def _decoder_layer_forward(upstream):
             for gate in shared_gates:
                 gate._shared_hidden_norm = shared_norm_cache
         try:
-            return upstream(self, *args, **kwargs)
+            if cache is None and _can_run_fused_decoder_layer(
+                self, hidden_states, block_states, messages, is_full=is_full, is_loop=is_loop
+            ):
+                return _run_fused_decoder_layer(
+                    self,
+                    hidden_states,
+                    block_states,
+                    messages,
+                    attention_mask,
+                    relative_distance,
+                    conv_mask,
+                    cache,
+                    cache_offset,
+                    extra_kwargs,
+                    is_full=is_full,
+                    is_loop=is_loop,
+                )
+            if is_loop:
+                return upstream(
+                    self,
+                    hidden_states,
+                    block_states,
+                    messages=messages,
+                    attention_mask=attention_mask,
+                    relative_distance=relative_distance,
+                    conv_mask=conv_mask,
+                    cache=cache,
+                    cache_offset=cache_offset,
+                    **extra_kwargs,
+                )
+            return upstream(
+                self,
+                hidden_states,
+                block_states,
+                attention_mask=attention_mask,
+                relative_distance=relative_distance,
+                conv_mask=conv_mask,
+                cache=cache,
+                **extra_kwargs,
+            )
         finally:
             for convolution in convolutions:
                 convolution.document_positions = None
             for gate in shared_gates:
                 gate._shared_hidden_norm = None
+
+    if is_loop:
+
+        @takes_legacy_cache_names
+        @functools.wraps(upstream)
+        def forward(
+            self,
+            hidden_states,
+            block_states,
+            messages=None,
+            attention_mask=None,
+            relative_distance=None,
+            conv_mask=None,
+            cache=None,
+            cache_offset=0,
+            **kwargs,
+        ):
+            return _run_with_scope(
+                self,
+                hidden_states,
+                block_states,
+                messages,
+                attention_mask,
+                relative_distance,
+                conv_mask,
+                cache,
+                cache_offset,
+                kwargs,
+            )
+
+        return forward
+
+    @takes_legacy_cache_names
+    @functools.wraps(upstream)
+    def forward(
+        self,
+        hidden_states,
+        block_states,
+        attention_mask=None,
+        relative_distance=None,
+        conv_mask=None,
+        cache=None,
+        **kwargs,
+    ):
+        return _run_with_scope(
+            self,
+            hidden_states,
+            block_states,
+            None,
+            attention_mask,
+            relative_distance,
+            conv_mask,
+            cache,
+            0,
+            kwargs,
+        )
 
     return forward
 
@@ -1010,6 +1585,28 @@ def _dynamic_short_convolution_forward(upstream):
 
 
 _CONVOLUTION_PARAMETERS = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
+_DECODER_LAYER_PARAMETERS = (
+    "self",
+    "hidden_states",
+    "block_states",
+    "attention_mask",
+    "relative_distance",
+    "conv_mask",
+    "cache",
+    "kwargs",
+)
+_LOOP_DECODER_LAYER_PARAMETERS = (
+    "self",
+    "hidden_states",
+    "block_states",
+    "messages",
+    "attention_mask",
+    "relative_distance",
+    "conv_mask",
+    "cache",
+    "cache_offset",
+    "kwargs",
+)
 _SLIDING_ATTENTION_PARAMETERS = (
     "self",
     "hidden_states",
@@ -1077,6 +1674,8 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
     conv_specs: set[tuple[torch.device, torch.dtype, int, int | None, int | None, bool]] = set()
     l2_dims_by_device: dict[torch.device, set[int]] = {}
     scale_grad_by_device: dict[torch.device, bool] = {}
+    norm_weight_grad_by_device: dict[torch.device, bool] = {}
+    hidden_by_device: dict[torch.device, set[int]] = {}
     has_message_gate_by_device: dict[torch.device, bool] = {}
     has_swiglu = False
     max_blocks = 8
@@ -1091,12 +1690,18 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
         if isinstance(module, _RESIDUAL_CLASSES) and module.query.is_cuda:
             device = module.query.device
             hidden = module.query.shape[-1]
+            hidden_by_device.setdefault(device, set()).add(int(hidden))
             if isinstance(module, inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual):
                 q_count = module.query.shape[1]
             else:
                 q_count = module.query.numel() // hidden
             key = (device, module.query.dtype, hidden, float(module.norm.eps))
             residual_groups.setdefault(key, set()).add(q_count)
+        elif isinstance(module, _RMS_NORM_CLASSES) and module.weight.is_cuda:
+            device = module.weight.device
+            hidden_by_device.setdefault(device, set()).add(int(module.weight.shape[-1]))
+            if module.weight.requires_grad:
+                norm_weight_grad_by_device[device] = True
         elif isinstance(module, _SWIGLU_CLASSES):
             has_swiglu = True
         elif isinstance(module, _SHORT_CONV_CLASSES) and module.conv1d.weight.is_cuda:
@@ -1172,6 +1777,8 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
                     max_blocks=max_blocks,
                     query_counts=tuple(sorted(q_counts)),
                     needs_query_grad=True,
+                    norm_weight_dtype=run_dtype,
+                    needs_norm_weight_grad=norm_weight_grad_by_device.get(device, False),
                 )
 
     for device, weight_dtype, kernel_size, num_heads, head_dim, weight_grad in sorted(conv_specs, key=str):
@@ -1187,17 +1794,21 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
                 weight_requires_grad=weight_grad,
             )
 
-    norm_devices = set(l2_dims_by_device) | set(has_message_gate_by_device)
+    norm_devices = set(l2_dims_by_device) | set(has_message_gate_by_device) | set(hidden_by_device)
     for device in sorted(norm_devices, key=str):
         run_dtype = run_dtype_by_device.get(device, torch.bfloat16)
         dims = tuple(sorted(l2_dims_by_device.get(device, {16, 128})))
-        warm_inkling2_norms_gates_kernels(
-            device,
-            run_dtype,
-            head_dims=dims,
-            has_message_gate=has_message_gate_by_device.get(device, False),
-            scale_requires_grad=scale_grad_by_device.get(device, False),
-        )
+        hiddens = sorted(hidden_by_device.get(device, {2304}))
+        for hidden_size in hiddens:
+            warm_inkling2_norms_gates_kernels(
+                device,
+                run_dtype,
+                head_dims=dims,
+                hidden_size=hidden_size,
+                has_message_gate=has_message_gate_by_device.get(device, False),
+                scale_requires_grad=scale_grad_by_device.get(device, False),
+                norm_weight_requires_grad=norm_weight_grad_by_device.get(device, False),
+            )
 
     if has_swiglu:
         for device, run_dtype in sorted(run_dtype_by_device.items(), key=str):
@@ -1312,7 +1923,11 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     )
     for name in decoder_layers:
         layer = cls(name)
-        patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
+        is_full = "Full" in name
+        is_loop = "Loop" in name
+        expected_params = _LOOP_DECODER_LAYER_PARAMETERS if is_loop else _DECODER_LAYER_PARAMETERS
+        verify_upstream_parameters(layer.forward, expected_params, f"_decoder_layer_forward({name})")
+        patch_layer_forward(layer, _decoder_layer_forward(layer.forward, is_full=is_full, is_loop=is_loop))
 
 
 def apply_inkling2_patches() -> None:

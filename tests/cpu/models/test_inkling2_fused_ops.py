@@ -14,19 +14,25 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
+import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 from torch.nn.attention.flex_attention import flex_attention
 from transformers.modeling_outputs import CausalLMOutputWithPast
+from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
 from transformers.utils.generic import can_return_tuple
 
 from halo.kernels import inkling2_swiglu, softcap_cross_entropy
 from halo.kernels.inkling2_norms_gates import (
+    inkling2_add_cast,
     inkling2_dual_rmsnorm_concat,
     inkling2_l2_clip,
     inkling2_message_gate_mix,
+    inkling2_message_gate_mix_rmsnorm,
+    inkling2_rmsnorm_cast,
     inkling2_sigmoid_mul,
 )
 from halo.kernels.inkling2_relative_attn import (
     RelativePositionBiasFactors,
+    _q_chunk_size,
     inkling2_relative_attention,
 )
 from halo.kernels.inkling2_residual import (
@@ -1373,6 +1379,420 @@ def test_softcap_ce_valid_idx_compaction_and_zero_fill_free_dw(monkeypatch, bsz,
         torch.testing.assert_close(w_got.grad, w_ref.grad, rtol=1e-5, atol=1e-5)
     else:
         assert w_got.grad is None
+
+
+@pytest.mark.parametrize("k_blocks", [0, 1, 3, 5])
+@pytest.mark.parametrize("q_count", [1, 3])
+@pytest.mark.parametrize("q_first", [False, True])
+@pytest.mark.parametrize("nw_grad", [False, True])
+def test_inkling2_residual_fused_norm_and_q_first_parity(k_blocks, q_count, q_first, nw_grad):
+    """Fused ``inkling2_attention_residual(..., norm_weights=..., q_first=...)`` matches residual + Gemma-mode
+    RMSNorm + cast in outputs, layout, and all gradients (including ``K=0``, ``K=5``, and empty ``S=0``)."""
+    torch.manual_seed(606 + k_blocks * 11 + q_count * 3 + int(q_first))
+    bsz, seq, hidden, eps, norm_eps = 2, 5, 32, 1e-6, 1e-5
+    bs_base = torch.randn(bsz, seq, k_blocks, hidden)
+    p_base = torch.randn(bsz, seq, hidden)
+    q_base = torch.randn(q_count, hidden)
+    nw_base = torch.randn(q_count, hidden) * 0.2 + 1.0
+    out_shape = (q_count, bsz, seq, hidden) if q_first else (bsz, seq, q_count, hidden)
+    cot = torch.randn(out_shape)
+
+    bs_ref = bs_base.clone().requires_grad_(True)
+    p_ref = p_base.clone().requires_grad_(True)
+    q_ref = q_base.clone().requires_grad_(True)
+    nw_ref = nw_base.clone().requires_grad_(nw_grad)
+    res_ref = inkling2_attention_residual(bs_ref, p_ref, q_ref, eps)
+    rstd_ref = torch.rsqrt(res_ref.pow(2).mean(dim=-1, keepdim=True) + norm_eps)
+    out_ref = res_ref * rstd_ref * nw_ref
+    if q_first:
+        out_ref = out_ref.movedim(-2, 0).contiguous()
+    out_ref.backward(cot)
+
+    bs_got = bs_base.clone().requires_grad_(True)
+    p_got = p_base.clone().requires_grad_(True)
+    q_got = q_base.clone().requires_grad_(True)
+    nw_got = nw_base.clone().requires_grad_(nw_grad)
+    out_got = inkling2_attention_residual(
+        bs_got,
+        p_got,
+        q_got,
+        eps,
+        norm_weights=nw_got,
+        norm_eps=norm_eps,
+        out_dtype=torch.float32,
+        q_first=q_first,
+    )
+    assert out_got.shape == out_shape and out_got.is_contiguous()
+    out_got.backward(cot)
+
+    torch.testing.assert_close(out_got.detach(), out_ref.detach(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(bs_got.grad, bs_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(p_got.grad, p_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(q_got.grad, q_ref.grad, rtol=1e-5, atol=1e-5)
+    if nw_grad:
+        torch.testing.assert_close(nw_got.grad, nw_ref.grad, rtol=1e-5, atol=1e-5)
+    else:
+        assert nw_got.grad is None
+
+    # Empty sequence length produces exact zero-shaped outputs and finite zero parameter grads.
+    bs_empty = torch.empty(bsz, 0, k_blocks, hidden, requires_grad=True)
+    p_empty = torch.empty(bsz, 0, hidden, requires_grad=True)
+    q_empty = q_base.clone().requires_grad_(True)
+    nw_empty = nw_base.clone().requires_grad_(True)
+    out_empty = inkling2_attention_residual(
+        bs_empty,
+        p_empty,
+        q_empty,
+        eps,
+        norm_weights=nw_empty,
+        norm_eps=norm_eps,
+        out_dtype=torch.bfloat16,
+        q_first=q_first,
+    )
+    assert out_empty.shape == ((q_count, bsz, 0, hidden) if q_first else (bsz, 0, q_count, hidden))
+    assert out_empty.dtype == torch.bfloat16
+    out_empty.sum().backward()
+    assert torch.equal(q_empty.grad, torch.zeros_like(q_empty))
+    assert torch.equal(nw_empty.grad, torch.zeros_like(nw_empty))
+
+
+def test_inkling2_norms_gates_fused_mix_rmsnorm_cast_and_add_cast():
+    """Fused ``inkling2_message_gate_mix_rmsnorm``, ``inkling2_rmsnorm_cast`` (weightless/1D/multi-Q), and
+    ``inkling2_add_cast`` match exact fp64 gradcheck and mixed-dtype parity including empty tensors."""
+    torch.manual_seed(707)
+    eps = 1e-6
+
+    # 1. MessageGate mix + Gemma-mode RMSNorm + cast: fp64 gradcheck + mixed-dtype parity.
+    h64 = torch.randn(2, 4, 12, dtype=torch.float64, requires_grad=True)
+    m64 = torch.randn(2, 4, 12, dtype=torch.float64, requires_grad=True)
+    f64 = torch.randn(2, 4, 12, dtype=torch.float64, requires_grad=True)
+    g64 = torch.randn(2, 4, 12, dtype=torch.float64, requires_grad=True)
+    w64 = (torch.randn(12, dtype=torch.float64) * 0.2 + 1.0).requires_grad_(True)
+    assert torch.autograd.gradcheck(
+        lambda h, m, f, g, w: inkling2_message_gate_mix_rmsnorm(h, m, f, g, w, eps, torch.float64),
+        (h64, m64, f64, g64, w64),
+        eps=1e-6,
+    )
+
+    h_bf = torch.randn(2, 5, 16, dtype=torch.float32, requires_grad=True)
+    m_bf = torch.randn(2, 5, 16, dtype=torch.float32, requires_grad=True)
+    f_bf = torch.randn(2, 5, 16, dtype=torch.bfloat16, requires_grad=True)
+    g_bf = torch.randn(2, 5, 16, dtype=torch.bfloat16, requires_grad=True)
+    w_bf = (torch.randn(16, dtype=torch.bfloat16) * 0.2 + 1.0).requires_grad_(True)
+    y_got = inkling2_message_gate_mix_rmsnorm(h_bf, m_bf, f_bf, g_bf, w_bf, eps, torch.bfloat16)
+    assert y_got.dtype == torch.bfloat16
+
+    h_r = h_bf.detach().clone().requires_grad_(True)
+    m_r = m_bf.detach().clone().requires_grad_(True)
+    f_r = f_bf.detach().clone().requires_grad_(True)
+    g_r = g_bf.detach().clone().requires_grad_(True)
+    w_r = w_bf.detach().clone().requires_grad_(True)
+    mixed_r = (1.0 - torch.tanh(f_r.float())) * h_r.float() + torch.tanh(g_r.float()) * m_r.float()
+    y_ref = (mixed_r * torch.rsqrt(mixed_r.pow(2).mean(-1, keepdim=True) + eps) * w_r.float()).to(torch.bfloat16)
+    cot = torch.randn_like(y_got)
+    y_got.backward(cot)
+    y_ref.backward(cot)
+    torch.testing.assert_close(y_got.detach(), y_ref.detach(), rtol=0, atol=0)
+    for g_a, g_b in zip(
+        (h_bf.grad, m_bf.grad, f_bf.grad, g_bf.grad, w_bf.grad),
+        (h_r.grad, m_r.grad, f_r.grad, g_r.grad, w_r.grad),
+        strict=True,
+    ):
+        torch.testing.assert_close(g_a, g_b, rtol=1e-3, atol=1e-3)
+
+    # 2. inkling2_rmsnorm_cast: weightless, 1D [H], and multi-Q [3, H].
+    x_n64 = torch.randn(2, 4, 12, dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(lambda x: inkling2_rmsnorm_cast(x, None, eps, torch.float64), (x_n64,), eps=1e-6)
+    assert torch.autograd.gradcheck(
+        lambda x, w: inkling2_rmsnorm_cast(x, w, eps, torch.float64),
+        (x_n64.detach().clone().requires_grad_(True), w64.detach().clone().requires_grad_(True)),
+        eps=1e-6,
+    )
+    xq_64 = torch.randn(2, 4, 3, 12, dtype=torch.float64, requires_grad=True)
+    wq_64 = (torch.randn(3, 12, dtype=torch.float64) * 0.2 + 1.0).requires_grad_(True)
+    assert torch.autograd.gradcheck(
+        lambda x, w: inkling2_rmsnorm_cast(x, w, eps, torch.float64), (xq_64, wq_64), eps=1e-6
+    )
+
+    # 3. inkling2_add_cast: mixed dtypes, partial requires_grad, fp64 gradcheck, and empty tensors.
+    a64 = torch.randn(2, 5, 16, dtype=torch.float64, requires_grad=True)
+    b64 = torch.randn(2, 5, 16, dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(lambda a, b: inkling2_add_cast(a, b, torch.float64), (a64, b64), eps=1e-6)
+    for dt_a, dt_b, dt_out in (
+        (torch.bfloat16, torch.bfloat16, torch.float32),
+        (torch.bfloat16, torch.bfloat16, torch.bfloat16),
+        (torch.float32, torch.bfloat16, torch.bfloat16),
+    ):
+        a_t = torch.randn(2, 5, 16, dtype=dt_a, requires_grad=True)
+        b_t = torch.randn(2, 5, 16, dtype=dt_b, requires_grad=True)
+        out_t = inkling2_add_cast(a_t, b_t, dt_out)
+        assert out_t.dtype == dt_out
+        ref_t = (a_t.float() + b_t.float()).to(dt_out)
+        torch.testing.assert_close(out_t.detach(), ref_t.detach(), rtol=0, atol=0)
+        cg = torch.randn_like(out_t)
+        out_t.backward(cg)
+        assert a_t.grad.dtype == dt_a and b_t.grad.dtype == dt_b
+        torch.testing.assert_close(a_t.grad, cg.to(dt_a), rtol=0, atol=0)
+        torch.testing.assert_close(b_t.grad, cg.to(dt_b), rtol=0, atol=0)
+    empty_a = torch.empty(2, 0, 16, dtype=torch.bfloat16, requires_grad=True)
+    empty_b = torch.empty(2, 0, 16, dtype=torch.bfloat16, requires_grad=True)
+    empty_out = inkling2_add_cast(empty_a, empty_b, torch.float32)
+    assert empty_out.shape == (2, 0, 16) and empty_out.dtype == torch.float32
+    empty_out.sum().backward()
+    assert empty_a.grad.shape == (2, 0, 16) and empty_b.grad.shape == (2, 0, 16)
+
+
+def test_relative_attn_chunking_carrier_always_on_and_cuda_warmup_routing(monkeypatch):
+    """``_q_chunk_size`` keeps bias slices under 512 MiB on >1 GiB contexts, ``_relative_position_bias_forward``
+    emits ``RelativePositionBiasFactors`` for all supported CUDA shapes (no 2 GiB threshold), and
+    ``warm_inkling2_relative_flex_kernels`` routes CUDA warmup directly to Triton without invoking FlexAttention."""
+    # Mini 4K/8K/16K (H=24, E=1024, bf16): single chunk (<= 1 GiB); 32K (1.5 GiB): chunks to <= 512 MiB aligned to 128.
+    assert _q_chunk_size(1, 4096, 24, 1024, 2, 128) == 4096
+    assert _q_chunk_size(1, 16384, 24, 1024, 2, 128) == 16384
+    chunk_32k = _q_chunk_size(1, 32768, 24, 1024, 2, 128)
+    assert 0 < chunk_32k < 32768 and chunk_32k % 128 == 0
+    assert chunk_32k * 24 * 1024 * 2 <= 512 * 1024 * 1024
+
+    # Small 16K (H=48, E=1024, bf16 -> 1.5 GiB): chunks cleanly.
+    chunk_small = _q_chunk_size(1, 16384, 48, 1024, 2, 128)
+    assert 0 < chunk_small < 16384 and chunk_small % 128 == 0
+    assert chunk_small * 48 * 1024 * 2 <= 512 * 1024 * 1024
+
+    # RelativePositionBias always emits RelativePositionBiasFactors on small CUDA calls (no 2 GiB gate).
+    monkeypatch.setattr(inkling2_family, "supports_inkling2_relative_attn", lambda: True)
+    patched_rpb = inkling2_family._relative_position_bias_forward(lambda *_a, **_kw: None)
+    rpb_mod = SimpleNamespace(
+        emits_compact_logits=True,
+        num_heads=4,
+        rel_extent=8,
+        linear=lambda x: torch.randn(1, 8, 4 * 16).as_subclass(_FakeCudaTensor),
+        norm=lambda x, _p: x,
+        proj=torch.randn(16, 8).as_subclass(_FakeCudaTensor),
+    )
+    carrier = patched_rpb(rpb_mod, torch.randn(1, 8, 16), torch.zeros(8, 8), torch.arange(8).unsqueeze(0))
+    assert isinstance(carrier, RelativePositionBiasFactors)
+    assert carrier.relative_states.shape == (1, 8, 4, 16) and carrier.proj is rpb_mod.proj
+
+    # CUDA warmup skips FlexAttention and calls warm_inkling2_relative_attn_kernels directly.
+    warmed: list[tuple[int, int, int, int]] = []
+    monkeypatch.setattr(inkling2_relative_flex, "supports_inkling2_relative_attn", lambda: True)
+    monkeypatch.setattr(
+        inkling2_relative_flex,
+        "warm_inkling2_relative_attn_kernels",
+        lambda _dev, _dt, *, num_heads, num_kv_heads, head_dim, extent, **_kw: warmed.append(
+            (num_heads, num_kv_heads, head_dim, extent)
+        ),
+    )
+    monkeypatch.setattr(
+        inkling2_relative_flex,
+        "_compiled_flex",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("FlexAttention warmup must be skipped on CUDA")),
+    )
+    fake_attn = SimpleNamespace(
+        config=SimpleNamespace(_attn_implementation=inkling2_relative_flex.INKLING2_RELATIVE_FLEX),
+        num_heads=24,
+        num_key_value_heads=4,
+        head_dim=128,
+        rel_extent=1024,
+        scaling=128**-0.5,
+        relative_position_bias=SimpleNamespace(proj=torch.zeros(16, 1024)),
+    )
+    monkeypatch.setattr(
+        inkling2_relative_flex,
+        "_warmup_calls",
+        lambda _m: {
+            inkling2_relative_flex._WarmupCall(24, 4, 128, 1024, 128**-0.5, 16, False),
+        },
+    )
+    inkling2_relative_flex.warm_inkling2_relative_flex_kernels(
+        SimpleNamespace(modules=lambda: [fake_attn]), dtype=torch.bfloat16, device=torch.device("cuda", 0)
+    )
+    assert warmed == [(24, 4, 128, 1024)]
+
+
+def test_fused_lora_partial_input_grads_and_non_contiguous_inputs():
+    """``_FusedLoraLinear`` and ``_FusedBatchedLoraA`` produce exact adapter gradients even when ``x.requires_grad`` is
+    ``False`` (layer-0 frozen embeddings) or ``x`` is non-contiguous."""
+    torch.manual_seed(808)
+    bsz, seq, hidden = 2, 5, 24
+    layer = _StubLoraLinear(hidden, 16, rank=4, alpha=8.0)
+    nn.init.normal_(layer.lora_B["default"].weight, std=0.1)
+
+    backing = torch.randn(bsz, seq * 2, hidden)
+    x_nc = backing[:, ::2, :]
+    assert not x_nc.is_contiguous()
+    assert not x_nc.requires_grad
+    cot = torch.randn(bsz, seq, 16)
+
+    y_f = inkling2_family.fused_lora_linear(layer, x_nc)
+    assert y_f is not None
+    y_f.backward(cot)
+    ga_f = layer.lora_A["default"].weight.grad.clone()
+    gb_f = layer.lora_B["default"].weight.grad.clone()
+    layer.zero_grad()
+
+    y_e = layer.eager_forward(x_nc)
+    y_e.backward(cot)
+    torch.testing.assert_close(y_f.detach(), y_e.detach(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(ga_f, layer.lora_A["default"].weight.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(gb_f, layer.lora_B["default"].weight.grad, rtol=1e-5, atol=1e-5)
+
+    # Batched LoRA_A with x.requires_grad=False and mixed weight requires_grad.
+    w1 = torch.randn(4, hidden, requires_grad=True)
+    w2 = torch.randn(6, hidden, requires_grad=False)
+    w3 = torch.randn(4, hidden, requires_grad=True)
+    h1, h2, h3 = inkling2_family._FusedBatchedLoraA.apply(x_nc, w1, w2, w3)
+    c1, c2, c3 = torch.randn_like(h1), torch.randn_like(h2), torch.randn_like(h3)
+    ((h1 * c1).sum() + (h2 * c2).sum() + (h3 * c3).sum()).backward()
+    torch.testing.assert_close(w1.grad, c1.reshape(-1, 4).t() @ x_nc.reshape(-1, hidden), rtol=1e-5, atol=1e-5)
+    assert w2.grad is None
+    torch.testing.assert_close(w3.grad, c3.reshape(-1, 4).t() @ x_nc.reshape(-1, hidden), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("is_full", [False, True])
+@pytest.mark.parametrize("with_messages", [False, True])
+@pytest.mark.parametrize("is_boundary", [False, True])
+def test_decoder_layer_fused_path_parity_and_shared_pass1_input(monkeypatch, is_full, with_messages, is_boundary):
+    """``_run_fused_decoder_layer`` matches upstream ``Inkling2Loop*LoopDecoderLayer.forward`` in outputs and
+    gradients across sliding/full, messages None/present, and block boundaries, and hands ``self_attn`` one shared
+    tensor object on pass-1 sliding loop layers so 4-way batched LoRA_A triggers."""
+    torch.manual_seed(909 + int(is_full) * 7 + int(with_messages) * 3 + int(is_boundary))
+    cfg = Inkling2LoopTextConfig(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=16,
+        moe_intermediate_size=16,
+        num_hidden_layers=6,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        swa_num_attention_heads=2,
+        swa_num_key_value_heads=1,
+        head_dim=8,
+        swa_head_dim=8,
+        d_rel=16,
+        rel_extent=8,
+        sliding_window_size=8,
+        num_local_experts=2,
+        num_experts_per_tok=1,
+        loop_layer_index_start=2,
+        loop_layer_index_end=4,
+        loop_num_passes=2,
+        loop_gate_rank=8,
+        n_layers_per_attn_res_block=2,
+        conv_kernel_size=2,
+        layer_types=[
+            "hybrid_sliding",
+            "hybrid_sliding",
+            "hybrid_sliding",
+            "full_attention",
+            "hybrid_sliding",
+            "hybrid_sliding",
+        ],
+    )
+    cfg._attn_implementation = "eager"
+    layer_idx = 3 if is_full else 2
+    layer_cls = (
+        inkling2_loop_modeling.Inkling2LoopFullLoopDecoderLayer
+        if is_full
+        else inkling2_loop_modeling.Inkling2LoopSlidingLoopDecoderLayer
+    )
+    layer = layer_cls(cfg, layer_idx)
+    layer.is_block_boundary = is_boundary
+    # Non-trivial norm weights & residual queries so every fused term is exercised.
+    with torch.no_grad():
+        for p in layer.parameters():
+            p.normal_(0.0, 0.2)
+        if is_full:
+            layer.q_input_layernorm.weight.add_(1.0)
+            layer.k_input_layernorm.weight.add_(1.0)
+            layer.v_input_layernorm.weight.add_(1.0)
+        else:
+            layer.input_layernorm.weight.add_(1.0)
+        layer.post_attention_layernorm.weight.add_(1.0)
+
+    bsz, seq, k_blocks = 1, 5, 2
+    h_base = torch.randn(bsz, seq, cfg.hidden_size)
+    bs_base = torch.randn(bsz, seq, k_blocks, cfg.hidden_size)
+    msg_base = torch.randn(bsz, seq, 4, cfg.hidden_size) if with_messages else None
+    pos_ids = torch.arange(seq).unsqueeze(0)
+    rel_dist = pos_ids[0, :, None] - pos_ids[0, None, :]
+    cot = torch.randn(bsz, seq, cfg.hidden_size)
+
+    # Reference: unmodified upstream forward (call original unbound method directly).
+    upstream_fwd = getattr(layer_cls.forward, "__wrapped__", layer_cls.forward)
+    h_ref = h_base.clone().requires_grad_(True)
+    bs_ref = bs_base.clone().requires_grad_(True)
+    msg_ref = None if msg_base is None else msg_base.clone().requires_grad_(True)
+    out_ref = upstream_fwd(
+        layer,
+        h_ref,
+        bs_ref,
+        messages=msg_ref,
+        attention_mask=None,
+        relative_distance=rel_dist,
+        conv_mask=None,
+        cache=None,
+        cache_offset=0,
+        position_ids=pos_ids,
+    )
+    out_ref.backward(cot)
+    ref_param_grads = {name: p.grad.clone() for name, p in layer.named_parameters() if p.grad is not None}
+    layer.zero_grad()
+
+    # Fused path: record self_attn inputs to verify shared identity on pass-1 sliding loop layers.
+    seen_attn_inputs: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]] = []
+    orig_attn_fwd = layer.self_attn.forward
+
+    def spy_attn(*a, **kw):
+        seen_attn_inputs.append((kw["hidden_states"], kw.get("key_hidden_states"), kw.get("value_hidden_states")))
+        return orig_attn_fwd(*a, **kw)
+
+    monkeypatch.setattr(layer.self_attn, "forward", spy_attn)
+    # Attach message-gate patch for _fused_out_norm handling (safe idempotent bind on this test instance).
+    mg_patched = inkling2_family._message_gate_forward
+    for gname in ("q_message_gate", "k_message_gate", "v_message_gate", "mlp_message_gate"):
+        gate = getattr(layer, gname)
+        monkeypatch.setattr(gate, "forward", mg_patched.__get__(gate, type(gate)))
+
+    h_got = h_base.clone().requires_grad_(True)
+    bs_got = bs_base.clone().requires_grad_(True)
+    msg_got = None if msg_base is None else msg_base.clone().requires_grad_(True)
+    out_got = inkling2_family._run_fused_decoder_layer(
+        layer,
+        h_got,
+        bs_got,
+        msg_got,
+        None,
+        rel_dist,
+        None,
+        None,
+        0,
+        {"position_ids": pos_ids},
+        is_full=is_full,
+        is_loop=True,
+    )
+    out_got.backward(cot)
+
+    torch.testing.assert_close(out_got.detach(), out_ref.detach(), rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(h_got.grad, h_ref.grad, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(bs_got.grad, bs_ref.grad, rtol=1e-4, atol=1e-4)
+    if with_messages:
+        torch.testing.assert_close(msg_got.grad, msg_ref.grad, rtol=1e-4, atol=1e-4)
+    for name, ref_g in ref_param_grads.items():
+        got_g = dict(layer.named_parameters())[name].grad
+        assert got_g is not None, f"missing grad for {name}"
+        torch.testing.assert_close(got_g, ref_g, rtol=1e-4, atol=1e-4)
+
+    if not is_full and not with_messages:
+        q_in, k_in, v_in = seen_attn_inputs[0]
+        assert k_in is q_in and v_in is q_in, "pass-1 sliding loop must share one tensor for 4-way batched LoRA_A"
+
+    # Guard checks: hooked RMSNorm or DTensor-like query disables the fused path cleanly.
+    h_cuda = h_base.as_subclass(_FakeCudaTensor)
+    bs_cuda = bs_base.as_subclass(_FakeCudaTensor)
+    assert not inkling2_family._can_run_fused_decoder_layer(
+        layer, h_cuda, bs_cuda, None, is_full=is_full, is_loop=True
+    )
 
 
 if __name__ == "__main__":

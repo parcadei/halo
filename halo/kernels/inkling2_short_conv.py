@@ -4,6 +4,7 @@ in fp32 registers directly on ``[B, S, H]`` without ``unfold`` materialization o
 
 from __future__ import annotations
 
+import contextlib
 import math
 
 import torch
@@ -25,6 +26,8 @@ _SHORT_BLOCK_H = 64
 _DYN_BLOCK_S = 32
 _DW_MAX_TILES = 64
 _DW_MIN_ROWS_PER_TILE = 256
+_CONV_MASK_I8_CACHE_ATTR = "_inkling2_conv_mask_i8_cache"
+_CONV_POS_I32_CACHE_ATTR = "_inkling2_pos_i32_cache"
 
 
 def supports_inkling2_short_conv() -> bool:
@@ -116,8 +119,7 @@ def eager_dynamic_short_convolution(
 if triton is not None:
 
     @triton.jit(
-        do_not_specialize=["S", "H", "sx_b", "sx_s", "so_b", "so_s", "sp_b"],
-        do_not_specialize_on_alignment=["x_ptr", "w_ptr", "out_ptr"],
+        do_not_specialize=["S", "sp_b"],
     )
     def _short_conv_fwd_kernel(
         x_ptr,
@@ -187,8 +189,7 @@ if triton is not None:
         )
 
     @triton.jit(
-        do_not_specialize=["S", "H", "sdy_b", "sdy_s", "sdx_b", "sdx_s", "sp_b"],
-        do_not_specialize_on_alignment=["dy_ptr", "w_ptr", "dx_ptr"],
+        do_not_specialize=["S", "sp_b"],
     )
     def _short_conv_bwd_dx_kernel(
         dy_ptr,
@@ -263,8 +264,7 @@ if triton is not None:
         )
 
     @triton.jit(
-        do_not_specialize=["N", "S", "H", "rows_per_tile", "sx_b", "sx_s", "sdy_b", "sdy_s", "sp_b"],
-        do_not_specialize_on_alignment=["x_ptr", "dy_ptr"],
+        do_not_specialize=["N", "S", "rows_per_tile", "sp_b"],
     )
     def _short_conv_bwd_dw_partial_kernel(
         x_ptr,
@@ -329,8 +329,7 @@ if triton is not None:
                 )
 
     @triton.jit(
-        do_not_specialize=["S", "H", "sx_b", "sx_s", "sdw_b", "sdw_s", "so_b", "so_s", "sp_b"],
-        do_not_specialize_on_alignment=["x_ptr", "w_stat_ptr", "w_dyn_ptr", "out_ptr"],
+        do_not_specialize=["S", "sdw_b", "sdw_s", "sp_b"],
     )
     def _dynamic_short_conv_fwd_kernel(
         x_ptr,
@@ -415,22 +414,14 @@ if triton is not None:
     @triton.jit(
         do_not_specialize=[
             "S",
-            "H",
-            "sx_b",
-            "sx_s",
-            "sdy_b",
-            "sdy_s",
             "sdw_b",
             "sdw_s",
-            "sdx_b",
-            "sdx_s",
             "sdwd_b",
             "sdwd_s",
             "sp_b",
             "write_dx",
             "write_dwd",
         ],
-        do_not_specialize_on_alignment=["x_ptr", "dy_ptr", "w_stat_ptr", "w_dyn_ptr", "dx_ptr", "dwd_ptr"],
     )
     def _dynamic_short_conv_bwd_dx_dwd_kernel(
         x_ptr,
@@ -558,12 +549,26 @@ def _prepare_mask_and_pos(
     batch: int,
     device: torch.device,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, int]:
-    mask_i8 = None if conv_mask is None else conv_mask.bool().to(device=device, dtype=torch.int8).contiguous()
+    mask_i8 = None
+    if conv_mask is not None:
+        cached_m = getattr(conv_mask, _CONV_MASK_I8_CACHE_ATTR, None)
+        if cached_m is not None and cached_m.device == device:
+            mask_i8 = cached_m
+        else:
+            mask_i8 = conv_mask.bool().to(device=device, dtype=torch.int8).contiguous()
+            with contextlib.suppress(AttributeError, RuntimeError):
+                setattr(conv_mask, _CONV_MASK_I8_CACHE_ATTR, mask_i8)
     if position_ids is None:
         return mask_i8, None, 0
-    pos_i32 = position_ids.to(device=device, dtype=torch.int32)
-    if not pos_i32.is_contiguous():
-        pos_i32 = pos_i32.contiguous()
+    cached_p = getattr(position_ids, _CONV_POS_I32_CACHE_ATTR, None)
+    if cached_p is not None and cached_p.device == device:
+        pos_i32 = cached_p
+    else:
+        pos_i32 = position_ids.to(device=device, dtype=torch.int32)
+        if not pos_i32.is_contiguous():
+            pos_i32 = pos_i32.contiguous()
+        with contextlib.suppress(AttributeError, RuntimeError):
+            setattr(position_ids, _CONV_POS_I32_CACHE_ATTR, pos_i32)
     sp_b = pos_i32.stride(0) if pos_i32.shape[0] == batch and batch > 1 else 0
     return mask_i8, pos_i32, sp_b
 

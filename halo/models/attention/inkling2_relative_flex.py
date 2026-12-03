@@ -16,9 +16,15 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask,
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.kernels.inkling2_relative_attn import (
+    FUSED_REL_ATTN_DTYPES,
+    MAX_REL_EXTENT,
+    REL_BIAS_DIM,
+    SUPPORTED_REL_ATTN_HEAD_DIMS,
     RelativePositionBiasFactors,
     inkling2_relative_attention,
     is_supported_relative_attn_call,
+    supports_inkling2_relative_attn,
+    warm_inkling2_relative_attn_kernels,
 )
 
 logger = logging.getLogger(__name__)
@@ -325,6 +331,25 @@ def warm_inkling2_relative_flex_kernels(
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
     for call in sorted(calls, key=str):
+        if (
+            device.type == "cuda"
+            and supports_inkling2_relative_attn()
+            and dtype in FUSED_REL_ATTN_DTYPES
+            and call.head_dim in SUPPORTED_REL_ATTN_HEAD_DIMS
+            and call.d_rel == REL_BIAS_DIM
+            and 1 <= call.extent <= MAX_REL_EXTENT
+        ):
+            warm_inkling2_relative_attn_kernels(
+                device,
+                dtype,
+                num_heads=call.heads,
+                num_kv_heads=call.kv_heads,
+                head_dim=call.head_dim,
+                extent=call.extent,
+                scaling=call.scaling,
+                proj_requires_grad=call.proj_requires_grad,
+            )
+            continue
         span = max(call.extent, _TILE)
         seq = 2 * span + 3  # past the relative extent (a sliding layer's window), off the tile edge; two documents
         position_ids = torch.cat([torch.arange(span), torch.arange(seq - span)]).to(device).unsqueeze(0)

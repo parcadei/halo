@@ -20,8 +20,9 @@ except ImportError:
 
 FUSED_SWIGLU_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
-# Fixed tile constants so warmup at 16 tokens compiles the exact binary used for every dispatch size and width.
-_BLOCK_M = 512
+# Fixed 2D tile constants: 128 divides both 1152 (Mini) and 2304 (Small) with zero masked tail threads, and 8x128
+# loads all 8 rows in one 2D tile to hide tanh/sigmoid SFU latency.
+_BLOCK_M = 128
 _ROWS_PER_CTA = 8
 
 
@@ -77,8 +78,7 @@ def eager_softcapped_swiglu(
 if triton is not None:
 
     @triton.jit(
-        do_not_specialize=["n_rows", "width", "stride_gate", "stride_up"],
-        do_not_specialize_on_alignment=["gate_ptr", "up_ptr"],
+        do_not_specialize=["n_rows"],
     )
     def _softcapped_swiglu_fwd_kernel(
         gate_ptr,
@@ -95,23 +95,19 @@ if triton is not None:
         BLOCK_M: tl.constexpr,
         ROWS: tl.constexpr,
     ):
-        """Strided forward: ``c_g * tanh(g / c_g) * sigmoid(g) * c_u * tanh(u / c_u)`` in fp32 registers."""
-        row0 = tl.program_id(0).to(tl.int64) * ROWS
+        """Strided 2D-tiled forward: ``c_g * tanh(g / c_g) * sigmoid(g) * c_u * tanh(u / c_u)`` in fp32 registers."""
+        rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
         cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
-        col_mask = cols < width
-        for r in tl.static_range(ROWS):
-            row = row0 + r
-            mask = col_mask & (row < n_rows)
-            g = tl.load(gate_ptr + row * stride_gate + cols, mask=mask, other=0.0).to(tl.float32)
-            u = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0).to(tl.float32)
-            a_g = gate_cap * _tl_tanh(g * inv_gate_cap)
-            a_u = up_cap * _tl_tanh(u * inv_up_cap)
-            out = a_g * tl.sigmoid(g) * a_u
-            tl.store(out_ptr + row * width + cols, out.to(out_ptr.dtype.element_ty), mask=mask)
+        mask = (rows[:, None] < n_rows) & (cols[None, :] < width)
+        g = tl.load(gate_ptr + rows[:, None] * stride_gate + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(up_ptr + rows[:, None] * stride_up + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        a_g = gate_cap * _tl_tanh(g * inv_gate_cap)
+        a_u = up_cap * _tl_tanh(u * inv_up_cap)
+        out = a_g * tl.sigmoid(g) * a_u
+        tl.store(out_ptr + rows[:, None] * width + cols[None, :], out.to(out_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit(
-        do_not_specialize=["n_rows", "width", "stride_gate", "stride_up", "stride_dout"],
-        do_not_specialize_on_alignment=["gate_ptr", "up_ptr", "dout_ptr", "dgate_ptr", "dup_ptr"],
+        do_not_specialize=["n_rows"],
     )
     def _softcapped_swiglu_bwd_kernel(
         gate_ptr,
@@ -133,27 +129,26 @@ if triton is not None:
         BLOCK_M: tl.constexpr,
         ROWS: tl.constexpr,
     ):
-        """Strided backward recomputing ``tanh`` and ``sigmoid`` in fp32 registers from saved ``(gate, up)``."""
-        row0 = tl.program_id(0).to(tl.int64) * ROWS
+        """Strided 2D-tiled backward recomputing ``tanh`` and ``sigmoid`` in fp32 registers from saved ``(gate, up)``."""
+        rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
         cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
-        col_mask = cols < width
-        for r in tl.static_range(ROWS):
-            row = row0 + r
-            mask = col_mask & (row < n_rows)
-            g = tl.load(gate_ptr + row * stride_gate + cols, mask=mask, other=0.0).to(tl.float32)
-            u = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0).to(tl.float32)
-            dout = tl.load(dout_ptr + row * stride_dout + cols, mask=mask, other=0.0).to(tl.float32)
-            t_g = _tl_tanh(g * inv_gate_cap)
-            a_g = gate_cap * t_g
-            sig = tl.sigmoid(g)
-            t_u = _tl_tanh(u * inv_up_cap)
-            a_u = up_cap * t_u
-            if WRITE_DGATE:
-                dgate = dout * a_u * sig * ((1.0 - t_g * t_g) + a_g * (1.0 - sig))
-                tl.store(dgate_ptr + row * width + cols, dgate.to(dgate_ptr.dtype.element_ty), mask=mask)
-            if WRITE_DUP:
-                dup = dout * (a_g * sig) * (1.0 - t_u * t_u)
-                tl.store(dup_ptr + row * width + cols, dup.to(dup_ptr.dtype.element_ty), mask=mask)
+        mask = (rows[:, None] < n_rows) & (cols[None, :] < width)
+        g = tl.load(gate_ptr + rows[:, None] * stride_gate + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(up_ptr + rows[:, None] * stride_up + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        dout = tl.load(dout_ptr + rows[:, None] * stride_dout + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        t_g = _tl_tanh(g * inv_gate_cap)
+        a_g = gate_cap * t_g
+        sig = tl.sigmoid(g)
+        t_u = _tl_tanh(u * inv_up_cap)
+        a_u = up_cap * t_u
+        if WRITE_DGATE:
+            dgate = dout * a_u * sig * ((1.0 - t_g * t_g) + a_g * (1.0 - sig))
+            tl.store(
+                dgate_ptr + rows[:, None] * width + cols[None, :], dgate.to(dgate_ptr.dtype.element_ty), mask=mask
+            )
+        if WRITE_DUP:
+            dup = dout * (a_g * sig) * (1.0 - t_u * t_u)
+            tl.store(dup_ptr + rows[:, None] * width + cols[None, :], dup.to(dup_ptr.dtype.element_ty), mask=mask)
 
 
 class _SoftcappedSwiGLU(torch.autograd.Function):

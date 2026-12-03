@@ -1,9 +1,10 @@
 """Fused Triton kernels for Inkling 2's L2-clip norms (``L2Clip``, ``ScaledL2Clip``, ``LogScaledL2Clip``), gated output
-projection (``attn * sigmoid(gate)``), and Inkling-2-Mini's message gate (dual unweighted RMSNorm+concat and fused
-dual-tanh mix epilogue)."""
+projection (``attn * sigmoid(gate)``), Inkling-2-Mini's message gate (single-pass dual unweighted RMSNorm+concat,
+dual-tanh mix, and fused mix+RMSNorm+cast), fused fp32-to-bf16 RMSNorm+cast, and mixed-dtype residual adds."""
 
 from __future__ import annotations
 
+import contextlib
 import math
 
 import torch
@@ -25,13 +26,28 @@ _L2_CLIP_EPS = 1e-6
 _ELEM_BLOCK = 512
 _ELEM_ROWS = 8
 _NORM_BLOCK_H = 512
+_MAX_SINGLE_PASS_H = 4096
 _DS_MAX_TILES = 64
 _DS_MIN_ROWS_PER_TILE = 256
+_POS_I32_CACHE_ATTR = "_inkling2_pos_i32_cache"
 
 
 def supports_inkling2_norms_gates() -> bool:
     """Whether the Triton backend for Inkling 2 norms and gates is importable."""
     return triton is not None
+
+
+def _cached_pos_i32(position_ids: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Cache contiguous int32 ``position_ids`` on the source tensor so every layer reuses one conversion."""
+    cached = getattr(position_ids, _POS_I32_CACHE_ATTR, None)
+    if cached is not None and cached.device == device:
+        return cached
+    pos_i32 = position_ids.to(device=device, dtype=torch.int32)
+    if not pos_i32.is_contiguous():
+        pos_i32 = pos_i32.contiguous()
+    with contextlib.suppress(AttributeError, RuntimeError):
+        setattr(position_ids, _POS_I32_CACHE_ATTR, pos_i32)
+    return pos_i32
 
 
 def _as_strided_2d(tensor: torch.Tensor) -> tuple[torch.Tensor, int]:
@@ -137,11 +153,42 @@ def eager_message_gate_mix(
     return (1.0 - f) * h + g * m
 
 
+def eager_message_gate_mix_rmsnorm(
+    hidden_states: torch.Tensor,
+    message: torch.Tensor,
+    forget_logits: torch.Tensor,
+    message_logits: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Exact fp32/fp64 reference for fused message-gate mix + Gemma-mode RMSNorm + cast."""
+    mixed = eager_message_gate_mix(hidden_states, message, forget_logits, message_logits)
+    compute_dtype = mixed.dtype
+    rstd = torch.rsqrt(mixed.pow(2).mean(dim=-1, keepdim=True) + eps)
+    return (mixed * rstd * norm_weight.to(compute_dtype)).to(out_dtype)
+
+
+def eager_rmsnorm_cast(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor | None,
+    eps: float,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Exact fp32/fp64 reference for Gemma-mode RMSNorm (weighted or weightless, 1D or ``[Q, H]``) + cast."""
+    compute_dtype = torch.promote_types(hidden_states.dtype, torch.float32)
+    x = hidden_states.to(compute_dtype)
+    rstd = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
+    out = x * rstd
+    if weight is not None:
+        out = out * weight.to(compute_dtype)
+    return out.to(out_dtype)
+
+
 if triton is not None:
 
     @triton.jit(
-        do_not_specialize=["n_rows", "S", "H", "D", "sp_b"],
-        do_not_specialize_on_alignment=["x_ptr", "scale_ptr", "out_ptr"],
+        do_not_specialize=["n_rows", "S", "H", "sp_b"],
     )
     def _l2_clip_fwd_kernel(
         x_ptr,
@@ -193,8 +240,7 @@ if triton is not None:
         tl.store(out_ptr + rows[:, None] * D + d_offs[None, :], out.to(out_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit(
-        do_not_specialize=["n_rows", "S", "H", "D", "sp_b", "write_dx", "write_dz"],
-        do_not_specialize_on_alignment=["x_ptr", "scale_ptr", "dy_ptr", "dx_ptr"],
+        do_not_specialize=["n_rows", "S", "H", "sp_b", "write_dx", "write_dz"],
     )
     def _l2_clip_bwd_dx_kernel(
         x_ptr,
@@ -266,8 +312,7 @@ if triton is not None:
             tl.store(dx_ptr + rows[:, None] * D + d_offs[None, :], dx.to(dx_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit(
-        do_not_specialize=["n_tokens", "H", "D", "rows_per_tile"],
-        do_not_specialize_on_alignment=["x_ptr", "dz_ptr"],
+        do_not_specialize=["n_tokens", "H", "rows_per_tile"],
     )
     def _l2_clip_bwd_dscale_partial_kernel(
         x_ptr,
@@ -298,8 +343,7 @@ if triton is not None:
         tl.store(ds_partial_ptr + (tid * H + h) * D + d_offs, acc, mask=d_mask)
 
     @triton.jit(
-        do_not_specialize=["n_rows", "width", "sx", "sg"],
-        do_not_specialize_on_alignment=["x_ptr", "g_ptr", "out_ptr"],
+        do_not_specialize=["n_rows"],
     )
     def _sigmoid_mul_fwd_kernel(
         x_ptr,
@@ -325,8 +369,7 @@ if triton is not None:
             tl.store(out_ptr + row * width + cols, out.to(out_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit(
-        do_not_specialize=["n_rows", "width", "sx", "sg", "sdy"],
-        do_not_specialize_on_alignment=["x_ptr", "g_ptr", "dy_ptr", "dx_ptr", "dg_ptr"],
+        do_not_specialize=["n_rows"],
     )
     def _sigmoid_mul_bwd_kernel(
         x_ptr,
@@ -362,10 +405,90 @@ if triton is not None:
                 dg = dy * x * sig * (1.0 - sig)
                 tl.store(dg_ptr + row * width + cols, dg.to(dg_ptr.dtype.element_ty), mask=mask)
 
+    @triton.jit
+    def _dual_rmsnorm_concat_single_pass_fwd_kernel(
+        h_ptr,
+        m_ptr,
+        out_ptr,
+        rstd_h_ptr,
+        rstd_m_ptr,
+        H,
+        sh,
+        sm,
+        eps,
+        PRENORMED_H: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        """Single-pass fused dual unweighted RMSNorm + concat for ``H <= 4096``."""
+        row = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_H)
+        mask = offs < H
+        h_base = row * sh
+        m_base = row * sm
+        out_base = row * (2 * H)
+
+        xm = tl.load(m_ptr + m_base + offs, mask=mask, other=0.0).to(tl.float32)
+        rstd_m = tl.rsqrt(tl.sum(xm * xm, axis=0) / H + eps)
+        tl.store(rstd_m_ptr + row, rstd_m)
+        if not PRENORMED_H:
+            xh = tl.load(h_ptr + h_base + offs, mask=mask, other=0.0).to(tl.float32)
+            rstd_h = tl.rsqrt(tl.sum(xh * xh, axis=0) / H + eps)
+            tl.store(rstd_h_ptr + row, rstd_h)
+            tl.store(out_ptr + out_base + offs, (xh * rstd_h).to(out_ptr.dtype.element_ty), mask=mask)
+        else:
+            nh = tl.load(h_ptr + h_base + offs, mask=mask, other=0.0)
+            tl.store(out_ptr + out_base + offs, nh.to(out_ptr.dtype.element_ty), mask=mask)
+        tl.store(out_ptr + out_base + H + offs, (xm * rstd_m).to(out_ptr.dtype.element_ty), mask=mask)
+
     @triton.jit(
-        do_not_specialize=["H", "sh", "sm"],
-        do_not_specialize_on_alignment=["h_ptr", "m_ptr", "out_ptr"],
+        do_not_specialize=["write_dh", "write_dm"],
     )
+    def _dual_rmsnorm_concat_single_pass_bwd_kernel(
+        h_ptr,
+        m_ptr,
+        dcat_ptr,
+        rstd_h_ptr,
+        rstd_m_ptr,
+        dh_ptr,
+        dm_ptr,
+        H,
+        sh,
+        sm,
+        sdcat,
+        write_dh,
+        write_dm,
+        PRENORMED_H: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        """Single-pass backward of dual unweighted RMSNorm + concat for ``H <= 4096``."""
+        row = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_H)
+        mask = offs < H
+        h_base = row * sh
+        m_base = row * sm
+        dcat_base = row * sdcat
+
+        if write_dh != 0:
+            gh = tl.load(dcat_ptr + dcat_base + offs, mask=mask, other=0.0)
+            if PRENORMED_H:
+                tl.store(dh_ptr + row * H + offs, gh.to(dh_ptr.dtype.element_ty), mask=mask)
+            else:
+                rstd_h = tl.load(rstd_h_ptr + row)
+                xh = tl.load(h_ptr + h_base + offs, mask=mask, other=0.0).to(tl.float32)
+                gh_f = gh.to(tl.float32)
+                coeff_h = (rstd_h * rstd_h * rstd_h) * (tl.sum(gh_f * xh, axis=0) / H)
+                dxh = gh_f * rstd_h - coeff_h * xh
+                tl.store(dh_ptr + row * H + offs, dxh.to(dh_ptr.dtype.element_ty), mask=mask)
+
+        if write_dm != 0:
+            rstd_m = tl.load(rstd_m_ptr + row)
+            xm = tl.load(m_ptr + m_base + offs, mask=mask, other=0.0).to(tl.float32)
+            gm = tl.load(dcat_ptr + dcat_base + H + offs, mask=mask, other=0.0).to(tl.float32)
+            coeff_m = (rstd_m * rstd_m * rstd_m) * (tl.sum(gm * xm, axis=0) / H)
+            dxm = gm * rstd_m - coeff_m * xm
+            tl.store(dm_ptr + row * H + offs, dxm.to(dm_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
     def _dual_rmsnorm_concat_fwd_kernel(
         h_ptr,
         m_ptr,
@@ -379,8 +502,8 @@ if triton is not None:
         PRENORMED_H: tl.constexpr,
         BLOCK_H: tl.constexpr,
     ):
-        """One token row: fuse unweighted RMSNorm on ``hidden`` (or direct copy if ``PRENORMED_H``) and ``message``
-        into contiguous ``[B*S, 2*H]`` in the target projection dtype."""
+        """Tiled fallback: fuse unweighted RMSNorm on ``hidden`` (or direct copy if ``PRENORMED_H``) and ``message``
+        into contiguous ``[B*S, 2*H]`` in the target projection dtype for ``H > 4096``."""
         row = tl.program_id(0).to(tl.int64)
         h_base = row * sh
         m_base = row * sm
@@ -424,8 +547,7 @@ if triton is not None:
                 tl.store(out_ptr + out_base + H + offs, xm.to(out_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit(
-        do_not_specialize=["H", "sh", "sm", "sdcat", "write_dh", "write_dm"],
-        do_not_specialize_on_alignment=["h_ptr", "m_ptr", "dcat_ptr", "dh_ptr", "dm_ptr"],
+        do_not_specialize=["write_dh", "write_dm"],
     )
     def _dual_rmsnorm_concat_bwd_kernel(
         h_ptr,
@@ -444,7 +566,7 @@ if triton is not None:
         PRENORMED_H: tl.constexpr,
         BLOCK_H: tl.constexpr,
     ):
-        """One token row backward of dual unweighted RMSNorm + concat."""
+        """Tiled backward of dual unweighted RMSNorm + concat for ``H > 4096``."""
         row = tl.program_id(0).to(tl.int64)
         h_base = row * sh
         m_base = row * sm
@@ -494,8 +616,7 @@ if triton is not None:
                 tl.store(dm_ptr + row * H + offs, dxm.to(dm_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit(
-        do_not_specialize=["n_rows", "width", "sh", "sm", "sf", "sg"],
-        do_not_specialize_on_alignment=["h_ptr", "m_ptr", "f_ptr", "g_ptr", "out_ptr"],
+        do_not_specialize=["n_rows"],
     )
     def _message_gate_mix_fwd_kernel(
         h_ptr,
@@ -529,27 +650,10 @@ if triton is not None:
     @triton.jit(
         do_not_specialize=[
             "n_rows",
-            "width",
-            "sh",
-            "sm",
-            "sf",
-            "sg",
-            "sdy",
             "write_dh",
             "write_dm",
             "write_df",
             "write_dg",
-        ],
-        do_not_specialize_on_alignment=[
-            "h_ptr",
-            "m_ptr",
-            "f_ptr",
-            "g_ptr",
-            "dy_ptr",
-            "dh_ptr",
-            "dm_ptr",
-            "df_ptr",
-            "dg_ptr",
         ],
     )
     def _message_gate_mix_bwd_kernel(
@@ -602,6 +706,304 @@ if triton is not None:
                     m = tl.load(m_ptr + row * sm + cols, mask=mask, other=0.0).to(tl.float32)
                     dg = dy * m * (1.0 - g * g)
                     tl.store(dg_ptr + row * width + cols, dg.to(dg_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _message_gate_mix_rmsnorm_single_pass_fwd_kernel(
+        h_ptr,
+        m_ptr,
+        f_ptr,
+        g_ptr,
+        w_ptr,
+        out_ptr,
+        rstd_ptr,
+        H,
+        sh,
+        sm,
+        sf,
+        sg,
+        eps,
+        BLOCK_H: tl.constexpr,
+    ):
+        """Single-pass fused ``RMSNorm((1 - tanh(f)) * h + tanh(g) * m, w, eps).to(out_dtype)`` for ``H <= 4096``."""
+        row = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_H)
+        mask = offs < H
+        h = tl.load(h_ptr + row * sh + offs, mask=mask, other=0.0).to(tl.float32)
+        m = tl.load(m_ptr + row * sm + offs, mask=mask, other=0.0).to(tl.float32)
+        f = _tl_tanh(tl.load(f_ptr + row * sf + offs, mask=mask, other=0.0).to(tl.float32))
+        g = _tl_tanh(tl.load(g_ptr + row * sg + offs, mask=mask, other=0.0).to(tl.float32))
+        mixed = (1.0 - f) * h + g * m
+        rstd = tl.rsqrt(tl.sum(mixed * mixed, axis=0) / H + eps)
+        tl.store(rstd_ptr + row, rstd)
+        w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        out = mixed * rstd * w
+        tl.store(out_ptr + row * H + offs, out.to(out_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit(
+        do_not_specialize=["write_dh", "write_dm", "write_df", "write_dg", "write_dw"],
+    )
+    def _message_gate_mix_rmsnorm_single_pass_bwd_kernel(
+        h_ptr,
+        m_ptr,
+        f_ptr,
+        g_ptr,
+        w_ptr,
+        dy_ptr,
+        rstd_ptr,
+        dh_ptr,
+        dm_ptr,
+        df_ptr,
+        dg_ptr,
+        dw_row_ptr,
+        H,
+        sh,
+        sm,
+        sf,
+        sg,
+        sdy,
+        write_dh,
+        write_dm,
+        write_df,
+        write_dg,
+        write_dw,
+        BLOCK_H: tl.constexpr,
+    ):
+        """Single-pass backward of fused message-gate mix + Gemma-mode RMSNorm + cast for ``H <= 4096``."""
+        row = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_H)
+        mask = offs < H
+        h = tl.load(h_ptr + row * sh + offs, mask=mask, other=0.0).to(tl.float32)
+        m = tl.load(m_ptr + row * sm + offs, mask=mask, other=0.0).to(tl.float32)
+        f = _tl_tanh(tl.load(f_ptr + row * sf + offs, mask=mask, other=0.0).to(tl.float32))
+        g = _tl_tanh(tl.load(g_ptr + row * sg + offs, mask=mask, other=0.0).to(tl.float32))
+        mixed = (1.0 - f) * h + g * m
+        rstd = tl.load(rstd_ptr + row)
+        dy = tl.load(dy_ptr + row * sdy + offs, mask=mask, other=0.0).to(tl.float32)
+        if write_dw != 0:
+            tl.store(dw_row_ptr + row * H + offs, dy * (mixed * rstd), mask=mask)
+        if (write_dh != 0) | (write_dm != 0) | (write_df != 0) | (write_dg != 0):
+            w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            gw = dy * w
+            coeff = (rstd * rstd * rstd) * (tl.sum(gw * mixed, axis=0) / H)
+            d_mixed = gw * rstd - coeff * mixed
+            if write_dh != 0:
+                tl.store(dh_ptr + row * H + offs, (d_mixed * (1.0 - f)).to(dh_ptr.dtype.element_ty), mask=mask)
+            if write_dm != 0:
+                tl.store(dm_ptr + row * H + offs, (d_mixed * g).to(dm_ptr.dtype.element_ty), mask=mask)
+            if write_df != 0:
+                tl.store(
+                    df_ptr + row * H + offs, (-d_mixed * h * (1.0 - f * f)).to(df_ptr.dtype.element_ty), mask=mask
+                )
+            if write_dg != 0:
+                tl.store(dg_ptr + row * H + offs, (d_mixed * m * (1.0 - g * g)).to(dg_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit(
+        do_not_specialize=["Q"],
+    )
+    def _rmsnorm_cast_single_pass_fwd_kernel(
+        x_ptr,
+        w_ptr,
+        out_ptr,
+        rstd_ptr,
+        H,
+        Q,
+        sx,
+        eps,
+        HAS_WEIGHT: tl.constexpr,
+        MULTI_Q_WEIGHT: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        """Single-pass Gemma-mode RMSNorm + cast directly into ``out_ptr.dtype`` for ``H <= 4096``."""
+        row = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_H)
+        mask = offs < H
+        x = tl.load(x_ptr + row * sx + offs, mask=mask, other=0.0).to(tl.float32)
+        rstd = tl.rsqrt(tl.sum(x * x, axis=0) / H + eps)
+        tl.store(rstd_ptr + row, rstd)
+        y = x * rstd
+        if HAS_WEIGHT:
+            if MULTI_Q_WEIGHT:
+                qi = row % Q
+                w = tl.load(w_ptr + qi * H + offs, mask=mask, other=0.0).to(tl.float32)
+            else:
+                w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            y = y * w
+        tl.store(out_ptr + row * H + offs, y.to(out_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit(
+        do_not_specialize=["Q", "write_dx", "write_dw"],
+    )
+    def _rmsnorm_cast_single_pass_bwd_kernel(
+        x_ptr,
+        w_ptr,
+        dy_ptr,
+        rstd_ptr,
+        dx_ptr,
+        dw_row_ptr,
+        H,
+        Q,
+        sx,
+        sdy,
+        write_dx,
+        write_dw,
+        HAS_WEIGHT: tl.constexpr,
+        MULTI_Q_WEIGHT: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        """Single-pass backward of Gemma-mode RMSNorm + cast for ``H <= 4096``."""
+        row = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_H)
+        mask = offs < H
+        x = tl.load(x_ptr + row * sx + offs, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(dy_ptr + row * sdy + offs, mask=mask, other=0.0).to(tl.float32)
+        rstd = tl.load(rstd_ptr + row)
+        if HAS_WEIGHT and write_dw != 0:
+            tl.store(dw_row_ptr + row * H + offs, dy * (x * rstd), mask=mask)
+        if write_dx != 0:
+            if HAS_WEIGHT:
+                if MULTI_Q_WEIGHT:
+                    qi = row % Q
+                    w = tl.load(w_ptr + qi * H + offs, mask=mask, other=0.0).to(tl.float32)
+                else:
+                    w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+                g = dy * w
+            else:
+                g = dy
+            coeff = (rstd * rstd * rstd) * (tl.sum(g * x, axis=0) / H)
+            dx = g * rstd - coeff * x
+            tl.store(dx_ptr + row * H + offs, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit(
+        do_not_specialize=["Q"],
+    )
+    def _rmsnorm_cast_tiled_fwd_kernel(
+        x_ptr,
+        w_ptr,
+        out_ptr,
+        rstd_ptr,
+        H,
+        Q,
+        sx,
+        eps,
+        HAS_WEIGHT: tl.constexpr,
+        MULTI_Q_WEIGHT: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        """Tiled Gemma-mode RMSNorm + cast for ``H > 4096``."""
+        row = tl.program_id(0).to(tl.int64)
+        x_base = row * sx
+        sq = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for h0 in range(0, H, BLOCK_H):
+            offs = h0 + tl.arange(0, BLOCK_H)
+            x = tl.load(x_ptr + x_base + offs, mask=offs < H, other=0.0).to(tl.float32)
+            sq += x * x
+        rstd = tl.rsqrt(tl.sum(sq, axis=0) / H + eps)
+        tl.store(rstd_ptr + row, rstd)
+        w_base = (row % Q) * H if (HAS_WEIGHT and MULTI_Q_WEIGHT) else 0
+        for h0 in range(0, H, BLOCK_H):
+            offs = h0 + tl.arange(0, BLOCK_H)
+            mask = offs < H
+            y = tl.load(x_ptr + x_base + offs, mask=mask, other=0.0).to(tl.float32) * rstd
+            if HAS_WEIGHT:
+                w = tl.load(w_ptr + w_base + offs, mask=mask, other=0.0).to(tl.float32)
+                y = y * w
+            tl.store(out_ptr + row * H + offs, y.to(out_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit(
+        do_not_specialize=["Q", "write_dx", "write_dw"],
+    )
+    def _rmsnorm_cast_tiled_bwd_kernel(
+        x_ptr,
+        w_ptr,
+        dy_ptr,
+        rstd_ptr,
+        dx_ptr,
+        dw_row_ptr,
+        H,
+        Q,
+        sx,
+        sdy,
+        write_dx,
+        write_dw,
+        HAS_WEIGHT: tl.constexpr,
+        MULTI_Q_WEIGHT: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        """Tiled backward of Gemma-mode RMSNorm + cast for ``H > 4096``."""
+        row = tl.program_id(0).to(tl.int64)
+        x_base = row * sx
+        dy_base = row * sdy
+        rstd = tl.load(rstd_ptr + row)
+        w_base = (row % Q) * H if (HAS_WEIGHT and MULTI_Q_WEIGHT) else 0
+
+        dot_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        if write_dx != 0:
+            for h0 in range(0, H, BLOCK_H):
+                offs = h0 + tl.arange(0, BLOCK_H)
+                mask = offs < H
+                x = tl.load(x_ptr + x_base + offs, mask=mask, other=0.0).to(tl.float32)
+                dy = tl.load(dy_ptr + dy_base + offs, mask=mask, other=0.0).to(tl.float32)
+                if HAS_WEIGHT:
+                    w = tl.load(w_ptr + w_base + offs, mask=mask, other=0.0).to(tl.float32)
+                    g = dy * w
+                else:
+                    g = dy
+                dot_acc += g * x
+        coeff = (rstd * rstd * rstd) * (tl.sum(dot_acc, axis=0) / H)
+
+        for h0 in range(0, H, BLOCK_H):
+            offs = h0 + tl.arange(0, BLOCK_H)
+            mask = offs < H
+            x = tl.load(x_ptr + x_base + offs, mask=mask, other=0.0).to(tl.float32)
+            dy = tl.load(dy_ptr + dy_base + offs, mask=mask, other=0.0).to(tl.float32)
+            if HAS_WEIGHT and write_dw != 0:
+                tl.store(dw_row_ptr + row * H + offs, dy * (x * rstd), mask=mask)
+            if write_dx != 0:
+                if HAS_WEIGHT:
+                    w = tl.load(w_ptr + w_base + offs, mask=mask, other=0.0).to(tl.float32)
+                    g = dy * w
+                else:
+                    g = dy
+                dx = g * rstd - coeff * x
+                tl.store(dx_ptr + row * H + offs, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit(
+        do_not_specialize=["n_elements"],
+    )
+    def _add_cast_fwd_kernel(
+        a_ptr,
+        b_ptr,
+        out_ptr,
+        n_elements,
+        BLOCK: tl.constexpr,
+    ):
+        """Vectorized ``(a.float() + b.float()).to(out_ptr.dtype)``."""
+        offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        a = tl.load(a_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        b = tl.load(b_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        tl.store(out_ptr + offs, (a + b).to(out_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit(
+        do_not_specialize=["n_elements", "write_da", "write_db"],
+    )
+    def _dual_cast_bwd_kernel(
+        dy_ptr,
+        da_ptr,
+        db_ptr,
+        n_elements,
+        write_da,
+        write_db,
+        BLOCK: tl.constexpr,
+    ):
+        """Single-read backward casting ``dy`` to ``da`` and ``db`` in one pass."""
+        offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        dy = tl.load(dy_ptr + offs, mask=mask, other=0.0)
+        if write_da != 0:
+            tl.store(da_ptr + offs, dy.to(da_ptr.dtype.element_ty), mask=mask)
+        if write_db != 0:
+            tl.store(db_ptr + offs, dy.to(db_ptr.dtype.element_ty), mask=mask)
 
 
 class _Inkling2L2ClipFn(torch.autograd.Function):
@@ -817,20 +1219,38 @@ class _Inkling2DualRMSNormConcatFn(torch.autograd.Function):
         rstd_m = torch.empty((n_rows,), device=h2d.device, dtype=torch.float32)
 
         if n_rows > 0 and width > 0:
-            _dual_rmsnorm_concat_fwd_kernel[(n_rows,)](
-                h2d,
-                m2d,
-                out,
-                rstd_h if not prenormed_h else rstd_m,
-                rstd_m,
-                width,
-                sh,
-                sm,
-                float(eps),
-                PRENORMED_H=prenormed_h,
-                BLOCK_H=_NORM_BLOCK_H,
-                num_warps=4,
-            )
+            if width <= _MAX_SINGLE_PASS_H:
+                block_h = max(16, triton.next_power_of_2(width))
+                num_warps = 8 if block_h >= 1024 else 4
+                _dual_rmsnorm_concat_single_pass_fwd_kernel[(n_rows,)](
+                    h2d,
+                    m2d,
+                    out,
+                    rstd_h if not prenormed_h else rstd_m,
+                    rstd_m,
+                    width,
+                    sh,
+                    sm,
+                    float(eps),
+                    PRENORMED_H=prenormed_h,
+                    BLOCK_H=block_h,
+                    num_warps=num_warps,
+                )
+            else:
+                _dual_rmsnorm_concat_fwd_kernel[(n_rows,)](
+                    h2d,
+                    m2d,
+                    out,
+                    rstd_h if not prenormed_h else rstd_m,
+                    rstd_m,
+                    width,
+                    sh,
+                    sm,
+                    float(eps),
+                    PRENORMED_H=prenormed_h,
+                    BLOCK_H=_NORM_BLOCK_H,
+                    num_warps=4,
+                )
 
         ctx.save_for_backward(hidden_or_normed, message, rstd_h, rstd_m)
         ctx.prenormed_h = prenormed_h
@@ -851,24 +1271,46 @@ class _Inkling2DualRMSNormConcatFn(torch.autograd.Function):
         dh = torch.empty((n_rows, width), device=h.device, dtype=h.dtype) if needs_h else None
         dm = torch.empty((n_rows, width), device=m.device, dtype=m.dtype) if needs_m else None
         if n_rows > 0 and width > 0:
-            _dual_rmsnorm_concat_bwd_kernel[(n_rows,)](
-                h2d,
-                m2d,
-                dcat2d,
-                rstd_h if not ctx.prenormed_h else rstd_m,
-                rstd_m,
-                dh if dh is not None else h2d,
-                dm if dm is not None else m2d,
-                width,
-                sh,
-                sm,
-                sdcat,
-                int(needs_h),
-                int(needs_m),
-                PRENORMED_H=ctx.prenormed_h,
-                BLOCK_H=_NORM_BLOCK_H,
-                num_warps=4,
-            )
+            if width <= _MAX_SINGLE_PASS_H:
+                block_h = max(16, triton.next_power_of_2(width))
+                num_warps = 8 if block_h >= 1024 else 4
+                _dual_rmsnorm_concat_single_pass_bwd_kernel[(n_rows,)](
+                    h2d,
+                    m2d,
+                    dcat2d,
+                    rstd_h if not ctx.prenormed_h else rstd_m,
+                    rstd_m,
+                    dh if dh is not None else h2d,
+                    dm if dm is not None else m2d,
+                    width,
+                    sh,
+                    sm,
+                    sdcat,
+                    int(needs_h),
+                    int(needs_m),
+                    PRENORMED_H=ctx.prenormed_h,
+                    BLOCK_H=block_h,
+                    num_warps=num_warps,
+                )
+            else:
+                _dual_rmsnorm_concat_bwd_kernel[(n_rows,)](
+                    h2d,
+                    m2d,
+                    dcat2d,
+                    rstd_h if not ctx.prenormed_h else rstd_m,
+                    rstd_m,
+                    dh if dh is not None else h2d,
+                    dm if dm is not None else m2d,
+                    width,
+                    sh,
+                    sm,
+                    sdcat,
+                    int(needs_h),
+                    int(needs_m),
+                    PRENORMED_H=ctx.prenormed_h,
+                    BLOCK_H=_NORM_BLOCK_H,
+                    num_warps=4,
+                )
         return (None if dh is None else dh.view(shape)), (None if dm is None else dm.view(shape)), None, None, None
 
 
@@ -962,6 +1404,300 @@ class _Inkling2MessageGateMixFn(torch.autograd.Function):
         )
 
 
+class _Inkling2MessageGateMixRMSNormFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        message: torch.Tensor,
+        forget_logits: torch.Tensor,
+        message_logits: torch.Tensor,
+        norm_weight: torch.Tensor,
+        eps: float,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        shape = hidden_states.shape
+        h2d, sh = _as_strided_2d(hidden_states)
+        m2d, sm = _as_strided_2d(message)
+        f2d, sf = _as_strided_2d(forget_logits)
+        g2d, sg = _as_strided_2d(message_logits)
+        w = norm_weight if norm_weight.is_contiguous() else norm_weight.contiguous()
+        n_rows, width = h2d.shape
+        out = torch.empty((n_rows, width), device=h2d.device, dtype=out_dtype)
+        rstd = torch.empty((n_rows,), device=h2d.device, dtype=torch.float32)
+        if n_rows > 0 and width > 0:
+            block_h = max(16, triton.next_power_of_2(width))
+            num_warps = 8 if block_h >= 1024 else 4
+            _message_gate_mix_rmsnorm_single_pass_fwd_kernel[(n_rows,)](
+                h2d,
+                m2d,
+                f2d,
+                g2d,
+                w,
+                out,
+                rstd,
+                width,
+                sh,
+                sm,
+                sf,
+                sg,
+                float(eps),
+                BLOCK_H=block_h,
+                num_warps=num_warps,
+            )
+        ctx.save_for_backward(hidden_states, message, forget_logits, message_logits, w, rstd)
+        ctx.w_dtype = norm_weight.dtype
+        return out.view(shape)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        needs_h, needs_m, needs_f, needs_g, needs_w = ctx.needs_input_grad[:5]
+        if not (needs_h or needs_m or needs_f or needs_g or needs_w):
+            return None, None, None, None, None, None, None
+        h, m, f, g, w, rstd = ctx.saved_tensors
+        shape = h.shape
+        h2d, sh = _as_strided_2d(h)
+        m2d, sm = _as_strided_2d(m)
+        f2d, sf = _as_strided_2d(f)
+        g2d, sg = _as_strided_2d(g)
+        dy2d, sdy = _as_strided_2d(grad_out)
+        n_rows, width = h2d.shape
+        dh = torch.empty((n_rows, width), device=h.device, dtype=h.dtype) if needs_h else None
+        dm = torch.empty((n_rows, width), device=m.device, dtype=m.dtype) if needs_m else None
+        df = torch.empty((n_rows, width), device=f.device, dtype=f.dtype) if needs_f else None
+        dg = torch.empty((n_rows, width), device=g.device, dtype=g.dtype) if needs_g else None
+        dw_rows = torch.empty((n_rows, width), device=w.device, dtype=torch.float32) if needs_w else None
+        if n_rows > 0 and width > 0:
+            block_h = max(16, triton.next_power_of_2(width))
+            num_warps = 8 if block_h >= 1024 else 4
+            _message_gate_mix_rmsnorm_single_pass_bwd_kernel[(n_rows,)](
+                h2d,
+                m2d,
+                f2d,
+                g2d,
+                w,
+                dy2d,
+                rstd,
+                dh if dh is not None else h2d,
+                dm if dm is not None else m2d,
+                df if df is not None else f2d,
+                dg if dg is not None else g2d,
+                dw_rows if dw_rows is not None else rstd,
+                width,
+                sh,
+                sm,
+                sf,
+                sg,
+                sdy,
+                int(needs_h),
+                int(needs_m),
+                int(needs_f),
+                int(needs_g),
+                int(needs_w),
+                BLOCK_H=block_h,
+                num_warps=num_warps,
+            )
+        dw = (
+            torch.zeros((width,), device=w.device, dtype=ctx.w_dtype)
+            if (needs_w and n_rows == 0)
+            else (dw_rows.sum(dim=0).to(ctx.w_dtype) if dw_rows is not None else None)
+        )
+        return (
+            None if dh is None else dh.view(shape),
+            None if dm is None else dm.view(shape),
+            None if df is None else df.view(shape),
+            None if dg is None else dg.view(shape),
+            dw,
+            None,
+            None,
+        )
+
+
+class _Inkling2RMSNormCastFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        weight: torch.Tensor | None,
+        eps: float,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        shape = hidden_states.shape
+        x2d, sx = _as_strided_2d(hidden_states)
+        n_rows, width = x2d.shape
+        has_weight = weight is not None
+        multi_q = has_weight and weight.ndim == 2
+        q_count = weight.shape[0] if multi_q else 1
+        w = None if not has_weight else (weight if weight.is_contiguous() else weight.contiguous())
+        out = torch.empty((n_rows, width), device=x2d.device, dtype=out_dtype)
+        rstd = torch.empty((n_rows,), device=x2d.device, dtype=torch.float32)
+
+        if n_rows > 0 and width > 0:
+            w_arg = w if w is not None else x2d
+            if width <= _MAX_SINGLE_PASS_H:
+                block_h = max(16, triton.next_power_of_2(width))
+                num_warps = 8 if block_h >= 1024 else 4
+                _rmsnorm_cast_single_pass_fwd_kernel[(n_rows,)](
+                    x2d,
+                    w_arg,
+                    out,
+                    rstd,
+                    width,
+                    q_count,
+                    sx,
+                    float(eps),
+                    HAS_WEIGHT=has_weight,
+                    MULTI_Q_WEIGHT=multi_q,
+                    BLOCK_H=block_h,
+                    num_warps=num_warps,
+                )
+            else:
+                _rmsnorm_cast_tiled_fwd_kernel[(n_rows,)](
+                    x2d,
+                    w_arg,
+                    out,
+                    rstd,
+                    width,
+                    q_count,
+                    sx,
+                    float(eps),
+                    HAS_WEIGHT=has_weight,
+                    MULTI_Q_WEIGHT=multi_q,
+                    BLOCK_H=_NORM_BLOCK_H,
+                    num_warps=4,
+                )
+
+        ctx.save_for_backward(hidden_states, w, rstd)
+        ctx.has_weight = has_weight
+        ctx.multi_q = multi_q
+        ctx.q_count = q_count
+        ctx.w_dtype = None if weight is None else weight.dtype
+        return out.view(shape)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        needs_x, needs_w = ctx.needs_input_grad[:2]
+        needs_w = bool(needs_w and ctx.has_weight)
+        if not (needs_x or needs_w):
+            return None, None, None, None
+        x, w, rstd = ctx.saved_tensors
+        shape = x.shape
+        x2d, sx = _as_strided_2d(x)
+        dy2d, sdy = _as_strided_2d(grad_out)
+        n_rows, width = x2d.shape
+        dx = torch.empty((n_rows, width), device=x.device, dtype=x.dtype) if needs_x else None
+        dw_rows = torch.empty((n_rows, width), device=x.device, dtype=torch.float32) if needs_w else None
+
+        if n_rows > 0 and width > 0:
+            w_arg = w if w is not None else x2d
+            if width <= _MAX_SINGLE_PASS_H:
+                block_h = max(16, triton.next_power_of_2(width))
+                num_warps = 8 if block_h >= 1024 else 4
+                _rmsnorm_cast_single_pass_bwd_kernel[(n_rows,)](
+                    x2d,
+                    w_arg,
+                    dy2d,
+                    rstd,
+                    dx if dx is not None else x2d,
+                    dw_rows if dw_rows is not None else rstd,
+                    width,
+                    ctx.q_count,
+                    sx,
+                    sdy,
+                    int(needs_x),
+                    int(needs_w),
+                    HAS_WEIGHT=ctx.has_weight,
+                    MULTI_Q_WEIGHT=ctx.multi_q,
+                    BLOCK_H=block_h,
+                    num_warps=num_warps,
+                )
+            else:
+                _rmsnorm_cast_tiled_bwd_kernel[(n_rows,)](
+                    x2d,
+                    w_arg,
+                    dy2d,
+                    rstd,
+                    dx if dx is not None else x2d,
+                    dw_rows if dw_rows is not None else rstd,
+                    width,
+                    ctx.q_count,
+                    sx,
+                    sdy,
+                    int(needs_x),
+                    int(needs_w),
+                    HAS_WEIGHT=ctx.has_weight,
+                    MULTI_Q_WEIGHT=ctx.multi_q,
+                    BLOCK_H=_NORM_BLOCK_H,
+                    num_warps=4,
+                )
+
+        dw = None
+        if needs_w:
+            if n_rows == 0:
+                dw = torch.zeros(w.shape, device=w.device, dtype=ctx.w_dtype)
+            elif ctx.multi_q:
+                dw = dw_rows.view(-1, ctx.q_count, width).sum(dim=0).to(ctx.w_dtype)
+            else:
+                dw = dw_rows.sum(dim=0).to(ctx.w_dtype)
+        return (None if dx is None else dx.view(shape)), dw, None, None
+
+
+class _Inkling2AddCastFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+        a_c = a if a.is_contiguous() else a.contiguous()
+        b_c = b if b.is_contiguous() else b.contiguous()
+        out = torch.empty(a_c.shape, device=a_c.device, dtype=out_dtype)
+        n_elem = a_c.numel()
+        if n_elem > 0:
+            block = 1024
+            _add_cast_fwd_kernel[(triton.cdiv(n_elem, block),)](
+                a_c,
+                b_c,
+                out,
+                n_elem,
+                BLOCK=block,
+                num_warps=4,
+            )
+        ctx.a_dtype = a.dtype
+        ctx.b_dtype = b.dtype
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        needs_a, needs_b = ctx.needs_input_grad[:2]
+        if not (needs_a or needs_b):
+            return None, None, None
+        # Zero-copy passthrough whenever grad_out matches an operand's dtype, and single cast when both share one dtype.
+        if needs_a and needs_b and ctx.a_dtype == ctx.b_dtype:
+            casted = grad_out if grad_out.dtype == ctx.a_dtype else grad_out.to(ctx.a_dtype)
+            return casted, casted, None
+        if needs_a and needs_b and grad_out.dtype != ctx.a_dtype and grad_out.dtype != ctx.b_dtype:
+            dy = grad_out if grad_out.is_contiguous() else grad_out.contiguous()
+            da = torch.empty(dy.shape, device=dy.device, dtype=ctx.a_dtype)
+            db = torch.empty(dy.shape, device=dy.device, dtype=ctx.b_dtype)
+            n_elem = dy.numel()
+            if n_elem > 0:
+                block = 1024
+                _dual_cast_bwd_kernel[(triton.cdiv(n_elem, block),)](
+                    dy,
+                    da,
+                    db,
+                    n_elem,
+                    1,
+                    1,
+                    BLOCK=block,
+                    num_warps=4,
+                )
+            return da, db, None
+        da = None if not needs_a else (grad_out if grad_out.dtype == ctx.a_dtype else grad_out.to(ctx.a_dtype))
+        db = None if not needs_b else (grad_out if grad_out.dtype == ctx.b_dtype else grad_out.to(ctx.b_dtype))
+        return da, db, None
+
+
 def inkling2_l2_clip(
     hidden_states: torch.Tensor,
     threshold: float,
@@ -993,9 +1729,7 @@ def inkling2_l2_clip(
         pos_i32 = None
         sp_b = 0
         if position_ids is not None and log_scaling_alpha != 0.0:
-            pos_i32 = position_ids.to(device=hidden_states.device, dtype=torch.int32)
-            if not pos_i32.is_contiguous():
-                pos_i32 = pos_i32.contiguous()
+            pos_i32 = _cached_pos_i32(position_ids, hidden_states.device)
             sp_b = (
                 pos_i32.stride(0) if pos_i32.shape[0] == hidden_states.shape[0] and hidden_states.shape[0] > 1 else 0
             )
@@ -1086,15 +1820,109 @@ def inkling2_message_gate_mix(
     return eager_message_gate_mix(hidden_states, message, forget_logits, message_logits)
 
 
+def inkling2_message_gate_mix_rmsnorm(
+    hidden_states: torch.Tensor,
+    message: torch.Tensor,
+    forget_logits: torch.Tensor,
+    message_logits: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Single-pass fused ``RMSNorm((1 - tanh(f)) * h + tanh(g) * m, norm_weight, eps).to(out_dtype)`` on CUDA for
+    ``H <= 4096``; two-kernel or exact eager fallback for ``H > 4096`` or off CUDA."""
+    if (
+        triton is not None
+        and hidden_states.is_cuda
+        and message.is_cuda
+        and forget_logits.is_cuda
+        and message_logits.is_cuda
+        and norm_weight.is_cuda
+        and hidden_states.device
+        == message.device
+        == forget_logits.device
+        == message_logits.device
+        == norm_weight.device
+        and hidden_states.dtype in FUSED_NORM_GATE_DTYPES
+        and message.dtype in FUSED_NORM_GATE_DTYPES
+        and forget_logits.dtype in FUSED_NORM_GATE_DTYPES
+        and message_logits.dtype in FUSED_NORM_GATE_DTYPES
+        and norm_weight.dtype in FUSED_NORM_GATE_DTYPES
+        and out_dtype in FUSED_NORM_GATE_DTYPES
+        and hidden_states.shape == message.shape == forget_logits.shape == message_logits.shape
+        and norm_weight.ndim == 1
+        and norm_weight.shape[0] == hidden_states.shape[-1]
+    ):
+        if hidden_states.shape[-1] <= _MAX_SINGLE_PASS_H:
+            return _Inkling2MessageGateMixRMSNormFn.apply(
+                hidden_states, message, forget_logits, message_logits, norm_weight, float(eps), out_dtype
+            )
+        mixed = _Inkling2MessageGateMixFn.apply(hidden_states, message, forget_logits, message_logits)
+        return inkling2_rmsnorm_cast(mixed, norm_weight, float(eps), out_dtype)
+    return eager_message_gate_mix_rmsnorm(
+        hidden_states, message, forget_logits, message_logits, norm_weight, float(eps), out_dtype
+    )
+
+
+def inkling2_rmsnorm_cast(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor | None,
+    eps: float,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Fused Gemma-mode RMSNorm (weightless, 1D ``[H]``, or per-query ``[Q, H]``) casting directly to ``out_dtype``
+    on CUDA without fp32 output or weight-cast copies; exact eager fallback off CUDA or in fp64."""
+    if (
+        triton is not None
+        and hidden_states.is_cuda
+        and hidden_states.dtype in FUSED_NORM_GATE_DTYPES
+        and out_dtype in FUSED_NORM_GATE_DTYPES
+        and (
+            weight is None
+            or (
+                weight.is_cuda
+                and weight.device == hidden_states.device
+                and weight.dtype in FUSED_NORM_GATE_DTYPES
+                and (
+                    (weight.ndim == 1 and weight.shape[0] == hidden_states.shape[-1])
+                    or (weight.ndim == 2 and hidden_states.ndim >= 2 and weight.shape == hidden_states.shape[-2:])
+                )
+            )
+        )
+    ):
+        return _Inkling2RMSNormCastFn.apply(hidden_states, weight, float(eps), out_dtype)
+    return eager_rmsnorm_cast(hidden_states, weight, float(eps), out_dtype)
+
+
+def inkling2_add_cast(a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    """Fused ``(a.float() + b.float()).to(out_dtype)`` eliminating intermediate fp32 copies on mixed-dtype residuals."""
+    if (
+        triton is not None
+        and a.is_cuda
+        and b.is_cuda
+        and a.device == b.device
+        and a.shape == b.shape
+        and a.dtype in FUSED_NORM_GATE_DTYPES
+        and b.dtype in FUSED_NORM_GATE_DTYPES
+        and out_dtype in FUSED_NORM_GATE_DTYPES
+    ):
+        return _Inkling2AddCastFn.apply(a, b, out_dtype)
+    compute_dtype = torch.promote_types(torch.promote_types(a.dtype, b.dtype), torch.float32)
+    return (a.to(compute_dtype) + b.to(compute_dtype)).to(out_dtype)
+
+
 def warm_inkling2_norms_gates_kernels(
     device: torch.device,
     dtype: torch.dtype,
     *,
     head_dims: tuple[int, ...] = (16, 128),
+    hidden_size: int = 2304,
     has_message_gate: bool = False,
     scale_requires_grad: bool = False,
+    norm_weight_requires_grad: bool = False,
 ) -> None:
-    """Compile the L2-clip, gated-output, and (for Mini) message-gate Triton kernels on ``device``. Rank-local."""
+    """Compile the L2-clip, gated-output, RMSNorm-cast, residual-add, and (for Mini) message-gate Triton kernels on
+    ``device``. Rank-local."""
     if triton is None or device.type != "cuda" or dtype not in FUSED_NORM_GATE_DTYPES:
         return
     pos = torch.arange(8, device=device, dtype=torch.int32).unsqueeze(0)
@@ -1122,17 +1950,43 @@ def warm_inkling2_norms_gates_kernels(
     g = torch.zeros((8, 64), device=device, dtype=dtype, requires_grad=True)
     torch.autograd.grad(inkling2_sigmoid_mul(a, g).sum(), (a, g))
 
+    # Warm mixed-dtype residual adds (bf16+bf16->fp32, bf16+bf16->bf16, and fp32+bf16->bf16).
+    r_a = torch.zeros((1, 8, 64), device=device, dtype=dtype, requires_grad=True)
+    r_b = torch.zeros((1, 8, 64), device=device, dtype=dtype, requires_grad=True)
+    torch.autograd.grad(inkling2_add_cast(r_a, r_b, torch.float32).sum(), (r_a, r_b))
+    torch.autograd.grad(inkling2_add_cast(r_a, r_b, dtype).sum(), (r_a, r_b))
+    r_f = torch.zeros((1, 8, 64), device=device, dtype=torch.float32, requires_grad=True)
+    torch.autograd.grad(inkling2_add_cast(r_f, r_b, dtype).sum(), (r_f, r_b))
+
+    # Warm RMSNorm + cast (single-pass at hidden_size or tiled when hidden_size > 4096) for 1D, weightless, and multi-Q.
+    warm_h = hidden_size if hidden_size > 0 else 64
+    w_1d = torch.ones((warm_h,), device=device, dtype=dtype, requires_grad=norm_weight_requires_grad)
+    for in_dt in sorted({torch.float32, dtype}, key=str):
+        x_in = torch.zeros((1, 4, warm_h), device=device, dtype=in_dt, requires_grad=True)
+        y_1d = inkling2_rmsnorm_cast(x_in, w_1d, 1e-6, dtype)
+        torch.autograd.grad(y_1d.sum(), [x_in, w_1d] if norm_weight_requires_grad else [x_in])
+    x_f32 = torch.zeros((1, 4, warm_h), device=device, dtype=torch.float32, requires_grad=True)
+    y_nw = inkling2_rmsnorm_cast(x_f32, None, 1e-6, dtype)
+    torch.autograd.grad(y_nw.sum(), x_f32)
+    x_q = torch.zeros((1, 4, 3, warm_h), device=device, dtype=torch.float32, requires_grad=True)
+    w_q = torch.ones((3, warm_h), device=device, dtype=dtype, requires_grad=norm_weight_requires_grad)
+    y_q = inkling2_rmsnorm_cast(x_q, w_q, 1e-6, dtype)
+    torch.autograd.grad(y_q.sum(), [x_q, w_q] if norm_weight_requires_grad else [x_q])
+
     if has_message_gate:
         for h_dtype in {dtype, torch.float32}:
-            h = torch.zeros((1, 8, 64), device=device, dtype=h_dtype, requires_grad=True)
-            m = torch.zeros((1, 8, 64), device=device, dtype=torch.float32, requires_grad=True)
+            h = torch.zeros((1, 4, warm_h), device=device, dtype=h_dtype, requires_grad=True)
+            m = torch.zeros((1, 4, warm_h), device=device, dtype=torch.float32, requires_grad=True)
             cat1 = inkling2_dual_rmsnorm_concat(h, m, 1e-6, dtype)
             torch.autograd.grad(cat1.sum(), (h, m))
-            nh = torch.zeros((1, 8, 64), device=device, dtype=h_dtype, requires_grad=True)
+            nh = torch.zeros((1, 4, warm_h), device=device, dtype=dtype, requires_grad=True)
             cat2 = inkling2_dual_rmsnorm_concat(h, m, 1e-6, dtype, prenormed_hidden=nh)
             torch.autograd.grad(cat2.sum(), (nh, m))
             for gate_dtype in {dtype, torch.float32}:
-                fl = torch.zeros((1, 8, 64), device=device, dtype=gate_dtype, requires_grad=True)
-                ml = torch.zeros((1, 8, 64), device=device, dtype=gate_dtype, requires_grad=True)
+                fl = torch.zeros((1, 4, warm_h), device=device, dtype=gate_dtype, requires_grad=True)
+                ml = torch.zeros((1, 4, warm_h), device=device, dtype=gate_dtype, requires_grad=True)
                 mix = inkling2_message_gate_mix(h, m, fl, ml)
                 torch.autograd.grad(mix.sum(), (h, m, fl, ml))
+                mix_n = inkling2_message_gate_mix_rmsnorm(h, m, fl, ml, w_1d, 1e-6, dtype)
+                targets = [h, m, fl, ml, w_1d] if norm_weight_requires_grad else [h, m, fl, ml]
+                torch.autograd.grad(mix_n.sum(), targets)
