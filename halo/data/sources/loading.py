@@ -29,7 +29,7 @@ from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank
 from halo.data.pipeline.map_cache_key import stamp_cache_key
 from halo.data.preprocessed.metadata import is_preprocessed_dataset, load_preprocessed_metadata
 from halo.data.preprocessed.native_text_engine import (
-    ensure_native_lib_async,
+    ensure_pq_unpack_lib_async,
     is_compiler_available,
     unpack_parquet_plain_pages_native,
 )
@@ -673,7 +673,7 @@ def _try_read_parquet_parallel_pages(path: str, file_mm: mmap.mmap) -> tuple[pa.
         return None
     use_native = is_compiler_available()
     if use_native:
-        ensure_native_lib_async()
+        ensure_pq_unpack_lib_async()
     try:
         pf = pq.ParquetFile(path)
         meta = pf.metadata
@@ -738,7 +738,9 @@ def _try_read_parquet_parallel_pages(path: str, file_mm: mmap.mmap) -> tuple[pa.
             for page_idx, (hdr, s, e) in enumerate(pages):
                 flat_tasks.append((spec_idx, page_idx, codec_name, s, e, int(hdr[1])))
 
-        n_workers = min(cpus, len(flat_tasks))
+        # Reserve slots for the content fingerprint and any non-string columns so all tasks start with zero queueing.
+        n_decomp_slots = max(1, cpus - 1 - (1 if other_col_names else 0))
+        n_workers = min(n_decomp_slots, len(flat_tasks))
         buckets = [flat_tasks[i::n_workers] for i in range(n_workers)]
 
         def _decompress_bucket(

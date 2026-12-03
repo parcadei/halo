@@ -2604,5 +2604,46 @@ def test_reject_unpackable_family_skips_flash_attention_probe_without_dense_leak
     )
 
 
+def test_native_c99_split_libraries_decoupled_parquet_unpack_and_early_reject(tmp_path, monkeypatch):
+    if not native_text_engine.is_compiler_available():
+        pytest.skip("C compiler unavailable")
+
+    pq_lib = native_text_engine.get_pq_unpack_lib()
+    bpe_lib = native_text_engine.get_bpe_lib()
+    assert pq_lib is not None
+    assert bpe_lib is not None
+    assert pq_lib is not bpe_lib
+    assert native_text_engine.get_native_lib() is bpe_lib
+
+    # Parquet PLAIN unpack must never wait for or touch the BPE library.
+    monkeypatch.setattr(
+        native_text_engine,
+        "get_bpe_lib",
+        lambda: (_ for _ in ()).throw(AssertionError("parquet unpack must not depend on BPE library")),
+    )
+    payload = b"".join(struct.pack("<I", len(s)) + s for s in (b"alpha", b"", b"gamma-delta"))
+    out_data = np.empty(len(payload), dtype=np.uint8)
+    out_offs = np.zeros(4, dtype=np.int32)
+    written = native_text_engine.unpack_parquet_plain_pages_native(
+        [pa.py_buffer(payload)],
+        [3],
+        has_def_levels=False,
+        is_large=False,
+        init_row=0,
+        init_byte=0,
+        out_data=out_data,
+        out_offs=out_offs,
+        num_threads=2,
+    )
+    assert written == len(b"alphagamma-delta")
+    assert out_data[:written].tobytes() == b"alphagamma-delta"
+    assert out_offs.tolist() == [0, 5, 5, 16]
+
+    # try_load_native_bpe must validate tokenizer.json BEFORE waiting on get_bpe_lib().
+    bad_tok = tmp_path / "not_tekken.json"
+    bad_tok.write_text('{"version":"1.0","model":{"type":"WordPiece","vocab":{},"merges":[]}}', encoding="utf-8")
+    assert native_text_engine.try_load_native_bpe(str(bad_tok), eos_token=None, specials=(), num_proc=2) is None
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -1,8 +1,10 @@
 """Process-local compiled C99 acceleration for Parquet PLAIN string unpacking, byte-level BPE, and TRL BFD packing.
 
-The shared library is compiled lazily on first eligible use into a process-private ``TemporaryDirectory`` cleaned up at
-process exit (zero cross-process disk caching, zero import-time compilation). Every entry point fails closed to ``None``
-on any unsupported schema, tokenizer feature, or compiler absence so callers fall back cleanly to Python/Rust paths.
+The native libraries are compiled lazily on first eligible use into a process-private ``TemporaryDirectory`` cleaned up
+at process exit (zero cross-process disk caching, zero import-time compilation). Parquet PLAIN unpacking builds as its
+own tiny standalone shared library (``-O1``) so dataset loading never blocks on BPE compilation, while the BPE + BFD
+shared library compiles its hot and cold translation units in parallel across CPU cores before linking. Every entry
+point fails closed to ``None`` on any unsupported schema, tokenizer feature, or compiler absence.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import tempfile
 import threading
 import zlib
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -86,59 +89,19 @@ _MAX_NATIVE_THREADS = 32
 _INT32_MAX = (1 << 31) - 1
 _UINT32_MAX = (1 << 32) - 1
 
-_C_ENGINE_SOURCE = r"""
+# -------------------- Standalone Tiny Parquet PLAIN Unpacker TU (-O1, ~180 lines) --------------------
+
+_C_PQ_UNPACK_SOURCE = r"""
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
-
-/* ==================== Utilities ==================== */
 
 static inline uint32_t load_u32_le(const uint8_t *p) {
     uint32_t v;
     memcpy(&v, p, 4);
     return v;
 }
-
-static inline uint64_t hash_bytes(const uint8_t *p, uint32_t len) {
-    uint64_t h = 0xcbf29ce484222325ULL ^ ((uint64_t)len * 0x9e3779b97f4a7c15ULL);
-    uint32_t i = 0;
-    while (i + 8 <= len) {
-        uint64_t w;
-        memcpy(&w, p + i, 8);
-        h ^= w;
-        h *= 0x100000001b3ULL;
-        i += 8;
-    }
-    while (i < len) {
-        h ^= p[i++];
-        h *= 0x100000001b3ULL;
-    }
-    h ^= h >> 33;
-    h *= 0xff51afd7ed558ccdULL;
-    h ^= h >> 33;
-    return h ? h : 1ULL;
-}
-
-static inline uint64_t hash_u64(uint64_t x) {
-    x *= 0x9e3779b97f4a7c15ULL;
-    return x ^ (x >> 32);
-}
-
-static inline uint64_t pack_le8_fast(const uint8_t *p, size_t len, const uint8_t *buf_end) {
-    if (p + 8 <= buf_end) {
-        uint64_t v;
-        memcpy(&v, p, 8);
-        return v & (~0ULL >> ((8u - (unsigned)len) << 3));
-    }
-    uint64_t v = 0;
-    for (size_t i = 0; i < len; i++) {
-        v |= ((uint64_t)p[i]) << (i << 3);
-    }
-    return v;
-}
-
-/* ==================== 1. Parquet PLAIN Page Unpacker ==================== */
 
 static int verify_all_def_ones(const uint8_t *p, size_t start, size_t end, uint32_t n_vals) {
     if (n_vals == 0) return 1;
@@ -337,8 +300,56 @@ int64_t unpack_plain_pages_mt(
     free(data_pos); free(byte_counts); free(byte_starts); free(row_starts);
     return err ? -1 : bc;
 }
+"""
 
-/* ==================== 2. Parallel Byte-Level BPE Model Loader ==================== */
+# -------------------- Shared Header for 4 Parallel BPE/BFD Translation Units --------------------
+
+_C_BPE_COMMON_H = r"""
+#ifndef HALO_BPE_COMMON_H
+#define HALO_BPE_COMMON_H
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
+
+static inline uint64_t hash_bytes(const uint8_t *p, uint32_t len) {
+    uint64_t h = 0xcbf29ce484222325ULL ^ ((uint64_t)len * 0x9e3779b97f4a7c15ULL);
+    uint32_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t w;
+        memcpy(&w, p + i, 8);
+        h ^= w;
+        h *= 0x100000001b3ULL;
+        i += 8;
+    }
+    while (i < len) {
+        h ^= p[i++];
+        h *= 0x100000001b3ULL;
+    }
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return h ? h : 1ULL;
+}
+
+static inline uint64_t hash_u64(uint64_t x) {
+    x *= 0x9e3779b97f4a7c15ULL;
+    return x ^ (x >> 32);
+}
+
+static inline uint64_t pack_le8_fast(const uint8_t *p, size_t len, const uint8_t *buf_end) {
+    if (p + 8 <= buf_end) {
+        uint64_t v;
+        memcpy(&v, p, 8);
+        return v & (~0ULL >> ((8u - (unsigned)len) << 3));
+    }
+    uint64_t v = 0;
+    for (size_t i = 0; i < len; i++) {
+        v |= ((uint64_t)p[i]) << (i << 3);
+    }
+    return v;
+}
 
 static inline uint8_t ucp_class_slow(uint32_t cp, const uint8_t *s1, const uint8_t *s2) {
     if (cp >= 0x110000u) return 0;
@@ -367,7 +378,6 @@ static inline uint32_t decode_utf8(const uint8_t *p, size_t len, size_t *step) {
     return 0xfffdu;
 }
 
-/* 16-byte VocabSlot: len <= 8 stores raw bytes inline in key_or_hash (zero arena dereference). */
 typedef struct {
     uint64_t key_or_hash;
     uint32_t id;
@@ -411,6 +421,112 @@ typedef struct {
 
     int16_t gpt2_u2b[512];
 } BpeModel;
+
+#define BC_SLOTS 4096u
+#define BC_MASK (BC_SLOTS - 1u)
+#define BC_STR_CAP 524288u
+#define BC_TOK_CAP 262144u
+
+typedef struct {
+    uint64_t kh;
+    uint32_t tok_off;
+    uint32_t meta; /* [31:26] slen (1..32), [25:20] tlen (1..63), [19:0] str_off */
+} BpeCacheSlot;
+
+typedef struct {
+    BpeCacheSlot slots[BC_SLOTS];
+    uint8_t *str_a;
+    size_t slen;
+    uint32_t *tok_a;
+    size_t tlen;
+} BpeCache;
+
+typedef struct {
+    uint32_t *data;
+    size_t len, cap;
+    int err;
+} TokBuf;
+
+static inline int tb_ensure(TokBuf *tb, size_t extra) {
+    if (tb->len + extra > tb->cap) {
+        size_t nc = tb->cap ? tb->cap * 2 : 65536;
+        while (nc < tb->len + extra) nc *= 2;
+        uint32_t *grown = (uint32_t *)realloc(tb->data, nc * sizeof(uint32_t));
+        if (!grown) { tb->err = 1; return 0; }
+        tb->data = grown;
+        tb->cap = nc;
+    }
+    return 1;
+}
+
+static inline uint32_t vocab_lookup_le8(const BpeModel *m, uint64_t packed, uint32_t len) {
+    uint64_t h = hash_u64(packed ^ ((uint64_t)len << 56));
+    uint32_t slot = (uint32_t)h & m->vocab_mask;
+    for (;;) {
+        const VocabSlot *s = &m->vocab_ht[slot];
+        uint32_t slen = s->meta >> 24;
+        if (slen == 0) return UINT32_MAX;
+        if (slen == len && s->key_or_hash == packed) return s->id;
+        slot = (slot + 1u) & m->vocab_mask;
+    }
+}
+
+static inline uint32_t vocab_lookup_gt8(const BpeModel *m, const uint8_t *p, uint32_t len, uint64_t h) {
+    if (len > 255u) return UINT32_MAX;
+    uint32_t slot = (uint32_t)h & m->vocab_mask;
+    for (;;) {
+        const VocabSlot *s = &m->vocab_ht[slot];
+        uint32_t slen = s->meta >> 24;
+        if (slen == 0) return UINT32_MAX;
+        if (slen == len && s->key_or_hash == h &&
+            memcmp(m->vocab_arena + (s->meta & 0xffffffu), p, len) == 0) {
+            return s->id;
+        }
+        slot = (slot + 1u) & m->vocab_mask;
+    }
+}
+
+static inline uint32_t vocab_lookup_any(const BpeModel *m, const uint8_t *p, uint32_t len) {
+    if (len == 0 || len > 255u) return UINT32_MAX;
+    if (len <= 8u) {
+        uint64_t v = 0;
+        for (uint32_t i = 0; i < len; i++) v |= ((uint64_t)p[i]) << (i << 3);
+        return vocab_lookup_le8(m, v, len);
+    }
+    return vocab_lookup_gt8(m, p, len, hash_bytes(p, len));
+}
+
+static inline int merge_lookup(const BpeModel *m, uint32_t a, uint32_t b, uint32_t *out_rank, uint32_t *out_merged) {
+    uint64_t key = ((uint64_t)a << 32) | (uint64_t)b;
+    uint32_t slot = (uint32_t)hash_u64(key) & m->merge_mask;
+    for (;;) {
+        const MergeSlot *s = &m->merge_ht[slot];
+        if (s->rank == UINT32_MAX) return 0;
+        if (s->key == key) {
+            *out_rank = s->rank;
+            *out_merged = s->merged;
+            return 1;
+        }
+        slot = (slot + 1u) & m->merge_mask;
+    }
+}
+
+BpeCache *bpe_bc_alloc(void);
+void bpe_bc_free(BpeCache *bc);
+size_t tekken_next_piece_slow(const BpeModel *m, const uint8_t *s, size_t len, size_t pos);
+void bpe_encode_long_piece(const BpeModel *m, const uint8_t *p, size_t len, TokBuf *out);
+void bpe_encode_doc(
+    const BpeModel *m, const uint8_t *s, size_t len, const uint8_t *buf_end,
+    BpeCache *bc, TokBuf *out, size_t stop_at
+);
+
+#endif
+"""
+
+# -------------------- TU 1: Parallel tokenizer.json Loader (-O1) --------------------
+
+_C_BPE_LOAD_SOURCE = r"""
+#include "bpe_common.h"
 
 static void init_gpt2_u2b(int16_t tbl[512]) {
     for (int i = 0; i < 512; i++) tbl[i] = -1;
@@ -483,58 +599,6 @@ static int decode_json_gpt2_span(
         return o;
     }
     return -1;
-}
-
-static inline uint32_t vocab_lookup_le8(const BpeModel *m, uint64_t packed, uint32_t len) {
-    uint64_t h = hash_u64(packed ^ ((uint64_t)len << 56));
-    uint32_t slot = (uint32_t)h & m->vocab_mask;
-    for (;;) {
-        const VocabSlot *s = &m->vocab_ht[slot];
-        uint32_t slen = s->meta >> 24;
-        if (slen == 0) return UINT32_MAX;
-        if (slen == len && s->key_or_hash == packed) return s->id;
-        slot = (slot + 1u) & m->vocab_mask;
-    }
-}
-
-static inline uint32_t vocab_lookup_gt8(const BpeModel *m, const uint8_t *p, uint32_t len, uint64_t h) {
-    if (len > 255u) return UINT32_MAX;
-    uint32_t slot = (uint32_t)h & m->vocab_mask;
-    for (;;) {
-        const VocabSlot *s = &m->vocab_ht[slot];
-        uint32_t slen = s->meta >> 24;
-        if (slen == 0) return UINT32_MAX;
-        if (slen == len && s->key_or_hash == h &&
-            memcmp(m->vocab_arena + (s->meta & 0xffffffu), p, len) == 0) {
-            return s->id;
-        }
-        slot = (slot + 1u) & m->vocab_mask;
-    }
-}
-
-static inline uint32_t vocab_lookup_any(const BpeModel *m, const uint8_t *p, uint32_t len) {
-    if (len == 0 || len > 255u) return UINT32_MAX;
-    if (len <= 8u) {
-        uint64_t v = 0;
-        for (uint32_t i = 0; i < len; i++) v |= ((uint64_t)p[i]) << (i << 3);
-        return vocab_lookup_le8(m, v, len);
-    }
-    return vocab_lookup_gt8(m, p, len, hash_bytes(p, len));
-}
-
-static inline int merge_lookup(const BpeModel *m, uint32_t a, uint32_t b, uint32_t *out_rank, uint32_t *out_merged) {
-    uint64_t key = ((uint64_t)a << 32) | (uint64_t)b;
-    uint32_t slot = (uint32_t)hash_u64(key) & m->merge_mask;
-    for (;;) {
-        const MergeSlot *s = &m->merge_ht[slot];
-        if (s->rank == UINT32_MAX) return 0;
-        if (s->key == key) {
-            *out_rank = s->rank;
-            *out_merged = s->merged;
-            return 1;
-        }
-        slot = (slot + 1u) & m->merge_mask;
-    }
 }
 
 typedef struct {
@@ -743,7 +807,6 @@ static void *merge_parse_worker(void *arg) {
 }
 
 static size_t snap_vocab_boundary(const uint8_t *buf, size_t pos, size_t end) {
-    /* Raw '\n'/'\r' cannot appear inside JSON string literals, so ',<newline>' is always an entry boundary. */
     while (pos + 1 < end) {
         if (buf[pos] == ',' && (buf[pos + 1] == '\n' || buf[pos + 1] == '\r')) return pos + 2;
         pos++;
@@ -868,7 +931,6 @@ void *bpe_load_json(
         }
     }
 
-    /* Step 1: Parallel vocab parse */
     size_t vbytes = vocab_end - vocab_start;
     int vt = (vbytes < 65536) ? 1 : n_threads;
     VocabParseJob vjobs[16];
@@ -908,7 +970,6 @@ void *bpe_load_json(
         total_items += vjobs[t].n_items;
         if (vjobs[t].max_id > max_vid) max_vid = vjobs[t].max_id;
     }
-    /* Require dense contiguous vocab IDs 0..N-1 and 24-bit arena offset headroom. */
     if (verr || total_items == 0 || total_arena > 0xffffffu ||
         (uint64_t)total_items + (uint64_t)n_added != (uint64_t)max_vid + 1ULL) {
         for (int t = 0; t < vt; t++) { free(vjobs[t].arena); free(vjobs[t].items); }
@@ -959,7 +1020,6 @@ void *bpe_load_json(
         if (m->byte_to_id[b] == UINT32_MAX) { bpe_free(m); return NULL; }
     }
 
-    /* Step 2: Parallel merges count + parse */
     size_t mbytes = merges_end - merges_start;
     int mt = (mbytes < 65536) ? 1 : n_threads;
     MergeParseJob mjobs[16];
@@ -1038,21 +1098,14 @@ uint32_t bpe_vocab_size(const void *handle) {
 uint32_t bpe_lookup_vocab(const void *handle, const uint8_t *bytes, uint32_t len) {
     return vocab_lookup_any((const BpeModel *)handle, bytes, len);
 }
+"""
 
-/* ==================== 3. Tekken v15 Pretokenizer + Vocab-First BPE ==================== */
+# -------------------- TU 2: Hot ASCII Tekken Pretokenizer + Vocab-First BPE (-O2, ~210 lines) --------------------
 
-static inline uint8_t next_cp_cls(const BpeModel *m, const uint8_t *s, size_t len, size_t pos, size_t *step) {
-    uint8_t c0 = s[pos];
-    if (c0 < 0x80u) { *step = 1; return m->byte_cls[c0]; }
-    return ucp_class_slow(decode_utf8(s + pos, len - pos, step), m->ucp_s1, m->ucp_s2);
-}
+_C_BPE_TOK_HOT_SOURCE = r"""
+#include "bpe_common.h"
 
-static inline int is_L(uint8_t c) { return c == 4 || c == 5 || c == 6; }
-static inline int is_U(uint8_t c) { return c == 4 || c == 6 || c == 7; }
-static inline int is_Low(uint8_t c) { return c == 5 || c == 6 || c == 7; }
-static inline int is_WS(uint8_t c) { return c == 1 || c == 2 || c == 3; }
-static inline int is_P0(uint8_t c) { return c != 1 && !is_L(c) && c != 8; }
-static inline int is_P4(uint8_t c) { return !is_WS(c) && !is_L(c) && c != 8; }
+static inline int is_ws_ascii(uint8_t c) { return c == 1 || c == 2 || c == 3; }
 
 static inline size_t tekken_next_piece(const BpeModel *m, const uint8_t *s, size_t len, size_t pos) {
     const uint8_t *bc = m->byte_cls;
@@ -1117,269 +1170,11 @@ static inline size_t tekken_next_piece(const BpeModel *m, const uint8_t *s, size
     } else if (c0 == 1) {
         size_t e = pos + 1;
         while (e < len && (s[e] == '\n' || s[e] == '\r')) e++;
-        if (e == len || (s[e] < 0x80u && !is_WS(bc[s[e]]))) return e;
+        if (e == len || (s[e] < 0x80u && !is_ws_ascii(bc[s[e]]))) return e;
     }
-
-    size_t st0 = 0;
-    c0 = next_cp_cls(m, s, len, pos, &st0);
-
-    /* Branch 1: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+ */
-    for (int try_p0 = is_P0(c0) ? 1 : 0; try_p0 >= 0; try_p0--) {
-        size_t q = try_p0 ? (pos + st0) : pos;
-        if (q >= len) continue;
-        size_t st = 0;
-        uint8_t c = next_cp_cls(m, s, len, q, &st);
-        if (!is_U(c) && !is_Low(c)) continue;
-        size_t u_end = q, last_u_low = 0;
-        while (u_end < len) {
-            size_t ust = 0;
-            uint8_t uc = next_cp_cls(m, s, len, u_end, &ust);
-            if (!is_U(uc)) break;
-            u_end += ust;
-            if (is_Low(uc)) last_u_low = u_end;
-        }
-        size_t low_end = u_end;
-        while (low_end < len) {
-            size_t lst = 0;
-            uint8_t lc = next_cp_cls(m, s, len, low_end, &lst);
-            if (!is_Low(lc)) break;
-            low_end += lst;
-        }
-        if (low_end > u_end) return low_end;
-        if (last_u_low > 0) return last_u_low;
-    }
-
-    /* Branch 2: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]* */
-    for (int try_p0 = is_P0(c0) ? 1 : 0; try_p0 >= 0; try_p0--) {
-        size_t q = try_p0 ? (pos + st0) : pos;
-        if (q >= len) continue;
-        size_t u_end = q;
-        while (u_end < len) {
-            size_t ust = 0;
-            uint8_t uc = next_cp_cls(m, s, len, u_end, &ust);
-            if (!is_U(uc)) break;
-            u_end += ust;
-        }
-        if (u_end > q) {
-            size_t low_end = u_end;
-            while (low_end < len) {
-                size_t lst = 0;
-                uint8_t lc = next_cp_cls(m, s, len, low_end, &lst);
-                if (!is_Low(lc)) break;
-                low_end += lst;
-            }
-            return low_end;
-        }
-    }
-
-    /* Branch 3: \p{N} */
-    if (c0 == 8) return pos + st0;
-
-    /* Branch 4:  ?[^\s\p{L}\p{N}]+[\r\n/]* */
-    {
-        size_t q = (c0 == 2) ? (pos + 1) : pos;
-        if (q < len) {
-            size_t st = 0;
-            uint8_t c = next_cp_cls(m, s, len, q, &st);
-            if (is_P4(c)) {
-                size_t e = q + st;
-                while (e < len) {
-                    size_t est = 0;
-                    uint8_t ec = next_cp_cls(m, s, len, e, &est);
-                    if (!is_P4(ec)) break;
-                    e += est;
-                }
-                while (e < len && (s[e] == '\r' || s[e] == '\n' || s[e] == '/')) e++;
-                return e;
-            }
-        }
-    }
-
-    /* Branches 5, 6, 7: whitespace */
-    if (is_WS(c0)) {
-        size_t ws_end = pos + st0;
-        size_t last_crlf = (c0 == 1) ? ws_end : 0;
-        size_t prev_ws = pos;
-        while (ws_end < len) {
-            size_t wst = 0;
-            uint8_t wc = next_cp_cls(m, s, len, ws_end, &wst);
-            if (!is_WS(wc)) break;
-            prev_ws = ws_end;
-            ws_end += wst;
-            if (wc == 1) last_crlf = ws_end;
-        }
-        if (last_crlf > 0) return last_crlf;
-        if (ws_end == len) return ws_end;
-        if (prev_ws > pos) return prev_ws;
-        return ws_end;
-    }
-
-    return pos + st0;
+    return tekken_next_piece_slow(m, s, len, pos);
 }
 
-/* Compact 64 KiB per-thread BPE cache (only hit on vocab misses when ignore_merges=1, or all words otherwise). */
-#define BC_SLOTS 4096u
-#define BC_MASK (BC_SLOTS - 1u)
-#define BC_STR_CAP 524288u
-#define BC_TOK_CAP 262144u
-
-typedef struct {
-    uint64_t kh;
-    uint32_t tok_off;
-    uint32_t meta; /* [31:26] slen (1..32), [25:20] tlen (1..63), [19:0] str_off */
-} BpeCacheSlot;
-
-typedef struct {
-    BpeCacheSlot slots[BC_SLOTS];
-    uint8_t *str_a;
-    size_t slen;
-    uint32_t *tok_a;
-    size_t tlen;
-} BpeCache;
-
-static BpeCache *bc_alloc(void) {
-    BpeCache *bc = (BpeCache *)calloc(1, sizeof(BpeCache));
-    if (!bc) return NULL;
-    bc->str_a = (uint8_t *)malloc(BC_STR_CAP);
-    bc->tok_a = (uint32_t *)malloc(BC_TOK_CAP * sizeof(uint32_t));
-    if (!bc->str_a || !bc->tok_a) {
-        free(bc->str_a); free(bc->tok_a); free(bc);
-        return NULL;
-    }
-    return bc;
-}
-
-static void bc_free(BpeCache *bc) {
-    if (!bc) return;
-    free(bc->str_a);
-    free(bc->tok_a);
-    free(bc);
-}
-
-typedef struct {
-    uint32_t *data;
-    size_t len, cap;
-    int err;
-} TokBuf;
-
-static inline int tb_ensure(TokBuf *tb, size_t extra) {
-    if (tb->len + extra > tb->cap) {
-        size_t nc = tb->cap ? tb->cap * 2 : 65536;
-        while (nc < tb->len + extra) nc *= 2;
-        uint32_t *grown = (uint32_t *)realloc(tb->data, nc * sizeof(uint32_t));
-        if (!grown) { tb->err = 1; return 0; }
-        tb->data = grown;
-        tb->cap = nc;
-    }
-    return 1;
-}
-
-typedef struct {
-    uint32_t rank;
-    int32_t pos;
-    uint32_t a, b;
-} HeapItem;
-
-static inline int heap_less(HeapItem x, HeapItem y) {
-    return (x.rank < y.rank) || (x.rank == y.rank && x.pos < y.pos);
-}
-
-static int heap_push(HeapItem **h, size_t *len, size_t *cap, HeapItem it) {
-    if (*len >= *cap) {
-        size_t nc = (*cap) ? (*cap) * 2 : 1024;
-        HeapItem *grown = (HeapItem *)realloc(*h, nc * sizeof(HeapItem));
-        if (!grown) return 0;
-        *h = grown;
-        *cap = nc;
-    }
-    size_t i = (*len)++;
-    HeapItem *arr = *h;
-    while (i > 0) {
-        size_t p = (i - 1) >> 1;
-        if (!heap_less(it, arr[p])) break;
-        arr[i] = arr[p];
-        i = p;
-    }
-    arr[i] = it;
-    return 1;
-}
-
-static HeapItem heap_pop(HeapItem *arr, size_t *len) {
-    HeapItem top = arr[0];
-    size_t n = --(*len);
-    if (n > 0) {
-        HeapItem x = arr[n];
-        size_t i = 0;
-        for (;;) {
-            size_t l = (i << 1) + 1;
-            if (l >= n) break;
-            size_t r = l + 1;
-            size_t best = (r < n && heap_less(arr[r], arr[l])) ? r : l;
-            if (!heap_less(arr[best], x)) break;
-            arr[i] = arr[best];
-            i = best;
-        }
-        arr[i] = x;
-    }
-    return top;
-}
-
-static void bpe_encode_long_piece(const BpeModel *m, const uint8_t *p, size_t len, TokBuf *out) {
-    uint32_t *ids = (uint32_t *)malloc(len * sizeof(uint32_t));
-    int32_t *prev = (int32_t *)malloc(len * sizeof(int32_t));
-    int32_t *next = (int32_t *)malloc(len * sizeof(int32_t));
-    uint8_t *alive = (uint8_t *)malloc(len);
-    if (!ids || !prev || !next || !alive) {
-        free(ids); free(prev); free(next); free(alive);
-        out->err = 1;
-        return;
-    }
-    for (size_t i = 0; i < len; i++) {
-        ids[i] = m->byte_to_id[p[i]];
-        prev[i] = (int32_t)i - 1;
-        next[i] = (i + 1 < len) ? (int32_t)(i + 1) : -1;
-        alive[i] = 1;
-    }
-    HeapItem *heap = NULL;
-    size_t hlen = 0, hcap = 0;
-    for (size_t i = 0; i + 1 < len; i++) {
-        uint32_t rk, mg;
-        if (merge_lookup(m, ids[i], ids[i + 1], &rk, &mg)) {
-            if (!heap_push(&heap, &hlen, &hcap, (HeapItem){rk, (int32_t)i, ids[i], ids[i + 1]})) {
-                out->err = 1;
-                break;
-            }
-        }
-    }
-    while (!out->err && hlen > 0) {
-        HeapItem it = heap_pop(heap, &hlen);
-        int32_t i = it.pos;
-        if (!alive[i]) continue;
-        int32_t j = next[i];
-        if (j < 0 || !alive[j] || ids[i] != it.a || ids[j] != it.b) continue;
-        uint32_t rk, mg;
-        if (!merge_lookup(m, ids[i], ids[j], &rk, &mg) || rk != it.rank) continue;
-        ids[i] = mg;
-        alive[j] = 0;
-        int32_t nj = next[j];
-        next[i] = nj;
-        if (nj >= 0) prev[nj] = i;
-        int32_t pi = prev[i];
-        if (pi >= 0 && merge_lookup(m, ids[pi], ids[i], &rk, &mg)) {
-            if (!heap_push(&heap, &hlen, &hcap, (HeapItem){rk, pi, ids[pi], ids[i]})) { out->err = 1; break; }
-        }
-        if (nj >= 0 && merge_lookup(m, ids[i], ids[nj], &rk, &mg)) {
-            if (!heap_push(&heap, &hlen, &hcap, (HeapItem){rk, i, ids[i], ids[nj]})) { out->err = 1; break; }
-        }
-    }
-    if (!out->err) {
-        /* Caller pre-reserved >= doc_len slots in out->data (every piece emits <= len tokens). */
-        for (int32_t i = 0; i >= 0; i = next[i]) out->data[out->len++] = ids[i];
-    }
-    free(heap); free(ids); free(prev); free(next); free(alive);
-}
-
-/* Precondition: out->data has >= len free slots (reserved once per doc by encode_doc). */
 static inline void bpe_encode_piece(
     const BpeModel *m, const uint8_t *p, size_t len, const uint8_t *buf_end, BpeCache *bc, TokBuf *out
 ) {
@@ -1428,7 +1223,6 @@ static inline void bpe_encode_piece(
         return;
     }
 
-    /* Cached-rank stack BPE: O(n) merge_lookup calls instead of O(n^2). */
     uint32_t ids[256], prk[256], pmg[256];
     size_t n = len;
     for (size_t i = 0; i < n; i++) ids[i] = m->byte_to_id[p[i]];
@@ -1487,7 +1281,13 @@ static inline void bpe_encode_piece(
     }
 }
 
-static void encode_span_no_added(
+/* noinline prevents GCC -O2 from cloning the hot pretokenizer+BPE loop across all 7 call sites in bpe_encode_doc. */
+#if defined(__GNUC__) || defined(__clang__)
+#define HALO_NOINLINE __attribute__((noinline))
+#else
+#define HALO_NOINLINE
+#endif
+static HALO_NOINLINE void encode_span_no_added(
     const BpeModel *m, const uint8_t *s, size_t len, const uint8_t *buf_end,
     BpeCache *bc, TokBuf *out, size_t stop_at
 ) {
@@ -1507,11 +1307,10 @@ static void encode_span_no_added(
     }
 }
 
-static void encode_doc(
+void bpe_encode_doc(
     const BpeModel *m, const uint8_t *s, size_t len, const uint8_t *buf_end,
     BpeCache *bc, TokBuf *out, size_t stop_at
 ) {
-    /* Every byte-level BPE or non-empty added token emits <= 1 token per input byte, so one reserve covers the doc. */
     if (!tb_ensure(out, len)) return;
     if (m->n_added_triggers == 0) {
         encode_span_no_added(m, s, len, buf_end, bc, out, stop_at);
@@ -1601,8 +1400,241 @@ static void encode_doc(
         encode_span_no_added(m, s + seg_start, len - seg_start, buf_end, bc, out, stop_at);
     }
 }
+"""
 
-/* ==================== 4. Zero-Copy Chunked Tokenize ==================== */
+# -------------------- TU 3: Cold Unicode Fallback + Heap BPE + Chunked Pool (-O1) --------------------
+
+_C_BPE_TOK_COLD_SOURCE = r"""
+#include "bpe_common.h"
+
+static inline uint8_t next_cp_cls(const BpeModel *m, const uint8_t *s, size_t len, size_t pos, size_t *step) {
+    uint8_t c0 = s[pos];
+    if (c0 < 0x80u) { *step = 1; return m->byte_cls[c0]; }
+    return ucp_class_slow(decode_utf8(s + pos, len - pos, step), m->ucp_s1, m->ucp_s2);
+}
+
+static inline int is_L(uint8_t c) { return c == 4 || c == 5 || c == 6; }
+static inline int is_U(uint8_t c) { return c == 4 || c == 6 || c == 7; }
+static inline int is_Low(uint8_t c) { return c == 5 || c == 6 || c == 7; }
+static inline int is_WS(uint8_t c) { return c == 1 || c == 2 || c == 3; }
+static inline int is_P0(uint8_t c) { return c != 1 && !is_L(c) && c != 8; }
+static inline int is_P4(uint8_t c) { return !is_WS(c) && !is_L(c) && c != 8; }
+
+size_t tekken_next_piece_slow(const BpeModel *m, const uint8_t *s, size_t len, size_t pos) {
+    size_t st0 = 0;
+    uint8_t c0 = next_cp_cls(m, s, len, pos, &st0);
+
+    for (int try_p0 = is_P0(c0) ? 1 : 0; try_p0 >= 0; try_p0--) {
+        size_t q = try_p0 ? (pos + st0) : pos;
+        if (q >= len) continue;
+        size_t st = 0;
+        uint8_t c = next_cp_cls(m, s, len, q, &st);
+        if (!is_U(c) && !is_Low(c)) continue;
+        size_t u_end = q, last_u_low = 0;
+        while (u_end < len) {
+            size_t ust = 0;
+            uint8_t uc = next_cp_cls(m, s, len, u_end, &ust);
+            if (!is_U(uc)) break;
+            u_end += ust;
+            if (is_Low(uc)) last_u_low = u_end;
+        }
+        size_t low_end = u_end;
+        while (low_end < len) {
+            size_t lst = 0;
+            uint8_t lc = next_cp_cls(m, s, len, low_end, &lst);
+            if (!is_Low(lc)) break;
+            low_end += lst;
+        }
+        if (low_end > u_end) return low_end;
+        if (last_u_low > 0) return last_u_low;
+    }
+
+    for (int try_p0 = is_P0(c0) ? 1 : 0; try_p0 >= 0; try_p0--) {
+        size_t q = try_p0 ? (pos + st0) : pos;
+        if (q >= len) continue;
+        size_t u_end = q;
+        while (u_end < len) {
+            size_t ust = 0;
+            uint8_t uc = next_cp_cls(m, s, len, u_end, &ust);
+            if (!is_U(uc)) break;
+            u_end += ust;
+        }
+        if (u_end > q) {
+            size_t low_end = u_end;
+            while (low_end < len) {
+                size_t lst = 0;
+                uint8_t lc = next_cp_cls(m, s, len, low_end, &lst);
+                if (!is_Low(lc)) break;
+                low_end += lst;
+            }
+            return low_end;
+        }
+    }
+
+    if (c0 == 8) return pos + st0;
+
+    {
+        size_t q = (c0 == 2) ? (pos + 1) : pos;
+        if (q < len) {
+            size_t st = 0;
+            uint8_t c = next_cp_cls(m, s, len, q, &st);
+            if (is_P4(c)) {
+                size_t e = q + st;
+                while (e < len) {
+                    size_t est = 0;
+                    uint8_t ec = next_cp_cls(m, s, len, e, &est);
+                    if (!is_P4(ec)) break;
+                    e += est;
+                }
+                while (e < len && (s[e] == '\r' || s[e] == '\n' || s[e] == '/')) e++;
+                return e;
+            }
+        }
+    }
+
+    if (is_WS(c0)) {
+        size_t ws_end = pos + st0;
+        size_t last_crlf = (c0 == 1) ? ws_end : 0;
+        size_t prev_ws = pos;
+        while (ws_end < len) {
+            size_t wst = 0;
+            uint8_t wc = next_cp_cls(m, s, len, ws_end, &wst);
+            if (!is_WS(wc)) break;
+            prev_ws = ws_end;
+            ws_end += wst;
+            if (wc == 1) last_crlf = ws_end;
+        }
+        if (last_crlf > 0) return last_crlf;
+        if (ws_end == len) return ws_end;
+        if (prev_ws > pos) return prev_ws;
+        return ws_end;
+    }
+
+    return pos + st0;
+}
+
+BpeCache *bpe_bc_alloc(void) {
+    BpeCache *bc = (BpeCache *)calloc(1, sizeof(BpeCache));
+    if (!bc) return NULL;
+    bc->str_a = (uint8_t *)malloc(BC_STR_CAP);
+    bc->tok_a = (uint32_t *)malloc(BC_TOK_CAP * sizeof(uint32_t));
+    if (!bc->str_a || !bc->tok_a) {
+        free(bc->str_a); free(bc->tok_a); free(bc);
+        return NULL;
+    }
+    return bc;
+}
+
+void bpe_bc_free(BpeCache *bc) {
+    if (!bc) return;
+    free(bc->str_a);
+    free(bc->tok_a);
+    free(bc);
+}
+
+typedef struct {
+    uint32_t rank;
+    int32_t pos;
+    uint32_t a, b;
+} HeapItem;
+
+static inline int heap_less(HeapItem x, HeapItem y) {
+    return (x.rank < y.rank) || (x.rank == y.rank && x.pos < y.pos);
+}
+
+static int heap_push(HeapItem **h, size_t *len, size_t *cap, HeapItem it) {
+    if (*len >= *cap) {
+        size_t nc = (*cap) ? (*cap) * 2 : 1024;
+        HeapItem *grown = (HeapItem *)realloc(*h, nc * sizeof(HeapItem));
+        if (!grown) return 0;
+        *h = grown;
+        *cap = nc;
+    }
+    size_t i = (*len)++;
+    HeapItem *arr = *h;
+    while (i > 0) {
+        size_t p = (i - 1) >> 1;
+        if (!heap_less(it, arr[p])) break;
+        arr[i] = arr[p];
+        i = p;
+    }
+    arr[i] = it;
+    return 1;
+}
+
+static HeapItem heap_pop(HeapItem *arr, size_t *len) {
+    HeapItem top = arr[0];
+    size_t n = --(*len);
+    if (n > 0) {
+        HeapItem x = arr[n];
+        size_t i = 0;
+        for (;;) {
+            size_t l = (i << 1) + 1;
+            if (l >= n) break;
+            size_t r = l + 1;
+            size_t best = (r < n && heap_less(arr[r], arr[l])) ? r : l;
+            if (!heap_less(arr[best], x)) break;
+            arr[i] = arr[best];
+            i = best;
+        }
+        arr[i] = x;
+    }
+    return top;
+}
+
+void bpe_encode_long_piece(const BpeModel *m, const uint8_t *p, size_t len, TokBuf *out) {
+    uint32_t *ids = (uint32_t *)malloc(len * sizeof(uint32_t));
+    int32_t *prev = (int32_t *)malloc(len * sizeof(int32_t));
+    int32_t *next = (int32_t *)malloc(len * sizeof(int32_t));
+    uint8_t *alive = (uint8_t *)malloc(len);
+    if (!ids || !prev || !next || !alive) {
+        free(ids); free(prev); free(next); free(alive);
+        out->err = 1;
+        return;
+    }
+    for (size_t i = 0; i < len; i++) {
+        ids[i] = m->byte_to_id[p[i]];
+        prev[i] = (int32_t)i - 1;
+        next[i] = (i + 1 < len) ? (int32_t)(i + 1) : -1;
+        alive[i] = 1;
+    }
+    HeapItem *heap = NULL;
+    size_t hlen = 0, hcap = 0;
+    for (size_t i = 0; i + 1 < len; i++) {
+        uint32_t rk, mg;
+        if (merge_lookup(m, ids[i], ids[i + 1], &rk, &mg)) {
+            if (!heap_push(&heap, &hlen, &hcap, (HeapItem){rk, (int32_t)i, ids[i], ids[i + 1]})) {
+                out->err = 1;
+                break;
+            }
+        }
+    }
+    while (!out->err && hlen > 0) {
+        HeapItem it = heap_pop(heap, &hlen);
+        int32_t i = it.pos;
+        if (!alive[i]) continue;
+        int32_t j = next[i];
+        if (j < 0 || !alive[j] || ids[i] != it.a || ids[j] != it.b) continue;
+        uint32_t rk, mg;
+        if (!merge_lookup(m, ids[i], ids[j], &rk, &mg) || rk != it.rank) continue;
+        ids[i] = mg;
+        alive[j] = 0;
+        int32_t nj = next[j];
+        next[i] = nj;
+        if (nj >= 0) prev[nj] = i;
+        int32_t pi = prev[i];
+        if (pi >= 0 && merge_lookup(m, ids[pi], ids[i], &rk, &mg)) {
+            if (!heap_push(&heap, &hlen, &hcap, (HeapItem){rk, pi, ids[pi], ids[i]})) { out->err = 1; break; }
+        }
+        if (nj >= 0 && merge_lookup(m, ids[i], ids[nj], &rk, &mg)) {
+            if (!heap_push(&heap, &hlen, &hcap, (HeapItem){rk, i, ids[i], ids[nj]})) { out->err = 1; break; }
+        }
+    }
+    if (!out->err) {
+        for (int32_t i = 0; i >= 0; i = next[i]) out->data[out->len++] = ids[i];
+    }
+    free(heap); free(ids); free(prev); free(next); free(alive);
+}
 
 #define MAX_TASKS 256
 
@@ -1628,7 +1660,7 @@ typedef struct {
 
 static void *tok_chunk_worker(void *arg) {
     TokChunkPool *pool = (TokChunkPool *)arg;
-    BpeCache *bc = bc_alloc();
+    BpeCache *bc = bpe_bc_alloc();
     if (!bc) return NULL;
     for (;;) {
         int ti = __sync_fetch_and_add(&pool->next_task, 1);
@@ -1653,7 +1685,7 @@ static void *tok_chunk_worker(void *arg) {
             size_t before = t->out.len;
             if (b1 > b0 && (!pool->truncate || pool->cap > 0)) {
                 size_t stop_at = pool->truncate ? (before + (size_t)pool->cap) : 0;
-                encode_doc(pool->m, pool->text_data + b0, (size_t)(b1 - b0), pool->buf_end, bc, &t->out, stop_at);
+                bpe_encode_doc(pool->m, pool->text_data + b0, (size_t)(b1 - b0), pool->buf_end, bc, &t->out, stop_at);
                 if (t->out.err) { t->err = 1; break; }
             }
             if (pool->truncate && t->out.len - before > pool->cap) {
@@ -1670,7 +1702,7 @@ static void *tok_chunk_worker(void *arg) {
         }
         t->kept_rows = kept;
     }
-    bc_free(bc);
+    bpe_bc_free(bc);
     return NULL;
 }
 
@@ -1778,8 +1810,12 @@ void *bpe_encode_chunked_mt(
     }
     return (void *)res;
 }
+"""
 
-/* ==================== 5. Fused Early-Stop Encode + Exact TRL FIFO BFD Pack ==================== */
+# -------------------- TU 4: Fused Early-Stop Encode + Exact TRL FIFO BFD Pack (-O1) --------------------
+
+_C_BPE_BFD_SOURCE = r"""
+#include "bpe_common.h"
 
 typedef struct {
     int32_t len;
@@ -1824,7 +1860,7 @@ static void *fused_bfd_worker(void *arg) {
     int32_t seq_len = pool->seq_length;
     int32_t B = pool->batch_rows;
 
-    BpeCache *bc = bc_alloc();
+    BpeCache *bc = bpe_bc_alloc();
     size_t lcap = (size_t)B * (size_t)(seq_len < 2048 ? seq_len : 2048) + 4096;
     if (lcap > 4 * 1024 * 1024) lcap = 4 * 1024 * 1024;
     TokBuf lbuf = {(uint32_t *)malloc(lcap * sizeof(uint32_t)), 0, lcap, 0};
@@ -1867,8 +1903,8 @@ static void *fused_bfd_worker(void *arg) {
             int64_t b1 = pool->is_large ? pool->o64[r + 1] : (int64_t)pool->o32[r + 1];
             size_t before = lbuf.len;
             if (b1 > b0) {
-                encode_doc(pool->m, pool->text_data + b0, (size_t)(b1 - b0), pool->buf_end,
-                           bc, &lbuf, before + (size_t)seq_len);
+                bpe_encode_doc(pool->m, pool->text_data + b0, (size_t)(b1 - b0), pool->buf_end,
+                               bc, &lbuf, before + (size_t)seq_len);
                 if (lbuf.err) { bo->err = 1; break; }
             }
             size_t raw = lbuf.len - before;
@@ -1984,7 +2020,7 @@ static void *fused_bfd_worker(void *arg) {
     free(lbuf.data); free(doc_offs);
     free(tree); free(space_head); free(space_tail); free(bin_space_next);
     free(sorted); free(bin_head); free(bin_tail); free(doc_next); free(bin_used);
-    bc_free(bc);
+    bpe_bc_free(bc);
     return NULL;
 }
 
@@ -2087,11 +2123,17 @@ void *bpe_encode_and_pack_bfd_mt(
 
 _compiler_checked = False
 _compiler_path: str | None = None
-_lib_lock = threading.Lock()
-_lib_build_thread: threading.Thread | None = None
-_lib_ready = False
-_lib_instance: ctypes.CDLL | None = None
-_lib_tmpdir: str | None = None
+
+_pq_lock = threading.Lock()
+_pq_build_thread: threading.Thread | None = None
+_pq_ready = False
+_pq_instance: ctypes.CDLL | None = None
+
+_bpe_lock = threading.Lock()
+_bpe_build_thread: threading.Thread | None = None
+_bpe_ready = False
+_bpe_instance: ctypes.CDLL | None = None
+
 _ucp16_tables: tuple[bytes, bytes] | None = None
 
 
@@ -2116,7 +2158,7 @@ def is_compiler_available() -> bool:
     return _find_compiler() is not None
 
 
-def _configure_lib_signatures(lib: ctypes.CDLL) -> None:
+def _configure_pq_lib_signatures(lib: ctypes.CDLL) -> None:
     lib.unpack_plain_pages_mt.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -2133,6 +2175,8 @@ def _configure_lib_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.unpack_plain_pages_mt.restype = ctypes.c_int64
 
+
+def _configure_bpe_lib_signatures(lib: ctypes.CDLL) -> None:
     lib.bpe_load_json.argtypes = [
         ctypes.c_char_p,
         ctypes.c_size_t,
@@ -2211,63 +2255,156 @@ def _configure_lib_signatures(lib: ctypes.CDLL) -> None:
     lib.bpe_encode_and_pack_bfd_mt.restype = ctypes.c_void_p
 
 
-def _build_native_lib_worker() -> None:
-    global _lib_ready, _lib_instance, _lib_tmpdir
+def _build_pq_unpack_worker() -> None:
+    global _pq_ready, _pq_instance
     compiler = _find_compiler()
     if compiler is None:
-        with _lib_lock:
-            _lib_ready = True
+        with _pq_lock:
+            _pq_ready = True
         return
     tmpdir: str | None = None
     try:
-        tmpdir = tempfile.mkdtemp(prefix="halo_native_text_")
+        tmpdir = tempfile.mkdtemp(prefix="halo_native_pq_")
         atexit.register(shutil.rmtree, tmpdir, True)
-        src_path = os.path.join(tmpdir, "engine.c")
-        so_path = os.path.join(tmpdir, "engine.so")
+        src_path = os.path.join(tmpdir, "pq_unpack.c")
+        so_path = os.path.join(tmpdir, "pq_unpack.so")
         with open(src_path, "w", encoding="utf-8") as fh:
-            fh.write(_C_ENGINE_SOURCE)
+            fh.write(_C_PQ_UNPACK_SOURCE)
         subprocess.run(
-            [compiler, "-std=c99", "-O2", "-shared", "-fPIC", "-pthread", src_path, "-o", so_path],
+            [compiler, "-std=c99", "-O1", "-pipe", "-shared", "-fPIC", "-pthread", src_path, "-o", so_path],
             check=True,
             capture_output=True,
             timeout=30,
         )
         lib = ctypes.CDLL(so_path)
-        _configure_lib_signatures(lib)
-        with _lib_lock:
-            _lib_tmpdir = tmpdir
-            _lib_instance = lib
-            _lib_ready = True
+        _configure_pq_lib_signatures(lib)
+        with _pq_lock:
+            _pq_instance = lib
+            _pq_ready = True
     except Exception:
         if tmpdir is not None:
             shutil.rmtree(tmpdir, ignore_errors=True)
-        with _lib_lock:
-            _lib_instance = None
-            _lib_ready = True
+        with _pq_lock:
+            _pq_instance = None
+            _pq_ready = True
 
 
-def ensure_native_lib_async() -> None:
-    """Start process-local C99 compilation on a background thread (idempotent, non-blocking)."""
-    global _lib_build_thread
-    if _lib_ready or not is_compiler_available():
+def _build_bpe_worker() -> None:
+    global _bpe_ready, _bpe_instance
+    compiler = _find_compiler()
+    if compiler is None:
+        with _bpe_lock:
+            _bpe_ready = True
         return
-    with _lib_lock:
-        if _lib_ready or _lib_build_thread is not None:
+    tmpdir: str | None = None
+    try:
+        tmpdir = tempfile.mkdtemp(prefix="halo_native_bpe_")
+        atexit.register(shutil.rmtree, tmpdir, True)
+        with open(os.path.join(tmpdir, "bpe_common.h"), "w", encoding="utf-8") as fh:
+            fh.write(_C_BPE_COMMON_H)
+        units = (
+            ("bpe_load", _C_BPE_LOAD_SOURCE, "-O1"),
+            ("bpe_tok_hot", _C_BPE_TOK_HOT_SOURCE, "-O2"),
+            ("bpe_tok_cold", _C_BPE_TOK_COLD_SOURCE, "-O1"),
+            ("bpe_bfd", _C_BPE_BFD_SOURCE, "-O1"),
+        )
+        compile_cmds: list[list[str]] = []
+        obj_paths: list[str] = []
+        for stem, source, opt_flag in units:
+            src_path = os.path.join(tmpdir, f"{stem}.c")
+            obj_path = os.path.join(tmpdir, f"{stem}.o")
+            with open(src_path, "w", encoding="utf-8") as fh:
+                fh.write(source)
+            compile_cmds.append(
+                [compiler, "-std=c99", opt_flag, "-pipe", "-c", "-fPIC", "-pthread", src_path, "-o", obj_path]
+            )
+            obj_paths.append(obj_path)
+
+        # Compile all 4 tiny translation units in parallel across CPU cores so wall time tracks the single hottest TU.
+        with ThreadPoolExecutor(max_workers=len(compile_cmds)) as pool:
+            futures = [
+                pool.submit(subprocess.run, cmd, check=True, capture_output=True, timeout=30) for cmd in compile_cmds
+            ]
+            for fut in futures:
+                fut.result()
+
+        so_path = os.path.join(tmpdir, "bpe_engine.so")
+        subprocess.run(
+            [compiler, "-shared", "-pthread", *obj_paths, "-o", so_path],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+        lib = ctypes.CDLL(so_path)
+        _configure_bpe_lib_signatures(lib)
+        with _bpe_lock:
+            _bpe_instance = lib
+            _bpe_ready = True
+    except Exception:
+        if tmpdir is not None:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        with _bpe_lock:
+            _bpe_instance = None
+            _bpe_ready = True
+
+
+def ensure_pq_unpack_lib_async() -> None:
+    """Start process-local compilation of the lightweight Parquet unpacker shared library (non-blocking)."""
+    global _pq_build_thread
+    if _pq_ready or not is_compiler_available():
+        return
+    with _pq_lock:
+        if _pq_ready or _pq_build_thread is not None:
             return
-        thread = threading.Thread(target=_build_native_lib_worker, name="halo-native-text-build", daemon=True)
-        _lib_build_thread = thread
+        thread = threading.Thread(target=_build_pq_unpack_worker, name="halo-native-pq-build", daemon=True)
+        _pq_build_thread = thread
         thread.start()
 
 
-def get_native_lib() -> ctypes.CDLL | None:
-    """Return the compiled process-local C99 library handle, waiting for any in-flight build; ``None`` on failure."""
-    if not _lib_ready:
-        ensure_native_lib_async()
-        with _lib_lock:
-            thread = _lib_build_thread
+def get_pq_unpack_lib() -> ctypes.CDLL | None:
+    """Return the compiled Parquet unpacker library handle, waiting only for its tiny build; ``None`` on failure."""
+    if not _pq_ready:
+        ensure_pq_unpack_lib_async()
+        with _pq_lock:
+            thread = _pq_build_thread
         if thread is not None:
             thread.join()
-    return _lib_instance
+    return _pq_instance
+
+
+def ensure_bpe_lib_async() -> None:
+    """Start parallel 4-TU process-local compilation of the BPE + BFD shared library (non-blocking)."""
+    global _bpe_build_thread
+    if _bpe_ready or not is_compiler_available():
+        return
+    with _bpe_lock:
+        if _bpe_ready or _bpe_build_thread is not None:
+            return
+        thread = threading.Thread(target=_build_bpe_worker, name="halo-native-bpe-build", daemon=True)
+        _bpe_build_thread = thread
+        thread.start()
+
+
+def get_bpe_lib() -> ctypes.CDLL | None:
+    """Return the compiled BPE + BFD library handle, waiting for any in-flight build; ``None`` on failure."""
+    if not _bpe_ready:
+        ensure_bpe_lib_async()
+        with _bpe_lock:
+            thread = _bpe_build_thread
+        if thread is not None:
+            thread.join()
+    return _bpe_instance
+
+
+def ensure_native_lib_async() -> None:
+    """Start both Parquet unpacker and parallel BPE + BFD builds concurrently (non-blocking)."""
+    ensure_pq_unpack_lib_async()
+    ensure_bpe_lib_async()
+
+
+def get_native_lib() -> ctypes.CDLL | None:
+    """Return the compiled BPE + BFD library handle (backwards-compatible alias for :func:`get_bpe_lib`)."""
+    return get_bpe_lib()
 
 
 def unpack_parquet_plain_pages_native(
@@ -2283,7 +2420,7 @@ def unpack_parquet_plain_pages_native(
     num_threads: int,
 ) -> int | None:
     """Unpack decompressed Parquet PLAIN string pages in parallel C99 threads; returns total written bytes or ``None``."""
-    lib = get_native_lib()
+    lib = get_pq_unpack_lib()
     if lib is None:
         return None
     n_pages = len(raw_plain)
@@ -2538,9 +2675,9 @@ def try_load_native_bpe(
     num_proc: int,
 ) -> NativeBpeModel | None:
     """Strictly validate and parallel-load ``tok_json_path`` into the native C99 BPE engine; ``None`` on any mismatch."""
-    lib = get_native_lib()
-    if lib is None or not isinstance(tok_json_path, str) or not os.path.isfile(tok_json_path):
+    if not is_compiler_available() or not isinstance(tok_json_path, str) or not os.path.isfile(tok_json_path):
         return None
+    ensure_bpe_lib_async()
     try:
         with open(tok_json_path, "rb") as fh:
             tok_raw = fh.read()
@@ -2567,6 +2704,12 @@ def try_load_native_bpe(
     a_lens = (ctypes.c_int32 * n_added)(*(len(b) for b in added_bytes)) if n_added else None
     a_ids = (ctypes.c_int32 * n_added)(*(tid for _, tid in added_items)) if n_added else None
     ucp_s1, ucp_s2 = _get_ucp16_tables()
+    backend_hash = _hash_bytes_16(tok_raw)
+
+    # Wait for the parallel 4-TU BPE shared library only after Python file read, validation, and hashing finish.
+    lib = get_bpe_lib()
+    if lib is None:
+        return None
 
     handle = lib.bpe_load_json(
         ctypes.c_char_p(tok_raw),
@@ -2610,7 +2753,7 @@ def try_load_native_bpe(
         handle,
         vocab_size=vocab_size,
         eos_id=eos_id,
-        backend_hash=_hash_bytes_16(tok_raw),
+        backend_hash=backend_hash,
     )
 
 
