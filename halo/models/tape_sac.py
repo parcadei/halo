@@ -254,6 +254,40 @@ class _OffloadToken:
         self.entry = entry
 
 
+def _safe_storage_data_ptr(t: Any) -> int | None:
+    """Return the local untyped storage pointer for ``t``, or ``None`` for invalid/meta/empty storage.
+
+    FSDP2 wraps parameters as ``DTensor`` subclasses whose outer Python storage raises
+    ``RuntimeError: Attempted to access the data pointer on an invalid python storage.`` on direct
+    ``.untyped_storage().data_ptr()`` access; unwrap ``_local_tensor`` / ``to_local()`` first and catch
+    ``RuntimeError`` for freed or meta storages.
+    """
+    if not isinstance(t, torch.Tensor):
+        return None
+    for _ in range(4):
+        local = getattr(t, "_local_tensor", None)
+        if isinstance(local, torch.Tensor) and local is not t:
+            t = local
+            continue
+        to_local = getattr(t, "to_local", None)
+        if callable(to_local):
+            try:
+                unwrapped = to_local()
+            except Exception:
+                return None
+            if isinstance(unwrapped, torch.Tensor) and unwrapped is not t:
+                t = unwrapped
+                continue
+        break
+    if not isinstance(t, torch.Tensor) or t.layout is not torch.strided or t.device.type == "meta" or t.numel() <= 0:
+        return None
+    try:
+        ptr = int(t.untyped_storage().data_ptr())
+    except RuntimeError:
+        return None
+    return ptr if ptr != 0 else None
+
+
 class ActivationOffloadEngine:
     """Double-buffered async PCIe Gen5 pinned-host activation offloader with 1-layer backward lookahead prefetch.
 
@@ -303,21 +337,32 @@ class ActivationOffloadEngine:
 
     def begin_step(self, model: nn.Module) -> None:
         """Recycle completed host slabs from the prior step and snapshot parameter storage pointers."""
+        # Wait for any leftover in-flight D2H/H2D transfers (e.g. if a prior forward aborted before backward)
+        # before recycling pinned host slabs into ``_pinned_free``.
+        while self._inflight_d2h_events:
+            evt = self._inflight_d2h_events.popleft()
+            if evt is not None:
+                evt.synchronize()
         for entries in self._layer_entries.values():
             for entry in entries:
+                if entry.h2d_evt is not None and entry.gpu_tensor is not None:
+                    entry.h2d_evt.synchronize()
                 entry.gpu_tensor = None
+                entry.h2d_evt = None
+                entry.d2h_evt = None
                 self._pinned_free.setdefault(entry.slab_bytes, []).append(entry.host_slab)
         self._layer_entries.clear()
         self._prefetched_layers.clear()
-        self._inflight_d2h_events.clear()
         self._step_bytes_in_flight = 0
         ptrs: set[int] = set()
         for p in model.parameters():
-            if p.numel() > 0:
-                ptrs.add(p.untyped_storage().data_ptr())
+            ptr = _safe_storage_data_ptr(p)
+            if ptr is not None:
+                ptrs.add(ptr)
         for b in model.buffers():
-            if b.numel() > 0:
-                ptrs.add(b.untyped_storage().data_ptr())
+            ptr = _safe_storage_data_ptr(b)
+            if ptr is not None:
+                ptrs.add(ptr)
         self._param_storage_ptrs = ptrs
 
     @staticmethod
@@ -398,7 +443,7 @@ class ActivationOffloadEngine:
                 self._d2h_backpressure_syncs += 1
 
     @contextlib.contextmanager
-    def layer_context(self, layer_idx: int):
+    def layer_context(self, layer_idx: int, layer: nn.Module | None = None):
         """Scope ``saved_tensors_hooks`` around a ``TIER_OFFLOAD`` layer's forward pass."""
         if self.host_budget_bytes <= 0:
             yield
@@ -406,19 +451,40 @@ class ActivationOffloadEngine:
 
         self._enforce_d2h_backpressure()
         layer_cuda_queued = [False]
+        # Under FSDP2, ``layer`` parameters are unsharded into fresh temporary buffers right before ``layer.forward``;
+        # snapshot those live per-layer storage pointers too so unsharded weight views are never offloaded.
+        layer_param_ptrs: set[int] = set()
+        if layer is not None:
+            for p in layer.parameters():
+                ptr = _safe_storage_data_ptr(p)
+                if ptr is not None:
+                    layer_param_ptrs.add(ptr)
+            for b in layer.buffers():
+                ptr = _safe_storage_data_ptr(b)
+                if ptr is not None:
+                    layer_param_ptrs.add(ptr)
 
         def _pack(tensor: torch.Tensor):
             if (
-                not isinstance(tensor, torch.Tensor)
-                or isinstance(tensor, nn.Parameter)
+                type(tensor) is not torch.Tensor
+                or hasattr(tensor, "_local_tensor")
+                or hasattr(tensor, "to_local")
+                or tensor.layout is not torch.strided
+                or tensor.is_nested
+                or tensor.is_quantized
+                or tensor.is_conj()
+                or tensor.is_neg()
                 or not tensor.is_contiguous()
                 or tensor.device != self.device
             ):
                 return tensor
+            if tensor.is_cuda and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+                return tensor
             nbytes = tensor.numel() * tensor.element_size()
             if nbytes < self.min_tensor_bytes or self._step_bytes_in_flight + nbytes > self.host_budget_bytes:
                 return tensor
-            if tensor.untyped_storage().data_ptr() in self._param_storage_ptrs:
+            storage_ptr = _safe_storage_data_ptr(tensor)
+            if storage_ptr is None or storage_ptr in self._param_storage_ptrs or storage_ptr in layer_param_ptrs:
                 return tensor
             acquired = self._acquire_host_buf(tuple(tensor.shape), tensor.dtype, nbytes)
             if acquired is None:
@@ -471,6 +537,7 @@ class ActivationOffloadEngine:
                 gpu_t.record_stream(cur_stream)
             # Release engine's GPU reference immediately so autograd frees HBM as soon as this node finishes.
             entry.gpu_tensor = None
+            entry.h2d_evt = None
             entry.prefetched = False
             return gpu_t
 
@@ -1360,7 +1427,7 @@ def tape_sac_layer_context(layer: nn.Module):
         yield
         return
     layer_idx = int(getattr(layer, _LAYER_IDX_ATTR, 0))
-    with engine.layer_context(layer_idx):
+    with engine.layer_context(layer_idx, layer=layer):
         yield
 
 

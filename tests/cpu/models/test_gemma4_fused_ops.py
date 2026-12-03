@@ -4074,5 +4074,136 @@ def test_gemma4_cuda_graph_max_tokens_and_causal_wide_single_tile_bshd_bwd(monke
     assert cwa_mod._BWD_BLOCK_K == 1024
 
 
+def test_gemma4_tape_sac_offload_engine_fsdp2_dtensor_and_invalid_storage_safe():
+    """ActivationOffloadEngine safely handles FSDP2 DTensor wrapper subclasses whose outer C++ Python storage
+    raises RuntimeError on untyped_storage().data_ptr(), skips both sharded and live unsharded layer param
+    views, and still offloads/reloads real plain activations bit-exact."""
+
+    class _InvalidStorageTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, shape: tuple[int, ...], *, dtype: torch.dtype = torch.float32):
+            return torch.Tensor._make_wrapper_subclass(cls, shape, dtype=dtype, device=torch.device("cpu"))
+
+        @classmethod
+        def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten.detach.default:
+                return cls(tuple(args[0].shape), dtype=args[0].dtype)
+            return NotImplemented
+
+    class _FakeDTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, local: torch.Tensor):
+            obj = torch.Tensor._make_wrapper_subclass(
+                cls, local.shape, dtype=local.dtype, device=local.device, requires_grad=local.requires_grad
+            )
+            obj._local_tensor = local
+            return obj
+
+        @classmethod
+        def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten.detach.default:
+                return cls(args[0]._local_tensor.detach())
+            return NotImplemented
+
+    class _FakeToLocalTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, local: torch.Tensor):
+            obj = torch.Tensor._make_wrapper_subclass(
+                cls, local.shape, dtype=local.dtype, device=local.device, requires_grad=local.requires_grad
+            )
+            obj._inner = local
+            return obj
+
+        def to_local(self) -> torch.Tensor:
+            return self._inner
+
+        @classmethod
+        def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten.detach.default:
+                return cls(args[0]._inner.detach())
+            return NotImplemented
+
+    # 1. Confirm authentic C++ PyTorch wrapper-subclass RuntimeError, then verify _safe_storage_data_ptr.
+    plain = torch.randn(32, 32)
+    invalid_t = _InvalidStorageTensor((32, 32))
+    local_shard = torch.randn(32, 32)
+    fake_dt = _FakeDTensor(local_shard)
+    fake_to_local = _FakeToLocalTensor(local_shard)
+
+    with pytest.raises(RuntimeError, match="invalid python storage"):
+        fake_dt.untyped_storage().data_ptr()
+    with pytest.raises(RuntimeError, match="invalid python storage"):
+        invalid_t.untyped_storage().data_ptr()
+
+    assert tape_sac_mod._safe_storage_data_ptr(plain) == plain.untyped_storage().data_ptr()
+    assert tape_sac_mod._safe_storage_data_ptr(fake_dt) == local_shard.untyped_storage().data_ptr()
+    assert tape_sac_mod._safe_storage_data_ptr(fake_to_local) == local_shard.untyped_storage().data_ptr()
+    assert tape_sac_mod._safe_storage_data_ptr(invalid_t) is None
+    assert tape_sac_mod._safe_storage_data_ptr(torch.empty(0)) is None
+    assert tape_sac_mod._safe_storage_data_ptr(torch.empty(4, device="meta")) is None
+    assert tape_sac_mod._safe_storage_data_ptr(None) is None
+
+    # 2. Build a model with FSDP2-like DTensor/invalid-storage params & buffers, plus a post-begin_step
+    #    unsharded layer parameter (simulating FSDP2 pre-forward all-gather).
+    class _FakeFSDPLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.sharded_w = nn.Parameter(_FakeDTensor(local_shard), requires_grad=True)
+            self.invalid_w = nn.Parameter(_InvalidStorageTensor((16, 16)), requires_grad=True)
+            self.register_buffer("invalid_buf", _InvalidStorageTensor((16, 16)))
+            self.unsharded_w: nn.Parameter | None = None
+
+    layer = _FakeFSDPLayer()
+    model = nn.Module()
+    model.layer = layer
+
+    mib = 1024**2
+    engine = tape_sac_mod.ActivationOffloadEngine(torch.device("cpu"), host_budget_bytes=8 * mib, min_tensor_bytes=128)
+    # Must NOT raise RuntimeError on DTensor / invalid-storage params or buffers!
+    engine.begin_step(model)
+    assert local_shard.untyped_storage().data_ptr() in engine._param_storage_ptrs
+
+    # Simulate FSDP2 pre-forward unshard creating a fresh parameter buffer AFTER begin_step.
+    live_unsharded = torch.randn(32, 32)
+    layer.unsharded_w = nn.Parameter(live_unsharded, requires_grad=False)
+
+    class _MixedSaveFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x_act, sharded_local_view, live_unsharded_view, invalid_sub, fake_dt_sub):
+            ctx.save_for_backward(x_act, sharded_local_view, live_unsharded_view, invalid_sub, fake_dt_sub)
+            return x_act * 2.0 + sharded_local_view.sum() * 0.0 + live_unsharded_view.sum() * 0.0
+
+        @staticmethod
+        def backward(ctx, grad_out):
+            x_act, sharded_local_view, live_unsharded_view, _invalid_sub, _fake_dt_sub = ctx.saved_tensors
+            # Return gradients that depend on the exact unpacked x_act and parameter views.
+            return grad_out * (x_act + sharded_local_view + live_unsharded_view), None, None, None, None
+
+    x_off = torch.randn(32, 32, requires_grad=True)
+    x_ref = x_off.detach().clone().requires_grad_(True)
+    sharded_view = local_shard.view(32, 32)
+    live_view = live_unsharded.view(32, 32)
+
+    with engine.layer_context(0, layer=layer):
+        y_off = _MixedSaveFn.apply(x_off, sharded_view, live_view, invalid_t, fake_dt)
+
+    # ONLY x_off (1 plain non-param activation) must have been offloaded; sharded_view, live_view,
+    # invalid_t, and fake_dt must all have been skipped cleanly without crashing!
+    assert len(engine._layer_entries.get(0, [])) == 1
+    assert engine._layer_entries[0][0].nbytes == x_off.numel() * x_off.element_size()
+
+    y_off.sum().backward()
+    y_ref = _MixedSaveFn.apply(x_ref, sharded_view, live_view, invalid_t, fake_dt)
+    y_ref.sum().backward()
+
+    torch.testing.assert_close(y_off, y_ref, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(x_off.grad, x_ref.grad, atol=0.0, rtol=0.0)
+
+    # Second begin_step recycles the host slab cleanly and remains DTensor/invalid-storage safe.
+    engine.begin_step(model)
+    assert engine._layer_entries == {}
+    assert sum(len(v) for v in engine._pinned_free.values()) == 1
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
