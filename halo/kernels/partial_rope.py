@@ -85,6 +85,8 @@ def _partial_rope_qk_kernel(
     ss_s,
     HALF_ROT: tl.constexpr,
     PASS_DIM: tl.constexpr,
+    QK_SCALE: tl.constexpr,
+    CS_SCALE: tl.constexpr,
     BLOCK_HALF: tl.constexpr,
     BLOCK_PASS: tl.constexpr,
     IS_BWD: tl.constexpr,
@@ -98,16 +100,16 @@ def _partial_rope_qk_kernel(
     rot_mask = rot_off < HALF_ROT
     rot_off64 = rot_off.to(tl.int64)
 
-    c_base = b * sc_b + s * sc_s
-    s_base = b * ss_b + s * ss_s
+    c_base = (b * sc_b + s * sc_s) * CS_SCALE
+    s_base = (b * ss_b + s * ss_s) * CS_SCALE
     c1 = tl.load(cos_ptr + c_base + rot_off64, mask=rot_mask, other=1.0).to(tl.float32)
     c2 = tl.load(cos_ptr + c_base + HALF_ROT + rot_off64, mask=rot_mask, other=1.0).to(tl.float32)
     s1 = tl.load(sin_ptr + s_base + rot_off64, mask=rot_mask, other=0.0).to(tl.float32)
     s2 = tl.load(sin_ptr + s_base + HALF_ROT + rot_off64, mask=rot_mask, other=0.0).to(tl.float32)
 
     if pid_h < H_q:
-        in_base = b * sq_b + s * sq_s + pid_h * sq_h
-        out_base = b * soq_b + s * soq_s + pid_h * soq_h
+        in_base = (b * sq_b + s * sq_s + pid_h * sq_h) * QK_SCALE
+        out_base = (b * soq_b + s * soq_s + pid_h * soq_h) * QK_SCALE
         x1 = tl.load(q_ptr + in_base + rot_off64, mask=rot_mask, other=0.0).to(tl.float32)
         x2 = tl.load(q_ptr + in_base + HALF_ROT + rot_off64, mask=rot_mask, other=0.0).to(tl.float32)
         if IS_BWD:
@@ -128,8 +130,8 @@ def _partial_rope_qk_kernel(
                 tl.store(oq_ptr + out_base + p_off64, val, mask=p_mask)
     else:
         h = pid_h - H_q
-        in_base = b * sk_b + s * sk_s + h * sk_h
-        out_base = b * sok_b + s * sok_s + h * sok_h
+        in_base = (b * sk_b + s * sk_s + h * sk_h) * QK_SCALE
+        out_base = (b * sok_b + s * sok_s + h * sok_h) * QK_SCALE
         x1 = tl.load(k_ptr + in_base + rot_off64, mask=rot_mask, other=0.0).to(tl.float32)
         x2 = tl.load(k_ptr + in_base + HALF_ROT + rot_off64, mask=rot_mask, other=0.0).to(tl.float32)
         if IS_BWD:
@@ -211,6 +213,12 @@ def _launch_partial_rope(
     sok_b, sok_s, sok_h = _bsh_strides(ok, unsqueeze_dim)
     sc_b = cos.stride(0) if cos.shape[0] > 1 else 0
     ss_b = sin.stride(0) if sin.shape[0] > 1 else 0
+    sc_s = cos.stride(1)
+    ss_s = sin.stride(1)
+    qk_strides = (sq_b, sq_s, sq_h, sk_b, sk_s, sk_h, soq_b, soq_s, soq_h, sok_b, sok_s, sok_h)
+    cs_strides = (sc_b, sc_s, ss_b, ss_s)
+    qk_scale = 8 if all(st % 8 == 0 for st in qk_strides) else 1
+    cs_scale = 8 if all(st % 8 == 0 for st in cs_strides) else 1
     _partial_rope_qk_kernel[(batch * seq_len, h_q + h_k)](
         q,
         k,
@@ -220,24 +228,26 @@ def _launch_partial_rope(
         ok,
         seq_len,
         h_q,
-        sq_b,
-        sq_s,
-        sq_h,
-        sk_b,
-        sk_s,
-        sk_h,
-        soq_b,
-        soq_s,
-        soq_h,
-        sok_b,
-        sok_s,
-        sok_h,
-        sc_b,
-        cos.stride(1),
-        ss_b,
-        sin.stride(1),
+        sq_b // qk_scale,
+        sq_s // qk_scale,
+        sq_h // qk_scale,
+        sk_b // qk_scale,
+        sk_s // qk_scale,
+        sk_h // qk_scale,
+        soq_b // qk_scale,
+        soq_s // qk_scale,
+        soq_h // qk_scale,
+        sok_b // qk_scale,
+        sok_s // qk_scale,
+        sok_h // qk_scale,
+        sc_b // cs_scale,
+        sc_s // cs_scale,
+        ss_b // cs_scale,
+        ss_s // cs_scale,
         HALF_ROT=half_rot,
         PASS_DIM=pass_dim,
+        QK_SCALE=qk_scale,
+        CS_SCALE=cs_scale,
         BLOCK_HALF=block_half,
         BLOCK_PASS=block_pass,
         IS_BWD=is_bwd,
@@ -314,15 +324,16 @@ def _gated_attn_output_fwd_kernel(
     so_s,
     so_h,
     D: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
     pid_bs = tl.program_id(0).to(tl.int64)
     pid_h = tl.program_id(1).to(tl.int64)
     b = pid_bs // S
     s = pid_bs % S
-    a_base = b * sa_b + s * sa_s + pid_h * sa_h
-    g_base = b * sg_b + s * sg_s + pid_h * sg_h
-    o_base = b * so_b + s * so_s + pid_h * so_h
+    a_base = (b * sa_b + s * sa_s + pid_h * sa_h) * STRIDE_SCALE
+    g_base = (b * sg_b + s * sg_s + pid_h * sg_h) * STRIDE_SCALE
+    o_base = (b * so_b + s * so_s + pid_h * so_h) * STRIDE_SCALE
     for start in range(0, D, BLOCK_D):
         offs = start + tl.arange(0, BLOCK_D)
         mask = offs < D
@@ -376,6 +387,7 @@ def _gated_attn_output_bwd_kernel(
     sdg_s,
     sdg_h,
     D: tl.constexpr,
+    STRIDE_SCALE: tl.constexpr,
     BLOCK_D: tl.constexpr,
     COMPUTE_DA: tl.constexpr,
     COMPUTE_DG: tl.constexpr,
@@ -384,11 +396,11 @@ def _gated_attn_output_bwd_kernel(
     pid_h = tl.program_id(1).to(tl.int64)
     b = pid_bs // S
     s = pid_bs % S
-    a_base = b * sa_b + s * sa_s + pid_h * sa_h
-    g_base = b * sg_b + s * sg_s + pid_h * sg_h
-    dy_base = b * sdy_b + s * sdy_s + pid_h * sdy_h
-    da_base = b * sda_b + s * sda_s + pid_h * sda_h
-    dg_base = b * sdg_b + s * sdg_s + pid_h * sdg_h
+    a_base = (b * sa_b + s * sa_s + pid_h * sa_h) * STRIDE_SCALE
+    g_base = (b * sg_b + s * sg_s + pid_h * sg_h) * STRIDE_SCALE
+    dy_base = (b * sdy_b + s * sdy_s + pid_h * sdy_h) * STRIDE_SCALE
+    da_base = (b * sda_b + s * sda_s + pid_h * sda_h) * STRIDE_SCALE
+    dg_base = (b * sdg_b + s * sdg_s + pid_h * sdg_h) * STRIDE_SCALE
     for start in range(0, D, BLOCK_D):
         offs = start + tl.arange(0, BLOCK_D)
         mask = offs < D
@@ -430,11 +442,7 @@ class _GatedAttnOutputFunction(torch.autograd.Function):
         out_4d = torch.empty((batch, seq_len, heads, head_dim), device=attn_output.device, dtype=attn_output.dtype)
         if batch > 0 and seq_len > 0 and heads > 0:
             block_d = min(max(triton.next_power_of_2(head_dim), 32), 256)
-            _gated_attn_output_fwd_kernel[(batch * seq_len, heads)](
-                attn_output,
-                gate,
-                out_4d,
-                seq_len,
+            all_strides = (
                 attn_output.stride(0),
                 attn_output.stride(1),
                 attn_output.stride(2),
@@ -444,7 +452,16 @@ class _GatedAttnOutputFunction(torch.autograd.Function):
                 out_4d.stride(0),
                 out_4d.stride(1),
                 out_4d.stride(2),
+            )
+            stride_scale = 8 if all(st % 8 == 0 for st in all_strides) else 1
+            _gated_attn_output_fwd_kernel[(batch * seq_len, heads)](
+                attn_output,
+                gate,
+                out_4d,
+                seq_len,
+                *(st // stride_scale for st in all_strides),
                 D=head_dim,
+                STRIDE_SCALE=stride_scale,
                 BLOCK_D=block_d,
                 num_warps=4,
             )
@@ -469,13 +486,7 @@ class _GatedAttnOutputFunction(torch.autograd.Function):
         )
         dg = torch.empty((batch, seq_len, heads, head_dim), device=gate.device, dtype=gate.dtype) if need_dg else gate
         block_d = min(max(triton.next_power_of_2(head_dim), 32), 256)
-        _gated_attn_output_bwd_kernel[(batch * seq_len, heads)](
-            attn_output,
-            gate,
-            dy_4d,
-            da,
-            dg,
-            seq_len,
+        all_strides = (
             attn_output.stride(0),
             attn_output.stride(1),
             attn_output.stride(2),
@@ -491,7 +502,18 @@ class _GatedAttnOutputFunction(torch.autograd.Function):
             dg.stride(0),
             dg.stride(1),
             dg.stride(2),
+        )
+        stride_scale = 8 if all(st % 8 == 0 for st in all_strides) else 1
+        _gated_attn_output_bwd_kernel[(batch * seq_len, heads)](
+            attn_output,
+            gate,
+            dy_4d,
+            da,
+            dg,
+            seq_len,
+            *(st // stride_scale for st in all_strides),
             D=head_dim,
+            STRIDE_SCALE=stride_scale,
             BLOCK_D=block_d,
             COMPUTE_DA=need_da,
             COMPUTE_DG=need_dg,

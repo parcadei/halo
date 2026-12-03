@@ -1,10 +1,10 @@
 """Runtime optimizations for Qwen3.5 (dense and MoE) and Qwen3: compacted fused linear cross-entropy, fused GDN
-gate/cumsum/beta-sigmoid with memoized chunk indices, single-pass zero-centered and native RMSNorm rebinding, fused
-partial-RoPE and gated attention output, and zero-cast bf16 LoRA linear projections."""
+gate/cumsum/beta-sigmoid with memoized chunk indices and single-pass QKV split, Hopper-verified FA3 dispatch on
+head_dim=256, single-pass zero-centered and native RMSNorm rebinding, fused partial-RoPE and gated attention output,
+zero-extra-VRAM packed frozen-base LoRA linear, and full-SFT fused shared-input linear groups."""
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import inspect
 import logging
@@ -24,20 +24,34 @@ from fla.ops.gated_delta_rule import gate as fla_gdn_gate
 from fla.ops.utils import index as fla_index
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 from liger_kernel.transformers.model.loss_utils import unpack_cross_entropy_result
-from torch.autograd.function import once_differentiable
+from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.modeling_outputs import CausalLMOutputWithPast, MoeCausalLMOutputWithPast
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.hardware import is_hopper_gpu
 from halo.kernels.compacted_ce import compacted_linear_cross_entropy, warm_compacted_ce_kernels
 from halo.kernels.fla_launch import (
     patch_fla_l2norm_nb,
     uses_fla_l2norm_fixed_nb,
     warm_fla_l2norm_layout,
 )
-from halo.kernels.fp32_matmul import mm_fp32
+from halo.kernels.fused_glu import GluCombine, is_silu_activation
+from halo.kernels.gdn_ops import split_qkv_contiguous, warm_gdn_ops_kernels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.packed_lora import (
+    _FusedSingleLoraLinear,
+    fused_single_lora_linear,
+    try_fused_multi_linear,
+    try_fused_packed_lora_linear,
+    warm_packed_lora_kernels,
+)
 from halo.kernels.partial_rope import gated_attn_output, partial_rope
 from halo.kernels.zero_centered_rmsnorm import zero_centered_rmsnorm
+from halo.models.attention.selection import (
+    _flash_build_imports,
+    flash_attention_deterministic,
+    flash_kernel,
+)
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -54,7 +68,14 @@ _LORA_FAST_DTYPES = (torch.bfloat16, torch.float16)
 _ZERO_CENTERED_NORM_NAMES = frozenset({"LigerRMSNormForQwen3Next", "Qwen3_5RMSNorm", "Qwen3_5MoeRMSNorm"})
 _QWEN3_LLAMA_NORM_NAMES = frozenset({"Qwen3RMSNorm"})
 _QWEN3_5_ATTN_NAMES = frozenset({"Qwen3_5Attention", "Qwen3_5MoeAttention"})
+_SWIGLU_MLP_NAMES = frozenset({"LigerSwiGLUMLP", "Qwen3MLP", "Qwen3_5MLP", "Qwen3_5MoeMLP"})
 _TRITON_WARM_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_SILU_COMBINE = GluCombine.silu()
+_USE_TOP_LEFT_MASK = flash_utils.flash_attn_supports_top_left_mask()
+_HOPPER_FA3_MAX_ERR = 2.5e-2
+_HOPPER_FA3_VERIFIED: dict[tuple[int, torch.dtype, int], bool] = {}
+
+_FusedLoraLinearFunction = _FusedSingleLoraLinear
 
 _patched_families: set[str] = set()
 _gdn_chunk_indices = TensorMemo(lambda cu: fla_index.prepare_chunk_indices(cu, _GDN_CHUNK_SIZE))
@@ -600,10 +621,22 @@ def _build_fused_gdn_forward(modeling_module: ModuleType, orig_forward):
         hidden_states = modeling_module.apply_mask_to_padding_states(hidden_states, attention_mask)
         batch_size, seq_len, _ = hidden_states.shape
 
-        mixed_qkv = self.in_proj_qkv(hidden_states).transpose(1, 2)
-        z = self.in_proj_z(hidden_states).reshape(batch_size, seq_len, -1, self.head_v_dim)
-        b = self.in_proj_b(hidden_states)
-        a = self.in_proj_a(hidden_states)
+        projs = (self.in_proj_qkv, self.in_proj_z, self.in_proj_b, self.in_proj_a)
+        projected = try_fused_packed_lora_linear(
+            self, "_halo_packed_gdn_in_proj", projs, hidden_states, contiguous_outputs=True
+        )
+        if projected is None:
+            projected = try_fused_multi_linear(projs, hidden_states)
+        if projected is not None:
+            mixed_qkv_raw, z_raw, b, a = projected
+        else:
+            mixed_qkv_raw = self.in_proj_qkv(hidden_states)
+            z_raw = self.in_proj_z(hidden_states)
+            b = self.in_proj_b(hidden_states)
+            a = self.in_proj_a(hidden_states)
+
+        mixed_qkv = mixed_qkv_raw.transpose(1, 2)
+        z = z_raw.reshape(batch_size, seq_len, -1, self.head_v_dim)
 
         mixed_qkv = modeling_module.causal_conv1d_fn(
             mixed_qkv,
@@ -613,10 +646,9 @@ def _build_fused_gdn_forward(modeling_module: ModuleType, orig_forward):
             **kwargs,
         )
         mixed_qkv = mixed_qkv.transpose(1, 2)
-        query, key, value = torch.split(mixed_qkv, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
-        query = query.reshape(batch_size, seq_len, -1, self.head_k_dim)
-        key = key.reshape(batch_size, seq_len, -1, self.head_k_dim)
-        value = value.reshape(batch_size, seq_len, -1, self.head_v_dim)
+        query, key, value = split_qkv_contiguous(
+            mixed_qkv, self.key_dim, self.value_dim, self.head_k_dim, self.head_v_dim
+        )
 
         cu_seqlens = kwargs.get("cu_seq_lens_q", kwargs.get("cu_seqlens"))
         gdn_kwargs: dict[str, object] = {
@@ -668,9 +700,145 @@ def _build_fused_gdn_forward(modeling_module: ModuleType, orig_forward):
     return forward
 
 
+def _reference_varlen_causal_attn_fp32(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, lengths: tuple[int, ...], scale: float
+) -> torch.Tensor:
+    """Exact fp32 segmented causal GQA reference for the Hopper FA3 live verification probe."""
+    hq, hk = q.shape[1], k.shape[1]
+    rep = hq // hk
+    outs: list[torch.Tensor] = []
+    off = 0
+    for seg_len in lengths:
+        qs = q[off : off + seg_len].float().transpose(0, 1)
+        ks = k[off : off + seg_len].float().transpose(0, 1).repeat_interleave(rep, dim=0)
+        vs = v[off : off + seg_len].float().transpose(0, 1).repeat_interleave(rep, dim=0)
+        scores = torch.matmul(qs, ks.transpose(-1, -2)) * scale
+        causal = torch.ones((seg_len, seg_len), device=q.device, dtype=torch.bool).tril()
+        probs = scores.masked_fill(~causal.unsqueeze(0), float("-inf")).softmax(dim=-1)
+        outs.append(torch.matmul(probs, vs).transpose(0, 1))
+        off += seg_len
+    return torch.cat(outs, dim=0)
+
+
+def _probe_hopper_fa3(head_dim: int, dtype: torch.dtype, device: torch.device) -> bool:
+    """Verify on live Hopper silicon that installed ``flash_attention_3`` executes varlen causal fwd+bwd at
+    ``head_dim`` and matches an fp32 reference within tight bf16 tolerance before allowing FA2->FA3 dispatch."""
+    if device.type != "cuda" or dtype not in _LORA_FAST_DTYPES or not 0 < head_dim <= 256:
+        return False
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (int(head_dim), dtype, int(dev_idx))
+    cached = _HOPPER_FA3_VERIFIED.get(key)
+    if cached is not None:
+        return cached
+    if not is_hopper_gpu() or not _flash_build_imports("flash_attention_3"):
+        _HOPPER_FA3_VERIFIED[key] = False
+        return False
+
+    lengths = (10, 6)
+    total_s = sum(lengths)
+    hq, hk = 4, 2
+    scale = head_dim**-0.5
+    ok = False
+    try:
+        fa3_varlen = flash_kernel("flash_attention_3", varlen=True)
+        with torch.enable_grad(), torch.autocast(device_type="cuda", enabled=False):
+            gen = torch.Generator(device="cpu").manual_seed(0)
+            q_base = (torch.randn((total_s, hq, head_dim), generator=gen, dtype=torch.float32) * 0.5).to(
+                device=device, dtype=dtype
+            )
+            k_base = (torch.randn((total_s, hk, head_dim), generator=gen, dtype=torch.float32) * 0.5).to(
+                device=device, dtype=dtype
+            )
+            v_base = (torch.randn((total_s, hk, head_dim), generator=gen, dtype=torch.float32) * 0.5).to(
+                device=device, dtype=dtype
+            )
+            dout = (torch.randn((total_s, hq, head_dim), generator=gen, dtype=torch.float32) * 0.5).to(
+                device=device, dtype=dtype
+            )
+            cu = torch.tensor([0, lengths[0], total_s], device=device, dtype=torch.int32)
+
+            q_fa3 = q_base.clone().detach().requires_grad_(True)
+            k_fa3 = k_base.clone().detach().requires_grad_(True)
+            v_fa3 = v_base.clone().detach().requires_grad_(True)
+            out_fa3 = fa3_varlen(
+                q_fa3,
+                k_fa3,
+                v_fa3,
+                cu_seqlens_q=cu,
+                cu_seqlens_k=cu,
+                max_seqlen_q=max(lengths),
+                max_seqlen_k=max(lengths),
+                causal=True,
+                softmax_scale=scale,
+            )
+            if isinstance(out_fa3, tuple):
+                out_fa3 = out_fa3[0]
+            out_fa3.backward(dout)
+
+            q_ref = q_base.clone().detach().float().requires_grad_(True)
+            k_ref = k_base.clone().detach().float().requires_grad_(True)
+            v_ref = v_base.clone().detach().float().requires_grad_(True)
+            out_ref = _reference_varlen_causal_attn_fp32(q_ref, k_ref, v_ref, lengths, scale)
+            out_ref.backward(dout.float())
+
+            pairs = (
+                (out_fa3, out_ref),
+                (q_fa3.grad, q_ref.grad),
+                (k_fa3.grad, k_ref.grad),
+                (v_fa3.grad, v_ref.grad),
+            )
+            ok = all(
+                got is not None
+                and torch.isfinite(got).all().item()
+                and (got.float() - ref.float()).abs().max().item() <= _HOPPER_FA3_MAX_ERR
+                for got, ref in pairs
+            )
+    except Exception as exc:
+        if is_global_main_process():
+            logger.warning(
+                f"Hopper FA3 head_dim={head_dim} ({dtype}) probe failed ({type(exc).__name__}: {exc}); "
+                "keeping flash_attention_2."
+            )
+        ok = False
+
+    _HOPPER_FA3_VERIFIED[key] = ok
+    if ok and is_global_main_process():
+        logger.info(
+            f"Verified Hopper flash_attention_3 for head_dim={head_dim} ({dtype}) varlen fwd+bwd; "
+            "routing Qwen3.5 full-attention layers to FA3."
+        )
+    return ok
+
+
+def _can_use_hopper_fa3_for_qwen3_5(
+    module: nn.Module,
+    hidden_states: torch.Tensor,
+    cache,
+    dropout: float,
+    kwargs: dict,
+) -> bool:
+    if (
+        getattr(module.config, "_attn_implementation", None) != "flash_attention_2"
+        or cache is not None
+        or dropout != 0.0
+        or not hidden_states.is_cuda
+        or hidden_states.device.type != "cuda"
+        or hidden_states.dtype not in _LORA_FAST_DTYPES
+        or hidden_states.numel() == 0
+        or TREE_ATTENTION_KEY in kwargs
+        or flash_attention_deterministic()
+        or kwargs.get("s_aux") is not None
+        or kwargs.get("softcap") is not None
+        or kwargs.get("sliding_window") is not None
+        or kwargs.get("output_attentions", False)
+    ):
+        return False
+    return _probe_hopper_fa3(int(module.head_dim), hidden_states.dtype, hidden_states.device)
+
+
 def _build_fused_qwen3_5_attn_forward(modeling_module: ModuleType, orig_forward):
-    """Fused full-attention forward keeping ``gate`` as an uncopied strided view and applying single-pass
-    ``partial_rope`` and ``gated_attn_output``."""
+    """Fused full-attention forward with packed LoRA / multi-linear QKV projections, uncopied strided ``gate``,
+    single-pass ``partial_rope`` and ``gated_attn_output``, and Hopper-verified FA3 dispatch in contiguous BSHD."""
 
     @takes_legacy_cache_names
     @functools.wraps(orig_forward)
@@ -685,21 +853,124 @@ def _build_fused_qwen3_5_attn_forward(modeling_module: ModuleType, orig_forward)
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
-        query_states, gate = torch.chunk(
-            self.q_proj(hidden_states).view(*input_shape, -1, self.head_dim * 2), 2, dim=-1
+        projs = (self.q_proj, self.k_proj, self.v_proj)
+        projected = try_fused_packed_lora_linear(
+            self, "_halo_packed_qkv", projs, hidden_states, contiguous_outputs=True
         )
-        query_states = self.q_norm(query_states.view(hidden_shape)).transpose(1, 2)
-        key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
-        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        if projected is None:
+            projected = try_fused_multi_linear(projs, hidden_states)
+        if projected is not None:
+            q_raw, k_raw, v_raw = projected
+        else:
+            q_raw = self.q_proj(hidden_states)
+            k_raw = self.k_proj(hidden_states)
+            v_raw = self.v_proj(hidden_states)
+
+        query_states, gate = torch.chunk(q_raw.view(*input_shape, -1, self.head_dim * 2), 2, dim=-1)
+        query_bshd = self.q_norm(query_states.view(hidden_shape))
+        key_bshd = self.k_norm(k_raw.view(hidden_shape))
+        value_bshd = v_raw.view(hidden_shape)
 
         cos, sin = position_embeddings
-        query_states, key_states = modeling_module.apply_rotary_pos_emb(query_states, key_states, cos, sin)
+        dropout = 0.0 if not self.training else self.attention_dropout
+        if _can_use_hopper_fa3_for_qwen3_5(self, hidden_states, cache, dropout, kwargs):
+            # Stay contiguous in [B, S, H, D] for Hopper TMA FA3 — avoids transpose(1, 2) round-trips.
+            query_bshd, key_bshd = partial_rope(query_bshd, key_bshd, cos, sin, unsqueeze_dim=2)
+            fa3_kwargs = dict(kwargs)
+            is_causal = fa3_kwargs.pop("is_causal", None)
+            if is_causal is None:
+                is_causal = self.is_causal
+            for key in ("dropout", "softmax_scale", "use_top_left_mask", "target_dtype", "attn_implementation"):
+                fa3_kwargs.pop(key, None)
+            fa3_kwargs.pop("query_length", None)
+            attn_output = flash_utils._flash_attention_forward(
+                query_bshd,
+                key_bshd,
+                value_bshd,
+                attention_mask,
+                query_length=query_bshd.shape[1],
+                is_causal=is_causal,
+                dropout=0.0,
+                softmax_scale=self.scaling,
+                use_top_left_mask=_USE_TOP_LEFT_MASK,
+                target_dtype=None,
+                attn_implementation="flash_attention_3",
+                layer_idx=getattr(self, "layer_idx", None),
+                **fa3_kwargs,
+            )
+            attn_weights = None
+        else:
+            query_states = query_bshd.transpose(1, 2)
+            key_states = key_bshd.transpose(1, 2)
+            value_states = value_bshd.transpose(1, 2)
+            query_states, key_states = modeling_module.apply_rotary_pos_emb(query_states, key_states, cos, sin)
+
+            if cache is not None:
+                key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
+
+            attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
+                self.config._attn_implementation, modeling_module.eager_attention_forward
+            )
+            attn_output, attn_weights = attention_interface(
+                self,
+                query_states,
+                key_states,
+                value_states,
+                attention_mask,
+                dropout=dropout,
+                scaling=self.scaling,
+                **kwargs,
+            )
+
+        attn_output = gated_attn_output(attn_output, gate)
+        attn_output = self.o_proj(attn_output)
+        return attn_output, attn_weights
+
+    return forward
+
+
+def _build_fused_qwen3_attn_forward(orig_forward):
+    """Fused ``Qwen3Attention.forward`` using zero-extra-VRAM packed frozen-base LoRA QKV projections (or full-SFT
+    shared-input multi-linear backward ``addmm``), preserving Liger RoPE, sliding window, and cache semantics."""
+
+    @takes_legacy_cache_names
+    @functools.wraps(orig_forward)
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: torch.Tensor | None,
+        cache=None,
+        **kwargs,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
+
+        projs = (self.q_proj, self.k_proj, self.v_proj)
+        projected = try_fused_packed_lora_linear(
+            self, "_halo_packed_qkv", projs, hidden_states, contiguous_outputs=True
+        )
+        if projected is None:
+            projected = try_fused_multi_linear(projs, hidden_states)
+        if projected is not None:
+            q_raw, k_raw, v_raw = projected
+        else:
+            q_raw = self.q_proj(hidden_states)
+            k_raw = self.k_proj(hidden_states)
+            v_raw = self.v_proj(hidden_states)
+
+        query_states = self.q_norm(q_raw.view(hidden_shape)).transpose(1, 2)
+        key_states = self.k_norm(k_raw.view(hidden_shape)).transpose(1, 2)
+        value_states = v_raw.view(hidden_shape).transpose(1, 2)
+
+        cos, sin = position_embeddings
+        query_states, key_states = qwen3_modeling.apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
         if cache is not None:
             key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
 
         attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation, modeling_module.eager_attention_forward
+            self.config._attn_implementation, qwen3_modeling.eager_attention_forward
         )
         attn_output, attn_weights = attention_interface(
             self,
@@ -709,174 +980,40 @@ def _build_fused_qwen3_5_attn_forward(modeling_module: ModuleType, orig_forward)
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
+            sliding_window=getattr(self, "sliding_window", None),
             **kwargs,
         )
 
-        attn_output = gated_attn_output(attn_output, gate)
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         attn_output = self.o_proj(attn_output)
         return attn_output, attn_weights
 
     return forward
 
 
-class _FusedLoraLinearFunction(torch.autograd.Function):
-    """Zero-cast low-precision LoRA linear: runs low-rank matmuls and dropout in the activation dtype, reuses the cast
-    adapter weights in backward, writes fp32 adapter gradients via ``mm_fp32``, and folds ``dx_base + dx_lora`` into a
-    single cuBLAS ``addmm`` epilogue."""
+def _fused_swiglu_mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
+    """Packed frozen-base LoRA Gate+Up feeding ``GluCombine.silu().packed`` (zero split/cat copies), or full-SFT
+    shared-input multi-linear Gate+Up feeding ``GluCombine.silu()``."""
+    projs = (self.gate_proj, self.up_proj)
+    packed_gu = try_fused_packed_lora_linear(self, "_halo_packed_gate_up", projs, x, return_packed=True)
+    if packed_gu is not None:
+        return self.down_proj(_SILU_COMBINE.packed(packed_gu))
+    multi_gu = try_fused_multi_linear(projs, x)
+    if multi_gu is not None:
+        gate, up = multi_gu
+        return self.down_proj(_SILU_COMBINE(gate, up))
+    return self.down_proj(_SILU_COMBINE(self.gate_proj(x), self.up_proj(x)))
 
-    @staticmethod
-    def forward(
-        ctx,
-        x: torch.Tensor,
-        base_w: torch.Tensor,
-        base_bias: torch.Tensor | None,
-        w_a: torch.Tensor,
-        w_b: torch.Tensor,
-        scaling: float,
-        dropout_p: float,
-        training: bool,
-    ) -> torch.Tensor:
-        orig_shape = x.shape
-        in_features = orig_shape[-1]
-        out_features = base_w.shape[0]
-        n_rows = x.numel() // in_features if in_features else 0
 
-        ctx.orig_shape = orig_shape
-        ctx.x_dtype = x.dtype
-        ctx.scaling = scaling
-        ctx.dropout_p = dropout_p
-        ctx.has_bias = base_bias is not None
-        ctx.bias_dtype = None if base_bias is None else base_bias.dtype
-        ctx.wa_dtype = w_a.dtype
-        ctx.wb_dtype = w_b.dtype
-        ctx.wa_shape = w_a.shape
-        ctx.wb_shape = w_b.shape
-        ctx.empty = n_rows == 0
+def _build_fused_swiglu_mlp_forward(orig_forward):
+    @functools.wraps(orig_forward)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        act_fn = getattr(self, "act_fn", None)
+        if act_fn is not None and not is_silu_activation(act_fn):
+            return orig_forward(self, x)
+        return _fused_swiglu_mlp_forward(self, x)
 
-        if n_rows == 0:
-            ctx.save_for_backward(None, None, None, None, base_w, None, None)
-            return torch.empty((*orig_shape[:-1], out_features), device=x.device, dtype=x.dtype)
-
-        device_type = x.device.type
-        autocast_ctx = (
-            torch.autocast(device_type=device_type, enabled=False)
-            if device_type in ("cuda", "cpu")
-            else contextlib.nullcontext()
-        )
-        with autocast_ctx:
-            x_2d = x.reshape(n_rows, in_features)
-            if not x_2d.is_contiguous():
-                x_2d = x_2d.contiguous()
-            w_a_c = w_a if w_a.dtype == x_2d.dtype else w_a.to(x_2d.dtype)
-            w_b_c = w_b if w_b.dtype == x_2d.dtype else w_b.to(x_2d.dtype)
-            if base_bias is None:
-                out = torch.mm(x_2d, base_w.t())
-            else:
-                bias_c = base_bias if base_bias.dtype == x_2d.dtype else base_bias.to(x_2d.dtype)
-                out = torch.addmm(bias_c, x_2d, base_w.t())
-
-            use_dropout = training and dropout_p > 0.0
-            drop_mask: torch.Tensor | None = None
-            if use_dropout:
-                if x_2d.is_cuda:
-                    x_drop, drop_mask = torch._fused_dropout(x_2d, 1.0 - dropout_p)
-                else:
-                    x_drop, drop_mask = torch.native_dropout(x_2d, dropout_p, True)
-            else:
-                x_drop = x_2d
-
-            h = torch.mm(x_drop, w_a_c.t())
-            torch.addmm(out, h, w_b_c.t(), beta=1.0, alpha=scaling, out=out)
-
-        need_x, need_bw, _, need_wa, need_wb = ctx.needs_input_grad[:5]
-        save_x = x_2d if need_bw else None
-        save_xd = x_drop if need_wa else None
-        save_h = h if need_wb else None
-        save_mask = drop_mask if (use_dropout and need_x) else None
-        save_wa_c = w_a_c if need_x else None
-        save_wb_c = w_b_c if (need_wa or need_x) else None
-        ctx.save_for_backward(save_x, save_xd, save_h, save_mask, base_w, save_wa_c, save_wb_c)
-        return out.view(*orig_shape[:-1], out_features)
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_out: torch.Tensor):
-        need_x, need_bw, need_bb, need_wa, need_wb = ctx.needs_input_grad[:5]
-        x_2d, xd_2d, h, drop_mask, base_w, w_a_c, w_b_c = ctx.saved_tensors
-        if ctx.empty:
-            grad_x = torch.zeros(ctx.orig_shape, device=grad_out.device, dtype=ctx.x_dtype) if need_x else None
-            grad_bw = torch.zeros_like(base_w) if need_bw else None
-            grad_bb = (
-                torch.zeros((base_w.shape[0],), device=grad_out.device, dtype=ctx.bias_dtype)
-                if (ctx.has_bias and need_bb)
-                else None
-            )
-            grad_wa = torch.zeros(ctx.wa_shape, device=grad_out.device, dtype=ctx.wa_dtype) if need_wa else None
-            grad_wb = torch.zeros(ctx.wb_shape, device=grad_out.device, dtype=ctx.wb_dtype) if need_wb else None
-            return grad_x, grad_bw, grad_bb, grad_wa, grad_wb, None, None, None
-
-        device_type = grad_out.device.type
-        autocast_ctx = (
-            torch.autocast(device_type=device_type, enabled=False)
-            if device_type in ("cuda", "cpu")
-            else contextlib.nullcontext()
-        )
-        with autocast_ctx:
-            dy = grad_out.reshape(-1, base_w.shape[0])
-            if dy.dtype != base_w.dtype:
-                dy = dy.to(base_w.dtype)
-            if not dy.is_contiguous():
-                dy = dy.contiguous()
-
-            scaling = ctx.scaling
-            grad_wb: torch.Tensor | None = None
-            if need_wb:
-                if ctx.wb_dtype == torch.float32 and dy.dtype != torch.float32:
-                    gwb = mm_fp32(dy.t(), h)
-                else:
-                    gwb = torch.mm(dy.t(), h)
-                if scaling != 1.0:
-                    gwb.mul_(scaling)
-                grad_wb = gwb if gwb.dtype == ctx.wb_dtype else gwb.to(ctx.wb_dtype)
-
-            dh = torch.mm(dy, w_b_c) if (need_wa or need_x) else None
-
-            grad_wa: torch.Tensor | None = None
-            if need_wa:
-                if ctx.wa_dtype == torch.float32 and dy.dtype != torch.float32:
-                    gwa = mm_fp32(dh.t(), xd_2d)
-                else:
-                    gwa = torch.mm(dh.t(), xd_2d)
-                if scaling != 1.0:
-                    gwa.mul_(scaling)
-                grad_wa = gwa if gwa.dtype == ctx.wa_dtype else gwa.to(ctx.wa_dtype)
-
-            grad_x: torch.Tensor | None = None
-            if need_x:
-                if drop_mask is not None:
-                    d_x_lora = torch.mm(dh, w_a_c)
-                    scale = scaling / (1.0 - ctx.dropout_p)
-                    if dy.is_cuda:
-                        d_x_2d = torch._masked_scale(d_x_lora, drop_mask, scale)
-                    else:
-                        d_x_2d = (d_x_lora.float() * drop_mask.to(torch.float32) * scale).to(dy.dtype)
-                    torch.addmm(d_x_2d, dy, base_w, beta=1.0, alpha=1.0, out=d_x_2d)
-                else:
-                    d_x_2d = torch.mm(dy, base_w)
-                    torch.addmm(d_x_2d, dh, w_a_c, beta=1.0, alpha=scaling, out=d_x_2d)
-                grad_x = (d_x_2d if d_x_2d.dtype == ctx.x_dtype else d_x_2d.to(ctx.x_dtype)).view(ctx.orig_shape)
-
-            grad_bw: torch.Tensor | None = None
-            if need_bw:
-                gbw = torch.mm(dy.t(), x_2d)
-                grad_bw = gbw if gbw.dtype == base_w.dtype else gbw.to(base_w.dtype)
-
-            grad_bb: torch.Tensor | None = None
-            if ctx.has_bias and need_bb:
-                gbb = dy.sum(dim=0)
-                grad_bb = gbb if gbb.dtype == ctx.bias_dtype else gbb.to(ctx.bias_dtype)
-
-        return grad_x, grad_bw, grad_bb, grad_wa, grad_wb, None, None, None
+    return forward
 
 
 def fused_lora_linear(
@@ -889,20 +1026,16 @@ def fused_lora_linear(
     dropout_p: float = 0.0,
     training: bool = False,
 ) -> torch.Tensor:
-    """Zero-cast bf16/fp16 LoRA linear: runs fused dropout inside autograd when ``training`` and ``dropout_p > 0``
-    and fuses ``base_out + scaling * (x_drop @ A^T @ B^T)`` and backward ``dx_base + dx_lora`` in place via
-    ``torch.addmm``."""
-    if not 0.0 <= dropout_p < 1.0:
-        raise ValueError(f"fused_lora_linear requires dropout_p in [0, 1), got {dropout_p}")
-    return _FusedLoraLinearFunction.apply(
+    """Zero-cast bf16/fp16 LoRA linear using 1-bit dropout and fused cuBLAS epilogues."""
+    return fused_single_lora_linear(
         x,
         base_weight,
         base_bias,
         lora_a_weight,
         lora_b_weight,
-        float(scaling),
-        float(dropout_p),
-        bool(training),
+        scaling=scaling,
+        dropout_p=dropout_p,
+        training=training,
     )
 
 
@@ -978,7 +1111,7 @@ def _build_fused_peft_lora_forward(orig_forward):
         if resolved is None:
             return orig_forward(self, x, *args, **kwargs)
         base, lora_a, lora_b, scaling, dropout_p = resolved
-        return _FusedLoraLinearFunction.apply(
+        return fused_single_lora_linear(
             x,
             base.weight,
             base.bias,
@@ -989,6 +1122,7 @@ def _build_fused_peft_lora_forward(orig_forward):
             bool(self.training),
         )
 
+    forward._halo_fused_peft_lora = True
     return forward
 
 
@@ -1056,18 +1190,36 @@ def _ensure_post_liger_compacted_flce(model: nn.Module) -> None:
             patch_layer_forward(cls, builder(cls.forward))
 
 
+def _is_rebindable_swiglu_mlp(module: nn.Module) -> bool:
+    name = type(module).__name__
+    if name not in _SWIGLU_MLP_NAMES or _has_forward_hooks(module):
+        return False
+    if not (hasattr(module, "gate_proj") and hasattr(module, "up_proj") and hasattr(module, "down_proj")):
+        return False
+    if name == "LigerSwiGLUMLP":
+        return True
+    act_fn = getattr(module, "act_fn", None)
+    return act_fn is not None and is_silu_activation(act_fn)
+
+
 def rebind_qwen3_5_and_qwen3_norms(model: nn.Module) -> tuple[int, int]:
-    """Post-load norm rebinding running after Liger and ``from_pretrained``: rebinds Qwen3.5 zero-centered RMSNorms
-    to single-pass Triton :func:`zero_centered_rmsnorm`, rebinds Qwen3 / Qwen3.5 llama-mode RMSNorms (both HF and
-    ``LigerRMSNorm``) to single-pass C++ ``F.rms_norm``, and restores compacted FLCE if Liger overwrote ``forward``.
-    Returns ``(zero_centered_count, native_llama_count)``."""
+    """Post-load norm and MLP rebinding running after Liger and ``from_pretrained``: rebinds Qwen3.5 zero-centered
+    RMSNorms to single-pass Triton :func:`zero_centered_rmsnorm`, rebinds Qwen3 / Qwen3.5 llama-mode RMSNorms (both
+    HF and ``LigerRMSNorm``) to single-pass C++ ``F.rms_norm``, rebinds Qwen3 / Qwen3.5 SiLU MLPs (including
+    ``LigerSwiGLUMLP`` and MoE shared experts) to packed-LoRA / multi-linear fused SwiGLU, and restores compacted
+    FLCE if Liger overwrote ``forward``. Returns ``(zero_centered_count, native_llama_count)``."""
     _ensure_post_liger_compacted_flce(model)
     model_types = set(config_model_types(getattr(model, "config", None)))
     is_qwen3_5 = any(mt.startswith("qwen3_5") for mt in model_types)
     is_qwen3 = "qwen3" in model_types
     zero_centered = 0
     native_llama = 0
+    swiglu_mlps = 0
     for module in model.modules():
+        if (is_qwen3 or is_qwen3_5) and _is_rebindable_swiglu_mlp(module):
+            module.forward = functools.partial(_fused_swiglu_mlp_forward, module)
+            swiglu_mlps += 1
+            continue
         if not _is_rebindable_norm(module):
             continue
         if _is_zero_centered_norm_instance(module) and (
@@ -1078,10 +1230,10 @@ def rebind_qwen3_5_and_qwen3_norms(model: nn.Module) -> tuple[int, int]:
         elif (is_qwen3 or is_qwen3_5) and _is_qwen3_llama_norm_instance(module):
             module.forward = functools.partial(_native_llama_rmsnorm_forward, module)
             native_llama += 1
-    if (zero_centered or native_llama) and is_global_main_process():
+    if (zero_centered or native_llama or swiglu_mlps) and is_global_main_process():
         logger.info(
-            f"Rebound norms post-load: {zero_centered} zero-centered Triton RMSNorm(s), "
-            f"{native_llama} native F.rms_norm(s)"
+            f"Rebound norms/MLPs post-load: {zero_centered} zero-centered Triton RMSNorm(s), "
+            f"{native_llama} native F.rms_norm(s), {swiglu_mlps} packed/fused SwiGLU MLP(s)"
         )
     return zero_centered, native_llama
 
@@ -1125,6 +1277,11 @@ def _warm_partial_rope_and_gate(head_dim: int, rotary_dim: int, dtype: torch.dty
     qo, ko = partial_rope(q, k, cos, sin, unsqueeze_dim=1)
     (qo.sum() + ko.sum()).backward()
 
+    q2 = torch.zeros((1, 4, 2, head_dim), device=device, dtype=dtype, requires_grad=True)
+    k2 = torch.zeros((1, 4, 1, head_dim), device=device, dtype=dtype, requires_grad=True)
+    qo2, ko2 = partial_rope(q2, k2, cos, sin, unsqueeze_dim=2)
+    (qo2.sum() + ko2.sum()).backward()
+
     attn_out = torch.zeros((1, 4, 2, head_dim), device=device, dtype=dtype, requires_grad=True)
     gate_buf = torch.zeros((1, 4, 2, head_dim * 2), device=device, dtype=dtype, requires_grad=True)
     _, gate = torch.chunk(gate_buf, 2, dim=-1)
@@ -1132,12 +1289,17 @@ def _warm_partial_rope_and_gate(head_dim: int, rotary_dim: int, dtype: torch.dty
 
 
 def warm_qwen3_5_kernels(model: nn.Module) -> None:
-    """Rank-local warmup of fused GDN gate/beta/L2Norm (with constant-NB patched on CUDA GDN models), single-pass
-    zero-centered RMSNorm, and partial-RoPE / gated attention output kernels so no step compiles mid-run."""
+    """Rank-local warmup of fused GDN gate/beta/L2Norm/split/GQA-sum (with constant-NB patched on CUDA GDN models),
+    single-pass zero-centered RMSNorm, partial-RoPE / gated attention output, Hopper FA3 parity probe, and packed
+    LoRA 1-bit dropout / split kernels so no step compiles mid-run."""
     gdn_gate_layouts: set[tuple[int, torch.dtype, torch.dtype, torch.device]] = set()
+    gdn_ops_layouts: set[tuple[int, int, int, int, torch.dtype, torch.device]] = set()
     l2norm_layouts: set[tuple[int, torch.device]] = set()
     norm_layouts: set[tuple[int, torch.dtype, torch.dtype, torch.device]] = set()
     attn_layouts: set[tuple[int, int, torch.dtype, torch.device]] = set()
+    fa3_probe_layouts: set[tuple[int, torch.dtype, torch.device]] = set()
+    lora_warm_targets: set[tuple[torch.device, torch.dtype]] = set()
+    split3_dims_by_key: dict[tuple[torch.device, torch.dtype], set[tuple[int, int, int]]] = {}
 
     text_cfg = text_config(getattr(model, "config", None))
     rope_params = getattr(text_cfg, "rope_parameters", None) or {}
@@ -1157,6 +1319,28 @@ def warm_qwen3_5_kernels(model: nn.Module) -> None:
                 if dtype == torch.float32 or gate_dtype == torch.float32:
                     gdn_gate_layouts.add((int(module.num_v_heads), torch.bfloat16, gate_dtype, device))
                     gdn_gate_layouts.add((int(module.num_v_heads), torch.bfloat16, torch.bfloat16, device))
+                if hasattr(module, "key_dim") and hasattr(module, "value_dim") and hasattr(module, "head_v_dim"):
+                    gdn_ops_layouts.add(
+                        (
+                            int(module.key_dim),
+                            int(module.value_dim),
+                            int(module.head_k_dim),
+                            int(module.head_v_dim),
+                            dtype,
+                            device,
+                        )
+                    )
+                    if dtype == torch.float32:
+                        gdn_ops_layouts.add(
+                            (
+                                int(module.key_dim),
+                                int(module.value_dim),
+                                int(module.head_k_dim),
+                                int(module.head_v_dim),
+                                torch.bfloat16,
+                                device,
+                            )
+                        )
 
         if _is_rebindable_norm(module) and _is_zero_centered_norm_instance(module):
             w = module.weight
@@ -1176,6 +1360,31 @@ def warm_qwen3_5_kernels(model: nn.Module) -> None:
                     attn_layouts.add((head_dim, rotary_dim, w.dtype, w.device))
                     if w.dtype == torch.float32:
                         attn_layouts.add((head_dim, rotary_dim, torch.bfloat16, w.device))
+                if w.device.type == "cuda":
+                    probe_dt = torch.bfloat16 if w.dtype == torch.float32 else w.dtype
+                    if probe_dt in _LORA_FAST_DTYPES:
+                        fa3_probe_layouts.add((head_dim, probe_dt, w.device))
+
+        if type(module).__name__ in ("Qwen3Attention", *_QWEN3_5_ATTN_NAMES):
+            q_w = getattr(getattr(module, "q_proj", None), "weight", None)
+            k_w = getattr(getattr(module, "k_proj", None), "weight", None)
+            v_w = getattr(getattr(module, "v_proj", None), "weight", None)
+            if (
+                isinstance(q_w, torch.Tensor)
+                and isinstance(k_w, torch.Tensor)
+                and isinstance(v_w, torch.Tensor)
+                and q_w.device.type == "cuda"
+                and q_w.ndim == 2
+                and k_w.ndim == 2
+                and v_w.ndim == 2
+            ):
+                warm_dt = torch.bfloat16 if q_w.dtype == torch.float32 else q_w.dtype
+                if warm_dt in _TRITON_WARM_DTYPES:
+                    key = (q_w.device, warm_dt)
+                    lora_warm_targets.add(key)
+                    split3_dims_by_key.setdefault(key, set()).add(
+                        (int(q_w.shape[0]), int(k_w.shape[0]), int(v_w.shape[0]))
+                    )
 
     if l2norm_layouts:
         patch_fla_l2norm_nb()
@@ -1186,11 +1395,40 @@ def warm_qwen3_5_kernels(model: nn.Module) -> None:
     for num_v_heads, dtype, gate_dtype, device in sorted(gdn_gate_layouts, key=str):
         _warm_gdn_gate_and_beta(num_v_heads, dtype, gate_dtype, device)
 
+    for key_dim, value_dim, head_k_dim, head_v_dim, dtype, device in sorted(gdn_ops_layouts, key=str):
+        warm_gdn_ops_kernels(
+            key_dim=key_dim,
+            value_dim=value_dim,
+            head_k_dim=head_k_dim,
+            head_v_dim=head_v_dim,
+            dtype=dtype,
+            device=device,
+        )
+
     for dim, x_dtype, w_dtype, device in sorted(norm_layouts, key=str):
         _warm_zero_centered_norm(dim, x_dtype, w_dtype, device)
 
     for head_dim, rotary_dim, dtype, device in sorted(attn_layouts, key=str):
         _warm_partial_rope_and_gate(head_dim, rotary_dim, dtype, device)
+
+    for head_dim, dtype, device in sorted(fa3_probe_layouts, key=str):
+        _probe_hopper_fa3(head_dim, dtype, device)
+
+    for device, dtype in sorted(lora_warm_targets, key=str):
+        warm_packed_lora_kernels(
+            device,
+            dtype,
+            branch_counts=(1, 2, 3, 4),
+            split3_dims=tuple(sorted(split3_dims_by_key.get((device, dtype), ()))),
+        )
+        # Warm packed and unpacked SwiGLU Triton kernels for both <=1024 and >1024 tile buckets.
+        if dtype in _LORA_FAST_DTYPES:
+            for glu_w in (128, 1088):
+                probe_gu = torch.zeros((4, 2 * glu_w), device=device, dtype=dtype, requires_grad=True)
+                _SILU_COMBINE.packed(probe_gu).sum().backward()
+                probe_g = torch.zeros((4, glu_w), device=device, dtype=dtype, requires_grad=True)
+                probe_u = torch.zeros((4, glu_w), device=device, dtype=dtype, requires_grad=True)
+                _SILU_COMBINE(probe_g, probe_u).sum().backward()
 
     model_types = set(config_model_types(getattr(model, "config", None)))
     if "qwen3" in model_types or any(mt.startswith("qwen3_5") for mt in model_types):
@@ -1205,8 +1443,9 @@ def warm_qwen3_5_kernels(model: nn.Module) -> None:
 
 
 def apply_qwen3_5_patches() -> None:
-    """Install Qwen3.5 (dense and MoE) runtime patches: compacted FLCE on MoE heads, fused GDN gate/beta/memo,
-    single-pass partial-RoPE, and fused strided gated attention output. Idempotent."""
+    """Install Qwen3.5 (dense and MoE) runtime patches: compacted FLCE on MoE heads, fused GDN gate/beta/memo and
+    QKV split, single-pass partial-RoPE, Hopper-verified FA3 dispatch, fused strided gated attention output, and
+    packed LoRA / multi-linear projections. Idempotent."""
     if "qwen3_5" in _patched_families:
         return
     patch_layer_forward(
@@ -1235,14 +1474,22 @@ def apply_qwen3_5_patches() -> None:
         qwen3_5_modeling.Qwen3_5Attention,
         _build_fused_qwen3_5_attn_forward(qwen3_5_modeling, qwen3_5_modeling.Qwen3_5Attention.forward),
     )
+    if not getattr(peft_lora_layer.Linear.forward, "_halo_fused_peft_lora", False):
+        patch_layer_forward(
+            peft_lora_layer.Linear,
+            _build_fused_peft_lora_forward(peft_lora_layer.Linear.forward),
+        )
     _patched_families.add("qwen3_5")
     if is_global_main_process():
-        logger.info("Patched Qwen3.5 (compacted FLCE, fused GDN gate/beta/memo, partial RoPE, gated attn output)")
+        logger.info(
+            "Patched Qwen3.5 (compacted FLCE, fused GDN gate/beta/memo/split, partial RoPE, "
+            "Hopper FA3 probe, gated attn output, packed/multi-linear projections)"
+        )
 
 
 def apply_qwen3_patches() -> None:
-    """Install Qwen3 runtime patches: compacted FLCE on ``Qwen3ForCausalLM`` and zero-cast bf16 ``fused_lora_linear``
-    on PEFT LoRA linear projections. Idempotent."""
+    """Install Qwen3 runtime patches: compacted FLCE on ``Qwen3ForCausalLM``, packed frozen-base LoRA / multi-linear
+    QKV and SwiGLU MLP projections, and zero-cast 1-bit-dropout single LoRA linear. Idempotent."""
     if "qwen3" in _patched_families:
         return
     patch_layer_forward(
@@ -1250,9 +1497,18 @@ def apply_qwen3_patches() -> None:
         _build_qwen3_causal_lm_forward(qwen3_modeling.Qwen3ForCausalLM.forward),
     )
     patch_layer_forward(
-        peft_lora_layer.Linear,
-        _build_fused_peft_lora_forward(peft_lora_layer.Linear.forward),
+        qwen3_modeling.Qwen3Attention,
+        _build_fused_qwen3_attn_forward(qwen3_modeling.Qwen3Attention.forward),
     )
+    patch_layer_forward(
+        qwen3_modeling.Qwen3MLP,
+        _build_fused_swiglu_mlp_forward(qwen3_modeling.Qwen3MLP.forward),
+    )
+    if not getattr(peft_lora_layer.Linear.forward, "_halo_fused_peft_lora", False):
+        patch_layer_forward(
+            peft_lora_layer.Linear,
+            _build_fused_peft_lora_forward(peft_lora_layer.Linear.forward),
+        )
     _patched_families.add("qwen3")
     if is_global_main_process():
-        logger.info("Patched Qwen3 (compacted FLCE, zero-cast bf16 fused LoRA linear)")
+        logger.info("Patched Qwen3 (compacted FLCE, packed frozen-base LoRA QKV + SwiGLU, 1-bit fused LoRA linear)")

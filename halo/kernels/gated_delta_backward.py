@@ -11,6 +11,8 @@ from fla.backends import BaseBackend, register
 from fla.ops.common import chunk_o as fla_chunk_o
 from fla.ops.common.backends.tilelang import CommonTileLangBackend
 
+from halo.kernels.gdn_ops import gqa_sum_qk_to_dtype
+
 # Chunks per slice: bounds the fp32 transients (per value head, two [K, V] states and four [BT, K|V] tiles a chunk).
 _CHUNKS_PER_SLICE = 64
 # Hopper-safe tiling: every tl.dot uses M=BM <= 32 (< 64), making SM90 WGMMA (m64nNkK) physically impossible.
@@ -730,8 +732,7 @@ def chunk_bwd_dqkwg_hopper_triton(
         if group == 1:
             dq, dk = dq_buf, dk_buf
         else:
-            dq = dq_buf.view(batch, length, heads, group, key_dim).sum(dim=3, dtype=torch.float32).to(q.dtype)
-            dk = dk_buf.view(batch, length, heads, group, key_dim).sum(dim=3, dtype=torch.float32).to(k.dtype)
+            dq, dk = gqa_sum_qk_to_dtype(dq_buf, dk_buf, heads, group, q.dtype, k.dtype)
         dg = dg_buf[0] if nk == 1 else dg_buf.sum(dim=0)
     return dq, dk, None if dw_buf is None else dw_buf.view_as(w), dg.view_as(g)
 

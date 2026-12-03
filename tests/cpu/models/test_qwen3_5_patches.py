@@ -8,10 +8,12 @@ from __future__ import annotations
 import math
 import types
 
+import peft.tuners.lora.layer as peft_lora_layer
 import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from peft import LoraConfig
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from halo.kernels.partial_rope import (
@@ -810,6 +812,7 @@ def test_fused_gdn_forward_passes_gate_beta_memo_and_bypasses_cpu_cache_and_tree
     call = gdn_calls[0]
     assert call["use_gate_in_kernel"] is True and call["A_log"] is layer.A_log and call["dt_bias"] is layer.dt_bias
     assert call["use_beta_sigmoid_in_kernel"] is True
+    assert call["q"].is_contiguous() and call["k"].is_contiguous() and call["v"].is_contiguous()
     assert torch.allclose(call["g"], torch.full((1, 8, 2), 0.5))
     assert torch.allclose(call["beta"], torch.full((1, 8, 2), 0.25))
     assert "max_length_q" not in call and call["chunk_indices"].tolist() == [[0, 0]]
@@ -959,7 +962,182 @@ def test_post_load_norm_rebinding_and_qwen3_5_kernel_warmup(monkeypatch):
 
 
 def test_triton_rmsnorm_partial_rope_and_gated_attn_match_eager_interpreted():
+    pytest.importorskip("triton")
     assert probe_findings(_INTERPRET_PROBE, _INTERPRET_MARKER) == []
+
+
+def test_hopper_fa3_dispatch_guards_and_contiguous_bshd_path(monkeypatch):
+    fa3_calls: list[dict] = []
+    rope_udims: list[int] = []
+    fa2_calls: list[str] = []
+
+    def fake_flash_fwd(q, k, v, attention_mask, **kw):
+        fa3_calls.append(
+            {"q_contig": q.is_contiguous(), "k_contig": k.is_contiguous(), "v_contig": v.is_contiguous(), **kw}
+        )
+        return torch.zeros_like(q)
+
+    def fake_partial_rope(q, k, cos, sin, unsqueeze_dim=1):
+        rope_udims.append(unsqueeze_dim)
+        return q, k
+
+    def fake_fa2_iface(module, q, k, v, mask, **kw):
+        fa2_calls.append(module.config._attn_implementation)
+        return torch.zeros(q.shape[0], q.shape[2], q.shape[1], q.shape[3], dtype=q.dtype), None
+
+    class _FakeQwen3_5Attn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = types.SimpleNamespace(_attn_implementation="flash_attention_2")
+            self.layer_idx = 3
+            self.head_dim = 16
+            self.scaling = 16**-0.5
+            self.attention_dropout = 0.0
+            self.is_causal = True
+            self.q_proj = nn.Linear(16, 64, bias=False, dtype=torch.bfloat16)
+            self.k_proj = nn.Linear(16, 16, bias=False, dtype=torch.bfloat16)
+            self.v_proj = nn.Linear(16, 16, bias=False, dtype=torch.bfloat16)
+            self.o_proj = nn.Linear(32, 16, bias=False, dtype=torch.bfloat16)
+            self.q_norm = lambda x: x.contiguous()
+            self.k_norm = lambda x: x.contiguous()
+
+    fake_modeling = types.SimpleNamespace(
+        apply_rotary_pos_emb=fake_partial_rope,
+        eager_attention_forward=fake_fa2_iface,
+    )
+    fused_attn_fwd = qwen3_5._build_fused_qwen3_5_attn_forward(fake_modeling, lambda *a, **kw: None)
+    monkeypatch.setattr(qwen3_5, "partial_rope", fake_partial_rope)
+    monkeypatch.setattr(qwen3_5.flash_utils, "_flash_attention_forward", fake_flash_fwd)
+    monkeypatch.setattr(qwen3_5.ALL_ATTENTION_FUNCTIONS, "get_interface", lambda impl, default: fake_fa2_iface)
+
+    attn = _FakeQwen3_5Attn()
+    x = torch.randn(1, 4, 16, dtype=torch.bfloat16)
+    cos = torch.ones(1, 4, 8, dtype=torch.bfloat16)
+    sin = torch.zeros(1, 4, 8, dtype=torch.bfloat16)
+
+    # 1. When Hopper FA3 gate allows dispatch, routes through contiguous BSHD partial_rope(unsqueeze_dim=2) -> FA3.
+    monkeypatch.setattr(qwen3_5, "_can_use_hopper_fa3_for_qwen3_5", lambda *a, **kw: True)
+    out, weights = fused_attn_fwd(attn, x, (cos, sin), None, cu_seq_lens_q=torch.tensor([0, 4], dtype=torch.int32))
+    assert out.shape == (1, 4, 16) and weights is None
+    assert rope_udims == [2]
+    assert len(fa3_calls) == 1 and fa3_calls[0]["attn_implementation"] == "flash_attention_3"
+    assert fa3_calls[0]["q_contig"] and fa3_calls[0]["k_contig"] and fa3_calls[0]["v_contig"]
+    assert not fa2_calls
+
+    # 2. When gate refuses (non-Hopper / deterministic / cache / dropout / tree / unverified), falls back to FA2.
+    monkeypatch.setattr(qwen3_5, "_can_use_hopper_fa3_for_qwen3_5", lambda *a, **kw: False)
+    out2, _ = fused_attn_fwd(attn, x, (cos, sin), None)
+    assert out2.shape == (1, 4, 16) and len(fa2_calls) == 1 and fa2_calls[0] == "flash_attention_2"
+
+    # 3. Guard matrix on real _can_use_hopper_fa3_for_qwen3_5 (CPU tensors always refused).
+    assert not qwen3_5._can_use_hopper_fa3_for_qwen3_5(attn, x, None, 0.0, {})
+    assert not qwen3_5._can_use_hopper_fa3_for_qwen3_5(attn, x, object(), 0.0, {})
+    assert not qwen3_5._can_use_hopper_fa3_for_qwen3_5(attn, x, None, 0.1, {})
+    assert not qwen3_5._can_use_hopper_fa3_for_qwen3_5(attn, x, None, 0.0, {TREE_ATTENTION_KEY: {}})
+    assert not qwen3_5._can_use_hopper_fa3_for_qwen3_5(attn, x, None, 0.0, {"softcap": 50.0})
+    assert not qwen3_5._can_use_hopper_fa3_for_qwen3_5(attn, x, None, 0.0, {"sliding_window": 128})
+    assert not qwen3_5._can_use_hopper_fa3_for_qwen3_5(attn, x, None, 0.0, {"s_aux": torch.zeros(2)})
+    assert not qwen3_5._can_use_hopper_fa3_for_qwen3_5(attn, x, None, 0.0, {"output_attentions": True})
+
+
+def test_rebind_swiglu_mlps_and_qwen3_attention_packed_lora_integration(monkeypatch):
+    def _wrap_lora(linear: nn.Linear) -> peft_lora_layer.Linear:
+        linear.weight.requires_grad_(False)
+        cfg = LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0)
+        mod = peft_lora_layer.Linear(linear, adapter_name="default", config=cfg, r=4, lora_alpha=8, lora_dropout=0.0)
+        with torch.no_grad():
+            mod.lora_A["default"].weight.normal_(0.0, 0.1)
+            mod.lora_B["default"].weight.normal_(0.0, 0.1)
+        return mod
+
+    class LigerSwiGLUMLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = nn.Linear(16, 32, bias=False)
+            self.up_proj = nn.Linear(16, 32, bias=False)
+            self.down_proj = nn.Linear(32, 16, bias=False)
+
+        def forward(self, x):
+            return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+    class Qwen3_5MoeMLP(nn.Module):
+        def __init__(self, act_fn):
+            super().__init__()
+            self.gate_proj = nn.Linear(16, 24, bias=False)
+            self.up_proj = nn.Linear(16, 24, bias=False)
+            self.down_proj = nn.Linear(24, 16, bias=False)
+            self.act_fn = act_fn
+
+        def forward(self, x):
+            return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+    class _Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = types.SimpleNamespace(model_type="qwen3")
+            self.mlp_liger = LigerSwiGLUMLP()
+            self.mlp_silu = Qwen3_5MoeMLP(nn.SiLU())
+            self.mlp_gelu = Qwen3_5MoeMLP(nn.GELU())
+            self.mlp_hooked = LigerSwiGLUMLP()
+            self.mlp_hooked.register_forward_hook(lambda m, inp, out: out)
+
+    m = _Model()
+    rebind_qwen3_5_and_qwen3_norms(m)
+    assert "forward" in m.mlp_liger.__dict__
+    assert "forward" in m.mlp_silu.__dict__
+    assert "forward" not in m.mlp_gelu.__dict__
+    assert "forward" not in m.mlp_hooked.__dict__
+
+    # Simulate PEFT wrapping AFTER finalize_loaded_model -> rebound forward survives and packs frozen base weights.
+    m.mlp_liger.gate_proj = _wrap_lora(m.mlp_liger.gate_proj)
+    m.mlp_liger.up_proj = _wrap_lora(m.mlp_liger.up_proj)
+    m.mlp_liger.down_proj = _wrap_lora(m.mlp_liger.down_proj)
+    x = torch.randn(2, 4, 16, requires_grad=True)
+    y = m.mlp_liger(x)
+    y.sum().backward()
+    assert getattr(m.mlp_liger, "_halo_packed_gate_up", None) is not None
+    assert (
+        m.mlp_liger.gate_proj.get_base_layer().weight.untyped_storage().data_ptr()
+        == m.mlp_liger.up_proj.get_base_layer().weight.untyped_storage().data_ptr()
+    )
+
+    # Verify Qwen3Attention patched forward uses packed QKV LoRA and calls qwen3_modeling.apply_rotary_pos_emb.
+    rope_seen: list[str] = []
+    monkeypatch.setattr(
+        qwen3_5.qwen3_modeling,
+        "apply_rotary_pos_emb",
+        lambda q, k, cos, sin: (rope_seen.append("called") or q, k),
+    )
+    monkeypatch.setattr(
+        qwen3_5.ALL_ATTENTION_FUNCTIONS,
+        "get_interface",
+        lambda impl, default: (lambda mod, q, k, v, mask, **kw: (q.transpose(1, 2).contiguous(), None)),
+    )
+
+    class _FakeQwen3Attn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = types.SimpleNamespace(_attn_implementation="eager")
+            self.layer_idx = 0
+            self.head_dim = 8
+            self.scaling = 8**-0.5
+            self.attention_dropout = 0.0
+            self.sliding_window = None
+            self.q_proj = _wrap_lora(nn.Linear(16, 16, bias=False))
+            self.k_proj = _wrap_lora(nn.Linear(16, 8, bias=False))
+            self.v_proj = _wrap_lora(nn.Linear(16, 8, bias=False))
+            self.o_proj = _wrap_lora(nn.Linear(16, 16, bias=False))
+            self.q_norm = lambda t: t
+            self.k_norm = lambda t: t
+
+    q3_attn = _FakeQwen3Attn()
+    q3_fwd = qwen3_5._build_fused_qwen3_attn_forward(lambda *a, **kw: None)
+    out, _ = q3_fwd(
+        q3_attn, torch.randn(1, 3, 16, requires_grad=True), (torch.ones(1, 3, 8), torch.zeros(1, 3, 8)), None
+    )
+    assert out.shape == (1, 3, 16)
+    assert rope_seen == ["called"]
+    assert getattr(q3_attn, "_halo_packed_qkv", None) is not None
 
 
 if __name__ == "__main__":

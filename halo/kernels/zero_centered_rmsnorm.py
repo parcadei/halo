@@ -55,17 +55,17 @@ def _bwd_launch_config(width: int) -> tuple[int, int]:
     return block_n, 16
 
 
-@triton.jit(do_not_specialize=["n_rows", "stride_x", "stride_y", "eps"])
+@triton.jit(do_not_specialize=["n_rows", "stride_x_step", "eps"])
 def _zero_centered_rmsnorm_fwd_kernel(
     x_ptr,
     w_ptr,
     y_ptr,
     rstd_ptr,
     n_rows,
-    stride_x,
-    stride_y,
+    stride_x_step,
     eps,
     D: tl.constexpr,
+    STRIDE_X_SCALE: tl.constexpr,
     BLOCK_N: tl.constexpr,
     ROWS: tl.constexpr,
 ):
@@ -76,19 +76,20 @@ def _zero_centered_rmsnorm_fwd_kernel(
     col_mask = cols < D
     mask = row_mask[:, None] & col_mask[None, :]
     cols64 = cols.to(tl.int64)
+    stride_x64 = (tl.full([], 1, tl.int64) * stride_x_step) * STRIDE_X_SCALE
 
-    x_f32 = tl.load(x_ptr + rows[:, None] * stride_x + cols64[None, :], mask=mask, other=0.0).to(tl.float32)
+    x_f32 = tl.load(x_ptr + rows[:, None] * stride_x64 + cols64[None, :], mask=mask, other=0.0).to(tl.float32)
     w_f32 = tl.load(w_ptr + cols64, mask=col_mask, other=0.0).to(tl.float32)
 
     mean_sq = tl.sum(x_f32 * x_f32, axis=1) / D
     rstd = tl.rsqrt(mean_sq + eps)
     y_f32 = (x_f32 * rstd[:, None]) * (1.0 + w_f32[None, :])
 
-    tl.store(y_ptr + rows[:, None] * stride_y + cols64[None, :], y_f32.to(y_ptr.dtype.element_ty), mask=mask)
+    tl.store(y_ptr + rows[:, None] * D + cols64[None, :], y_f32.to(y_ptr.dtype.element_ty), mask=mask)
     tl.store(rstd_ptr + rows, rstd, mask=row_mask)
 
 
-@triton.jit(do_not_specialize=["n_rows", "stride_x", "stride_dy", "stride_dx", "num_blocks"])
+@triton.jit(do_not_specialize=["n_rows", "stride_x_step", "stride_dy_step", "num_blocks"])
 def _zero_centered_rmsnorm_bwd_kernel(
     x_ptr,
     w_ptr,
@@ -97,11 +98,12 @@ def _zero_centered_rmsnorm_bwd_kernel(
     dx_ptr,
     partial_dw_ptr,
     n_rows,
-    stride_x,
-    stride_dy,
-    stride_dx,
+    stride_x_step,
+    stride_dy_step,
     num_blocks,
     D: tl.constexpr,
+    STRIDE_X_SCALE: tl.constexpr,
+    STRIDE_DY_SCALE: tl.constexpr,
     BLOCK_N: tl.constexpr,
     COMPUTE_DX: tl.constexpr,
     COMPUTE_DW: tl.constexpr,
@@ -112,14 +114,16 @@ def _zero_centered_rmsnorm_bwd_kernel(
     cols = tl.arange(0, BLOCK_N)
     col_mask = cols < D
     cols64 = cols.to(tl.int64)
+    stride_x64 = (tl.full([], 1, tl.int64) * stride_x_step) * STRIDE_X_SCALE
+    stride_dy64 = (tl.full([], 1, tl.int64) * stride_dy_step) * STRIDE_DY_SCALE
 
     w_scale = 1.0 + tl.load(w_ptr + cols64, mask=col_mask, other=0.0).to(tl.float32)
     dw_acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
 
     for row in range(pid, n_rows, num_blocks):
         row64 = zero64 + row
-        x_f32 = tl.load(x_ptr + row64 * stride_x + cols64, mask=col_mask, other=0.0).to(tl.float32)
-        dy_f32 = tl.load(dy_ptr + row64 * stride_dy + cols64, mask=col_mask, other=0.0).to(tl.float32)
+        x_f32 = tl.load(x_ptr + row64 * stride_x64 + cols64, mask=col_mask, other=0.0).to(tl.float32)
+        dy_f32 = tl.load(dy_ptr + row64 * stride_dy64 + cols64, mask=col_mask, other=0.0).to(tl.float32)
         rstd = tl.load(rstd_ptr + row64).to(tl.float32)
         x_hat = x_f32 * rstd
 
@@ -129,7 +133,7 @@ def _zero_centered_rmsnorm_bwd_kernel(
             m = dy_f32 * w_scale
             c = tl.sum(m * x_hat, axis=0) / D
             dx_f32 = rstd * (m - x_hat * c)
-            tl.store(dx_ptr + row64 * stride_dx + cols64, dx_f32.to(dx_ptr.dtype.element_ty), mask=col_mask)
+            tl.store(dx_ptr + row64 * D + cols64, dx_f32.to(dx_ptr.dtype.element_ty), mask=col_mask)
 
     if COMPUTE_DW:
         tl.store(partial_dw_ptr + pid64 * D + cols64, dw_acc, mask=col_mask)
@@ -164,6 +168,7 @@ class _ZeroCenteredRMSNormFunction(torch.autograd.Function):
         rstd = torch.empty(n_rows, device=x.device, dtype=torch.float32)
         if n_rows > 0:
             block_n, rows_per_cta, num_warps = _fwd_launch_config(width)
+            stride_x_scale = 8 if stride_x % 8 == 0 else 1
             grid = (triton.cdiv(n_rows, rows_per_cta),)
             _zero_centered_rmsnorm_fwd_kernel[grid](
                 x_view,
@@ -171,10 +176,10 @@ class _ZeroCenteredRMSNormFunction(torch.autograd.Function):
                 y,
                 rstd,
                 n_rows,
-                stride_x,
-                width,
+                stride_x // stride_x_scale,
                 float(eps),
                 D=width,
+                STRIDE_X_SCALE=stride_x_scale,
                 BLOCK_N=block_n,
                 ROWS=rows_per_cta,
                 num_warps=num_warps,
@@ -200,6 +205,8 @@ class _ZeroCenteredRMSNormFunction(torch.autograd.Function):
         block_n, num_warps = _bwd_launch_config(width)
         num_blocks = min(n_rows, _BWD_MAX_BLOCKS) if need_dw else min(n_rows, _BWD_MAX_BLOCKS * 4)
         partial_dw = torch.empty((num_blocks, width), device=w_c.device, dtype=torch.float32) if need_dw else rstd
+        stride_x_scale = 8 if ctx.stride_x % 8 == 0 else 1
+        stride_dy_scale = 8 if stride_dy % 8 == 0 else 1
         _zero_centered_rmsnorm_bwd_kernel[(num_blocks,)](
             x_view,
             w_c,
@@ -208,11 +215,12 @@ class _ZeroCenteredRMSNormFunction(torch.autograd.Function):
             dx,
             partial_dw,
             n_rows,
-            ctx.stride_x,
-            stride_dy,
-            width,
+            ctx.stride_x // stride_x_scale,
+            stride_dy // stride_dy_scale,
             num_blocks,
             D=width,
+            STRIDE_X_SCALE=stride_x_scale,
+            STRIDE_DY_SCALE=stride_dy_scale,
             BLOCK_N=block_n,
             COMPUTE_DX=need_dx,
             COMPUTE_DW=need_dw,
