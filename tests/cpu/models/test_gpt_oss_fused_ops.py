@@ -18,18 +18,31 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import GptOssConfig, GptOssForCausalLM, TrainerCallback
+from transformers import modeling_flash_attention_utils as flash_utils
+from transformers.integrations import flash_attention as fa_integ
+from transformers.models.gpt_oss import modeling_gpt_oss
+from transformers.models.gpt_oss.modeling_gpt_oss import load_balancing_loss_func
 
 try:
-    from halo.optimizers.adamw_bf16 import AdamWBF16
+    from halo.optimizers.adamw_bf16 import AdamWBF16, _cached_param_index
 except ImportError:
     AdamWBF16 = None
+    _cached_param_index = None
 
 from halo.callbacks.model_flops import _is_expert_param
+from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.checkpoint.tools.ep_shard_merge import group_expert_weights
 from halo.distributed.context_parallel.families import GptOssUlyssesAttention
 from halo.distributed.expert_parallel.deepep.backends import _ElasticBackend
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
+from halo.distributed.fsdp import (
+    EP_LAYERS_PER_UNIT,
+    LAYERS_PER_UNIT,
+    IdentityParamSet,
+    _layer_units,
+    layers_per_shard_group,
+)
 from halo.distributed.tensor_parallel import local_linears, parallelize_attention
 from halo.kernels.fused_grad_norm import _build_norm_index_table, fused_grad_norm_sq
 from halo.kernels.gptoss_linear_ce import (
@@ -42,16 +55,24 @@ from halo.kernels.gptoss_moe_fused import (
     GptOssFusedGluBiasSplit,
     GptOssGatherPermute,
     GptOssWeightedUnpermuteBias,
+    _seg_num_splits,
+    pad_last_dim_zero,
     segmented_sum_by_offs,
 )
 from halo.kernels.gptoss_rope import apply_gptoss_half_rope_qk
 from halo.kernels.gptoss_sink_rescale import sink_rescale_fwd, sink_rescale_grad_s
 from halo.models.attention.gpt_oss_sinks import _wrap_hopper_flash_entry
 from halo.models.families import gpt_oss as gpt_oss_family
-from halo.models.families.gpt_oss import apply_gpt_oss_patches, compute_compacted_flce_loss
+from halo.models.families.gpt_oss import (
+    UPSTREAM_GPT_OSS_ATTENTION_FORWARD,
+    apply_gpt_oss_patches,
+    compute_compacted_flce_loss,
+    compute_gpt_oss_aux_loss,
+)
 from halo.models.gradient_checkpointing import RecomputeScope
 from halo.models.moe.expert_layout import to_hub_expert_tensors
 from halo.models.moe.family_specs import GPT_OSS
+from halo.optimizers.stochastic_rounding import sr_param_index
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
 from halo.trainers.parallelism.grad_sync import GradientSyncMixin
 from tests.common.distributed import fake_process_group_mesh
@@ -949,6 +970,329 @@ def test_new_triton_kernels_obey_int64_indexing_and_explicit_predicates(rel_path
                     assert sub.test.id in constexpr_names, (
                         f"{rel_path}:{sub.lineno} uses bare runtime `if {sub.test.id}:` inside @triton.jit"
                     )
+
+
+# ---------------------------------------------------------------------------
+# 10. Adaptive segmented splits, fused wire pad, zero-sync FLCE, batched aux
+#     loss, zero-transpose attention, contiguous MoE metrics, FSDP2 EP units
+# ---------------------------------------------------------------------------
+
+
+def test_seg_num_splits_and_pad_last_dim_zero_contracts():
+    assert _seg_num_splits(512, 16) == 1
+    assert _seg_num_splits(1024, 16) == 1
+    assert _seg_num_splits(16384, 0) == 1
+    assert _seg_num_splits(16384, 16) == 32
+    assert _seg_num_splits(16384, 4) == 64
+    assert _seg_num_splits(16384, 64) == 16
+
+    torch.manual_seed(73)
+    x = torch.randn(5, 20, dtype=torch.bfloat16)
+    assert pad_last_dim_zero(x, 20) is x
+    padded = pad_last_dim_zero(x, 32)
+    assert padded.shape == (5, 32) and padded.dtype is torch.bfloat16
+    assert torch.equal(padded[:, :20], x)
+    assert torch.count_nonzero(padded[:, 20:]) == 0
+
+    # Non-contiguous 3D input and empty input.
+    x3 = torch.randn(2, 6, 24)[:, ::2, :18]
+    p3 = pad_last_dim_zero(x3, 32)
+    assert p3.shape == (2, 3, 32) and torch.equal(p3[..., :18], x3) and torch.count_nonzero(p3[..., 18:]) == 0
+    empty = torch.empty((0, 20), dtype=torch.bfloat16)
+    p_empty = pad_last_dim_zero(empty, 32)
+    assert p_empty.shape == (0, 32) and p_empty.dtype is torch.bfloat16
+
+
+@pytest.mark.parametrize("wire_hidden", [24, 32], ids=["exact", "padded_tail"])
+def test_gptoss_weighted_unpermute_fp32_weights_bf16_experts_and_empty_rows(wire_hidden):
+    torch.manual_seed(79)
+    n_tokens, top_k, num_experts, hidden = 9, 2, 4, 24
+    assignments = torch.randint(0, num_experts, (n_tokens, top_k))
+    assignments = torch.where(assignments == 1, torch.zeros_like(assignments), assignments)
+    raw_weights = F.softmax(torch.randn(n_tokens, top_k), dim=-1)
+
+    flat_e = assignments.reshape(-1)
+    order = torch.argsort(flat_e, stable=True)
+    sorted_eids = flat_e[order]
+    sorted_tok = order // top_k
+    sorted_w0 = raw_weights.reshape(-1)[order].to(torch.float32)
+    counts = torch.bincount(sorted_eids, minlength=num_experts)
+    offs = counts.to(torch.int32).cumsum(0)
+    n_sorted = sorted_tok.numel()
+    inv_map = torch.full((n_tokens, top_k), n_sorted, dtype=torch.long)
+    seen = [0] * n_tokens
+    for j, tok in enumerate(sorted_tok.tolist()):
+        inv_map[tok, seen[tok]] = j
+        seen[tok] += 1
+
+    down0 = torch.randn(n_sorted, hidden, dtype=torch.bfloat16)
+    bias0 = torch.randn(num_experts, hidden, dtype=torch.bfloat16)
+    cotangent = torch.randn(n_tokens, wire_hidden, dtype=torch.bfloat16)
+    if wire_hidden > hidden:
+        cotangent[:, hidden:] = 777.0
+
+    down = down0.clone().requires_grad_(True)
+    bias = bias0.clone().requires_grad_(True)
+    w = sorted_w0.clone().requires_grad_(True)
+    out = GptOssWeightedUnpermuteBias.apply(down, bias, w, sorted_tok, sorted_eids, offs, inv_map, wire_hidden)
+    out.backward(cotangent)
+
+    r_down = down0.clone().requires_grad_(True)
+    r_bias = bias0.clone().requires_grad_(True)
+    r_w = sorted_w0.clone().requires_grad_(True)
+    y = (r_down + r_bias.index_select(0, sorted_eids)).float() * r_w.unsqueeze(-1)
+    ref_out = torch.zeros(n_tokens, hidden, dtype=torch.float32)
+    ref_out.index_add_(0, sorted_tok, y)
+    ref_out = ref_out.to(torch.bfloat16)
+    ref_out.backward(cotangent[:, :hidden])
+
+    assert out.dtype is torch.bfloat16 and w.grad.dtype is torch.float32
+    torch.testing.assert_close(out[:, :hidden], ref_out, rtol=2e-2, atol=2e-2)
+    if wire_hidden > hidden:
+        assert torch.count_nonzero(out[:, hidden:]) == 0
+    torch.testing.assert_close(down.grad, r_down.grad, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(bias.grad, r_bias.grad, rtol=2e-2, atol=2e-2)
+    assert torch.count_nonzero(bias.grad[1]) == 0
+    torch.testing.assert_close(w.grad, r_w.grad, rtol=2e-2, atol=2e-2)
+
+    # Empty n_sorted == 0 paths across all three fused autograd functions emit exact zero d_bias.
+    zero_offs = torch.zeros(num_experts, dtype=torch.int32)
+    empty_eids = torch.empty((0,), dtype=torch.long)
+    empty_tok = torch.empty((0,), dtype=torch.long)
+    empty_inv = torch.empty((0, top_k), dtype=torch.long)
+    e_down = torch.empty((0, hidden), dtype=torch.bfloat16, requires_grad=True)
+    e_bias = bias0.clone().requires_grad_(True)
+    e_w = torch.empty((0,), dtype=torch.float32, requires_grad=True)
+    e_out = GptOssWeightedUnpermuteBias.apply(e_down, e_bias, e_w, empty_tok, empty_eids, zero_offs, empty_inv, hidden)
+    e_out.backward(torch.empty_like(e_out))
+    assert e_bias.grad.shape == bias0.shape and torch.count_nonzero(e_bias.grad) == 0
+
+    # Split GLU with only one trainable bias.
+    g = torch.randn(4, 16, requires_grad=True)
+    u = torch.randn(4, 16, requires_grad=True)
+    gb = torch.randn(2, 16, requires_grad=True)
+    ub = torch.randn(2, 16, requires_grad=False)
+    o_split = GptOssFusedGluBiasSplit.apply(
+        g, u, gb, ub, torch.tensor([0, 0, 1, 1]), torch.tensor([2, 4], dtype=torch.int32), 1.702, 7.0
+    )
+    o_split.sum().backward()
+    assert gb.grad is not None and ub.grad is None
+
+
+@pytest.mark.parametrize("case", ["partial_ignore", "all_valid", "all_ignore", "shift_labels"])
+def test_compacted_flce_precomputed_valid_avoids_nonzero_and_matches_exactly(case, monkeypatch):
+    torch.manual_seed(83)
+    batch, seq, hidden, vocab = 2, 10, 16, 32
+    h0 = torch.randn(batch, seq, hidden)
+    w0 = torch.randn(vocab, hidden) * 0.2
+    labels = torch.randint(0, vocab, (batch, seq))
+    if case == "partial_ignore":
+        labels[:, :4] = -100
+    elif case == "all_ignore":
+        labels.fill_(-100)
+    shift_labels = F.pad(labels, (0, 1), value=-100)[:, 1:].contiguous() if case == "shift_labels" else None
+    labels_arg = None if shift_labels is not None else labels
+
+    rh, rw = h0.clone().requires_grad_(True), w0.clone().requires_grad_(True)
+    ref_loss, ref_acc = compute_compacted_flce_loss(
+        rh, rw, labels=labels_arg, shift_labels=shift_labels, return_token_accuracy=True
+    )
+    ref_loss.backward()
+
+    target_flat = (shift_labels if shift_labels is not None else labels[:, 1:]).reshape(-1)
+    valid_mask = target_flat != -100
+    num_valid = int(valid_mask.sum().item())
+
+    def _forbid_nonzero(*_a, **_k):
+        raise AssertionError("precomputed_valid path must not call blocking torch.nonzero")
+
+    monkeypatch.setattr(torch, "nonzero", _forbid_nonzero)
+    h, w = h0.clone().requires_grad_(True), w0.clone().requires_grad_(True)
+    loss, acc = compute_compacted_flce_loss(
+        h,
+        w,
+        labels=labels_arg,
+        shift_labels=shift_labels,
+        return_token_accuracy=True,
+        precomputed_valid=(valid_mask, num_valid),
+    )
+    loss.backward()
+
+    assert torch.equal(loss, ref_loss)
+    assert torch.equal(acc, ref_acc)
+    assert torch.equal(h.grad, rh.grad)
+    assert torch.equal(w.grad, rw.grad)
+
+
+@pytest.mark.parametrize("mask_mode", ["none", "all_ones", "partial"])
+@pytest.mark.parametrize("num_layers", [1, 4], ids=["1layer", "4layers"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_compute_gpt_oss_aux_loss_matches_upstream_loss_and_router_grads(mask_mode, num_layers, dtype):
+    torch.manual_seed(89)
+    batch, seq, num_experts, top_k = 2, 12, 8, 2
+    raw = [torch.randn(batch * seq, num_experts, dtype=dtype) for _ in range(num_layers)]
+    if mask_mode == "none":
+        attn_mask = None
+    elif mask_mode == "all_ones":
+        attn_mask = torch.ones((batch, seq), dtype=torch.long)
+    else:
+        attn_mask = torch.ones((batch, seq), dtype=torch.long)
+        attn_mask[0, -4:] = 0
+        attn_mask[1, :3] = 0
+
+    fast_logits = tuple(t.clone().requires_grad_(True) for t in raw)
+    ref_logits = tuple(t.clone().requires_grad_(True) for t in raw)
+
+    fast_loss = compute_gpt_oss_aux_loss(fast_logits, num_experts, top_k, attn_mask)
+    ref_loss = load_balancing_loss_func(ref_logits, num_experts, top_k, attn_mask)
+    fast_loss.backward()
+    ref_loss.backward()
+
+    tol = 1e-5 if dtype is torch.float32 else 2e-2
+    torch.testing.assert_close(fast_loss, ref_loss, rtol=tol, atol=tol)
+    for fg, rg in zip(fast_logits, ref_logits, strict=True):
+        torch.testing.assert_close(fg.grad, rg.grad, rtol=tol, atol=tol)
+
+    # None falls back to upstream sentinel 0.
+    assert compute_gpt_oss_aux_loss(None, num_experts, top_k, None) == 0
+
+
+def test_zero_transpose_gpt_oss_attention_forward_parity_and_registry_fallback(monkeypatch):
+    apply_gpt_oss_patches()
+    torch.manual_seed(97)
+    cfg = _tiny_gptoss_config(num_hidden_layers=1)
+    model = GptOssForCausalLM(cfg)
+    cfg._attn_implementation = "flash_attention_3"
+    attn = model.model.layers[0].self_attn
+    with torch.no_grad():
+        attn.sinks.normal_(0.0, 0.3)
+    ref_attn = copy.deepcopy(attn)
+
+    def _mock_flash_core(q, k, v, attention_mask, query_length, is_causal, softmax_scale, s_aux=None, **_kw):
+        # Exact [B, S, H, D] GQA causal + sink attention matching flash_attention_forward layout.
+        n_rep = q.shape[2] // k.shape[2]
+        k_exp = k.repeat_interleave(n_rep, dim=2)
+        v_exp = v.repeat_interleave(n_rep, dim=2)
+        scores = torch.einsum("bshd,bthd->bhst", q, k_exp) * softmax_scale
+        if is_causal:
+            causal = torch.triu(torch.ones(query_length, k.shape[1], dtype=torch.bool), diagonal=1)
+            scores = scores.masked_fill(causal.view(1, 1, query_length, k.shape[1]), float("-inf"))
+        if s_aux is not None:
+            sink = s_aux.view(1, q.shape[2], 1, 1).expand(q.shape[0], q.shape[2], query_length, 1)
+            probs = F.softmax(torch.cat((scores, sink), dim=-1), dim=-1)[..., :-1]
+        else:
+            probs = F.softmax(scores, dim=-1)
+        return torch.einsum("bhst,bthd->bshd", probs, v_exp)
+
+    monkeypatch.setattr(flash_utils, "_flash_attention_forward", _mock_flash_core)
+    # 3D [B, S, D//2] cos/sin matching HuggingFace GptOssRotaryEmbedding output.
+    x0 = torch.randn(2, 8, cfg.hidden_size)
+    cos = torch.randn(2, 8, cfg.head_dim // 2)
+    sin = torch.randn(2, 8, cfg.head_dim // 2)
+    cotangent = torch.randn(2, 8, cfg.hidden_size)
+
+    # Verify fallback checks BEFORE forcing fast path on CPU.
+    assert not gpt_oss_family._uses_zero_transpose_flash_attn(attn, x0, None, {})
+    assert not gpt_oss_family._uses_zero_transpose_flash_attn(attn, x0, object(), {})
+    assert not gpt_oss_family._uses_zero_transpose_flash_attn(attn, x0, None, {"output_attentions": True})
+
+    # Verify wrapped registry disables fast path even if tensor were CUDA.
+    fake_cuda_x = SimpleNamespace(is_cuda=True)
+    orig_reg = modeling_gpt_oss.ALL_ATTENTION_FUNCTIONS
+    monkeypatch.setattr(
+        modeling_gpt_oss, "ALL_ATTENTION_FUNCTIONS", SimpleNamespace(get_interface=lambda *_a, **_k: (lambda *a: a))
+    )
+    assert not gpt_oss_family._uses_zero_transpose_flash_attn(attn, fake_cuda_x, None, {})
+    monkeypatch.setattr(modeling_gpt_oss, "ALL_ATTENTION_FUNCTIONS", orig_reg)
+
+    # Force zero-transpose path on CPU and compare against upstream forward + backward.
+    monkeypatch.setattr(gpt_oss_family, "_uses_zero_transpose_flash_attn", lambda *_a, **_k: True)
+    x = x0.clone().requires_grad_(True)
+    out, _ = attn(hidden_states=x, position_embeddings=(cos, sin), attention_mask=None)
+    out.backward(cotangent)
+
+    # Upstream path expects flash_attention_forward to invoke _flash_attention_forward; patch its binding too.
+    monkeypatch.setattr(fa_integ, "_flash_attention_forward", _mock_flash_core)
+    rx = x0.clone().requires_grad_(True)
+    ref_out, _ = UPSTREAM_GPT_OSS_ATTENTION_FORWARD(
+        ref_attn, hidden_states=rx, position_embeddings=(cos, sin), attention_mask=None
+    )
+    ref_out.backward(cotangent)
+
+    torch.testing.assert_close(out, ref_out, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(x.grad, rx.grad, rtol=1e-5, atol=1e-5)
+    for (name, p), (_, rp) in zip(attn.named_parameters(), ref_attn.named_parameters(), strict=True):
+        torch.testing.assert_close(p.grad, rp.grad, rtol=1e-5, atol=1e-5, msg=name)
+
+
+def test_moe_metrics_contiguous_buffer_parity_and_fallback():
+    torch.manual_seed(101)
+    num_layers, num_experts, top_k = 4, 8, 2
+
+    cb_fast = MoEMetricsCallback(topk=top_k, log_every_n_steps=1)
+    cb_ref = MoEMetricsCallback(topk=top_k, log_every_n_steps=1)
+    cb_fast._counters = [None] * num_layers
+    cb_ref._counters = [torch.zeros(num_experts, dtype=torch.float32) for _ in range(num_layers)]
+
+    for step in range(1, 4):
+        for _micro in range(2):
+            for layer_idx in range(num_layers):
+                idx = torch.randint(0, num_experts, (16, top_k))
+                cb_fast._accumulate_into_slot(layer_idx, idx, num_experts, None)
+                cb_ref._accumulate_into_slot(layer_idx, idx, num_experts, None)
+        assert cb_fast._counter_buf is not None
+        assert all(c._base is cb_fast._counter_buf for c in cb_fast._counters)
+        assert cb_ref._counter_buf is None
+
+        state = SimpleNamespace(global_step=step)
+        cb_fast.on_step_end(None, state, None)
+        cb_ref.on_step_end(None, state, None)
+        assert cb_fast._pending == cb_ref._pending
+        assert all(torch.count_nonzero(c) == 0 for c in cb_fast._counters)
+        for fast_rc, ref_rc in zip(cb_fast._run_counts, cb_ref._run_counts, strict=True):
+            assert torch.equal(fast_rc, ref_rc)
+
+    # Replacing a single counter with a different width invalidates the contiguous buffer cleanly.
+    cb_fast._counters[0] = torch.ones(num_experts + 2, dtype=torch.float32)
+    assert cb_fast._contiguous_counter_matrix() is None
+    cb_fast._accumulate_into_slot(0, torch.tensor([[0, 1]]), num_experts + 2, None)
+    assert cb_fast._counter_buf is None and cb_fast._counters[0][0].item() == 2.0
+
+
+def test_fsdp2_ep_coalesced_layer_units_and_byte_cap():
+    assert layers_per_shard_group(False, has_ignored_params=False) == LAYERS_PER_UNIT
+    assert layers_per_shard_group(False, has_ignored_params=True) == EP_LAYERS_PER_UNIT
+    assert layers_per_shard_group(True, has_ignored_params=True) == 1
+
+    # 24 homogeneous layers, each 16 KiB -> packs into 4 units of 6 when byte cap allows.
+    layers = [nn.Linear(64, 64, bias=False) for _ in range(24)]
+    splits = [[] for _ in layers]
+    left_out = [IdentityParamSet() for _ in layers]
+    layer_bytes = 64 * 64 * 4  # 16384 B
+
+    units_full = _layer_units(layers, splits, left_out, EP_LAYERS_PER_UNIT, max_unit_bytes=layer_bytes * 6)
+    assert units_full == [list(range(i, i + 6)) for i in range(0, 24, 6)]
+
+    # Tight byte cap (2.5 layers) splits every 2 layers despite EP_LAYERS_PER_UNIT=6.
+    units_capped = _layer_units(layers, splits, left_out, EP_LAYERS_PER_UNIT, max_unit_bytes=int(layer_bytes * 2.5))
+    assert units_capped == [list(range(i, i + 2)) for i in range(0, 24, 2)]
+
+    # Mixed dtype still opens a new unit at the dtype boundary.
+    layers[3] = layers[3].to(torch.bfloat16)
+    units_mixed = _layer_units(
+        layers[:8], splits[:8], left_out[:8], EP_LAYERS_PER_UNIT, max_unit_bytes=layer_bytes * 6
+    )
+    assert units_mixed == [[0, 1, 2], [3], [4, 5, 6, 7]]
+
+
+@pytest.mark.skipif(AdamWBF16 is None, reason="triton not installed on host")
+def test_adamw_bf16_state_dict_has_no_internal_cache_keys():
+    p = nn.Parameter(torch.randn(16, dtype=torch.bfloat16))
+    p.grad = torch.randn(16, dtype=torch.bfloat16)
+    opt = AdamWBF16([("model.layers.0.weight", p)], lr=1e-3, use_triton=False)
+    opt.step()
+    assert set(opt.state[p].keys()) == {"step", "exp_avg", "exp_avg_sq"}
+    assert _cached_param_index("model.layers.0.weight") == sr_param_index("model.layers.0.weight")
 
 
 if __name__ == "__main__":

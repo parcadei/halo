@@ -162,7 +162,8 @@ class EPGptOssMoELayer(EPMoELayerBase):
                 experts, weights = self._replay_router_choice(logits, experts.long(), weights.float())
 
         result = self._dispatch_compute_combine(flat, experts, weights, input_dtype)
-        return result.view(B, S, H), logits.to(input_dtype)
+        logits_out = logits if logits.dtype == input_dtype else logits.to(input_dtype)
+        return result.view(B, S, H), logits_out
 
     def _expert_forward(self, idx: int, x: torch.Tensor) -> torch.Tensor:
         """One local expert from this rank's layout: ETP keeps gate/up de-interleaved, every other mode interleaved."""
@@ -245,10 +246,14 @@ class EPGptOssMoELayer(EPMoELayerBase):
         with torch.amp.autocast("cuda", dtype=output_dtype):
             down_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
+        if down_out.dtype != output_dtype:
+            down_out = down_out.to(output_dtype)
+        # Keep sorted_weights in fp32 (DeepEP's native wire dtype) to skip 3 fp32<->bf16 casts per layer;
+        # the fused unpermute kernel loads weights as fp32 in both directions.
         return GptOssWeightedUnpermuteBias.apply(
-            down_out.to(output_dtype),
+            down_out,
             getattr(self, "down_proj_bias", None),
-            sorted_weights.to(output_dtype),
+            sorted_weights,
             sorted_token_idx,
             sorted_expert_ids,
             offs,
@@ -278,7 +283,9 @@ class EPGptOssMoELayer(EPMoELayerBase):
                     gate_up = gate_up + MoEExpertBiasGather.apply(bias, sorted_expert_ids)
                 gate, up = gate_up.chunk(2, dim=-1)
                 gated = self._gptoss_glu(gate, up)
-            return self._expert_proj(gated.to(output_dtype), "down_proj", offs, output_dtype)
+            if gated.dtype != output_dtype:
+                gated = gated.to(output_dtype)
+            return self._expert_proj(gated, "down_proj", offs, output_dtype)
 
         gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
         gate = self._expert_proj(sorted_tokens, gate_attr, offs, output_dtype)
@@ -295,7 +302,9 @@ class EPGptOssMoELayer(EPMoELayerBase):
             if up_bias is not None:
                 up = up + MoEExpertBiasGather.apply(up_bias, sorted_expert_ids)
             gated = self._gptoss_glu(gate, up)
-        return self._expert_proj(gated.to(output_dtype), "down_proj", offs, output_dtype)
+        if gated.dtype != output_dtype:
+            gated = gated.to(output_dtype)
+        return self._expert_proj(gated, "down_proj", offs, output_dtype)
 
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
         """Every path runs the same Triton kernel and differs only in how the halves reach it: grouped-GEMM and ETP

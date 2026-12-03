@@ -19,11 +19,12 @@ except ImportError:
     triton = None
     tl = None
 
-# 2048 elements/block * 128 blocks/program = 262,144 elements/program (512 KiB of bf16 per CTA).
-_BLOCK_SIZE = 2048
-_BLOCKS_PER_PROGRAM = 128
+# 4096 elements/block * 64 blocks/program = 262,144 elements/program (512 KiB of bf16 per CTA).
+_BLOCK_SIZE = 4096
+_BLOCKS_PER_PROGRAM = 64
 _ELEMS_PER_PROGRAM = _BLOCK_SIZE * _BLOCKS_PER_PROGRAM
 _NUM_WARPS = 8
+_VEC_ALIGN_BYTES = 16
 
 # Binary-search table size: 8 static probes cover up to 256 tensors in a single compiled binary per dtype.
 _MAX_TENSORS_PER_LAUNCH = 256
@@ -134,8 +135,11 @@ if triton is not None:
         NUM_HALVINGS: tl.constexpr,
         BLOCKS_PER_PROGRAM: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
+        VEC_ALIGNED: tl.constexpr,
+        ALIGN_ELEMS: tl.constexpr,
     ):
-        """Deterministic fp32 sum-of-squares across up to ``TABLE_SIZE`` contiguous tensors; one partial per CTA."""
+        """Deterministic fp32 sum-of-squares across up to ``TABLE_SIZE`` contiguous tensors; one partial per CTA.
+        Uses 128-bit alignment hints and ``evict_first`` streaming loads with an unmasked full-block inner loop."""
         pid32 = tl.program_id(0)
         pid = pid32.to(tl.int64)
         tensor = 0
@@ -148,17 +152,28 @@ if triton is not None:
         first_prog = tl.load(index_table + t_i64)
         n_elements = tl.load(index_table + nt_i64 + t_i64)
         elem_off = tl.load(index_table + 2 * nt_i64 + t_i64)
+        if VEC_ALIGNED:
+            n_elements = tl.multiple_of(n_elements, ALIGN_ELEMS)
+            elem_off = tl.multiple_of(elem_off, ALIGN_ELEMS)
 
-        first_block = ((pid - first_prog) * BLOCKS_PER_PROGRAM).to(tl.int32)
-        total_blocks = tl.cdiv(n_elements, BLOCK_SIZE).to(tl.int32)
+        first_block = (pid - first_prog) * BLOCKS_PER_PROGRAM
+        n_full_blocks = n_elements // BLOCK_SIZE
+        total_blocks = tl.cdiv(n_elements, BLOCK_SIZE)
         end_block = tl.minimum(first_block + BLOCKS_PER_PROGRAM, total_blocks)
+        full_end = tl.minimum(end_block, n_full_blocks)
 
+        tensor_ptr = base_ptr + elem_off
         acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
-        lane = tl.arange(0, BLOCK_SIZE).to(tl.int64)
-        for block in range(first_block, end_block):
-            offsets = tl.cast(block, tl.int64) * BLOCK_SIZE + lane
+        lane = tl.arange(0, BLOCK_SIZE)
+        for block in range(first_block, full_end):
+            offsets = block * BLOCK_SIZE + lane
+            vals = tl.load(tensor_ptr + offsets, eviction_policy="evict_first").to(tl.float32)
+            acc += vals * vals
+
+        if end_block > full_end:
+            offsets = full_end * BLOCK_SIZE + lane
             mask = offsets < n_elements
-            vals = tl.load(base_ptr + elem_off + offsets, mask=mask, other=0.0).to(tl.float32)
+            vals = tl.load(tensor_ptr + offsets, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             acc += vals * vals
 
         tl.store(partials_ptr + pid, tl.sum(acc, axis=0))
@@ -179,7 +194,7 @@ def fused_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     if triton is None:
         return _foreach_grad_norm_sq(shards, device=device)
 
-    groups: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = defaultdict(list)
+    groups: dict[tuple[torch.device, torch.dtype, bool], list[torch.Tensor]] = defaultdict(list)
     fallback: list[torch.Tensor] = []
     for shard in shards:
         if (
@@ -188,7 +203,9 @@ def fused_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
             and shard.dtype in _SUPPORTED_DTYPES
             and 0 < shard.numel() < _MAX_SINGLE_TENSOR_NUMEL
         ):
-            groups[(shard.device, shard.dtype)].append(shard)
+            align_elems = _VEC_ALIGN_BYTES // shard.element_size()
+            is_aligned = (shard.data_ptr() % _VEC_ALIGN_BYTES == 0) and (shard.numel() % align_elems == 0)
+            groups[(shard.device, shard.dtype, is_aligned)].append(shard)
         else:
             fallback.append(shard)
 
@@ -196,7 +213,7 @@ def fused_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
         return _foreach_grad_norm_sq(fallback, device=device)
 
     total: torch.Tensor | None = None
-    for (shard_device, _dtype), group in groups.items():
+    for (shard_device, _dtype, is_aligned), group in groups.items():
         if len(group) == 1 and group[0].numel() < _ELEMS_PER_PROGRAM:
             fallback.append(group[0])
             continue
@@ -207,6 +224,7 @@ def fused_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
                 fallback.extend(rejected)
             if not accepted or num_programs == 0:
                 continue
+            align_elems = (_VEC_ALIGN_BYTES // accepted[0].element_size()) if is_aligned else 1
             dev_index, slot = _stage_index_table(shard_device, index)
             partials = torch.empty((num_programs,), device=shard_device, dtype=torch.float32)
             _fused_grad_norm_sq_kernel[(num_programs,)](
@@ -218,6 +236,8 @@ def fused_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
                 NUM_HALVINGS=_NUM_HALVINGS,
                 BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
                 BLOCK_SIZE=_BLOCK_SIZE,
+                VEC_ALIGNED=is_aligned,
+                ALIGN_ELEMS=align_elems,
                 num_warps=_NUM_WARPS,
             )
             slot.event.record(torch.cuda.current_stream(shard_device))

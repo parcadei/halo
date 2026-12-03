@@ -7,11 +7,19 @@ import logging
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+from transformers import modeling_flash_attention_utils as _flash_utils
+from transformers.integrations.flash_attention import (
+    _use_top_left_mask,
+    flash_attention_forward,
+    get_target_dtype,
+)
 from transformers.modeling_outputs import MoeCausalLMOutputWithPast
 from transformers.models.gpt_oss import modeling_gpt_oss
 from transformers.models.gpt_oss.modeling_gpt_oss import load_balancing_loss_func
 
 from halo.kernels.gptoss_linear_ce import big_chunk_linear_cross_entropy_sum
+from halo.kernels.gptoss_rope import apply_gptoss_half_rope_qk
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
@@ -20,9 +28,131 @@ logger = logging.getLogger(__name__)
 
 # Matches ``halo.model_loading.liger.dispatch.LIGER_APPLIED_CONFIG_ATTR`` without an upward import.
 _LIGER_APPLIED_CONFIG_ATTR = "_halo_liger_applied_config"
+_ZERO_TRANSPOSE_FLASH_IMPLS = frozenset({"flash_attention_2", "flash_attention_3", "flash_attention_4"})
+_VALID_COUNT_RING_SLOTS = 4
 
-# Captured before ``apply_gpt_oss_patches`` rebinds ``GptOssForCausalLM.forward``.
+# Captured before ``apply_gpt_oss_patches`` rebinds ``GptOssForCausalLM.forward`` and ``GptOssAttention.forward``.
 UPSTREAM_GPT_OSS_CAUSAL_LM_FORWARD = modeling_gpt_oss.GptOssForCausalLM.forward
+UPSTREAM_GPT_OSS_ATTENTION_FORWARD = modeling_gpt_oss.GptOssAttention.forward
+
+
+class _ValidCountSlot:
+    """One reusable 8-byte pinned host scalar + completion event for zero-stall pre-forward valid-token counting."""
+
+    __slots__ = ("event", "pinned", "used")
+
+    def __init__(self) -> None:
+        self.pinned = torch.empty((), dtype=torch.int64, pin_memory=True)
+        self.event = torch.cuda.Event()
+        self.used = False
+
+
+class _ValidCountRing:
+    __slots__ = ("_cursor", "_slots")
+
+    def __init__(self) -> None:
+        self._slots: list[_ValidCountSlot] = []
+        self._cursor = 0
+
+    def acquire(self) -> _ValidCountSlot:
+        if len(self._slots) < _VALID_COUNT_RING_SLOTS:
+            slot = _ValidCountSlot()
+            self._slots.append(slot)
+            return slot
+        slot = self._slots[self._cursor]
+        self._cursor = (self._cursor + 1) % _VALID_COUNT_RING_SLOTS
+        if slot.used and not slot.event.query():
+            slot.event.synchronize()
+        return slot
+
+
+_valid_count_rings: dict[torch.device, _ValidCountRing] = {}
+
+
+def _start_async_valid_count(
+    labels: torch.Tensor | None,
+    shift_labels: torch.Tensor | None,
+    ignore_index: int,
+) -> tuple[torch.Tensor, _ValidCountSlot] | None:
+    """Queue the supervised-token count and its 8-byte pinned D2H copy BEFORE the backbone layers launch so it
+    completes in the first ~10 us while CPU submits layers 0..N-1, eliminating the end-of-forward ``torch.nonzero``
+    host sync stall."""
+    if shift_labels is not None:
+        target_slice = shift_labels.reshape(-1)
+    elif labels is not None and labels.ndim >= 2 and labels.size(1) > 1:
+        target_slice = labels[:, 1:].reshape(-1)
+    else:
+        return None
+    if not target_slice.is_cuda or target_slice.numel() == 0:
+        return None
+    device = target_slice.device
+    ring = _valid_count_rings.get(device)
+    if ring is None:
+        ring = _ValidCountRing()
+        _valid_count_rings[device] = ring
+    slot = ring.acquire()
+    valid_mask = target_slice != ignore_index
+    count_gpu = valid_mask.sum(dtype=torch.int64)
+    slot.pinned.copy_(count_gpu, non_blocking=True)
+    slot.event.record(torch.cuda.current_stream(device))
+    slot.used = True
+    return valid_mask, slot
+
+
+def _finish_async_valid_count(handle: tuple[torch.Tensor, _ValidCountSlot] | None) -> tuple[torch.Tensor, int] | None:
+    if handle is None:
+        return None
+    valid_mask, slot = handle
+    slot.event.synchronize()
+    return valid_mask, int(slot.pinned.item())
+
+
+def compute_gpt_oss_aux_loss(
+    gate_logits: tuple[torch.Tensor, ...] | None,
+    num_experts: int,
+    top_k: int,
+    attention_mask: torch.Tensor | None = None,
+) -> torch.Tensor | int:
+    """Batched algebraic equivalent of ``load_balancing_loss_func``: concatenates uniform per-layer router logits into
+    one ``[L * N, E]`` pass (4 ops instead of ``24 * 6`` per-layer ops) with identical loss and router gradients."""
+    if gate_logits is None or not isinstance(gate_logits, tuple) or len(gate_logits) == 0:
+        return load_balancing_loss_func(gate_logits, num_experts, top_k, attention_mask)
+    first = gate_logits[0]
+    if not isinstance(first, torch.Tensor) or first.ndim != 2 or first.shape[1] != num_experts:
+        return load_balancing_loss_func(gate_logits, num_experts, top_k, attention_mask)
+    device = first.device
+    shape0 = first.shape
+    if not all(isinstance(g, torch.Tensor) and g.device == device and g.shape == shape0 for g in gate_logits):
+        return load_balancing_loss_func(gate_logits, num_experts, top_k, attention_mask)
+
+    num_layers = len(gate_logits)
+    stacked = gate_logits[0] if num_layers == 1 else torch.cat(gate_logits, dim=0)
+    routing_weights = F.softmax(stacked, dim=-1)
+    _, selected_experts = torch.topk(routing_weights, top_k, dim=-1)
+
+    if attention_mask is None:
+        histc_dtype = torch.float32 if device.type in ("cpu", "mps") else torch.int32
+        tokens_per_expert_sum = torch.histc(
+            selected_experts.reshape(-1).to(histc_dtype), bins=num_experts, min=0, max=num_experts
+        ).to(torch.float32)
+        router_prob_sum = routing_weights.float().sum(dim=0)
+        total_rows: torch.Tensor | float = float(stacked.shape[0])
+    else:
+        flat_mask = attention_mask.reshape(-1).to(device=device, dtype=torch.float32)
+        if flat_mask.numel() != shape0[0]:
+            return load_balancing_loss_func(gate_logits, num_experts, top_k, attention_mask)
+        mask_all = flat_mask if num_layers == 1 else flat_mask.repeat(num_layers)
+        mask_topk = mask_all.unsqueeze(-1).expand(-1, top_k).reshape(-1)
+        tokens_per_expert_sum = torch.zeros(num_experts, dtype=torch.float32, device=device).scatter_add_(
+            0, selected_experts.reshape(-1), mask_topk
+        )
+        router_prob_sum = (routing_weights.float() * mask_all.unsqueeze(-1)).sum(dim=0)
+        total_rows = flat_mask.sum() * float(num_layers)
+
+    tokens_per_expert = tokens_per_expert_sum / total_rows
+    router_prob_per_expert = router_prob_sum / total_rows
+    overall_loss = torch.sum(tokens_per_expert * router_prob_per_expert.unsqueeze(0))
+    return overall_loss * num_experts
 
 
 def compute_compacted_flce_loss(
@@ -35,9 +165,11 @@ def compute_compacted_flce_loss(
     ignore_index: int = LABEL_IGNORE_INDEX,
     return_token_accuracy: bool = False,
     chunk_rows: int | None = None,
+    precomputed_valid: tuple[torch.Tensor, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Compacted big-chunk linear cross-entropy over supervised (non-``ignore_index``) positions with zero backward
-    host sync. Uses Triton online-softmax CE on CUDA and chunked fp32 CE off CUDA."""
+    host sync. Uses Triton online-softmax CE on CUDA and chunked fp32 CE off CUDA. When ``precomputed_valid`` supplies
+    ``(valid_mask, num_valid)`` from before the backbone ran, uses ``torch.nonzero_static`` for zero forward sync."""
     if shift_labels is None:
         if labels is None:
             raise ValueError("compute_compacted_flce_loss requires labels or shift_labels")
@@ -52,8 +184,13 @@ def compute_compacted_flce_loss(
         flat_targets = shift_labels.reshape(-1)
 
     total_rows = flat_targets.numel()
-    valid_idx = torch.nonzero(flat_targets != ignore_index, as_tuple=False).squeeze(-1)
-    num_valid = valid_idx.numel()
+    valid_idx: torch.Tensor | None = None
+    if precomputed_valid is not None and precomputed_valid[0].numel() == total_rows:
+        valid_mask, num_valid = precomputed_valid
+    else:
+        valid_idx = torch.nonzero(flat_targets != ignore_index, as_tuple=False).squeeze(-1)
+        num_valid = valid_idx.numel()
+        valid_mask = None
 
     if num_valid == 0:
         # Graph-connected zero so FSDP2/DDP backward hooks on lm_head and backbone still fire.
@@ -65,6 +202,8 @@ def compute_compacted_flce_loss(
         compact_hidden = flat_hidden.contiguous()
         compact_targets = flat_targets.contiguous()
     else:
+        if valid_idx is None:
+            valid_idx = torch.nonzero_static(valid_mask, size=num_valid).squeeze(-1)
         compact_hidden = flat_hidden.index_select(0, valid_idx)
         compact_targets = flat_targets.index_select(0, valid_idx)
 
@@ -187,6 +326,8 @@ def _gpt_oss_causal_lm_forward(
     output_router_logits = (
         output_router_logits if output_router_logits is not None else self.config.output_router_logits
     )
+    # Launch the 8-byte valid-token count BEFORE the 24 backbone layers so its D2H completes long before lm_head.
+    valid_count_handle = _start_async_valid_count(labels, shift_labels, ignore_index)
     outputs = self.model(
         input_ids=input_ids,
         attention_mask=attention_mask,
@@ -199,6 +340,7 @@ def _gpt_oss_causal_lm_forward(
     )
 
     hidden_states = outputs.last_hidden_state
+    precomputed_valid = _finish_async_valid_count(valid_count_handle)
     loss, token_accuracy = compute_compacted_flce_loss(
         hidden_states,
         self.lm_head.weight,
@@ -207,11 +349,12 @@ def _gpt_oss_causal_lm_forward(
         num_items_in_batch=num_items_in_batch,
         ignore_index=ignore_index,
         return_token_accuracy=return_token_accuracy,
+        precomputed_valid=precomputed_valid,
     )
 
     aux_loss = None
     if output_router_logits:
-        aux_loss = load_balancing_loss_func(
+        aux_loss = compute_gpt_oss_aux_loss(
             outputs.router_logits,
             self.num_experts,
             self.num_experts_per_tok,
@@ -234,28 +377,133 @@ def _gpt_oss_causal_lm_forward(
     return out
 
 
-def apply_gpt_oss_patches() -> None:
-    """Install aux-loss-aware compacted FLCE on ``GptOssForCausalLM.forward``. Idempotent."""
-    causal_lm = modeling_gpt_oss.GptOssForCausalLM
-    if causal_lm.forward is _gpt_oss_causal_lm_forward:
-        return
-    verify_upstream_parameters(
-        UPSTREAM_GPT_OSS_CAUSAL_LM_FORWARD,
-        (
-            "self",
-            "input_ids",
-            "attention_mask",
-            "position_ids",
-            "cache",
-            "inputs_embeds",
-            "labels",
-            "use_cache",
-            "output_router_logits",
-            "logits_to_keep",
-            "kwargs",
-        ),
-        "_gpt_oss_causal_lm_forward",
+def _uses_zero_transpose_flash_attn(
+    attn: nn.Module,
+    hidden_states: torch.Tensor,
+    cache,
+    kwargs: dict,
+) -> bool:
+    """Whether ``GptOssAttention.forward`` can stay in contiguous ``[B, S, H, D]`` across QKV projection, fused
+    half-width RoPE, and FlashAttention (eliminating 4 full-tensor transpose copies per layer fwd+bwd)."""
+    if cache is not None or kwargs.get("output_attentions", False):
+        return False
+    if not hidden_states.is_cuda:
+        return False
+    impl = getattr(attn.config, "_attn_implementation", None)
+    if impl not in _ZERO_TRANSPOSE_FLASH_IMPLS:
+        return False
+    # Respect TreeAttentionRegistry / PositionIdsInjectingRegistry or user-replaced attention interfaces.
+    return modeling_gpt_oss.ALL_ATTENTION_FUNCTIONS.get_interface(impl, None) is flash_attention_forward
+
+
+def _gpt_oss_attention_forward(
+    self,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    attention_mask: torch.Tensor | None,
+    cache=None,
+    **kwargs,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    if cache is None and "past_key_values" in kwargs:
+        cache = kwargs.pop("past_key_values")
+    if not _uses_zero_transpose_flash_attn(self, hidden_states, cache, kwargs):
+        return UPSTREAM_GPT_OSS_ATTENTION_FORWARD(
+            self,
+            hidden_states=hidden_states,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            cache=cache,
+            **kwargs,
+        )
+
+    input_shape = hidden_states.shape[:-1]
+    hidden_shape = (*input_shape, -1, self.head_dim)
+    query_states = self.q_proj(hidden_states).view(hidden_shape)
+    key_states = self.k_proj(hidden_states).view(hidden_shape)
+    value_states = self.v_proj(hidden_states).view(hidden_shape)
+
+    cos, sin = position_embeddings
+    query_states, key_states = apply_gptoss_half_rope_qk(query_states, key_states, cos, sin)
+
+    if any(dim == 0 for dim in query_states.shape):
+        raise ValueError(
+            "Tensor query has shape with a zero dimension.\n"
+            "FlashAttention does not support inputs with dim=0.\n"
+            "Please check your input shapes or use SDPA instead."
+        )
+
+    head_dim, v_head_dim = query_states.shape[-1], value_states.shape[-1]
+    if v_head_dim != head_dim:
+        value_states = F.pad(value_states, [0, head_dim - v_head_dim])
+
+    target_dtype = get_target_dtype(query_states, self)
+    is_causal = kwargs.pop("is_causal", None)
+    is_causal = is_causal if is_causal is not None else self.is_causal
+    s_aux = self.sinks
+    s_aux_arg = (
+        (s_aux if s_aux.dtype == query_states.dtype else s_aux.to(query_states.dtype)) if s_aux is not None else None
     )
-    causal_lm.forward = _gpt_oss_causal_lm_forward
-    if is_global_main_process():
-        logger.info("Installed aux-loss-aware compacted FLCE on GptOssForCausalLM.forward")
+
+    attn_output = _flash_utils._flash_attention_forward(
+        query_states,
+        key_states,
+        value_states,
+        attention_mask,
+        query_length=query_states.shape[1],
+        is_causal=is_causal,
+        dropout=0.0 if not self.training else self.attention_dropout,
+        softmax_scale=self.scaling,
+        sliding_window=self.sliding_window,
+        use_top_left_mask=_use_top_left_mask,
+        target_dtype=target_dtype,
+        attn_implementation=self.config._attn_implementation,
+        layer_idx=self.layer_idx if hasattr(self, "layer_idx") else None,
+        s_aux=s_aux_arg,
+        **kwargs,
+    )
+    if v_head_dim != head_dim:
+        attn_output = attn_output[..., :v_head_dim]
+
+    attn_output = attn_output.reshape(*input_shape, -1)
+    if not attn_output.is_contiguous():
+        attn_output = attn_output.contiguous()
+    attn_output = self.o_proj(attn_output)
+    return attn_output, None
+
+
+def apply_gpt_oss_patches() -> None:
+    """Install aux-loss-aware compacted FLCE on ``GptOssForCausalLM.forward`` and zero-transpose fused RoPE on
+    ``GptOssAttention.forward``. Idempotent."""
+    causal_lm = modeling_gpt_oss.GptOssForCausalLM
+    if causal_lm.forward is not _gpt_oss_causal_lm_forward:
+        verify_upstream_parameters(
+            UPSTREAM_GPT_OSS_CAUSAL_LM_FORWARD,
+            (
+                "self",
+                "input_ids",
+                "attention_mask",
+                "position_ids",
+                "cache",
+                "inputs_embeds",
+                "labels",
+                "use_cache",
+                "output_router_logits",
+                "logits_to_keep",
+                "kwargs",
+            ),
+            "_gpt_oss_causal_lm_forward",
+        )
+        causal_lm.forward = _gpt_oss_causal_lm_forward
+        if is_global_main_process():
+            logger.info("Installed aux-loss-aware compacted FLCE on GptOssForCausalLM.forward")
+
+    attn_cls = modeling_gpt_oss.GptOssAttention
+    if attn_cls.forward is not _gpt_oss_attention_forward:
+        verify_upstream_parameters(
+            UPSTREAM_GPT_OSS_ATTENTION_FORWARD,
+            ("self", "hidden_states", "position_embeddings", "attention_mask", "cache", "kwargs"),
+            "_gpt_oss_attention_forward",
+        )
+        attn_cls.forward = _gpt_oss_attention_forward
+        if is_global_main_process():
+            logger.info("Installed zero-transpose fused half-width RoPE on GptOssAttention.forward")

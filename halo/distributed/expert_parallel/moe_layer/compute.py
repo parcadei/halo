@@ -311,7 +311,10 @@ class EPExpertComputeMixin:
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
     ) -> torch.Tensor:
         """``x @ W[weight_attr]`` over the base weight alone; a layer whose base is no parameter overrides it."""
-        return self._grouped_mm(x, getattr(self, weight_attr).to(out_dtype), offs=offs)
+        weight = getattr(self, weight_attr)
+        if weight.dtype != out_dtype:
+            weight = weight.to(out_dtype)
+        return self._grouped_mm(x, weight, offs=offs)
 
     def _grouped_mm(
         self,

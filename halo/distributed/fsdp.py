@@ -45,6 +45,11 @@ logger = logging.getLogger(__name__)
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
+# On EP MoE models under ZeRO-2, FSDP2 manages only attention/norm parameters while experts stay outside FSDP2;
+# packing up to EP_LAYERS_PER_UNIT layers (capped by EP_UNIT_MAX_BYTES) reduces NCCL AllGather/ReduceScatter/chunk_cat
+# counts and post-backward hook overhead ~3x while bounding transient reduce buffers.
+EP_LAYERS_PER_UNIT = 6
+EP_UNIT_MAX_BYTES = 256 * 1024 * 1024
 
 
 class IdentityParamSet:
@@ -196,30 +201,39 @@ def _layer_units(
     left_out: list["IdentityParamSet"],
     layers_per_unit: int,
     calls: Sequence[int] | None = None,
+    *,
+    max_unit_bytes: int | None = None,
 ) -> list[list[int]]:
-    """Indices of consecutive decoder layers, up to ``layers_per_unit`` per unit. A layer whose trainable dtype
-    (outside ``splits`` and ``left_out``) differs from its unit's opens the next, since FSDP2 asserts one per group, and
-    so does a layer called a different number of times per forward (``calls``, a looped model's loop bound): the unit's
-    hooks gather at its first layer and reduce after its last, which a layer called alone between them would skip."""
+    """Indices of consecutive decoder layers, up to ``layers_per_unit`` per unit (and optionally bounded by
+    ``max_unit_bytes`` of trainable FSDP2-managed parameters). A layer whose trainable dtype (outside ``splits`` and
+    ``left_out``) differs from its unit's opens the next, since FSDP2 asserts one per group, and so does a layer called
+    a different number of times per forward (``calls``, a looped model's loop bound): the unit's hooks gather at its
+    first layer and reduce after its last, which a layer called alone between them would skip."""
     units: list[list[int]] = []
     unit_dtypes: set[torch.dtype] = set()
+    unit_bytes = 0
     for index, layer in enumerate(layers):
         in_split = IdentityParamSet(p for module in splits[index] for p in module.parameters())
-        dtypes = {
-            p.dtype for p in layer.parameters() if p.requires_grad and p not in left_out[index] and p not in in_split
-        }
+        managed = [p for p in layer.parameters() if p.requires_grad and p not in left_out[index] and p not in in_split]
+        dtypes = {p.dtype for p in managed}
+        layer_bytes = sum(p.numel() * p.element_size() for p in managed) if max_unit_bytes is not None else 0
         same_calls = calls is None or not units or calls[units[-1][0]] == calls[index]
-        if units and len(units[-1]) < layers_per_unit and len(unit_dtypes | dtypes) <= 1 and same_calls:
+        fits_bytes = max_unit_bytes is None or unit_bytes + layer_bytes <= max_unit_bytes
+        if units and len(units[-1]) < layers_per_unit and len(unit_dtypes | dtypes) <= 1 and same_calls and fits_bytes:
             units[-1].append(index)
             unit_dtypes |= dtypes
+            unit_bytes += layer_bytes
         else:
             units.append([index])
             unit_dtypes = dtypes
+            unit_bytes = layer_bytes
     return units
 
 
-def layers_per_shard_group(reshard_after_forward: bool) -> int:
-    return 1 if reshard_after_forward else LAYERS_PER_UNIT
+def layers_per_shard_group(reshard_after_forward: bool, *, has_ignored_params: bool = False) -> int:
+    if reshard_after_forward:
+        return 1
+    return EP_LAYERS_PER_UNIT if has_ignored_params else LAYERS_PER_UNIT
 
 
 def _install_unit_hooks(unit: list[nn.Module]) -> None:
@@ -374,9 +388,23 @@ def apply_fsdp2_per_layer(
         layers = trunk if head is None else [*trunk, head]
         left_out = [_left_out((layer,), root_reserved) for layer in layers]
         splits = [_uniform_dtype_split(layer, scoped) for layer, scoped in zip(layers, left_out, strict=True)]
-        per_unit = layers_per_shard_group(reshard_after_forward) if layers_per_unit is None else layers_per_unit
+        has_ignored = bool(ignored_params)
+        if layers_per_unit is None:
+            per_unit = layers_per_shard_group(reshard_after_forward, has_ignored_params=has_ignored)
+            max_unit_bytes = EP_UNIT_MAX_BYTES if (not reshard_after_forward and has_ignored) else None
+        else:
+            per_unit = layers_per_unit
+            max_unit_bytes = None
         layer_calls = module_calls(model)
-        units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
+        unit_kwargs = {"max_unit_bytes": max_unit_bytes} if max_unit_bytes is not None else {}
+        units = _layer_units(
+            trunk,
+            splits,
+            left_out,
+            per_unit,
+            [layer_calls.get(id(layer), 1) for layer in trunk],
+            **unit_kwargs,
+        )
         if head is not None:
             units.append([len(trunk)])
         for unit in units:
@@ -433,7 +461,10 @@ def _apply_fsdp2(
         logger.info(f"    - DP group size: {dp_mesh.size()}")
         logger.info(f"    - Mixed precision: {mp_policy.param_dtype}")
         logger.info(f"    - reshard_after_forward: {reshard_after_forward}")
-        logger.info(f"    - Decoder layers per shard group: {layers_per_shard_group(reshard_after_forward)}")
+        logger.info(
+            f"    - Decoder layers per shard group: "
+            f"{layers_per_shard_group(reshard_after_forward, has_ignored_params=bool(ignored_params))}"
+        )
         if not mp_policy.cast_forward_inputs:
             logger.info("    - cast_forward_inputs: False (model maintains an fp32 inter-layer residual)")
         if ignored_params:

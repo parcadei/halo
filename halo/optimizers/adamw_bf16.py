@@ -413,13 +413,30 @@ def _specialization(divisible: Iterable[tuple[bool, ...]]) -> dict[str, bool]:
     return dict(zip(_DIVISIBILITY_FLAGS, distinct.pop(), strict=True))
 
 
-def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdate:
+@functools.lru_cache(maxsize=4096)
+def _cached_param_index(name: str) -> int:
+    return sr_param_index(name)
+
+
+def _fused_update(
+    p: Tensor,
+    name: str,
+    state: dict,
+    group: dict,
+    *,
+    hparams_cache: dict[tuple[int, int], tuple[float, ...]] | None = None,
+) -> _FusedUpdate:
     tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
     step = state["step"]
     # The kernel derives both noise streams from the first seed.
-    seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
-    beta1, beta2 = group["betas"]
-    hparams = (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
+    seed = sr_seed_pair(_SR_KEY, step, _cached_param_index(name))[0]
+    cache_key = (id(group), step)
+    hparams = hparams_cache.get(cache_key) if hparams_cache is not None else None
+    if hparams is None:
+        beta1, beta2 = group["betas"]
+        hparams = (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
+        if hparams_cache is not None:
+            hparams_cache[cache_key] = hparams
     return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
 
 
@@ -442,12 +459,24 @@ def _supports_fused_fp32(p: Tensor, state: dict) -> bool:
     )
 
 
-def _fused_fp32_update(p: Tensor, state: dict, group: dict) -> _FusedUpdate:
+def _fused_fp32_update(
+    p: Tensor,
+    state: dict,
+    group: dict,
+    *,
+    hparams_cache: dict[tuple[int, int], tuple[float, ...]] | None = None,
+) -> _FusedUpdate:
     """Per-tensor record for ``_adam_fp32_kernel``; stores ``1.0 / bc2_sqrt`` from float64 in ``_ROW_BC2_SQRT`` to
     match CUDA ATen's scalar-division reciprocal."""
     tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
-    beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
-    hparams = (beta1, beta2, step_size, 1.0 / bc2_sqrt, eps, wd_factor, 1.0 - beta1, 1.0 - beta2)
+    step = state["step"]
+    cache_key = (id(group), step)
+    hparams = hparams_cache.get(cache_key) if hparams_cache is not None else None
+    if hparams is None:
+        beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, step)
+        hparams = (beta1, beta2, step_size, 1.0 / bc2_sqrt, eps, wd_factor, 1.0 - beta1, 1.0 - beta2)
+        if hparams_cache is not None:
+            hparams_cache[cache_key] = hparams
     return _FusedUpdate(p, tensors, hparams, 0, _divisibility(tensors))
 
 
@@ -707,6 +736,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         pending_fp32: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+        bf16_hparams_cache: dict[tuple[int, int], tuple[float, ...]] = {}
+        fp32_hparams_cache: dict[tuple[int, int], tuple[float, ...]] = {}
         fused_params = []
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
@@ -726,7 +757,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
                     fused_params.append(p)
-                    update = _fused_update(p, name, state, group)
+                    update = _fused_update(p, name, state, group, hparams_cache=bf16_hparams_cache)
                     if not update.tensors[0].numel():
                         continue
                     launch_key = (update.group_key, divisor)
@@ -739,7 +770,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     continue
                 if self._use_triton and p.is_cuda and _supports_fused_fp32(p, state):
                     fused_params.append(p)
-                    update = _fused_fp32_update(p, state, group)
+                    update = _fused_fp32_update(p, state, group, hparams_cache=fp32_hparams_cache)
                     if not update.tensors[0].numel():
                         continue
                     launch_key = (update.group_key, divisor)
@@ -764,7 +795,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         wd_factor,
                         beta1,
                         beta2,
-                        sr_seed_pair(_SR_KEY, state["step"], sr_param_index(name)),
+                        sr_seed_pair(_SR_KEY, state["step"], _cached_param_index(name)),
                         param_scale,
                         skip,
                     )

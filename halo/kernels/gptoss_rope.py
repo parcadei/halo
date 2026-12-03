@@ -11,12 +11,16 @@ except ImportError:
     triton = None
     tl = None
 
-_ROWS_PER_PROGRAM = 4
+_ROWS_PER_PROGRAM = 16
+_ROPE_NUM_WARPS = 4
 
 
 def _rotate_split_halves_torch(
     x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, *, backward: bool = False
 ) -> torch.Tensor:
+    if cos.ndim == x.ndim - 1:
+        cos = cos.unsqueeze(-2)
+        sin = sin.unsqueeze(-2)
     first_half, second_half = x.chunk(2, dim=-1)
     if backward:
         first_ = first_half * cos + second_half * sin
@@ -53,65 +57,53 @@ if triton is not None:
         BLOCK_HALF_D: tl.constexpr,
         ROWS: tl.constexpr,
     ):
-        """Rotate both Q and K in one launch; ``pid_h < n_q_heads`` updates Q, ``pid_h >= n_q_heads`` updates K."""
-        row0 = tl.program_id(0).to(tl.int64) * ROWS
+        """Rotate both Q and K in one launch using a 2D ``[ROWS, BLOCK_HALF_D]`` vectorized tile; ``pid_h < n_q_heads``
+        updates Q, ``pid_h >= n_q_heads`` updates K."""
+        row_offs = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS).to(tl.int64)
         pid_h = tl.program_id(1)
 
         total_i64 = tl.cast(total_rows, tl.int64)
         half_i64 = tl.cast(half_dim, tl.int64)
         d_offs = tl.arange(0, BLOCK_HALF_D)
-        d_mask = d_offs < half_dim
         d_i64 = d_offs.to(tl.int64)
+        mask = (row_offs[:, None] < total_i64) & (d_offs[None, :] < half_dim)
         scs_r = tl.cast(stride_cs_row, tl.int64)
+        cs_off = row_offs[:, None] * scs_r + d_i64[None, :]
+        c = tl.load(cos_ptr + cs_off, mask=mask, other=0.0).to(tl.float32)
+        s = tl.load(sin_ptr + cs_off, mask=mask, other=0.0).to(tl.float32)
 
         if pid_h < n_q_heads:
             head_idx = pid_h.to(tl.int64)
-            sq_r = tl.cast(stride_q_row, tl.int64)
-            sq_h = tl.cast(stride_q_head, tl.int64)
-            soq_r = tl.cast(stride_oq_row, tl.int64)
-            soq_h = tl.cast(stride_oq_head, tl.int64)
-            for r in tl.static_range(ROWS):
-                row = row0 + r
-                mask = d_mask & (row < total_i64)
-                cs_off = row * scs_r + d_i64
-                c = tl.load(cos_ptr + cs_off, mask=mask, other=0.0).to(tl.float32)
-                s = tl.load(sin_ptr + cs_off, mask=mask, other=0.0).to(tl.float32)
-                in_base = row * sq_r + head_idx * sq_h
-                out_base = row * soq_r + head_idx * soq_h
-                x1 = tl.load(q_ptr + in_base + d_i64, mask=mask, other=0.0).to(tl.float32)
-                x2 = tl.load(q_ptr + in_base + half_i64 + d_i64, mask=mask, other=0.0).to(tl.float32)
-                if BACKWARD:
-                    y1 = x1 * c + x2 * s
-                    y2 = x2 * c - x1 * s
-                else:
-                    y1 = x1 * c - x2 * s
-                    y2 = x2 * c + x1 * s
-                tl.store(out_q_ptr + out_base + d_i64, y1.to(out_q_ptr.dtype.element_ty), mask=mask)
-                tl.store(out_q_ptr + out_base + half_i64 + d_i64, y2.to(out_q_ptr.dtype.element_ty), mask=mask)
+            in_base = row_offs[:, None] * tl.cast(stride_q_row, tl.int64) + head_idx * tl.cast(stride_q_head, tl.int64)
+            out_base = row_offs[:, None] * tl.cast(stride_oq_row, tl.int64) + head_idx * tl.cast(
+                stride_oq_head, tl.int64
+            )
+            x1 = tl.load(q_ptr + in_base + d_i64[None, :], mask=mask, other=0.0).to(tl.float32)
+            x2 = tl.load(q_ptr + in_base + half_i64 + d_i64[None, :], mask=mask, other=0.0).to(tl.float32)
+            if BACKWARD:
+                y1 = x1 * c + x2 * s
+                y2 = x2 * c - x1 * s
+            else:
+                y1 = x1 * c - x2 * s
+                y2 = x2 * c + x1 * s
+            tl.store(out_q_ptr + out_base + d_i64[None, :], y1.to(out_q_ptr.dtype.element_ty), mask=mask)
+            tl.store(out_q_ptr + out_base + half_i64 + d_i64[None, :], y2.to(out_q_ptr.dtype.element_ty), mask=mask)
         else:
             head_idx = (pid_h - n_q_heads).to(tl.int64)
-            sk_r = tl.cast(stride_k_row, tl.int64)
-            sk_h = tl.cast(stride_k_head, tl.int64)
-            sok_r = tl.cast(stride_ok_row, tl.int64)
-            sok_h = tl.cast(stride_ok_head, tl.int64)
-            for r in tl.static_range(ROWS):
-                row = row0 + r
-                mask = d_mask & (row < total_i64)
-                cs_off = row * scs_r + d_i64
-                c = tl.load(cos_ptr + cs_off, mask=mask, other=0.0).to(tl.float32)
-                s = tl.load(sin_ptr + cs_off, mask=mask, other=0.0).to(tl.float32)
-                in_base = row * sk_r + head_idx * sk_h
-                out_base = row * sok_r + head_idx * sok_h
-                x1 = tl.load(k_ptr + in_base + d_i64, mask=mask, other=0.0).to(tl.float32)
-                x2 = tl.load(k_ptr + in_base + half_i64 + d_i64, mask=mask, other=0.0).to(tl.float32)
-                if BACKWARD:
-                    y1 = x1 * c + x2 * s
-                    y2 = x2 * c - x1 * s
-                else:
-                    y1 = x1 * c - x2 * s
-                    y2 = x2 * c + x1 * s
-                tl.store(out_k_ptr + out_base + d_i64, y1.to(out_k_ptr.dtype.element_ty), mask=mask)
-                tl.store(out_k_ptr + out_base + half_i64 + d_i64, y2.to(out_k_ptr.dtype.element_ty), mask=mask)
+            in_base = row_offs[:, None] * tl.cast(stride_k_row, tl.int64) + head_idx * tl.cast(stride_k_head, tl.int64)
+            out_base = row_offs[:, None] * tl.cast(stride_ok_row, tl.int64) + head_idx * tl.cast(
+                stride_ok_head, tl.int64
+            )
+            x1 = tl.load(k_ptr + in_base + d_i64[None, :], mask=mask, other=0.0).to(tl.float32)
+            x2 = tl.load(k_ptr + in_base + half_i64 + d_i64[None, :], mask=mask, other=0.0).to(tl.float32)
+            if BACKWARD:
+                y1 = x1 * c + x2 * s
+                y2 = x2 * c - x1 * s
+            else:
+                y1 = x1 * c - x2 * s
+                y2 = x2 * c + x1 * s
+            tl.store(out_k_ptr + out_base + d_i64[None, :], y1.to(out_k_ptr.dtype.element_ty), mask=mask)
+            tl.store(out_k_ptr + out_base + half_i64 + d_i64[None, :], y2.to(out_k_ptr.dtype.element_ty), mask=mask)
 
 
 def _normalize_cos_sin(
@@ -165,6 +157,7 @@ def _launch_half_rope_qk(
         BACKWARD=backward,
         BLOCK_HALF_D=block_half,
         ROWS=_ROWS_PER_PROGRAM,
+        num_warps=_ROPE_NUM_WARPS,
     )
     return out_q, out_k
 

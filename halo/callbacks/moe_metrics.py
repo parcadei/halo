@@ -175,6 +175,7 @@ class MoELoadMetricsBase(TrainerCallback):
         self._pending: dict[str, float] = {}
         # This rank's routed slots per layer since the first counted step, and the record a resume carried.
         self._run_counts: list[torch.Tensor | None] = []
+        self._run_counts_buf: torch.Tensor | None = None
         self._first_counted_step: int | None = None
         self._resumed: dict | None = None
         # Each counted layer's calls per forward where a looped model calls one more than once, else None.
@@ -192,11 +193,32 @@ class MoELoadMetricsBase(TrainerCallback):
             logs.update(self._pending)
             self._pending = {}
 
-    def _count_step(self, global_step: int, per_layer: Sequence[torch.Tensor | None]) -> None:
+    def _count_step(
+        self,
+        global_step: int,
+        per_layer: Sequence[torch.Tensor | None],
+        *,
+        contiguous_buf: torch.Tensor | None = None,
+    ) -> None:
         """Add a step's counts into the running totals. Local and int64: a step adds no collective, and a long run's
         totals stay exact."""
         if self._first_counted_step is None:
             self._first_counted_step = int(global_step)
+        if contiguous_buf is not None:
+            step_int = contiguous_buf.detach().round().to(torch.int64)
+            if self._run_counts_buf is None and not self._run_counts:
+                self._run_counts_buf = step_int
+                self._run_counts = [self._run_counts_buf[i] for i in range(step_int.shape[0])]
+                return
+            if (
+                self._run_counts_buf is not None
+                and self._run_counts_buf.shape == step_int.shape
+                and self._run_counts_buf.device == step_int.device
+                and len(self._run_counts) == step_int.shape[0]
+            ):
+                self._run_counts_buf.add_(step_int)
+                return
+            self._run_counts_buf = None
         if len(self._run_counts) < len(per_layer):
             self._run_counts.extend([None] * (len(per_layer) - len(self._run_counts)))
         for position, counts in enumerate(per_layer):
@@ -259,6 +281,7 @@ class MoELoadMetricsBase(TrainerCallback):
         count from the first step after the resume."""
         self._resumed = record
         self._run_counts = []
+        self._run_counts_buf = None
         self._first_counted_step = None
 
 
@@ -281,6 +304,8 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         self.enable_router_logits = bool(enable_router_logits)
 
         self._counters: list[torch.Tensor | None] = []
+        self._counter_buf: torch.Tensor | None = None
+        self._ones_buf: torch.Tensor | None = None
         self._hook_handles: list = []
         self._model_type: str | None = None
         self._warned_logits_only: set = set()
@@ -320,6 +345,8 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         self._model_type = getattr(cfg, "model_type", type(cfg).__name__)
         # A second train() on the same callback would stack another hook per router and double every count.
         self._remove_hooks()
+        self._counter_buf = None
+        self._ones_buf = None
         routers = declared_routers(model)
         if routers:
             self._counters = [None] * len(routers)
@@ -338,10 +365,58 @@ class MoEMetricsCallback(MoELoadMetricsBase):
                 f"log_every={self.log_every_n_steps})"
             )
 
+    def _contiguous_counter_matrix(self) -> torch.Tensor | None:
+        """Return the backed ``[num_layers, num_experts]`` fp32 buffer when every layer counter is an active view into
+        it, avoiding 24 per-layer D2D ``cudaMemcpyAsync`` copies, 24 int64 casts, and 24 ``zero_()`` calls per step."""
+        buf = self._counter_buf
+        counters = self._counters
+        if buf is None or len(counters) != buf.shape[0] or buf.shape[0] == 0:
+            return None
+        for c in counters:
+            if c is None or c._base is not buf or c.shape[0] != buf.shape[1]:
+                return None
+        return buf
+
+    def _accumulate_into_slot(
+        self, position: int, indices: torch.Tensor, num_experts: int, weights: torch.Tensor | None
+    ) -> None:
+        """Accumulate routed counts into ``self._counters[position]``, backing uniform-width layers with one
+        contiguous ``[num_layers, num_experts]`` buffer and reusing one ``ones`` scratch tensor."""
+        n_layers = len(self._counters)
+        buf = self._counter_buf
+        if buf is None and n_layers > 0 and all(c is None for c in self._counters):
+            buf = torch.zeros((n_layers, num_experts), dtype=torch.float32, device=indices.device)
+            self._counter_buf = buf
+        if (
+            buf is not None
+            and buf.shape == (n_layers, num_experts)
+            and buf.device == indices.device
+            and (self._counters[position] is None or self._counters[position]._base is buf)
+        ):
+            target = self._counters[position]
+            if target is None:
+                target = buf[position]
+                self._counters[position] = target
+            flat = indices.reshape(-1)
+            if flat.dtype != torch.long:
+                flat = flat.long()
+            if weights is None:
+                n = flat.numel()
+                if self._ones_buf is None or self._ones_buf.device != flat.device or self._ones_buf.numel() < n:
+                    self._ones_buf = torch.ones(n, dtype=torch.float32, device=flat.device)
+                occ = self._ones_buf[:n]
+            else:
+                occ = weights.reshape(-1).to(torch.float32)
+            target.scatter_add_(0, flat, occ)
+            return
+        self._counter_buf = None
+        self._counters[position] = accumulate_bincount(self._counters[position], indices, num_experts, weights=weights)
+
     @torch.no_grad()
     def on_step_end(self, args, state, control, **kwargs):
         counters = self._counters
-        self._count_step(state.global_step, counters)
+        buf = self._contiguous_counter_matrix()
+        self._count_step(state.global_step, counters, contiguous_buf=buf)
         # The gate reads rank-uniform trainer state, so no rank can skip the collective below.
         if state.global_step % self.log_every_n_steps != 0:
             self._reset_counters()
@@ -349,11 +424,15 @@ class MoEMetricsCallback(MoELoadMetricsBase):
 
         # Rank-uniform: a rank whose hook captured nothing still joins with the same shape or its peers hang, and on
         # its CUDA device since NCCL rejects CPU tensors.
-        active = [c for c in counters if c is not None]
-        device = active[0].device if active else current_device()
-        num_layers, max_e = rank_max(
-            [len(counters), max((c.shape[0] for c in active), default=0)], group=self.reduce_group
-        )
+        if buf is not None:
+            device = buf.device
+            local_layers, local_max_e = buf.shape[0], buf.shape[1]
+        else:
+            active = [c for c in counters if c is not None]
+            device = active[0].device if active else current_device()
+            local_layers = len(counters)
+            local_max_e = max((c.shape[0] for c in active), default=0)
+        num_layers, max_e = rank_max([local_layers, local_max_e], group=self.reduce_group)
 
         if num_layers == 0 or max_e == 0:
             # Where wiring was declined the reason was logged at train begin, so this warning would misname the cause.
@@ -369,10 +448,14 @@ class MoEMetricsCallback(MoELoadMetricsBase):
                     )
             return
 
-        stacked = torch.zeros(num_layers, max_e, device=device, dtype=torch.float32)
-        for i, c in enumerate(counters):
-            if c is not None:
-                stacked[i, : c.shape[0]] = c
+        if buf is not None and buf.shape == (num_layers, max_e) and buf.device == device:
+            # Local int64 totals are already saved by _count_step above, and _reset_counters zeroes buf below.
+            stacked = buf
+        else:
+            stacked = torch.zeros(num_layers, max_e, device=device, dtype=torch.float32)
+            for i, c in enumerate(counters):
+                if c is not None:
+                    stacked[i, : c.shape[0]] = c
 
         if get_global_world_size() > 1:
             dist.all_reduce(stacked, op=dist.ReduceOp.SUM, group=self.reduce_group)
@@ -413,9 +496,7 @@ class MoEMetricsCallback(MoELoadMetricsBase):
                 )
             if indices is None:
                 indices = torch.topk(logits, self.topk, dim=-1).indices
-            self._counters[position] = accumulate_bincount(
-                self._counters[position], indices, logits.shape[-1], weights=resolve_expert_load_weights(indices)
-            )
+            self._accumulate_into_slot(position, indices, logits.shape[-1], resolve_expert_load_weights(indices))
 
     def _model_output_hook(self, module, inputs, output):
         """Fallback: per-layer logits off the model output, for a modeling declaring no router."""
@@ -427,11 +508,10 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         with torch.no_grad():
             if len(self._counters) != len(router_logits):
                 self._counters = [None] * len(router_logits)
+                self._counter_buf = None
             for i, logits in enumerate(router_logits):
                 _, top_idx = torch.topk(logits, self.topk, dim=-1)
-                self._counters[i] = accumulate_bincount(
-                    self._counters[i], top_idx, logits.shape[-1], weights=resolve_expert_load_weights(top_idx)
-                )
+                self._accumulate_into_slot(i, top_idx, logits.shape[-1], resolve_expert_load_weights(top_idx))
 
     def _remove_hooks(self) -> None:
         for handle in self._hook_handles:
@@ -440,6 +520,10 @@ class MoEMetricsCallback(MoELoadMetricsBase):
 
     def _reset_counters(self) -> None:
         """Done each optimizer step, logged or not, so each metric covers one."""
+        buf = self._contiguous_counter_matrix()
+        if buf is not None:
+            buf.zero_()
+            return
         for counter in self._counters:
             if counter is not None:
                 counter.zero_()
