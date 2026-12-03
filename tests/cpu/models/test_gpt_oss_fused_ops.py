@@ -40,6 +40,7 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.backends import _ElasticBackend
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
 from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
+from halo.distributed.expert_parallel.moe_layer import grad_sync as moe_grad_sync
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.fsdp import (
     EP_LAYERS_PER_UNIT,
@@ -100,6 +101,7 @@ from halo.models.moe.expert_layout import to_hub_expert_tensors
 from halo.models.moe.family_specs import GPT_OSS
 from halo.optimizers.stochastic_rounding import sr_param_index
 from halo.trainers.parallelism import grad_clipping as gc_mod
+from halo.trainers.parallelism import grad_sync as trainer_grad_sync
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
 from halo.trainers.parallelism.grad_sync import GradientSyncMixin
 from tests.common.distributed import fake_process_group_mesh
@@ -1539,14 +1541,27 @@ def test_sonic_moe_ep_dispatch_compute_combine_async_deferred_dw_order_and_parit
 
     monkeypatch.setattr(gptoss_sonic_moe, "sonic_varlen_k_gemm", _spy_vk)
 
+    # Prove EPGptOssSonicDispatchComputeCombine forward + backward performs ZERO nested torch.autograd.grad
+    # calls and ZERO host-to-device torch.tensor(...) allocations in build_lpt_schedule.
+    def _forbid_nested_autograd(*_a, **_k):
+        raise AssertionError("EPGptOssSonicDispatchComputeCombine must not call nested torch.autograd.grad")
+
+    def _forbid_host_tensor(*_a, **_k):
+        raise AssertionError("SonicMoE forward/backward must stay 100% on-device with zero torch.tensor H2D copies")
+
     x0 = torch.randn(2, 6, 24) * 0.4
     cotangent = torch.randn(2, 6, 24) * 0.5
 
     x = x0.clone().requires_grad_(True)
     layer._sonic_norm_step_token = 42
     layer._sonic_norm_sq_record = None
+    # Warm up first outside the guards (warmup legitimately builds synthetic tensors and runs autograd.grad).
+    layer._warm_expert_kernels(x.device, x.dtype, 24, 2)
+    monkeypatch.setattr(torch.autograd, "grad", _forbid_nested_autograd)
+    monkeypatch.setattr(gptoss_sonic_moe.torch, "tensor", _forbid_host_tensor)
     out, logits = layer(x)
     out.backward(cotangent)
+    monkeypatch.undo()
 
     # Exact deferred-dW async overlap order: dispatch_backward_async -> dW2 -> dW1 -> wait_event!
     assert events == ["dispatch_backward_async", "dw", "dw", "wait_event"]
@@ -1576,6 +1591,17 @@ def test_verify_quack_distinct_buffer_parity_catches_stale_tma_and_empty_expert_
     def _healthy_gemm(
         A, B, *, out, cu_seqlens_m=None, cu_seqlens_k=None, A_idx=None, batch_idx_permute=None, tuned=False
     ):
+        # Enforce QuACK TVM-FFI's strict int32 contract on all varlen / scheduler metadata tensors.
+        if cu_seqlens_m is not None:
+            assert cu_seqlens_m.dtype is torch.int32, f"cu_seqlens_m must be int32, got {cu_seqlens_m.dtype}"
+        if cu_seqlens_k is not None:
+            assert cu_seqlens_k.dtype is torch.int32, f"cu_seqlens_k must be int32, got {cu_seqlens_k.dtype}"
+        if A_idx is not None:
+            assert A_idx.dtype is torch.int32, f"A_idx must be int32, got {A_idx.dtype}"
+        if batch_idx_permute is not None:
+            assert batch_idx_permute.dtype is torch.int32, (
+                f"batch_idx_permute must be int32, got {batch_idx_permute.dtype}"
+            )
         if cu_seqlens_m is not None:
             out.copy_(_ref_varlen_m(A, B, cu_seqlens_m[1:], A_idx))
         else:
@@ -1850,6 +1876,30 @@ def test_auto_tapesac_continuous_solver_seq_scaling_moe_only_and_bitwise_grads()
     k_unscaled, _, _ = resolve_continuous_policy(step, 24, 38_000, seq_scale=1.0)
     assert k_scaled > k_unscaled
 
+    # Extreme batch=max tight budget falls back cleanly to 24/24 full checkpointing (OOM-proof).
+    assert resolve_continuous_policy(step, 24, 1_000, seq_scale=1.0, allow_moe_only=True, mlp_recompute_bytes=350)[
+        :2
+    ] == (
+        24,
+        False,
+    )
+
+    # Headroom floor enforces >= 10 GiB on a 24 GiB GPU even when fraction=0.80 (14 GiB cap, not 19.2 GiB).
+    gib = 2**30
+    real_step = StepMemory(
+        peak=8 * gib,
+        head_phase_peak=7 * gib,
+        backward_peak=8 * gib,
+        layer_recompute_bytes=100 * 2**20,
+        layer_input_bytes=10 * 2**20,
+        reserved_peak=8 * gib,
+        non_torch_bytes=0,
+    )
+    assert plan_budget_bytes_for_fraction(real_step, 24 * gib, 0.80) == 14 * gib
+    assert plan_budget_bytes_for_fraction(real_step, 140 * gib, AUTO_TAPESAC_EP_BUDGET_FRACTION) == int(
+        140 * gib * AUTO_TAPESAC_EP_BUDGET_FRACTION
+    )
+
     # Bitwise gradient parity of continuous full-layer AND MoE-only checkpointing on GptOssForCausalLM!
     torch.manual_seed(139)
     cfg = _tiny_gptoss_config(num_hidden_layers=4, output_router_logits=False, router_aux_loss_coef=0.0)
@@ -1911,6 +1961,79 @@ def test_auto_tapesac_continuous_solver_seq_scaling_moe_only_and_bitwise_grads()
     cb.on_step_end(None, state, None, model=model)
     assert cb.resolved_policy == (0, False)
     assert not any(layer.gradient_checkpointing for layer in model.model.layers)
+
+
+def test_coalesced_router_allreduce_defers_hook_into_one_bucketed_sweep(monkeypatch):
+    hook_calls: list[torch.Tensor] = []
+    bucket_calls: list[tuple[int, object, int]] = []
+
+    monkeypatch.setattr(moe_grad_sync, "build_dp_average_grad_hook", lambda _cfg: lambda p: hook_calls.append(p.grad))
+    monkeypatch.setattr(
+        trainer_grad_sync, "agree_grad_presence", lambda params, _g: [p for p in params if p.grad is not None]
+    )
+    monkeypatch.setattr(
+        trainer_grad_sync,
+        "reduce_grads_bucketed",
+        lambda grads, *, op, divisor=1, group=None, fp32=False: bucket_calls.append((len(grads), op, divisor)),
+    )
+
+    class _MiniEPLayer(moe_grad_sync.EPGradSyncMixin, nn.Module):
+        def __init__(self, ep_cfg):
+            super().__init__()
+            self.ep_config = ep_cfg
+            self._grad_sync_hooks = []
+            self.router = nn.Linear(8, 4)
+            self._defer_dp_average_to_sweep = False
+            self._install_gradient_sync_hooks()
+
+        def _live_router_module(self):
+            return self.router
+
+        def replicated_named_params(self):
+            return []
+
+    ep_cfg = SimpleNamespace(
+        uses_backward_grad_hooks=True,
+        has_grad_sync_peers=True,
+        runs_post_backward_sweep=True,
+        sweep_reduces_across_replicas=False,
+        stage_world_size=2,
+        expert_tp_size=1,
+        expert_replica_group=None,
+        dp_scope_group="dp_group",
+        fp32_grad_reduce=False,
+        expert_lora=None,
+    )
+    layers = [_MiniEPLayer(ep_cfg) for _ in range(3)]
+    x = torch.randn(4, 8)
+
+    # Standalone (flag False): per-param hook fires during backward (6 calls for 3 layers x weight+bias).
+    sum(layer.router(x).sum() for layer in layers).backward()
+    assert len(hook_calls) == 6
+
+    # Trainer-deferred (flag True): 0 per-param hook calls during backward, 1 single bucketed AllReduce in sweep!
+    hook_calls.clear()
+    for layer in layers:
+        layer.zero_grad(set_to_none=True)
+        layer._defer_dp_average_to_sweep = True
+    sum(layer.router(x).sum() for layer in layers).backward()
+    assert len(hook_calls) == 0
+
+    class _SweepStub(GradientSyncMixin):
+        def __init__(self):
+            self._ep_config = ep_cfg
+            self.state = SimpleNamespace(global_step=1)
+            self._defer_expert_divide_active = False
+
+        def _ep_layers(self):
+            return layers
+
+        def _classify_deferred_params(self, _cfg):
+            return [], [], []
+
+    _SweepStub()._run_deferred_grad_sweep()
+    assert len(bucket_calls) == 1
+    assert bucket_calls[0][0] == 6 and bucket_calls[0][2] == 2
 
 
 if __name__ == "__main__":

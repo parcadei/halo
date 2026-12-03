@@ -20,10 +20,12 @@ CHECKPOINTING_OFF = 0
 # step, so an EP group plans with more headroom than its measured step showed.
 DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.75
-# Conservative ceiling for automatic continuous TapeSAC relaxation on EP/CP runs (leaves 28% headroom for
-# routing skew, sequence-length peaks, and allocator fragmentation).
+# Conservative ceiling for automatic continuous TapeSAC relaxation on EP/CP runs (leaves >= max(10 GiB, 14%)
+# headroom and caps EP at 72% for routing skew, sequence-length peaks, and allocator fragmentation).
 AUTO_TAPESAC_EP_BUDGET_FRACTION = 0.72
 AUTO_TAPESAC_DENSE_BUDGET_FRACTION = 0.80
+AUTO_TAPESAC_MIN_HEADROOM_BYTES = 10 * 2**30
+AUTO_TAPESAC_MIN_HEADROOM_FRACTION = 0.14
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
 )
@@ -216,8 +218,13 @@ def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> i
 
 
 def plan_budget_bytes_for_fraction(step: StepMemory, total_device_bytes: int, fraction: float) -> int:
-    """Device budget for an explicit ``fraction``, net of non-torch memory and scaled by observed fragmentation."""
-    device_share = max(0, int(total_device_bytes * fraction) - step.non_torch_bytes)
+    """Device budget for an explicit ``fraction`` subject to a ``>= max(10 GiB, 14%)`` headroom floor (when
+    ``total_device_bytes`` is a real GPU size > 10 GiB), net of non-torch memory and scaled by fragmentation."""
+    headroom = int(total_device_bytes * AUTO_TAPESAC_MIN_HEADROOM_FRACTION)
+    if total_device_bytes > AUTO_TAPESAC_MIN_HEADROOM_BYTES:
+        headroom = max(headroom, AUTO_TAPESAC_MIN_HEADROOM_BYTES)
+    capped_total = min(int(total_device_bytes * fraction), max(0, total_device_bytes - headroom))
+    device_share = max(0, capped_total - step.non_torch_bytes)
     return device_share * step.peak // max(step.reserved_peak, step.peak, 1)
 
 

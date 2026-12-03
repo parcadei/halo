@@ -522,15 +522,29 @@ class DistributedTrainerMixin(
             )
 
     def _install_ep_layer_hooks(self) -> None:
-        if self._ep_layers():
+        ep_layers = self._ep_layers()
+        if ep_layers:
             # The loop calls this model, which may reach the EP-patched one through .forward(), running none of its
             # hooks; nested in this one's, the patched model's hook opens no second scope.
             register_forward_generation_hook(self.model)
         # modules_to_save swaps in a router copy the ctor-time DP-sync hook never saw.
         if find_peft_model(self.model) is not None:
-            attached = sum(module.reattach_dp_average_grad_hooks() for module in self._ep_layers())
+            attached = sum(module.reattach_dp_average_grad_hooks() for module in ep_layers)
             if attached and is_global_main_process():
                 logger.info(f"  Re-attached EP router DP-sync hook to {attached} trainable modules_to_save params")
+        # Coalesce single-EP-group router/replicated DP-average AllReduces into one bucketed sweep at backward end
+        # (eliminates 2*num_layers synchronous in-backward NCCL launches competing with DeepEP).
+        ep_cfg = self._ep_config
+        coalesce_router = (
+            os.environ.get("HALO_COALESCE_ROUTER_ALLREDUCE", "1").strip().lower() not in ("0", "false", "no", "off")
+            and ep_cfg is not None
+            and ep_cfg.runs_post_backward_sweep
+            and not ep_cfg.sweep_reduces_across_replicas
+            and ep_cfg.uses_backward_grad_hooks
+            and ep_cfg.has_grad_sync_peers
+        )
+        for layer in ep_layers:
+            layer._defer_dp_average_to_sweep = coalesce_router
 
     def _configure_wrapped_model(self) -> None:
         """Everything that must follow the wrap, in order."""
@@ -643,8 +657,10 @@ class DistributedTrainerMixin(
         if not ep_layers:
             return
         ep_cfg = self._ep_config
+        # Opt-in only: on large MoE layers (>200-800 MB of dW/layer, exceeding L2 cache), a single batched
+        # fused_grad_norm_sq in clip_grad_norm_ saturates HBM3e with 1 launch and 0 per-layer H2D staging copies.
         enabled = (
-            os.environ.get("HALO_EXPERT_NORM_OVERLAP", "1").strip().lower() not in ("0", "false", "no", "off")
+            os.environ.get("HALO_EXPERT_NORM_OVERLAP", "0").strip().lower() not in ("0", "false", "no", "off")
             and getattr(self.args, "gradient_accumulation_steps", 1) == 1
             and ep_cfg is not None
             and not ep_cfg.sweep_reduces_across_replicas

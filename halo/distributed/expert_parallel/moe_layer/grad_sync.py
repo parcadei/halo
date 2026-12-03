@@ -61,9 +61,16 @@ class EPGradSyncMixin:
         if not (self.ep_config.uses_backward_grad_hooks and self.ep_config.has_grad_sync_peers):
             return 0
         dp_hook = build_dp_average_grad_hook(self.ep_config)
+        layer = self
+
+        def _maybe_deferred_dp_hook(param):
+            if getattr(layer, "_defer_dp_average_to_sweep", False):
+                return
+            dp_hook(param)
+
         trainable = [param for _, param in self._dp_averaged_named_params() if param.requires_grad]
         for param in trainable:
-            self._grad_sync_hooks.append(param.register_post_accumulate_grad_hook(dp_hook))
+            self._grad_sync_hooks.append(param.register_post_accumulate_grad_hook(_maybe_deferred_dp_hook))
         return len(trainable)
 
     def _dp_averaged_named_params(self) -> list:

@@ -544,7 +544,7 @@ def maybe_build_auto_tapesac_callback(
     gc_kwargs = getattr(training_config, "gradient_checkpointing_kwargs", None) or {}
     if "every_n_layers" in gc_kwargs or bool(gc_kwargs.get("offload", False)):
         return None
-    if not (parallelism_config.has_ep_group or parallelism_config.is_cp_mode):
+    if not (parallelism_config.has_ep_group or parallelism_config.is_cp_mode or parallelism_config.needs_ep_layers):
         return None
     if (
         parallelism_config.pp_size > 1

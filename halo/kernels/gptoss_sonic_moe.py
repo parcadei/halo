@@ -21,14 +21,11 @@ from halo.kernels.gptoss_moe_fused import (
     _BLOCK_H,
     _FUSED_UNPERM_DBIAS_MAX_HIDDEN,
     _PERM_NUM_WARPS,
-    _SEG_BLOCK_W,
-    _SEG_NUM_WARPS,
     _gather_reduce_with_bias_kernel,
     _glu_tile,
     _gptoss_glu_bias_fwd_kernel,
-    _seg_num_splits,
 )
-from halo.kernels.moe_route_sort import sort_routing_by_expert
+from halo.kernels.moe_route_sort import sort_routing_by_expert_with_dest
 from halo.runtime.ranks import is_global_main_process
 
 try:
@@ -39,6 +36,20 @@ except ImportError:
     tl = None
 
 logger = logging.getLogger(__name__)
+
+# Wider column tile (256 bf16 = 512 B/row) halves partial_ds rows and improves HBM3e coalescing; capping
+# split-K at 8 fills 128 CTAs (1 full wave on H200's 132 SMs for 16 experts) with 4x smaller partial buffers.
+_SONIC_BLOCK_W = 256
+_SONIC_NUM_WARPS = 8
+_SONIC_MAX_SPLITS = 8
+
+
+def _sonic_seg_splits(n_rows: int, num_experts: int) -> int:
+    if num_experts <= 0 or n_rows <= 1024:
+        return 1
+    target = max(1, (128 + num_experts - 1) // num_experts)
+    return min(_SONIC_MAX_SPLITS, target)
+
 
 # Cached per-(device_index, dtype) QuACK capability probe result:
 #   "quack_full"        -> varlen_m/k + A_idx + m-major dW2 view verified on 2 distinct buffers
@@ -138,10 +149,11 @@ def verify_quack_distinct_buffer_parity(
     # padded wire buffer to prove empty segments never leak garbage and TMA handles strided slices.
     num_experts, n_tokens, hidden, wire_hidden, inter = 3, 24, 128, 144, 128
     counts = [16, 0, 16]
-    offs = torch.tensor(counts, dtype=torch.int32, device=device).cumsum(0)
-    cu_offs = F.pad(offs, (1, 0))
+    # Explicit dtype=torch.int32: PyTorch's cumsum(0) promotes int32 -> int64 by default, which QuACK rejects.
+    offs = torch.tensor(counts, dtype=torch.int32, device=device).cumsum(0, dtype=torch.int32)
+    cu_offs = F.pad(offs, (1, 0)).to(torch.int32)
     lpt = torch.tensor([0, 2, 1], dtype=torch.int32, device=device)
-    a_idx = (torch.arange(32, dtype=torch.int32, device=device) * 7) % n_tokens
+    a_idx = ((torch.arange(32, dtype=torch.int32, device=device) * 7) % n_tokens).to(torch.int32)
 
     gen = torch.Generator(device=device).manual_seed(17)
     A1 = (torch.randn((n_tokens, wire_hidden), device=device, dtype=dtype, generator=gen) * 0.5)[:, :hidden]
@@ -239,16 +251,13 @@ def resolve_quack_mode(device: torch.device, dtype: torch.dtype) -> str:
 def build_lpt_schedule(
     counts: tuple[int, ...] | None, offs_i32: torch.Tensor, device: torch.device
 ) -> tuple[torch.Tensor, bool]:
-    """Longest-Processing-Time-First expert permutation ``[E]`` (int32) and whether any expert is empty."""
-    if counts is not None:
-        order = sorted(range(len(counts)), key=lambda e: -counts[e])
-        has_empty = any(c == 0 for c in counts)
-        return torch.tensor(order, dtype=torch.int32, device=device), has_empty
+    """Longest-Processing-Time-First expert permutation ``[E]`` (int32) computed 100% on-device from ``offs_i32``
+    (zero host-to-device ``cudaMemcpyAsync``) and whether any expert is empty."""
     prev = F.pad(offs_i32[:-1], (1, 0))
     cnt = offs_i32 - prev
     order_t = torch.argsort(cnt, descending=True, stable=True).to(torch.int32)
-    # Conservatively assume an expert may be empty when host counts are unavailable (ep_size == 1).
-    return order_t, True
+    has_empty = any(c == 0 for c in counts) if counts is not None else True
+    return order_t, has_empty
 
 
 def sonic_varlen_m_gemm(
@@ -271,14 +280,23 @@ def sonic_varlen_m_gemm(
         if gemm_fn is not None:
             if A.stride(-1) != 1:
                 A = A.contiguous()
+            cu_m = cu_offs if cu_offs.dtype is torch.int32 else cu_offs.to(torch.int32)
+            a_idx = (
+                None
+                if A_idx_i32 is None
+                else (A_idx_i32 if A_idx_i32.dtype is torch.int32 else A_idx_i32.to(torch.int32))
+            )
+            perm = (
+                None if lpt_perm is None else (lpt_perm if lpt_perm.dtype is torch.int32 else lpt_perm.to(torch.int32))
+            )
             out = torch.empty((total_m, out_n), device=A.device, dtype=A.dtype)
             gemm_fn(
                 A,
                 B,
                 out=out,
-                cu_seqlens_m=cu_offs,
-                A_idx=A_idx_i32,
-                batch_idx_permute=lpt_perm,
+                cu_seqlens_m=cu_m,
+                A_idx=a_idx,
+                batch_idx_permute=perm,
                 tuned=False,
             )
             return out
@@ -310,10 +328,16 @@ def sonic_varlen_k_gemm(
                 A_m_major = A_m_major.T.contiguous().T
             if B_kn.stride(-1) != 1:
                 B_kn = B_kn.contiguous()
+            cu_k = cu_offs if cu_offs.dtype is torch.int32 else cu_offs.to(torch.int32)
+            a_idx = (
+                None
+                if A_idx_i32 is None
+                else (A_idx_i32 if A_idx_i32.dtype is torch.int32 else A_idx_i32.to(torch.int32))
+            )
             alloc = torch.zeros if has_empty_expert else torch.empty
             if not transpose_out:
                 out = alloc((num_experts, m_dim, n_dim), device=B_kn.device, dtype=B_kn.dtype)
-                gemm_fn(A_m_major, B_kn, out=out, cu_seqlens_k=cu_offs, A_idx=A_idx_i32, tuned=False)
+                gemm_fn(A_m_major, B_kn, out=out, cu_seqlens_k=cu_k, A_idx=a_idx, tuned=False)
                 return out
             if mode == "quack_full":
                 out = alloc((num_experts, n_dim, m_dim), device=B_kn.device, dtype=B_kn.dtype)
@@ -321,13 +345,13 @@ def sonic_varlen_k_gemm(
                     A_m_major,
                     B_kn,
                     out=out.transpose(-1, -2),
-                    cu_seqlens_k=cu_offs,
-                    A_idx=A_idx_i32,
+                    cu_seqlens_k=cu_k,
+                    A_idx=a_idx,
                     tuned=False,
                 )
                 return out
             out_t = alloc((num_experts, m_dim, n_dim), device=B_kn.device, dtype=B_kn.dtype)
-            gemm_fn(A_m_major, B_kn, out=out_t, cu_seqlens_k=cu_offs, A_idx=A_idx_i32, tuned=False)
+            gemm_fn(A_m_major, B_kn, out=out_t, cu_seqlens_k=cu_k, A_idx=a_idx, tuned=False)
             return out_t.transpose(-1, -2).contiguous()
     return _ref_varlen_k(A_m_major, B_kn, offs_i32, A_idx_i32, transpose_out=transpose_out)
 
@@ -379,11 +403,11 @@ if triton is not None:
         for step in range(0, my_count):
             row = my_start_i64 + step
             token = tl.load(token_idx_ptr + row).to(tl.int64)
+            # Keep grad_out L2-resident across top_k=4 expert visits (~24 MB fits comfortably in Hopper's 50 MB L2).
             grad = tl.load(
                 grad_out_ptr + token * go_stride_i64 + cols_i64,
                 mask=mask,
                 other=0.0,
-                eviction_policy="evict_first",
             ).to(tl.float32)
             if WRITE_DB2:
                 w = tl.load(weight_ptr + row).to(tl.float32)
@@ -710,7 +734,7 @@ def _sonic_db2_and_ds_bias(
 
     if grad_out.stride(-1) != 1:
         grad_out = grad_out.contiguous()
-    num_splits = _seg_num_splits(n_sorted, num_experts)
+    num_splits = _sonic_seg_splits(n_sorted, num_experts)
     block_h = max(128, triton.next_power_of_2(hidden))
     num_warps = 8 if block_h >= 2048 else 4
     ds_bias = torch.empty((n_sorted,), device=grad_out.device, dtype=torch.float32) if need_ds_bias else weights
@@ -817,8 +841,8 @@ def _sonic_dglu_ds_aprime_db1(
 
     dh = torch.empty((n_rows, two_m), device=gate_up.device, dtype=gate_up.dtype)
     a_prime = torch.empty((n_rows, width), device=gate_up.device, dtype=gate_up.dtype)
-    n_col_tiles = triton.cdiv(width, _SEG_BLOCK_W)
-    num_splits = _seg_num_splits(n_rows, num_experts)
+    n_col_tiles = triton.cdiv(width, _SONIC_BLOCK_W)
+    num_splits = _sonic_seg_splits(n_rows, num_experts)
     grid = (num_experts, n_col_tiles, num_splits)
     partial_ds = torch.empty((n_col_tiles, n_rows), device=gate_up.device, dtype=torch.float32) if need_ds else weights
     write_db1 = has_bias and need_db1
@@ -871,8 +895,8 @@ def _sonic_dglu_ds_aprime_db1(
         WRITE_DB1=write_db1,
         WRITE_DS=need_ds,
         CAST_BF16=cast_bf16,
-        BLOCK_W=_SEG_BLOCK_W,
-        num_warps=_SEG_NUM_WARPS,
+        BLOCK_W=_SONIC_BLOCK_W,
+        num_warps=_SONIC_NUM_WARPS,
     )
     if write_db1 and num_splits > 1:
         db1 = partial_db1.sum(dim=0).to(gate_up_bias.dtype)
@@ -946,8 +970,13 @@ def _sonic_expert_forward_body(
         x_slice = x_slice.to(output_dtype)
     w1_c = w1 if w1.dtype == output_dtype else w1.to(output_dtype)
     w2_c = w2 if w2.dtype == output_dtype else w2.to(output_dtype)
-    cu_offs = F.pad(offs_i32, (1, 0))
-    lpt_perm, has_empty = build_lpt_schedule(counts, offs_i32, recv_x.device)
+    offs_i32 = offs_i32 if offs_i32.dtype is torch.int32 else offs_i32.to(torch.int32)
+    cu_offs = F.pad(offs_i32, (1, 0)).to(torch.int32)
+    if quack_mode.startswith("quack"):
+        lpt_perm, has_empty = build_lpt_schedule(counts, offs_i32, recv_x.device)
+    else:
+        lpt_perm = None
+        has_empty = any(c == 0 for c in counts) if counts is not None else True
     a_idx_i32 = sorted_token_idx.to(torch.int32)
 
     gate_up = sonic_varlen_m_gemm(
@@ -1324,20 +1353,9 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
 
         counts = owner._require_recv_counts(recv_counts)
         with owner._perf("ep.expert_compute"):
-            # Sort routing; preserve exact per-slot dest mapping for weight-grad scatter only when weights need grad.
-            if weights.requires_grad:
-                with torch.enable_grad():
-                    recv_w_leaf = recv_topk_weights.detach().requires_grad_(True)
-                    sorted_token_idx, sorted_weights_g, sorted_expert_ids, offs_i32, inv_map = sort_routing_by_expert(
-                        recv_topk_idx, recv_w_leaf, owner.experts_per_rank, counts
-                    )
-                sorted_weights = sorted_weights_g.detach()
-                sort_graph_pair = (sorted_weights_g, recv_w_leaf)
-            else:
-                sorted_token_idx, sorted_weights, sorted_expert_ids, offs_i32, inv_map = sort_routing_by_expert(
-                    recv_topk_idx, recv_topk_weights, owner.experts_per_rank, counts
-                )
-                sort_graph_pair = None
+            sorted_token_idx, sorted_weights, sorted_expert_ids, offs_i32, inv_map, dest = (
+                sort_routing_by_expert_with_dest(recv_topk_idx, recv_topk_weights, owner.experts_per_rank, counts)
+            )
             wire_hidden = recv_x.shape[-1]
             expert_out, gate_up, cu_offs, lpt_perm, a_idx_i32, has_empty = _sonic_expert_forward_body(
                 recv_x,
@@ -1368,6 +1386,7 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
         ctx.handle = handle
         ctx.input_dtype = flat_x.dtype
         ctx.weights_dtype = weights.dtype
+        ctx.recv_weights_shape = recv_topk_weights.shape
         ctx.output_dtype = output_dtype
         ctx.quack_mode = quack_mode
         ctx.keep_wire = keep_wire
@@ -1375,7 +1394,6 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
         ctx.has_empty = has_empty
         ctx.has_b1 = b1 is not None
         ctx.has_b2 = b2 is not None
-        ctx.sort_graph_pair = sort_graph_pair
         ctx.save_for_backward(
             recv_x,
             gate_up,
@@ -1391,6 +1409,7 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
             lpt_perm,
             a_idx_i32,
             inv_map,
+            dest,
         )
         return combined
 
@@ -1411,12 +1430,11 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
             lpt_perm,
             a_idx_i32,
             inv_map,
+            dest,
         ) = ctx.saved_tensors
         owner = ctx.owner
         backend = owner.dispatcher.backend
         need = ctx.needs_input_grad
-        sort_graph_pair = ctx.sort_graph_pair
-        ctx.sort_graph_pair = None
 
         # Step 0: combine_backward (DeepEP dispatch reusing cached handle, do_cpu_sync=False).
         grad_out = backend.combine_backward(grad_combined.contiguous(), ctx.handle, keep_wire_width=ctx.keep_wire)
@@ -1455,13 +1473,14 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
         )
 
         grad_recv_w = None
-        if need_ds and grad_sw is not None and sort_graph_pair is not None:
-            sorted_weights_g, recv_w_leaf = sort_graph_pair
-            # Reuse _CountingSort's exact slot-order backward so grad_recv_w matches routing slots bit-for-bit.
-            (grad_recv_w,) = torch.autograd.grad(
-                sorted_weights_g, (recv_w_leaf,), grad_outputs=(grad_sw.to(sorted_weights_g.dtype),)
+        if need_ds and grad_sw is not None:
+            # Direct gather via _place_kernel's dest index (identical to _CountingSort.backward, zero nested autograd).
+            grad_recv_w = (
+                F.pad(grad_sw.to(torch.float32), (0, 1))
+                .gather(0, dest.long())
+                .view(ctx.recv_weights_shape)
+                .contiguous()
             )
-            grad_recv_w = grad_recv_w.to(torch.float32).contiguous()
 
         # Step B5: launch 22-SM async DeepEP dispatch_backward FIRST, then run 110-SM deferred dW2 + dW1 SECOND!
         dx_contig = dx_recv.contiguous()
@@ -1536,7 +1555,7 @@ def warm_gptoss_sonic_kernels(
     if num_tokens > 0 and top_k > 0:
         inv_map[:, 0] = torch.arange(num_tokens, device=device)
     eids = torch.arange(rows, device=device) // rows_per_expert
-    offs = torch.arange(1, num_experts + 1, device=device, dtype=torch.int32) * rows_per_expert
+    offs = (torch.arange(1, num_experts + 1, device=device, dtype=torch.int32) * rows_per_expert).to(torch.int32)
     counts = tuple([rows_per_expert] * num_experts)
 
     recv_x = torch.zeros((num_tokens, wire_hidden), device=device, dtype=dtype, requires_grad=True)
@@ -1600,7 +1619,7 @@ def warm_gptoss_sonic_kernels(
                 num_warps=num_warps,
             )
         if has_gate_up_bias:
-            n_tiles = triton.cdiv(intermediate, _SEG_BLOCK_W)
+            n_tiles = triton.cdiv(intermediate, _SONIC_BLOCK_W)
             gu_d = torch.zeros((rows, 2 * intermediate), device=device, dtype=dtype)
             b1_d = torch.zeros((num_experts, 2 * intermediate), device=device, dtype=b_dtype)
             da_d = torch.zeros((rows, intermediate), device=device, dtype=dtype)
@@ -1642,7 +1661,7 @@ def warm_gptoss_sonic_kernels(
                 WRITE_DB1=True,
                 WRITE_DS=True,
                 CAST_BF16=(dtype == torch.bfloat16 and b_dtype == torch.bfloat16),
-                BLOCK_W=_SEG_BLOCK_W,
-                num_warps=_SEG_NUM_WARPS,
+                BLOCK_W=_SONIC_BLOCK_W,
+                num_warps=_SONIC_NUM_WARPS,
             )
     return mode

@@ -5,10 +5,8 @@ invisible to ATen and the low-precision weight cache keys on the counter."""
 import functools
 import logging
 import math
-import os
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from pathlib import Path
 from typing import Any, NamedTuple
 
 import torch
@@ -16,7 +14,6 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from halo.kernels.jit_cache import anchor_jit_cache_dir
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -514,136 +511,6 @@ def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int
     return index, hparams, num_programs
 
 
-# Original Triton kernel reference so unit tests monkeypatching ``_adam_bf16_sr_kernel`` bypass the CUDA C++ path.
-_ORIG_ADAM_BF16_SR_KERNEL = _adam_bf16_sr_kernel
-# Tri-state cache: None = not yet probed, False = unavailable/mismatched, callable = verified 0-ULP C++ launcher.
-_cuda_cpp_adamw_launcher: Any = None
-
-
-def _cuda_cpp_adamw_enabled() -> bool:
-    return os.environ.get("HALO_ADAMW_CUDA_CPP", "1").strip().lower() not in ("0", "false", "no", "off")
-
-
-def _verify_cuda_cpp_adamw_parity(launcher, device: torch.device) -> bool:
-    """Verify 0-ULP bit-exact parity of the streaming 128-bit CUDA C++ kernel against ``_adam_bf16_sr_kernel``
-    across aligned multi-tensor, unaligned tail, grad_scale, and skip-flag paths."""
-    gen = torch.Generator(device=device).manual_seed(42)
-    hparams = (0.9, 0.999, 1e-3 / (1.0 - 0.9), math.sqrt(1.0 - 0.999), 1e-8, 1.0 - 1e-5, 0.1, 0.001)
-    scale = torch.tensor(0.375, dtype=torch.float32, device=device)
-    skip_false = torch.tensor(False, dtype=torch.bool, device=device)
-    skip_true = torch.tensor(True, dtype=torch.bool, device=device)
-
-    cases = [
-        ([2048, 1024], scale, skip_false),
-        ([1031], scale, skip_false),
-        ([1024], None, skip_true),
-    ]
-    for sizes, grad_scale, skip in cases:
-        p_ref = [torch.randn(n, device=device, dtype=torch.bfloat16, generator=gen) for n in sizes]
-        g_ref = [torch.randn(n, device=device, dtype=torch.bfloat16, generator=gen) * 0.1 for n in sizes]
-        ea_ref = [torch.randn(n, device=device, dtype=torch.bfloat16, generator=gen) * 0.05 for n in sizes]
-        easq_ref = [torch.rand(n, device=device, dtype=torch.bfloat16, generator=gen) * 0.01 for n in sizes]
-        p_cpp = [t.clone() for t in p_ref]
-        g_cpp = [t.clone() for t in g_ref]
-        ea_cpp = [t.clone() for t in ea_ref]
-        easq_cpp = [t.clone() for t in easq_ref]
-
-        upd_ref = [
-            _FusedUpdate(p, (p, g, ea, easq), hparams, 12345 + i, _divisibility((p, g, ea, easq)))
-            for i, (p, g, ea, easq) in enumerate(zip(p_ref, g_ref, ea_ref, easq_ref, strict=True))
-        ]
-        upd_cpp = [
-            _FusedUpdate(p, (p, g, ea, easq), hparams, 12345 + i, _divisibility((p, g, ea, easq)))
-            for i, (p, g, ea, easq) in enumerate(zip(p_cpp, g_cpp, ea_cpp, easq_cpp, strict=True))
-        ]
-        idx_ref, hp_ref, n_prog = _launch_tables(upd_ref)
-        idx_cpp, hp_cpp, _ = _launch_tables(upd_cpp)
-        table_size = 1 << max(0, (len(sizes) - 1).bit_length())
-        dev_idx_ref, dev_hp_ref = idx_ref.to(device), hp_ref.to(device)
-        dev_idx_cpp, dev_hp_cpp = idx_cpp.to(device), hp_cpp.to(device)
-
-        p0, g0, ea0, easq0 = upd_ref[0].tensors
-        _ORIG_ADAM_BF16_SR_KERNEL[(n_prog,)](
-            p0,
-            g0,
-            ea0,
-            easq0,
-            dev_idx_ref,
-            dev_hp_ref,
-            len(upd_ref),
-            grad_scale if grad_scale is not None else g0,
-            skip if skip is not None else g0,
-            HAS_GRAD_SCALE=grad_scale is not None,
-            HAS_SKIP=skip is not None,
-            TABLE_SIZE=table_size,
-            BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
-            BLOCK_SIZE=SR_BLOCK_SIZE,
-            num_warps=_ADAM_NUM_WARPS,
-            maxnreg=_ADAM_MAX_REGISTERS,
-            **_specialization(u.divisible for u in upd_ref),
-        )
-        cp0, cg0, cea0, ceasq0 = upd_cpp[0].tensors
-        launcher(
-            cp0,
-            cg0,
-            cea0,
-            ceasq0,
-            dev_idx_cpp,
-            dev_hp_cpp,
-            len(upd_cpp),
-            n_prog,
-            table_size,
-            _BLOCKS_PER_PROGRAM,
-            grad_scale,
-            skip,
-        )
-        for a, b in (
-            *zip(p_ref, p_cpp, strict=True),
-            *zip(ea_ref, ea_cpp, strict=True),
-            *zip(easq_ref, easq_cpp, strict=True),
-        ):
-            if not torch.equal(a, b):
-                return False
-    return True
-
-
-def _get_cuda_cpp_adamw_launcher(device: torch.device):
-    global _cuda_cpp_adamw_launcher
-    if _cuda_cpp_adamw_launcher is not None:
-        return _cuda_cpp_adamw_launcher if _cuda_cpp_adamw_launcher is not False else None
-    src_path = Path(__file__).resolve().parent / "csrc" / "adamw_bf16_sr.cu"
-    if not src_path.is_file():
-        _cuda_cpp_adamw_launcher = False
-        return None
-    try:
-        from torch.utils.cpp_extension import load as load_cpp_ext  # noqa: PLC0415
-
-        anchor_jit_cache_dir("TORCH_EXTENSIONS_DIR", "torch_extensions")
-        ext = load_cpp_ext(
-            name="halo_adamw_bf16_sr_cuda",
-            sources=[str(src_path)],
-            extra_cuda_cflags=["-O3"],
-            verbose=False,
-        )
-        launcher = ext.launch_adamw_bf16_sr
-        if not _verify_cuda_cpp_adamw_parity(launcher, device):
-            if is_global_main_process():
-                logger.warning(
-                    "AdamWBF16 CUDA C++ streaming kernel failed 0-ULP parity self-test; falling back to Triton."
-                )
-            _cuda_cpp_adamw_launcher = False
-            return None
-        _cuda_cpp_adamw_launcher = launcher
-        if is_global_main_process():
-            logger.info("AdamWBF16: verified 0-ULP streaming 128-bit CUDA C++ kernel active")
-        return launcher
-    except Exception as exc:
-        if is_global_main_process():
-            logger.info(f"AdamWBF16 CUDA C++ streaming kernel unavailable ({type(exc).__name__}); using Triton.")
-        _cuda_cpp_adamw_launcher = False
-        return None
-
-
 def _launch_fused(
     updates: Sequence[_FusedUpdate],
     index: Tensor,
@@ -659,35 +526,6 @@ def _launch_fused(
             f"{table_size} for {len(updates)} tensors"
         )
     p, grad, exp_avg, exp_avg_sq = updates[0].tensors
-    if (
-        _adam_bf16_sr_kernel is _ORIG_ADAM_BF16_SR_KERNEL
-        and _cuda_cpp_adamw_enabled()
-        and p.device.type == "cuda"
-        and torch.cuda.is_available()
-        and p.dtype == torch.bfloat16
-        and grad.dtype == torch.bfloat16
-        and exp_avg.dtype == torch.bfloat16
-        and exp_avg_sq.dtype == torch.bfloat16
-        and (grad_scale is None or grad_scale.dtype == torch.float32)
-        and (skip is None or skip.dtype == torch.bool)
-    ):
-        launcher = _get_cuda_cpp_adamw_launcher(p.device)
-        if launcher is not None:
-            launcher(
-                p,
-                grad,
-                exp_avg,
-                exp_avg_sq,
-                index,
-                hparams,
-                len(updates),
-                num_programs,
-                table_size,
-                _BLOCKS_PER_PROGRAM,
-                grad_scale,
-                skip,
-            )
-            return
     _adam_bf16_sr_kernel[(num_programs,)](
         p,
         grad,

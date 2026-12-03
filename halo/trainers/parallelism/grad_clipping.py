@@ -219,7 +219,11 @@ class GradientClippingMixin:
         never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages."""
         device = current_device()
         expert_ids = self._get_sharded_expert_param_ids()
-        cached_expert_norm_sq = self._try_cached_expert_norm_sq(params, expert_ids, device)
+        cached_expert_norm_sq = (
+            GradientClippingMixin._try_cached_expert_norm_sq(self, params, expert_ids, device)
+            if getattr(self, "_active_sonic_norm_token", None) is not None
+            else None
+        )
         buckets = self._bucket_grad_shards(params)
         norm_sq = {
             name: (

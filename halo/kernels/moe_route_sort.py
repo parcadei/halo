@@ -125,6 +125,53 @@ def _place_kernel(
     tl.store(inv_map_ptr + tl.reshape(slot, ROWS, K_PAD), row_dest, mask=tl.reshape(exists, ROWS, K_PAD))
 
 
+def _counting_sort_raw(
+    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run the 3-launch Triton counting sort without an autograd wrapper, returning ``dest`` alongside the sorted
+    arrays so custom autograd nodes can scatter ``grad_sorted_weights`` back without nested ``autograd.grad``."""
+    n_rows, top_k = experts.shape
+    device = experts.device
+    k_pad = triton.next_power_of_2(top_k)
+    rows = _BLOCK_SLOTS // k_pad
+    e_pad = triton.next_power_of_2(num_local_experts)
+    n_blocks = triton.cdiv(n_rows, rows)
+    n_valid = n_rows * top_k if counts is None else sum(counts)
+    experts, weights = experts.contiguous(), weights.contiguous()
+    hist = torch.empty((n_blocks, e_pad), dtype=torch.int32, device=device)
+    shift = torch.empty_like(hist)
+    offs = torch.empty(num_local_experts, dtype=torch.int32, device=device)
+    ok = torch.empty(1, dtype=torch.int32, device=device)
+    dest = torch.empty(n_rows * top_k, dtype=torch.int32, device=device)
+    sorted_token_idx = torch.empty(n_valid, dtype=torch.long, device=device)
+    sorted_weights = torch.empty(n_valid, dtype=weights.dtype, device=device)
+    sorted_expert_ids = torch.empty(n_valid, dtype=experts.dtype, device=device)
+    inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
+    block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
+    _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block)
+    _scan_kernel[(1,)](
+        hist, offs, shift, ok, n_blocks, num_local_experts, n_valid, E_PAD=e_pad, CHUNK=max(1, _SCAN_TILE // e_pad)
+    )
+    # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.
+    torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
+    _place_kernel[(n_blocks,)](
+        experts,
+        weights,
+        shift,
+        dest,
+        sorted_token_idx,
+        sorted_weights,
+        sorted_expert_ids,
+        inv_map,
+        n_rows,
+        num_local_experts,
+        n_valid,
+        LANE_BITS=_LANE_BITS,
+        **block,
+    )
+    return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest
+
+
 class _CountingSort(torch.autograd.Function):
     """Only the gate weights carry a gradient, each slot's read back at its sorted position."""
 
@@ -132,44 +179,8 @@ class _CountingSort(torch.autograd.Function):
     def forward(
         ctx, weights: torch.Tensor, experts: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
     ):
-        n_rows, top_k = experts.shape
-        device = experts.device
-        k_pad = triton.next_power_of_2(top_k)
-        rows = _BLOCK_SLOTS // k_pad
-        e_pad = triton.next_power_of_2(num_local_experts)
-        n_blocks = triton.cdiv(n_rows, rows)
-        n_valid = n_rows * top_k if counts is None else sum(counts)
-        experts, weights = experts.contiguous(), weights.contiguous()
-        hist = torch.empty((n_blocks, e_pad), dtype=torch.int32, device=device)
-        shift = torch.empty_like(hist)
-        offs = torch.empty(num_local_experts, dtype=torch.int32, device=device)
-        ok = torch.empty(1, dtype=torch.int32, device=device)
-        dest = torch.empty(n_rows * top_k, dtype=torch.int32, device=device)
-        sorted_token_idx = torch.empty(n_valid, dtype=torch.long, device=device)
-        sorted_weights = torch.empty(n_valid, dtype=weights.dtype, device=device)
-        sorted_expert_ids = torch.empty(n_valid, dtype=experts.dtype, device=device)
-        inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
-        block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
-        _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block)
-        _scan_kernel[(1,)](
-            hist, offs, shift, ok, n_blocks, num_local_experts, n_valid, E_PAD=e_pad, CHUNK=max(1, _SCAN_TILE // e_pad)
-        )
-        # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.
-        torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
-        _place_kernel[(n_blocks,)](
-            experts,
-            weights,
-            shift,
-            dest,
-            sorted_token_idx,
-            sorted_weights,
-            sorted_expert_ids,
-            inv_map,
-            n_rows,
-            num_local_experts,
-            n_valid,
-            LANE_BITS=_LANE_BITS,
-            **block,
+        sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest = _counting_sort_raw(
+            experts, weights, num_local_experts, counts
         )
         ctx.save_for_backward(dest)
         ctx.weights_shape = weights.shape
@@ -198,11 +209,12 @@ def _counting_sort(
     return _CountingSort.apply(weights, experts, num_local_experts, counts)
 
 
-def _argsort_routing(
+def _argsort_routing_with_dest(
     experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
-):
-    """``counts`` sizes the compaction, None when every id is local."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``counts`` sizes the compaction, None when every id is local; also returns flat ``dest`` matching ``_place_kernel``."""
     n_rows, top_k = experts.shape
+    total_slots = n_rows * top_k
     flat_experts = experts.reshape(-1)
     flat_weights = weights.reshape(-1)
     flat_token_idx = torch.arange(n_rows, device=experts.device).unsqueeze(1).expand(-1, top_k).reshape(-1)
@@ -210,6 +222,8 @@ def _argsort_routing(
     if counts is None:
         # An id outside the range would be sorted in as an expert of its own, misaligning the groups.
         torch._assert_async(valid.all(), NONLOCAL_EXPERT_ID_MESSAGE)
+        valid_idx = torch.arange(total_slots, device=experts.device)
+        num_valid = total_slots
     else:
         num_valid = sum(counts)
         # A count that disagrees with the received ids would silently truncate or -1-pad the compaction.
@@ -224,7 +238,28 @@ def _argsort_routing(
     # unique_consecutive(return_counts=True) would size its output from the run count.
     offs = torch.cumsum(sync_free_bincount(sorted_expert_ids, num_local_experts, dtype=torch.long), 0).to(torch.int32)
     inv_map = build_inv_map(sorted_token_idx, n_rows, top_k)
-    return sorted_token_idx, flat_weights[order], sorted_expert_ids, offs, inv_map
+    dest = torch.full((total_slots,), num_valid, dtype=torch.int32, device=experts.device)
+    if num_valid > 0:
+        dest[valid_idx[order]] = torch.arange(num_valid, dtype=torch.int32, device=experts.device)
+    return sorted_token_idx, flat_weights[order], sorted_expert_ids, offs, inv_map, dest
+
+
+def _argsort_routing(
+    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+):
+    return _argsort_routing_with_dest(experts, weights, num_local_experts, counts)[:5]
+
+
+def sort_routing_by_expert_with_dest(
+    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Autograd-free variant of :func:`sort_routing_by_expert` that also returns the int32 per-slot ``dest``
+    mapping used to scatter ``grad_sorted_weights`` back to ``[N_rows, top_k]`` with zero nested autograd."""
+    if counts is not None and len(counts) != num_local_experts:
+        raise ValueError(f"{len(counts)} receive counts for {num_local_experts} local experts")
+    if experts.is_cuda:
+        return _counting_sort_raw(experts, weights, num_local_experts, counts)
+    return _argsort_routing_with_dest(experts, weights, num_local_experts, counts)
 
 
 def sort_routing_by_expert(

@@ -227,10 +227,33 @@ class GradientSyncMixin:
         fp32 = ep_cfg.fp32_grad_reduce
 
         if not ep_cfg.sweep_reduces_across_replicas:
-            # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
-            # tokens, so the experts take only the divide, with no collective. When stepping with AdamWBF16 under a
-            # power-of-two divisor, fold ``1 / expert_divisor`` into the clip norm and optimizer launch (exact in
-            # exponent for bf16/fp32) to avoid an extra full-expert HBM pass; otherwise divide in place.
+            # Coalesce deferred router / replicated DP-average gradients (e.g. 48 tiny per-layer router tensors)
+            # into one single bucketed AllReduce instead of 48 synchronous per-param in-backward NCCL launches.
+            ep_layers_fn = getattr(self, "_ep_layers", None)
+            deferred_dp_params = (
+                [
+                    param
+                    for layer in ep_layers_fn()
+                    if getattr(layer, "_defer_dp_average_to_sweep", False)
+                    for _, param in layer._dp_averaged_named_params()
+                    if param.requires_grad
+                ]
+                if ep_layers_fn is not None and getattr(ep_cfg, "has_grad_sync_peers", False)
+                else []
+            )
+            if deferred_dp_params:
+                dp_grads = [p.grad for p in agree_grad_presence(deferred_dp_params, ep_cfg.dp_scope_group)]
+                reduce_grads_bucketed(
+                    dp_grads,
+                    op=dist.ReduceOp.SUM,
+                    divisor=ep_cfg.stage_world_size,
+                    group=ep_cfg.dp_scope_group,
+                    fp32=fp32,
+                )
+            # One EP group: the combine already summed every rank's tokens, so the experts take only the divide,
+            # with no collective. When stepping with AdamWBF16 under a power-of-two divisor, fold ``1 / expert_divisor``
+            # into the clip norm and optimizer launch (exact in exponent for bf16/fp32) to avoid an extra full-expert
+            # HBM pass; otherwise divide in place.
             present = [param for param in expert_params if param.grad is not None]
             deferred_opt = _deferrable_expert_divide_optimizer(self, ep_cfg, present, expert_divisor)
             if deferred_opt is not None:
