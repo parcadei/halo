@@ -2934,9 +2934,9 @@ def test_gemma4_moe_scratch_arena_bucketing_and_non_aliasing():
 def test_gemma4_rope_bwd_tile_config_and_fused_qkv_dense_mlp_gradcheck():
     """RoPE bwd uses 128-bit vectorized BLOCK_T=8 (D=256) / BLOCK_T=4 (D=512) with 4 warps, and both
     _FusedQKVLinearFunction and gemma4_fused_dense_mlp pass fp64 gradcheck and bf16 parity."""
-    assert gemma4_ops_mod._rope_bwd_tile_config(128) == (8, 4)
-    assert gemma4_ops_mod._rope_bwd_tile_config(256) == (4, 4)
-    assert gemma4_ops_mod._rope_bwd_tile_config(512) == (2, 8)
+    assert gemma4_ops_mod._rope_bwd_tile_config(128) == (4, 4)
+    assert gemma4_ops_mod._rope_bwd_tile_config(256) == (2, 4)
+    assert gemma4_ops_mod._rope_bwd_tile_config(512) == (1, 4)
 
     gen = torch.Generator().manual_seed(4242)
     x64 = (torch.randn(2, 3, 8, dtype=torch.float64, generator=gen) * 0.3).requires_grad_(True)
@@ -2982,10 +2982,25 @@ def test_gemma4_tape_sac_offload_engine_pcie_gate_and_defensive_gc_off(monkeypat
     )
     assert tape_sac_mod.compute_host_offload_budget_bytes(mem_available_bytes=0, local_world_size=1) == 0
 
-    # 2. PCIe slack gate: 50 GB/s Gen5 hides 1.0 GiB in 35 ms layer fwd (20 ms <= 29.75 ms); 10 GB/s Gen3 fails.
-    assert tape_sac_mod.pcie_offload_slack_ok(layer_offload_bytes=1024 * mib, pcie_bw_bps=50e9, layer_fwd_sec=0.035)
+    # 2. PCIe physics gate: 50 GB/s Gen5 beats recompute for dense 512 MiB / 60 ms layer (round-trip 28.6 ms < 60 ms),
+    #    while 10 GB/s Gen3 OR sparse-MoE 16K (2972 MiB delta vs 16 ms recompute) cleanly fails.
+    assert tape_sac_mod.pcie_offload_slack_ok(
+        layer_offload_bytes=410 * mib,
+        layer_delta_bytes=512 * mib,
+        pcie_bw_bps=50e9,
+        layer_fwd_sec=0.060,
+    )
     assert not tape_sac_mod.pcie_offload_slack_ok(
-        layer_offload_bytes=1024 * mib, pcie_bw_bps=10e9, layer_fwd_sec=0.035
+        layer_offload_bytes=1024 * mib,
+        pcie_bw_bps=10e9,
+        layer_fwd_sec=0.035,
+    )
+    assert not tape_sac_mod.pcie_offload_slack_ok(
+        layer_offload_bytes=2378 * mib,
+        layer_delta_bytes=2972 * mib,
+        pcie_bw_bps=50e9,
+        layer_fwd_sec=0.120,
+        est_layer_recompute_sec=0.016,
     )
 
     # 3. ActivationOffloadEngine: offloads large non-param activations, skips Parameters, triggers l-1 lookahead, exact grads.
@@ -3154,16 +3169,23 @@ def test_gemma4_static_cuda_graph_runner_gates_and_fallbacks(monkeypatch):
     runner.invalidate()
     assert runner.num_captured_slots == 0
 
-    # Structural FSDP2 guard: any layer with unshard() or DTensor param permanently disables capture.
+    # FSDP2 post-unshard inner-body graphs: enabled by default with _copy_params=True (skipping un-unsharded DTensors
+    # inside run_or_capture), and cleanly disabled via HALO_STATIC_CUDA_GRAPHS_FSDP=0.
     fsdp_layer = nn.Linear(4, 4)
     fsdp_layer.unshard = lambda: None
     fsdp_runner = cgb.StaticBlockGraphRunner(allow_cpu_for_test=True)
     with fsdp_runner.step_scope(
         [fsdp_layer], batch_size=1, seq_len=16, device=torch.device("cpu"), all_tier_0=True
-    ) as rf:
-        assert rf is None
-    assert fsdp_runner._disabled is True
+    ) as rf1:
+        assert rf1 is None
+    assert fsdp_runner.will_capture_next_step is True
+    with fsdp_runner.step_scope(
+        [fsdp_layer], batch_size=1, seq_len=16, device=torch.device("cpu"), all_tier_0=True
+    ) as rf2:
+        assert rf2 is fsdp_runner
+        assert fsdp_runner._copy_params is True
 
+    monkeypatch.setenv("HALO_STATIC_CUDA_GRAPHS_FSDP", "0")
     dtensor_layer = nn.Linear(4, 4)
     dtensor_layer.weight.to_local = lambda: dtensor_layer.weight
     dtensor_runner = cgb.StaticBlockGraphRunner(allow_cpu_for_test=True)
@@ -3172,6 +3194,7 @@ def test_gemma4_static_cuda_graph_runner_gates_and_fallbacks(monkeypatch):
     ) as rdt:
         assert rdt is None
     assert dtensor_runner._disabled is True
+    monkeypatch.delenv("HALO_STATIC_CUDA_GRAPHS_FSDP", raising=False)
 
 
 def test_gemma4_quack_direct_symbolic_plan_cache_and_parity():
@@ -4003,9 +4026,9 @@ def test_gemma4_adamw_bf16_fast_meta_and_zero_alloc_chunk_refresh():
 def test_gemma4_ops_rope_bwd_vector_tile_config_and_fused_partial_reducers():
     """_rope_bwd_tile_config uses 128-bit vector width (8 bf16/thread), fused partial reducers match sum+cast
     exactly, and RoPE parity holds for both batch==1 and batch==2."""
-    assert gemma4_ops_mod._rope_bwd_tile_config(128) == (8, 4)
-    assert gemma4_ops_mod._rope_bwd_tile_config(256) == (4, 4)
-    assert gemma4_ops_mod._rope_bwd_tile_config(512) == (2, 8)
+    assert gemma4_ops_mod._rope_bwd_tile_config(128) == (4, 4)
+    assert gemma4_ops_mod._rope_bwd_tile_config(256) == (2, 4)
+    assert gemma4_ops_mod._rope_bwd_tile_config(512) == (1, 4)
 
     gen = torch.Generator().manual_seed(4041)
     pdw = torch.randn((4, 17, 64), dtype=torch.float32, generator=gen)
@@ -4203,6 +4226,476 @@ def test_gemma4_tape_sac_offload_engine_fsdp2_dtensor_and_invalid_storage_safe()
     engine.begin_step(model)
     assert engine._layer_entries == {}
     assert sum(len(v) for v in engine._pinned_free.values()) == 1
+
+
+def test_gemma4_wave7_physics_gated_offload_disables_toff_on_sparse_moe_16k_32k(monkeypatch):
+    """Physics-gated TIER_OFFLOAD rejects PCIe offload on sparse MoE 16K/32K (where 2*delta/eff_bw >> ~14-32 ms
+    recompute even when Step-1 cold-JIT probe wall time is inflated), keeping pure TIER_0 + TIER_F (TOFF==0)."""
+    gib = 1024**3
+    mib = 1024**2
+
+    # Sparse MoE 16K (delta=2972 MiB, Step-1 cold fwd=200 ms, steady recompute <= 16.4 ms): MUST reject TIER_OFFLOAD.
+    assert not tape_sac_mod.pcie_offload_slack_ok(
+        layer_offload_bytes=int(2972 * mib * 0.8),
+        layer_delta_bytes=2972 * mib,
+        pcie_bw_bps=50e9,
+        layer_fwd_sec=0.200,
+        est_layer_recompute_sec=16384 * tape_sac_mod._SPARSE_MOE_RECOMPUTE_SEC_PER_TOK,
+    )
+    # Sparse MoE 32K (delta=5944 MiB, steady recompute <= 32.8 ms): MUST reject TIER_OFFLOAD.
+    assert not tape_sac_mod.pcie_offload_slack_ok(
+        layer_offload_bytes=int(5944 * mib * 0.8),
+        layer_delta_bytes=5944 * mib,
+        pcie_bw_bps=50e9,
+        layer_fwd_sec=0.350,
+        est_layer_recompute_sec=32768 * tape_sac_mod._SPARSE_MOE_RECOMPUTE_SEC_PER_TOK,
+    )
+    # Dense heavy-compute layer (delta=400 MiB, fwd=60 ms): round-trip 22.4 ms < 60 ms -> ALLOWS TIER_OFFLOAD.
+    assert tape_sac_mod.pcie_offload_slack_ok(
+        layer_offload_bytes=int(400 * mib * 0.8),
+        layer_delta_bytes=400 * mib,
+        pcie_bw_bps=50e9,
+        layer_fwd_sec=0.060,
+        est_layer_recompute_sec=0.060,
+    )
+
+    # End-to-end defensive GC-off controller at 16384x1 with sonic_moe_active=True must pick TOFF=0 (pure T0+TF).
+    alloc_mem = [70 * gib]
+
+    class _SparseMoELayer(GradientCheckpointingLayer):
+        def __init__(self):
+            super().__init__()
+            self.w = nn.Parameter(torch.ones(4))
+            self.gradient_checkpointing = False
+
+        def forward(self, x):
+            if not tape_sac_mod.in_backward_pass():
+                alloc_mem[0] += 2972 * mib
+            return (x * self.w).sin()
+
+    layers = [_SparseMoELayer() for _ in range(30)]
+    model = nn.Module()
+    model.layers = nn.ModuleList(layers)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda dev=None: alloc_mem[0])
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda dev=None: alloc_mem[0])
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev=None: (max(0, 141 * gib - alloc_mem[0]), 141 * gib))
+    monkeypatch.setattr(tape_sac_mod, "_world_max_int64", lambda vals, dev: list(vals))
+    monkeypatch.setattr(tape_sac_mod, "measure_pcie_bandwidth_bps", lambda dev: 50e9)
+    monkeypatch.setattr(tape_sac_mod, "compute_host_offload_budget_bytes", lambda **kw: 48 * gib)
+
+    ctrl = tape_sac_mod.TapeSACController(
+        model, layers, device=torch.device("cpu"), ep_group_size=2, sonic_moe_active=True, gc_originally_on=False
+    )
+    with ctrl.step_context(16384):
+        x = torch.randn(2, 4, requires_grad=True)
+        for lyr in layers:
+            x = lyr(x)
+    plan = ctrl._defensive_plans_by_tokens[16384]
+    assert plan.count(tape_sac_mod.TIER_OFFLOAD) == 0
+    assert plan.count(tape_sac_mod.TIER_F) > 0
+
+
+def test_gemma4_wave7_step_pipelined_expert_adamw_5step_bit_exact_clipped_parity():
+    """Step-boundary layer-pipelined expert AdamWBF16 defers L1..L-1 expert updates across the step boundary,
+    keeps zero_grad() 100% race-free, flushes on state_dict()/settle_step(True), and matches synchronous AdamWBF16
+    bit-for-bit across 5 consecutive steps with active max_grad_norm=1.0 clipping and deferred grad divisors."""
+    from halo.optimizers import adamw_bf16 as adamw_mod  # noqa: PLC0415
+
+    class _MiniExpertBlock(nn.Module):
+        def __init__(self, hidden: int, inter: int, gen: torch.Generator):
+            super().__init__()
+            self.gate_up_proj = nn.Parameter(
+                torch.randn((2, hidden, 2 * inter), generator=gen).to(torch.bfloat16) * 0.15
+            )
+            self.down_proj = nn.Parameter(torch.randn((2, inter, hidden), generator=gen).to(torch.bfloat16) * 0.15)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            # Simple differentiable MoE-like mix reading both expert weight tensors.
+            h0 = x @ self.gate_up_proj[0]
+            h1 = x @ self.gate_up_proj[1]
+            g0, u0 = h0.chunk(2, dim=-1)
+            g1, u1 = h1.chunk(2, dim=-1)
+            a0 = F.gelu(g0.float(), approximate="tanh").to(x.dtype) * u0
+            a1 = F.gelu(g1.float(), approximate="tanh").to(x.dtype) * u1
+            return 0.5 * (a0 @ self.down_proj[0] + a1 @ self.down_proj[1])
+
+    class _MiniDecoderLayer(nn.Module):
+        def __init__(self, hidden: int, inter: int, gen: torch.Generator):
+            super().__init__()
+            self.attn = nn.Linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
+            with torch.no_grad():
+                self.attn.weight.copy_(torch.randn((hidden, hidden), generator=gen).to(torch.bfloat16) * 0.15)
+            self.experts = _MiniExpertBlock(hidden, inter, gen)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = x + self.attn(x)
+            adamw_mod.wait_pipelined_expert_layer(self)
+            return h + self.experts(h)
+
+    class _MiniMoEModel(nn.Module):
+        def __init__(self, hidden: int = 16, inter: int = 8, num_layers: int = 4, seed: int = 707):
+            super().__init__()
+            gen = torch.Generator().manual_seed(seed)
+            self.embed = nn.Linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
+            with torch.no_grad():
+                self.embed.weight.copy_(torch.randn((hidden, hidden), generator=gen).to(torch.bfloat16) * 0.2)
+            self.layers = nn.ModuleList([_MiniDecoderLayer(hidden, inter, gen) for _ in range(num_layers)])
+            self.lm_head = nn.Linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
+            with torch.no_grad():
+                self.lm_head.weight.copy_(torch.randn((hidden, hidden), generator=gen).to(torch.bfloat16) * 0.2)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.embed(x)
+            for layer in self.layers:
+                h = layer(h)
+            return self.lm_head(h)
+
+    model_sync = _MiniMoEModel(seed=707)
+    model_pipe = _MiniMoEModel(seed=707)
+    model_pipe.load_state_dict(model_sync.state_dict())
+
+    def _make_groups(m: nn.Module):
+        named = list(m.named_parameters())
+        return [{"params": [p for _, p in named], "param_names": [n for n, _ in named]}]
+
+    opt_sync = adamw_mod.AdamWBF16(_make_groups(model_sync), lr=2e-2, weight_decay=0.01, use_triton=False)
+    opt_pipe = adamw_mod.AdamWBF16(_make_groups(model_pipe), lr=2e-2, weight_decay=0.01, use_triton=False)
+    assert opt_pipe.configure_expert_pipeline(model_pipe, min_layer_idx=1, min_step_to_pipeline=1) == 3
+
+    expert_params_sync = [p for lyr in model_sync.layers for p in lyr.experts.parameters()]
+    expert_params_pipe = [p for lyr in model_pipe.layers for p in lyr.experts.parameters()]
+
+    data_gen = torch.Generator().manual_seed(909)
+    for step_idx in range(5):
+        inp = (torch.randn((6, 16), generator=data_gen) * 1.2).to(torch.bfloat16)
+        target = (torch.randn((6, 16), generator=data_gen) * 1.2).to(torch.bfloat16)
+
+        # Forward + backward (scale loss so grad_norm > 1.0, exercising active max_grad_norm=1.0 clipping!).
+        loss_sync = ((model_sync(inp) - target).float().pow(2).mean()) * 5.0
+        loss_pipe = ((model_pipe(inp) - target).float().pow(2).mean()) * 5.0
+        assert torch.equal(loss_sync.detach(), loss_pipe.detach()), f"step {step_idx} loss mismatch"
+
+        loss_sync.backward()
+        loss_pipe.backward()
+
+        # Apply identical deferred power-of-two expert divisor (2.0) and exact global max_grad_norm=1.0 clip.
+        opt_sync.defer_grad_divisor(expert_params_sync, 2.0)
+        opt_pipe.defer_grad_divisor(expert_params_pipe, 2.0)
+
+        def _global_clip_scale(m: nn.Module, exp_ps: list[nn.Parameter]) -> torch.Tensor:
+            exp_ids = {id(p) for p in exp_ps}
+            total_sq = torch.zeros((), dtype=torch.float32)
+            for p in m.parameters():
+                assert p.grad is not None
+                g_sq = p.grad.float().pow(2).sum()
+                if id(p) in exp_ids:
+                    g_sq = g_sq * 0.25  # (1/2)^2 for deferred divisor=2.0
+                total_sq = total_sq + g_sq
+            norm = total_sq.sqrt()
+            assert norm.item() > 1.0, f"expected active clipping on step {step_idx}, got norm={norm.item()}"
+            return (1.0 / (norm + 1e-6)).clamp(max=1.0)
+
+        scale_sync = _global_clip_scale(model_sync, expert_params_sync)
+        scale_pipe = _global_clip_scale(model_pipe, expert_params_pipe)
+        assert torch.equal(scale_sync, scale_pipe)
+        opt_sync.defer_grad_scale(scale_sync)
+        opt_pipe.defer_grad_scale(scale_pipe)
+
+        l0_before = model_pipe.layers[0].experts.gate_up_proj.detach().clone()
+        l1_before = model_pipe.layers[1].experts.gate_up_proj.detach().clone()
+
+        opt_sync.step()
+        opt_pipe.step()
+
+        # Verify genuine step-boundary deferral: Layer 0 updated synchronously, Layers 1..3 still pending with p.grad=None!
+        assert not torch.equal(model_pipe.layers[0].experts.gate_up_proj.detach(), l0_before)
+        assert torch.equal(model_pipe.layers[1].experts.gate_up_proj.detach(), l1_before)
+        assert opt_pipe.has_pending_pipelined_steps
+        for lyr in model_pipe.layers[1:]:
+            for p in lyr.experts.parameters():
+                assert p.grad is None
+
+        # zero_grad (both set_to_none=True and set_to_none=False) MUST NOT corrupt pending deferred updates!
+        opt_sync.zero_grad(set_to_none=True)
+        opt_pipe.zero_grad(set_to_none=(step_idx % 2 == 0))
+
+    # Calling model.state_dict() and optimizer.state_dict() MUST auto-flush all remaining deferred layers!
+    assert opt_pipe.has_pending_pipelined_steps
+    sd_pipe = model_pipe.state_dict()
+    assert not opt_pipe.has_pending_pipelined_steps
+    sd_sync = model_sync.state_dict()
+    for name in sd_sync:
+        assert torch.equal(sd_sync[name], sd_pipe[name]), f"bit-exact weight mismatch on {name}"
+
+    osd_sync = opt_sync.state_dict()
+    osd_pipe = opt_pipe.state_dict()
+    for k in osd_sync["state"]:
+        assert osd_sync["state"][k]["step"] == osd_pipe["state"][k]["step"]
+        assert torch.equal(osd_sync["state"][k]["exp_avg"], osd_pipe["state"][k]["exp_avg"])
+        assert torch.equal(osd_sync["state"][k]["exp_avg_sq"], osd_pipe["state"][k]["exp_avg_sq"])
+
+    # Verify skipped-step settle_step(skipped=True) flushes & rolls back cleanly.
+    inp_skip = torch.randn((4, 16), dtype=torch.bfloat16)
+    snap = {n: p.detach().clone() for n, p in model_pipe.named_parameters()}
+    (model_pipe(inp_skip).float().sum()).backward()
+    opt_pipe.skip_next_step_if(torch.tensor(True))
+    opt_pipe.step()
+    opt_pipe.settle_step(skipped=True)
+    assert not opt_pipe.has_pending_pipelined_steps
+    for n, p in model_pipe.named_parameters():
+        assert torch.equal(p.detach(), snap[n])
+
+
+def test_gemma4_wave7_interleaved_geglu_bwd_and_quack_gated_dgated_probe_parity():
+    """Interleaved preact [g0, u0, g1, u1, ...] in _geglu_tanh_bwd_ds_aprime matches concatenated [gate, up] bit-exact,
+    and _probe_quack_fn accepts interleaved gemm_gated('geglu') + 3-output gemm_dgated('geglu') with exact parity."""
+    gen = torch.Generator().manual_seed(717)
+    n_rows, m_dim = 19, 32
+    gate = torch.randn((n_rows, m_dim), dtype=torch.bfloat16, generator=gen) * 0.5
+    up = torch.randn((n_rows, m_dim), dtype=torch.bfloat16, generator=gen) * 0.5
+    gate_up_cat = torch.cat((gate, up), dim=-1)
+    gate_up_ilv = torch.stack((gate, up), dim=-1).reshape(n_rows, 2 * m_dim)
+    da_tilde = torch.randn((n_rows, m_dim), dtype=torch.bfloat16, generator=gen) * 0.5
+    weights = torch.rand((n_rows,), dtype=torch.float32, generator=gen) + 0.1
+
+    dh_cat, ds_cat, ap_cat = sonic_moe_mod._geglu_tanh_bwd_ds_aprime(
+        gate_up_cat, da_tilde, weights, compute_ds=True, compute_aprime=True, preact_interleaved=False
+    )
+    dh_ilv, ds_ilv, ap_ilv = sonic_moe_mod._geglu_tanh_bwd_ds_aprime(
+        gate_up_ilv, da_tilde, weights, compute_ds=True, compute_aprime=True, preact_interleaved=True
+    )
+    assert torch.equal(dh_cat, dh_ilv)
+    assert ds_cat is not None and ds_ilv is not None and torch.equal(ds_cat, ds_ilv)
+    assert ap_cat is not None and ap_ilv is not None and torch.equal(ap_cat, ap_ilv)
+
+    def _ref_gemm(A, B, out, **kw):
+        cu_m, cu_k, a_idx = kw.get("cu_seqlens_m"), kw.get("cu_seqlens_k"), kw.get("A_idx")
+        if cu_m is not None:
+            a_eff = A.index_select(0, a_idx.long()) if a_idx is not None else A
+            for g in range(len(cu_m) - 1):
+                s, e = int(cu_m[g].item()), int(cu_m[g + 1].item())
+                if e > s:
+                    out[s:e] = a_eff[s:e] @ B[g]
+        elif cu_k is not None:
+            a_eff = A[:, a_idx.long()] if a_idx is not None else A
+            for g in range(len(cu_k) - 1):
+                s, e = int(cu_k[g].item()), int(cu_k[g + 1].item())
+                if e > s:
+                    out[g] = a_eff[:, s:e] @ B[s:e, :]
+                else:
+                    out[g].zero_()
+
+    def _good_interleaved_gated(
+        A, B, activation="geglu", store_preact=True, cu_seqlens_m=None, A_idx=None, concat_layout=None, **_kw
+    ):
+        assert activation == "geglu" and store_preact and concat_layout == ("B",)
+        a_eff = A.index_select(0, A_idx.long()) if A_idx is not None else A
+        pre_cat = torch.empty((a_eff.shape[0], B.shape[-1]), dtype=A.dtype)
+        for g in range(len(cu_seqlens_m) - 1):
+            s, e = int(cu_seqlens_m[g].item()), int(cu_seqlens_m[g + 1].item())
+            if e > s:
+                pre_cat[s:e] = a_eff[s:e] @ B[g]
+        g_t, u_t = pre_cat.chunk(2, dim=-1)
+        post = (F.gelu(g_t.float(), approximate="tanh") * u_t.float()).to(A.dtype)
+        # Emit QuACK's native interleaved [g0, u0, g1, u1, ...] preact!
+        pre_ilv = torch.stack((g_t, u_t), dim=-1).reshape_as(pre_cat)
+        return pre_ilv, post
+
+    def _good_dgated(
+        A,
+        B,
+        preact,
+        activation="geglu",
+        cu_seqlens_m=None,
+        A_idx=None,
+        colvec_scale=None,
+        colvec_reduce=False,
+        concat_layout=None,
+        **_kw,
+    ):
+        assert activation == "geglu" and colvec_reduce and colvec_scale is not None
+        a_eff = A.index_select(0, A_idx.long()) if A_idx is not None else A
+        da = torch.empty((a_eff.shape[0], B.shape[-1]), dtype=A.dtype)
+        for g in range(len(cu_seqlens_m) - 1):
+            s, e = int(cu_seqlens_m[g].item()), int(cu_seqlens_m[g + 1].item())
+            if e > s:
+                da[s:e] = a_eff[s:e] @ B[g]
+        dh, ds, ap = sonic_moe_mod._geglu_tanh_bwd_ds_aprime(
+            preact, da, colvec_scale, compute_ds=True, compute_aprime=True, preact_interleaved=True
+        )
+        return dh, ap, ds
+
+    caps = sonic_moe_mod._probe_quack_fn(
+        _ref_gemm,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        gemm_gated_fn=_good_interleaved_gated,
+        gemm_dgated_fn=_good_dgated,
+        benchmark_cuda=False,
+    )
+    assert caps.gemm_gated_fn is _good_interleaved_gated
+    assert caps.gemm_gated_preact_interleaved is True
+    assert caps.gemm_gated_concat_layout == ("B",)
+    assert caps.gemm_dgated_fn is _good_dgated
+
+    # Exercise runtime helpers _varlen_m_fc1_geglu + _varlen_m_dx2_dgeglu end-to-end.
+    offs = torch.tensor([0, 8, 8, 16], dtype=torch.int32)
+    cu = torch.tensor([0, 0, 8, 8, 16], dtype=torch.int32)
+    tok = torch.arange(16, dtype=torch.int32) % 8
+    x_t = torch.randn((8, 32), dtype=torch.bfloat16, generator=gen) * 0.1
+    w1_t = torch.randn((4, 32, 64), dtype=torch.bfloat16, generator=gen) * 0.1
+    w2_t = torch.randn((4, 32, 32), dtype=torch.bfloat16, generator=gen) * 0.1
+    do_t = torch.randn((8, 32), dtype=torch.bfloat16, generator=gen) * 0.1
+    sw_t = torch.rand((16,), dtype=torch.float32, generator=gen) + 0.1
+
+    gu, act, is_ilv = sonic_moe_mod._varlen_m_fc1_geglu(
+        x_t, w1_t, offs, cu, None, caps, sorted_token_idx=tok.long(), sorted_token_idx_i32=tok
+    )
+    assert is_ilv is True and act.shape == (16, 32)
+    dh, ds, ap = sonic_moe_mod._varlen_m_dx2_dgeglu(
+        do_t,
+        w2_t,
+        gu,
+        sw_t,
+        offs,
+        cu,
+        None,
+        caps,
+        sorted_token_idx=tok.long(),
+        sorted_token_idx_i32=tok,
+        compute_ds=True,
+        compute_aprime=True,
+        preact_interleaved=is_ilv,
+    )
+    ref_gu = sonic_moe_mod._grouped_mm_varlen_m_eager(x_t.index_select(0, tok.long()), w1_t, offs)
+    ref_da = sonic_moe_mod._grouped_mm_varlen_m_eager(do_t.index_select(0, tok.long()), w2_t.transpose(1, 2), offs)
+    ref_dh, ref_ds, ref_ap = sonic_moe_mod._geglu_tanh_bwd_ds_aprime(
+        ref_gu, ref_da, sw_t, compute_ds=True, compute_aprime=True, preact_interleaved=False
+    )
+    torch.testing.assert_close(act, sonic_moe_mod._geglu_tanh_fwd(ref_gu), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(dh, ref_dh, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(ds, ref_ds, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(ap, ref_ap, atol=1e-2, rtol=1e-2)
+
+
+def test_gemma4_wave7_d512_rope_bwd_gradcheck_and_fixed_moe_arena():
+    """D=512 K=V and K!=V RoPE backward tile config stays at 512 elems/tile (zero spills) and passes fp64 gradcheck
+    across batch=1/2 and BHSD/BSHD layouts; _MoEScratchArena coarse CUDA sizing packs slots without aliasing."""
+    for d_half in (64, 128, 256, 512):
+        bt, nw = gemma4_ops_mod._rope_bwd_tile_config(d_half)
+        assert bt * d_half <= 512 and nw == 4
+
+    gen = torch.Generator().manual_seed(727)
+    for k_eq_v in (True, False):
+        for bshd in (False, True):
+            q = (torch.randn((2, 3, 2, 16), dtype=torch.float64, generator=gen) * 0.2).requires_grad_(True)
+            k = (torch.randn((2, 3, 1, 16), dtype=torch.float64, generator=gen) * 0.2).requires_grad_(True)
+            v = (
+                None
+                if k_eq_v
+                else (torch.randn((2, 3, 1, 16), dtype=torch.float64, generator=gen) * 0.2).requires_grad_(True)
+            )
+            wq = (torch.randn((16,), dtype=torch.float64, generator=gen) * 0.2 + 1.0).requires_grad_(True)
+            wk = (torch.randn((16,), dtype=torch.float64, generator=gen) * 0.2 + 1.0).requires_grad_(True)
+            ang = torch.randn((2, 3, 16), dtype=torch.float64, generator=gen)
+            cos, sin = torch.cos(ang), torch.sin(ang)
+            if k_eq_v:
+                assert torch.autograd.gradcheck(
+                    lambda qi, ki, wqi, wki: gemma4_qk_norm_rope(
+                        qi, ki, None, wqi, wki, cos, sin, k_eq_v=True, bshd_output=bshd
+                    ),
+                    (q, k, wq, wk),
+                    eps=1e-6,
+                    atol=1e-5,
+                )
+            else:
+                assert v is not None
+                assert torch.autograd.gradcheck(
+                    lambda qi, ki, vi, wqi, wki: gemma4_qk_norm_rope(
+                        qi, ki, vi, wqi, wki, cos, sin, k_eq_v=False, bshd_output=bshd
+                    ),
+                    (q, k, v, wq, wk),
+                    eps=1e-6,
+                    atol=1e-5,
+                )
+
+    arena = sonic_moe_mod._MoEScratchArena(torch.device("cpu"))
+    assert arena._cuda_cap_rows(30000) == 34816  # 2048-row coarse bucket with +12.5% slack
+    assert arena._align_up(1) == 256 and arena._align_up(256) == 256 and arena._align_up(257) == 512
+
+
+def test_gemma4_wave7_inner_body_graph_strided_bshd_and_fsdp2_copy_parity():
+    """_safe_strided_view preserves exact non-contiguous BSHD strides for B=1 and B=2, and _StaticSubgraphSlotFn
+    with uses_copied_params=True routes exact cloned parameter gradients across changing FSDP2 weight updates."""
+    for batch in (1, 2):
+        q_buf = torch.randn((batch, 6, 4, 32))
+        q_bshd = q_buf.transpose(1, 2)  # [B, H, S, D] non-contiguous view over BSHD storage
+        view = cgb._safe_strided_view(q_bshd)
+        assert view.shape == q_bshd.shape
+        assert view.stride() == q_bshd.stride()
+        assert view.data_ptr() == q_bshd.data_ptr()
+
+    # Simulate _StaticSubgraphSlotFn with uses_copied_params=True (FSDP2 post-unshard static copy replay).
+    x_stat = torch.zeros((2, 8), requires_grad=True)
+    w_stat = torch.zeros((8, 8), requires_grad=True)
+    out_stat = torch.zeros((2, 8))
+    go_stat = torch.zeros((2, 8))
+    gx_stat = torch.zeros((2, 8))
+    gw_stat = torch.zeros((8, 8))
+
+    class _FakeGraph:
+        def __init__(self, fn):
+            self._fn = fn
+
+        def replay(self):
+            self._fn()
+
+    fwd_g = _FakeGraph(lambda: out_stat.copy_(x_stat.detach() @ w_stat.detach().T))
+    bwd_g = _FakeGraph(lambda: (gx_stat.copy_(go_stat @ w_stat.detach()), gw_stat.copy_(go_stat.T @ x_stat.detach())))
+    key = cgb._SlotKey(
+        0,
+        "slot_d",
+        ((2, 8),),
+        (torch.float32,),
+        (True,),
+        ((8, 8),),
+        (torch.float32,),
+        (True,),
+        False,
+        None,
+        torch.device("cpu"),
+    )
+    slot = cgb._StaticSubgraphSlot(
+        key=key,
+        fwd_graph=fwd_g,
+        bwd_graph=bwd_g,
+        static_user_inputs=(x_stat,),
+        static_params=(w_stat,),
+        static_outputs=(out_stat,),
+        static_grad_outputs=(go_stat,),
+        static_grad_inputs=(gx_stat, gw_stat),
+        output_requires_grad=(True,),
+        single_output=True,
+        uses_copied_params=True,
+    )
+
+    for step_seed in (1, 2):
+        gen = torch.Generator().manual_seed(step_seed)
+        x_live = torch.randn((2, 8), generator=gen, requires_grad=True)
+        w_live = torch.randn((8, 8), generator=gen, requires_grad=True)
+        y_g = cgb._StaticSubgraphSlotFn.apply(slot, x_live, w_live)
+        y_g.pow(2).sum().backward()
+
+        x_ref = x_live.detach().clone().requires_grad_(True)
+        w_ref = w_live.detach().clone().requires_grad_(True)
+        y_ref = x_ref @ w_ref.T
+        y_ref.pow(2).sum().backward()
+
+        torch.testing.assert_close(y_g, y_ref, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(x_live.grad, x_ref.grad, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(w_live.grad, w_ref.grad, atol=1e-6, rtol=1e-6)
+        # Param grad returned under uses_copied_params=True must be an independent clone (not aliasing gw_stat)!
+        assert w_live.grad.data_ptr() != gw_stat.data_ptr()
 
 
 if __name__ == "__main__":

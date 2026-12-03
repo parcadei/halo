@@ -62,13 +62,13 @@ def _rope_tile_config(block_half_d: int) -> tuple[int, int]:
 
 
 def _rope_bwd_tile_config(block_half_d: int) -> tuple[int, int]:
-    """``(block_t, num_warps)`` for ``_qk_norm_rope_bwd_kernel`` matching forward's 128-bit vector width (8 bf16/thread)
-    while tightened ``cos``/``sin`` live ranges keep Hopper register pressure inside 64 KiB/CTA (0 spills)."""
+    """``(block_t, num_warps)`` for ``_qk_norm_rope_bwd_kernel`` capping ``BLOCK_T * BLOCK_HALF_D == 512`` (4 regs/tile
+    at 4 warps) so D=256 and D=512 full-attention K=V backward compile with zero register spills and 4+ CTAs/SM."""
     if block_half_d <= 128:
-        return 8, 4
-    if block_half_d <= 256:
         return 4, 4
-    return 2, 8
+    if block_half_d <= 256:
+        return 2, 4
+    return 1, 4
 
 
 @functools.lru_cache(maxsize=16)
@@ -1205,24 +1205,10 @@ if triton is not None:
                         s = t_offs % seq64
                     in_base = (t_offs * hkv64 + h) * d64
 
-                    x1 = tl.load(
-                        k_in_ptr + in_base[:, None] + offs[None, :],
-                        mask=mask_2d,
-                        other=0.0,
-                        eviction_policy="evict_first",
-                    ).to(tl.float32)
-                    x2 = tl.load(
-                        k_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
-                        mask=mask_2d,
-                        other=0.0,
-                        eviction_policy="evict_first",
-                    ).to(tl.float32)
-                    r = tl.load(rstd_k_ptr + (t_offs * hkv64 + h), mask=t_mask, other=0.0).to(tl.float32)
-                    u1 = x1 * r[:, None]
-                    u2 = x2 * r[:, None]
-
-                    gu1 = tl.zeros((BLOCK_T, BLOCK_HALF_D), dtype=tl.float32)
-                    gu2 = tl.zeros((BLOCK_T, BLOCK_HALF_D), dtype=tl.float32)
+                    # Live-range splitting: run dk_out + cos/sin RoPE backward FIRST so dy1, dy2, c1, s1, s2, c2 die
+                    # BEFORE loading x1, x2 -> u1, u2 (eliminates D=512 K=V register spills on Hopper!).
+                    dn1 = tl.zeros((BLOCK_T, BLOCK_HALF_D), dtype=tl.float32)
+                    dn2 = tl.zeros((BLOCK_T, BLOCK_HALF_D), dtype=tl.float32)
                     if has_dk_out:
                         if BATCH_ONE:
                             k_out_base = h * dk_hs + t_offs * dk_ss
@@ -1260,32 +1246,50 @@ if triton is not None:
                             cos_ptr + cos_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0
                         ).to(tl.float32)
                         dn2 = dn2 + dy2 * c2
-                        if write_dwk:
-                            acc_dw1 = acc_dw1 + tl.sum(dn1 * u1, axis=0)
-                            acc_dw2 = acc_dw2 + tl.sum(dn2 * u2, axis=0)
-                        gu1 = gu1 + dn1 * w1[None, :]
-                        gu2 = gu2 + dn2 * w2[None, :]
-                    if K_EQ_V:  # noqa: SIM102 - Triton constexpr branch pruning
-                        if has_dv_out:
-                            if BATCH_ONE:  # noqa: SIM108 - Triton constexpr branch pruning
-                                v_out_base = h * dv_hs + t_offs * dv_ss
-                            else:
-                                v_out_base = b * dv_bs + h * dv_hs + s * dv_ss
-                            dv1 = tl.load(
-                                dv_out_ptr + v_out_base[:, None] + offs[None, :],
-                                mask=mask_2d,
-                                other=0.0,
-                                eviction_policy="evict_first",
-                            ).to(tl.float32)
-                            dv2 = tl.load(
-                                dv_out_ptr + v_out_base[:, None] + half_d64 + offs[None, :],
-                                mask=mask_2d,
-                                other=0.0,
-                                eviction_policy="evict_first",
-                            ).to(tl.float32)
-                            gu1 = gu1 + dv1
-                            gu2 = gu2 + dv2
+
+                    x1 = tl.load(
+                        k_in_ptr + in_base[:, None] + offs[None, :],
+                        mask=mask_2d,
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
+                    x2 = tl.load(
+                        k_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
+                        mask=mask_2d,
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
+                    r = tl.load(rstd_k_ptr + (t_offs * hkv64 + h), mask=t_mask, other=0.0).to(tl.float32)
+                    u1 = x1 * r[:, None]
+                    u2 = x2 * r[:, None]
+
+                    if has_dk_out and write_dwk:
+                        acc_dw1 = acc_dw1 + tl.sum(dn1 * u1, axis=0)
+                        acc_dw2 = acc_dw2 + tl.sum(dn2 * u2, axis=0)
+
                     if write_dk:
+                        gu1 = dn1 * w1[None, :]
+                        gu2 = dn2 * w2[None, :]
+                        if K_EQ_V:  # noqa: SIM102 - Triton constexpr branch pruning
+                            if has_dv_out:
+                                if BATCH_ONE:  # noqa: SIM108 - Triton constexpr branch pruning
+                                    v_out_base = h * dv_hs + t_offs * dv_ss
+                                else:
+                                    v_out_base = b * dv_bs + h * dv_hs + s * dv_ss
+                                dv1 = tl.load(
+                                    dv_out_ptr + v_out_base[:, None] + offs[None, :],
+                                    mask=mask_2d,
+                                    other=0.0,
+                                    eviction_policy="evict_first",
+                                ).to(tl.float32)
+                                dv2 = tl.load(
+                                    dv_out_ptr + v_out_base[:, None] + half_d64 + offs[None, :],
+                                    mask=mask_2d,
+                                    other=0.0,
+                                    eviction_policy="evict_first",
+                                ).to(tl.float32)
+                                gu1 = gu1 + dv1
+                                gu2 = gu2 + dv2
                         dot = tl.sum(gu1 * u1 + gu2 * u2, axis=1) * inv_d
                         dx1 = r[:, None] * (gu1 - u1 * dot[:, None])
                         dx2 = r[:, None] * (gu2 - u2 * dot[:, None])

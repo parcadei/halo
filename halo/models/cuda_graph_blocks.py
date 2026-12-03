@@ -23,6 +23,7 @@ Safety invariants:
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 import os
 import threading
@@ -53,6 +54,28 @@ _tls = threading.local()
 def static_cuda_graphs_enabled() -> bool:
     """Opt-out switch for Gemma 4 static subgraph CUDA Graphs (enabled by default)."""
     return env_flag("HALO_STATIC_CUDA_GRAPHS", True)
+
+
+def static_cuda_graphs_fsdp_enabled() -> bool:
+    """Opt-out switch for post-unshard inner-body CUDA Graphs under FSDP2 (enabled by default)."""
+    return env_flag("HALO_STATIC_CUDA_GRAPHS_FSDP", True)
+
+
+def _safe_strided_view(t: torch.Tensor) -> torch.Tensor:
+    """Return a zero-copy Python tensor view preserving non-contiguous BSHD strides (unlike ``view_as``)."""
+    return t.as_strided(t.shape, t.stride(), t.storage_offset())
+
+
+def _cuda_graph_ctx(graph: Any, *, stream: Any, pool: Any):
+    """Enter ``torch.cuda.graph`` with ``capture_error_mode='thread_local'`` when supported so background
+    FSDP2/optimizer streams cannot trigger ``cudaErrorStreamCaptureInvalidated``."""
+    try:
+        params = inspect.signature(torch.cuda.graph).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "capture_error_mode" in params:
+        return torch.cuda.graph(graph, stream=stream, pool=pool, capture_error_mode="thread_local")
+    return torch.cuda.graph(graph, stream=stream, pool=pool)
 
 
 def static_cuda_graphs_max_tokens() -> int:
@@ -152,7 +175,7 @@ class _StaticSubgraphSlotFn(torch.autograd.Function):
         non_diff = []
         outputs: list[torch.Tensor] = []
         for out_t, req_g in zip(slot.static_outputs, slot.output_requires_grad, strict=True):
-            view = out_t.view_as(out_t)
+            view = _safe_strided_view(out_t)
             outputs.append(view)
             if not req_g:
                 non_diff.append(view)
@@ -187,7 +210,7 @@ class _StaticSubgraphSlotFn(torch.autograd.Function):
             elif slot.uses_copied_params and idx >= n_u:
                 grads_out.append(g_in.clone())
             else:
-                grads_out.append(g_in.view_as(g_in))
+                grads_out.append(_safe_strided_view(g_in))
         return (None, *grads_out)
 
 
@@ -264,6 +287,9 @@ def _capture_single_slot(
     surface = static_inputs + static_params
     req_surface = tuple(t for t in surface if t.requires_grad)
 
+    # Ensure static_inputs / static_params cloned on current_stream finish before capture_stream reads them.
+    capture_stream.wait_stream(torch.cuda.current_stream(device))
+
     # Warmup cuBLAS/Triton handles on capture_stream before entering CUDA Graph capture.
     with torch.cuda.stream(capture_stream), ac_ctx:
         for _ in range(warmup_iters):
@@ -284,7 +310,7 @@ def _capture_single_slot(
     torch.cuda.synchronize(device)
 
     fwd_graph = torch.cuda.CUDAGraph()
-    with ac_ctx, torch.cuda.graph(fwd_graph, stream=capture_stream, pool=mempool):
+    with ac_ctx, _cuda_graph_ctx(fwd_graph, stream=capture_stream, pool=mempool):
         raw_out = fn(*static_inputs, *static_params)
     flat_out = (raw_out,) if isinstance(raw_out, torch.Tensor) else tuple(raw_out)
     out_rgs = tuple(bool(o.requires_grad) for o in flat_out)
@@ -298,7 +324,7 @@ def _capture_single_slot(
     raw_grads: tuple[torch.Tensor | None, ...] | None = None
     if out_req and req_surface:
         bwd_graph = torch.cuda.CUDAGraph()
-        with ac_ctx, torch.cuda.graph(bwd_graph, stream=capture_stream, pool=mempool):
+        with ac_ctx, _cuda_graph_ctx(bwd_graph, stream=capture_stream, pool=mempool):
             raw_grads = torch.autograd.grad(
                 outputs=out_req,
                 inputs=req_surface,
@@ -375,6 +401,10 @@ class StaticBlockGraphRunner:
     def num_captured_slots(self) -> int:
         return len(self._slots)
 
+    @property
+    def will_capture_next_step(self) -> bool:
+        return not self._disabled and not self._failed and not self._slots and self._step_count == 1
+
     def invalidate(self) -> None:
         """Drop all captured CUDA graphs cleanly."""
         self._slots.clear()
@@ -421,6 +451,10 @@ class StaticBlockGraphRunner:
                 ("router", "scale"),
                 ("router", "proj", "weight"),
                 ("router", "per_expert_scale"),
+                ("post_feedforward_layernorm_1", "weight"),
+                ("post_feedforward_layernorm_2", "weight"),
+                ("post_feedforward_layernorm", "weight"),
+                ("layer_scalar",),
             ):
                 obj: Any = layer
                 for part in attr_path:
@@ -483,13 +517,14 @@ class StaticBlockGraphRunner:
             yield None
             return
 
-        # Structural safety guard: FSDP2 unshard/reshard hooks and DTensor all-gather buffers are incompatible
-        # with CUDA Graph stream capture (risking cudaErrorStreamCaptureInvalidated or duplicated static-weight OOM).
-        if _layers_use_fsdp(layers):
+        # Under FSDP2, capture ONLY post-unshard inner-body subgraphs (pure plain CUDA tensors inside layer.forward,
+        # zero FSDP2 hooks/NCCL inside any graph) with copy_params=True and strict VRAM/max_tokens gating.
+        uses_fsdp = _layers_use_fsdp(layers)
+        if uses_fsdp and not static_cuda_graphs_fsdp_enabled():
             self._disabled = True
             if is_global_main_process() and not self._logged_capture:
                 self._logged_capture = True
-                logger.info("Gemma4 StaticBlockGraphRunner disabled under FSDP2; staying eager.")
+                logger.info("Gemma4 StaticBlockGraphRunner disabled under FSDP2 (HALO_STATIC_CUDA_GRAPHS_FSDP=0).")
             yield None
             return
 
@@ -542,7 +577,7 @@ class StaticBlockGraphRunner:
                 yield None
                 return
 
-            self._copy_params = any(hasattr(layer, "unshard") for layer in layers)
+            self._copy_params = uses_fsdp
             if device.type == "cuda" and torch.cuda.is_available():
                 self._mempool = torch.cuda.graph_pool_handle()
                 self._capture_stream = torch.cuda.Stream(device=device)
@@ -675,6 +710,7 @@ __all__ = [
     "active_static_graph_runner",
     "get_or_create_static_graph_runner",
     "static_cuda_graphs_enabled",
+    "static_cuda_graphs_fsdp_enabled",
     "static_cuda_graphs_max_tokens",
     "vram_allows_static_cuda_graphs",
 ]

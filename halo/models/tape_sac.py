@@ -84,6 +84,11 @@ _TIER_OFFLOAD_HOST_RATIO = 0.80  # Fraction of layer activations moved to pinned
 _OFFLOAD_MAX_HOST_BYTES_PER_RANK = 48 * (1024**3)
 _OFFLOAD_HOST_MEM_FRACTION = 0.25
 _OFFLOAD_PCIE_SLACK_FRACTION = 0.85
+# Sustained bidirectional PCIe bandwidth fraction under concurrent NVLink/HBM training load.
+_OFFLOAD_EFFECTIVE_BW_FACTOR = 0.75
+# Physics upper bound on steady-state per-layer forward recompute time for sparse MoE layers (~14 ms/layer at 16K
+# on H200) so Step-1 cold-JIT probe latency never tricks the crossover into enabling PCIe offload over recompute.
+_SPARSE_MOE_RECOMPUTE_SEC_PER_TOK = 1.0e-6
 _OFFLOAD_MIN_TENSOR_BYTES = 1024 * 1024  # 1 MiB threshold keeps small routing metadata on GPU
 _OFFLOAD_MAX_INFLIGHT_LAYERS = 2  # Cap in-flight D2H record_stream HBM blocks to <= 2 layers (<= ~4.5 GiB)
 _OFFLOAD_MAX_INFLIGHT_BYTES = 5 * (1024**3)  # Drop to 1 in-flight layer when per-layer offload >= ~2.5 GiB (e.g. 32K)
@@ -192,12 +197,32 @@ def pcie_offload_slack_ok(
     layer_offload_bytes: int,
     pcie_bw_bps: float,
     layer_fwd_sec: float,
+    layer_delta_bytes: int | None = None,
+    est_layer_recompute_sec: float | None = None,
 ) -> bool:
-    """Return True iff async PCIe transfer hides inside 85% of the measured per-layer forward compute time."""
+    """Return True iff PCIe offload BOTH hides inside forward slack AND beats layer recompute physics.
+
+    Enforces two physical inequalities:
+      1. Unidirectional forward hide: ``layer_offload_bytes / pcie_bw_bps <= 0.85 * layer_fwd_sec``.
+      2. Round-trip physics crossover: ``2 * delta_bytes / effective_pcie_bw < est_layer_recompute_sec``,
+         where ``effective_pcie_bw = 0.75 * pcie_bw_bps``. Sparse MoE layers with large activation
+         ``delta_bytes`` (~3 GiB/layer at 16K) and fast active recompute (~14 ms) fail inequality (2)
+         and stay on pure ``TIER_0 + TIER_F`` instead of stalling on PCIe.
+    """
     if layer_offload_bytes <= 0 or pcie_bw_bps <= 0.0 or layer_fwd_sec <= 0.0:
         return False
-    transfer_sec = float(layer_offload_bytes) / float(pcie_bw_bps)
-    return transfer_sec <= (_OFFLOAD_PCIE_SLACK_FRACTION * layer_fwd_sec)
+    unidir_sec = float(layer_offload_bytes) / float(pcie_bw_bps)
+    if unidir_sec > (_OFFLOAD_PCIE_SLACK_FRACTION * layer_fwd_sec):
+        return False
+    delta_b = layer_delta_bytes if (layer_delta_bytes is not None and layer_delta_bytes > 0) else layer_offload_bytes
+    effective_bw = float(pcie_bw_bps) * _OFFLOAD_EFFECTIVE_BW_FACTOR
+    round_trip_sec = (2.0 * float(delta_b)) / effective_bw
+    recompute_sec = (
+        float(est_layer_recompute_sec)
+        if (est_layer_recompute_sec is not None and est_layer_recompute_sec > 0.0)
+        else float(layer_fwd_sec)
+    )
+    return round_trip_sec < recompute_sec
 
 
 class _OffloadEntry:
@@ -938,11 +963,16 @@ class TapeSACController:
         if host_budget > 0 and local_delta > 0 and self._sample_layer_fwd_sec > 0.0:
             bw = measure_pcie_bandwidth_bps(self.device)
             offload_bytes = int(local_delta * _TIER_OFFLOAD_HOST_RATIO)
+            est_recompute = self._sample_layer_fwd_sec
+            if self.sonic_moe_active and cal_tokens > 0:
+                est_recompute = min(est_recompute, max(0.002, cal_tokens * _SPARSE_MOE_RECOMPUTE_SEC_PER_TOK))
             pcie_ok_local = int(
                 pcie_offload_slack_ok(
                     layer_offload_bytes=offload_bytes,
                     pcie_bw_bps=bw,
                     layer_fwd_sec=self._sample_layer_fwd_sec,
+                    layer_delta_bytes=local_delta,
+                    est_layer_recompute_sec=est_recompute,
                 )
             )
 
@@ -1226,11 +1256,16 @@ class TapeSACController:
             pcie_ok_local = 0
             if host_budget > 0 and delta_per_layer > 0:
                 bw = measure_pcie_bandwidth_bps(self.device)
+                est_recompute = layer_fwd_sec
+                if self.sonic_moe_active and cur_tokens > 0:
+                    est_recompute = min(est_recompute, max(0.002, cur_tokens * _SPARSE_MOE_RECOMPUTE_SEC_PER_TOK))
                 pcie_ok_local = int(
                     pcie_offload_slack_ok(
                         layer_offload_bytes=int(delta_per_layer * _TIER_OFFLOAD_HOST_RATIO),
                         pcie_bw_bps=bw,
                         layer_fwd_sec=layer_fwd_sec,
+                        layer_delta_bytes=delta_per_layer,
+                        est_layer_recompute_sec=est_recompute,
                     )
                 )
 

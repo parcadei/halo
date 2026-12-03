@@ -62,6 +62,17 @@ from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify
 from halo.runtime.ranks import is_global_main_process
 
 try:
+    from halo.optimizers.adamw_bf16 import flush_model_expert_pipeline, wait_pipelined_expert_layer
+except ImportError:
+
+    def flush_model_expert_pipeline(_model: nn.Module, *, sync_host: bool = False) -> int:
+        return 0
+
+    def wait_pipelined_expert_layer(_layer: nn.Module, *, sync_host: bool = False) -> bool:
+        return False
+
+
+try:
     import transformers.models.gemma4.modeling_gemma4 as gemma4_modeling
 except ImportError:
     gemma4_modeling = None
@@ -579,6 +590,28 @@ def _score_hidden_or_fallback(
     return loss, logits, None
 
 
+_PIPELINE_FLUSH_MAX_TOKENS = 8192
+
+
+def _prepare_expert_pipeline_for_forward(
+    model: nn.Module,
+    *,
+    input_ids: torch.Tensor | None,
+    inputs_embeds: torch.Tensor | None,
+) -> None:
+    """Drain any pending step-pipelined expert updates before eval/no_grad or tight long-context (>8K) steps."""
+    if not (model.training and torch.is_grad_enabled()):
+        flush_model_expert_pipeline(model, sync_host=False)
+        return
+    ref = inputs_embeds if isinstance(inputs_embeds, torch.Tensor) else input_ids
+    if (
+        isinstance(ref, torch.Tensor)
+        and ref.ndim >= 2
+        and int(ref.shape[0]) * int(ref.shape[1]) > _PIPELINE_FLUSH_MAX_TOKENS
+    ):
+        flush_model_expert_pipeline(model, sync_host=False)
+
+
 def _static_graph_step_context(
     model: nn.Module,
     *,
@@ -605,6 +638,9 @@ def _static_graph_step_context(
     if not all_tier_0:
         return contextlib.nullcontext(None)
     runner = get_or_create_static_graph_runner(model)
+    if runner.will_capture_next_step:
+        # Ensure opt_stream is completely quiescent during the one-shot Step-2 CUDA Graph capture step.
+        flush_model_expert_pipeline(model, sync_host=True)
     return runner.step_scope(
         layers,
         batch_size=int(ref_tensor.shape[0]),
@@ -644,6 +680,7 @@ def _patch_conditional_generation(cls: type) -> bool:
         mm_encoder_outputs=None,
         **kwargs,
     ):
+        _prepare_expert_pipeline_for_forward(self, input_ids=input_ids, inputs_embeds=inputs_embeds)
         with (
             tape_sac_step_context(self, input_ids=input_ids, inputs_embeds=inputs_embeds),
             _static_graph_step_context(
@@ -750,6 +787,7 @@ def _patch_causal_lm(cls: type) -> bool:
         per_layer_inputs=None,
         **kwargs,
     ):
+        _prepare_expert_pipeline_for_forward(self, input_ids=input_ids, inputs_embeds=inputs_embeds)
         with (
             tape_sac_step_context(self, input_ids=input_ids, inputs_embeds=inputs_embeds),
             _static_graph_step_context(
@@ -834,6 +872,7 @@ def _patch_decoder_layer(cls: type) -> bool:
         **kwargs,
     ) -> torch.Tensor:
         if not getattr(self, "enable_moe_block", False):
+            wait_pipelined_expert_layer(self)
             return original_forward(
                 self,
                 hidden_states,
@@ -989,6 +1028,7 @@ def _patch_decoder_layer(cls: type) -> bool:
                 experts_in, top_k_index, top_k_weights = _prepare_moe_inputs()
 
                 def _moe_subblock(inp: torch.Tensor, w: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+                    wait_pipelined_expert_layer(self)
                     return self.experts(inp, idx, w).reshape(res_mid.shape)
 
                 moe_out = self._gradient_checkpointing_func(_moe_subblock, experts_in, top_k_weights, top_k_index)
@@ -1007,16 +1047,19 @@ def _patch_decoder_layer(cls: type) -> bool:
                         experts_in,
                         top_k_index,
                         top_k_weights,
+                        pre_expert_gemm_hook=lambda _lyr=self: wait_pipelined_expert_layer(_lyr),
                     )
                     moe_out = moe_flat.reshape(res_mid.shape)
                     mlp_out = mlp_flat.reshape(res_mid.shape)
                 else:
                     mlp_out = _run_mlp(ffn1_in)
+                    wait_pipelined_expert_layer(self)
                     moe_flat, _ = gemma4_sonic_ep_moe_forward(self.experts, experts_in, top_k_index, top_k_weights)
                     moe_out = moe_flat.reshape(res_mid.shape)
             else:
                 mlp_out = _run_mlp(ffn1_in)
                 experts_in, top_k_index, top_k_weights = _prepare_moe_inputs()
+                wait_pipelined_expert_layer(self)
                 moe_out = self.experts(experts_in, top_k_index, top_k_weights).reshape(res_mid.shape)
 
             if (
@@ -1024,6 +1067,51 @@ def _patch_decoder_layer(cls: type) -> bool:
                 and moe_out.dtype == res_mid.dtype
                 and _is_fused_merge_eligible(self, res_mid)
             ):
+                if graph_runner is not None and layer_idx is not None:
+                    eps1 = self.post_feedforward_layernorm_1.eps
+                    eps2 = self.post_feedforward_layernorm_2.eps
+                    eps_post = self.post_feedforward_layernorm.eps
+
+                    def _slot_d_fn(
+                        rm_in: torch.Tensor,
+                        h1_in: torch.Tensor,
+                        h2_in: torch.Tensor,
+                        w1_in: torch.Tensor,
+                        w2_in: torch.Tensor,
+                        wp_in: torch.Tensor,
+                        sc_in: torch.Tensor,
+                    ) -> torch.Tensor:
+                        return gemma4_post_ffn_merge_norm_scale(
+                            rm_in,
+                            h1_in,
+                            h2_in,
+                            w1_in,
+                            w2_in,
+                            wp_in,
+                            sc_in,
+                            eps1=eps1,
+                            eps2=eps2,
+                            eps_post=eps_post,
+                        )
+
+                    return graph_runner.run_or_capture(
+                        layer_idx=layer_idx,
+                        slot_name="slot_d",
+                        fn=_slot_d_fn,
+                        user_inputs=(res_mid, mlp_out, moe_out),
+                        live_params=(
+                            self.post_feedforward_layernorm_1.weight,
+                            self.post_feedforward_layernorm_2.weight,
+                            self.post_feedforward_layernorm.weight,
+                            self.layer_scalar,
+                        ),
+                        submodules=(
+                            self.post_feedforward_layernorm_1,
+                            self.post_feedforward_layernorm_2,
+                            self.post_feedforward_layernorm,
+                        ),
+                        single_output=True,
+                    )
                 return gemma4_post_ffn_merge_norm_scale(
                     res_mid,
                     mlp_out,
