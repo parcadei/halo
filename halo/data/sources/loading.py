@@ -31,7 +31,9 @@ from halo.data.preprocessed.metadata import is_preprocessed_dataset, load_prepro
 from halo.data.preprocessed.native_text_engine import (
     ensure_pq_unpack_lib_async,
     is_compiler_available,
+    peek_pq_unpack_lib,
     unpack_parquet_plain_pages_native,
+    unpack_single_parquet_plain_page_native,
 )
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE
 from halo.data.render_columns import (
@@ -666,6 +668,134 @@ def _unpack_string_column_pages_native(
     return pa.chunked_array([arr], type=arrow_type)
 
 
+_INLINE_UNPACK_MIN_COL_BYTES = 16 << 20
+
+
+def decompress_single_parquet_column_pages(
+    path: str,
+    column_name: str,
+    *,
+    num_threads: int,
+) -> tuple[list[pa.Buffer], list[int], bool, pa.Array | None, int, str, list[str]] | None:
+    """Column-projected parallel PyArrow SIMD page decompression for one non-null PLAIN string column.
+
+    Returns ``(raw_plain, plain_n_vals, has_def_levels, dict_arr, num_rows, fingerprint, schema_names)`` or ``None``
+    on any unsupported Parquet layout or codec. Discarded columns are never read or decompressed.
+    """
+    cpus = max(1, num_threads)
+    try:
+        pf = pq.ParquetFile(path)
+        meta = pf.metadata
+        if meta.num_row_groups != 1 or meta.num_rows <= 0:
+            return None
+        rg = meta.row_group(0)
+        arrow_schema = pf.schema_arrow
+        pq_schema = pf.schema
+        if len(arrow_schema) != rg.num_columns or len(pq_schema) != rg.num_columns:
+            return None
+        col_idx = arrow_schema.get_field_index(column_name)
+        if col_idx < 0:
+            return None
+        field = arrow_schema.field(col_idx)
+        col_meta = rg.column(col_idx)
+        pq_col = pq_schema.column(col_idx)
+        is_str = pa.types.is_string(field.type)
+        is_large = pa.types.is_large_string(field.type)
+        if not (is_str or is_large):
+            return None
+        codec_key = col_meta.compression
+        if codec_key not in _PARQUET_CODEC_MAP:
+            return None
+        codec_name = _PARQUET_CODEC_MAP[codec_key]
+        if codec_name is not None and not pa.Codec.is_available(codec_name):
+            return None
+        if pq_col.max_repetition_level != 0 or pq_col.max_definition_level not in (0, 1):
+            return None
+        has_def = pq_col.max_definition_level == 1
+        if has_def and not (
+            col_meta.statistics is not None
+            and col_meta.statistics.has_null_count
+            and col_meta.statistics.null_count == 0
+        ):
+            return None
+    except (OSError, ValueError, pa.ArrowException):
+        return None
+
+    with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as file_mm:
+        mv = memoryview(file_mm)
+        try:
+            start = col_meta.dictionary_page_offset if col_meta.has_dictionary_page else col_meta.data_page_offset
+            end = start + col_meta.total_compressed_size
+            pages = _scan_parquet_column_pages(mv, start, end, meta.num_rows)
+            if not pages:
+                return None
+
+            has_dict = pages[0][0][0] == 2
+            plain_start = 1 if has_dict else 0
+            while plain_start < len(pages) and pages[plain_start][0][0] == 0 and pages[plain_start][0][3][1] != 0:
+                plain_start += 1
+            plain_pages = pages[plain_start:]
+            if any(h[0] != 0 or h[3][1] != 0 for h, _, _ in plain_pages):
+                return None
+
+            tasks = [(idx, s, e, int(hdr[1])) for idx, (hdr, s, e) in enumerate(pages)]
+            task_iter = iter(tasks)
+            n_workers = min(cpus, len(tasks))
+
+            def _decomp_worker() -> list[tuple[int, pa.Buffer]]:
+                codec = pa.Codec(codec_name) if codec_name is not None else None
+                out: list[tuple[int, pa.Buffer]] = []
+                for pidx, s, e, uncomp in task_iter:
+                    smv = mv[s:e]
+                    try:
+                        if codec is None:
+                            out.append((pidx, pa.py_buffer(smv.tobytes())))
+                        else:
+                            out.append((pidx, codec.decompress(pa.py_buffer(smv), uncomp)))
+                    finally:
+                        smv.release()
+                return out
+
+            with ThreadPoolExecutor(max_workers=cpus) as pool:
+                fp_future = pool.submit(_parquet_content_fingerprint_from_mm, file_mm)
+                futs = [pool.submit(_decomp_worker) for _ in range(n_workers)]
+                buckets = [f.result() for f in futs]
+                fingerprint = fp_future.result()
+        except (OSError, ValueError, pa.ArrowException):
+            return None
+        finally:
+            mv.release()
+
+    raw_pages: list[pa.Buffer | None] = [None] * len(pages)
+    for b in buckets:
+        for pidx, buf in b:
+            raw_pages[pidx] = buf
+    if any(b is None for b in raw_pages):
+        return None
+
+    dict_arr: pa.Array | None = None
+    dict_rows = 0
+    if plain_start > 0:
+        dict_chunked = _unpack_string_column_pages(
+            pages[:plain_start],
+            raw_pages[:plain_start],  # type: ignore[arg-type]
+            is_large=is_large,
+            has_def_levels=has_def,
+        )
+        if dict_chunked is None:
+            return None
+        dict_arr = dict_chunked.combine_chunks()
+        dict_rows = len(dict_arr)
+
+    raw_plain: list[pa.Buffer] = raw_pages[plain_start:]  # type: ignore[assignment]
+    plain_n_vals = [int(h[3][0]) for h, _, _ in plain_pages]
+    if any(len(buf) != int(h[1]) for (h, _, _), buf in zip(plain_pages, raw_plain, strict=True)):
+        return None
+    if dict_rows + sum(plain_n_vals) != meta.num_rows:
+        return None
+    return raw_plain, plain_n_vals, has_def, dict_arr, meta.num_rows, fingerprint, list(arrow_schema.names)
+
+
 def _try_read_parquet_parallel_pages(path: str, file_mm: mmap.mmap) -> tuple[pa.Table, str] | None:
     """Decode single-row-group large non-null string columns across CPU cores via PyArrow's GIL-free codecs."""
     cpus = max(1, available_cpu_count())
@@ -732,32 +862,66 @@ def _try_read_parquet_parallel_pages(path: str, file_mm: mmap.mmap) -> tuple[pa.
         if not parallel_specs:
             return None
 
-        # Flatten all page decompression tasks across eligible columns into one dynamic GIL-free C++ pool.
-        flat_tasks: list[tuple[int, int, str | None, int, int, int]] = []
-        for spec_idx, (_, _, codec_name, _, _, pages) in enumerate(parallel_specs):
+        # Identify eligible PLAIN tails per column so workers can unpack L2/L3-hot pages inline once pq_unpack.so loads.
+        spec_plain_start: list[int] = []
+        spec_inline_ok: list[bool] = []
+        flat_tasks: list[tuple[int, int, str | None, int, int, int, int, bool, bool]] = []
+        for spec_idx, (_, _, codec_name, is_large, has_def, pages) in enumerate(parallel_specs):
+            has_dict = bool(pages) and pages[0][0][0] == 2
+            plain_start = 1 if has_dict else 0
+            while plain_start < len(pages) and pages[plain_start][0][0] == 0 and pages[plain_start][0][3][1] != 0:
+                plain_start += 1
+            plain_pages = pages[plain_start:]
+            total_plain_uncomp = sum(int(h[1]) for h, _, _ in plain_pages)
+            inline_ok = (
+                use_native
+                and total_plain_uncomp >= _INLINE_UNPACK_MIN_COL_BYTES
+                and len(plain_pages) >= _MIN_PARALLEL_PARQUET_PAGES
+                and all(h[0] == 0 and h[3][1] == 0 for h, _, _ in plain_pages)
+            )
+            spec_plain_start.append(plain_start)
+            spec_inline_ok.append(inline_ok)
             for page_idx, (hdr, s, e) in enumerate(pages):
-                flat_tasks.append((spec_idx, page_idx, codec_name, s, e, int(hdr[1])))
+                inline_nv = int(hdr[3][0]) if (inline_ok and page_idx >= plain_start) else 0
+                flat_tasks.append((spec_idx, page_idx, codec_name, s, e, int(hdr[1]), inline_nv, is_large, has_def))
 
         # Dynamic work-stealing lets fp/other threads join Snappy immediately once finished and avoids stragglers.
         task_iter = iter(flat_tasks)
         n_workers = min(cpus, len(flat_tasks))
 
-        def _decompress_dynamic() -> list[tuple[int, int, pa.Buffer]]:
+        def _decompress_dynamic() -> list[tuple[int, int, pa.Buffer | pa.Array | None, bool]]:
             codecs: dict[str, pa.Codec] = {}
-            out: list[tuple[int, int, pa.Buffer]] = []
-            for spec_idx, page_idx, cname, s, e, uncomp in task_iter:
+            out: list[tuple[int, int, pa.Buffer | pa.Array | None, bool]] = []
+            for spec_idx, page_idx, cname, s, e, uncomp, inline_nv, is_large, has_def in task_iter:
                 slice_mv = mv[s:e]
                 try:
                     if cname is None:
-                        out.append((spec_idx, page_idx, pa.py_buffer(slice_mv.tobytes())))
+                        raw_buf = pa.py_buffer(slice_mv.tobytes())
                     else:
                         codec = codecs.get(cname)
                         if codec is None:
                             codec = pa.Codec(cname)
                             codecs[cname] = codec
-                        out.append((spec_idx, page_idx, codec.decompress(pa.py_buffer(slice_mv), uncomp)))
+                        raw_buf = codec.decompress(pa.py_buffer(slice_mv), uncomp)
                 finally:
                     slice_mv.release()
+                if inline_nv > 0:
+                    pq_lib = peek_pq_unpack_lib()
+                    if pq_lib is not None:
+                        if len(raw_buf) != uncomp:
+                            out.append((spec_idx, page_idx, None, True))
+                        else:
+                            arr = unpack_single_parquet_plain_page_native(
+                                raw_buf,
+                                inline_nv,
+                                has_def_levels=has_def,
+                                is_large=is_large,
+                                lib=pq_lib,
+                            )
+                            del raw_buf
+                            out.append((spec_idx, page_idx, arr, True))
+                        continue
+                out.append((spec_idx, page_idx, raw_buf, False))
             return out
 
         with ThreadPoolExecutor(max_workers=cpus) as pool:
@@ -771,29 +935,99 @@ def _try_read_parquet_parallel_pages(path: str, file_mm: mmap.mmap) -> tuple[pa.
             fingerprint = fp_future.result()
 
         raw_by_spec = [[None] * len(spec[5]) for spec in parallel_specs]
+        inline_by_spec: list[list[bool]] = [[False] * len(spec[5]) for spec in parallel_specs]
         for bucket_out in decomp_buckets:
-            for spec_idx, page_idx, buf in bucket_out:
-                raw_by_spec[spec_idx][page_idx] = buf
+            for spec_idx, page_idx, item, is_arr in bucket_out:
+                raw_by_spec[spec_idx][page_idx] = item
+                inline_by_spec[spec_idx][page_idx] = is_arr
 
         decoded_cols: dict[str, pa.ChunkedArray] = {}
         for spec_idx, (_, col_name, _, is_large, has_def, pages) in enumerate(parallel_specs):
+            plain_start = spec_plain_start[spec_idx]
+            items = raw_by_spec[spec_idx]
+            flags = inline_by_spec[spec_idx]
             chunked: pa.ChunkedArray | None = None
-            if use_native:
-                chunked = _unpack_string_column_pages_native(
-                    pages,
-                    raw_by_spec[spec_idx],  # type: ignore[arg-type]
-                    is_large=is_large,
-                    has_def_levels=has_def,
-                    num_rows=meta.num_rows,
-                    num_threads=cpus,
-                )
-            if chunked is None:
-                chunked = _unpack_string_column_pages(
-                    pages,
-                    raw_by_spec[spec_idx],  # type: ignore[arg-type]
-                    is_large=is_large,
-                    has_def_levels=has_def,
-                )
+            if spec_inline_ok[spec_idx] and any(flags[plain_start:]):
+                arrow_type = pa.large_string() if is_large else pa.string()
+                out_chunks: list[pa.Array] = []
+                if plain_start > 0:
+                    dict_chunked = _unpack_string_column_pages(
+                        pages[:plain_start],
+                        items[:plain_start],  # type: ignore[arg-type]
+                        is_large=is_large,
+                        has_def_levels=has_def,
+                    )
+                    if dict_chunked is None:
+                        return None
+                    out_chunks.extend(dict_chunked.chunks)
+
+                pending_idx = [pi for pi in range(plain_start, len(pages)) if not flags[pi]]
+                if pending_idx:
+                    pending_raw = [items[pi] for pi in pending_idx]
+                    pending_nv = [int(pages[pi][0][3][0]) for pi in pending_idx]
+                    if any(
+                        buf is None or len(buf) != int(pages[pi][0][1])
+                        for pi, buf in zip(pending_idx, pending_raw, strict=True)
+                    ):
+                        return None
+                    off_dtype = np.int64 if is_large else np.int32
+                    pending_rows = sum(pending_nv)
+                    pending_cap = sum(int(pages[pi][0][1]) for pi in pending_idx)
+                    if not is_large and pending_cap > _PARQUET_INT32_MAX:
+                        return None
+                    p_data = np.empty(max(1, pending_cap), dtype=np.uint8)
+                    p_offs = np.empty(pending_rows + 1, dtype=off_dtype)
+                    p_offs[0] = 0
+                    written = unpack_parquet_plain_pages_native(
+                        pending_raw,  # type: ignore[arg-type]
+                        pending_nv,
+                        has_def_levels=has_def,
+                        is_large=is_large,
+                        init_row=0,
+                        init_byte=0,
+                        out_data=p_data,
+                        out_offs=p_offs,
+                        num_threads=min(cpus, len(pending_idx)),
+                    )
+                    if written is None:
+                        return None
+                    pending_arr = pa.Array.from_buffers(
+                        arrow_type,
+                        pending_rows,
+                        [None, pa.py_buffer(p_offs), pa.py_buffer(p_data[:written])],
+                    )
+                    # Slice contiguous batch back into each pending page's exact position.
+                    r_cur = 0
+                    for pi, nv in zip(pending_idx, pending_nv, strict=True):
+                        items[pi] = pending_arr.slice(r_cur, nv)
+                        flags[pi] = True
+                        r_cur += nv
+
+                for pi in range(plain_start, len(pages)):
+                    arr = items[pi]
+                    if arr is None:
+                        return None
+                    out_chunks.append(arr)  # type: ignore[arg-type]
+                chunked = pa.chunked_array(out_chunks, type=arrow_type)
+                if chunked.length() != meta.num_rows:
+                    return None
+            else:
+                if use_native:
+                    chunked = _unpack_string_column_pages_native(
+                        pages,
+                        items,  # type: ignore[arg-type]
+                        is_large=is_large,
+                        has_def_levels=has_def,
+                        num_rows=meta.num_rows,
+                        num_threads=cpus,
+                    )
+                if chunked is None:
+                    chunked = _unpack_string_column_pages(
+                        pages,
+                        items,  # type: ignore[arg-type]
+                        is_large=is_large,
+                        has_def_levels=has_def,
+                    )
             if chunked is None:
                 return None
             decoded_cols[col_name] = chunked

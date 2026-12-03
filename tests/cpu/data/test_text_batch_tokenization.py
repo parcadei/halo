@@ -33,7 +33,7 @@ from halo.data.pipeline.coordinated_map import coordinated_pack, scratch_dataset
 from halo.data.pipeline.rejected_rows import is_valid_example
 from halo.data.pipeline.text_rows import build_text_row_processor
 from halo.data.preprocessed import native_text_engine, preparation, prepare_dataset_tool, text_batch
-from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.metadata import PreprocessingConfig, load_preprocessed_metadata
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.preprocessed.prepare_dataset_tool import PrepareDatasetArguments
 from halo.data.preprocessed.text_batch import (
@@ -2750,6 +2750,412 @@ def test_native_c99_lockfree_bpe_load_duplicate_merges_deterministic(tmp_path):
             assert [row for c in chunks for row in c.to_pylist()] == expected
         finally:
             model.close()
+
+
+@pytest.mark.parametrize("ignore_merges", [True, False], ids=["ignore_merges", "apply_merges"])
+def test_native_c99_l1_l2_caches_and_64b_simd_boundary_exact_parity(tmp_path, ignore_merges):
+    if not native_text_engine.is_compiler_available():
+        pytest.skip("C compiler unavailable")
+
+    hf_tok = _build_tekken_bpe_tokenizer(ignore_merges=ignore_merges)
+    tok_json = tmp_path / f"tok_64b_{ignore_merges}.json"
+    tok_json.write_text(hf_tok.backend_tokenizer.to_str(), encoding="utf-8")
+    ref_backend = Tokenizer.from_file(str(tok_json))
+    ref_backend.no_truncation()
+    ref_backend.no_padding()
+
+    model = native_text_engine.try_load_native_bpe(
+        str(tok_json), eos_token=_EOS, specials=list(hf_tok.all_special_tokens), num_proc=4
+    )
+    assert model is not None
+
+    # 1. Fuzz every offset 57..68 across the 64-byte SIMD block boundary with added tokens, punctuation,
+    #    spaces, false triggers, combining marks, 4-byte emoji, and >64-byte single words.
+    boundary_rows: list[str] = []
+    for off in range(57, 69):
+        pad = "a" * off
+        boundary_rows.extend(
+            [
+                f"{pad}<|a|>tail",
+                f"{pad}<|ab|> alpha",
+                f"{pad}[INST]beta[/INST]",
+                f"{pad},<|a|>",
+                f"{pad}.\r\n/<|ab|>",
+                f"{pad}   <|a|>   ",
+                f"{pad}<not_added alpha",
+                f"{pad}[not_added beta",
+                f"{pad}e\u0301cafe\u0301",
+                f"{pad}A\u0301b",
+                f"{pad}\U0001f680rocket",
+                f"{pad} \n\r\n  next",
+                (" " * off) + "<|a|>after",
+                (" " * off) + "HelloWorld",
+                ("x" * off) + "Y" * 12 + "<|a|>",
+            ]
+        )
+    boundary_rows.extend(
+        [
+            "a" * 70 + "<|a|>" + "b" * 70,
+            " " * 64 + "alpha " + " " * 64 + "<|ab|>",
+            "!" * 63 + "/\r\n" + "alpha",
+            "0" * 63 + "98765" + "beta",
+        ]
+    )
+
+    # 2. L1 (len 2..8) + L2 (len 9..16) collision / exact-length / repeat / 2-token probes.
+    cache_probes = [
+        "alpha beta gamma delta epsilon zeta theta lambda sigma omega kappa tau " * 4,
+        "abcdefghij abcdefghik abcdefghil abcdefghim abcdefghij abcdefghik",
+        "abcdefghijklmno abcdefghijkxmno abcdefghijklmnop abcdefghijklmnox abcdefghijklmno",
+        " " + " ".join("a" * n for n in range(1, 19)) + " " + " ".join("a" * n for n in range(1, 19)),
+        " ".join(f"word{i:02d}xyz" for i in range(40)) + " " + " ".join(f"word{i:02d}xyz" for i in range(40)),
+    ]
+
+    # 3. Negative control: 200 unique synthetic random 8-byte and 12-byte strings (0% cache reuse).
+    rng = random.Random(2026)
+    alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    unique_random_rows = [
+        " ".join("".join(rng.choice(alphabet) for _ in range(rng.choice((4, 8, 9, 12, 16, 17)))) for _ in range(10))
+        for _ in range(200)
+    ]
+
+    all_rows = boundary_rows + cache_probes + unique_random_rows
+    arr = pa.array(all_rows, type=pa.string())
+    try:
+        for add_eos in (True, False):
+            for truncate, cap in ((False, 0), (True, 15)):
+                chunks = native_text_engine.encode_native_bpe_chunks(
+                    model,
+                    [arr],
+                    eos_id=model.eos_id,
+                    add_eos=add_eos,
+                    truncate=truncate,
+                    cap=cap,
+                    num_proc=4,
+                )
+                assert chunks is not None
+                actual = [row for c in chunks for row in c.to_pylist()]
+                expected = []
+                for text in all_rows:
+                    ids = ref_backend.encode(text, add_special_tokens=False).ids
+                    if truncate and len(ids) > cap:
+                        ids = ids[:cap]
+                    if add_eos:
+                        ids = [*ids, model.eos_id]
+                    if ids:
+                        expected.append(ids)
+                assert actual == expected
+    finally:
+        model.close()
+
+
+@pytest.mark.parametrize("compression", ["SNAPPY", "ZSTD", "NONE"])
+@pytest.mark.parametrize("is_large", [False, True], ids=["string", "large_string"])
+def test_native_c99_inline_per_page_parquet_unpack_and_fail_closed(tmp_path, monkeypatch, compression, is_large):
+    if not native_text_engine.is_compiler_available():
+        pytest.skip("C compiler unavailable")
+
+    # Ensure pq_unpack.so is ready so inline per-page unpack activates deterministically inside workers.
+    pq_lib = native_text_engine.get_pq_unpack_lib()
+    assert pq_lib is not None
+
+    rng = random.Random(1024)
+    dict_prefix = [f"dict-{i % 5} " + ("alpha beta " * 10) for i in range(300)]
+    plain_rows = [f"plain-{i}-" + " ".join(rng.choice(_WORDS) for _ in range(26)) for i in range(1400)]
+    texts = dict_prefix + plain_rows
+    str_type = pa.large_string() if is_large else pa.string()
+    path = tmp_path / f"inline_{compression}_{is_large}.parquet"
+    pq.write_table(
+        pa.table({"id": pa.array(range(len(texts)), type=pa.int64()), "text": pa.array(texts, type=str_type)}),
+        path,
+        compression=compression,
+        use_dictionary=True,
+        data_page_size=8192,
+        dictionary_pagesize_limit=4096,
+        write_batch_size=256,
+        data_page_version="1.0",
+    )
+
+    monkeypatch.setattr(loading, "_MIN_PARALLEL_PARQUET_COL_BYTES", 1024)
+    monkeypatch.setattr(loading, "_INLINE_UNPACK_MIN_COL_BYTES", 1024)
+    monkeypatch.setattr(loading, "available_cpu_count", lambda: 4)
+    ref_table = pq.read_table(path)
+    expected_fp = loading._parquet_content_fingerprint(str(path))
+
+    loaded = loading._load_local_parquet(str(path))
+    assert loaded["train"].data.table.equals(ref_table)
+    assert loaded["train"].data.table.schema == ref_table.schema
+    assert loaded["train"]._fingerprint == expected_fp
+    assert loaded["train"].data.table.column("text").num_chunks > 1
+
+    # Direct single-page unpack parity + fail-closed checks (null def level, truncated length, trailing bytes).
+    good_payload = b"".join(struct.pack("<I", len(s)) + s for s in (b"hello", b"", b"world!"))
+    arr = native_text_engine.unpack_single_parquet_plain_page_native(
+        pa.py_buffer(good_payload), 3, has_def_levels=False, is_large=is_large, lib=pq_lib
+    )
+    assert arr is not None and arr.to_pylist() == ["hello", "", "world!"]
+    assert arr.type == str_type
+
+    # Single-run RLE definition levels: 3 ones -> def_len=2, hdr=(3<<1)=6, val=1.
+    good_def_payload = struct.pack("<I", 2) + bytes([6, 1]) + good_payload
+    arr_def = native_text_engine.unpack_single_parquet_plain_page_native(
+        pa.py_buffer(good_def_payload), 3, has_def_levels=True, is_large=is_large, lib=pq_lib
+    )
+    assert arr_def is not None and arr_def.to_pylist() == ["hello", "", "world!"]
+
+    # Null definition level (all zeros) -> fail closed.
+    null_def_payload = struct.pack("<I", 2) + bytes([6, 0]) + good_payload
+    assert (
+        native_text_engine.unpack_single_parquet_plain_page_native(
+            pa.py_buffer(null_def_payload), 3, has_def_levels=True, is_large=is_large, lib=pq_lib
+        )
+        is None
+    )
+    # Truncated string length -> fail closed.
+    trunc_payload = struct.pack("<I", 99) + b"short"
+    assert (
+        native_text_engine.unpack_single_parquet_plain_page_native(
+            pa.py_buffer(trunc_payload), 1, has_def_levels=False, is_large=is_large, lib=pq_lib
+        )
+        is None
+    )
+    # Trailing unconsumed bytes -> fail closed.
+    assert (
+        native_text_engine.unpack_single_parquet_plain_page_native(
+            pa.py_buffer(good_payload + b"extra"), 3, has_def_levels=False, is_large=is_large, lib=pq_lib
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("compression", ["SNAPPY", "ZSTD", "NONE"])
+@pytest.mark.parametrize("append_eos", [True, False], ids=["eos", "no_eos"])
+def test_native_c99_column_projected_stream_parquet_to_ipc_parity(
+    tmp_path, monkeypatch, caplog, compression, append_eos
+):
+    if not native_text_engine.is_compiler_available() or prepare_dataset_tool._DEFERRED_LOCAL_TOKENIZER_CLS is None:
+        pytest.skip("C compiler or TokenizersBackend unavailable")
+
+    hf_tok = _build_tekken_bpe_tokenizer(ignore_merges=True)
+    model_dir = _write_clean_local_tokenizer_dir(tmp_path, hf_tok, f"stream_tok_{compression}_{append_eos}")
+
+    # 2,350+ rows (>2 BFD batches of 1,000) with dict prefix + multi-PLAIN pages + unused columns (id, url, score).
+    rng = random.Random(3030)
+    dict_prefix = [f"dict-row-{i % 4} " + ("alpha beta " * 6) for i in range(300)]
+    edge_rows = [
+        "alpha " * 31,
+        "alpha " * 32,
+        "alpha " * 80,
+        "beta <|ab|> gamma [INST] delta [/INST]",
+        "e\u0301 café naïve 🚀 " * 8,
+        "a" * 350,
+        "   ",
+    ]
+    plain_rows = [f"row-{i}-" + " ".join(rng.choice(_WORDS) for _ in range(rng.randrange(2, 24))) for i in range(2050)]
+    texts = dict_prefix + edge_rows + plain_rows
+
+    pq_path = tmp_path / f"stream_{compression}_{append_eos}.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array(range(len(texts)), type=pa.int64()),
+                "url": pa.array([f"https://example.invalid/{i}" for i in range(len(texts))], type=pa.string()),
+                "score": pa.array([float(i % 10) for i in range(len(texts))], type=pa.float64()),
+                "text": pa.array(texts, type=pa.string()),
+            }
+        ),
+        pq_path,
+        compression=compression,
+        use_dictionary=True,
+        data_page_size=8192,
+        dictionary_pagesize_limit=4096,
+        write_batch_size=256,
+        data_page_version="1.0",
+    )
+    out_dir = tmp_path / f"stream_out_{compression}_{append_eos}"
+
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(loading, "_MIN_PARALLEL_PARQUET_COL_BYTES", 1024)
+    monkeypatch.setattr(prepare_dataset_tool, "PartialState", lambda: types.SimpleNamespace(num_processes=1))
+    monkeypatch.setattr(
+        prepare_dataset_tool.AutoConfig,
+        "from_pretrained",
+        staticmethod(lambda *a, **kw: types.SimpleNamespace(model_type="mistral3")),
+    )
+    monkeypatch.setattr(prepare_dataset_tool, "reject_unpackable_family", lambda *a, **kw: None)
+    # Proves the column-projected streaming path handled the bake without falling back to full-table load.
+    monkeypatch.setattr(
+        loading,
+        "load_dataset_from_source",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("stream bake must not fall back to generic loader")),
+    )
+
+    cfg = PreprocessingConfig(
+        model_name_or_path=str(model_dir),
+        mode="text",
+        text_field="text",
+        max_length=32,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        append_eos=append_eos,
+        num_proc=4,
+    )
+    with caplog.at_level(logging.INFO, logger="halo"):
+        prepare_dataset_tool.run_dataset_preparation(
+            PrepareDatasetArguments(input=str(pq_path), output=str(out_dir), overwrite=True), cfg
+        )
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert "[tokenizing and packing train] Main (rank 0)..." in messages
+    assert "[tokenizing and packing train] Main (rank 0) completed" in messages
+
+    baked_dict = load_from_disk(str(out_dir))
+    assert list(baked_dict.keys()) == ["train"]
+    baked = baked_dict["train"]
+
+    ref_tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+    ref_tokenized = Dataset.from_list(_stock_tokenize_rows(texts, ref_tok, cfg)).remove_columns(["attention_mask"])
+    ref_packed = pack_dataset(ref_tokenized, seq_length=cfg.max_length, strategy="bfd")
+    assert baked["input_ids"] == ref_packed["input_ids"]
+    assert baked["seq_lengths"] == ref_packed["seq_lengths"]
+
+    meta = load_preprocessed_metadata(str(out_dir))
+    assert meta.total_train_examples == len(ref_packed)
+    assert meta.total_test_examples == 0
+    assert meta.tokenizer_vocab_size == len(ref_tok)
+    assert meta.packed is True
+    assert meta.packing_strategy == "bfd"
+    assert meta.num_shards == 1
+
+
+def test_native_c99_stream_parquet_to_ipc_fail_closed_guards(tmp_path, monkeypatch):
+    if not native_text_engine.is_compiler_available() or prepare_dataset_tool._DEFERRED_LOCAL_TOKENIZER_CLS is None:
+        pytest.skip("C compiler or TokenizersBackend unavailable")
+
+    hf_tok = _build_tekken_bpe_tokenizer(ignore_merges=True)
+    model_dir = _write_clean_local_tokenizer_dir(tmp_path, hf_tok, "stream_guards_tok")
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(loading, "_MIN_PARALLEL_PARQUET_COL_BYTES", 1024)
+    monkeypatch.setattr(prepare_dataset_tool, "PartialState", lambda: types.SimpleNamespace(num_processes=1))
+    monkeypatch.setattr(
+        prepare_dataset_tool.AutoConfig,
+        "from_pretrained",
+        staticmethod(lambda *a, **kw: types.SimpleNamespace(model_type="mistral3")),
+    )
+    monkeypatch.setattr(prepare_dataset_tool, "reject_unpackable_family", lambda *a, **kw: None)
+
+    base_rows = [f"row-{i} " + ("alpha beta gamma delta " * 6) for i in range(600)]
+
+    # 1. Missing declared text_field fails closed to standard path and raises exact missing-column ValueError.
+    pq_missing = tmp_path / "missing_col.parquet"
+    pq.write_table(pa.table({"body": base_rows}), pq_missing, data_page_size=4096, write_batch_size=128)
+    cfg_missing = PreprocessingConfig(
+        model_name_or_path=str(model_dir),
+        mode="text",
+        text_field="text",
+        max_length=32,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        num_proc=2,
+    )
+    with pytest.raises(ValueError, match="text"):
+        prepare_dataset_tool.run_dataset_preparation(
+            PrepareDatasetArguments(input=str(pq_missing), output=str(tmp_path / "out_missing"), overwrite=True),
+            cfg_missing,
+        )
+
+    # 2. Unconsumed VLM image column fails closed to standard path and raises ValueError mentioning "images".
+    pq_images = tmp_path / "with_images.parquet"
+    pq.write_table(
+        pa.table({"text": base_rows, "images": [b"png"] * len(base_rows)}),
+        pq_images,
+        data_page_size=4096,
+        write_batch_size=128,
+    )
+    with pytest.raises(ValueError, match="images"):
+        prepare_dataset_tool.run_dataset_preparation(
+            PrepareDatasetArguments(input=str(pq_images), output=str(tmp_path / "out_images"), overwrite=True),
+            cfg_missing,
+        )
+
+    # 3. Monkeypatched bake / coordinated_pack / tokenize_dataset must bypass the streaming fast path.
+    pq_clean = tmp_path / "clean.parquet"
+    pq.write_table(
+        pa.table({"text": base_rows}),
+        pq_clean,
+        compression="SNAPPY",
+        use_dictionary=False,
+        data_page_size=4096,
+        write_batch_size=128,
+        data_page_version="1.0",
+    )
+    pack_calls = []
+    real_pack = preparation.coordinated_pack
+
+    def _recording_pack(*args, **kwargs):
+        pack_calls.append(1)
+        return real_pack(*args, **kwargs)
+
+    monkeypatch.setattr(preparation, "coordinated_pack", _recording_pack)
+    out_patched = tmp_path / "out_patched"
+    prepare_dataset_tool.run_dataset_preparation(
+        PrepareDatasetArguments(input=str(pq_clean), output=str(out_patched), overwrite=True),
+        cfg_missing,
+    )
+    assert len(pack_calls) == 1
+    assert len(load_from_disk(str(out_patched))["train"]) > 0
+
+    # 4. Mixed empty strings fail closed from streaming to standard path so 1,000-row BFD batch alignment stays exact.
+    monkeypatch.setattr(preparation, "coordinated_pack", real_pack)
+    mixed_rows = [
+        *[f"dict-{i % 4} alpha beta" for i in range(250)],
+        "",  # empty string in PLAIN page shifts 1,000-row BFD boundaries -> streaming must fail closed
+        *[f"plain-{i} alpha gamma delta" for i in range(1200)],
+    ]
+    pq_mixed = tmp_path / "mixed_empty.parquet"
+    pq.write_table(
+        pa.table({"text": mixed_rows}),
+        pq_mixed,
+        compression="SNAPPY",
+        use_dictionary=True,
+        data_page_size=4096,
+        dictionary_pagesize_limit=2048,
+        write_batch_size=128,
+        data_page_version="1.0",
+    )
+    out_mixed = tmp_path / "out_mixed"
+    prepare_dataset_tool.run_dataset_preparation(
+        PrepareDatasetArguments(input=str(pq_mixed), output=str(out_mixed), overwrite=True),
+        cfg_missing,
+    )
+    ref_tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+    ref_mixed_tok = Dataset.from_list(_stock_tokenize_rows(mixed_rows, ref_tok, cfg_missing)).remove_columns(
+        ["attention_mask"]
+    )
+    ref_mixed_packed = pack_dataset(ref_mixed_tok, seq_length=cfg_missing.max_length, strategy="bfd")
+    baked_mixed = load_from_disk(str(out_mixed))["train"]
+    assert baked_mixed["input_ids"] == ref_mixed_packed["input_ids"]
+    assert baked_mixed["seq_lengths"] == ref_mixed_packed["seq_lengths"]
+
+    # 5. All-empty text rows fail closed cleanly (raises ValueError, leaves no staged dir behind).
+    pq_empty = tmp_path / "all_empty.parquet"
+    pq.write_table(
+        pa.table({"text": [""] * 400}),
+        pq_empty,
+        compression="SNAPPY",
+        use_dictionary=False,
+        data_page_size=512,
+        write_batch_size=64,
+        data_page_version="1.0",
+    )
+    out_empty = tmp_path / "out_empty"
+    with pytest.raises(ValueError, match="Every example"):
+        prepare_dataset_tool.run_dataset_preparation(
+            PrepareDatasetArguments(input=str(pq_empty), output=str(out_empty), overwrite=True),
+            cfg_missing,
+        )
+    assert not out_empty.exists()
+    assert not (tmp_path / "out_empty.halo-staging").exists()
 
 
 if __name__ == "__main__":
