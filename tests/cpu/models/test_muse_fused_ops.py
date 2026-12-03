@@ -16,7 +16,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from halo.kernels import fused_lora
+from halo.kernels import fused_lora, softcap_cross_entropy
 from halo.kernels.fused_lora import (
     fused_lora_linear,
     fused_packed_lora_linear,
@@ -2013,6 +2013,95 @@ def test_triton_apply_bitmask_scale_matches_dropout_fwd_bit_exact_cuda():
                     assert bm_b is not None
                     replayed = fused_lora._triton_apply_bitmask_scale(x, bm_b, tuple(ps))
                     assert torch.equal(replayed, x_drop_b)
+
+
+def test_softcap_available_cuda_bytes_caches_mem_get_info(monkeypatch):
+    """``_available_cuda_bytes`` queries ``mem_get_info`` once when headroom is ample and refreshes when tight."""
+    sce = softcap_cross_entropy
+
+    monkeypatch.setattr(sce, "_CUDA_MEM_BASELINE", {})
+    calls = 0
+    state = {"alloc": 100 * 1024**3, "res": 102 * 1024**3, "total": 140 * 1024**3, "non_torch": 1 * 1024**3}
+
+    def _fake_mem_get_info(device=None):
+        nonlocal calls
+        calls += 1
+        free = state["total"] - state["res"] - state["non_torch"]
+        return (free, state["total"])
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", _fake_mem_get_info)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device=None: state["alloc"])
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: state["res"])
+
+    dev = torch.device("cuda:0")
+    avail1 = sce._available_cuda_bytes(dev)
+    assert calls == 1
+    assert avail1 == 39 * 1024**3
+
+    # Repeated calls with ample headroom MUST NOT touch cudaMemGetInfo again.
+    state["alloc"] = 115 * 1024**3
+    avail2 = sce._available_cuda_bytes(dev)
+    assert calls == 1
+    assert avail2 == 24 * 1024**3
+
+    # Tight headroom (<6.2 GiB) triggers a fresh driver check.
+    state["alloc"] = 136 * 1024**3
+    state["res"] = 137 * 1024**3
+    avail3 = sce._available_cuda_bytes(dev)
+    assert calls == 2
+    assert avail3 == 3 * 1024**3
+
+
+def test_packed_lora_zero_stack_partial_needs_a_and_no_dx(monkeypatch):
+    """Exercises zero-stack ``a_b`` / ``dh_b`` backward across partial ``needs_a`` and ``needs_x=False``."""
+    monkeypatch.setattr(fused_lora, "_LORA_LINEAR_TYPES", (_MockLoraLinear,))
+    for needs_x in (True, False):
+        for freeze_second_a in (False, True):
+            torch.manual_seed(42)
+            owner = nn.Module()
+            m0 = _MockLoraLinear(
+                24, 32, rank=8, scaling=2.0, dropout_p=0.15, base_dtype=torch.float32, lora_dtype=torch.float32
+            )
+            m1 = _MockLoraLinear(
+                24, 32, rank=8, scaling=2.0, dropout_p=0.15, base_dtype=torch.float32, lora_dtype=torch.float32
+            )
+            if freeze_second_a:
+                m1.lora_A["default"].weight.requires_grad_(False)
+            ref0, ref1 = copy.deepcopy(m0), copy.deepcopy(m1)
+
+            x = torch.randn(2, 5, 24, dtype=torch.float32, requires_grad=needs_x)
+            x_ref = x.detach().clone().requires_grad_(needs_x)
+            dy = torch.randn(2, 5, 64, dtype=torch.float32)
+
+            torch.manual_seed(777)
+            y_got = try_fused_packed_lora_linear(owner, "_p", (m0, m1), x, return_packed=True)
+            assert y_got is not None
+            (y_got * dy).sum().backward()
+
+            torch.manual_seed(777)
+            y0 = fused_lora_linear(ref0, x_ref)
+            y1 = fused_lora_linear(ref1, x_ref)
+            y_ref = torch.cat([y0, y1], dim=-1)
+            (y_ref * dy).sum().backward()
+
+            torch.testing.assert_close(y_got, y_ref, atol=1e-5, rtol=1e-5)
+            if needs_x:
+                torch.testing.assert_close(x.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(
+                m0.lora_A["default"].weight.grad, ref0.lora_A["default"].weight.grad, atol=1e-5, rtol=1e-5
+            )
+            torch.testing.assert_close(
+                m0.lora_B["default"].weight.grad, ref0.lora_B["default"].weight.grad, atol=1e-5, rtol=1e-5
+            )
+            torch.testing.assert_close(
+                m1.lora_B["default"].weight.grad, ref1.lora_B["default"].weight.grad, atol=1e-5, rtol=1e-5
+            )
+            if freeze_second_a:
+                assert m1.lora_A["default"].weight.grad is None
+            else:
+                torch.testing.assert_close(
+                    m1.lora_A["default"].weight.grad, ref1.lora_A["default"].weight.grad, atol=1e-5, rtol=1e-5
+                )
 
 
 if __name__ == "__main__":

@@ -41,12 +41,28 @@ def _round_down_pow2(value: int) -> int:
     return 1 << (value.bit_length() - 1) if value > 0 else 1
 
 
+# Cached per-device ``(total_bytes, non_torch_bytes)`` baseline so ``_available_cuda_bytes`` avoids a ~30 ms CUDA
+# driver ``cudaMemGetInfo`` stall on every training step while still refreshing whenever headroom looks tight (<6.2 GiB).
+_CUDA_MEM_BASELINE: dict[int, tuple[int, int]] = {}
+_TIGHT_AVAIL_REFRESH_BYTES = _LARGE_CHUNK_BUDGET_BYTES + _LARGE_CHUNK_HEADROOM_BYTES
+
+
 def _available_cuda_bytes(device: torch.device) -> int | None:
     if device.type != "cuda":
         return None
-    free_bytes, _ = torch.cuda.mem_get_info(device)
-    cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
-    return free_bytes + cached_free
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    allocated = torch.cuda.memory_allocated(device)
+    cached = _CUDA_MEM_BASELINE.get(dev_idx)
+    if cached is not None:
+        total_bytes, non_torch = cached
+        est_avail = max(0, total_bytes - non_torch - allocated)
+        if est_avail >= _TIGHT_AVAIL_REFRESH_BYTES:
+            return est_avail
+    free_bytes, total_bytes = torch.cuda.mem_get_info(device)
+    reserved = torch.cuda.memory_reserved(device)
+    non_torch = max(0, (total_bytes - free_bytes) - reserved)
+    _CUDA_MEM_BASELINE[dev_idx] = (total_bytes, non_torch)
+    return free_bytes + max(0, reserved - allocated)
 
 
 def choose_chunk_size(

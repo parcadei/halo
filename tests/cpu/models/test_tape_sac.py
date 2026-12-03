@@ -160,8 +160,24 @@ def test_pareto_plan_1k_promotes_all_layers_to_tier0():
     assert plan.predicted_peak_bytes <= plan.budget_bytes
 
 
-def test_pareto_plan_4k_glimmer_zero_tierf_with_tier0_on_later_layers():
-    reading = _make_glimmer_reading(seq_scale=1.0)
+def test_pareto_plan_4k_glimmer_promotes_all_52_layers_to_tier0_on_h200():
+    """Exact live H200 139.8 GiB calibration profile promotes all 52/52 layers to Tier-0 with >22 GiB headroom."""
+    reading = _make_glimmer_reading(
+        seq_scale=1.0,
+        peak_gib=61.73,
+        reserved_gib=63.89,
+        non_torch_gib=0.73,
+        total_gib=139.8,
+    )
+    plan = resolve_tape_sac_plan(reading, num_layers=52, is_ep=False)
+    assert plan.counts == (52, 0, 0, 0)
+    assert plan.predicted_peak_bytes <= plan.budget_bytes
+    assert reading.total_device_bytes - plan.predicted_peak_bytes >= 22 * GIB
+
+
+def test_pareto_plan_4k_glimmer_mixed_t0_t1_puts_tier0_on_later_layers():
+    """Under tighter VRAM (128 GiB), TapeSAC puts 0 layers in Tier-F and assigns Tier-0 strictly to later layers."""
+    reading = _make_glimmer_reading(seq_scale=1.0, total_gib=128.0)
     plan = resolve_tape_sac_plan(reading, num_layers=52, is_ep=False)
     n0, n1, n2, nf = plan.counts
     assert nf == 0
@@ -233,8 +249,8 @@ def test_pareto_plan_wide_moe_prefers_tier2_first_on_convex_hull():
     assert plan.predicted_peak_bytes <= plan.budget_bytes
 
 
-def test_budget_enforces_min_8gib_headroom_floor_on_small_gpu():
-    """On a 24 GiB GPU, 8 GiB headroom floor (16 GiB cap) is stricter than 0.80 * 24 GiB (19.2 GiB)."""
+def test_budget_enforces_min_12gib_headroom_floor_on_small_gpu():
+    """On a 24 GiB GPU, 12 GiB headroom floor (12 GiB cap) is stricter than 0.85 * 24 GiB (20.4 GiB)."""
     reading = CalibrationReading(
         peak=int(10.0 * GIB),
         head_phase_peak=int(10.0 * GIB),
@@ -250,7 +266,9 @@ def test_budget_enforces_min_8gib_headroom_floor_on_small_gpu():
         total_device_bytes=int(24.0 * GIB),
     )
     budget = tape_sac_budget_bytes(reading, is_ep=False)
-    assert budget == int(15.0 * GIB)  # (24 - 8) - 1 non_torch = 15 GiB, NOT (19.2 - 1) = 18.2 GiB
+    # device_share = (24 - 12) - 1 = 11 GiB, minus 1% dense frag margin.
+    expected = int(11.0 * GIB) - int(int(11.0 * GIB) * tape_sac.DENSE_FRAG_MARGIN_FRACTION)
+    assert budget == expected
 
 
 # --- 2. Dynamic Micro-Batch Rescaling & Multi-Rank Consensus ---------------------------------------------------------
@@ -273,8 +291,8 @@ def test_dynamic_rescaling_handles_delayed_optimizer_state_allocation():
     plan_before = resolve_tape_sac_plan(cal, num_layers=52, is_ep=False)
     assert plan_before.counts[3] == 0
 
-    # Simulate grad_accum > 1 where AdamW moments allocate +48 GiB on Optimizer Step 2.
-    eff_after = rescale_reading_for_step(cal, cur_tokens=4096, cur_base_alloc=cal.base_alloc_bytes + int(48 * GIB))
+    # Simulate grad_accum > 1 where AdamW moments allocate +58 GiB on Optimizer Step 2.
+    eff_after = rescale_reading_for_step(cal, cur_tokens=4096, cur_base_alloc=cal.base_alloc_bytes + int(58 * GIB))
     plan_after = resolve_tape_sac_plan(eff_after, num_layers=52, is_ep=False)
     assert plan_after.counts == (0, 0, 0, 52)
     assert plan_after.extra_bytes == 0
@@ -894,7 +912,7 @@ def test_controller_3step_calibration_restores_flags_and_triggers_emergency_brak
 
     def _alloc() -> int:
         if alloc_state["spike_at_layer"]:
-            return int(125.0 * GIB)  # > 0.86 * 141 GiB = 121.26 GiB -> triggers emergency brake!
+            return int(128.0 * GIB)  # > 0.89 * 141 GiB = 125.49 GiB -> triggers emergency brake!
         alloc_state["val"] += int(200 * MIB)
         return alloc_state["val"]
 

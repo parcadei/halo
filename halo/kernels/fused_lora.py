@@ -43,9 +43,10 @@ _LORA_LINEAR_TYPES: tuple[type, ...] = (_PeftLoraLinear,) if _PeftLoraLinear is 
 _NULL_CTX = contextlib.nullcontext()
 _FAST_CACHE_ATTR = "_halo_lora_fast_cache"
 
-# Pure-bandwidth 1D dropout & masked_scale_add launch geometry: 256 threads (8 warps), 8 contiguous elements per thread
-# (128-bit LDG.E.128/STG.E.128 on bf16/fp16, 1 Philox4x32-10 call per 8 elements via 16-bit uniforms, 1 uint8 bitmask).
-_DROPOUT_BLOCK_LANES = 256
+# Pure-bandwidth 1D dropout & masked_scale_add launch geometry: 256 threads (8 warps), 2 lanes = 16 contiguous elements
+# per thread (2x 128-bit LDG.E.128/STG.E.128 on bf16/fp16 for HBM/ALU overlap, 7-round Philox4x32-7 per 8 elements via
+# 16-bit uniforms — Salmon et al. SC'11 BigCrush-verified — 1 uint8 bitmask byte per 8 elements).
+_DROPOUT_BLOCK_LANES = 512
 _DROPOUT_NUM_WARPS = 8
 _MAX_DROPOUT_BRANCHES = 4
 _MAX_PHILOX_LANES = 0x7FFFFFFF
@@ -343,15 +344,21 @@ def _resolve_frozen_plain_linear(module: nn.Module, x: torch.Tensor) -> tuple[nn
     return module, compute_dtype
 
 
-def _sample_philox_seed(device: torch.device) -> int:
-    """Draw a 31-bit Philox seed on CPU with zero GPU synchronization. Because ``torch.utils.checkpoint`` saves and
-    restores CPU RNG state alongside CUDA RNG state, recompute draws the exact same seed as the first pass."""
-    seed = int(torch.randint(0, 0x7FFFFFFF, (), dtype=torch.int64, device="cpu").item())
+def _sample_philox_seeds(device: torch.device, n_branches: int) -> list[int]:
+    """Draw ``n_branches`` 31-bit Philox seeds in one CPU RNG call with zero GPU synchronization. Because
+    ``torch.utils.checkpoint`` saves and restores CPU RNG state alongside CUDA RNG state, recompute draws the exact
+    same seeds as the first pass."""
+    raw = torch.randint(0, 0x7FFFFFFF, (n_branches,), dtype=torch.int64, device="cpu").tolist()
     if device.type == "cuda":
         dev_idx = device.index if device.index is not None else torch.cuda.current_device()
         if dev_idx < len(torch.cuda.default_generators):
-            seed = (seed ^ (int(torch.cuda.default_generators[dev_idx].initial_seed()) & 0x7FFFFFFF)) & 0x7FFFFFFF
-    return seed
+            salt = int(torch.cuda.default_generators[dev_idx].initial_seed()) & 0x7FFFFFFF
+            return [(int(s) ^ salt) & 0x7FFFFFFF for s in raw]
+    return [int(s) for s in raw]
+
+
+def _sample_philox_seed(device: torch.device) -> int:
+    return _sample_philox_seeds(device, 1)[0]
 
 
 def _prob_to_u16_thresh(dropout_p: float) -> int:
@@ -396,9 +403,10 @@ if triton is not None:
         SAME_P: tl.constexpr,
         WRITE_MASK: tl.constexpr,
     ):
-        """Generate 8 uniform 16-bit draws from one ``Philox4x32-10`` call, pack 8 keep bits into one ``uint8`` byte,
-        optionally store the 1-bit mask, and write the 8-element dropped activation vector with zero SMEM shuffles."""
-        r0, r1, r2, r3 = tl.randint4x(seed, lane_offs)
+        """Generate 8 uniform 16-bit draws from one ``Philox4x32-7`` call (Salmon et al. SC'11 BigCrush-verified),
+        pack 8 keep bits into one ``uint8`` byte, optionally store the 1-bit mask, and write the 8-element dropped
+        activation vector with zero SMEM shuffles."""
+        r0, r1, r2, r3 = tl.randint4x(seed, lane_offs, n_rounds=7)
         u0 = r0.to(tl.uint32, bitcast=True)
         u1 = r1.to(tl.uint32, bitcast=True)
         u2 = r2.to(tl.uint32, bitcast=True)
@@ -909,7 +917,7 @@ def _triton_multi_branch_dropout_fwd(
     n_lanes = (numel + 7) // 8
     device = x_2d.device
     if seeds is None:
-        seeds = [_sample_philox_seed(device) for _ in range(n_branches)]
+        seeds = _sample_philox_seeds(device, n_branches)
 
     x_drop_batched = torch.empty((n_branches, n_rows, in_features), device=device, dtype=x_2d.dtype)
     bitmask_batched = torch.empty((n_branches, n_lanes), device=device, dtype=torch.uint8) if need_mask else None
@@ -1654,7 +1662,10 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
             h_list: list[torch.Tensor] = [None] * n_lora  # type: ignore[list-item]
             saved_x_drop_groups: list[torch.Tensor | None] = []
             saved_mask_groups: list[torch.Tensor | None] = []
+            saved_a_groups: list[torch.Tensor | None] = []
+            bundled_in_a_group = [False] * n_lora
             drop_is_bitmask: list[bool] = []
+            ranks = tuple(a.shape[0] for a in a_cs)
 
             if n_lora > 0:
                 # Non-dropout branches share x_2d -> pack low-rank A along rank for one cuBLAS WGMMA GEMM.
@@ -1666,7 +1677,7 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                     h_cat = torch.mm(x_2d, a_cat.t())
                     r_off = 0
                     for j in nodrop_idx:
-                        rj = a_cs[j].shape[0]
+                        rj = ranks[j]
                         h_list[j] = h_cat[:, r_off : r_off + rj].contiguous()
                         r_off += rj
 
@@ -1712,14 +1723,18 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                     if len(grp) == 1:
                         j = grp[0]
                         h_list[j] = torch.mm(x_drop_b[0], a_cs[j].t())
-                    elif len({a_cs[j].shape[0] for j in grp}) == 1:
+                        saved_a_groups.append(None)
+                    elif len({ranks[j] for j in grp}) == 1:
                         a_b = torch.stack([a_cs[j] for j in grp], dim=0)
                         h_b = torch.bmm(x_drop_b, a_b.transpose(1, 2))
                         for k, j in enumerate(grp):
                             h_list[j] = h_b[k]
+                            bundled_in_a_group[j] = True
+                        saved_a_groups.append(a_b if needs_x else None)
                     else:
                         for k, j in enumerate(grp):
                             h_list[j] = torch.mm(x_drop_b[k], a_cs[j].t())
+                        saved_a_groups.append(None)
 
                     saved_x_drop_groups.append(x_drop_b if grp_needs_a else None)
                     saved_mask_groups.append(mask_b if (mask_b is not None and needs_x) else None)
@@ -1732,12 +1747,14 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
         ctx.drop_groups = drop_groups
         ctx.drop_is_bitmask = tuple(drop_is_bitmask)
         ctx.nodrop_idx = tuple(nodrop_idx)
+        ctx.ranks = ranks
         save_shared_x = x_2d if any(needs_a[j] for j in nodrop_idx) else None
         saved_h = [h_list[j] if needs_b[j] else None for j in range(n_lora)]
-        cast_lora_weights: list[torch.Tensor] = []
+        cast_lora_weights: list[torch.Tensor | None] = []
         for j in range(n_lora):
-            cast_lora_weights.append(a_cs[j])
-            cast_lora_weights.append(b_cs[j])
+            # Equal-rank dropout groups already save stacked ``a_b`` in ``saved_a_groups`` (zero duplicate VRAM).
+            cast_lora_weights.append(None if bundled_in_a_group[j] else (a_cs[j] if needs_x else None))
+            cast_lora_weights.append(b_cs[j] if (needs_a[j] or needs_x) else None)
 
         ctx.save_for_backward(
             packed_w_c,
@@ -1746,6 +1763,7 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
             *saved_h,
             *saved_x_drop_groups,
             *saved_mask_groups,
+            *saved_a_groups,
         )
 
         out_nd = out_2d.view(*orig_shape[:-1], total_out)
@@ -1791,9 +1809,12 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
         x_drop_groups = saved[pos : pos + n_drop_groups]
         pos += n_drop_groups
         mask_groups = saved[pos : pos + n_drop_groups]
+        pos += n_drop_groups
+        a_groups = saved[pos : pos + n_drop_groups]
 
         a_cs = [cast_lora_weights[2 * j] for j in range(n_lora)]
         b_cs = [cast_lora_weights[2 * j + 1] for j in range(n_lora)]
+        ranks = ctx.ranks
 
         compute_dtype = ctx.compute_dtype
         out_widths = ctx.out_widths
@@ -1817,6 +1838,17 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                         parts.append(_as_contiguous_2d(g, n_rows, width, compute_dtype))
                 d_out_2d = torch.cat(parts, dim=-1)
 
+            # Pre-allocate contiguous (B, M, R) buffers for equal-rank dropout groups so torch.mm(..., out=dh_b[k])
+            # writes directly into the batched tensor, eliminating all torch.stack copies in backward.
+            dh_groups: list[torch.Tensor | None] = [None] * n_drop_groups
+            dh_targets: list[torch.Tensor | None] = [None] * n_lora
+            for g_idx, grp in enumerate(ctx.drop_groups):
+                if len(grp) >= 2 and len({ranks[j] for j in grp}) == 1 and (needs_x or all(needs_a[j] for j in grp)):
+                    dh_b = torch.empty((len(grp), n_rows, ranks[grp[0]]), device=device, dtype=compute_dtype)
+                    dh_groups[g_idx] = dh_b
+                    for k, j in enumerate(grp):
+                        dh_targets[j] = dh_b[k]
+
             d_b_list: list[torch.Tensor | None] = [None] * n_lora
             d_h_list: list[torch.Tensor | None] = [None] * n_lora
             for j, (out_off, out_w, scaling, _, _) in enumerate(lora_meta):
@@ -1824,7 +1856,12 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                 if needs_b[j]:
                     d_b_list[j] = _mm_lora_grad(dy_j.t(), h_list[j], scaling, ctx.b_dtypes[j], compute_dtype)
                 if needs_a[j] or needs_x:
-                    d_h_list[j] = torch.mm(dy_j, b_cs[j])
+                    dst = dh_targets[j]
+                    if dst is not None:
+                        torch.mm(dy_j, b_cs[j], out=dst)
+                        d_h_list[j] = dst
+                    else:
+                        d_h_list[j] = torch.mm(dy_j, b_cs[j])
 
             # Compute dW_A on Hopper cuBLAS WGMMA: packed GEMM for non-dropout branches, batched baddbmm for dropout.
             d_a_list: list[torch.Tensor | None] = [None] * n_lora
@@ -1839,7 +1876,7 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                     da_cat = _mm_lora_grad(dh_cat.t(), shared_x, 1.0, target_dt, compute_dtype)
                     r_off = 0
                     for j in shared_idx:
-                        rj = a_cs[j].shape[0]
+                        rj = ranks[j]
                         d_a_list[j] = da_cat[r_off : r_off + rj].contiguous()
                         r_off += rj
                 else:
@@ -1853,14 +1890,13 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                     if x_drop_b is None:
                         continue
                     active_positions = [k for k, j in enumerate(grp) if needs_a[j]]
+                    dh_b = dh_groups[g_idx]
                     if (
-                        len(active_positions) == len(grp)
-                        and len(grp) >= 2
-                        and len({a_cs[j].shape[0] for j in grp}) == 1
+                        dh_b is not None
+                        and len(active_positions) == len(grp)
                         and len({ctx.a_dtypes[j] for j in grp}) == 1
                         and len({lora_meta[j][2] for j in grp}) == 1
                     ):
-                        dh_b = torch.stack([d_h_list[j] for j in grp], dim=0)
                         da_b = _bmm_lora_grad(
                             dh_b.transpose(1, 2),
                             x_drop_b,
@@ -1900,12 +1936,12 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                     for g_idx, grp in enumerate(ctx.drop_groups):
                         mask_b = mask_groups[g_idx]
                         assert mask_b is not None
+                        dh_b = dh_groups[g_idx]
+                        a_b = a_groups[g_idx]
                         if len(grp) == 1:
                             j = grp[0]
                             dx_lora_b = torch.mm(d_h_list[j], a_cs[j]).unsqueeze(0)
-                        elif len({a_cs[j].shape[0] for j in grp}) == 1:
-                            dh_b = torch.stack([d_h_list[j] for j in grp], dim=0)
-                            a_b = torch.stack([a_cs[j] for j in grp], dim=0)
+                        elif dh_b is not None and a_b is not None:
                             dx_lora_b = torch.bmm(dh_b, a_b)
                         else:
                             dx_lora_b = torch.empty(
@@ -2299,12 +2335,21 @@ def _bench_lora_dropout_shape_cuda(
         _triton_multi_branch_masked_scale_add_u8(dx, dxl_b, m_b, effs)
         return dx
 
-    _, bm_fixed = _triton_multi_branch_dropout_fwd(x, ps, need_mask=True)
+    xd_fixed, bm_fixed = _triton_multi_branch_dropout_fwd(x, ps, need_mask=True)
     assert bm_fixed is not None
     ps_tuple = tuple(ps)
 
     def _run_w3_bitmask_replay():
         return _triton_apply_bitmask_scale(x, bm_fixed, ps_tuple)
+
+    def _run_w4_dropout_fwd():
+        return _triton_multi_branch_dropout_fwd(x, ps, need_mask=True)
+
+    dx_add_buf = dx_base.clone()
+
+    def _run_w4_masked_add():
+        _triton_multi_branch_masked_scale_add_1bit(dx_add_buf, xd_fixed, bm_fixed, effs)
+        return dx_add_buf
 
     row = {
         "w2b_torch_ms": _time_cuda_ms(_run_w2b_torch, warmup=warmup, iters=iters),
@@ -2312,15 +2357,16 @@ def _bench_lora_dropout_shape_cuda(
         "w2d_cand_fused_1bit_dx_ms": _time_cuda_ms(_run_w2d_fused_1bit_dx, warmup=warmup, iters=iters),
         "w2d_cand_torch_drop_u8_add_ms": _time_cuda_ms(_run_torch_drop_u8_add, warmup=warmup, iters=iters),
         "w3_bitmask_replay_ms": _time_cuda_ms(_run_w3_bitmask_replay, warmup=warmup, iters=iters),
+        "w4_dropout_fwd_ms": _time_cuda_ms(_run_w4_dropout_fwd, warmup=warmup, iters=iters),
+        "w4_masked_add_ms": _time_cuda_ms(_run_w4_masked_add, warmup=warmup, iters=iters),
     }
     summary = (
         f"{label} | w2b_torch={row['w2b_torch_ms']:.3f}ms | "
-        f"w2d_default={row['w2d_default_1bit_bmm_ms']:.3f}ms "
+        f"w4_default={row['w2d_default_1bit_bmm_ms']:.3f}ms "
         f"({row['w2b_torch_ms'] / row['w2d_default_1bit_bmm_ms']:.2f}x) | "
-        f"cand_fused_1bit_dx={row['w2d_cand_fused_1bit_dx_ms']:.3f}ms "
-        f"({row['w2b_torch_ms'] / row['w2d_cand_fused_1bit_dx_ms']:.2f}x) | "
-        f"cand_torch_u8={row['w2d_cand_torch_drop_u8_add_ms']:.3f}ms | "
-        f"w3_replay={row['w3_bitmask_replay_ms']:.3f}ms"
+        f"drop_fwd={row['w4_dropout_fwd_ms']:.3f}ms | "
+        f"mask_add={row['w4_masked_add_ms']:.3f}ms | "
+        f"replay={row['w3_bitmask_replay_ms']:.3f}ms"
     )
     logger.info(summary)
     if emit_stdout:

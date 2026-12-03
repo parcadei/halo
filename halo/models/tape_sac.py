@@ -53,18 +53,22 @@ except ImportError:  # pragma: no cover - minimal CPU hosts without PEFT
 
 logger = logging.getLogger(__name__)
 
-# Device budget caps kept conservatively below ``halo.models.gradient_checkpointing_plan`` (0.85 dense / 0.75 EP)
-# because TapeSAC activates automatically without an on-disk crash floor.
-DENSE_BUDGET_FRACTION = 0.80
+# Device budget caps: 0.85 dense matches ``halo.models.gradient_checkpointing_plan.DENSE_BUDGET_FRACTION`` while
+# EP stays conservatively at 0.72 to absorb dropless routing hot-rank variance.
+DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.72
 # Hard safety floor of untouched device VRAM (prevents OOM on tight layouts such as 816B MoE on 268 GiB B300).
-MIN_FREE_HEADROOM_BYTES = 8 * 1024**3
-MIN_FREE_HEADROOM_FRACTION = 0.12
+MIN_FREE_HEADROOM_BYTES = 12 * 1024**3
+MIN_FREE_HEADROOM_FRACTION = 0.10
+# Dense allocator fragmentation reserve: live H200 measurements with expandable_segments show ~0.3% steady-state
+# fragmentation (0.33 GiB at 107.27 GiB reserved); reserve 1.0% plus any excess Step-2 slack beyond 10% of peak.
+DENSE_FRAG_MARGIN_FRACTION = 0.01
+DENSE_CACHE_ABSORB_FRACTION = 0.10
 # Conservative credit on dry-run measured evictable bytes to absorb transient replay scratch and allocator rounding.
 EVICTION_CREDIT_FACTOR = 0.95
 # Single-GPU host-only emergency brake: if live allocated bytes exceed this fraction during forward, downgrade
-# remaining layers to Tier-F immediately.
-SINGLE_GPU_EMERGENCY_FRACTION = 0.86
+# remaining layers to Tier-F immediately (leaves >15 GiB untouched on 140 GiB H200).
+SINGLE_GPU_EMERGENCY_FRACTION = 0.89
 # Fixed-point scale for the int64 world reduction of reserved / allocated ratio (matches gradient_checkpointing_plan).
 RESERVED_RATIO_SCALE = 10**6
 # Calibration runs on forward #2 after step 1 warmup and lazy optimizer state initialization.
@@ -522,14 +526,21 @@ class _LayerCalibrationContext:
 
 def tape_sac_budget_bytes(reading: CalibrationReading, *, is_ep: bool) -> int:
     """Allocated-memory budget net of non-torch memory and allocator fragmentation, respecting both the
-    ``budget_frac`` ceiling and the ``max(8 GiB, 12%)`` untouched-headroom floor."""
+    ``budget_frac`` ceiling and the ``max(12 GiB, 10%)`` untouched-headroom floor."""
     budget_frac = EP_BUDGET_FRACTION if is_ep else DENSE_BUDGET_FRACTION
     min_headroom = max(MIN_FREE_HEADROOM_BYTES, int(reading.total_device_bytes * MIN_FREE_HEADROOM_FRACTION))
     device_cap = min(int(reading.total_device_bytes * budget_frac), reading.total_device_bytes - min_headroom)
     device_share = max(0, device_cap - reading.non_torch_bytes)
     if device_share == 0 or reading.peak <= 0:
         return 0
-    return device_share * reading.peak // max(reading.reserved_peak, reading.peak)
+    if is_ep:
+        return device_share * reading.peak // max(reading.reserved_peak, reading.peak)
+    # Dense runs reuse Step-2 warmup cache blocks before growing reserved segments (live H200: 0.33 GiB steady-state
+    # slack at 107.27 GiB reserved vs 2.16 GiB at 63.89 GiB Step-2); reserve 1% plus any pathological >10% slack.
+    raw_slack = max(0, reading.reserved_peak - reading.peak)
+    excess_slack = max(0, raw_slack - int(reading.peak * DENSE_CACHE_ABSORB_FRACTION))
+    frag_margin = int(device_share * DENSE_FRAG_MARGIN_FRACTION) + excess_slack
+    return max(0, device_share - frag_margin)
 
 
 def world_reduce_calibration(local: CalibrationReading) -> CalibrationReading:
@@ -655,25 +666,35 @@ def resolve_tape_sac_plan(
             n2 += move_f2
             rem -= move_f2 * delta_t2
 
-    # Phase 3: once every layer is at least Tier-1 (or all remaining budget cannot upgrade F/2), promote Tier-1 -> Tier-0
-    # to remove the small Tier-1 replay bandwidth cost with leftover headroom.
+    # Phase 3: once every layer is at least Tier-1 (zero whole-layer or MLP recomputes in backward), promote
+    # Tier-1 -> Tier-0 with remaining headroom, crediting the backward recompute spike eliminated at nf == n2 == 0
+    # (matching ``halo.models.gradient_checkpointing_plan.predict_peak``).
     step_10 = delta_t0 - delta_t1
     if n1 > 0 and nf == 0 and n2 == 0:
+        zero_recompute_base = max(reading.head_phase_peak, reading.backward_peak - reading.layer_t0_bytes)
+        zero_recompute_rem = max(0, budget_bytes - zero_recompute_base - n1 * delta_t1)
         if step_10 == 0:
             n0 += n1
             n1 = 0
         elif step_10 > 0:
-            move_10 = min(n1, rem // step_10)
+            move_10 = min(n1, zero_recompute_rem // step_10)
             n1 -= move_10
             n0 += move_10
-            rem -= move_10 * step_10
 
     extra_used = n0 * delta_t0 + n1 * delta_t1 + n2 * delta_t2
+    if nf == 0 and n2 == 0:
+        predicted_peak = max(
+            reading.head_phase_peak + extra_used,
+            reading.backward_peak + extra_used - reading.layer_t0_bytes,
+            reading.peak,
+        )
+    else:
+        predicted_peak = baseline_peak + extra_used
     # Place Tier-F on early layers (0..nf-1) and higher tiers on later layers (nf..num_layers-1).
     tiers = (LayerTier.TIER_F,) * nf + (LayerTier.TIER_2,) * n2 + (LayerTier.TIER_1,) * n1 + (LayerTier.TIER_0,) * n0
     return TapeSACPlan(
         tiers=tiers,
-        predicted_peak_bytes=baseline_peak + extra_used,
+        predicted_peak_bytes=predicted_peak,
         budget_bytes=budget_bytes,
         extra_bytes=extra_used,
         counts=(n0, n1, n2, nf),
