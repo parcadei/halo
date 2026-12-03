@@ -598,6 +598,8 @@ def test_tp2_gptoss_qkv_uses_single_sum_grad_across_group(monkeypatch):
     cfg = _tiny_gptoss_config(num_hidden_layers=1)
     model = GptOssForCausalLM(cfg)
     attn = model.model.layers[0].self_attn
+    with torch.no_grad():
+        attn.sinks.normal_(0.0, 0.25)
     ref_attn = copy.deepcopy(attn)
 
     calls: list[int] = []
@@ -756,7 +758,7 @@ def test_grad_sync_and_clipping_defer_expert_divide_and_scale_norm():
 
     norm = host._compute_global_grad_norm([exp_p, den_p])
     expected_norm = math.sqrt(float((exp_g.float() / 8.0).pow(2).sum().item() + den_g.float().pow(2).sum().item()))
-    torch.testing.assert_close(norm, torch.tensor(expected_norm), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(norm.cpu(), torch.tensor(expected_norm), rtol=1e-5, atol=1e-5)
 
     # External callback overriding on_pre_optimizer_step blocks deferral and divides in place.
     class _ExternalRecorder(TrainerCallback):

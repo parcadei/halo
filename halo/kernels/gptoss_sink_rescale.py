@@ -12,8 +12,6 @@ except ImportError:
     tl = None
 
 _BWD_CHUNK_ROWS = 256
-# Finite float32 floor separating real LSE values from -inf empty-row sentinels.
-_FINITE_LSE_FLOOR = -3.4e38
 
 
 def _to_4d_views(out: torch.Tensor, lse: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, int, int, int, int]:
@@ -104,7 +102,7 @@ if triton is not None:
         lse_val = tl.load(lse_ptr + l_off).to(tl.float32)
         sink_val = tl.load(sink_ptr + pid_h).to(tl.float32)
 
-        is_finite = (lse_val == lse_val) & (lse_val > _FINITE_LSE_FLOOR)
+        is_finite = (lse_val == lse_val) & (lse_val > -3.4e38)
         safe_lse = tl.where(is_finite, lse_val, sink_val)
         m = tl.maximum(safe_lse, sink_val)
         lse_sink = tl.where(is_finite, m + tl.log(1.0 + tl.exp(-tl.abs(safe_lse - sink_val))), sink_val)
@@ -165,12 +163,12 @@ if triton is not None:
 
         acc = 0.0
         for step in range(0, row_count):
-            row = row_start + step.to(tl.int64)
+            row = row_start + step
             b = row // seq_i64
             s = row - b * seq_i64
             ls_off = b * stride_ls_b + pid_h * stride_ls_h + s * stride_ls_s
             lse_sink = tl.load(lse_sink_ptr + ls_off).to(tl.float32)
-            is_finite = (lse_sink == lse_sink) & (lse_sink > _FINITE_LSE_FLOOR)
+            is_finite = (lse_sink == lse_sink) & (lse_sink > -3.4e38)
             diff = tl.minimum(sink_val - tl.where(is_finite, lse_sink, sink_val), 0.0)
             p_sink = tl.where(is_finite, tl.exp(diff), 0.0)
 
