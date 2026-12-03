@@ -209,7 +209,13 @@ class EPGptOssMoELayer(EPMoELayerBase):
         )
 
     def _resolve_quack_mode(self, device: torch.device, dtype: torch.dtype) -> str:
-        return resolve_quack_mode(device, dtype)
+        return resolve_quack_mode(
+            device,
+            dtype,
+            num_experts=self.experts_per_rank,
+            hidden=self.hidden_dim,
+            intermediate=self._expert_intermediate_width(),
+        )
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype

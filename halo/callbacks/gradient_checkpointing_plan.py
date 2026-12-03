@@ -7,8 +7,10 @@ import functools
 import json
 import logging
 import os
+import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
+from typing import Any
 
 import torch
 import torch.utils.checkpoint
@@ -30,15 +32,20 @@ from halo.models.gradient_checkpointing_plan import (
     StepMemory,
     apply_checkpointing_policy,
     apply_continuous_checkpointing_policy,
+    apply_offload_checkpointing_policy,
+    available_host_offload_bytes,
     candidate_policies,
     fingerprint_mismatches,
+    measure_pcie_dma_bytes_per_ms,
     plan_budget_bytes,
     plan_budget_bytes_for_fraction,
     plan_layers,
     recompute_floor_index,
     reject_unplannable_run,
     resolve_continuous_policy,
+    resolve_offload_count,
     resolve_policy,
+    tapesac_offload_enabled,
 )
 from halo.models.introspection.loops import is_looped
 from halo.models.introspection.modality import config_declares_multimodality
@@ -51,7 +58,7 @@ from halo.runtime.consensus import (
     reject_divergent_settings,
 )
 from halo.runtime.filesystem import is_fs_save_rank
-from halo.runtime.ranks import get_global_world_size, is_global_main_process
+from halo.runtime.ranks import get_global_world_size, get_local_world_size, is_global_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +110,8 @@ class StepMemoryProbe:
         self._mlp_recompute: list[int] = []
         self._mlp_start_stack: list[int] = []
         self._mlp_hook_handles = []
+        self._layer_fwd_ms: list[float] = []
+        self._layer_fwd_events: list[tuple[Any, Any]] = []
         self._layer_input = 0
         self._in_backward_recompute = False
         layers = plan_layers(model)
@@ -122,6 +131,12 @@ class StepMemoryProbe:
     @property
     def mlp_recompute_bytes(self) -> int:
         return max(self._mlp_recompute, default=0)
+
+    @property
+    def layer_fwd_ms(self) -> float:
+        if not self._layer_fwd_ms:
+            return 0.0
+        return sum(self._layer_fwd_ms) / len(self._layer_fwd_ms)
 
     def _mlp_pre_hook(self, _module, _args) -> None:
         if in_backward_pass():
@@ -147,6 +162,10 @@ class StepMemoryProbe:
             handle.remove()
         self._mlp_hook_handles.clear()
         self._early_stop.__exit__(None, None, None)
+        if self._layer_fwd_events:
+            torch.cuda.synchronize()
+            self._layer_fwd_ms.extend(s.elapsed_time(e) for s, e in self._layer_fwd_events)
+            self._layer_fwd_events.clear()
         if not self._recompute:
             return None
         peak = self._reader.peak()
@@ -172,9 +191,21 @@ class StepMemoryProbe:
     def _measure(self, function: Callable, *args, **kwargs):
         if not in_backward_pass():
             self._in_backward_recompute = False
-            if args and isinstance(args[0], torch.Tensor):
-                self._layer_input = args[0].untyped_storage().nbytes()
-            return function(*args, **kwargs)
+            first_tensor = args[0] if (args and isinstance(args[0], torch.Tensor)) else None
+            if first_tensor is not None:
+                self._layer_input = first_tensor.untyped_storage().nbytes()
+            if first_tensor is not None and first_tensor.is_cuda:
+                start_evt = torch.cuda.Event(enable_timing=True)
+                end_evt = torch.cuda.Event(enable_timing=True)
+                start_evt.record()
+                out = function(*args, **kwargs)
+                end_evt.record()
+                self._layer_fwd_events.append((start_evt, end_evt))
+                return out
+            t0 = time.perf_counter()
+            out = function(*args, **kwargs)
+            self._layer_fwd_ms.append((time.perf_counter() - t0) * 1000.0)
+            return out
         if not self._in_backward_recompute:
             self._head_phase_peak = max(self._head_phase_peak, self._reader.peak())
             self._in_backward_recompute = True
@@ -439,6 +470,9 @@ class AutoTapeSACCallback(TrainerCallback):
         max_micro_tokens: int | None,
         allow_moe_only: bool,
         reader: MemoryReader = CUDA_MEMORY,
+        allow_offload: bool | None = None,
+        host_offload_budget_bytes: int | None = None,
+        pcie_bw_bytes_per_ms: float | None = None,
     ):
         self.num_layers = num_layers
         self.total_device_bytes = total_device_bytes
@@ -446,7 +480,12 @@ class AutoTapeSACCallback(TrainerCallback):
         self.max_micro_tokens = max_micro_tokens
         self.allow_moe_only = allow_moe_only
         self.reader = reader
+        self.allow_offload = tapesac_offload_enabled() if allow_offload is None else bool(allow_offload)
+        self._host_offload_budget_override = host_offload_budget_bytes
+        self._pcie_bw_override = pcie_bw_bytes_per_ms
         self.resolved_policy: tuple[int, bool] | None = None
+        self.resolved_offload_count: int = 0
+        self._offload_manager = None
         self._steps_begun = 0
         self._probe: StepMemoryProbe | None = None
         self._measured_micro_tokens = 0
@@ -476,11 +515,14 @@ class AutoTapeSACCallback(TrainerCallback):
             self._probe.mark_backward_end()
 
     def on_step_end(self, args, state, control, model=None, **kwargs):
+        if self._offload_manager is not None:
+            self._offload_manager.clear_step()
         if self._probe is None:
             return
         probe, self._probe = self._probe, None
         reading = probe.close()
         mlp_bytes = probe.mlp_recompute_bytes
+        local_layer_fwd_ms = probe.layer_fwd_ms
         self._done = True
 
         # Every rank must have measured recomputation; if GC was disabled externally, keep current flags intact.
@@ -504,16 +546,66 @@ class AutoTapeSACCallback(TrainerCallback):
             allow_moe_only=self.allow_moe_only,
             mlp_recompute_bytes=world_mlp,
         )
+
+        offload_count = 0
+        world_host_budget = 0
+        if self.allow_offload and checkpointed > 0:
+            local_host_budget = (
+                self._host_offload_budget_override
+                if self._host_offload_budget_override is not None
+                else available_host_offload_bytes(get_local_world_size())
+            )
+            local_pcie_bw = (
+                self._pcie_bw_override if self._pcie_bw_override is not None else measure_pcie_dma_bytes_per_ms()
+            )
+            # Reduce host RAM, PCIe BW (KiB/ms), and layer compute time (us) with world MIN for rank-uniform choice.
+            world_host_budget, world_bw_kib_ms, world_layer_us = rank_min(
+                [int(local_host_budget), int(local_pcie_bw // 1024), int(local_layer_fwd_ms * 1000.0)]
+            )
+            full_ckpt = (
+                checkpointed
+                if not moe_only
+                else resolve_continuous_policy(
+                    world, self.num_layers, budget, seq_scale=seq_scale, allow_moe_only=False
+                )[0]
+            )
+            off_rem, off_cnt, off_pred = resolve_offload_count(
+                world,
+                self.num_layers,
+                full_ckpt,
+                budget,
+                host_budget_bytes=world_host_budget,
+                pcie_bw_bytes_per_ms=float(world_bw_kib_ms) * 1024.0,
+                layer_fwd_ms=float(world_layer_us) / 1000.0,
+                seq_scale=seq_scale,
+            )
+            # Upgrade to PCIe TIER_OFFLOAD when it eliminates all recompute (dominating moe-only too) or reduces
+            # full-layer recomputation.
+            if off_cnt > 0 and (not moe_only or off_rem == 0):
+                checkpointed, offload_count, moe_only, predicted = off_rem, off_cnt, False, off_pred
+
         reject_divergent_settings(
-            {"checkpointed": checkpointed, "moe_only": moe_only},
+            {"checkpointed": checkpointed, "moe_only": moe_only, "offload_count": offload_count},
             "The automatic continuous checkpointing policy",
             "Set HALO_ADAPTIVE_GC=0 to keep static full gradient checkpointing.",
         )
         self.resolved_policy = (checkpointed, moe_only)
-        apply_continuous_checkpointing_policy(model, checkpointed, moe_only=moe_only)
+        self.resolved_offload_count = offload_count
+        if offload_count > 0:
+            _, self._offload_manager = apply_offload_checkpointing_policy(
+                model,
+                checkpointed,
+                offload_count,
+                host_budget_bytes=world_host_budget,
+                moe_only=moe_only,
+            )
+        else:
+            apply_continuous_checkpointing_policy(model, checkpointed, moe_only=moe_only)
         if is_global_main_process():
             gib = 2**30
-            mode_label = "moe-only" if moe_only else "full-layer"
+            mode_label = (
+                f"tier-offload={offload_count}" if offload_count > 0 else ("moe-only" if moe_only else "full-layer")
+            )
             logger.info(
                 f"Auto-TapeSAC at step {state.global_step}: checkpointing {checkpointed}/{self.num_layers} layers "
                 f"({mode_label}, seq_scale={seq_scale:.2f}x), predicted peak {predicted / gib:.2f} GiB vs "

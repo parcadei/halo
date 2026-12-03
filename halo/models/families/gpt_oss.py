@@ -21,6 +21,12 @@ from transformers.models.gpt_oss.modeling_gpt_oss import load_balancing_loss_fun
 from halo.kernels.gptoss_linear_ce import big_chunk_linear_cross_entropy_sum
 from halo.kernels.gptoss_rope import apply_gptoss_half_rope_qk
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.models.cuda_graph_blocks import (
+    active_static_graph_runner,
+    get_or_create_static_graph_runner,
+    static_cuda_graphs_enabled,
+)
+from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass, patch_layer_forward
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
 
@@ -31,8 +37,10 @@ _LIGER_APPLIED_CONFIG_ATTR = "_halo_liger_applied_config"
 _ZERO_TRANSPOSE_FLASH_IMPLS = frozenset({"flash_attention_2", "flash_attention_3", "flash_attention_4"})
 _VALID_COUNT_RING_SLOTS = 4
 
-# Captured before ``apply_gpt_oss_patches`` rebinds ``GptOssForCausalLM.forward`` and ``GptOssAttention.forward``.
+# Captured before ``apply_gpt_oss_patches`` rebinds ``GptOssForCausalLM/Model/DecoderLayer/Attention.forward``.
 UPSTREAM_GPT_OSS_CAUSAL_LM_FORWARD = modeling_gpt_oss.GptOssForCausalLM.forward
+UPSTREAM_GPT_OSS_MODEL_FORWARD = modeling_gpt_oss.GptOssModel.forward
+UPSTREAM_GPT_OSS_DECODER_LAYER_FORWARD = modeling_gpt_oss.GptOssDecoderLayer.forward
 UPSTREAM_GPT_OSS_ATTENTION_FORWARD = modeling_gpt_oss.GptOssAttention.forward
 
 
@@ -396,6 +404,228 @@ def _uses_zero_transpose_flash_attn(
     return modeling_gpt_oss.ALL_ATTENTION_FUNCTIONS.get_interface(impl, None) is flash_attention_forward
 
 
+def _run_gpt_oss_flash_attention(
+    attn: nn.Module,
+    query_states: torch.Tensor,
+    key_states: torch.Tensor,
+    value_states: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    input_shape: tuple[int, ...],
+    kwargs: dict,
+) -> torch.Tensor:
+    """Execute variable-length FlashAttention on contiguous ``[B, S, H, D]`` Q/K/V and return flattened
+    ``[B, S, H * D]`` attention output ready for ``o_proj``."""
+    if any(dim == 0 for dim in query_states.shape):
+        raise ValueError(
+            "Tensor query has shape with a zero dimension.\n"
+            "FlashAttention does not support inputs with dim=0.\n"
+            "Please check your input shapes or use SDPA instead."
+        )
+
+    head_dim, v_head_dim = query_states.shape[-1], value_states.shape[-1]
+    if v_head_dim != head_dim:
+        value_states = F.pad(value_states, [0, head_dim - v_head_dim])
+
+    target_dtype = get_target_dtype(query_states, attn)
+    attn_kwargs = dict(kwargs)
+    is_causal = attn_kwargs.pop("is_causal", None)
+    is_causal = is_causal if is_causal is not None else attn.is_causal
+    s_aux = attn.sinks
+    s_aux_arg = (
+        (s_aux if s_aux.dtype == query_states.dtype else s_aux.to(query_states.dtype)) if s_aux is not None else None
+    )
+
+    attn_output = _flash_utils._flash_attention_forward(
+        query_states,
+        key_states,
+        value_states,
+        attention_mask,
+        query_length=query_states.shape[1],
+        is_causal=is_causal,
+        dropout=0.0 if not attn.training else attn.attention_dropout,
+        softmax_scale=attn.scaling,
+        sliding_window=attn.sliding_window,
+        use_top_left_mask=_use_top_left_mask,
+        target_dtype=target_dtype,
+        attn_implementation=attn.config._attn_implementation,
+        layer_idx=attn.layer_idx if hasattr(attn, "layer_idx") else None,
+        s_aux=s_aux_arg,
+        **attn_kwargs,
+    )
+    if v_head_dim != head_dim:
+        attn_output = attn_output[..., :v_head_dim]
+
+    attn_output = attn_output.reshape(*input_shape, -1)
+    if not attn_output.is_contiguous():
+        attn_output = attn_output.contiguous()
+    return attn_output
+
+
+def _build_gpt_oss_layer_graph_fns(layer: nn.Module):
+    """Build static-shape Subgraph A (input_layernorm -> QKV -> half-RoPE) and Subgraph B
+    (o_proj -> residual + post_attention_layernorm) for one ``GptOssDecoderLayer``."""
+    attn = layer.self_attn
+    head_dim = attn.head_dim
+
+    def _subgraph_a(
+        hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        normed = layer.input_layernorm(hidden_states)
+        hidden_shape = (*normed.shape[:-1], -1, head_dim)
+        q = attn.q_proj(normed).view(hidden_shape)
+        k = attn.k_proj(normed).view(hidden_shape)
+        v = attn.v_proj(normed).view(hidden_shape)
+        q, k = apply_gptoss_half_rope_qk(q, k, cos, sin)
+        return q, k, v
+
+    def _subgraph_b(residual: torch.Tensor, attn_out: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        o_out = attn.o_proj(attn_out)
+        res_post_attn = residual + o_out
+        normed_post_attn = layer.post_attention_layernorm(res_post_attn)
+        return res_post_attn, normed_post_attn
+
+    mods_a = (layer.input_layernorm, attn.q_proj, attn.k_proj, attn.v_proj)
+    mods_b = (attn.o_proj, layer.post_attention_layernorm)
+    return _subgraph_a, mods_a, _subgraph_b, mods_b
+
+
+def _gpt_oss_model_forward(
+    self,
+    input_ids: torch.LongTensor | None = None,
+    attention_mask: torch.Tensor | None = None,
+    position_ids: torch.LongTensor | None = None,
+    cache=None,
+    inputs_embeds: torch.Tensor | None = None,
+    use_cache: bool | None = None,
+    **kwargs,
+):
+    effective_cache = kwargs["past_key_values"] if cache is None and "past_key_values" in kwargs else cache
+
+    eligible_top = (
+        static_cuda_graphs_enabled()
+        and self.training
+        and torch.is_grad_enabled()
+        and effective_cache is None
+        and not bool(use_cache)
+        and not bool(kwargs.get("output_attentions", False))
+        and not bool(kwargs.get("output_hidden_states", False))
+        and active_recompute_scope() is None
+        and not in_backward_pass()
+        and len(self.layers) > 0
+        and all(
+            not getattr(layer, "gradient_checkpointing", False)
+            and type(layer.self_attn) is modeling_gpt_oss.GptOssAttention
+            for layer in self.layers
+        )
+    )
+    if not eligible_top:
+        return UPSTREAM_GPT_OSS_MODEL_FORWARD(
+            self,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **kwargs,
+        )
+
+    probe_tensor = inputs_embeds if inputs_embeds is not None else input_ids
+    if probe_tensor is None or probe_tensor.ndim < 2:
+        return UPSTREAM_GPT_OSS_MODEL_FORWARD(
+            self,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **kwargs,
+        )
+
+    batch_size, seq_len = int(probe_tensor.shape[0]), int(probe_tensor.shape[1])
+    device = probe_tensor.device
+    runner = get_or_create_static_graph_runner(self)
+    with runner.step_scope(
+        self.layers,
+        batch_size=batch_size,
+        seq_len=seq_len,
+        device=device,
+        all_tier_0=True,
+        build_layer_fns=_build_gpt_oss_layer_graph_fns,
+    ) as active_runner:
+        out = UPSTREAM_GPT_OSS_MODEL_FORWARD(
+            self,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **kwargs,
+        )
+        if active_runner is not None and active_runner.is_replaying:
+            last_hidden = getattr(out, "last_hidden_state", None)
+            if isinstance(last_hidden, torch.Tensor):
+                active_runner.track_step_output(last_hidden)
+        return out
+
+
+def _gpt_oss_decoder_layer_forward(
+    self,
+    hidden_states: torch.Tensor,
+    attention_mask: torch.Tensor | None = None,
+    position_ids: torch.LongTensor | None = None,
+    cache=None,
+    use_cache: bool | None = False,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+    **kwargs,
+) -> torch.Tensor:
+    runner = active_static_graph_runner()
+    layer_idx = runner.layer_index(self) if runner is not None else None
+    if (
+        runner is not None
+        and layer_idx is not None
+        and position_embeddings is not None
+        and not bool(use_cache)
+        and type(self.self_attn) is modeling_gpt_oss.GptOssAttention
+        and _uses_zero_transpose_flash_attn(self.self_attn, hidden_states, cache, kwargs)
+    ):
+        cos, sin = position_embeddings
+        input_shape = hidden_states.shape[:-1]
+        if runner.is_replaying and runner.can_replay_layer(layer_idx, hidden_states, cos, sin):
+            q, k, v = runner.replay_subgraph_a(layer_idx, hidden_states, cos, sin)
+            attn_out = _run_gpt_oss_flash_attention(self.self_attn, q, k, v, attention_mask, input_shape, kwargs)
+            res_post_attn, normed_post_attn = runner.replay_subgraph_b(layer_idx, hidden_states, attn_out)
+            mlp_out, _ = self.mlp(normed_post_attn)
+            return res_post_attn + mlp_out
+        if runner.is_observing:
+            fn_a, _, fn_b, _ = _build_gpt_oss_layer_graph_fns(self)
+            q, k, v = fn_a(hidden_states, cos, sin)
+            attn_out = _run_gpt_oss_flash_attention(self.self_attn, q, k, v, attention_mask, input_shape, kwargs)
+            runner.record_observation(
+                layer_idx,
+                hidden_states=hidden_states,
+                cos=cos,
+                sin=sin,
+                attn_out=attn_out,
+            )
+            res_post_attn, normed_post_attn = fn_b(hidden_states, attn_out)
+            mlp_out, _ = self.mlp(normed_post_attn)
+            return res_post_attn + mlp_out
+
+    return UPSTREAM_GPT_OSS_DECODER_LAYER_FORWARD(
+        self,
+        hidden_states=hidden_states,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        cache=cache,
+        use_cache=use_cache,
+        position_embeddings=position_embeddings,
+        **kwargs,
+    )
+
+
 def _gpt_oss_attention_forward(
     self,
     hidden_states: torch.Tensor,
@@ -425,54 +655,16 @@ def _gpt_oss_attention_forward(
     cos, sin = position_embeddings
     query_states, key_states = apply_gptoss_half_rope_qk(query_states, key_states, cos, sin)
 
-    if any(dim == 0 for dim in query_states.shape):
-        raise ValueError(
-            "Tensor query has shape with a zero dimension.\n"
-            "FlashAttention does not support inputs with dim=0.\n"
-            "Please check your input shapes or use SDPA instead."
-        )
-
-    head_dim, v_head_dim = query_states.shape[-1], value_states.shape[-1]
-    if v_head_dim != head_dim:
-        value_states = F.pad(value_states, [0, head_dim - v_head_dim])
-
-    target_dtype = get_target_dtype(query_states, self)
-    is_causal = kwargs.pop("is_causal", None)
-    is_causal = is_causal if is_causal is not None else self.is_causal
-    s_aux = self.sinks
-    s_aux_arg = (
-        (s_aux if s_aux.dtype == query_states.dtype else s_aux.to(query_states.dtype)) if s_aux is not None else None
+    attn_output = _run_gpt_oss_flash_attention(
+        self, query_states, key_states, value_states, attention_mask, input_shape, kwargs
     )
-
-    attn_output = _flash_utils._flash_attention_forward(
-        query_states,
-        key_states,
-        value_states,
-        attention_mask,
-        query_length=query_states.shape[1],
-        is_causal=is_causal,
-        dropout=0.0 if not self.training else self.attention_dropout,
-        softmax_scale=self.scaling,
-        sliding_window=self.sliding_window,
-        use_top_left_mask=_use_top_left_mask,
-        target_dtype=target_dtype,
-        attn_implementation=self.config._attn_implementation,
-        layer_idx=self.layer_idx if hasattr(self, "layer_idx") else None,
-        s_aux=s_aux_arg,
-        **kwargs,
-    )
-    if v_head_dim != head_dim:
-        attn_output = attn_output[..., :v_head_dim]
-
-    attn_output = attn_output.reshape(*input_shape, -1)
-    if not attn_output.is_contiguous():
-        attn_output = attn_output.contiguous()
     attn_output = self.o_proj(attn_output)
     return attn_output, None
 
 
 def apply_gpt_oss_patches() -> None:
-    """Install aux-loss-aware compacted FLCE on ``GptOssForCausalLM.forward`` and zero-transpose fused RoPE on
+    """Install aux-loss-aware compacted FLCE on ``GptOssForCausalLM.forward``, static-shape subgraph CUDA Graphs
+    on ``GptOssModel.forward`` / ``GptOssDecoderLayer.forward``, and zero-transpose fused RoPE on
     ``GptOssAttention.forward``. Idempotent."""
     causal_lm = modeling_gpt_oss.GptOssForCausalLM
     if causal_lm.forward is not _gpt_oss_causal_lm_forward:
@@ -496,6 +688,44 @@ def apply_gpt_oss_patches() -> None:
         causal_lm.forward = _gpt_oss_causal_lm_forward
         if is_global_main_process():
             logger.info("Installed aux-loss-aware compacted FLCE on GptOssForCausalLM.forward")
+
+    model_cls = modeling_gpt_oss.GptOssModel
+    if model_cls.forward is not _gpt_oss_model_forward:
+        verify_upstream_parameters(
+            UPSTREAM_GPT_OSS_MODEL_FORWARD,
+            (
+                "self",
+                "input_ids",
+                "attention_mask",
+                "position_ids",
+                "cache",
+                "inputs_embeds",
+                "use_cache",
+                "kwargs",
+            ),
+            "_gpt_oss_model_forward",
+        )
+        model_cls.forward = _gpt_oss_model_forward
+
+    layer_cls = modeling_gpt_oss.GptOssDecoderLayer
+    if getattr(layer_cls.forward, "__wrapped__", None) is not _gpt_oss_decoder_layer_forward:
+        verify_upstream_parameters(
+            UPSTREAM_GPT_OSS_DECODER_LAYER_FORWARD,
+            (
+                "self",
+                "hidden_states",
+                "attention_mask",
+                "position_ids",
+                "cache",
+                "use_cache",
+                "position_embeddings",
+                "kwargs",
+            ),
+            "_gpt_oss_decoder_layer_forward",
+        )
+        patch_layer_forward(layer_cls, _gpt_oss_decoder_layer_forward)
+        if is_global_main_process():
+            logger.info("Installed Tier-0 static-shape subgraph CUDA Graph hooks on GptOssModel/GptOssDecoderLayer")
 
     attn_cls = modeling_gpt_oss.GptOssAttention
     if attn_cls.forward is not _gpt_oss_attention_forward:

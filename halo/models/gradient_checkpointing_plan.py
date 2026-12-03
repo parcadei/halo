@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import functools
 import math
+import os
+import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -26,6 +29,14 @@ AUTO_TAPESAC_EP_BUDGET_FRACTION = 0.72
 AUTO_TAPESAC_DENSE_BUDGET_FRACTION = 0.80
 AUTO_TAPESAC_MIN_HEADROOM_BYTES = 10 * 2**30
 AUTO_TAPESAC_MIN_HEADROOM_FRACTION = 0.14
+# PCIe Gen5 Tier-0.5 activation offload bounds: cap pinned host RAM at 25% of per-rank MemAvailable (<= 32 GiB),
+# only offload tensors >= 1 MiB, keep at most 2 layers prefetched in GPU VRAM, and require DMA <= 85% of layer time.
+OFFLOAD_HOST_RAM_FRACTION = 0.25
+OFFLOAD_MAX_HOST_BYTES_PER_RANK = 32 * 2**30
+OFFLOAD_MIN_TENSOR_BYTES = 1 * 2**20
+OFFLOAD_PREFETCH_RING_LAYERS = 2
+OFFLOAD_PARETO_COMPUTE_FRACTION = 0.85
+OFFLOAD_PROBE_BYTES = 32 * 2**20
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
 )
@@ -361,3 +372,395 @@ def apply_continuous_checkpointing_policy(
             if layer.gradient_checkpointing:
                 applied += 1
     return applied
+
+
+def tapesac_offload_enabled() -> bool:
+    """Opt-out switch for PCIe async double-buffered ``TIER_OFFLOAD`` inside Auto-TapeSAC."""
+    return os.environ.get("HALO_TAPESAC_OFFLOAD", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def available_host_offload_bytes(local_world_size: int = 1, *, meminfo_path: str = "/proc/meminfo") -> int:
+    """Per-rank pinned host RAM ceiling: ``min(0.25 * MemAvailable / local_world_size, 32 GiB)``."""
+    avail_bytes = 0
+    try:
+        with open(meminfo_path, encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        avail_bytes = int(parts[1]) * 1024
+                    break
+    except OSError:
+        return 0
+    if avail_bytes <= 0:
+        return 0
+    per_rank = int(avail_bytes * OFFLOAD_HOST_RAM_FRACTION) // max(int(local_world_size), 1)
+    return min(per_rank, OFFLOAD_MAX_HOST_BYTES_PER_RANK)
+
+
+def measure_pcie_dma_bytes_per_ms(
+    device: torch.device | None = None, *, probe_bytes: int = OFFLOAD_PROBE_BYTES
+) -> float:
+    """Measure bidirectional pinned D2H/H2D PCIe DMA throughput (bytes/ms) once via a 32 MiB probe."""
+    if not torch.cuda.is_available():
+        return 0.0
+    dev = device if device is not None else torch.device("cuda", torch.cuda.current_device())
+    if dev.type != "cuda":
+        return 0.0
+    try:
+        n_elems = max(1, probe_bytes // 4)
+        gpu_buf = torch.empty(n_elems, dtype=torch.float32, device=dev)
+        host_buf = torch.empty(n_elems, dtype=torch.float32, pin_memory=True)
+        # Warmup once.
+        host_buf.copy_(gpu_buf, non_blocking=True)
+        gpu_buf.copy_(host_buf, non_blocking=True)
+        torch.cuda.synchronize(dev)
+        t0 = time.perf_counter()
+        host_buf.copy_(gpu_buf, non_blocking=True)
+        gpu_buf.copy_(host_buf, non_blocking=True)
+        torch.cuda.synchronize(dev)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if elapsed_ms <= 0.0:
+            return 0.0
+        # Return one-way effective bytes/ms (2 * probe_bytes moved in elapsed_ms -> probe_bytes / (elapsed_ms / 2)).
+        return (2.0 * n_elems * 4) / elapsed_ms
+    except Exception:
+        return 0.0
+
+
+def predict_offload_gpu_peak(
+    step: StepMemory,
+    num_layers: int,
+    checkpointed_count: int,
+    offload_count: int,
+    *,
+    seq_scale: float = 1.0,
+) -> int:
+    """Predicted GPU peak when ``offload_count`` layers move their saved activations to pinned host RAM via a
+    2-slot GPU prefetch ring while ``checkpointed_count`` remain recomputed and the rest stay resident (Tier-0)."""
+    scale = max(1.0, float(seq_scale))
+    scaled_layer = int(math.ceil(step.layer_recompute_bytes * scale))
+    worst_step_growth = max(0, scaled_layer - step.layer_recompute_bytes)
+    resident = max(0, num_layers - checkpointed_count - offload_count)
+    # Offloaded layers keep at most OFFLOAD_PREFETCH_RING_LAYERS (2) active staging slots in GPU VRAM.
+    gpu_staging = min(offload_count, OFFLOAD_PREFETCH_RING_LAYERS) * scaled_layer
+    extra = resident * max(0, scaled_layer - step.layer_input_bytes) + gpu_staging
+    head_phase = step.head_phase_peak + worst_step_growth + extra
+    backward = step.backward_peak + worst_step_growth + extra - (scaled_layer if checkpointed_count == 0 else 0)
+    return max(head_phase, backward, step.peak)
+
+
+def resolve_offload_count(
+    step: StepMemory,
+    num_layers: int,
+    checkpointed_count: int,
+    gpu_budget_bytes: int,
+    *,
+    host_budget_bytes: int,
+    pcie_bw_bytes_per_ms: float,
+    layer_fwd_ms: float,
+    seq_scale: float = 1.0,
+) -> tuple[int, int, int]:
+    """Upgrade up to ``checkpointed_count`` recomputed layers to PCIe async ``TIER_OFFLOAD`` when:
+    1. Measured PCIe DMA time for one layer fits under ``85%`` of measured layer compute time (Pareto gate).
+    2. Pinned host RAM budget fits the offloaded layers' saved activations.
+    3. GPU VRAM budget fits the 2-slot double-buffered GPU prefetch ring.
+
+    Returns ``(remaining_checkpointed, offload_count, predicted_gpu_peak)``."""
+    if checkpointed_count <= 0 or host_budget_bytes <= 0 or pcie_bw_bytes_per_ms <= 0.0 or layer_fwd_ms <= 0.0:
+        return (
+            checkpointed_count,
+            0,
+            predict_continuous_peak(step, num_layers, checkpointed_count, seq_scale=seq_scale),
+        )
+    scale = max(1.0, float(seq_scale))
+    scaled_layer = max(1, int(math.ceil(step.layer_recompute_bytes * scale)))
+    dma_ms = scaled_layer / pcie_bw_bytes_per_ms
+    if dma_ms > OFFLOAD_PARETO_COMPUTE_FRACTION * layer_fwd_ms:
+        return (
+            checkpointed_count,
+            0,
+            predict_continuous_peak(step, num_layers, checkpointed_count, seq_scale=seq_scale),
+        )
+    max_by_host = min(checkpointed_count, host_budget_bytes // scaled_layer)
+    if max_by_host <= 0:
+        return (
+            checkpointed_count,
+            0,
+            predict_continuous_peak(step, num_layers, checkpointed_count, seq_scale=seq_scale),
+        )
+    # Try offloading as many checkpointed layers as fit inside the GPU budget with the 2-slot prefetch ring.
+    for offload_count in range(max_by_host, 0, -1):
+        remaining = checkpointed_count - offload_count
+        pred = predict_offload_gpu_peak(step, num_layers, remaining, offload_count, seq_scale=seq_scale)
+        if pred <= gpu_budget_bytes:
+            return remaining, offload_count, pred
+    return checkpointed_count, 0, predict_continuous_peak(step, num_layers, checkpointed_count, seq_scale=seq_scale)
+
+
+class _OffloadHandle:
+    """Pinned host copy + completion events for one offloaded saved activation tensor."""
+
+    __slots__ = (
+        "d2h_event",
+        "device",
+        "dtype",
+        "h2d_event",
+        "host_buf",
+        "layer_idx",
+        "prefetched_gpu",
+        "shape",
+    )
+
+    def __init__(
+        self,
+        host_buf: torch.Tensor,
+        d2h_event,
+        device: torch.device,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        layer_idx: int,
+    ) -> None:
+        self.host_buf = host_buf
+        self.d2h_event = d2h_event
+        self.h2d_event = None
+        self.prefetched_gpu: torch.Tensor | None = None
+        self.device = device
+        self.shape = shape
+        self.dtype = dtype
+        self.layer_idx = layer_idx
+
+
+class LayerActivationOffloadManager:
+    """Async double-buffered PCIe ``TIER_OFFLOAD`` engine backed by dedicated D2H/H2D streams, reusable pinned host
+    buffers (capped by ``host_budget_bytes``), and a 2-layer GPU prefetch ring."""
+
+    def __init__(
+        self,
+        offload_layer_indices: Sequence[int],
+        *,
+        host_budget_bytes: int,
+        min_tensor_bytes: int = OFFLOAD_MIN_TENSOR_BYTES,
+        allow_cpu_for_test: bool = False,
+    ) -> None:
+        self.offload_layers: tuple[int, ...] = tuple(sorted(set(offload_layer_indices)))
+        self._prev_offload_layer: dict[int, int] = {
+            self.offload_layers[i]: self.offload_layers[i - 1] for i in range(1, len(self.offload_layers))
+        }
+        self.host_budget_bytes = max(0, int(host_budget_bytes))
+        self.min_tensor_bytes = max(0, int(min_tensor_bytes))
+        self._allow_cpu_for_test = allow_cpu_for_test
+        self._host_pools: dict[tuple[int, int], torch.Tensor] = {}
+        self._host_bytes_allocated = 0
+        self._layer_handles: dict[int, list[_OffloadHandle]] = {}
+        self._prefetched_layers: list[int] = []
+        self._d2h_stream = None
+        self._h2d_stream = None
+        self._layer_slot_cursor: dict[int, int] = {}
+
+    def _ensure_streams(self, device: torch.device) -> None:
+        if device.type != "cuda" or self._d2h_stream is not None:
+            return
+        with torch.cuda.device(device):
+            self._d2h_stream = torch.cuda.Stream(device=device)
+            self._h2d_stream = torch.cuda.Stream(device=device)
+
+    def _acquire_host_buffer(self, layer_idx: int, slot_idx: int, tensor: torch.Tensor) -> torch.Tensor | None:
+        key = (layer_idx, slot_idx)
+        nbytes = tensor.numel() * tensor.element_size()
+        existing = self._host_pools.get(key)
+        if existing is not None and existing.dtype == tensor.dtype and existing.numel() >= tensor.numel():
+            return existing[: tensor.numel()].view(tensor.shape)
+        old_bytes = (existing.numel() * existing.element_size()) if existing is not None else 0
+        if self._host_bytes_allocated - old_bytes + nbytes > self.host_budget_bytes:
+            return None
+        pin = tensor.is_cuda and torch.cuda.is_available()
+        buf = torch.empty(tensor.numel(), dtype=tensor.dtype, pin_memory=pin)
+        self._host_pools[key] = buf
+        self._host_bytes_allocated = self._host_bytes_allocated - old_bytes + nbytes
+        return buf.view(tensor.shape)
+
+    def begin_layer_forward(self, layer_idx: int) -> None:
+        self._layer_slot_cursor[layer_idx] = 0
+        self._layer_handles[layer_idx] = []
+        if layer_idx in self._prefetched_layers:
+            self._prefetched_layers.remove(layer_idx)
+
+    def clear_step(self) -> None:
+        """Drop per-step handle references while retaining reusable pinned host slabs across steps."""
+        self._layer_handles.clear()
+        self._prefetched_layers.clear()
+        self._layer_slot_cursor.clear()
+
+    def _prefetch_layer(self, layer_idx: int) -> None:
+        if layer_idx in self._prefetched_layers:
+            return
+        if len(self._prefetched_layers) >= OFFLOAD_PREFETCH_RING_LAYERS:
+            return
+        handles = self._layer_handles.get(layer_idx)
+        if not handles:
+            return
+        self._prefetched_layers.append(layer_idx)
+        for h in handles:
+            if h.prefetched_gpu is not None:
+                continue
+            if h.device.type == "cuda" and self._h2d_stream is not None:
+                with torch.cuda.stream(self._h2d_stream):
+                    if h.d2h_event is not None:
+                        self._h2d_stream.wait_event(h.d2h_event)
+                    gpu_buf = torch.empty(h.shape, dtype=h.dtype, device=h.device)
+                    gpu_buf.copy_(h.host_buf, non_blocking=True)
+                    h2d_evt = torch.cuda.Event()
+                    h2d_evt.record(self._h2d_stream)
+                    h.prefetched_gpu = gpu_buf
+                    h.h2d_event = h2d_evt
+            else:
+                h.prefetched_gpu = h.host_buf.to(device=h.device, dtype=h.dtype)
+
+    def make_hooks(self, layer_idx: int, param_ptrs: frozenset[int]):
+        def pack(tensor: torch.Tensor):
+            if not isinstance(tensor, torch.Tensor):
+                return tensor
+            if not tensor.is_cuda and not self._allow_cpu_for_test:
+                return tensor
+            if isinstance(tensor, torch.nn.Parameter):
+                return tensor
+            base = getattr(tensor, "_base", None)
+            if isinstance(base, torch.nn.Parameter):
+                return tensor
+            if tensor.data_ptr() in param_ptrs:
+                return tensor
+            if tensor.numel() * tensor.element_size() < self.min_tensor_bytes:
+                return tensor
+            if not tensor.is_contiguous():
+                return tensor
+
+            slot_idx = self._layer_slot_cursor.get(layer_idx, 0)
+            self._layer_slot_cursor[layer_idx] = slot_idx + 1
+            host_buf = self._acquire_host_buffer(layer_idx, slot_idx, tensor)
+            if host_buf is None:
+                return tensor
+
+            device = tensor.device
+            if device.type == "cuda":
+                self._ensure_streams(device)
+                cur_stream = torch.cuda.current_stream(device)
+                ready_evt = torch.cuda.Event()
+                ready_evt.record(cur_stream)
+                with torch.cuda.stream(self._d2h_stream):
+                    self._d2h_stream.wait_event(ready_evt)
+                    host_buf.copy_(tensor, non_blocking=True)
+                    tensor.record_stream(self._d2h_stream)
+                    d2h_evt = torch.cuda.Event()
+                    d2h_evt.record(self._d2h_stream)
+                handle = _OffloadHandle(host_buf, d2h_evt, device, tuple(tensor.shape), tensor.dtype, layer_idx)
+            else:
+                host_buf.copy_(tensor)
+                handle = _OffloadHandle(host_buf, None, device, tuple(tensor.shape), tensor.dtype, layer_idx)
+            self._layer_handles.setdefault(layer_idx, []).append(handle)
+            return handle
+
+        def unpack(packed):
+            if not isinstance(packed, _OffloadHandle):
+                return packed
+            prev_layer = self._prev_offload_layer.get(packed.layer_idx)
+            if prev_layer is not None:
+                self._prefetch_layer(prev_layer)
+            if packed.prefetched_gpu is not None:
+                gpu_buf = packed.prefetched_gpu
+                packed.prefetched_gpu = None
+                if packed.device.type == "cuda":
+                    cur_stream = torch.cuda.current_stream(packed.device)
+                    if packed.h2d_event is not None:
+                        cur_stream.wait_event(packed.h2d_event)
+                    gpu_buf.record_stream(cur_stream)
+                if packed.layer_idx in self._prefetched_layers:
+                    remaining = self._layer_handles.get(packed.layer_idx, ())
+                    if all(h.prefetched_gpu is None for h in remaining):
+                        self._prefetched_layers.remove(packed.layer_idx)
+                return gpu_buf
+            if packed.device.type == "cuda":
+                self._ensure_streams(packed.device)
+                cur_stream = torch.cuda.current_stream(packed.device)
+                with torch.cuda.stream(self._h2d_stream):
+                    if packed.d2h_event is not None:
+                        self._h2d_stream.wait_event(packed.d2h_event)
+                    gpu_buf = torch.empty(packed.shape, dtype=packed.dtype, device=packed.device)
+                    gpu_buf.copy_(packed.host_buf, non_blocking=True)
+                    h2d_evt = torch.cuda.Event()
+                    h2d_evt.record(self._h2d_stream)
+                cur_stream.wait_event(h2d_evt)
+                gpu_buf.record_stream(cur_stream)
+                return gpu_buf
+            return packed.host_buf.to(device=packed.device, dtype=packed.dtype)
+
+        return pack, unpack
+
+
+def _restore_layer_activation_offload(layer: GradientCheckpointingLayer) -> None:
+    if hasattr(layer, "_auto_tapesac_offload_orig_forward"):
+        layer.forward = layer._auto_tapesac_offload_orig_forward
+        delattr(layer, "_auto_tapesac_offload_orig_forward")
+
+
+def apply_offload_checkpointing_policy(
+    model: torch.nn.Module,
+    checkpointed_count: int,
+    offload_count: int,
+    *,
+    host_budget_bytes: int,
+    moe_only: bool = False,
+    min_tensor_bytes: int = OFFLOAD_MIN_TENSOR_BYTES,
+    allow_cpu_for_test: bool = False,
+) -> tuple[int, LayerActivationOffloadManager | None]:
+    """Apply a combined continuous checkpointing + PCIe ``TIER_OFFLOAD`` policy:
+    - ``checkpointed_count`` layers remain recomputed (full-layer or MoE-only).
+    - ``offload_count`` layers run Tier-0.5 (``gradient_checkpointing=False``, saved activations offloaded async
+      over PCIe into pinned host RAM with 2-layer backward H2D prefetch).
+    - Remaining ``L - checkpointed_count - offload_count`` layers stay Tier-0 (resident on GPU)."""
+    layers = plan_layers(model)
+    if not layers:
+        raise RuntimeError(
+            f"{type(model).__name__} has no text decoder GradientCheckpointingLayer to set a policy on."
+        )
+    for layer in layers:
+        _restore_layer_activation_offload(layer)
+    total_managed = min(len(layers), checkpointed_count + offload_count)
+    ckpt_indices = continuous_checkpoint_indices(len(layers), checkpointed_count)
+    # Assign offload to the earliest non-checkpointed slots among the total_managed evenly-spaced indices.
+    managed_indices = continuous_checkpoint_indices(len(layers), total_managed)
+    offload_candidates = sorted(managed_indices - ckpt_indices)
+    if len(offload_candidates) < offload_count:
+        extra = [i for i in range(len(layers)) if i not in ckpt_indices and i not in offload_candidates]
+        offload_candidates.extend(extra[: offload_count - len(offload_candidates)])
+    offload_indices = sorted(offload_candidates[:offload_count])
+
+    applied_ckpt = apply_continuous_checkpointing_policy(model, checkpointed_count, moe_only=moe_only)
+    if not offload_indices or host_budget_bytes <= 0:
+        return applied_ckpt, None
+
+    manager = LayerActivationOffloadManager(
+        offload_indices,
+        host_budget_bytes=host_budget_bytes,
+        min_tensor_bytes=min_tensor_bytes,
+        allow_cpu_for_test=allow_cpu_for_test,
+    )
+    for idx in offload_indices:
+        layer = layers[idx]
+        layer.gradient_checkpointing = False
+        orig_forward = layer.forward
+
+        @functools.wraps(orig_forward)
+        def _offloaded_forward(*args, _layer=layer, _idx=idx, _orig=orig_forward, **kwargs):
+            if _layer.training and torch.is_grad_enabled():
+                manager.begin_layer_forward(_idx)
+                param_ptrs = frozenset(p.data_ptr() for p in _layer.parameters())
+                pack_fn, unpack_fn = manager.make_hooks(_idx, param_ptrs)
+                with torch.autograd.graph.saved_tensors_hooks(pack_fn, unpack_fn):
+                    return _orig(*args, **kwargs)
+            return _orig(*args, **kwargs)
+
+        layer._auto_tapesac_offload_orig_forward = orig_forward
+        layer.forward = _offloaded_forward
+
+    return applied_ckpt, manager

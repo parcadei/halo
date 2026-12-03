@@ -21,14 +21,26 @@ from torch.distributed.fsdp import FSDPModule
 from transformers import GptOssConfig, GptOssForCausalLM, TrainerCallback
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations import flash_attention as fa_integ
+from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.models.gpt_oss import modeling_gpt_oss
 from transformers.models.gpt_oss.modeling_gpt_oss import load_balancing_loss_func
 
 try:
-    from halo.optimizers.adamw_bf16 import AdamWBF16, _cached_param_index
+    from halo.optimizers.adamw_bf16 import (
+        _BLOCKS_PER_PROGRAM,
+        AdamWBF16,
+        _cached_param_index,
+        _fused_update,
+        _launch_tables,
+        _StaticChunkLayout,
+    )
 except ImportError:
+    _BLOCKS_PER_PROGRAM = None
     AdamWBF16 = None
     _cached_param_index = None
+    _fused_update = None
+    _launch_tables = None
+    _StaticChunkLayout = None
 
 from halo.callbacks.gradient_checkpointing_plan import AutoTapeSACCallback, MemoryReader
 from halo.callbacks.model_flops import _is_expert_param
@@ -44,10 +56,12 @@ from halo.distributed.expert_parallel.moe_layer import grad_sync as moe_grad_syn
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.fsdp import (
     EP_LAYERS_PER_UNIT,
+    EP_UNIT_MAX_BYTES,
     LAYERS_PER_UNIT,
     IdentityParamSet,
     _configure_zero2_forward_prefetch,
     _layer_units,
+    _pin_zero2_ep_unsharded_storage,
     layers_per_shard_group,
 )
 from halo.distributed.tensor_parallel import local_linears, parallelize_attention
@@ -76,6 +90,9 @@ from halo.kernels.gptoss_sonic_moe import (
     build_lpt_schedule,
     verify_quack_distinct_buffer_parity,
 )
+from halo.kernels.moe_route_sort import sort_routing_by_expert_sonic, sort_routing_by_expert_with_dest
+from halo.models import cuda_graph_blocks
+from halo.models import gradient_checkpointing_plan as gc_plan
 from halo.models.attention.gpt_oss_sinks import _wrap_hopper_flash_entry
 from halo.models.families import gpt_oss as gpt_oss_family
 from halo.models.families.gpt_oss import (
@@ -2034,6 +2051,682 @@ def test_coalesced_router_allreduce_defers_hook_into_one_bucketed_sweep(monkeypa
     _SweepStub()._run_deferred_grad_sweep()
     assert len(bucket_calls) == 1
     assert bucket_calls[0][0] == 6 and bucket_calls[0][2] == 2
+
+
+def test_sonic_kernel_restored_fast_tile_and_split_schedule():
+    assert gptoss_sonic_moe._SONIC_BLOCK_W == 1024
+    assert gptoss_sonic_moe._SONIC_BLOCK_H == 1024
+    assert gptoss_sonic_moe._SONIC_NUM_WARPS == 4
+    assert gptoss_sonic_moe._sonic_roofline_splits(16384, 16) == 32
+    assert gptoss_sonic_moe._sonic_roofline_splits(16384, 4) == 32
+    assert gptoss_sonic_moe._sonic_roofline_splits(512, 16) == 1
+    assert not hasattr(gptoss_sonic_moe, "_SONIC_MAX_SPLITS")
+    assert set(gptoss_sonic_moe._SM90_QUACK_BY_NAME) == {
+        "128x192_pp",
+        "128x256_pp",
+        "256x192_coop",
+        "256x160_coop",
+        "256x128_coop",
+    }
+    src = inspect.getsource(gptoss_sonic_moe)
+    assert 'eviction_policy="evict_first"' in src
+    assert "tl.max_contiguous" in src
+
+
+def test_sort_routing_by_expert_sonic_parity_and_dtypes():
+    gen = torch.Generator().manual_seed(42)
+    n_tokens, top_k, n_local = 12, 4, 6
+    # Include out-of-range -1 slots, empty experts (1 and 5), and tied counts (experts 2 and 3).
+    experts = torch.tensor(
+        [
+            [2, 3, 0, -1],
+            [2, 3, 4, -1],
+            [2, 3, -1, -1],
+            [2, 3, 0, -1],
+            [2, 3, -1, -1],
+            [-1, -1, -1, -1],
+            [-1, -1, -1, -1],
+            [-1, -1, -1, -1],
+            [-1, -1, -1, -1],
+            [-1, -1, -1, -1],
+            [-1, -1, -1, -1],
+            [-1, -1, -1, -1],
+        ],
+        dtype=torch.long,
+    )
+    weights = torch.randn((n_tokens, top_k), dtype=torch.float32, generator=gen)
+    counts = (2, 0, 5, 5, 1, 0)
+
+    ref_tok, ref_w, ref_e, ref_offs, ref_inv, ref_dest = sort_routing_by_expert_with_dest(
+        experts, weights, n_local, counts
+    )
+    tok, w, eid, offs, cu_offs, lpt_perm, inv_map, dest = sort_routing_by_expert_sonic(
+        experts, weights, n_local, counts
+    )
+
+    assert tok.dtype is torch.int32
+    assert dest.dtype is torch.long
+    assert cu_offs.dtype is torch.int32
+    assert lpt_perm.dtype is torch.int32
+    assert torch.equal(tok.long(), ref_tok)
+    assert torch.equal(w, ref_w)
+    assert torch.equal(eid, ref_e)
+    assert torch.equal(offs, ref_offs)
+    assert torch.equal(inv_map, ref_inv)
+    assert torch.equal(dest, ref_dest.long())
+    assert cu_offs[0].item() == 0 and torch.equal(cu_offs[1:], offs)
+    assert lpt_perm.tolist() == [2, 3, 0, 4, 1, 5]
+
+    # Verify the Triton _scan_kernel signed-int64 LPT packing identity across edge cases (ties, >65536, E=1, padding).
+    for totals_list, e_pad in (
+        ([2, 0, 5, 5, 1, 0], 8),
+        ([0, 0, 0, 0], 4),
+        ([100000, 100000, 75000, 0, 12], 8),
+        ([42], 1),
+    ):
+        n_loc = len(totals_list)
+        totals = torch.tensor(totals_list + [0] * (e_pad - n_loc), dtype=torch.int32)
+        e = torch.arange(e_pad, dtype=torch.int64)
+        in_local = e < n_loc
+        sentinel = (1 << 60) | e
+        key = torch.where(in_local, (-(totals.to(torch.int64)) << 16) | e, sentinel)
+        got = (torch.sort(key).values[:n_loc] & 0xFFFF).to(torch.int32)
+        expected = torch.argsort(totals[:n_loc], descending=True, stable=True).to(torch.int32)
+        assert torch.equal(got, expected)
+
+
+def test_quack_direct_plan_cache_reuses_plan_across_dynamic_shapes():
+    raw_calls: list[tuple] = []
+    replay_calls: list[tuple] = []
+
+    def _fake_raw_gemm(A, B_nk, D, C, sem, tm, tn, cm, cn, ck, **kwargs):
+        assert C is None and sem is None and ck == 1
+        raw_calls.append((tuple(A.shape), tuple(B_nk.shape), tuple(D.shape), tm, tn, cm, cn, kwargs["pingpong"]))
+        _exec_fake(A, B_nk, D, **kwargs)
+        return ("plan", tm, tn, kwargs["pingpong"])
+
+    def _fake_run_plan(plan, A, B_nk, D, C, **kwargs):
+        assert C is None
+        replay_calls.append((plan, tuple(A.shape), tuple(B_nk.shape), tuple(D.shape)))
+        _exec_fake(A, B_nk, D, **kwargs)
+
+    def _exec_fake(A, B_nk, D, **kwargs):
+        cu_m = kwargs.get("cu_seqlens_m")
+        cu_k = kwargs.get("cu_seqlens_k")
+        a_idx = kwargs.get("A_idx")
+        if cu_m is not None:
+            D.copy_(_ref_varlen_m(A, B_nk.mT, cu_m[1:], a_idx))
+        else:
+            # Mimic QuACK varlen_k: skip empty experts (leave pre-zeroed empty slices untouched).
+            offs_list = cu_k[1:].tolist()
+            src_rows = A.T.index_select(0, a_idx.long()) if a_idx is not None else A.T
+            b_kn = B_nk.mT
+            start = 0
+            for e, end in enumerate(offs_list):
+                if end > start:
+                    torch.mm(src_rows[start:end].T, b_kn[start:end], out=D[e])
+                start = end
+
+    cfg = gptoss_sonic_moe._QuackTileConfig("256x160_coop", 256, 160, 2, 1, False)
+    direct_fns = (_fake_raw_gemm, _fake_run_plan)
+    runner = gptoss_sonic_moe._make_direct_quack_runner(cfg, direct_fns=direct_fns)
+
+    # 3-call parity probe (2 same-shape distinct buffers + 1 different dynamic shape) must pass AND reuse plans!
+    mode = verify_quack_distinct_buffer_parity(
+        runner, device=torch.device("cpu"), dtype=torch.float32, varlen_k_lpt=True
+    )
+    assert mode == "quack_full"
+    # 5 symbolic layouts across probe (varlen_m A_idx b_n, varlen_m A_idx b_k, varlen_m no-A_idx, varlen_k n-maj,
+    # varlen_k m-maj) -> each compiles ONCE (5 raw_calls) and replays TWICE (10 replay_calls, incl. dynamic shape!).
+    assert len(raw_calls) == 5
+    assert len(replay_calls) == 10
+    assert any(shape_a[0] == 36 or shape_a[1] == 36 for _, shape_a, _, _ in replay_calls)
+
+
+def test_varlen_k_sparse_empty_expert_zeroing(monkeypatch):
+    zeros_calls: list[tuple] = []
+    orig_zeros = torch.zeros
+
+    def _spy_zeros(*args, **kwargs):
+        zeros_calls.append(args)
+        return orig_zeros(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "zeros", _spy_zeros)
+
+    # Sparse empty experts: allocates torch.empty (0 torch.zeros calls) and zeroes ONLY experts 1 and 3.
+    out = gptoss_sonic_moe._alloc_varlen_k_output(
+        (4, 16, 32),
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        empty_experts=(1, 3),
+        has_empty_expert=True,
+    )
+    assert len(zeros_calls) == 0
+    assert torch.count_nonzero(out[1]).item() == 0
+    assert torch.count_nonzero(out[3]).item() == 0
+
+    # No empty experts: 0 torch.zeros calls.
+    gptoss_sonic_moe._alloc_varlen_k_output(
+        (4, 16, 32),
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        empty_experts=(),
+        has_empty_expert=False,
+    )
+    assert len(zeros_calls) == 0
+
+    # Unknown counts (ep_size == 1): safe full-tensor torch.zeros fallback.
+    out_unknown = gptoss_sonic_moe._alloc_varlen_k_output(
+        (4, 16, 32),
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        empty_experts=None,
+        has_empty_expert=True,
+    )
+    assert len(zeros_calls) == 1
+    assert torch.count_nonzero(out_unknown).item() == 0
+
+
+def test_adamw_bf16_hoisted_step_and_packed_tables_with_deferred_divisor():
+    if AdamWBF16 is None:
+        pytest.skip("AdamWBF16 requires triton")
+
+    torch.manual_seed(7)
+    p1 = nn.Parameter(torch.randn(64, dtype=torch.bfloat16))
+    p2 = nn.Parameter(torch.randn(64, dtype=torch.bfloat16))
+    p1.grad = torch.randn_like(p1)
+    p2.grad = torch.randn_like(p2)
+    p1_ref = nn.Parameter(p1.detach().clone())
+    p2_ref = nn.Parameter(p2.detach().clone())
+    p1_ref.grad = (p1.grad.float() * 0.5 * 0.25).to(torch.bfloat16)
+    p2_ref.grad = (p2.grad.float() * 0.25).to(torch.bfloat16)
+
+    opt = AdamWBF16(
+        [{"params": [p1, p2], "param_names": ["a", "b"], "weight_decay": 0.01}],
+        lr=1e-3,
+        use_triton=False,
+    )
+    opt_ref = AdamWBF16(
+        [{"params": [p1_ref, p2_ref], "param_names": ["a", "b"], "weight_decay": 0.01}],
+        lr=1e-3,
+        use_triton=False,
+    )
+    opt.defer_grad_divisor([p1], 2.0)
+    opt.defer_grad_scale(torch.tensor(0.25, dtype=torch.float32))
+    opt.step()
+    opt_ref.step()
+    torch.testing.assert_close(p1.float(), p1_ref.float(), rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(p2.float(), p2_ref.float(), rtol=1e-2, atol=1e-2)
+
+    # Verify _launch_tables shared-hparams fast-path matches heterogeneous-hparams path identically.
+    group = opt.param_groups[0]
+    u1 = _fused_update(p1, "a", opt.state[p1], group)
+    u2_same = _fused_update(p2, "b", opt.state[p2], group)
+    u2_shared = u2_same._replace(hparams=u1.hparams)
+    idx_a, hp_a, np_a = _launch_tables([u1, u2_shared])
+    idx_b, hp_b, np_b = _launch_tables([u1, u2_same])
+    assert np_a == np_b
+    assert torch.equal(idx_a, idx_b)
+    assert torch.equal(hp_a, hp_b)
+
+
+def test_quack_varlen_k_zeros_empty_and_add_to_output_probes():
+    def _make_fake(zero_empty_on_write: bool, zero_empty_on_add: bool):
+        def _fake(A, B, *, out, cu_seqlens_k=None, A_idx=None, add_to_output=False, **_kwargs):
+            offs_list = cu_seqlens_k[1:].tolist()
+            src_rows = A.T.index_select(0, A_idx.long()) if A_idx is not None else A.T
+            start = 0
+            for e, end in enumerate(offs_list):
+                if end > start:
+                    prod = torch.mm(src_rows[start:end].T, B[start:end])
+                    if add_to_output:
+                        out[e].add_(prod)
+                    else:
+                        out[e].copy_(prod)
+                elif (add_to_output and zero_empty_on_add) or (not add_to_output and zero_empty_on_write):
+                    out[e].zero_()
+                start = end
+
+        return _fake
+
+    # Case 1: natively zeroes empty experts on overwrite AND preserves empty experts on add_to_output=True.
+    z1, a1 = gptoss_sonic_moe._probe_quack_varlen_k_features(
+        _make_fake(zero_empty_on_write=True, zero_empty_on_add=False),
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        dw2_nmajor=False,
+        varlen_k_lpt=False,
+    )
+    assert z1 is True and a1 is True
+
+    # Case 2: does NOT zero empty experts on overwrite, and clobbers empty experts on add_to_output=True -> rejected!
+    z2, a2 = gptoss_sonic_moe._probe_quack_varlen_k_features(
+        _make_fake(zero_empty_on_write=False, zero_empty_on_add=True),
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        dw2_nmajor=False,
+        varlen_k_lpt=False,
+    )
+    assert z2 is False and a2 is False
+
+    # When zeros_empty_varlen_k=True, _alloc_varlen_k_output skips even sparse per-expert zeroing.
+    out_fast = gptoss_sonic_moe._alloc_varlen_k_output(
+        (3, 8, 8),
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        empty_experts=(1,),
+        has_empty_expert=True,
+        zeros_empty_varlen_k=True,
+    )
+    assert out_fast.shape == (3, 8, 8)
+
+
+def test_moe_scratch_arena_256_row_bucketing():
+    assert gptoss_sonic_moe._bucket_rows(0) == 0
+    assert gptoss_sonic_moe._bucket_rows(1) == 256
+    assert gptoss_sonic_moe._bucket_rows(256) == 256
+    assert gptoss_sonic_moe._bucket_rows(257) == 512
+    arena = gptoss_sonic_moe._MoEScratchArena()
+    buf = arena.get("da_tilde", 300, 16, device=torch.device("cpu"), dtype=torch.float32)
+    assert buf.shape == (300, 16)
+    empty_buf = arena.get("da_tilde", 0, 16, device=torch.device("cpu"), dtype=torch.float32)
+    assert empty_buf.shape == (0, 16)
+
+
+def test_two_wave_backward_gating_and_exact_parity(monkeypatch):
+    class _FakeBackend:
+        def __init__(self, num_experts: int) -> None:
+            self.num_experts = num_experts
+            self.combine_async_calls = 0
+            self.dispatch_async_calls = 0
+
+        def dispatch_forward(self, x, topk_idx, topk_weights, *, keep_wire_width=False):
+            del keep_wire_width
+            counts = tuple(int((topk_idx == e).sum().item()) for e in range(self.num_experts))
+            return x.clone(), topk_idx.clone(), topk_weights.clone(), ("h", x.shape[0]), counts
+
+        def combine_forward(self, x, topk_weights, handle):
+            del topk_weights, handle
+            return x.clone()
+
+        def combine_backward(self, grad_combined_x, handle, *, keep_wire_width=False):
+            del handle, keep_wire_width
+            return grad_combined_x.clone()
+
+        def combine_backward_async(self, grad_combined_x, handle, *, keep_wire_width=False):
+            self.combine_async_calls += 1
+            return self.combine_backward(grad_combined_x, handle, keep_wire_width=keep_wire_width), None
+
+        def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+            del handle
+            self.dispatch_async_calls += 1
+            return (
+                grad_recv_x.clone(),
+                (None if grad_recv_topk_weights is None else grad_recv_topk_weights.clone()),
+                None,
+            )
+
+    class _FakeDispatcher:
+        def __init__(self, num_experts: int) -> None:
+            self.backend = _FakeBackend(num_experts)
+            self.needs_wire_pad = False
+            self.dispatch_group = None
+
+        def _ensure_buffer(self, _n, _k) -> None:
+            return None
+
+    class _FakeOwner:
+        def __init__(self, num_experts: int, hidden: int, ep_size: int) -> None:
+            self.dispatcher = _FakeDispatcher(num_experts)
+            self.experts_per_rank = num_experts
+            self.hidden_dim = hidden
+            self.ep_size = ep_size
+            self._gptoss_alpha = 1.702
+            self._gptoss_limit = 7.0
+
+        def _perf(self, _name: str):
+            class _NoopCtx:
+                def __enter__(self):
+                    return None
+
+                def __exit__(self, *args):
+                    return False
+
+            return _NoopCtx()
+
+        def _require_recv_counts(self, counts):
+            return counts
+
+    # Verify gating thresholds (EP2 4k -> False, EP2 8k -> True, EP8 1k -> True).
+    monkeypatch.setenv("HALO_GPTOSS_TWO_WAVE_BWD", "1")
+    d_ep2 = _FakeDispatcher(16)
+    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 4096, 4, 16, 2, torch.device("cpu")) is False
+    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 8192, 4, 16, 2, torch.device("cpu")) is True
+    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 1024, 4, 4, 8, torch.device("cpu")) is True
+    monkeypatch.setenv("HALO_GPTOSS_TWO_WAVE_BWD", "0")
+    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 8192, 4, 16, 2, torch.device("cpu")) is False
+
+    # Verify exact forward + backward numerical parity between 1-wave and 2-wave (with empty expert in Wave 1!).
+    torch.manual_seed(13)
+    num_tokens, top_k, num_experts, hidden, inter = 16, 2, 4, 16, 12
+    x0 = torch.randn(num_tokens, hidden, dtype=torch.float32)
+    # Wave 0 uses experts {0, 1, 2, 3}; Wave 1 uses ONLY {0, 2} (experts 1 and 3 empty in Wave 1!).
+    experts_w0 = torch.tensor([[0, 1], [2, 3], [0, 2], [1, 3], [0, 1], [2, 3], [1, 2], [0, 3]], dtype=torch.long)
+    experts_w1 = torch.tensor([[0, 2]] * 8, dtype=torch.long)
+    experts = torch.cat((experts_w0, experts_w1), dim=0)
+    w_raw = torch.softmax(torch.randn(num_tokens, top_k, dtype=torch.float32), dim=-1)
+    w1_base = torch.randn(num_experts, hidden, 2 * inter) * 0.2
+    w2_base = torch.randn(num_experts, inter, hidden) * 0.2
+    b1_base = torch.randn(num_experts, 2 * inter) * 0.1
+    b2_base = torch.randn(num_experts, hidden) * 0.1
+    grad_out = torch.randn(num_tokens, hidden)
+
+    def _run_mode(env_val: str):
+        monkeypatch.setenv("HALO_GPTOSS_TWO_WAVE_BWD", env_val)
+        owner = _FakeOwner(num_experts, hidden, ep_size=2)
+        x = x0.clone().requires_grad_(True)
+        sw = w_raw.clone().requires_grad_(True)
+        w1 = w1_base.clone().requires_grad_(True)
+        w2 = w2_base.clone().requires_grad_(True)
+        b1 = b1_base.clone().requires_grad_(True)
+        b2 = b2_base.clone().requires_grad_(True)
+        out = gptoss_sonic_moe.EPGptOssSonicDispatchComputeCombine.apply(
+            x, experts, sw, w1, w2, b1, b2, owner, torch.float32, "grouped_mm"
+        )
+        out.backward(grad_out)
+        return out.detach(), (x.grad, sw.grad, w1.grad, w2.grad, b1.grad, b2.grad), owner.dispatcher.backend
+
+    out_1w, grads_1w, be_1w = _run_mode("0")
+    out_2w, grads_2w, be_2w = _run_mode("force")
+    assert be_1w.combine_async_calls == 0 and be_1w.dispatch_async_calls == 1
+    assert be_2w.combine_async_calls == 1 and be_2w.dispatch_async_calls == 2
+    torch.testing.assert_close(out_2w, out_1w, rtol=1e-5, atol=1e-5)
+    for g2, g1 in zip(grads_2w, grads_1w, strict=True):
+        torch.testing.assert_close(g2, g1, rtol=1e-5, atol=1e-5)
+
+
+def test_fsdp2_ep_8_layer_units_slab_pinning_and_deepep_ep2_sms(monkeypatch):
+    assert EP_LAYERS_PER_UNIT == 8
+    assert EP_UNIT_MAX_BYTES == 512 * 1024 * 1024
+
+    # 24 layers of 53 MiB each fit in 3 units of 8 under 512 MiB byte cap!
+    layers = [nn.Linear(64, 64, bias=False) for _ in range(24)]
+    splits = [[] for _ in layers]
+    left_out = [IdentityParamSet() for _ in layers]
+    units = _layer_units(layers, splits, left_out, EP_LAYERS_PER_UNIT, max_unit_bytes=64 * 64 * 4 * 8)
+    assert units == [list(range(0, 8)), list(range(8, 16)), list(range(16, 24))]
+
+    # _pin_zero2_ep_unsharded_storage pins both native keep_unsharded_storage and PyTorch 2.11 free_unsharded_param,
+    # skipping fsdp_post_all_gather params and respecting HALO_FSDP2_PIN_EP_UNSHARDED_SLAB=0.
+    freed = []
+
+    class _NativeParam:
+        def __init__(self):
+            self._sharded_local_tensor = torch.zeros(4)
+            self.keep_unsharded_storage = False
+
+    class _LegacyParam:
+        def __init__(self):
+            self._sharded_local_tensor = torch.zeros(4)
+
+        def free_unsharded_param(self):
+            freed.append(1)
+
+    class _PostAGTensor:
+        def fsdp_post_all_gather(self):
+            pass
+
+    class _QuantParam:
+        def __init__(self):
+            self._sharded_local_tensor = _PostAGTensor()
+            self.keep_unsharded_storage = False
+
+    p_native, p_legacy, p_quant = _NativeParam(), _LegacyParam(), _QuantParam()
+    fake_group = SimpleNamespace(fsdp_params=[p_native, p_legacy, p_quant])
+
+    class _FakeFSDP(nn.Module, FSDPModule):
+        def _get_fsdp_state(self):
+            return SimpleNamespace(_fsdp_param_group=fake_group)
+
+    fake_mod = object.__new__(_FakeFSDP)
+    monkeypatch.setenv("HALO_FSDP2_PIN_EP_UNSHARDED_SLAB", "0")
+    assert _pin_zero2_ep_unsharded_storage([fake_mod]) == 0
+    monkeypatch.setenv("HALO_FSDP2_PIN_EP_UNSHARDED_SLAB", "1")
+    assert _pin_zero2_ep_unsharded_storage([fake_mod]) == 2
+    assert p_native.keep_unsharded_storage is True
+    assert p_quant.keep_unsharded_storage is False
+    p_legacy.free_unsharded_param()
+    assert freed == []
+
+    # _ElasticBackend._resolve_num_sms caps intranode EP2 at 12, keeps EP8 & cross-domain uncapped.
+    class _StubBuf:
+        def __init__(self):
+            self.dispatch_calls = []
+
+        def get_theoretical_num_sms(self, _e, _k):
+            return 22
+
+        def capture(self):
+            return "prev_evt"
+
+        def dispatch(self, x, **kwargs):
+            self.dispatch_calls.append(kwargs)
+            return x, None, None, None, "done_evt"
+
+    def _make_be(ep_size: int, spans_domains: bool):
+        disp = SimpleNamespace(hidden_dim=2880, num_experts=32, ep_size=ep_size, spans_domains=spans_domains)
+        be = _ElasticBackend(disp)
+        be._arena = SimpleNamespace(buffer=_StubBuf())
+        be._resolved_num_sms = be._resolve_num_sms(4)
+        return be
+
+    be_ep2_intra = _make_be(ep_size=2, spans_domains=False)
+    be_ep2_inter = _make_be(ep_size=2, spans_domains=True)
+    be_ep8_intra = _make_be(ep_size=8, spans_domains=False)
+    assert be_ep2_intra._resolved_num_sms == 12
+    assert be_ep2_inter._resolved_num_sms == 22
+    assert be_ep8_intra._resolved_num_sms == 22
+
+    # combine_backward_async passes async flags and falls back to sync under HALO_EP_ASYNC_BACKWARD=0.
+    monkeypatch.setenv("HALO_EP_ASYNC_BACKWARD", "1")
+    g_out, evt = be_ep2_intra.combine_backward_async(torch.zeros(4, 2880), "handle")
+    assert g_out.shape == (4, 2880) and evt == "done_evt"
+    assert be_ep2_intra.buffer.dispatch_calls[-1]["async_with_compute_stream"] is True
+    assert be_ep2_intra.buffer.dispatch_calls[-1]["allocate_on_comm_stream"] is True
+    monkeypatch.setenv("HALO_EP_ASYNC_BACKWARD", "0")
+    _, evt_sync = be_ep2_intra.combine_backward_async(torch.zeros(4, 2880), "handle")
+    assert evt_sync is None
+
+
+def test_adamw_bf16_blocks_32_and_static_chunk_layout_cache():
+    if AdamWBF16 is None:
+        pytest.skip("AdamWBF16 requires triton")
+    assert _BLOCKS_PER_PROGRAM == 32
+
+    p1 = nn.Parameter(torch.randn(128, dtype=torch.bfloat16))
+    p2 = nn.Parameter(torch.randn(64, dtype=torch.bfloat16))
+    ea1, easq1 = torch.zeros_like(p1), torch.zeros_like(p1)
+    ea2, easq2 = torch.zeros_like(p2), torch.zeros_like(p2)
+    p1.grad = torch.randn_like(p1)
+    p2.grad = torch.randn_like(p2)
+    group = {"lr": 1e-3, "betas": (0.9, 0.999), "eps": 1e-8, "weight_decay": 0.01}
+    st1 = {"step": 1, "exp_avg": ea1, "exp_avg_sq": easq1}
+    st2 = {"step": 1, "exp_avg": ea2, "exp_avg_sq": easq2}
+    u_step1 = [_fused_update(p1, "p1", st1, group), _fused_update(p2, "p2", st2, group)]
+    idx1, hp1, np1 = _launch_tables(u_step1)
+    layout = _StaticChunkLayout(u_step1, idx1.clone(), hp1.clone(), np1)
+
+    # Step 2: allocate fresh grads at DIFFERENT addresses & bump step -> layout refreshes in place matching fresh tables!
+    st1["step"] = 2
+    st2["step"] = 2
+    p1.grad = torch.randn_like(p1)
+    p2.grad = torch.randn_like(p2)
+    u_step2 = [_fused_update(p1, "p1", st1, group), _fused_update(p2, "p2", st2, group)]
+    ref_idx2, ref_hp2, ref_np2 = _launch_tables(u_step2)
+    got = layout.try_refresh(u_step2)
+    assert got is not None
+    got_idx2, got_hp2, got_np2 = got
+    assert got_np2 == ref_np2
+    assert torch.equal(got_idx2, ref_idx2)
+    assert torch.equal(got_hp2, ref_hp2)
+
+    # Moved parameter pointer cleanly invalidates cached layout.
+    p3 = nn.Parameter(torch.randn(64, dtype=torch.bfloat16))
+    p3.grad = torch.randn_like(p3)
+    st3 = {"step": 2, "exp_avg": ea2, "exp_avg_sq": easq2}
+    assert layout.try_refresh([u_step2[0], _fused_update(p3, "p2", st3, group)]) is None
+
+
+def test_static_block_graph_runner_guards_and_gpt_oss_patching(monkeypatch):
+    # Leaf-module hook / DTensor checks.
+    lin = nn.Linear(8, 8)
+    assert cuda_graph_blocks._leaf_modules_graph_eligible([lin], allow_cpu=True) is True
+    handle = lin.register_forward_hook(lambda _m, _i, o: o)
+    assert cuda_graph_blocks._leaf_modules_graph_eligible([lin], allow_cpu=True) is False
+    handle.remove()
+
+    # Layer parameter pointer guard detects parameter replacement.
+    guards = cuda_graph_blocks._layer_param_guards([lin])
+    assert cuda_graph_blocks._validate_layer_param_guards([lin], guards) is True
+    lin.weight = nn.Parameter(lin.weight.detach().clone())
+    assert cuda_graph_blocks._validate_layer_param_guards([lin], guards) is False
+
+    # Warmup skip + grad-accum guard (skips microstep 2 of step 1 when p.grad is non-None).
+    layer = nn.Linear(8, 8)
+    runner = cuda_graph_blocks.StaticBlockGraphRunner(allow_cpu_for_test=True, warmup_steps=1)
+
+    def _builder(m):
+        return (lambda x, c, s: (x, x, x), (m,), lambda r, a: (r, a), (m,))
+
+    with runner.step_scope(
+        [layer], batch_size=1, seq_len=4, device=torch.device("cpu"), all_tier_0=True, build_layer_fns=_builder
+    ) as r1:
+        assert r1 is None  # step 1 warmup
+    layer.weight.grad = torch.zeros_like(layer.weight)
+    with runner.step_scope(
+        [layer], batch_size=1, seq_len=4, device=torch.device("cpu"), all_tier_0=True, build_layer_fns=_builder
+    ) as r_ga:
+        assert r_ga is None  # skipped while step-1 grad is still accumulated!
+    layer.weight.grad = None
+    with runner.step_scope(
+        [layer], batch_size=1, seq_len=4, device=torch.device("cpu"), all_tier_0=True, build_layer_fns=_builder
+    ) as r2:
+        assert r2 is runner and runner.is_observing is True
+    assert runner.is_observing is False
+
+    # apply_gpt_oss_patches installs model + decoder layer + attention patches idempotently.
+    monkeypatch.setattr(
+        modeling_gpt_oss.GptOssForCausalLM, "forward", gpt_oss_family.UPSTREAM_GPT_OSS_CAUSAL_LM_FORWARD
+    )
+    monkeypatch.setattr(modeling_gpt_oss.GptOssModel, "forward", gpt_oss_family.UPSTREAM_GPT_OSS_MODEL_FORWARD)
+    monkeypatch.setattr(
+        modeling_gpt_oss.GptOssDecoderLayer, "forward", gpt_oss_family.UPSTREAM_GPT_OSS_DECODER_LAYER_FORWARD
+    )
+    monkeypatch.setattr(modeling_gpt_oss.GptOssAttention, "forward", UPSTREAM_GPT_OSS_ATTENTION_FORWARD)
+    apply_gpt_oss_patches()
+    assert modeling_gpt_oss.GptOssModel.forward is gpt_oss_family._gpt_oss_model_forward
+    assert getattr(modeling_gpt_oss.GptOssDecoderLayer.forward, "__wrapped__", None) is (
+        gpt_oss_family._gpt_oss_decoder_layer_forward
+    )
+    apply_gpt_oss_patches()  # idempotent
+
+
+def test_tapesac_pcie_tier_offload_ram_cap_pareto_and_exact_roundtrip(tmp_path):
+    # 1. /proc/meminfo 25% per-rank cap and 32 GiB hard ceiling.
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:       1048576000 kB\nMemAvailable:   524288000 kB\n", encoding="utf-8")
+    # 500 GiB available -> 25% = 125 GiB / 8 ranks = 15.625 GiB (under 32 GiB cap).
+    avail_8 = gc_plan.available_host_offload_bytes(8, meminfo_path=str(meminfo))
+    assert avail_8 == int(500 * 2**30 * 0.25) // 8
+    # 1 rank -> 125 GiB capped at 32 GiB.
+    assert gc_plan.available_host_offload_bytes(1, meminfo_path=str(meminfo)) == 32 * 2**30
+    assert gc_plan.available_host_offload_bytes(1, meminfo_path=str(tmp_path / "missing")) == 0
+
+    # 2. PCIe Gen5 Pareto gate: accepts 45 MB/ms (dma=5.5ms <= 0.85*20ms), rejects slow 5 MB/ms (dma=50ms > 17ms).
+    gib = 2**30
+    step = gc_plan.StepMemory(
+        peak=40 * gib,
+        head_phase_peak=40 * gib,
+        backward_peak=40 * gib,
+        layer_recompute_bytes=250 * 2**20,
+        layer_input_bytes=10 * 2**20,
+        reserved_peak=42 * gib,
+        non_torch_bytes=2 * gib,
+    )
+    rem_fast, off_fast, _ = gc_plan.resolve_offload_count(
+        step,
+        num_layers=24,
+        checkpointed_count=16,
+        gpu_budget_bytes=45 * gib,
+        host_budget_bytes=16 * gib,
+        pcie_bw_bytes_per_ms=45 * 2**20,
+        layer_fwd_ms=20.0,
+    )
+    assert off_fast == 16 and rem_fast == 0
+
+    rem_slow, off_slow, _ = gc_plan.resolve_offload_count(
+        step,
+        num_layers=24,
+        checkpointed_count=16,
+        gpu_budget_bytes=45 * gib,
+        host_budget_bytes=16 * gib,
+        pcie_bw_bytes_per_ms=5 * 2**20,
+        layer_fwd_ms=20.0,
+    )
+    assert off_slow == 0 and rem_slow == 16
+
+    # 3. End-to-end saved_tensors_hooks pack/unpack exact forward+backward gradient parity on a 4-layer model.
+    class _ToyBlock(GradientCheckpointingLayer):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.w1 = nn.Linear(dim, dim * 2)
+            self.w2 = nn.Linear(dim * 2, dim)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.w2(F.silu(self.w1(x)))
+
+    class _ToyModel(nn.Module):
+        def __init__(self, dim: int = 32):
+            super().__init__()
+            self.layers = nn.ModuleList([_ToyBlock(dim) for _ in range(4)])
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            for layer in self.layers:
+                x = layer(x)
+            return x
+
+    torch.manual_seed(99)
+    m_ref = _ToyModel(32)
+    m_off = copy.deepcopy(m_ref)
+    for layer in m_off.layers:
+        layer.gradient_checkpointing = True
+        layer._gradient_checkpointing_func = functools.partial(torch.utils.checkpoint.checkpoint, use_reentrant=False)
+
+    applied_ckpt, mgr = gc_plan.apply_offload_checkpointing_policy(
+        m_off,
+        checkpointed_count=1,
+        offload_count=3,
+        host_budget_bytes=10 * 2**20,
+        min_tensor_bytes=64,
+        allow_cpu_for_test=True,
+    )
+    assert applied_ckpt == 1 and mgr is not None
+    assert len(mgr.offload_layers) == 3
+
+    x_ref = torch.randn(4, 16, 32, requires_grad=True)
+    x_off = x_ref.detach().clone().requires_grad_(True)
+    loss_ref = (m_ref(x_ref) ** 2).sum()
+    loss_ref.backward()
+    loss_off = (m_off(x_off) ** 2).sum()
+    loss_off.backward()
+
+    assert mgr._host_bytes_allocated > 0  # Actually offloaded activations (and skipped nn.Parameters)!
+    torch.testing.assert_close(loss_off, loss_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(x_off.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
+    for p_o, p_r in zip(m_off.parameters(), m_ref.parameters(), strict=True):
+        torch.testing.assert_close(p_o.grad, p_r.grad, rtol=1e-5, atol=1e-5)
+    mgr.clear_step()
+    assert mgr._layer_handles == {}
 
 
 if __name__ == "__main__":

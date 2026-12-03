@@ -274,6 +274,14 @@ class DeepEPBackend(ABC):
     def combine_backward(self, grad_combined_x, handle, *, keep_wire_width: bool = False):
         """A combine's backward, a dispatch reusing the routing layout ``handle`` carries → ``grad_x``."""
 
+    def combine_backward_async(self, grad_combined_x, handle, *, keep_wire_width: bool = False):
+        """Launch a combine backward asynchronously when supported, returning ``(grad_x, event)``.
+
+        Default synchronous fallback returns ``event=None`` so backends without overlap remain compatible.
+        """
+        grad_x = self.combine_backward(grad_combined_x, handle, keep_wire_width=keep_wire_width)
+        return grad_x, None
+
     def destroy(self, *, free_buffer: bool) -> None:
         arena, self._arena = self._arena, None
         if arena is not None:
@@ -359,7 +367,7 @@ class _ElasticBackend(DeepEPBackend):
         if DEEPEP_NUM_SMS:
             return DEEPEP_NUM_SMS
         try:
-            return self.buffer.get_theoretical_num_sms(self._d.num_experts, num_topk)
+            sms = self.buffer.get_theoretical_num_sms(self._d.num_experts, num_topk)
         except ZeroDivisionError:
             # Seen on some cross-NVLink-domain Blackwell topologies.
             logger.warning(
@@ -367,6 +375,14 @@ class _ElasticBackend(DeepEPBackend):
                 f"falling back to num_sms={DEEPEP_DEFAULT_INTERNODE_NUM_SMS} (override with HALO_DEEPEP_NUM_SMS)."
             )
             return DEEPEP_DEFAULT_INTERNODE_NUM_SMS
+        # On 2-rank intranode NVLink, 12 SMs saturate point-to-point NVLink bandwidth while freeing 10 extra
+        # compute SMs (120 vs 110 on Hopper SM90, +9.1%) during overlapped backward GEMMs.
+        if not self._d.spans_domains and self._d.ep_size == 2:
+            ep2_cap_raw = os.environ.get("HALO_DEEPEP_EP2_MAX_SMS", "12").strip()
+            ep2_cap = int(ep2_cap_raw) if ep2_cap_raw.isdigit() else 12
+            if ep2_cap > 0:
+                sms = min(sms, ep2_cap)
+        return sms
 
     def _log_built(self, capacity: int, deterministic: bool) -> None:
         d = self._d
@@ -443,6 +459,25 @@ class _ElasticBackend(DeepEPBackend):
             self._pad(grad_combined_x), handle=handle, num_sms=self._resolved_num_sms, num_qps=DEEPEP_NUM_QPS
         )
         return grad_x if keep_wire_width else self._slice(grad_x)
+
+    def combine_backward_async(self, grad_combined_x, handle, *, keep_wire_width: bool = False):
+        """Launch DeepEP V2 handle-reuse ``dispatch`` on its communication stream for 2-wave backward overlap."""
+        if (
+            os.environ.get("HALO_EP_ASYNC_BACKWARD", "1").strip().lower() in ("0", "false", "no", "off")
+            or torch.are_deterministic_algorithms_enabled()
+        ):
+            return self.combine_backward(grad_combined_x, handle, keep_wire_width=keep_wire_width), None
+        prev_evt = self.buffer.capture()
+        grad_x, _, _, _, evt = self.buffer.dispatch(
+            self._pad(grad_combined_x),
+            handle=handle,
+            num_sms=self._resolved_num_sms,
+            num_qps=DEEPEP_NUM_QPS,
+            previous_event=prev_evt,
+            async_with_compute_stream=True,
+            allocate_on_comm_stream=True,
+        )
+        return (grad_x if keep_wire_width else self._slice(grad_x)), evt
 
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
         """Zero-pad the feature dim to the wire width in one fused pass; skip when already padded."""

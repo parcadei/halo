@@ -56,11 +56,24 @@ def _histogram_kernel(
 
 @triton.jit(do_not_specialize=["n_blocks", "n_valid"])
 def _scan_kernel(
-    hist_ptr, offs_ptr, shift_ptr, ok_ptr, n_blocks, n_local, n_valid, E_PAD: tl.constexpr, CHUNK: tl.constexpr
+    hist_ptr,
+    offs_ptr,
+    shift_ptr,
+    ok_ptr,
+    cu_offs_ptr,
+    lpt_ptr,
+    n_blocks,
+    n_local,
+    n_valid,
+    E_PAD: tl.constexpr,
+    CHUNK: tl.constexpr,
+    WRITE_SONIC_META: tl.constexpr = False,
 ):
     # offs[e] = the end of expert e's group, its slots and every lower expert's summed over the blocks.
     # shift[b, e] = where block b's first expert-e slot lands, minus that slot's position in the block's sorted order.
     # ok = the local slots number n_valid, the host count that sized the outputs.
+    # When WRITE_SONIC_META is True, also emits 256B-aligned cu_offs [E + 1] (zero-prefixed) and exact LPT expert
+    # order lpt_ptr [E] (descending by count, stable ascending tie-break) in the same single-CTA pass.
     e = tl.arange(0, E_PAD)
     totals = tl.zeros((E_PAD,), dtype=tl.int32)
     for b0 in range(0, n_blocks, CHUNK):
@@ -68,7 +81,21 @@ def _scan_kernel(
         h = tl.load(hist_ptr + b[:, None] * E_PAD + e[None, :], mask=(b < n_blocks)[:, None], other=0)
         totals += tl.sum(h, axis=0)
     end = tl.cumsum(totals, axis=0)
-    tl.store(offs_ptr + e, end, mask=e < n_local)
+    in_local = e < n_local
+    tl.store(offs_ptr + e, end, mask=in_local)
+    if WRITE_SONIC_META:
+        tl.store(cu_offs_ptr + e, tl.zeros((E_PAD,), dtype=tl.int32), mask=e == 0)
+        tl.store(cu_offs_ptr + 1 + e, end, mask=in_local)
+        if E_PAD > 1:
+            # Pack ((-totals[e]) << 16) | e in signed int64 so larger counts sort first and equal counts break ties
+            # by ascending expert id (identical to torch.argsort(totals, descending=True, stable=True)); padded lanes
+            # >= n_local get sentinel (1 << 60) | e so they always sort last.
+            sentinel = tl.full((E_PAD,), 1 << 60, dtype=tl.int64) | e.to(tl.int64)
+            lpt_key = tl.where(in_local, (-(totals.to(tl.int64)) << 16) | e.to(tl.int64), sentinel)
+            lpt_sorted = tl.sort(lpt_key)
+            tl.store(lpt_ptr + e, (lpt_sorted & 0xFFFF).to(tl.int32), mask=in_local)
+        else:
+            tl.store(lpt_ptr + e, e.to(tl.int32), mask=in_local)
     running = end - totals
     for b0 in range(0, n_blocks, CHUNK):
         b = b0 + tl.arange(0, CHUNK)
@@ -114,22 +141,31 @@ def _place_kernel(
     s_dest = tl.where(s_local, shift + lane, n_valid)
     s_row = pid * ROWS + s_lane // K_PAD
     s_slot = s_row * TOP_K + s_lane % K_PAD
-    tl.store(sorted_token_ptr + s_dest, s_row, mask=s_local)
+    tl.store(sorted_token_ptr + s_dest, s_row.to(sorted_token_ptr.dtype.element_ty), mask=s_local)
     tl.store(sorted_weight_ptr + s_dest, tl.load(weights_ptr + s_slot, mask=s_local), mask=s_local)
     tl.store(sorted_expert_ptr + s_dest, s_key, mask=s_local)
     # Back in slot order by a sort on the lane (every lane distinct), then each row's sorted positions ascending, its
     # non-local slots last as the sentinel n_valid.
     dest = tl.sort((s_lane << 32) | s_dest) - (lane.to(tl.int64) << 32)
-    tl.store(dest_ptr + slot, dest.to(tl.int32), mask=exists)
+    tl.store(dest_ptr + slot, dest.to(dest_ptr.dtype.element_ty), mask=exists)
     row_dest = tl.sort(tl.reshape(dest, ROWS, K_PAD), dim=1)
     tl.store(inv_map_ptr + tl.reshape(slot, ROWS, K_PAD), row_dest, mask=tl.reshape(exists, ROWS, K_PAD))
 
 
 def _counting_sort_raw(
-    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    experts: torch.Tensor,
+    weights: torch.Tensor,
+    num_local_experts: int,
+    counts: tuple[int, ...] | None,
+    *,
+    token_idx_dtype: torch.dtype = torch.long,
+    dest_dtype: torch.dtype = torch.int32,
+    write_sonic_meta: bool = False,
+):
     """Run the 3-launch Triton counting sort without an autograd wrapper, returning ``dest`` alongside the sorted
-    arrays so custom autograd nodes can scatter ``grad_sorted_weights`` back without nested ``autograd.grad``."""
+    arrays so custom autograd nodes can scatter ``grad_sorted_weights`` back without nested ``autograd.grad``.
+    When ``write_sonic_meta=True``, also emits 256B-aligned ``cu_offs`` and LPT ``lpt_perm`` directly from
+    ``_scan_kernel`` at zero extra kernel launches."""
     n_rows, top_k = experts.shape
     device = experts.device
     k_pad = triton.next_power_of_2(top_k)
@@ -142,15 +178,28 @@ def _counting_sort_raw(
     shift = torch.empty_like(hist)
     offs = torch.empty(num_local_experts, dtype=torch.int32, device=device)
     ok = torch.empty(1, dtype=torch.int32, device=device)
-    dest = torch.empty(n_rows * top_k, dtype=torch.int32, device=device)
-    sorted_token_idx = torch.empty(n_valid, dtype=torch.long, device=device)
+    cu_offs = torch.empty(num_local_experts + 1, dtype=torch.int32, device=device) if write_sonic_meta else offs
+    lpt_perm = torch.empty(num_local_experts, dtype=torch.int32, device=device) if write_sonic_meta else offs
+    dest = torch.empty(n_rows * top_k, dtype=dest_dtype, device=device)
+    sorted_token_idx = torch.empty(n_valid, dtype=token_idx_dtype, device=device)
     sorted_weights = torch.empty(n_valid, dtype=weights.dtype, device=device)
     sorted_expert_ids = torch.empty(n_valid, dtype=experts.dtype, device=device)
     inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
     block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
     _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block)
     _scan_kernel[(1,)](
-        hist, offs, shift, ok, n_blocks, num_local_experts, n_valid, E_PAD=e_pad, CHUNK=max(1, _SCAN_TILE // e_pad)
+        hist,
+        offs,
+        shift,
+        ok,
+        cu_offs,
+        lpt_perm,
+        n_blocks,
+        num_local_experts,
+        n_valid,
+        E_PAD=e_pad,
+        CHUNK=max(1, _SCAN_TILE // e_pad),
+        WRITE_SONIC_META=write_sonic_meta,
     )
     # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.
     torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
@@ -169,6 +218,8 @@ def _counting_sort_raw(
         LANE_BITS=_LANE_BITS,
         **block,
     )
+    if write_sonic_meta:
+        return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, cu_offs, lpt_perm, inv_map, dest
     return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest
 
 
@@ -260,6 +311,44 @@ def sort_routing_by_expert_with_dest(
     if experts.is_cuda:
         return _counting_sort_raw(experts, weights, num_local_experts, counts)
     return _argsort_routing_with_dest(experts, weights, num_local_experts, counts)
+
+
+def sort_routing_by_expert_sonic(
+    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+) -> tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+]:
+    """SonicMoE / QuACK fused routing sort emitting ``(sorted_token_idx_i32, sorted_weights, sorted_expert_ids,
+    offs_i32, cu_offs_i32, lpt_perm_i32, inv_map, dest_i64)`` in the exact same 3 Triton launches on CUDA — zero
+    ``F.pad``, zero ``argsort``, zero ``sorted_token_idx.to(int32)``, and zero ``dest.long()``."""
+    if counts is not None and len(counts) != num_local_experts:
+        raise ValueError(f"{len(counts)} receive counts for {num_local_experts} local experts")
+    if experts.is_cuda:
+        return _counting_sort_raw(
+            experts,
+            weights,
+            num_local_experts,
+            counts,
+            token_idx_dtype=torch.int32,
+            dest_dtype=torch.long,
+            write_sonic_meta=True,
+        )
+    sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest = _argsort_routing_with_dest(
+        experts, weights, num_local_experts, counts
+    )
+    cu_offs = F.pad(offs, (1, 0)).to(torch.int32)
+    cnt = cu_offs[1:] - cu_offs[:-1]
+    lpt_perm = torch.argsort(cnt, descending=True, stable=True).to(torch.int32)
+    return (
+        sorted_token_idx.to(torch.int32),
+        sorted_weights,
+        sorted_expert_ids,
+        offs,
+        cu_offs,
+        lpt_perm,
+        inv_map,
+        dest.to(torch.long),
+    )
 
 
 def sort_routing_by_expert(
