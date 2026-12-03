@@ -25,8 +25,10 @@ from halo.optimizers.adamw_bf16 import (
     _ADAM_MAX_REGISTERS,
     _ADAM_NUM_WARPS,
     _BLOCKS_PER_PROGRAM,
+    _MAX_PINNED_POOL_SLOTS,
     _MAX_TENSORS_PER_LAUNCH,
     _MULTI_TENSOR_LAUNCH_CAPABILITIES,
+    _PINNED_TABLE_POOLS,
     _ROLE_ROWS,
     _ROW_FIRST_PROGRAM,
     _ROW_NUMEL,
@@ -42,6 +44,7 @@ from halo.optimizers.adamw_bf16 import (
     _launch_fused,
     _launch_fused_fp32,
     _launch_tables,
+    _pack_and_upload_tables,
     _specialization,
     _supports_fused_fp32,
     _tensors_per_launch,
@@ -776,6 +779,162 @@ def _assert_zero_ptxas_spills(ptx: str, *, sm: int) -> None:
 
 def test_fused_fp32_kernel_matches_reference_interpreted():
     assert probe_findings(_FP32_PROBE, _FP32_MARKER) == []
+
+
+def test_pack_and_upload_tables_reuses_pinned_slots_and_preserves_alignment(monkeypatch):
+    """Packed CUDA table uploads reuse completed pinned slots without extra allocations, preserve 16-byte alignment
+    for both ``index`` and ``hparams`` across odd and even tensor counts, and fall back when the pool is saturated."""
+    fake_device = types.SimpleNamespace(type="cuda", index=0)
+    real_empty = torch.empty
+    pinned_allocs = 0
+    events: list = []
+
+    class _FakeEvent:
+        def __init__(self):
+            self.done = False
+            self.records = 0
+            events.append(self)
+
+        def query(self) -> bool:
+            return self.done
+
+        def record(self, _stream) -> None:
+            self.done = False
+            self.records += 1
+
+    class _NullCtx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def _fake_empty(*size, dtype=None, device=None, pin_memory=False, **kwargs):
+        nonlocal pinned_allocs
+        if pin_memory:
+            pinned_allocs += 1
+        actual_device = "cpu" if device is fake_device else device
+        return real_empty(*size, dtype=dtype, device=actual_device, **kwargs)
+
+    fallback_pins = 0
+
+    def _fake_pin_memory(self):
+        nonlocal fallback_pins
+        fallback_pins += 1
+        return self
+
+    real_to = torch.Tensor.to
+
+    def _fake_to(self, *args, **kwargs):
+        if args and args[0] is fake_device:
+            return self
+        return real_to(self, *args, **kwargs)
+
+    monkeypatch.setitem(_PINNED_TABLE_POOLS, 0, [])
+    monkeypatch.setattr(torch, "empty", _fake_empty)
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _dev: object())
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev: _NullCtx())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.Tensor, "pin_memory", _fake_pin_memory)
+    monkeypatch.setattr(torch.Tensor, "to", _fake_to)
+
+    try:
+        # Odd and even counts exercise both padded (7*N odd -> +1 int64 pad) and unpadded hparams offsets.
+        for n_tensors in (1, 2, 3, 215, 256):
+            updates = [_update(torch.zeros(32, dtype=torch.bfloat16), seed) for seed in range(n_tensors)]
+            index, hparams, _ = _launch_tables(updates)
+            for ev in events:
+                ev.done = True
+            dev_index, dev_hparams = _pack_and_upload_tables(updates, index, hparams, fake_device)
+            assert dev_index.is_contiguous() and dev_hparams.is_contiguous()
+            assert dev_index.shape == (7, n_tensors) and dev_hparams.shape == (8, n_tensors)
+            assert torch.equal(dev_index, index) and torch.equal(dev_hparams, hparams)
+            assert (dev_hparams.data_ptr() - dev_index.data_ptr()) % 16 == 0
+
+        # Reusing completed slots allocates only 1 pinned host buffer across all 5 sequential launches.
+        assert pinned_allocs == 1
+        assert fallback_pins == 0
+
+        # Concurrent in-flight launches (done=False) allocate fresh slots up to _MAX_PINNED_POOL_SLOTS, then fall back.
+        updates = [_update(torch.zeros(32, dtype=torch.bfloat16), 7)]
+        index, hparams, _ = _launch_tables(updates)
+        for _ in range(_MAX_PINNED_POOL_SLOTS - 1):
+            _pack_and_upload_tables(updates, index, hparams, fake_device)
+        assert pinned_allocs == _MAX_PINNED_POOL_SLOTS
+        assert fallback_pins == 0
+
+        dev_index, dev_hparams = _pack_and_upload_tables(updates, index, hparams, fake_device)
+        assert torch.equal(dev_index, index) and torch.equal(dev_hparams, hparams)
+        assert pinned_allocs == _MAX_PINNED_POOL_SLOTS
+        assert fallback_pins == 2
+    finally:
+        _PINNED_TABLE_POOLS.pop(0, None)
+
+
+def test_step_cached_hparams_and_seeds_match_per_param_builders(monkeypatch, capability):
+    """Per-group hoisted hyperparameters and step-mixed SR seeds match ``_fused_update`` / ``_fused_fp32_update``
+    bit-for-bit across both uniform and mixed-step (resumed) parameter groups."""
+    capability((9, 0))
+    bf16_updates: list[_FusedUpdate] = []
+    fp32_updates: list[_FusedUpdate] = []
+    monkeypatch.setattr(
+        adamw_bf16,
+        "_launch_fused",
+        lambda updates, *_: bf16_updates.extend(updates),
+    )
+    monkeypatch.setattr(
+        adamw_bf16,
+        "_launch_fused_fp32",
+        lambda updates, *_: fp32_updates.extend(updates),
+    )
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+
+    bf16_params = [_CudaParameter(torch.zeros(32, dtype=torch.bfloat16)) for _ in range(12)]
+    fp32_params = [_CudaParameter(torch.zeros(32, dtype=torch.float32)) for _ in range(6)]
+    groups = [
+        {
+            "params": bf16_params[:6],
+            "param_names": [f"b{i}" for i in range(6)],
+            "weight_decay": 0.1,
+            "lr": 1e-3,
+        },
+        {
+            "params": bf16_params[6:] + fp32_params,
+            "param_names": [f"b{i}" for i in range(6, 12)] + [f"f{i}" for i in range(6)],
+            "weight_decay": 0.0,
+            "lr": torch.tensor(3e-4),
+            "betas": (0.85, 0.98),
+            "eps": 1e-6,
+        },
+    ]
+    optimizer = AdamWBF16(groups)
+    for p in bf16_params + fp32_params:
+        p.grad = torch.ones_like(p)
+    optimizer.step()
+
+    # Simulate resumed checkpoint with distinct per-parameter steps inside the same group.
+    optimizer.state[bf16_params[1]]["step"] = 17
+    optimizer.state[bf16_params[8]]["step"] = 42
+    optimizer.state[fp32_params[2]]["step"] = 9
+    bf16_updates.clear()
+    fp32_updates.clear()
+    optimizer.step()
+
+    by_param = {u.param: u for u in bf16_updates + fp32_updates}
+    assert len(by_param) == len(bf16_params) + len(fp32_params)
+    for group in optimizer.param_groups:
+        for p, name in zip(group["params"], group["param_names"], strict=True):
+            got = by_param[p]
+            ref = (
+                _fused_update(p, name, optimizer.state[p], group)
+                if p.dtype == torch.bfloat16
+                else _fused_fp32_update(p, optimizer.state[p], group)
+            )
+            assert got.seed == ref.seed, name
+            assert got.hparams == ref.hparams, name
+            assert got.divisible == ref.divisible, name
+            assert got.group_key == ref.group_key, name
 
 
 if __name__ == "__main__":
