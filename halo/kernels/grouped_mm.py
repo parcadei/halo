@@ -17,6 +17,13 @@ import torch
 import torch.nn.functional as F
 from torch.autograd import Function
 
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None
+    tl = None
+
 logger = logging.getLogger(__name__)
 
 # torch's grouped GEMM reads every operand's trailing stride as a multiple of this; a rank or width below it is refused
@@ -29,9 +36,109 @@ GROUPED_MM_SMALL_TILE_DIM = 128
 QUACK_GROUPED_MM_ENV = "HALO_QUACK_GROUPED_MM"
 QUACK_TUNED_ENV = "HALO_QUACK_TUNED"
 QUACK_SEARCH_ENV = "HALO_QUACK_SEARCH"
+QUACK_TMA_GATHER_ENV = "HALO_QUACK_TMA_GATHER"
 _QUACK_DTYPES = (torch.bfloat16, torch.float16)
 _QUACK_PROBE_ATOL = 5e-2
 _QUACK_OFFS_META_ATTR = "_halo_quack_offs_meta"
+_GATHER_ROWS = 4
+_GATHER_BLOCK_K = 256
+
+
+if triton is not None:
+
+    @triton.jit(do_not_specialize=["n_rows", "src_stride_0"])
+    def _gather_rows_i32_kernel(
+        src_ptr,
+        idx_ptr,
+        out_ptr,
+        n_rows,
+        width,
+        src_stride_0,
+        ROWS: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Coalesced 128-bit ``int32``-indexed row gather (eliminates ``int32 -> int64`` cast kernels before QuACK)."""
+        row_offs = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+        col_offs = tl.program_id(1) * BLOCK_K + tl.arange(0, BLOCK_K)
+        row_mask = row_offs < n_rows
+        col_mask = col_offs < width
+        src_rows = tl.load(idx_ptr + row_offs, mask=row_mask, other=0).to(tl.int64)
+        mask = row_mask[:, None] & col_mask[None, :]
+        vals = tl.load(
+            src_ptr + src_rows[:, None] * tl.cast(src_stride_0, tl.int64) + col_offs[None, :],
+            mask=mask,
+            other=0.0,
+        )
+        tl.store(out_ptr + row_offs[:, None] * tl.cast(width, tl.int64) + col_offs[None, :], vals, mask=mask)
+
+
+def gather_rows_i32(src: torch.Tensor, idx_i32: torch.Tensor) -> torch.Tensor:
+    """Gather rows ``src[idx_i32]`` directly using ``int32`` indices on CUDA without ``int32 -> int64`` casting."""
+    n_rows = int(idx_i32.shape[0])
+    width = int(src.shape[1])
+    if (
+        triton is not None
+        and src.is_cuda
+        and idx_i32.is_cuda
+        and src.device.type == "cuda"
+        and idx_i32.device.type == "cuda"
+        and src.ndim == 2
+        and idx_i32.ndim == 1
+        and idx_i32.dtype == torch.int32
+        and src.stride(1) == 1
+        and n_rows > 0
+        and width > 0
+    ):
+        idx_c = idx_i32 if idx_i32.is_contiguous() else idx_i32.contiguous()
+        out = torch.empty((n_rows, width), device=src.device, dtype=src.dtype)
+        grid = (triton.cdiv(n_rows, _GATHER_ROWS), triton.cdiv(width, _GATHER_BLOCK_K))
+        _gather_rows_i32_kernel[grid](
+            src,
+            idx_c,
+            out,
+            n_rows,
+            width,
+            src.stride(0),
+            ROWS=_GATHER_ROWS,
+            BLOCK_K=_GATHER_BLOCK_K,
+            num_warps=4,
+        )
+        return out
+    return src.index_select(0, idx_i32.long())
+
+
+def _quack_tma_gather_enabled() -> bool:
+    """Opt-in switch for SM90 TMA gather (``HALO_QUACK_TMA_GATHER=1``; enabled automatically on SM100+)."""
+    return os.environ.get(QUACK_TMA_GATHER_ENV, "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _has_quack_16b_alignment(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    op_kind: str,
+    cu_seqlens: torch.Tensor | None = None,
+    a_idx_i32: torch.Tensor | None = None,
+    batch_idx_permute: torch.Tensor | None = None,
+) -> bool:
+    """Verify 16-byte pointer, stride, and metadata alignment required by SM90+/SM100+ TMA/QuACK grouped GEMMs."""
+    align = GROUPED_MM_STRIDE_ALIGNMENT_BYTES
+    for t in (a, b, out):
+        if t.data_ptr() % align != 0:
+            return False
+    if op_kind == "m":
+        if (a.stride(0) * a.element_size()) % align != 0:
+            return False
+    else:
+        if (a.stride(1) * a.element_size()) % align != 0:
+            return False
+    for meta in (cu_seqlens, a_idx_i32, batch_idx_permute):
+        if meta is not None and (
+            meta.dtype != torch.int32 or not meta.is_contiguous() or meta.data_ptr() % align != 0
+        ):
+            return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -150,17 +257,27 @@ def _ensure_offs_i32(offs: torch.Tensor) -> torch.Tensor:
     return offs if (offs.dtype == torch.int32 and offs.is_contiguous()) else offs.to(torch.int32).contiguous()
 
 
+def _is_cuda_graph_capturing() -> bool:
+    try:
+        return bool(torch.cuda.is_current_stream_capturing())
+    except RuntimeError:
+        return False
+
+
 def build_cu_seqlens_and_lpt(
     offs: torch.Tensor,
     counts: tuple[int, ...] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return ``(cu_seqlens_i32, lpt_perm_i32)`` cached on ``offs`` so repeated grouped GEMMs in one MoE layer build
-    the ``[E + 1]`` int32 prefix sums and Longest-Processing-Time-First expert order only once."""
+    the ``[E + 1]`` int32 prefix sums and Longest-Processing-Time-First expert order only once (skipping attribute
+    caching during CUDA Graph capture so captured graphs recompute fresh device-side routing metadata every replay)."""
     offs_i32 = _ensure_offs_i32(offs)
+    capturing = offs_i32.is_cuda and _is_cuda_graph_capturing()
     cache_key = (offs_i32.data_ptr(), offs_i32._version, counts is not None)
-    cached = getattr(offs_i32, _QUACK_OFFS_META_ATTR, None)
-    if cached is not None and cached[0] == cache_key:
-        return cached[1], cached[2]
+    if not capturing:
+        cached = getattr(offs_i32, _QUACK_OFFS_META_ATTR, None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1], cached[2]
 
     cu_seqlens = F.pad(offs_i32, (1, 0)).to(torch.int32).contiguous()
     if counts is not None:
@@ -169,8 +286,9 @@ def build_cu_seqlens_and_lpt(
     else:
         seg_counts = cu_seqlens[1:] - cu_seqlens[:-1]
         lpt_perm = torch.argsort(seg_counts, descending=True).to(torch.int32).contiguous()
-    with contextlib.suppress(AttributeError, RuntimeError):
-        setattr(offs_i32, _QUACK_OFFS_META_ATTR, (cache_key, cu_seqlens, lpt_perm))
+    if not capturing:
+        with contextlib.suppress(AttributeError, RuntimeError):
+            setattr(offs_i32, _QUACK_OFFS_META_ATTR, (cache_key, cu_seqlens, lpt_perm))
     return cu_seqlens, lpt_perm
 
 
@@ -525,18 +643,24 @@ def _select_quack_direct_tile(
         sm90_pp = _SM90_QUACK_BY_NAME["128x192_pp"]
         can_plain = caps.varlen_m_ok if op_kind == "m" else caps.varlen_k_ok
         can_gather = caps.varlen_m_gather_a_ok if op_kind == "m" else caps.varlen_k_gather_a_ok
-        if m_bucket <= 64 or not can_plain:
+        aligned_16b = _has_quack_16b_alignment(
+            a, b, out_buf, op_kind=op_kind, cu_seqlens=cu_seqlens, a_idx_i32=a_idx_i32, batch_idx_permute=lpt_perm
+        )
+        if m_bucket <= 64 or not can_plain or not aligned_16b:
             decision = _QuackDirectDecision("grouped_mm", None)
-            label = "grouped_mm (zero-search small-M fast path)"
+            label = "grouped_mm (zero-search small-M or alignment fallback)"
         elif not gather_a:
             decision = _QuackDirectDecision("direct", sm90_pp)
             label = f"quack_direct/{sm90_pp.name} (zero-search SM90 default)"
+        elif _quack_tma_gather_enabled() and op_kind == "m" and can_gather and a.stride(-1) == 1:
+            decision = _QuackDirectDecision("direct", _SM90_QUACK_TMA_GATHER_CFG)
+            label = f"quack_direct/{_SM90_QUACK_TMA_GATHER_CFG.name} (SM90 opt-in TMA gather)"
         elif m_bucket >= 512 and can_gather:
             decision = _QuackDirectDecision("direct", sm90_pp)
             label = f"quack_direct/{sm90_pp.name} (zero-search SM90 large-M gather default)"
         else:
             decision = _QuackDirectDecision("gather_then_direct", sm90_pp)
-            label = f"gather+quack_direct/{sm90_pp.name} (zero-search SM90 mid-M gather default)"
+            label = f"gather_i32+quack_direct/{sm90_pp.name} (zero-search SM90 mid-M gather default)"
         _quack_direct_choice_cache[key] = decision
         if key not in _quack_direct_choice_logged:
             _quack_direct_choice_logged.add(key)
@@ -546,7 +670,7 @@ def _select_quack_direct_tile(
             )
         return decision
 
-    if torch.cuda.is_current_stream_capturing():
+    if _is_cuda_graph_capturing():
         direct_gather_ok = caps.varlen_m_gather_a_ok if op_kind == "m" else caps.varlen_k_gather_a_ok
         if gather_a and not direct_gather_ok:
             return _QuackDirectDecision("gather_then_direct", caps.default_tile_cfg)
@@ -764,7 +888,7 @@ def _select_quack_config_kwargs(
     cached = _quack_cfg_cache.get(key)
     if cached is not None:
         return cached
-    if torch.cuda.is_current_stream_capturing():
+    if _is_cuda_graph_capturing():
         return ()
 
     presets = _quack_presets_for_op(op_kind, m_bucket)
@@ -1271,7 +1395,15 @@ def grouped_mm_varlen_m(
                 else mat_a.contiguous()
             )
             out = torch.empty((total_m, mat_b.shape[-1]), device=mat_a.device, dtype=mat_a.dtype)
-            if caps.direct_fns is not None:
+            if caps.direct_fns is not None and _has_quack_16b_alignment(
+                a_c,
+                mat_b,
+                out,
+                op_kind="m",
+                cu_seqlens=cu_seqlens,
+                a_idx_i32=a_idx_i32,
+                batch_idx_permute=lpt_perm if caps.supports_batch_permute else None,
+            ):
                 decision = _select_quack_direct_tile(
                     caps,
                     op_kind="m",
@@ -1295,7 +1427,7 @@ def grouped_mm_varlen_m(
                         batch_idx_permute=lpt_perm if caps.supports_batch_permute else None,
                     )
                 if decision.mode == "gather_then_direct" and decision.cfg is not None and a_idx_i32 is not None:
-                    src = a_c.index_select(0, a_idx_i32.long())
+                    src = gather_rows_i32(a_c, a_idx_i32)
                     return _run_quack_direct_cached(
                         decision.cfg,
                         src,
@@ -1306,7 +1438,7 @@ def grouped_mm_varlen_m(
                         a_idx_i32=None,
                         batch_idx_permute=lpt_perm if caps.supports_batch_permute else None,
                     )
-            else:
+            elif caps.direct_fns is None:
                 cfg_kw = _select_quack_config_kwargs(
                     caps,
                     op_kind="m",
@@ -1392,7 +1524,15 @@ def grouped_mm_varlen_k(
                 if caps.zeros_empty_varlen_k
                 else torch.zeros((num_experts, k_dim, n_dim), device=mat_a_t.device, dtype=mat_a_t.dtype)
             )
-            if caps.direct_fns is not None:
+            if caps.direct_fns is not None and _has_quack_16b_alignment(
+                a_t_c,
+                b_c,
+                out,
+                op_kind="k",
+                cu_seqlens=cu_seqlens,
+                a_idx_i32=a_idx_i32,
+                batch_idx_permute=lpt_perm if caps.supports_batch_permute else None,
+            ):
                 decision = _select_quack_direct_tile(
                     caps,
                     op_kind="k",
@@ -1418,7 +1558,7 @@ def grouped_mm_varlen_k(
                         batch_idx_permute=lpt_perm if caps.supports_batch_permute else None,
                     )
                 if decision.mode == "gather_then_direct" and decision.cfg is not None and a_idx_i32 is not None:
-                    src_t = a_t_c.t().index_select(0, a_idx_i32.long()).t()
+                    src_t = gather_rows_i32(a_t_c.t(), a_idx_i32).t()
                     if not caps.zeros_empty_varlen_k:
                         out.zero_()
                     return _run_quack_direct_cached(
@@ -1431,7 +1571,7 @@ def grouped_mm_varlen_k(
                         a_idx_i32=None,
                         batch_idx_permute=lpt_perm if caps.supports_batch_permute else None,
                     )
-            else:
+            elif caps.direct_fns is None:
                 cfg_kw = _select_quack_config_kwargs(
                     caps,
                     op_kind="k",

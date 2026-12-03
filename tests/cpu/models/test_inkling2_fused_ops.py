@@ -5597,5 +5597,773 @@ def test_wave6b_quack_sm90_zero_search_table(monkeypatch):
     assert d1024_gather == gmm_mod._QuackDirectDecision("direct", default_cfg)
 
 
+def test_wave7_attn_res_m8_stream_config_and_parity():
+    """Wave 7 register-only ``M <= 8`` AttnRes streaming gate enables ``M in {5..8}`` (including fused trailing
+    RMSNorm + cast up to ``M = 8``) and matches exact fp32 reference outputs and gradients."""
+    for m in range(1, 5):
+        assert not res_mod._can_m8_stream(m, 1, 2304)
+        assert res_mod._can_fused_norm_residual(m, 1, 2304)
+    for m in range(5, 9):
+        for q in (1, 2, 3, 4):
+            assert res_mod._can_m8_stream(m, q, 2304)
+            assert res_mod._can_fused_norm_residual(m, q, 2304)
+        assert not res_mod._can_m8_stream(m, 5, 2304)
+        assert not res_mod._can_fused_norm_residual(m, 5, 2304)
+    assert not res_mod._can_m8_stream(9, 1, 2304)
+    assert not res_mod._can_fused_norm_residual(9, 1, 2304)
+    assert res_mod._m8_stream_block_cfg(2304) == (512, 8)
+    assert res_mod._m8_stream_block_cfg(256) == (256, 4)
+
+    # Exact forward + backward parity at M in {5, 7, 8} across Q in {1, 3, 4}, with/without fused RMSNorm.
+    eps, norm_eps = 1e-6, 1e-5
+    for k_blocks, q_count, with_norm, nw_grad, q_first in (
+        (4, 1, False, False, False),
+        (6, 3, True, True, True),
+        (7, 4, False, False, False),
+        (7, 1, True, False, False),
+        (7, 3, True, True, True),
+    ):
+        torch.manual_seed(7000 + k_blocks * 31 + q_count * 7 + int(with_norm) * 3 + int(q_first))
+        bsz, seq, hidden = 2, 5, 32
+        bs_base = torch.randn(bsz, seq, k_blocks, hidden)
+        p_base = torch.randn(bsz, seq, hidden)
+        q_base = torch.randn(q_count, hidden)
+        nw_base = torch.randn(q_count, hidden) * 0.2 + 1.0
+        out_shape = (q_count, bsz, seq, hidden) if q_first else (bsz, seq, q_count, hidden)
+        cot = torch.randn(out_shape)
+
+        bs_ref = bs_base.clone().requires_grad_(True)
+        p_ref = p_base.clone().requires_grad_(True)
+        q_ref = q_base.clone().requires_grad_(True)
+        nw_ref = nw_base.clone().requires_grad_(nw_grad)
+        stacked = torch.cat([bs_ref, p_ref.unsqueeze(-2)], dim=-2).float()
+        stacked = stacked * torch.rsqrt(stacked.pow(2).mean(dim=-1, keepdim=True) + eps)
+        w = (stacked @ q_ref.float().T * (hidden**-0.5)).softmax(dim=-2)
+        out_ref = w.transpose(-1, -2) @ stacked
+        if with_norm:
+            out_ref = out_ref * torch.rsqrt(out_ref.pow(2).mean(dim=-1, keepdim=True) + norm_eps) * nw_ref.float()
+        if q_first:
+            out_ref = out_ref.movedim(-2, 0).contiguous()
+        out_ref.backward(cot)
+
+        bs_got = bs_base.clone().requires_grad_(True)
+        p_got = p_base.clone().requires_grad_(True)
+        q_got = q_base.clone().requires_grad_(True)
+        nw_got = nw_base.clone().requires_grad_(nw_grad)
+        out_got = inkling2_attention_residual(
+            bs_got,
+            p_got,
+            q_got,
+            eps,
+            norm_weights=nw_got if with_norm else None,
+            norm_eps=norm_eps if with_norm else None,
+            out_dtype=torch.float32 if with_norm else None,
+            q_first=q_first,
+        )
+        out_got.backward(cot)
+
+        torch.testing.assert_close(out_got.detach(), out_ref.detach(), rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(bs_got.grad, bs_ref.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(p_got.grad, p_ref.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(q_got.grad, q_ref.grad, rtol=1e-5, atol=1e-5)
+        if with_norm and nw_grad:
+            torch.testing.assert_close(nw_got.grad, nw_ref.grad, rtol=1e-5, atol=1e-5)
+
+
+def test_wave7_quack_16b_alignment_gather_rows_i32_and_capture_cache(monkeypatch):
+    """``gather_rows_i32`` matches ``index_select`` bit-for-bit, ``_has_quack_16b_alignment`` rejects misaligned
+    pointers/strides/metadata (forcing safe ``grouped_mm`` fallback), ``HALO_QUACK_TMA_GATHER=1`` toggles SM90
+    ``m_bkt=256`` direct gather, and ``build_cu_seqlens_and_lpt`` bypasses attribute caching during CUDA graph capture."""
+    torch.manual_seed(7101)
+    for dtype, hidden in ((torch.bfloat16, 2304), (torch.float32, 37)):
+        src = torch.randn((19, hidden), dtype=dtype)
+        idx = torch.tensor([0, 18, 3, 3, 7, 1, 0, 12], dtype=torch.int32)
+        got = gmm_mod.gather_rows_i32(src, idx)
+        ref = src.index_select(0, idx.long())
+        assert got.dtype == dtype and got.shape == (8, hidden)
+        assert torch.equal(got, ref)
+        empty_idx = torch.empty((0,), dtype=torch.int32)
+        assert gmm_mod.gather_rows_i32(src, empty_idx).shape == (0, hidden)
+
+    # 16B alignment guard checks pointer, row stride, and int32 metadata.
+    a_ok = torch.empty((16, 32), dtype=torch.bfloat16)
+    b_ok = torch.empty((4, 32, 32), dtype=torch.bfloat16)
+    out_ok = torch.empty((16, 32), dtype=torch.bfloat16)
+    cu_ok = torch.tensor([0, 4, 8, 12, 16], dtype=torch.int32)
+    idx_ok = torch.arange(16, dtype=torch.int32)
+    assert gmm_mod._has_quack_16b_alignment(a_ok, b_ok, out_ok, op_kind="m", cu_seqlens=cu_ok, a_idx_i32=idx_ok)
+    # Odd bf16 stride (10 elems = 20B, not % 16 == 0) must fail.
+    a_bad_stride = torch.empty((16, 10), dtype=torch.bfloat16)
+    assert not gmm_mod._has_quack_16b_alignment(a_bad_stride, b_ok, out_ok, op_kind="m", cu_seqlens=cu_ok)
+    # Misaligned base pointer (slice starting at col 1 of bf16 -> +2B offset) must fail.
+    a_bad_ptr = torch.empty((16, 40), dtype=torch.bfloat16)[:, 1:33]
+    assert not gmm_mod._has_quack_16b_alignment(a_bad_ptr, b_ok, out_ok, op_kind="m", cu_seqlens=cu_ok)
+    # Non-int32 cu_seqlens or a_idx must fail.
+    assert not gmm_mod._has_quack_16b_alignment(
+        a_ok, b_ok, out_ok, op_kind="m", cu_seqlens=cu_ok.long(), a_idx_i32=idx_ok
+    )
+    assert not gmm_mod._has_quack_16b_alignment(
+        a_ok, b_ok, out_ok, op_kind="m", cu_seqlens=cu_ok, a_idx_i32=idx_ok.long()
+    )
+
+    # Selector falls back to grouped_mm on misaligned operands and obeys HALO_QUACK_TMA_GATHER=1 on SM90 m_bkt=256.
+    monkeypatch.delenv("HALO_QUACK_SEARCH", raising=False)
+    monkeypatch.delenv("HALO_QUACK_TMA_GATHER", raising=False)
+    gmm_mod._quack_direct_choice_cache.clear()
+    gmm_mod._quack_direct_choice_logged.clear()
+    default_cfg = gmm_mod._SM90_QUACK_BY_NAME["128x192_pp"]
+    fake_caps = gmm_mod.QuackGroupedCaps(
+        name="quack_direct(128x192_pp)",
+        gemm_fn=lambda *a, **kw: None,
+        out_as_kw=True,
+        extra_kwargs=(),
+        varlen_m_ok=True,
+        varlen_m_gather_a_ok=True,
+        varlen_k_ok=True,
+        varlen_k_gather_a_ok=True,
+        supports_batch_permute=True,
+        zeros_empty_varlen_k=True,
+        device_major=9,
+        direct_fns=(lambda *a, **kw: None, lambda *a, **kw: None),
+        default_tile_cfg=default_cfg,
+    )
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    offs = torch.tensor([256, 512, 768, 1024], dtype=torch.int32)
+    cu = torch.tensor([0, 256, 512, 768, 1024], dtype=torch.int32)
+    a_misaligned = torch.empty((512, 40), dtype=torch.bfloat16)[:, 1:33]
+    out_m = torch.empty((1024, 32), dtype=torch.bfloat16)
+    a_idx = torch.zeros((1024,), dtype=torch.int32)
+    assert gmm_mod._select_quack_direct_tile(
+        fake_caps,
+        op_kind="m",
+        a=a_misaligned,
+        b=b_ok,
+        out_buf=out_m,
+        offs_i32=offs,
+        cu_seqlens=cu,
+        a_idx_i32=a_idx,
+        lpt_perm=None,
+    ) == gmm_mod._QuackDirectDecision("grouped_mm", None)
+
+    a_al = torch.empty((512, 32), dtype=torch.bfloat16)
+    monkeypatch.setenv("HALO_QUACK_TMA_GATHER", "1")
+    gmm_mod._quack_direct_choice_cache.clear()
+    d_tmag = gmm_mod._select_quack_direct_tile(
+        fake_caps,
+        op_kind="m",
+        a=a_al,
+        b=b_ok,
+        out_buf=out_m,
+        offs_i32=offs,
+        cu_seqlens=cu,
+        a_idx_i32=a_idx,
+        lpt_perm=None,
+    )
+    assert d_tmag.mode == "direct" and d_tmag.cfg is not None and d_tmag.cfg.use_tma_gather is True
+
+    # build_cu_seqlens_and_lpt skips attribute caching while capturing a CUDA graph.
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    offs_cap = torch.tensor([4, 8, 12, 16], dtype=torch.int32)
+    cu_cap, lpt_cap = gmm_mod.build_cu_seqlens_and_lpt(offs_cap)
+    assert cu_cap.tolist() == [0, 4, 8, 12, 16] and lpt_cap is not None
+    assert not hasattr(offs_cap, "_quack_cu_lpt_cache")
+
+
+def test_wave7_cute_rel_attn_sink_rescale_probe_and_capture_guards(monkeypatch):
+    """``apply_token_sink_fwd`` matches exact sink-included attention outputs & gradients (including ``-inf`` rows),
+    ``_probe_cute_local_backend`` accepts only accurate single-doc + packed multi-doc candidates and rejects bad
+    ``O``/``LSE``/packed-mask candidates cleanly, and ``_document_bounds`` / ``_cached_p_rev`` stay live under
+    CUDA-graph capture."""
+    torch.manual_seed(7201)
+    bsz, h_q, h_kv, seq, head_dim, extent = 1, 8, 2, 32, 16, 16
+    scale = head_dim**-0.5
+    q = torch.randn((bsz, h_q, seq, head_dim), dtype=torch.float32) * 0.3
+    k = torch.randn((bsz, h_kv, seq, head_dim), dtype=torch.float32) * 0.3
+    v = torch.randn((bsz, h_kv, seq, head_dim), dtype=torch.float32) * 0.3
+    r = torch.randn((bsz, seq, h_q, 16), dtype=torch.float32) * 0.3
+    proj = torch.randn((16, extent), dtype=torch.float32) * 0.3
+    sinks = torch.randn((bsz, h_q, seq, 1), dtype=torch.float32) * 0.7
+    pos_packed = torch.cat([torch.arange(14), torch.arange(18)]).unsqueeze(0)
+    fk_packed, _ = _document_bounds(pos_packed, extent, bsz, seq)
+
+    # Compute no-sink local attention (O_ns, LSE_ns) and apply apply_token_sink_fwd.
+    def _nosink_local(q_in, k_in, v_in, r_in, p_in, fk_in, sc, ext):
+        b_s, hq, s_l, _d = q_in.shape
+        g = hq // k_in.shape[1]
+        k_e = k_in[:, :, None].expand(b_s, k_in.shape[1], g, s_l, -1).reshape(b_s, hq, s_l, -1)
+        v_e = v_in[:, :, None].expand(b_s, v_in.shape[1], g, s_l, -1).reshape(b_s, hq, s_l, -1)
+        scores = torch.matmul(q_in.float(), k_e.float().transpose(-1, -2)) * sc
+        rel_l = torch.matmul(r_in.float(), p_in.float()).transpose(1, 2)
+        idx = torch.arange(s_l, device=q_in.device)
+        dist = idx[:, None] - idx[None, :]
+        bias = rel_l.gather(-1, dist.clamp(0, ext - 1)[None, None].expand(b_s, hq, -1, -1)).masked_fill(
+            (dist < 0) | (dist >= ext), 0.0
+        )
+        valid = (idx[None, None, :] <= idx[None, :, None]) & (idx[None, None, :] >= fk_in[:, :, None])
+        ms = (scores + bias).masked_fill(~valid[:, None], float("-inf"))
+        lse_ns = torch.logsumexp(ms, dim=-1)  # [B, Hq, S]
+        probs = torch.exp(ms - lse_ns.unsqueeze(-1)).masked_fill(~valid[:, None], 0.0)
+        o_ns = torch.matmul(probs, v_e.float()).transpose(1, 2).contiguous().to(q_in.dtype)
+        return o_ns, lse_ns
+
+    o_ns, lse_ns = _nosink_local(q, k, v, r, proj, fk_packed, scale, extent)
+    o_got, lse_got = rel_mod.apply_token_sink_fwd(o_ns.clone(), lse_ns, sinks.squeeze(-1))
+    o_ref, lse_ref = rel_mod._eager_local_window_fwd_and_bwd(q, k, v, r, proj, sinks, fk_packed, scale)
+    torch.testing.assert_close(o_got, o_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(lse_got, lse_ref, rtol=1e-5, atol=1e-5)
+
+    # Backward through (o_got, lse_got) matches exact sink-included autograd gradients!
+    cot = torch.randn_like(o_ref)
+    dq_g, dk_g, dv_g, dr_g, dp_g, ds_g = rel_mod._eager_local_window_fwd_and_bwd(
+        q, k, v, r, proj, sinks, fk_packed, scale, grad_out=cot, o_tot=o_got, lse_tot=lse_got
+    )
+    q_r, k_r, v_r, r_r, p_r, s_r = (t.clone().requires_grad_(True) for t in (q, k, v, r, proj, sinks))
+    eager_inkling2_relative_attention(
+        q_r, k_r, v_r, r_r, p_r, s_r, scale, position_ids=pos_packed, sliding_window=extent
+    ).backward(cot)
+    for got_g, ref_g in zip(
+        (dq_g, dk_g, dv_g, dr_g, dp_g, ds_g), (q_r.grad, k_r.grad, v_r.grad, r_r.grad, p_r.grad, s_r.grad), strict=True
+    ):
+        torch.testing.assert_close(got_g, ref_g, rtol=1e-4, atol=1e-4)
+
+    # -inf LSE edge case (empty key row): alpha -> 0, O -> 0, LSE -> sink (finite, zero NaNs).
+    o_inf = torch.ones((1, 4, 2, 8), dtype=torch.float32)
+    lse_inf = torch.full((1, 2, 4), float("-inf"), dtype=torch.float32)
+    s_inf = torch.tensor([[[0.25, -0.5, 1.0, 0.0], [-1.0, 2.0, 0.5, -0.25]]], dtype=torch.float32)
+    o_out_inf, lse_out_inf = rel_mod.apply_token_sink_fwd(o_inf, lse_inf, s_inf)
+    assert torch.equal(o_out_inf, torch.zeros_like(o_inf))
+    torch.testing.assert_close(lse_out_inf, s_inf.reshape(2, 4), rtol=0, atol=0)
+
+    # Probe accepts exact candidate (single-doc + packed multi-doc) and rejects inaccurate/log2/unmasked candidates.
+    monkeypatch.setattr(rel_mod, "triton", None)
+
+    def _exact_cand_fn(q_i, k_i, v_i, bias_rev_i, fk_i, sinks_3d_i, *, scaling, extent):
+        b_s, hq, s_l, _d = q_i.shape
+        g = hq // k_i.shape[1]
+        k_e = k_i[:, :, None].expand(b_s, k_i.shape[1], g, s_l, -1).reshape(b_s, hq, s_l, -1)
+        v_e = v_i[:, :, None].expand(b_s, v_i.shape[1], g, s_l, -1).reshape(b_s, hq, s_l, -1)
+        scores = torch.matmul(q_i.float(), k_e.float().transpose(-1, -2)) * scaling
+        idx = torch.arange(s_l, device=q_i.device)
+        dist = idx[:, None] - idx[None, :]
+        col = (extent - 1 - dist.clamp(0, extent - 1))[None, None].expand(b_s, hq, -1, -1)
+        bias = bias_rev_i.float().gather(-1, col).masked_fill((dist < 0) | (dist >= extent), 0.0)
+        valid = (idx[None, None, :] <= idx[None, :, None]) & (idx[None, None, :] >= fk_i[:, :, None])
+        ms = (scores + bias).masked_fill(~valid[:, None], float("-inf"))
+        lse_n = torch.logsumexp(ms, dim=-1)
+        probs = torch.exp(ms - lse_n.unsqueeze(-1)).masked_fill(~valid[:, None], 0.0)
+        o_n = torch.matmul(probs, v_e.float()).transpose(1, 2).contiguous().to(q_i.dtype)
+        return rel_mod.apply_token_sink_fwd(o_n, lse_n, sinks_3d_i)
+
+    good_cand = rel_mod._CuteLocalRelAttnBackend("mock_exact", _exact_cand_fn, False)
+    assert rel_mod._probe_cute_local_backend(good_cand, torch.device("cpu"), torch.bfloat16, 16) is True
+
+    # Bad candidate ignoring packed first_key must fail Call 1 of the probe!
+    def _unmasked_cand_fn(q_i, k_i, v_i, bias_rev_i, fk_i, sinks_3d_i, *, scaling, extent):
+        fk_single = torch.clamp(torch.arange(q_i.shape[2], device=q_i.device) - (extent - 1), min=0).unsqueeze(0)
+        return _exact_cand_fn(q_i, k_i, v_i, bias_rev_i, fk_single, sinks_3d_i, scaling=scaling, extent=extent)
+
+    assert (
+        rel_mod._probe_cute_local_backend(
+            rel_mod._CuteLocalRelAttnBackend("mock_unmasked", _unmasked_cand_fn, False),
+            torch.device("cpu"),
+            torch.bfloat16,
+            16,
+        )
+        is False
+    )
+
+    # Bad candidate returning log2 LSE instead of natural log LSE must fail!
+    def _log2_lse_cand_fn(q_i, k_i, v_i, bias_rev_i, fk_i, sinks_3d_i, *, scaling, extent):
+        o_ok, lse_ok = _exact_cand_fn(q_i, k_i, v_i, bias_rev_i, fk_i, sinks_3d_i, scaling=scaling, extent=extent)
+        return o_ok, lse_ok * 1.44269504
+
+    assert (
+        rel_mod._probe_cute_local_backend(
+            rel_mod._CuteLocalRelAttnBackend("mock_log2", _log2_lse_cand_fn, False),
+            torch.device("cpu"),
+            torch.bfloat16,
+            16,
+        )
+        is False
+    )
+
+    # Opt-out flag disables CuTeDSL resolution immediately.
+    monkeypatch.setenv("HALO_INKLING2_CUTE_REL_ATTN", "0")
+    assert rel_mod._resolve_cute_local_backend(torch.device("cuda:0"), torch.bfloat16, 128) is None
+    monkeypatch.delenv("HALO_INKLING2_CUTE_REL_ATTN", raising=False)
+
+    # _document_bounds with _halo_graph_force_pos=True recomputes live bounds on in-place mutated static buffers.
+    static_pos = torch.tensor([[0, 1, 2, 0, 1, 2]], dtype=torch.long)
+    static_pos._halo_graph_force_pos = True
+    fk1, lq1 = _document_bounds(static_pos, 4, 1, 6)
+    assert fk1.tolist() == [[0, 0, 0, 3, 3, 3]] and lq1.tolist() == [[2, 2, 2, 5, 5, 5]]
+    static_pos.copy_(torch.tensor([[0, 1, 0, 1, 2, 3]], dtype=torch.long))
+    fk2, lq2 = _document_bounds(static_pos, 4, 1, 6)
+    assert fk2.tolist() == [[0, 0, 2, 2, 2, 2]] and lq2.tolist() == [[1, 1, 5, 5, 5, 5]]
+
+
+def test_wave7_monolithic_backbone_2graph_segment_chained_and_compression(monkeypatch):
+    """End-to-end Wave 7 ``Inkling2MonolithicBackboneRunner`` verification on a real mixed 4-layer / 3-loop-pass
+    (8-call) ``Inkling2LoopForCausalLM`` + PEFT LoRA:
+    1. ``seq_len <= rel_extent`` -> captures **1 segment (2 graphs, 0 seams)** and matches eager logits + ALL LoRA
+       gradients bit-for-bit across BOTH Step 2 AND Step 3 with DIFFERENT in-place packed document restarts!
+    2. ``seq_len > rel_extent`` -> captures **full-seam-chained segments (``F + 1`` segments, ``F`` full-attn seams,
+       0 MoE/sliding seams)** with zero-copy carry links and exact logits + ALL LoRA gradient parity across changing
+       packed documents!
+    3. In-Graph Selective Pool Compression checkpoints the cheapest sliding calls inside the graph with exact
+       forward/grad parity, zero warmup pollution of ``expert_load_counter``, and zero recompute double-counting!
+    4. Attaching a hook to ``layer.mlp`` cleanly disables monolithic capture (fail-closed fallback)."""
+    inkling2_family.apply_inkling2_patches()
+    inkling2_relative_flex.register_inkling2_relative_flex()
+
+    class _CPUReplayGraph:
+        def __init__(self, fn):
+            self._fn = fn
+
+        def replay(self):
+            self._fn()
+
+    def _cpu_capture_slots_two_phase(
+        *,
+        specs,
+        autocast_enabled,
+        autocast_dtype,
+        device,
+        num_warmup_iters=2,
+        fwd_input_links=None,
+        inherit_link_requires_grad=False,
+    ):
+        del autocast_enabled, autocast_dtype, device
+        # Run real warmup passes so expert_load_counter restoration is genuinely exercised!
+        for fn, base_inputs, _, _ in specs:
+            for _ in range(num_warmup_iters):
+                with torch.enable_grad():
+                    _ = fn(*base_inputs)
+        slots = []
+        live_outputs = []
+        detached_outputs = []
+        for idx, (fn, base_inputs, trainable_params, single_output) in enumerate(specs):
+            user_inputs_list = list(base_inputs)
+            if fwd_input_links and idx in fwd_input_links:
+                for in_pos, src_slot, src_out in fwd_input_links[idx]:
+                    src_tensor = detached_outputs[src_slot][src_out]
+                    orig_in = user_inputs_list[in_pos]
+                    assert (
+                        src_tensor.shape == orig_in.shape
+                        and src_tensor.dtype == orig_in.dtype
+                        and src_tensor.device == orig_in.device
+                    )
+                    req_g = (
+                        bool(live_outputs[src_slot][src_out].requires_grad)
+                        if inherit_link_requires_grad
+                        else orig_in.requires_grad
+                    )
+                    user_inputs_list[in_pos] = src_tensor.detach().requires_grad_(req_g)
+            user_inputs = tuple(user_inputs_list)
+            raw_out = fn(*user_inputs)
+            flat_out = (raw_out,) if isinstance(raw_out, torch.Tensor) else tuple(raw_out)
+            live_outputs.append(flat_out)
+            static_out = tuple(o.detach().clone() for o in flat_out)
+            detached_outputs.append(static_out)
+            static_go = tuple(torch.zeros_like(o) if o.requires_grad else None for o in flat_out)
+            surface = user_inputs + trainable_params
+            static_gi = tuple(torch.zeros_like(t) if t.requires_grad else None for t in surface)
+            state: dict[str, object] = {}
+
+            def _make_fwd(_fn=fn, _ui=user_inputs, _so=static_out, _st=state):
+                def _run():
+                    with torch.enable_grad():
+                        res = _fn(*_ui)
+                        fo = (res,) if isinstance(res, torch.Tensor) else tuple(res)
+                        _st["live_out"] = fo
+                        for dst, src in zip(_so, fo, strict=True):
+                            dst.copy_(src.detach())
+
+                return _run
+
+            def _make_bwd(_ui=user_inputs, _tp=trainable_params, _sgo=static_go, _sgi=static_gi, _st=state):
+                def _run():
+                    fo = _st.pop("live_out")
+                    surf = _ui + _tp
+                    out_req = tuple(o for o in fo if o.requires_grad)
+                    go_req = tuple(g for g in _sgo if g is not None)
+                    req_in = tuple(t for t in surf if t.requires_grad)
+                    if out_req and req_in:
+                        grads = torch.autograd.grad(
+                            outputs=out_req,
+                            inputs=req_in,
+                            grad_outputs=go_req,
+                            only_inputs=True,
+                            allow_unused=True,
+                        )
+                        gp = 0
+                        for t, buf in zip(surf, _sgi, strict=True):
+                            if t.requires_grad:
+                                g_val = grads[gp]
+                                gp += 1
+                                assert buf is not None
+                                if g_val is None:
+                                    buf.zero_()
+                                else:
+                                    buf.copy_(g_val.detach())
+
+                return _run
+
+            slots.append(
+                cuda_graph_blocks._StaticGraphSlot(
+                    fwd_graph=_CPUReplayGraph(_make_fwd()),
+                    bwd_graph=_CPUReplayGraph(_make_bwd()),
+                    static_user_inputs=user_inputs,
+                    static_outputs=static_out,
+                    static_grad_outputs=static_go,
+                    static_grad_inputs=static_gi,
+                    trainable_params=trainable_params,
+                    single_output=single_output,
+                )
+            )
+        return tuple(slots)
+
+    monkeypatch.setattr(cuda_graph_blocks, "_capture_slots_two_phase", _cpu_capture_slots_two_phase)
+    monkeypatch.delenv("HALO_STATIC_CUDA_GRAPHS", raising=False)
+    monkeypatch.delenv("HALO_MONOLITHIC_CUDA_GRAPHS", raising=False)
+
+    def _build_mixed_model(*, rel_extent: int, seed: int):
+        torch.manual_seed(seed)
+        cfg = Inkling2LoopTextConfig(
+            vocab_size=64,
+            unpadded_vocab_size=64,
+            eos_token_id=None,
+            hidden_size=32,
+            intermediate_size=64,
+            moe_intermediate_size=32,
+            shared_expert_intermediate_size=32,
+            num_hidden_layers=4,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            swa_head_dim=16,
+            sliding_window_size=rel_extent,
+            max_position_embeddings=64,
+            num_local_experts=2,
+            num_experts_per_tok=1,
+            n_layers_per_attn_res_block=1,
+            loop_layer_index_start=1,
+            loop_layer_index_end=3,
+            loop_num_passes=3,
+            layer_types=["hybrid_sliding", "full_attention", "hybrid_sliding", "full_attention"],
+            d_rel=16,
+            rel_extent=rel_extent,
+            use_cache=False,
+        )
+        model = inkling2_loop_modeling.Inkling2LoopForCausalLM(cfg).to(dtype=torch.float32)
+        model.config._attn_implementation = "eager"
+        for lyr in model.model.layers:
+            lyr.self_attn.config._attn_implementation = "eager"
+        lora_cfg = LoraConfig(
+            r=4,
+            lora_alpha=8,
+            lora_dropout=0.0,
+            target_modules=["q_proj.linear", "k_proj.linear", "v_proj.linear", "o_proj.linear"],
+            bias="none",
+        )
+        peft_model = get_peft_model(model, lora_cfg)
+        peft_model.train()
+        # Non-zero lora_B so LoRA paths contribute meaningfully from Step 1!
+        with torch.no_grad():
+            for name, p in peft_model.named_parameters():
+                if "lora_B" in name:
+                    p.normal_(0.0, 0.1)
+        backbone = peft_model.base_model.model.model
+        # Disable piecewise runner on this test model so ONLY monolithic vs eager is exercised.
+        pw = cuda_graph_blocks.Inkling2StaticGraphRunner(allow_cpu_for_test=True)
+        pw._disabled = True
+        backbone._halo_inkling2_graph_runner = pw
+        return peft_model, backbone, cfg
+
+    def _run_eager(peft_model, backbone, input_ids, pos_ids, cot):
+        saved_mono = getattr(backbone, "_halo_inkling2_monolithic_runner", None)
+        disabled = cuda_graph_blocks.Inkling2MonolithicBackboneRunner(allow_cpu_for_test=True)
+        disabled._disabled = True
+        backbone._halo_inkling2_monolithic_runner = disabled
+        try:
+            peft_model.zero_grad(set_to_none=True)
+            out = peft_model(input_ids=input_ids, position_ids=pos_ids, use_cache=False).logits
+            out.backward(cot)
+            grads = {
+                n: p.grad.clone() for n, p in peft_model.named_parameters() if p.requires_grad and p.grad is not None
+            }
+            return out.detach().clone(), grads
+        finally:
+            backbone._halo_inkling2_monolithic_runner = saved_mono
+
+    # --- Case A: True 2-graph monolithic (seq_len=6 <= rel_extent=8 -> 1 segment, 0 seams!) ---
+    m_a, bb_a, cfg_a = _build_mixed_model(rel_extent=8, seed=7301)
+    ids_a1 = torch.randint(0, cfg_a.vocab_size, (1, 6))
+    pos_a1 = torch.tensor([[0, 1, 2, 0, 1, 2]], dtype=torch.long)
+    cot_a1 = torch.randn((1, 6, cfg_a.vocab_size))
+    ids_a2 = torch.randint(0, cfg_a.vocab_size, (1, 6))
+    pos_a2 = torch.tensor([[0, 1, 0, 1, 2, 3]], dtype=torch.long)
+    cot_a2 = torch.randn((1, 6, cfg_a.vocab_size))
+
+    ref_a1, ref_ga1 = _run_eager(m_a, bb_a, ids_a1, pos_a1, cot_a1)
+    ref_a2, ref_ga2 = _run_eager(m_a, bb_a, ids_a2, pos_a2, cot_a2)
+
+    mono_a = cuda_graph_blocks.Inkling2MonolithicBackboneRunner(allow_cpu_for_test=True)
+    bb_a._halo_inkling2_monolithic_runner = mono_a
+    # Step 1: observe.
+    m_a.zero_grad(set_to_none=True)
+    m_a(input_ids=ids_a1, position_ids=pos_a1, use_cache=False).logits.backward(cot_a1)
+    assert not mono_a.is_captured and mono_a._observed_sig is not None
+    # Step 2: capture + replay (1 segment, 0 seams!).
+    m_a.zero_grad(set_to_none=True)
+    out_a1 = m_a(input_ids=ids_a1, position_ids=pos_a1, use_cache=False).logits
+    out_a1.backward(cot_a1)
+    assert mono_a.is_captured and mono_a.num_segments == 1 and mono_a.num_seams == 0
+    assert mono_a.compressed_calls == ()
+    torch.testing.assert_close(out_a1.detach(), ref_a1, rtol=1e-4, atol=1e-4)
+    for n, rg in ref_ga1.items():
+        torch.testing.assert_close(dict(m_a.named_parameters())[n].grad, rg, rtol=1e-4, atol=1e-4)
+    # Step 3: replay with DIFFERENT packed doc restarts & inputs — exact parity, zero re-capture!
+    m_a.zero_grad(set_to_none=True)
+    out_a2 = m_a(input_ids=ids_a2, position_ids=pos_a2, use_cache=False).logits
+    out_a2.backward(cot_a2)
+    torch.testing.assert_close(out_a2.detach(), ref_a2, rtol=1e-4, atol=1e-4)
+    for n, rg in ref_ga2.items():
+        torch.testing.assert_close(dict(m_a.named_parameters())[n].grad, rg, rtol=1e-4, atol=1e-4)
+
+    # --- Case B: Full-seam-chained (seq_len=10 > rel_extent=4 -> 4 full-attn seams, 5 segments, 0 MoE seams!) ---
+    m_b, bb_b, cfg_b = _build_mixed_model(rel_extent=4, seed=7302)
+    ids_b1 = torch.randint(0, cfg_b.vocab_size, (1, 10))
+    pos_b1 = torch.tensor([[0, 1, 2, 3, 4, 0, 1, 2, 3, 4]], dtype=torch.long)
+    cot_b1 = torch.randn((1, 10, cfg_b.vocab_size))
+    ids_b2 = torch.randint(0, cfg_b.vocab_size, (1, 10))
+    pos_b2 = torch.tensor([[0, 1, 0, 1, 2, 3, 4, 5, 0, 1]], dtype=torch.long)
+    cot_b2 = torch.randn((1, 10, cfg_b.vocab_size))
+
+    ref_b1, ref_gb1 = _run_eager(m_b, bb_b, ids_b1, pos_b1, cot_b1)
+    ref_b2, ref_gb2 = _run_eager(m_b, bb_b, ids_b2, pos_b2, cot_b2)
+
+    mono_b = cuda_graph_blocks.Inkling2MonolithicBackboneRunner(allow_cpu_for_test=True)
+    bb_b._halo_inkling2_monolithic_runner = mono_b
+    m_b.zero_grad(set_to_none=True)
+    m_b(input_ids=ids_b1, position_ids=pos_b1, use_cache=False).logits.backward(cot_b1)
+    m_b.zero_grad(set_to_none=True)
+    out_b1 = m_b(input_ids=ids_b1, position_ids=pos_b1, use_cache=False).logits
+    out_b1.backward(cot_b1)
+    # 4-layer / 3-pass schedule has 4 full-attention calls (layer 1 x 3 passes + layer 3 x 1) -> 4 seams, 5 segments!
+    assert mono_b.is_captured and mono_b.num_seams == 4 and mono_b.num_segments == 5
+    torch.testing.assert_close(out_b1.detach(), ref_b1, rtol=1e-4, atol=1e-4)
+    for n, rg in ref_gb1.items():
+        torch.testing.assert_close(dict(m_b.named_parameters())[n].grad, rg, rtol=1e-4, atol=1e-4)
+    # Replay Step 3 with different packed docs & inputs.
+    m_b.zero_grad(set_to_none=True)
+    out_b2 = m_b(input_ids=ids_b2, position_ids=pos_b2, use_cache=False).logits
+    out_b2.backward(cot_b2)
+    torch.testing.assert_close(out_b2.detach(), ref_b2, rtol=1e-4, atol=1e-4)
+    for n, rg in ref_gb2.items():
+        torch.testing.assert_close(dict(m_b.named_parameters())[n].grad, rg, rtol=1e-4, atol=1e-4)
+
+    # --- Case C: In-Graph Selective Pool Compression + exact expert_load_counter preservation ---
+    from halo.models.gradient_checkpointing import counts_toward_expert_load  # noqa: PLC0415
+
+    m_c, bb_c, cfg_c = _build_mixed_model(rel_extent=4, seed=7303)
+    # Instrument layer 0's mlp (a sliding non-message call, guaranteed compressed!) with an exact expert_load_counter.
+    mlp0 = bb_c.layers[0].mlp
+    mlp0.expert_load_counter = torch.zeros(2, dtype=torch.float32)
+    orig_mlp0_fwd = mlp0.forward
+
+    def _counting_mlp0(x):
+        if counts_toward_expert_load():
+            with torch.no_grad():
+                mlp0.expert_load_counter.add_(1.0)
+        return orig_mlp0_fwd(x)
+
+    mlp0.forward = _counting_mlp0
+
+    ids_c = torch.randint(0, cfg_c.vocab_size, (1, 10))
+    pos_c = torch.tensor([[0, 1, 2, 3, 4, 0, 1, 2, 3, 4]], dtype=torch.long)
+    cot_c = torch.randn((1, 10, cfg_c.vocab_size))
+    ref_c, ref_gc = _run_eager(m_c, bb_c, ids_c, pos_c, cot_c)
+    mlp0.expert_load_counter.zero_()
+
+    # Pick exact VRAM budget requiring n_compress == 2 on 8 calls / 4 seams (x_bytes = 10 * 32 * 4 = 1280 B).
+    x_b_c = 1 * 10 * cfg_c.hidden_size * 4
+    est_2 = cuda_graph_blocks._estimate_monolithic_pool_bytes(num_calls=8, x_bytes=x_b_c, n_compressed=2, n_seams=4)
+    reserve_c = cuda_graph_blocks._min_free_capture_bytes()
+    mono_c = cuda_graph_blocks.Inkling2MonolithicBackboneRunner(allow_cpu_for_test=True)
+    monkeypatch.setattr(mono_c, "_available_vram_bytes", lambda _dev: est_2 + reserve_c)
+    bb_c._halo_inkling2_monolithic_runner = mono_c
+
+    # Step 1 observes (+1 count).
+    m_c.zero_grad(set_to_none=True)
+    m_c(input_ids=ids_c, position_ids=pos_c, use_cache=False).logits.backward(cot_c)
+    assert mlp0.expert_load_counter.tolist() == [1.0, 1.0]
+
+    # Step 2 captures (warmup restored -> 0 pollution!) + replays with n_compress=2 (+1 count, 0 recompute double-count!).
+    m_c.zero_grad(set_to_none=True)
+    out_c = m_c(input_ids=ids_c, position_ids=pos_c, use_cache=False).logits
+    out_c.backward(cot_c)
+    assert mono_c.is_captured and len(mono_c.compressed_calls) == 2
+    assert 0 in mono_c.compressed_calls  # call 0 (pre-loop non-message sliding) is cheapest -> compressed!
+    assert mlp0.expert_load_counter.tolist() == [2.0, 2.0]
+    torch.testing.assert_close(out_c.detach(), ref_c, rtol=1e-4, atol=1e-4)
+    for n, rg in ref_gc.items():
+        torch.testing.assert_close(dict(m_c.named_parameters())[n].grad, rg, rtol=1e-4, atol=1e-4)
+
+    # --- Case D: Mini-isomorphic topology where pre-loop AND loop-end AND post-loop ALL end on full_attention seams! ---
+    torch.manual_seed(7305)
+    cfg_mini = Inkling2LoopTextConfig(
+        vocab_size=64,
+        unpadded_vocab_size=64,
+        eos_token_id=None,
+        hidden_size=32,
+        intermediate_size=64,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        num_hidden_layers=6,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        swa_num_attention_heads=2,
+        swa_num_key_value_heads=1,
+        head_dim=8,
+        swa_head_dim=16,
+        sliding_window_size=4,
+        max_position_embeddings=64,
+        num_local_experts=2,
+        num_experts_per_tok=1,
+        n_layers_per_attn_res_block=2,
+        loop_layer_index_start=2,
+        loop_layer_index_end=4,
+        loop_num_passes=3,
+        layer_types=[
+            "hybrid_sliding",
+            "full_attention",
+            "hybrid_sliding",
+            "full_attention",
+            "hybrid_sliding",
+            "full_attention",
+        ],
+        d_rel=16,
+        rel_extent=4,
+        use_cache=False,
+    )
+    m_mini_base = inkling2_loop_modeling.Inkling2LoopForCausalLM(cfg_mini).to(dtype=torch.float32)
+    m_mini_base.config._attn_implementation = "eager"
+    for lyr in m_mini_base.model.layers:
+        lyr.self_attn.config._attn_implementation = "eager"
+    m_mini = get_peft_model(
+        m_mini_base,
+        LoraConfig(
+            r=4,
+            lora_alpha=8,
+            lora_dropout=0.0,
+            target_modules=["q_proj.linear", "k_proj.linear", "v_proj.linear", "o_proj.linear"],
+            bias="none",
+        ),
+    )
+    m_mini.train()
+    with torch.no_grad():
+        for name, p in m_mini.named_parameters():
+            if "lora_B" in name:
+                p.normal_(0.0, 0.1)
+    bb_mini = m_mini.base_model.model.model
+    pw_mini = cuda_graph_blocks.Inkling2StaticGraphRunner(allow_cpu_for_test=True)
+    pw_mini._disabled = True
+    bb_mini._halo_inkling2_graph_runner = pw_mini
+    ids_m = torch.randint(0, cfg_mini.vocab_size, (1, 10))
+    pos_m = torch.tensor([[0, 1, 2, 3, 4, 5, 0, 1, 2, 3]], dtype=torch.long)
+    cot_m = torch.randn((1, 10, cfg_mini.vocab_size))
+    ref_m, ref_gm = _run_eager(m_mini, bb_mini, ids_m, pos_m, cot_m)
+    mono_mini = cuda_graph_blocks.Inkling2MonolithicBackboneRunner(allow_cpu_for_test=True)
+    bb_mini._halo_inkling2_monolithic_runner = mono_mini
+    m_mini.zero_grad(set_to_none=True)
+    m_mini(input_ids=ids_m, position_ids=pos_m, use_cache=False).logits.backward(cot_m)
+    m_mini.zero_grad(set_to_none=True)
+    out_m = m_mini(input_ids=ids_m, position_ids=pos_m, use_cache=False).logits
+    out_m.backward(cot_m)
+    # 10 calls total (2 pre + 3x2 loop + 2 post); 5 full-attn seams (pre-end + 3 loop-ends + post-end) -> 6 segments!
+    assert mono_mini.is_captured and mono_mini.num_seams == 5 and mono_mini.num_segments == 6
+    torch.testing.assert_close(out_m.detach(), ref_m, rtol=1e-4, atol=1e-4)
+    for n, rg in ref_gm.items():
+        torch.testing.assert_close(dict(m_mini.named_parameters())[n].grad, rg, rtol=1e-4, atol=1e-4)
+
+    # --- Case E: Hook on layer.mlp disables monolithic runner cleanly (fail-closed) ---
+    m_d, bb_d, cfg_d = _build_mixed_model(rel_extent=8, seed=7304)
+    handle = bb_d.layers[0].mlp.register_forward_hook(lambda _m, _i, o: o)
+    try:
+        mono_d = cuda_graph_blocks.Inkling2MonolithicBackboneRunner(allow_cpu_for_test=True)
+        bb_d._halo_inkling2_monolithic_runner = mono_d
+        ids_d = torch.randint(0, cfg_d.vocab_size, (1, 6))
+        pos_d = torch.arange(6).unsqueeze(0)
+        out_d = m_d(input_ids=ids_d, position_ids=pos_d, use_cache=False).logits
+        out_d.sum().backward()
+        assert mono_d._disabled is True and mono_d.is_captured is False
+    finally:
+        handle.remove()
+
+
+def test_wave7_monolithic_vram_solver_h200_and_80gb():
+    """In-Graph Selective Pool Compression solver fits Inkling-2-Mini 1k/4k/8k on H200 with 0 recompute, activates
+    minimal sliding-call compression under tighter VRAM, and refuses capture cleanly before allocating a mempool
+    on 80 GB GPUs when even max compression exceeds ``avail - 20 GiB``."""
+    gib = 1 << 30
+    reserve = 20 * gib
+    hidden, dtype_b = 2304, 2
+    num_calls, max_comp = 48, 40
+
+    # H200 (~90 GiB free after 49.3 GiB weights): 1k, 4k, and 8k ALL fit at 0 compression!
+    avail_h200 = 90 * gib
+    fits_1k, comp_1k, est_1k = cuda_graph_blocks._solve_monolithic_compression(
+        num_calls=num_calls,
+        max_compressible=max_comp,
+        x_bytes=1024 * hidden * dtype_b,
+        avail_bytes=avail_h200,
+        reserve_bytes=reserve,
+        n_seams=0,
+    )
+    fits_4k, comp_4k, est_4k = cuda_graph_blocks._solve_monolithic_compression(
+        num_calls=num_calls,
+        max_compressible=max_comp,
+        x_bytes=4096 * hidden * dtype_b,
+        avail_bytes=avail_h200,
+        reserve_bytes=reserve,
+        n_seams=8,
+    )
+    fits_8k, comp_8k, est_8k = cuda_graph_blocks._solve_monolithic_compression(
+        num_calls=num_calls,
+        max_compressible=max_comp,
+        x_bytes=8192 * hidden * dtype_b,
+        avail_bytes=avail_h200,
+        reserve_bytes=reserve,
+        n_seams=8,
+    )
+    assert fits_1k and comp_1k == 0 and est_1k < 10 * gib
+    assert fits_4k and comp_4k == 0 and 30 * gib <= est_4k <= 35 * gib
+    assert fits_8k and comp_8k == 0 and 60 * gib <= est_8k <= 68 * gib
+
+    # Tighter H200 state (80 GiB free -> 60 GiB budget @ 8k): solves exact minimum sliding calls to fit <= 60 GiB!
+    fits_8k_tight, comp_8k_tight, est_8k_tight = cuda_graph_blocks._solve_monolithic_compression(
+        num_calls=num_calls,
+        max_compressible=max_comp,
+        x_bytes=8192 * hidden * dtype_b,
+        avail_bytes=80 * gib,
+        reserve_bytes=reserve,
+        n_seams=8,
+    )
+    assert fits_8k_tight and 1 <= comp_8k_tight <= 10 and est_8k_tight <= 60 * gib
+
+    # 80 GB GPU (29 GiB free -> 9 GiB budget @ 4k): even full 40/40 compression exceeds 9 GiB -> cleanly declines!
+    fits_80g, comp_80g, _ = cuda_graph_blocks._solve_monolithic_compression(
+        num_calls=num_calls,
+        max_compressible=max_comp,
+        x_bytes=4096 * hidden * dtype_b,
+        avail_bytes=29 * gib,
+        reserve_bytes=reserve,
+        n_seams=8,
+    )
+    assert not fits_80g and comp_80g == max_comp
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

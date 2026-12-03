@@ -43,7 +43,16 @@ _DEFAULT_WARMUP_ITERS = 2
 # (~10.13 MiB/tok, ~48x sum(x_nbytes)) and 80.95 GiB at 8192 tokens (~10.12 MiB/tok).
 _DEFAULT_MIN_FREE_GB = 20.0
 _DEFAULT_MAX_TOKENS = 4096
+_DEFAULT_MONOLITHIC_MAX_TOKENS = 8192
 _EST_POOL_PER_X_BYTES_MULT = 50
+# Measured live on Hopper H200 (139.8 GiB) Inkling-2-Mini 48-call eager TIER_0: 29.43 GiB at 4k (~34.9x sum(x_bytes))
+# and 54.91 GiB at 8k (~32.5x sum(x_bytes)). Monolithic / segment capture eliminates the 96 piecewise d_block_states
+# boundary buffers, so ~36x x_bytes per uncompressed call plus ~8x x_bytes per compressed (in-graph checkpointed) call
+# plus ~10x x_bytes per full-attention seam bounds total pool usage conservatively with >=20 GiB safety reserve.
+_MONO_UNCOMPRESSED_CALL_MULT = 36
+_MONO_COMPRESSED_CALL_MULT = 8
+_MONO_SEAM_MULT = 10
+_MONO_BASE_SCRATCH_MULT = 48
 _POS_I32_CACHE_ATTR = "_inkling2_pos_i32_cache"
 _GRAPH_FORCE_POS_ATTR = "_halo_graph_force_pos"
 _tls = threading.local()
@@ -53,6 +62,78 @@ def static_cuda_graphs_enabled() -> bool:
     """Opt-out switch for Inkling 2 piecewise static-shape CUDA Graphs (enabled by default)."""
     raw = os.environ.get("HALO_STATIC_CUDA_GRAPHS", "1").strip().lower()
     return raw not in {"0", "false", "off", "no"}
+
+
+def monolithic_cuda_graphs_enabled() -> bool:
+    """Opt-out switch for Inkling 2 monolithic/segment-chained backbone CUDA Graphs (enabled by default)."""
+    if not static_cuda_graphs_enabled():
+        return False
+    raw = os.environ.get("HALO_MONOLITHIC_CUDA_GRAPHS", "1").strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
+def _max_monolithic_capture_tokens() -> int:
+    """Maximum ``batch_size * seq_len`` tokens eligible for monolithic backbone CUDA Graph capture (default 8192;
+    0 disables the token cap; still bounded by live pre-capture VRAM headroom + in-graph pool compression)."""
+    raw = os.environ.get("HALO_MONOLITHIC_CUDA_GRAPHS_MAX_TOKENS", "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    return _DEFAULT_MONOLITHIC_MAX_TOKENS
+
+
+def _estimate_monolithic_pool_bytes(
+    *,
+    num_calls: int,
+    x_bytes: int,
+    n_compressed: int = 0,
+    n_seams: int = 0,
+) -> int:
+    """Estimate private CUDA Graph pool VRAM for a monolithic/segment-chained Inkling 2 backbone capture."""
+    n_comp = max(0, min(int(n_compressed), int(num_calls)))
+    n_uncomp = max(0, int(num_calls) - n_comp)
+    mult = (
+        n_uncomp * _MONO_UNCOMPRESSED_CALL_MULT
+        + n_comp * _MONO_COMPRESSED_CALL_MULT
+        + max(0, int(n_seams)) * _MONO_SEAM_MULT
+        + _MONO_BASE_SCRATCH_MULT
+    )
+    return mult * max(0, int(x_bytes))
+
+
+def _solve_monolithic_compression(
+    *,
+    num_calls: int,
+    max_compressible: int,
+    x_bytes: int,
+    avail_bytes: int,
+    reserve_bytes: int,
+    n_seams: int = 0,
+) -> tuple[bool, int, int]:
+    """Return ``(fits, n_compress, est_pool_bytes)`` choosing 0 recompute when pure ``TIER_0`` fits inside
+    ``avail_bytes - reserve_bytes``, otherwise the minimum number of in-graph checkpointed sliding calls
+    (``<= max_compressible``) required to stay strictly within VRAM headroom."""
+    budget = int(avail_bytes) - int(reserve_bytes)
+    est_t0 = _estimate_monolithic_pool_bytes(num_calls=num_calls, x_bytes=x_bytes, n_compressed=0, n_seams=n_seams)
+    if budget <= 0:
+        return False, 0, est_t0
+    if est_t0 <= budget:
+        return True, 0, est_t0
+    per_call_saving = (_MONO_UNCOMPRESSED_CALL_MULT - _MONO_COMPRESSED_CALL_MULT) * max(1, int(x_bytes))
+    deficit = est_t0 - budget
+    needed = (deficit + per_call_saving - 1) // per_call_saving
+    cap = max(0, min(int(max_compressible), int(num_calls)))
+    if needed > cap:
+        est_min = _estimate_monolithic_pool_bytes(
+            num_calls=num_calls, x_bytes=x_bytes, n_compressed=cap, n_seams=n_seams
+        )
+        return False, cap, est_min
+    est_chosen = _estimate_monolithic_pool_bytes(
+        num_calls=num_calls, x_bytes=x_bytes, n_compressed=needed, n_seams=n_seams
+    )
+    return True, int(needed), est_chosen
 
 
 def _min_free_capture_bytes() -> int:
@@ -338,6 +419,7 @@ def _capture_slots_two_phase(
     device: torch.device,
     num_warmup_iters: int = _DEFAULT_WARMUP_ITERS,
     fwd_input_links: dict[int, tuple[tuple[int, int, int], ...]] | None = None,
+    inherit_link_requires_grad: bool = False,
 ) -> tuple[_StaticGraphSlot, ...]:
     """Capture ``N`` ordered subgraphs in two lifetime-isomorphic phases over ONE shared ``graph_pool_handle``:
     Phase 1 captures forwards ``0..N-1`` holding saved activations alive (disjoint memory per invocation, including
@@ -401,7 +483,19 @@ def _capture_slots_two_phase(
                         and src_tensor.dtype == orig_in.dtype
                         and src_tensor.device == orig_in.device
                     ):
-                        user_inputs_list[in_pos] = src_tensor.detach().requires_grad_(orig_in.requires_grad)
+                        live_src = live_fwd_outputs[src_slot]
+                        req_g = (
+                            bool(live_src[src_out].requires_grad)
+                            if (inherit_link_requires_grad and live_src is not None)
+                            else orig_in.requires_grad
+                        )
+                        user_inputs_list[in_pos] = src_tensor.detach().requires_grad_(req_g)
+                    elif inherit_link_requires_grad:
+                        raise RuntimeError(
+                            f"Monolithic carry link mismatch at slot {idx} input {in_pos}: "
+                            f"src=({tuple(src_tensor.shape)}, {src_tensor.dtype}, {src_tensor.device}) vs "
+                            f"dst=({tuple(orig_in.shape)}, {orig_in.dtype}, {orig_in.device})"
+                        )
             user_inputs = tuple(user_inputs_list)
             effective_user_inputs.append(user_inputs)
             with torch.cuda.graph(fwd_graphs[idx], stream=capture_stream, pool=mempool):
@@ -1296,4 +1390,524 @@ def get_or_create_inkling2_graph_runner(backbone: nn.Module) -> Inkling2StaticGr
     if not isinstance(runner, Inkling2StaticGraphRunner):
         runner = Inkling2StaticGraphRunner()
         backbone._halo_inkling2_graph_runner = runner
+    return runner
+
+
+def _check_monolithic_backbone_plain(backbone: nn.Module, *, allow_cpu: bool = False) -> tuple[bool, str]:
+    """Verify single-GPU non-DTensor hook-free eligibility across the ENTIRE captured backbone (all ``layers``
+    including ``mlp``/``gate``/``act_fn``, plus ``message_input``, ``final_input``, and ``norm``)."""
+    if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+        return False, f"distributed world_size={dist.get_world_size()} > 1"
+    try:
+        from halo.models.moe.balancing import _expert_load_weights  # noqa: PLC0415
+
+        if _expert_load_weights.get() is not None:
+            return False, "dynamic expert_load_token_weights active"
+    except Exception:
+        pass
+    roots: list[tuple[str, nn.Module]] = []
+    layers = getattr(backbone, "layers", None)
+    if not layers:
+        return False, "backbone has no layers"
+    for idx, layer in enumerate(layers):
+        roots.append((f"layers[{idx}]", layer))
+    for attr in ("message_input", "final_input", "norm"):
+        sub = getattr(backbone, attr, None)
+        if isinstance(sub, nn.Module):
+            roots.append((attr, sub))
+    for root_name, root_mod in roots:
+        for name, sub in root_mod.named_modules():
+            if _has_any_hooks(sub):
+                loc = f"{root_name}.{name}" if name else root_name
+                return False, f"module hook on captured submodule {loc}"
+        for p_name, param in root_mod.named_parameters():
+            if _is_dtensor(param):
+                return False, f"DTensor parameter {root_name}.{p_name}"
+            if not allow_cpu and not param.is_cuda:
+                return False, f"non-CUDA parameter {root_name}.{p_name} ({param.device})"
+        for b_name, buf in root_mod.named_buffers():
+            if _is_dtensor(buf):
+                return False, f"DTensor buffer {root_name}.{b_name}"
+            if buf.requires_grad:
+                return False, f"trainable buffer {root_name}.{b_name}"
+    return True, ""
+
+
+def _collect_backbone_guards(
+    backbone: nn.Module,
+) -> tuple[tuple[nn.Parameter | torch.Tensor, int, bool], ...]:
+    """Snapshot pointer & ``requires_grad`` guards across every parameter plus router balancing buffers."""
+    seen: set[int] = set()
+    guards: list[tuple[nn.Parameter | torch.Tensor, int, bool]] = []
+    modules: list[nn.Module] = list(getattr(backbone, "layers", ()))
+    for attr in ("message_input", "final_input", "norm"):
+        sub = getattr(backbone, attr, None)
+        if isinstance(sub, nn.Module):
+            modules.append(sub)
+    for mod in modules:
+        for p in mod.parameters():
+            if id(p) not in seen:
+                seen.add(id(p))
+                guards.append((p, p.data_ptr(), bool(p.requires_grad)))
+        mlp = getattr(mod, "mlp", None)
+        if isinstance(mlp, nn.Module):
+            for buf_attr in ("balancing_biases", "expert_load_counter"):
+                buf = getattr(mlp, buf_attr, None)
+                if isinstance(buf, torch.Tensor) and id(buf) not in seen:
+                    seen.add(id(buf))
+                    guards.append((buf, buf.data_ptr(), bool(buf.requires_grad)))
+    return tuple(guards)
+
+
+def _snapshot_expert_load_counters(backbone: nn.Module) -> list[tuple[nn.Module, torch.Tensor]]:
+    """Clone router ``expert_load_counter`` tensors before capture warmup so dummy warmup passes never pollute
+    live ``BalancingBiasCallback`` counts."""
+    saved: list[tuple[nn.Module, torch.Tensor]] = []
+    seen: set[int] = set()
+    for layer in getattr(backbone, "layers", ()):
+        mlp = getattr(layer, "mlp", None)
+        if not isinstance(mlp, nn.Module) or id(mlp) in seen:
+            continue
+        seen.add(id(mlp))
+        counter = getattr(mlp, "expert_load_counter", None)
+        if isinstance(counter, torch.Tensor):
+            saved.append((mlp, counter.detach().clone()))
+    return saved
+
+
+def _restore_expert_load_counters(saved: list[tuple[nn.Module, torch.Tensor]]) -> None:
+    with torch.no_grad():
+        for mlp, snap in saved:
+            counter = getattr(mlp, "expert_load_counter", None)
+            if isinstance(counter, torch.Tensor) and counter.shape == snap.shape:
+                counter.copy_(snap)
+
+
+@dataclass(frozen=True)
+class MonolithicBackboneSignature:
+    """Immutable capture key for :class:`Inkling2MonolithicBackboneRunner`."""
+
+    batch_size: int
+    seq_len: int
+    hidden_size: int
+    x_dtype: torch.dtype
+    x_requires_grad: bool
+    pos_shape: tuple[int, ...]
+    pos_dtype: torch.dtype
+    autocast_enabled: bool
+    autocast_dtype: torch.dtype | None
+    device: torch.device
+
+
+@dataclass(frozen=True)
+class MonolithicBuildPlan:
+    """Segment specs, zero-copy carry links, and optional eager full-attention seams built for one backbone."""
+
+    specs: tuple[
+        tuple[
+            Callable[..., torch.Tensor | tuple[torch.Tensor, ...]],
+            tuple[torch.Tensor, ...],
+            tuple[nn.Parameter, ...],
+            bool,
+        ],
+        ...,
+    ]
+    fwd_input_links: dict[int, tuple[tuple[int, int, int], ...]]
+    seam_runners: tuple[Callable[..., torch.Tensor], ...]
+    seam_carry_counts: tuple[int, ...]
+    num_calls: int
+    compressed_calls: tuple[int, ...]
+    extra_bytes: int
+
+
+class Inkling2MonolithicBackboneRunner:
+    """Monolithic / full-seam-chained backbone CUDA Graph runner for Inkling 2 and Inkling-2-Mini.
+
+    Absorbs ALL Pieces A/B/C, ALL sliding-window ``inkling2_relative_attention`` calls, ALL single-GPU SonicMoE
+    (QuACK symbolic ``run_gemm_plan`` + device-side routing sort / ``cu_seqlens`` / ``lpt_perm``) calls, ALL looped
+    ``message_input`` calls, ``block_states`` updates, ``final_input``, and final ``norm`` into:
+    - **1 Fwd + 1 Bwd (`2` graphs total)** whenever ``seq_len <= rel_extent`` (0 seams!), or
+    - **(F + 1) Fwd + (F + 1) Bwd (`18` graphs on 48-call Mini)** on packed ``seq_len > rel_extent``, breaking ONLY
+      at the ``F`` full-attention distant-prefix cores while zero-copy linking every carry tensor across segments.
+
+    Includes automatic In-Graph Selective Pool Compression (``scoped_checkpoint_func`` on the cheapest sliding calls
+    when pure ``TIER_0`` exceeds ``avail_vram - 20 GiB``) and falls back cleanly to piecewise or eager execution."""
+
+    def __init__(self, *, allow_cpu_for_test: bool = False) -> None:
+        self._allow_cpu_for_test = allow_cpu_for_test
+        self._disabled: bool = not monolithic_cuda_graphs_enabled()
+        self._failed: bool = False
+        self._captured: bool = False
+
+        self._observed_sig: MonolithicBackboneSignature | None = None
+        self._captured_sig: MonolithicBackboneSignature | None = None
+        self._captured_pool_bytes: int = 0
+        self._captured_extra_bytes: int = 0
+        self._captured_num_calls: int = 0
+        self._captured_compressed_calls: tuple[int, ...] = ()
+        self._abandoned_sigs: set[tuple[int, int, torch.device, bool, torch.dtype | None]] = set()
+        self._skip_logged: bool = False
+
+        self._param_guards: tuple[tuple[nn.Parameter | torch.Tensor, int, bool], ...] = ()
+        self._slots: tuple[_StaticGraphSlot, ...] = ()
+        self._seam_runners: tuple[Callable[..., torch.Tensor], ...] = ()
+        self._seam_carry_counts: tuple[int, ...] = ()
+        self._shared_pos_ids: torch.Tensor | None = None
+        self._shared_pos_i32: torch.Tensor | None = None
+
+        self._in_flight_replay: bool = False
+        self._replay_gen: int = 0
+
+    @property
+    def is_captured(self) -> bool:
+        return self._captured
+
+    @property
+    def num_segments(self) -> int:
+        return len(self._slots)
+
+    @property
+    def num_seams(self) -> int:
+        return len(self._seam_runners)
+
+    @property
+    def compressed_calls(self) -> tuple[int, ...]:
+        return self._captured_compressed_calls
+
+    @property
+    def captured_pool_bytes(self) -> int:
+        return self._captured_pool_bytes if self._captured else 0
+
+    @property
+    def captured_extra_bytes(self) -> int:
+        return self._captured_extra_bytes if self._captured else 0
+
+    def _log_skip_once(self, reason: str) -> None:
+        if not self._skip_logged and is_global_main_process():
+            self._skip_logged = True
+            logger.info(f"Inkling2MonolithicBackboneRunner skipped capture: {reason}; falling back.")
+
+    @staticmethod
+    def _sig_key(
+        batch_size: int,
+        seq_len: int,
+        device: torch.device,
+        ac_enabled: bool,
+        ac_dtype: torch.dtype | None,
+    ) -> tuple[int, int, torch.device, bool, torch.dtype | None]:
+        return (batch_size, seq_len, device, ac_enabled, ac_dtype)
+
+    def invalidate(self, *, abandon: bool = False) -> None:
+        if abandon and self._captured_sig is not None:
+            sig = self._captured_sig
+            self._abandoned_sigs.add(
+                self._sig_key(sig.batch_size, sig.seq_len, sig.device, sig.autocast_enabled, sig.autocast_dtype)
+            )
+        self._captured = False
+        self._in_flight_replay = False
+        self._captured_sig = None
+        self._captured_pool_bytes = 0
+        self._captured_extra_bytes = 0
+        self._captured_num_calls = 0
+        self._captured_compressed_calls = ()
+        self._param_guards = ()
+        self._slots = ()
+        self._seam_runners = ()
+        self._seam_carry_counts = ()
+        self._shared_pos_ids = None
+        self._shared_pos_i32 = None
+
+    def _clear_in_flight(self, gen: int) -> None:
+        if self._replay_gen == gen:
+            self._in_flight_replay = False
+
+    def _track_step_output(self, output: torch.Tensor) -> None:
+        if output.requires_grad and output.grad_fn is not None:
+            self._replay_gen += 1
+            gen = self._replay_gen
+            self._in_flight_replay = True
+            weakref.finalize(output.grad_fn, self._clear_in_flight, gen)
+
+    def _available_vram_bytes(self, device: torch.device) -> int | None:
+        if device.type != "cuda":
+            return (1 << 40) if self._allow_cpu_for_test else None
+        try:
+            free_mem, _total_mem = torch.cuda.mem_get_info(device)
+            cached_free = max(0, int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device)))
+            return int(free_mem) + cached_free
+        except Exception:
+            return None
+
+    def _copy_shared_pos(self, position_ids: torch.Tensor) -> torch.Tensor:
+        assert self._shared_pos_ids is not None and self._shared_pos_i32 is not None
+        if self._shared_pos_ids.data_ptr() != position_ids.data_ptr():
+            self._shared_pos_ids.copy_(position_ids)
+        self._shared_pos_i32.copy_(position_ids)
+        return self._shared_pos_ids
+
+    def _matches_sig(
+        self,
+        sig: MonolithicBackboneSignature,
+        inputs_embeds: torch.Tensor,
+        position_ids: torch.Tensor,
+        ac_enabled: bool,
+        ac_dtype: torch.dtype | None,
+    ) -> bool:
+        return (
+            sig.batch_size == int(inputs_embeds.shape[0])
+            and sig.seq_len == int(inputs_embeds.shape[1])
+            and sig.hidden_size == int(inputs_embeds.shape[2])
+            and sig.x_dtype == inputs_embeds.dtype
+            and sig.x_requires_grad == bool(inputs_embeds.requires_grad)
+            and sig.pos_shape == tuple(position_ids.shape)
+            and sig.pos_dtype == position_ids.dtype
+            and sig.autocast_enabled == ac_enabled
+            and sig.autocast_dtype == ac_dtype
+            and sig.device == inputs_embeds.device
+        )
+
+    def _try_capture(
+        self,
+        backbone: nn.Module,
+        sig: MonolithicBackboneSignature,
+        *,
+        plan_meta_fn: Callable[[nn.Module, int], tuple[int, int, int] | None],
+        build_plan_fn: Callable[
+            [nn.Module, MonolithicBackboneSignature, torch.Tensor, int], MonolithicBuildPlan | None
+        ],
+    ) -> bool:
+        meta = plan_meta_fn(backbone, sig.seq_len)
+        if meta is None:
+            self._log_skip_once("backbone schedule ineligible for monolithic capture")
+            return False
+        num_calls, max_compressible, n_seams = meta
+        x_bytes = sig.batch_size * sig.seq_len * sig.hidden_size * sig.x_dtype.itemsize
+        avail = self._available_vram_bytes(sig.device)
+        if avail is None:
+            self._log_skip_once("unable to query free VRAM before monolithic capture")
+            return False
+        reserve = _min_free_capture_bytes()
+        fits, n_compress, est_pool = _solve_monolithic_compression(
+            num_calls=num_calls,
+            max_compressible=max_compressible,
+            x_bytes=x_bytes,
+            avail_bytes=avail,
+            reserve_bytes=reserve,
+            n_seams=n_seams,
+        )
+        if not fits:
+            self._log_skip_once(
+                f"available VRAM {avail / (1 << 30):.2f} GiB < required {(est_pool + reserve) / (1 << 30):.2f} GiB "
+                f"(min_pool={est_pool / (1 << 30):.2f} GiB at {n_compress}/{max_compressible} compressed + "
+                f"reserve={reserve / (1 << 30):.1f} GiB)"
+            )
+            return False
+
+        t0 = time.perf_counter()
+        device = sig.device
+        saved_counters = _snapshot_expert_load_counters(backbone)
+        try:
+            is_cuda = device.type == "cuda" and torch.cuda.is_available()
+            if is_cuda:
+                torch.cuda.empty_cache()
+            pre_alloc = int(torch.cuda.memory_allocated(device)) if is_cuda else 0
+
+            seq_arange = torch.arange(sig.pos_shape[-1], device=device, dtype=sig.pos_dtype)
+            shared_pos_ids = seq_arange.unsqueeze(0).expand(sig.pos_shape).contiguous()
+            shared_pos_i32 = shared_pos_ids.to(dtype=torch.int32).contiguous()
+            setattr(shared_pos_ids, _POS_I32_CACHE_ATTR, shared_pos_i32)
+            setattr(shared_pos_ids, _GRAPH_FORCE_POS_ATTR, True)
+
+            plan = build_plan_fn(backbone, sig, shared_pos_ids, n_compress)
+            if plan is None or not plan.specs:
+                self._log_skip_once("monolithic segment builder returned ineligible plan")
+                return False
+
+            slots = _capture_slots_two_phase(
+                specs=plan.specs,
+                autocast_enabled=sig.autocast_enabled,
+                autocast_dtype=sig.autocast_dtype,
+                device=device,
+                num_warmup_iters=_DEFAULT_WARMUP_ITERS,
+                fwd_input_links=plan.fwd_input_links,
+                inherit_link_requires_grad=True,
+            )
+            post_alloc = int(torch.cuda.memory_allocated(device)) if is_cuda else 0
+            pool_bytes = max(0, post_alloc - pre_alloc)
+            extra_bytes = int(shared_pos_ids.nbytes + shared_pos_i32.nbytes) + int(plan.extra_bytes)
+        except Exception as exc:
+            self._failed = True
+            self.invalidate()
+            if is_global_main_process():
+                logger.warning(f"Inkling2MonolithicBackboneRunner capture failed ({exc!r}); falling back.")
+            return False
+        finally:
+            _restore_expert_load_counters(saved_counters)
+
+        self._slots = slots
+        self._seam_runners = plan.seam_runners
+        self._seam_carry_counts = plan.seam_carry_counts
+        self._shared_pos_ids = shared_pos_ids
+        self._shared_pos_i32 = shared_pos_i32
+        self._param_guards = _collect_backbone_guards(backbone)
+        self._captured_sig = sig
+        self._captured_pool_bytes = pool_bytes
+        self._captured_extra_bytes = extra_bytes
+        self._captured_num_calls = plan.num_calls
+        self._captured_compressed_calls = plan.compressed_calls
+        self._captured = True
+
+        if is_global_main_process():
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            logger.info(
+                f"Inkling2MonolithicBackboneRunner captured {len(slots)} segment(s) ({2 * len(slots)} graphs, "
+                f"{len(plan.seam_runners)} full-attn seam(s), {len(plan.compressed_calls)}/{plan.num_calls} "
+                f"compressed) for ({sig.batch_size}x{sig.seq_len}, {sig.x_dtype}) in {elapsed_ms:.1f} ms "
+                f"(pool={pool_bytes / (1 << 30):.2f} GiB, est={est_pool / (1 << 30):.2f} GiB)."
+            )
+        return True
+
+    def _replay_captured(self, inputs_embeds: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        pos_arg = self._copy_shared_pos(position_ids)
+        slots = self._slots
+        slot0 = slots[0]
+        # Segment 0: user inputs are (inputs_embeds, pos_arg); pos_arg already copied in-place (skip bit 1).
+        out = _StaticGraphSlotFn.apply(slot0, 1 << 1, inputs_embeds, pos_arg, *slot0.trainable_params)
+
+        for seam_idx, seam_fn in enumerate(self._seam_runners):
+            assert isinstance(out, tuple) and len(out) >= 5
+            q_s, k_s, v_s, r_s, sinks = out[0], out[1], out[2], out[3], out[4]
+            carry = out[5:]
+            attn_out = seam_fn(q_s, k_s, v_s, r_s, sinks, position_ids)
+            next_slot = slots[seam_idx + 1]
+            # Segment seam_idx + 1 inputs: (attn_out, *carry, pos_arg). Carry tensors + pos_arg are zero-copy linked!
+            n_carry = len(carry)
+            skip_mask = 0
+            for c_i in range(n_carry):
+                skip_mask |= 1 << (1 + c_i)
+            skip_mask |= 1 << (1 + n_carry)
+            out = _StaticGraphSlotFn.apply(
+                next_slot, skip_mask, attn_out, *carry, pos_arg, *next_slot.trainable_params
+            )
+
+        assert isinstance(out, torch.Tensor)
+        self._track_step_output(out)
+        return out
+
+    def is_observing_pending(self, inputs_embeds: torch.Tensor, position_ids: torch.Tensor) -> bool:
+        """True after Step 1 recorded ``_observed_sig`` so the caller runs Step 1 eager directly instead of starting
+        piecewise graph observation that Step 2's monolithic capture will supersede."""
+        if self._captured or self._disabled or self._failed or self._observed_sig is None:
+            return False
+        device = inputs_embeds.device
+        ac_enabled = bool(torch.is_autocast_enabled("cuda")) if device.type == "cuda" else False
+        ac_dtype = torch.get_autocast_dtype("cuda") if ac_enabled else None
+        cur_key = self._sig_key(int(inputs_embeds.shape[0]), int(inputs_embeds.shape[1]), device, ac_enabled, ac_dtype)
+        if cur_key in self._abandoned_sigs:
+            return False
+        return self._matches_sig(self._observed_sig, inputs_embeds, position_ids, ac_enabled, ac_dtype)
+
+    def try_run_backbone(
+        self,
+        backbone: nn.Module,
+        inputs_embeds: torch.Tensor,
+        position_ids: torch.Tensor,
+        *,
+        all_uncheckpointed: bool,
+        plan_meta_fn: Callable[[nn.Module, int], tuple[int, int, int] | None],
+        build_plan_fn: Callable[
+            [nn.Module, MonolithicBackboneSignature, torch.Tensor, int], MonolithicBuildPlan | None
+        ],
+    ) -> torch.Tensor | None:
+        """Observe on step 1, capture+replay on step 2, and replay on steady-state steps; returns ``None`` whenever
+        the caller should run the normal eager/piecewise path instead."""
+        if not all_uncheckpointed:
+            if self._captured:
+                self.invalidate(abandon=True)
+            return None
+        if (
+            self._disabled
+            or self._failed
+            or inputs_embeds.ndim != 3
+            or (
+                not self._allow_cpu_for_test and (inputs_embeds.device.type != "cuda" or not torch.cuda.is_available())
+            )
+        ):
+            return None
+
+        device = inputs_embeds.device
+        batch_size = int(inputs_embeds.shape[0])
+        seq_len = int(inputs_embeds.shape[1])
+        ac_enabled = bool(torch.is_autocast_enabled("cuda")) if device.type == "cuda" else False
+        ac_dtype = torch.get_autocast_dtype("cuda") if ac_enabled else None
+        cur_key = self._sig_key(batch_size, seq_len, device, ac_enabled, ac_dtype)
+
+        if self._captured:
+            if self._in_flight_replay:
+                return None
+            sig = self._captured_sig
+            assert sig is not None
+            if self._matches_sig(sig, inputs_embeds, position_ids, ac_enabled, ac_dtype) and _validate_param_guards(
+                self._param_guards
+            ):
+                return self._replay_captured(inputs_embeds, position_ids)
+            if not _validate_param_guards(self._param_guards):
+                self.invalidate()
+            return None
+
+        if cur_key in self._abandoned_sigs:
+            return None
+
+        total_tokens = batch_size * seq_len
+        max_tokens = _max_monolithic_capture_tokens()
+        if max_tokens > 0 and total_tokens > max_tokens and not self._allow_cpu_for_test:
+            self._log_skip_once(
+                f"tokens={total_tokens} ({batch_size}x{seq_len}) exceeds "
+                f"HALO_MONOLITHIC_CUDA_GRAPHS_MAX_TOKENS={max_tokens}"
+            )
+            self._abandoned_sigs.add(cur_key)
+            return None
+
+        max_seq = _max_capture_seq_len()
+        if max_seq > 0 and seq_len > max_seq and not self._allow_cpu_for_test:
+            self._log_skip_once(f"seq_len={seq_len} exceeds HALO_STATIC_CUDA_GRAPHS_MAX_SEQ={max_seq}")
+            self._abandoned_sigs.add(cur_key)
+            return None
+
+        plain_ok, plain_reason = _check_monolithic_backbone_plain(backbone, allow_cpu=self._allow_cpu_for_test)
+        if not plain_ok:
+            self._disabled = True
+            self._log_skip_once(plain_reason)
+            return None
+
+        if self._observed_sig is not None and self._matches_sig(
+            self._observed_sig, inputs_embeds, position_ids, ac_enabled, ac_dtype
+        ):
+            if self._try_capture(backbone, self._observed_sig, plan_meta_fn=plan_meta_fn, build_plan_fn=build_plan_fn):
+                return self._replay_captured(inputs_embeds, position_ids)
+            self._abandoned_sigs.add(cur_key)
+            return None
+
+        # Step 1: record signature and return None so eager forward warms all kernels & router counters.
+        self._observed_sig = MonolithicBackboneSignature(
+            batch_size=batch_size,
+            seq_len=seq_len,
+            hidden_size=int(inputs_embeds.shape[2]),
+            x_dtype=inputs_embeds.dtype,
+            x_requires_grad=bool(inputs_embeds.requires_grad),
+            pos_shape=tuple(position_ids.shape),
+            pos_dtype=position_ids.dtype,
+            autocast_enabled=ac_enabled,
+            autocast_dtype=ac_dtype,
+            device=device,
+        )
+        return None
+
+
+def get_or_create_inkling2_monolithic_runner(backbone: nn.Module) -> Inkling2MonolithicBackboneRunner:
+    """Attach and return a persistent :class:`Inkling2MonolithicBackboneRunner` on ``backbone``."""
+    runner = getattr(backbone, "_halo_inkling2_monolithic_runner", None)
+    if not isinstance(runner, Inkling2MonolithicBackboneRunner):
+        runner = Inkling2MonolithicBackboneRunner()
+        backbone._halo_inkling2_monolithic_runner = runner
     return runner

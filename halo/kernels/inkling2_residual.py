@@ -28,6 +28,8 @@ _DQ_MIN_ROWS_PER_TILE = 64
 _K0_BLOCK_H = 512
 _SINGLE_PASS_MAX_M = 4
 _SINGLE_PASS_MAX_H = 4096
+_STREAM_M8_MAX_M = 8
+_STREAM_M8_MAX_Q = 4
 
 
 def supports_inkling2_residual() -> bool:
@@ -55,6 +57,27 @@ def _uses_triton(
 
 def _can_single_pass(m_pad: int, hidden: int) -> bool:
     return m_pad <= _SINGLE_PASS_MAX_M and 1 <= hidden <= _SINGLE_PASS_MAX_H
+
+
+def _can_m8_stream(m_pad: int, q_pad: int, hidden: int) -> bool:
+    """Register-only scalar-accumulator streaming path for ``4 < M_PAD <= 8, Q_PAD <= 4`` (zero 3D spill buffers,
+    L2-hot second pass, and optional fused trailing Gemma-mode RMSNorm + cast)."""
+    return _SINGLE_PASS_MAX_M < m_pad <= _STREAM_M8_MAX_M and 1 <= q_pad <= _STREAM_M8_MAX_Q and hidden >= 1
+
+
+def _can_fused_norm_residual(m_pad: int, q_pad: int, hidden: int) -> bool:
+    return _can_single_pass(m_pad, hidden) or _can_m8_stream(m_pad, q_pad, hidden)
+
+
+def _m8_stream_block_cfg(hidden: int) -> tuple[int, int]:
+    """Return ``(BLOCK_H, num_warps)`` keeping per-thread register footprint low (<=16 fp32 ``x`` values/thread)
+    while streaming ``H`` in <=5 chunks at ``H=2304`` so each token's ``block_states`` slice stays L2-hot."""
+    if hidden >= 512:
+        return 512, 8
+    if hidden >= 256:
+        return 256, 4
+    block_h = 16 if triton is None else max(16, triton.next_power_of_2(hidden))
+    return block_h, 4
 
 
 def _eager_attention_residual(
@@ -522,6 +545,467 @@ if triton is not None:
                 if write_dp != 0:
                     dx_p = tl.sum(tl.where(is_p[:, None], dx, 0.0), axis=0)
                     tl.store(d_p_ptr + n * H + h_offs, dx_p.to(d_p_ptr.dtype.element_ty), mask=h_mask)
+
+    @triton.jit(
+        do_not_specialize=["S", "K", "Q"],
+    )
+    def _attn_res_m8_stream_fwd_kernel(
+        bs_ptr,
+        p_ptr,
+        q_ptr,
+        norm_w_ptr,
+        out_ptr,
+        rstd_ptr,
+        weights_ptr,
+        rstd_out_ptr,
+        S,
+        K,
+        Q,
+        H,
+        stride_bs_b,
+        stride_bs_s,
+        stride_bs_k,
+        stride_p_b,
+        stride_p_s,
+        out_sn,
+        out_sq,
+        eps,
+        norm_eps,
+        inv_sqrt_h,
+        M_PAD: tl.constexpr,
+        Q_PAD: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        FUSE_NORM: tl.constexpr,
+    ):
+        """Register-only scalar-accumulator streaming attention residual (+ optional fused Gemma-mode RMSNorm + cast)
+        for ``4 < M_PAD <= 8, Q_PAD <= 4``. Eliminates the 3D ``(M_PAD, Q_PAD, BLOCK_H)`` spill accumulator of the
+        general tiled kernel by reducing ``sq_sum`` (``M_PAD`` scalars) and ``dot_qx`` (``M_PAD x Q_PAD`` scalars) per
+        ``BLOCK_H`` chunk while keeping each token's ``block_states`` slice L2-resident across passes."""
+        n = tl.program_id(0).to(tl.int64)
+        b = n // S
+        s = n % S
+        bs_base = b * stride_bs_b + s * stride_bs_s
+        p_base = b * stride_p_b + s * stride_p_s
+        m_total = K + 1
+
+        m_idx = tl.arange(0, M_PAD)
+        m_valid = m_idx < m_total
+        is_bs = m_idx < K
+        is_p = m_idx == K
+
+        sq_sum = tl.zeros((M_PAD,), dtype=tl.float32)
+        if Q_PAD == 1:
+            dot_qx = tl.zeros((M_PAD,), dtype=tl.float32)
+            for h0 in range(0, H, BLOCK_H):
+                h_offs = h0 + tl.arange(0, BLOCK_H)
+                h_mask = h_offs < H
+                bs_mask = is_bs[:, None] & h_mask[None, :]
+                x_bs = tl.load(
+                    bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                    mask=bs_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                x = tl.where(is_p[:, None], x_p[None, :], x_bs)
+                q_row = tl.load(q_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                sq_sum += tl.sum(x * x, axis=1)
+                dot_qx += tl.sum(x * q_row[None, :], axis=1)
+
+            rstd = tl.where(m_valid, tl.rsqrt(sq_sum / H + eps), 0.0)
+            tl.store(rstd_ptr + n * m_total + m_idx, rstd, mask=m_valid)
+            logits = tl.where(m_valid, dot_qx * rstd * inv_sqrt_h, float("-inf"))
+            max_l = tl.max(logits, axis=0)
+            exp_l = tl.where(m_valid, tl.exp(logits - max_l), 0.0)
+            w = exp_l / tl.sum(exp_l, axis=0)
+            tl.store(weights_ptr + n * m_total + m_idx, w, mask=m_valid)
+            wr = w * rstd
+
+            if FUSE_NORM:
+                y_sq_vec = tl.zeros((BLOCK_H,), dtype=tl.float32)
+                for h0 in range(0, H, BLOCK_H):
+                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_mask = h_offs < H
+                    bs_mask = is_bs[:, None] & h_mask[None, :]
+                    x_bs = tl.load(
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        mask=bs_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+                    x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                    x = tl.where(is_p[:, None], x_p[None, :], x_bs)
+                    y = tl.sum(x * wr[:, None], axis=0)
+                    y_sq_vec += y * y
+                rstd_out = tl.rsqrt(tl.sum(y_sq_vec, axis=0) / H + norm_eps)
+                tl.store(rstd_out_ptr + n, rstd_out)
+                for h0 in range(0, H, BLOCK_H):
+                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_mask = h_offs < H
+                    bs_mask = is_bs[:, None] & h_mask[None, :]
+                    x_bs = tl.load(
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        mask=bs_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+                    x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                    x = tl.where(is_p[:, None], x_p[None, :], x_bs)
+                    y = tl.sum(x * wr[:, None], axis=0)
+                    nw = tl.load(norm_w_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                    tl.store(out_ptr + n * H + h_offs, (y * rstd_out * nw).to(out_ptr.dtype.element_ty), mask=h_mask)
+            else:
+                for h0 in range(0, H, BLOCK_H):
+                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_mask = h_offs < H
+                    bs_mask = is_bs[:, None] & h_mask[None, :]
+                    x_bs = tl.load(
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        mask=bs_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+                    x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                    x = tl.where(is_p[:, None], x_p[None, :], x_bs)
+                    y = tl.sum(x * wr[:, None], axis=0)
+                    tl.store(out_ptr + n * H + h_offs, y.to(out_ptr.dtype.element_ty), mask=h_mask)
+        else:
+            q_idx = tl.arange(0, Q_PAD)
+            dot_qx = tl.zeros((M_PAD, Q_PAD), dtype=tl.float32)
+            for h0 in range(0, H, BLOCK_H):
+                h_offs = h0 + tl.arange(0, BLOCK_H)
+                h_mask = h_offs < H
+                bs_mask = is_bs[:, None] & h_mask[None, :]
+                x_bs = tl.load(
+                    bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                    mask=bs_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                x = tl.where(is_p[:, None], x_p[None, :], x_bs)
+                sq_sum += tl.sum(x * x, axis=1)
+                for qi in tl.static_range(Q_PAD):
+                    q_row = tl.load(q_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                    d_qi = tl.sum(x * q_row[None, :], axis=1)
+                    dot_qx += tl.where(q_idx[None, :] == qi, d_qi[:, None], 0.0)
+
+            rstd = tl.where(m_valid, tl.rsqrt(sq_sum / H + eps), 0.0)
+            tl.store(rstd_ptr + n * m_total + m_idx, rstd, mask=m_valid)
+            logits = tl.where(m_valid[:, None], dot_qx * rstd[:, None] * inv_sqrt_h, float("-inf"))
+            max_l = tl.max(logits, axis=0)
+            exp_l = tl.where(m_valid[:, None], tl.exp(logits - max_l[None, :]), 0.0)
+            w = exp_l / tl.sum(exp_l, axis=0)[None, :]
+            w_mask = m_valid[:, None] & (q_idx[None, :] < Q)
+            tl.store(weights_ptr + n * m_total * Q + m_idx[:, None] * Q + q_idx[None, :], w, mask=w_mask)
+            wr = w * rstd[:, None]
+
+            if FUSE_NORM:
+                y_sq = tl.zeros((Q_PAD,), dtype=tl.float32)
+                for h0 in range(0, H, BLOCK_H):
+                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_mask = h_offs < H
+                    bs_mask = is_bs[:, None] & h_mask[None, :]
+                    x_bs = tl.load(
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        mask=bs_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+                    x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                    x = tl.where(is_p[:, None], x_p[None, :], x_bs)
+                    for qi in tl.static_range(Q_PAD):
+                        wr_qi = tl.sum(tl.where(q_idx[None, :] == qi, wr, 0.0), axis=1)
+                        y_qi = tl.sum(x * wr_qi[:, None], axis=0)
+                        y_sq += tl.where(q_idx == qi, tl.sum(y_qi * y_qi, axis=0), 0.0)
+                rstd_out_vec = tl.rsqrt(y_sq / H + norm_eps)
+                tl.store(rstd_out_ptr + n * Q + q_idx, rstd_out_vec, mask=q_idx < Q)
+                for h0 in range(0, H, BLOCK_H):
+                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_mask = h_offs < H
+                    bs_mask = is_bs[:, None] & h_mask[None, :]
+                    x_bs = tl.load(
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        mask=bs_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+                    x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                    x = tl.where(is_p[:, None], x_p[None, :], x_bs)
+                    for qi in tl.static_range(Q_PAD):
+                        wr_qi = tl.sum(tl.where(q_idx[None, :] == qi, wr, 0.0), axis=1)
+                        y_qi = tl.sum(x * wr_qi[:, None], axis=0)
+                        rstd_o = tl.sum(tl.where(q_idx == qi, rstd_out_vec, 0.0), axis=0)
+                        nw = tl.load(norm_w_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                        tl.store(
+                            out_ptr + n * out_sn + qi * tl.cast(out_sq, tl.int64) + h_offs,
+                            (y_qi * rstd_o * nw).to(out_ptr.dtype.element_ty),
+                            mask=(qi < Q) & h_mask,
+                        )
+            else:
+                for h0 in range(0, H, BLOCK_H):
+                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_mask = h_offs < H
+                    bs_mask = is_bs[:, None] & h_mask[None, :]
+                    x_bs = tl.load(
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        mask=bs_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+                    x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                    x = tl.where(is_p[:, None], x_p[None, :], x_bs)
+                    for qi in tl.static_range(Q_PAD):
+                        wr_qi = tl.sum(tl.where(q_idx[None, :] == qi, wr, 0.0), axis=1)
+                        y_qi = tl.sum(x * wr_qi[:, None], axis=0)
+                        tl.store(
+                            out_ptr + n * out_sn + qi * tl.cast(out_sq, tl.int64) + h_offs,
+                            y_qi.to(out_ptr.dtype.element_ty),
+                            mask=(qi < Q) & h_mask,
+                        )
+
+    @triton.jit(
+        do_not_specialize=["S", "K", "Q", "save_d_scaled", "write_dbs", "write_dp", "write_dnw"],
+    )
+    def _attn_res_m8_stream_bwd_dx_kernel(
+        bs_ptr,
+        p_ptr,
+        q_ptr,
+        norm_w_ptr,
+        grad_out_ptr,
+        rstd_ptr,
+        weights_ptr,
+        rstd_out_ptr,
+        d_bs_ptr,
+        d_p_ptr,
+        d_scaled_ptr,
+        d_nw_row_ptr,
+        S,
+        K,
+        Q,
+        H,
+        stride_bs_b,
+        stride_bs_s,
+        stride_bs_k,
+        stride_p_b,
+        stride_p_s,
+        go_sn,
+        go_sq,
+        inv_sqrt_h,
+        save_d_scaled,
+        write_dbs,
+        write_dp,
+        write_dnw,
+        M_PAD: tl.constexpr,
+        Q_PAD: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        FUSE_NORM: tl.constexpr,
+    ):
+        """Register-only scalar-accumulator streaming backward for ``4 < M_PAD <= 8, Q_PAD <= 4`` (+ optional fused
+        RMSNorm backward in 2 passes using ``dw = <u, gws> - c_out * <u, y>`` with zero 3D spill buffers)."""
+        n = tl.program_id(0).to(tl.int64)
+        b = n // S
+        s = n % S
+        bs_base = b * stride_bs_b + s * stride_bs_s
+        p_base = b * stride_p_b + s * stride_p_s
+        m_total = K + 1
+
+        m_idx = tl.arange(0, M_PAD)
+        m_valid = m_idx < m_total
+        is_bs = m_idx < K
+        is_p = m_idx == K
+        rstd = tl.load(rstd_ptr + n * m_total + m_idx, mask=m_valid, other=0.0)
+
+        if Q_PAD == 1:
+            w = tl.load(weights_ptr + n * m_total + m_idx, mask=m_valid, other=0.0)
+            rstd_out = tl.load(rstd_out_ptr + n) if FUSE_NORM else 1.0
+            dot_u_gws = tl.zeros((M_PAD,), dtype=tl.float32)
+            dot_u_y = tl.zeros((M_PAD,), dtype=tl.float32)
+            dot_uq = tl.zeros((M_PAD,), dtype=tl.float32)
+            c_out_vec = tl.zeros((BLOCK_H,), dtype=tl.float32)
+
+            for h0 in range(0, H, BLOCK_H):
+                h_offs = h0 + tl.arange(0, BLOCK_H)
+                h_mask = h_offs < H
+                bs_mask = is_bs[:, None] & h_mask[None, :]
+                x_bs = tl.load(
+                    bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                    mask=bs_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                u = tl.where(is_p[:, None], x_p[None, :], x_bs) * rstd[:, None]
+                go = tl.load(grad_out_ptr + n * H + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                q_row = tl.load(q_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                if FUSE_NORM:
+                    y = tl.sum(u * w[:, None], axis=0)
+                    if write_dnw != 0:
+                        tl.store(d_nw_row_ptr + n * H + h_offs, go * (y * rstd_out), mask=h_mask)
+                    nw = tl.load(norm_w_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                    gws = go * nw * rstd_out
+                    c_out_vec += gws * y
+                    dot_u_gws += tl.sum(u * gws[None, :], axis=1)
+                    dot_u_y += tl.sum(u * y[None, :], axis=1)
+                else:
+                    dot_u_gws += tl.sum(u * go[None, :], axis=1)
+                dot_uq += tl.sum(u * q_row[None, :], axis=1)
+
+            if FUSE_NORM:
+                c_out = (rstd_out * rstd_out) * (tl.sum(c_out_vec, axis=0) / H)
+                dw = dot_u_gws - c_out * dot_u_y
+            else:
+                c_out = 0.0
+                dw = dot_u_gws
+
+            c = tl.sum(w * dw, axis=0)
+            d_scores_scaled = w * (dw - c) * inv_sqrt_h
+            if save_d_scaled != 0:
+                tl.store(d_scaled_ptr + n * m_total + m_idx, d_scores_scaled * rstd, mask=m_valid)
+
+            if (write_dbs != 0) | (write_dp != 0):
+                dot_du_u = w * dw + d_scores_scaled * dot_uq
+                for h0 in range(0, H, BLOCK_H):
+                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_mask = h_offs < H
+                    bs_mask = is_bs[:, None] & h_mask[None, :]
+                    x_bs = tl.load(
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        mask=bs_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+                    x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                    u = tl.where(is_p[:, None], x_p[None, :], x_bs) * rstd[:, None]
+                    go = tl.load(grad_out_ptr + n * H + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                    q_row = tl.load(q_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                    if FUSE_NORM:
+                        y = tl.sum(u * w[:, None], axis=0)
+                        nw = tl.load(norm_w_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                        dy = go * nw * rstd_out - c_out * y
+                    else:
+                        dy = go
+                    dx = rstd[:, None] * (
+                        w[:, None] * dy[None, :]
+                        + d_scores_scaled[:, None] * q_row[None, :]
+                        - (dot_du_u / H)[:, None] * u
+                    )
+                    if write_dbs != 0:
+                        tl.store(
+                            d_bs_ptr + n * K * H + m_idx[:, None].to(tl.int64) * H + h_offs[None, :],
+                            dx.to(d_bs_ptr.dtype.element_ty),
+                            mask=bs_mask,
+                        )
+                    if write_dp != 0:
+                        dx_p = tl.sum(tl.where(is_p[:, None], dx, 0.0), axis=0)
+                        tl.store(d_p_ptr + n * H + h_offs, dx_p.to(d_p_ptr.dtype.element_ty), mask=h_mask)
+        else:
+            q_idx = tl.arange(0, Q_PAD)
+            w_mask = m_valid[:, None] & (q_idx[None, :] < Q)
+            w = tl.load(weights_ptr + n * m_total * Q + m_idx[:, None] * Q + q_idx[None, :], mask=w_mask, other=0.0)
+            rstd_out_vec = (
+                tl.load(rstd_out_ptr + n * Q + q_idx, mask=q_idx < Q, other=0.0)
+                if FUSE_NORM
+                else tl.zeros((Q_PAD,), dtype=tl.float32)
+            )
+            dot_u_gws = tl.zeros((M_PAD, Q_PAD), dtype=tl.float32)
+            dot_u_y = tl.zeros((M_PAD, Q_PAD), dtype=tl.float32)
+            dot_uq = tl.zeros((M_PAD, Q_PAD), dtype=tl.float32)
+            c_out_acc = tl.zeros((Q_PAD,), dtype=tl.float32)
+
+            for h0 in range(0, H, BLOCK_H):
+                h_offs = h0 + tl.arange(0, BLOCK_H)
+                h_mask = h_offs < H
+                bs_mask = is_bs[:, None] & h_mask[None, :]
+                x_bs = tl.load(
+                    bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                    mask=bs_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                u = tl.where(is_p[:, None], x_p[None, :], x_bs) * rstd[:, None]
+                for qi in tl.static_range(Q_PAD):
+                    is_q = q_idx[None, :] == qi
+                    go_qi = tl.load(
+                        grad_out_ptr + n * go_sn + qi * tl.cast(go_sq, tl.int64) + h_offs,
+                        mask=(qi < Q) & h_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+                    q_row = tl.load(q_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                    if FUSE_NORM:
+                        w_qi = tl.sum(tl.where(is_q, w, 0.0), axis=1)
+                        y_qi = tl.sum(u * w_qi[:, None], axis=0)
+                        rstd_o = tl.sum(tl.where(q_idx == qi, rstd_out_vec, 0.0), axis=0)
+                        if write_dnw != 0:
+                            tl.store(
+                                d_nw_row_ptr + n * Q * H + qi * H + h_offs,
+                                go_qi * (y_qi * rstd_o),
+                                mask=(qi < Q) & h_mask,
+                            )
+                        nw_qi = tl.load(norm_w_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                        gws_qi = go_qi * nw_qi * rstd_o
+                        c_out_acc += tl.where(q_idx == qi, tl.sum(gws_qi * y_qi, axis=0), 0.0)
+                        dg_qi = tl.sum(u * gws_qi[None, :], axis=1)
+                        duy_qi = tl.sum(u * y_qi[None, :], axis=1)
+                        dot_u_gws += tl.where(is_q, dg_qi[:, None], 0.0)
+                        dot_u_y += tl.where(is_q, duy_qi[:, None], 0.0)
+                    else:
+                        dg_qi = tl.sum(u * go_qi[None, :], axis=1)
+                        dot_u_gws += tl.where(is_q, dg_qi[:, None], 0.0)
+                    dq_qi = tl.sum(u * q_row[None, :], axis=1)
+                    dot_uq += tl.where(is_q, dq_qi[:, None], 0.0)
+
+            if FUSE_NORM:
+                c_out_vec = (rstd_out_vec * rstd_out_vec) * (c_out_acc / H)
+                dw = dot_u_gws - c_out_vec[None, :] * dot_u_y
+            else:
+                c_out_vec = tl.zeros((Q_PAD,), dtype=tl.float32)
+                dw = dot_u_gws
+
+            c_q = tl.sum(w * dw, axis=0)
+            d_scores_scaled = w * (dw - c_q[None, :]) * inv_sqrt_h
+            if save_d_scaled != 0:
+                tl.store(
+                    d_scaled_ptr + n * m_total * Q + m_idx[:, None] * Q + q_idx[None, :],
+                    d_scores_scaled * rstd[:, None],
+                    mask=w_mask,
+                )
+
+            if (write_dbs != 0) | (write_dp != 0):
+                dot_du_u = tl.sum(w * dw + d_scores_scaled * dot_uq, axis=1)
+                for h0 in range(0, H, BLOCK_H):
+                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_mask = h_offs < H
+                    bs_mask = is_bs[:, None] & h_mask[None, :]
+                    x_bs = tl.load(
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        mask=bs_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+                    x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                    u = tl.where(is_p[:, None], x_p[None, :], x_bs) * rstd[:, None]
+                    du = tl.zeros((M_PAD, BLOCK_H), dtype=tl.float32)
+                    for qi in tl.static_range(Q_PAD):
+                        is_q = q_idx[None, :] == qi
+                        w_qi = tl.sum(tl.where(is_q, w, 0.0), axis=1)
+                        ds_qi = tl.sum(tl.where(is_q, d_scores_scaled, 0.0), axis=1)
+                        go_qi = tl.load(
+                            grad_out_ptr + n * go_sn + qi * tl.cast(go_sq, tl.int64) + h_offs,
+                            mask=(qi < Q) & h_mask,
+                            other=0.0,
+                        ).to(tl.float32)
+                        if FUSE_NORM:
+                            y_qi = tl.sum(u * w_qi[:, None], axis=0)
+                            rstd_o = tl.sum(tl.where(q_idx == qi, rstd_out_vec, 0.0), axis=0)
+                            nw_qi = tl.load(norm_w_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(
+                                tl.float32
+                            )
+                            c_o = tl.sum(tl.where(q_idx == qi, c_out_vec, 0.0), axis=0)
+                            dy_qi = (go_qi * nw_qi) * rstd_o - c_o * y_qi
+                        else:
+                            dy_qi = go_qi
+                        q_row = tl.load(q_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                        du += w_qi[:, None] * dy_qi[None, :] + ds_qi[:, None] * q_row[None, :]
+                    dx = rstd[:, None] * (du - (dot_du_u / H)[:, None] * u)
+                    if write_dbs != 0:
+                        tl.store(
+                            d_bs_ptr + n * K * H + m_idx[:, None].to(tl.int64) * H + h_offs[None, :],
+                            dx.to(d_bs_ptr.dtype.element_ty),
+                            mask=bs_mask,
+                        )
+                    if write_dp != 0:
+                        dx_p = tl.sum(tl.where(is_p[:, None], dx, 0.0), axis=0)
+                        tl.store(d_p_ptr + n * H + h_offs, dx_p.to(d_p_ptr.dtype.element_ty), mask=h_mask)
 
     @triton.jit(
         do_not_specialize=["S", "K", "Q"],
@@ -1143,6 +1627,37 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
                 FUSE_NORM=False,
                 num_warps=num_warps,
             )
+        elif _can_m8_stream(m_pad, q_pad, hidden):
+            block_h, num_warps = _m8_stream_block_cfg(hidden)
+            _attn_res_m8_stream_fwd_kernel[(n_rows,)](
+                bs,
+                partial,
+                queries,
+                queries,
+                out,
+                rstd,
+                weights,
+                rstd,
+                s_size,
+                k_blocks,
+                q_count,
+                hidden,
+                bs_b,
+                bs_s,
+                bs_k,
+                p_b,
+                p_s,
+                out_sn,
+                out_sq,
+                eps,
+                0.0,
+                hidden**-0.5,
+                M_PAD=m_pad,
+                Q_PAD=q_pad,
+                BLOCK_H=block_h,
+                FUSE_NORM=False,
+                num_warps=num_warps,
+            )
         else:
             block_h, num_warps = _tiled_tile_config_for_m(m_pad)
             _attn_res_fwd_kernel[(n_rows,)](
@@ -1239,6 +1754,43 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
             block_h = max(16, triton.next_power_of_2(hidden))
             num_warps = 8 if block_h >= 1024 else 4
             _attn_res_single_pass_bwd_dx_kernel[(n_rows,)](
+                bs,
+                partial,
+                queries,
+                queries,
+                grad_out,
+                rstd,
+                weights,
+                rstd,
+                d_bs if d_bs is not None else bs,
+                d_p if d_p is not None else partial,
+                d_scaled if d_scaled is not None else rstd,
+                rstd,
+                s_size,
+                k_blocks,
+                q_count,
+                hidden,
+                bs_b,
+                bs_s,
+                bs_k,
+                p_b,
+                p_s,
+                go_sn,
+                go_sq,
+                hidden**-0.5,
+                int(needs_dq),
+                int(needs_dbs),
+                int(needs_dp),
+                0,
+                M_PAD=m_pad,
+                Q_PAD=q_pad,
+                BLOCK_H=block_h,
+                FUSE_NORM=False,
+                num_warps=num_warps,
+            )
+        elif _can_m8_stream(m_pad, q_pad, hidden):
+            block_h, num_warps = _m8_stream_block_cfg(hidden)
+            _attn_res_m8_stream_bwd_dx_kernel[(n_rows,)](
                 bs,
                 partial,
                 queries,
@@ -1379,14 +1931,19 @@ class _Inkling2AttentionResidualFusedNorm(torch.autograd.Function):
         m_total = k_blocks + 1
         m_pad = triton.next_power_of_2(m_total)
         q_pad = max(1, triton.next_power_of_2(q_count))
-        block_h = max(16, triton.next_power_of_2(hidden))
-        num_warps = 8 if block_h >= 1024 else 4
-
         rstd = torch.empty((n_rows, m_total), device=partial.device, dtype=torch.float32)
         weights = torch.empty((n_rows, m_total, q_count), device=partial.device, dtype=torch.float32)
         rstd_out = torch.empty((n_rows, q_count), device=partial.device, dtype=torch.float32)
 
-        _attn_res_single_pass_fwd_kernel[(n_rows,)](
+        if _can_single_pass(m_pad, hidden):
+            block_h = max(16, triton.next_power_of_2(hidden))
+            num_warps = 8 if block_h >= 1024 else 4
+            fwd_kernel = _attn_res_single_pass_fwd_kernel
+        else:
+            block_h, num_warps = _m8_stream_block_cfg(hidden)
+            fwd_kernel = _attn_res_m8_stream_fwd_kernel
+
+        fwd_kernel[(n_rows,)](
             bs,
             partial,
             queries,
@@ -1443,8 +2000,13 @@ class _Inkling2AttentionResidualFusedNorm(torch.autograd.Function):
         m_total = k_blocks + 1
         m_pad = triton.next_power_of_2(m_total)
         q_pad = max(1, triton.next_power_of_2(q_count))
-        block_h = max(16, triton.next_power_of_2(hidden))
-        num_warps = 8 if block_h >= 1024 else 4
+        if _can_single_pass(m_pad, hidden):
+            block_h = max(16, triton.next_power_of_2(hidden))
+            num_warps = 8 if block_h >= 1024 else 4
+            bwd_kernel = _attn_res_single_pass_bwd_dx_kernel
+        else:
+            block_h, num_warps = _m8_stream_block_cfg(hidden)
+            bwd_kernel = _attn_res_m8_stream_bwd_dx_kernel
 
         grad_out = grad_out if grad_out.is_contiguous() else grad_out.contiguous()
         go_sn = hidden if ctx.q_first else q_count * hidden
@@ -1458,7 +2020,7 @@ class _Inkling2AttentionResidualFusedNorm(torch.autograd.Function):
             torch.empty((n_rows, q_count, hidden), device=norm_w.device, dtype=torch.float32) if needs_dnw else None
         )
 
-        _attn_res_single_pass_bwd_dx_kernel[(n_rows,)](
+        bwd_kernel[(n_rows,)](
             bs,
             partial,
             queries,
@@ -1540,7 +2102,9 @@ def inkling2_attention_residual(
         if (
             _uses_triton(block_states, partial_state, queries)
             and k_blocks > 0
-            and _can_single_pass(triton.next_power_of_2(k_blocks + 1), hidden)
+            and _can_fused_norm_residual(
+                triton.next_power_of_2(k_blocks + 1), max(1, triton.next_power_of_2(queries.shape[0])), hidden
+            )
             and norm_weights.is_cuda
             and norm_weights.device == block_states.device
             and norm_weights.dtype in FUSED_RESIDUAL_DTYPES
@@ -1617,7 +2181,9 @@ def warm_inkling2_residual_kernels(
                 norm_weight_dtype is not None
                 and k_val > 0
                 and q_val <= 3
-                and _can_single_pass(triton.next_power_of_2(k_val + 1), hidden_size)
+                and _can_fused_norm_residual(
+                    triton.next_power_of_2(k_val + 1), max(1, triton.next_power_of_2(q_val)), hidden_size
+                )
             ):
                 nw = torch.ones(
                     (q_val, hidden_size),

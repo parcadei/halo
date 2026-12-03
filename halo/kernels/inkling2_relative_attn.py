@@ -43,6 +43,7 @@ _BOUNDS_CACHE_ATTR = "_inkling2_relative_attn_bounds"
 _DISTANT_PLAN_CACHE_ATTR = "_inkling2_relative_attn_distant_plan"
 _VALID_K_CACHE_ATTR = "_inkling2_relative_attn_valid_k"
 _DISTANT_FA_ENV = "HALO_INKLING2_DISTANT_FA"
+_CUTE_REL_ATTN_ENV = "HALO_INKLING2_CUTE_REL_ATTN"
 _REL_ATTN_ALIGNED_BIAS_ENV = "HALO_INKLING2_REL_ATTN_ALIGNED_BIAS"
 _REL_ATTN_BENCH_ENV = "HALO_INKLING2_REL_ATTN_BENCH"
 _FA_DETERMINISTIC_ENV = "FLASH_ATTENTION_DETERMINISTIC"
@@ -50,6 +51,9 @@ _SM_CAP_BY_DEVICE: dict[int, tuple[int, int]] = {}
 _TOTAL_MEM_BY_DEVICE: dict[int, int] = {}
 _DISTANT_FLASH_BACKEND_CACHE: dict[tuple[int, torch.dtype], _DistantFlashBackend | None] = {}
 _DISTANT_FLASH_LOGGED: set[tuple[int, torch.dtype]] = set()
+_CUTE_LOCAL_BACKEND_CACHE: dict[tuple[int, torch.dtype, int], _CuteLocalRelAttnBackend | None] = {}
+_CUTE_LOCAL_BACKEND_LOGGED: set[tuple[int, torch.dtype, int]] = set()
+_CUTE_REL_ATTN_PARITY_ATOL = 2e-2
 _REL_ATTN_PROFILE_CACHE: dict[tuple[int, torch.dtype, int], _RelAttnProfile] = {}
 _REL_ATTN_PROFILE_LOGGED: set[tuple[int, torch.dtype, int]] = set()
 # Optional callback registered by TapeSAC to subtract ephemeral recompute bias cache bytes during calibration.
@@ -84,6 +88,41 @@ class _DistantFlashBackend:
     name: str
     forward_fn: Callable[..., tuple[torch.Tensor, torch.Tensor]]
     backward_fn: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+
+
+@dataclass(frozen=True)
+class _CuteLocalRelAttnBackend:
+    """Parity- and latency-verified CuTeDSL SM90+ local-window relative-bias backend using ``flash_attn.cute``
+    ``score_mod`` + ``aux_tensors`` and fused per-token sink rescaling."""
+
+    name: str
+    forward_fn: Callable[..., tuple[torch.Tensor, torch.Tensor]]
+    supports_bwd: bool = False
+    backward_fn: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None
+
+
+def _cute_rel_attn_enabled() -> bool:
+    """Opt-out switch for live-probed CuTeDSL SM90+ local-window relative attention."""
+    return os.environ.get(_CUTE_REL_ATTN_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _apply_token_sink_fwd_ref(
+    out_nosink: torch.Tensor,
+    lse_nosink: torch.Tensor,
+    sinks_3d: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact fp32/fp64 per-token attention-sink rescale: combines ``(O_nosink, LSE_nosink)`` with per-token sink
+    logits ``sinks_3d`` ``[B, H_q, S]`` via ``alpha = sigmoid(LSE_nosink - sink)``, ``O_tot = alpha * O_nosink``,
+    ``LSE_tot = logaddexp(LSE_nosink, sink)``."""
+    b_size, seq_len, h_q, _ = out_nosink.shape
+    compute_dtype = torch.promote_types(out_nosink.dtype, torch.float32)
+    l_ns = lse_nosink.view(b_size, h_q, seq_len).to(compute_dtype)
+    s_val = sinks_3d.to(compute_dtype)
+    # Handle l_ns == -inf cleanly: alpha = 0, lse_tot = s_val.
+    alpha = torch.where(torch.isfinite(l_ns), torch.sigmoid(l_ns - s_val), torch.zeros_like(l_ns))
+    l_tot = torch.logaddexp(l_ns, s_val)
+    o_tot = (out_nosink.to(compute_dtype) * alpha.transpose(1, 2).unsqueeze(-1)).to(out_nosink.dtype)
+    return o_tot, l_tot.reshape(b_size * h_q, seq_len).to(torch.float32)
 
 
 @dataclass(frozen=True)
@@ -702,15 +741,19 @@ def _document_bounds(
     batch: int,
     length: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Cached ``(first_key, last_query)`` int32 ``[B, S]`` document/window bounds keyed on ``position_ids``."""
-    cache = getattr(position_ids, _BOUNDS_CACHE_ATTR, None)
-    if cache is None:
-        cache = {}
-        setattr(position_ids, _BOUNDS_CACHE_ATTR, cache)
+    """Cached ``(first_key, last_query)`` int32 ``[B, S]`` document/window bounds keyed on ``position_ids`` (bypasses
+    attribute caching for static CUDA-graph ``position_ids`` buffers mutated in place across steps)."""
+    force_live = bool(getattr(position_ids, "_halo_graph_force_pos", False))
+    cache = None if force_live else getattr(position_ids, _BOUNDS_CACHE_ATTR, None)
     key = (window, batch, length)
-    cached = cache.get(key)
-    if cached is not None:
-        return cached
+    if not force_live:
+        if cache is None:
+            cache = {}
+            with contextlib.suppress(AttributeError, RuntimeError):
+                setattr(position_ids, _BOUNDS_CACHE_ATTR, cache)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
 
     device = position_ids.device
     pos = position_ids.expand(batch, -1)
@@ -729,7 +772,8 @@ def _document_bounds(
         last_query = torch.minimum(last_query, (index + (window - 1)).clamp(max=max(length - 1, 0)))
 
     result = (first_key.contiguous(), last_query.contiguous())
-    cache[key] = result
+    if cache is not None:
+        cache[key] = result
     return result
 
 
@@ -754,35 +798,49 @@ _P_REV_CACHE_ATTR = "_inkling2_p_rev_cache"
 _P_SHIFTED_CACHE_ATTR = "_inkling2_p_shifted_cache"
 
 
+def _is_cuda_graph_capturing() -> bool:
+    try:
+        return bool(torch.cuda.is_current_stream_capturing())
+    except RuntimeError:
+        return False
+
+
 def _cached_p_rev(proj: torch.Tensor, bias_dtype: torch.dtype) -> torch.Tensor:
     """Return detached contiguous reversed ``proj.flip(-1).to(bias_dtype)``, cached on ``proj`` keyed by
-    ``(bias_dtype, device, data_ptr, _version, shape)`` so frozen or same-step weights skip flip+cast launches."""
+    ``(bias_dtype, device, data_ptr, _version, shape)`` so frozen or same-step weights skip flip+cast launches
+    (bypassed for trainable ``proj`` during CUDA graph capture so optimizer updates stay live)."""
+    bypass = bool(proj.requires_grad and proj.is_cuda and _is_cuda_graph_capturing())
     key = (bias_dtype, proj.device, proj.data_ptr(), proj._version, proj.shape)
-    cached = getattr(proj, _P_REV_CACHE_ATTR, None)
-    if cached is not None and cached[0] == key:
-        return cached[1]
+    if not bypass:
+        cached = getattr(proj, _P_REV_CACHE_ATTR, None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
     with torch.no_grad():
         p_rev = proj.detach().flip(-1).to(bias_dtype).contiguous()
-    with contextlib.suppress(AttributeError, RuntimeError):
-        setattr(proj, _P_REV_CACHE_ATTR, (key, p_rev))
+    if not bypass:
+        with contextlib.suppress(AttributeError, RuntimeError):
+            setattr(proj, _P_REV_CACHE_ATTR, (key, p_rev))
     return p_rev
 
 
 def _cached_p_shifted(p_rev: torch.Tensor) -> torch.Tensor:
     """Return cached 8-residue shifted projection ``[8, D_rel, E + 8]`` where slice ``r`` holds ``p_rev`` shifted right
     by ``(r + 1) & 7`` columns with exact zero padding, enabling 16-byte-aligned 128-bit bias loads/stores."""
+    bypass = bool(p_rev.is_cuda and _is_cuda_graph_capturing())
     key = (p_rev.dtype, p_rev.device, p_rev.data_ptr(), p_rev._version, p_rev.shape)
-    cached = getattr(p_rev, _P_SHIFTED_CACHE_ATTR, None)
-    if cached is not None and cached[0] == key:
-        return cached[1]
+    if not bypass:
+        cached = getattr(p_rev, _P_SHIFTED_CACHE_ATTR, None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
     d_rel, extent = p_rev.shape
     with torch.no_grad():
         p_shifted = torch.zeros((8, d_rel, extent + 8), device=p_rev.device, dtype=p_rev.dtype)
         for r in range(8):
             shift = (r + 1) & 7
             p_shifted[r, :, shift : shift + extent] = p_rev
-    with contextlib.suppress(AttributeError, RuntimeError):
-        setattr(p_rev, _P_SHIFTED_CACHE_ATTR, (key, p_shifted))
+    if not bypass:
+        with contextlib.suppress(AttributeError, RuntimeError):
+            setattr(p_rev, _P_SHIFTED_CACHE_ATTR, (key, p_shifted))
     return p_shifted
 
 
@@ -1160,6 +1218,57 @@ def distant_prefix_relative_attention_reference(
 
 
 if triton is not None:
+
+    @triton.jit(do_not_specialize=["S", "so_b", "so_s", "so_h", "ss_b", "ss_h", "ss_s"])
+    def _apply_token_sink_fwd_kernel(
+        O_ptr,
+        L_ptr,
+        Sinks_ptr,
+        S,
+        so_b,
+        so_s,
+        so_h,
+        ss_b,
+        ss_h,
+        ss_s,
+        H_Q: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        BM: tl.constexpr,
+    ):
+        """In-place fp32 per-token attention-sink rescale on ``(O_nosink, LSE_nosink)``:
+        ``alpha = sigmoid(LSE_nosink - sink)``, ``O *= alpha``, ``LSE = logaddexp(LSE_nosink, sink)``."""
+        pid_m = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        b_idx = pid_bh // H_Q
+        h_idx = pid_bh % H_Q
+        q_offs = pid_m * BM + tl.arange(0, BM)
+        q_mask = q_offs < S
+        d_offs = tl.arange(0, HEAD_DIM)
+
+        l_ptrs = L_ptr + tl.cast(pid_bh, tl.int64) * S + q_offs
+        l_ns = tl.load(l_ptrs, mask=q_mask, other=0.0).to(tl.float32)
+        s_val = tl.load(
+            Sinks_ptr + tl.cast(b_idx, tl.int64) * ss_b + tl.cast(h_idx, tl.int64) * ss_h + q_offs.to(tl.int64) * ss_s,
+            mask=q_mask,
+            other=0.0,
+        ).to(tl.float32)
+
+        is_fin = l_ns > -1.0e30
+        diff = l_ns - s_val
+        alpha = tl.where(is_fin, tl.sigmoid(diff), 0.0)
+        l_max = tl.maximum(l_ns, s_val)
+        l_tot = tl.where(is_fin, l_max + tl.log(1.0 + tl.exp(-tl.abs(diff))), s_val)
+        tl.store(l_ptrs, l_tot, mask=q_mask)
+
+        o_ptrs = (
+            O_ptr
+            + tl.cast(b_idx, tl.int64) * so_b
+            + q_offs[:, None].to(tl.int64) * so_s
+            + tl.cast(h_idx, tl.int64) * so_h
+            + d_offs[None, :]
+        )
+        o_vals = tl.load(o_ptrs, mask=q_mask[:, None], other=0.0).to(tl.float32)
+        tl.store(o_ptrs, (o_vals * alpha[:, None]).to(O_ptr.dtype.element_ty), mask=q_mask[:, None])
 
     @triton.jit(
         do_not_specialize=[
@@ -2288,7 +2397,7 @@ def _select_rel_attn_profile(dtype: torch.dtype, device: torch.device, head_dim:
     cached = _REL_ATTN_PROFILE_CACHE.get(key)
     if cached is not None:
         return cached
-    if not bench_enabled or torch.cuda.is_current_stream_capturing():
+    if not bench_enabled or _is_cuda_graph_capturing():
         if not bench_enabled:
             _REL_ATTN_PROFILE_CACHE[key] = default
             if key not in _REL_ATTN_PROFILE_LOGGED:
@@ -2740,6 +2849,272 @@ def _bwd_dkdv_tile_config(dtype: torch.dtype, device: torch.device, head_dim: in
     return _select_rel_attn_profile(dtype, device, head_dim).dk_cfg
 
 
+def apply_token_sink_fwd(
+    out_nosink: torch.Tensor,
+    lse_nosink: torch.Tensor,
+    sinks_3d: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply exact per-token sink rescaling to ``(out_nosink, lse_nosink)`` in fp32 (Triton on CUDA, eager on CPU)."""
+    b_size, seq_len, h_q, head_dim = out_nosink.shape
+    if (
+        triton is not None
+        and out_nosink.is_cuda
+        and lse_nosink.is_cuda
+        and sinks_3d.is_cuda
+        and out_nosink.stride(-1) == 1
+        and head_dim in SUPPORTED_REL_ATTN_HEAD_DIMS
+        and b_size > 0
+        and seq_len > 0
+    ):
+        lse_2d = lse_nosink.reshape(b_size * h_q, seq_len).to(torch.float32).contiguous()
+        bm = 64
+        _apply_token_sink_fwd_kernel[(triton.cdiv(seq_len, bm), b_size * h_q)](
+            out_nosink,
+            lse_2d,
+            sinks_3d,
+            seq_len,
+            out_nosink.stride(0),
+            out_nosink.stride(1),
+            out_nosink.stride(2),
+            sinks_3d.stride(0),
+            sinks_3d.stride(1),
+            sinks_3d.stride(2),
+            H_Q=h_q,
+            HEAD_DIM=head_dim,
+            BM=bm,
+            num_warps=4,
+        )
+        return out_nosink, lse_2d
+    return _apply_token_sink_fwd_ref(out_nosink, lse_nosink, sinks_3d)
+
+
+def _make_cute_local_candidate() -> _CuteLocalRelAttnBackend | None:
+    """Build a CuTeDSL SM90+ ``flash_attn.cute`` local-window relative-bias candidate via runtime introspection.
+
+    Requires ``_flash_attn_fwd`` accepting ``score_mod``, ``aux_tensors``, and ``window_size`` plus ``cutlass.cute``
+    for the additive bias ``score_mod`` reading precomputed ``bias_rev`` (clamped to ``[0, E - 1]`` with
+    ``pack_gqa=False`` when exposed)."""
+    try:
+        ensure_fa4_kernel_cache_env()
+        fa_mod = importlib.import_module("flash_attn.cute.interface")
+        cute = importlib.import_module("cutlass.cute")
+    except Exception:
+        return None
+    fwd = getattr(fa_mod, "_flash_attn_fwd", None)
+    if fwd is None:
+        return None
+    fwd_params = _op_param_names(fwd)
+    if not ({"score_mod", "aux_tensors", "window_size"} <= fwd_params):
+        return None
+    has_pack_gqa = "pack_gqa" in fwd_params
+
+    # Precomputed bias_rev has layout [B, H_q, S, E]; dist = q_idx - kv_idx in [0, E - 1] -> col = E - 1 - dist.
+    # first_key has layout [B, S] int32 and enforces packed-document isolation inline inside the score_mod.
+    @cute.jit
+    def _rel_bias_score_mod(tSrS, b, h, q_idx, kv_idx, seqlen_info, aux_tensors):
+        del seqlen_info
+        bias_rev = aux_tensors[0]
+        first_key = aux_tensors[1]
+        extent = bias_rev.shape[3]
+        fk = first_key[b, q_idx]
+        dist = q_idx - kv_idx
+        in_doc = (kv_idx >= fk) & (dist >= 0) & (dist < extent)
+        clamped = cute.where(dist < 0, 0, cute.where(dist >= extent, extent - 1, dist))
+        col = extent - 1 - clamped
+        bias_val = bias_rev[b, h, q_idx, col]
+        return cute.where(in_doc, tSrS + bias_val, -float("inf"))
+
+    def _fwd(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        bias_rev: torch.Tensor,
+        first_key: torch.Tensor,
+        sinks_3d: torch.Tensor,
+        *,
+        scaling: float,
+        extent: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        q_bshd = query.transpose(1, 2).contiguous()
+        k_bshd = key.transpose(1, 2).contiguous()
+        v_bshd = value.transpose(1, 2).contiguous()
+        kw: dict[str, object] = {
+            "softmax_scale": float(scaling),
+            "causal": True,
+            "window_size": (int(extent) - 1, 0),
+            "score_mod": _rel_bias_score_mod,
+            "aux_tensors": [bias_rev, first_key],
+            "return_lse": True,
+        }
+        if has_pack_gqa:
+            kw["pack_gqa"] = False
+        res = fwd(q_bshd, k_bshd, v_bshd, **kw)
+        out_ns, lse_ns = res[0], res[1]
+        return apply_token_sink_fwd(out_ns, lse_ns, sinks_3d)
+
+    return _CuteLocalRelAttnBackend(name="flash_attn_cute_score_mod", forward_fn=_fwd, supports_bwd=False)
+
+
+def _probe_cute_local_backend(
+    cand: _CuteLocalRelAttnBackend,
+    device: torch.device,
+    dtype: torch.dtype,
+    head_dim: int,
+) -> bool:
+    """Live 2-call distinct-buffer GQA 4:1 numerical parity gate (single-doc + packed multi-doc, checking both
+    ``O`` and ``LSE``) + latency gate vs Triton ``_rel_attn_fwd_kernel``."""
+    b_size, h_q, h_kv, seq_len, extent = 1, 8, 2, 128, 64
+    scale = head_dim**-0.5
+    gen = torch.Generator(device="cpu").manual_seed(707)
+    try:
+        with torch.no_grad(), torch.amp.autocast("cuda", enabled=False):
+            pos_cases = (
+                torch.arange(seq_len, device=device).unsqueeze(0),
+                torch.cat(
+                    [
+                        torch.arange(48, device=device),
+                        torch.arange(32, device=device),
+                        torch.arange(seq_len - 80, device=device),
+                    ]
+                ).unsqueeze(0),
+            )
+            for pos_ids in pos_cases:
+                q = (torch.randn((b_size, h_q, seq_len, head_dim), generator=gen) * 0.2).to(device=device, dtype=dtype)
+                k = (torch.randn((b_size, h_kv, seq_len, head_dim), generator=gen) * 0.2).to(
+                    device=device, dtype=dtype
+                )
+                v = (torch.randn((b_size, h_kv, seq_len, head_dim), generator=gen) * 0.2).to(
+                    device=device, dtype=dtype
+                )
+                r = (torch.randn((b_size, seq_len, h_q, REL_BIAS_DIM), generator=gen) * 0.2).to(
+                    device=device, dtype=dtype
+                )
+                proj = (torch.randn((REL_BIAS_DIM, extent), generator=gen) * 0.2).to(device=device, dtype=dtype)
+                sinks = (torch.randn((b_size, h_q, seq_len, 1), generator=gen) * 0.5).to(device=device, dtype=dtype)
+                p_rev = proj.flip(-1).contiguous()
+                bias_rev, _ = _materialize_bias_rev_chunk(r, p_rev, 0, seq_len)
+                fk_case, _ = _document_bounds(pos_ids, extent, b_size, seq_len)
+                got_o, got_lse = cand.forward_fn(
+                    q, k, v, bias_rev, fk_case, sinks.squeeze(-1), scaling=scale, extent=extent
+                )
+                ref_o, ref_lse = _eager_local_window_fwd_and_bwd(q, k, v, r, proj, sinks, fk_case, scale)
+                if not (torch.isfinite(got_o).all() and torch.isfinite(got_lse).all()):
+                    return False
+                if float((got_o.float() - ref_o.float()).abs().max().item()) > _CUTE_REL_ATTN_PARITY_ATOL:
+                    return False
+                if float((got_lse.float() - ref_lse.float()).abs().max().item()) > _CUTE_REL_ATTN_PARITY_ATOL:
+                    return False
+
+            # Head-to-head latency gate at realistic local window (S=1024, H_q=16, H_kv=4, E=1024).
+            if triton is None:
+                return True
+            sb, sh_q, sh_kv, s_len, s_ext = 1, 16, 4, 1024, 1024
+            q_b = torch.randn((sb, sh_q, s_len, head_dim), device=device, dtype=dtype) * 0.1
+            k_b = torch.randn((sb, sh_kv, s_len, head_dim), device=device, dtype=dtype) * 0.1
+            v_b = torch.randn((sb, sh_kv, s_len, head_dim), device=device, dtype=dtype) * 0.1
+            r_b = torch.randn((sb, s_len, sh_q, REL_BIAS_DIM), device=device, dtype=dtype) * 0.1
+            p_b = torch.randn((REL_BIAS_DIM, s_ext), device=device, dtype=dtype) * 0.1
+            s_b = torch.zeros((sb, sh_q, s_len), device=device, dtype=dtype)
+            bias_b, _ = _materialize_bias_rev_chunk(r_b, p_b, 0, s_len)
+            pos_b = torch.arange(s_len, device=device).unsqueeze(0)
+            fk_b, _ = _document_bounds(pos_b, s_ext, sb, s_len)
+            o_tri = torch.empty((sb, s_len, sh_q, head_dim), device=device, dtype=dtype)
+            l_tri = torch.empty((sb * sh_q, s_len), device=device, dtype=torch.float32)
+            tag_b = q_b.new_empty(0, dtype=torch.uint8)
+
+            # Warmup both paths once before timing 3 steady-state replays.
+            cand.forward_fn(q_b, k_b, v_b, bias_b, fk_b, s_b, scaling=scale, extent=s_ext)
+            _launch_local_fwd(
+                q_b,
+                k_b,
+                v_b,
+                r_b,
+                p_b,
+                s_b,
+                fk_b,
+                None,
+                o_tri,
+                l_tri,
+                tag_b,
+                scaling=scale,
+                has_distant=False,
+                in_recompute=False,
+                allow_cute=False,
+            )
+            torch.cuda.synchronize(device)
+            t0, t1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            t0.record()
+            for _ in range(3):
+                cand.forward_fn(q_b, k_b, v_b, bias_b, fk_b, s_b, scaling=scale, extent=s_ext)
+            t1.record()
+            torch.cuda.synchronize(device)
+            cute_ms = t0.elapsed_time(t1) / 3.0
+
+            t0.record()
+            for _ in range(3):
+                _launch_local_fwd(
+                    q_b,
+                    k_b,
+                    v_b,
+                    r_b,
+                    p_b,
+                    s_b,
+                    fk_b,
+                    None,
+                    o_tri,
+                    l_tri,
+                    tag_b,
+                    scaling=scale,
+                    has_distant=False,
+                    in_recompute=False,
+                    allow_cute=False,
+                )
+            t1.record()
+            torch.cuda.synchronize(device)
+            tri_ms = t0.elapsed_time(t1) / 3.0
+            return cute_ms < 0.95 * tri_ms
+    except Exception:
+        return False
+
+
+def _resolve_cute_local_backend(
+    device: torch.device,
+    dtype: torch.dtype,
+    head_dim: int,
+) -> _CuteLocalRelAttnBackend | None:
+    """Resolve and cache a parity- & speed-verified CuTeDSL SM90+ local-window RelAttn backend, or ``None``."""
+    if not _cute_rel_attn_enabled() or device.type != "cuda" or dtype not in _DISTANT_FA_DTYPES:
+        return None
+    if head_dim not in SUPPORTED_REL_ATTN_HEAD_DIMS:
+        return None
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (idx, dtype, head_dim)
+    if key in _CUTE_LOCAL_BACKEND_CACHE:
+        return _CUTE_LOCAL_BACKEND_CACHE[key]
+    if _is_cuda_graph_capturing():
+        return None
+    sm_major, _ = _device_capability(device)
+    chosen: _CuteLocalRelAttnBackend | None = None
+    if sm_major >= 9:
+        cand = _make_cute_local_candidate()
+        if cand is not None and _probe_cute_local_backend(cand, device, dtype, head_dim):
+            chosen = cand
+    _CUTE_LOCAL_BACKEND_CACHE[key] = chosen
+    if key not in _CUTE_LOCAL_BACKEND_LOGGED:
+        _CUTE_LOCAL_BACKEND_LOGGED.add(key)
+        if chosen is not None:
+            logger.info(
+                f"Inkling 2 local relative-attention CuTeDSL SM90+ enabled via {chosen.name} on "
+                f"(cuda:{idx}, {dtype}, D={head_dim})."
+            )
+        else:
+            logger.info(
+                f"Inkling 2 local relative-attention CuTeDSL unavailable or not faster on "
+                f"(cuda:{idx}, {dtype}, D={head_dim}); using Triton local kernel."
+            )
+    return chosen
+
+
 def _launch_local_fwd(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -2756,6 +3131,8 @@ def _launch_local_fwd(
     scaling: float,
     has_distant: bool,
     in_recompute: bool,
+    is_single_doc: bool = False,
+    allow_cute: bool = True,
 ) -> None:
     b_size, h_q, seq_len, head_dim = query.shape
     if b_size == 0 or seq_len == 0:
@@ -2771,6 +3148,32 @@ def _launch_local_fwd(
     vk_arg = valid_k if valid_k is not None else first_key
     input_precision = "ieee" if query.dtype == torch.float32 else "tf32"
     q_chunk = _q_chunk_size(b_size, seq_len, h_q, extent, p_rev.element_size(), bm)
+
+    # Optional parity- and speed-verified CuTeDSL SM90+ local forward (single-doc + packed multi-doc via first_key).
+    if (
+        allow_cute
+        and not has_distant
+        and not has_pad_mask
+        and q_chunk == seq_len
+        and query.dtype in _DISTANT_FA_DTYPES
+    ):
+        cute_backend = _resolve_cute_local_backend(device, query.dtype, head_dim)
+        if cute_backend is not None:
+            bias_rev, _ = _materialize_bias_rev_chunk(relative_states, p_rev, 0, seq_len)
+            out_c, lse_c = cute_backend.forward_fn(
+                query, key, value, bias_rev, first_key, sinks_3d, scaling=float(scaling), extent=extent
+            )
+            out.copy_(out_c)
+            lse.copy_(lse_c)
+            if (
+                in_recompute
+                and not _is_cuda_graph_capturing()
+                and _has_recompute_bias_headroom(device, bias_rev.nbytes)
+            ):
+                recompute_tag._recompute_bias_rev = (bias_rev, False)
+                if _RECOMPUTE_EPHEMERAL_OBSERVER is not None:
+                    _RECOMPUTE_EPHEMERAL_OBSERVER(bias_rev.nbytes)
+            return
     use_aligned_base = profile.use_aligned_bias and (extent % 8 == 0) and (q_chunk % 8 == 0)
     p_shifted = _cached_p_shifted(p_rev) if use_aligned_base else None
 
@@ -2832,7 +3235,12 @@ def _launch_local_fwd(
             num_warps=num_warps,
             num_stages=num_stages,
         )
-        if q_chunk == seq_len and in_recompute and _has_recompute_bias_headroom(device, bias_t.nbytes):
+        if (
+            q_chunk == seq_len
+            and in_recompute
+            and not _is_cuda_graph_capturing()
+            and _has_recompute_bias_headroom(device, bias_t.nbytes)
+        ):
             recompute_tag._recompute_bias_rev = (bias_t, use_aligned)
             if _RECOMPUTE_EPHEMERAL_OBSERVER is not None:
                 _RECOMPUTE_EPHEMERAL_OBSERVER(bias_t.nbytes)
@@ -3187,6 +3595,7 @@ class _Inkling2RelativeAttention(torch.autograd.Function):
             scaling=float(scaling),
             has_distant=bool(has_distant),
             in_recompute=bool(in_recompute),
+            is_single_doc=bool(is_single_doc),
         )
 
         ctx.save_for_backward(
@@ -3418,6 +3827,7 @@ class _Inkling2DistantPrefixRelativeAttention(torch.autograd.Function):
             scaling=float(scaling),
             has_distant=False,
             in_recompute=bool(in_recompute),
+            is_single_doc=(plan.mode == "dense"),
         )
 
         merge_bm = 64
@@ -3829,7 +4239,10 @@ def inkling2_relative_attention(
         )
     b_size, _, seq_len, _ = query.shape
     extent = proj.shape[1]
-    is_single_doc = position_ids is None or getattr(position_ids, "_inkling2_restarts", None) is False
+    force_live_pos = position_ids is not None and bool(getattr(position_ids, "_halo_graph_force_pos", False))
+    is_single_doc = (not force_live_pos) and (
+        position_ids is None or getattr(position_ids, "_inkling2_restarts", None) is False
+    )
     if position_ids is None:
         position_ids = torch.arange(seq_len, device=query.device).unsqueeze(0)
         with contextlib.suppress(AttributeError, RuntimeError):
@@ -3858,7 +4271,7 @@ def inkling2_relative_attention(
                 float(scaling),
                 False,
                 in_recompute,
-                getattr(position_ids, "_inkling2_restarts", None) is False,
+                is_single_doc,
             )
         backend = _resolve_distant_flash_backend(query.device, query.dtype)
         if backend is not None:

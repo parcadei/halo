@@ -15,10 +15,11 @@ from collections.abc import Callable
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint as torch_checkpoint
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 from torch.autograd.function import once_differentiable
-from transformers.modeling_outputs import CausalLMOutputWithPast
+from transformers.modeling_outputs import CausalLMOutputWithPast, MoeModelOutputWithPast
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.kernels.fp32_matmul import mm_fp32
@@ -92,11 +93,15 @@ from halo.kernels.softcap_cross_entropy import (
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.cuda_graph_blocks import (
     CallObservation,
+    MonolithicBackboneSignature,
+    MonolithicBuildPlan,
     active_inkling2_graph_runner,
     get_or_create_inkling2_graph_runner,
+    get_or_create_inkling2_monolithic_runner,
+    monolithic_cuda_graphs_enabled,
     unique_trainable_params,
 )
-from halo.models.gradient_checkpointing import in_backward_pass, patch_layer_forward
+from halo.models.gradient_checkpointing import in_backward_pass, patch_layer_forward, scoped_checkpoint_func
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
@@ -786,7 +791,10 @@ def fused_lora_linear(module: nn.Module, x: torch.Tensor) -> torch.Tensor | None
     if extracted is None:
         return None
     base_w, lora_a_w, lora_b_w, scaling = extracted
-    capturing = x.is_cuda and torch.cuda.is_current_stream_capturing()
+    try:
+        capturing = x.is_cuda and bool(torch.cuda.is_current_stream_capturing())
+    except RuntimeError:
+        capturing = False
     cached_ab = None if capturing else _cached_single_lora_compute(module, base_w.dtype, lora_a_w, lora_b_w, scaling)
     return _FusedLoraLinear.apply(x, base_w, lora_a_w, lora_b_w, scaling, cached_ab)
 
@@ -1670,15 +1678,107 @@ def _run_layer_mlp(layer: nn.Module, mlp_in: torch.Tensor) -> torch.Tensor:
     return _exec_mlp(mlp_in)
 
 
+def _replace_call_arg(
+    args: tuple,
+    kwargs: dict,
+    idx: int,
+    name: str,
+    value: object,
+) -> tuple[tuple, dict]:
+    if idx >= 0 and len(args) > idx:
+        return (*args[:idx], value, *args[idx + 1 :]), kwargs
+    return args, {**kwargs, name: value}
+
+
 def _text_model_tape_sac_forward(upstream):
     """Wrap ``Inkling2TextModel.forward`` / ``Inkling2LoopTextModel.forward`` with the per-backbone TapeSAC
-    context; forces ``use_cache=False`` only when TapeSAC is actively uncheckpointing a training forward."""
+    context plus monolithic / piecewise static CUDA Graph execution; forces ``use_cache=False`` only when TapeSAC
+    is actively uncheckpointing a training forward."""
     sig = inspect.signature(upstream)
     param_names = tuple(name for name in sig.parameters if name != "self")
     input_ids_idx = param_names.index("input_ids") if "input_ids" in param_names else -1
+    attn_mask_idx = param_names.index("attention_mask") if "attention_mask" in param_names else -1
+    pos_ids_idx = param_names.index("position_ids") if "position_ids" in param_names else -1
     cache_idx = param_names.index("cache") if "cache" in param_names else -1
     embeds_idx = param_names.index("inputs_embeds") if "inputs_embeds" in param_names else -1
     use_cache_idx = param_names.index("use_cache") if "use_cache" in param_names else -1
+
+    def _run_uncheckpointed_with_graphs(
+        self: nn.Module,
+        args: tuple,
+        kwargs: dict,
+        *,
+        input_ids: torch.Tensor | None,
+        inputs_embeds: torch.Tensor | None,
+        probe: torch.Tensor,
+        layers,
+    ):
+        attention_mask = (
+            args[attn_mask_idx] if (attn_mask_idx >= 0 and len(args) > attn_mask_idx) else kwargs.get("attention_mask")
+        )
+        position_ids = (
+            args[pos_ids_idx] if (pos_ids_idx >= 0 and len(args) > pos_ids_idx) else kwargs.get("position_ids")
+        )
+        can_try_mono = (
+            monolithic_cuda_graphs_enabled()
+            and attention_mask is None
+            and kwargs.get("seq_idx") is None
+            and not kwargs.get("output_hidden_states", False)
+            and not kwargs.get("output_attentions", False)
+            and not kwargs.get("output_router_logits", False)
+            and kwargs.get("return_dict", True) is not False
+        )
+        fb_args, fb_kwargs = args, kwargs
+        if can_try_mono:
+            mono_runner = get_or_create_inkling2_monolithic_runner(self)
+            mono_eligible_env = (
+                not mono_runner._disabled
+                and not mono_runner._failed
+                and (mono_runner._allow_cpu_for_test or (probe.is_cuda and torch.cuda.is_available()))
+            )
+            if mono_eligible_env:
+                embeds = inputs_embeds if isinstance(inputs_embeds, torch.Tensor) else self.embed_tokens(input_ids)
+                pos_ids = (
+                    position_ids
+                    if isinstance(position_ids, torch.Tensor)
+                    else torch.arange(embeds.shape[1], device=embeds.device).unsqueeze(0)
+                )
+                mono_out = mono_runner.try_run_backbone(
+                    self,
+                    embeds,
+                    pos_ids,
+                    all_uncheckpointed=True,
+                    plan_meta_fn=lambda bb, sl, _cpu=mono_runner._allow_cpu_for_test: _plan_inkling2_monolithic_meta(
+                        bb, sl, embeds.dtype, embeds.device, allow_cpu_for_test=_cpu
+                    ),
+                    build_plan_fn=lambda bb, s, sp, nc, _cpu=mono_runner._allow_cpu_for_test: (
+                        _build_inkling2_monolithic_plan(bb, s, sp, nc, allow_cpu_for_test=_cpu)
+                    ),
+                )
+                if mono_out is not None:
+                    return MoeModelOutputWithPast(last_hidden_state=mono_out, cache=None)
+                # Avoid re-running self.embed_tokens on fallback when we already embedded input_ids.
+                if not isinstance(inputs_embeds, torch.Tensor):
+                    fb_args, fb_kwargs = _replace_call_arg(fb_args, fb_kwargs, input_ids_idx, "input_ids", None)
+                    fb_args, fb_kwargs = _replace_call_arg(fb_args, fb_kwargs, embeds_idx, "inputs_embeds", embeds)
+                if mono_runner.is_observing_pending(embeds, pos_ids):
+                    return upstream(self, *fb_args, **fb_kwargs)
+
+        runner = get_or_create_inkling2_graph_runner(self)
+        with runner.step_scope(
+            layers,
+            batch_size=int(probe.shape[0]),
+            seq_len=int(probe.shape[1]),
+            device=probe.device,
+            all_uncheckpointed=True,
+            build_call_pieces=_build_inkling2_call_pieces,
+        ) as active_runner:
+            out = upstream(self, *fb_args, **fb_kwargs)
+            if active_runner is not None and active_runner.is_replaying:
+                last_h = getattr(out, "last_hidden_state", out[0] if isinstance(out, tuple) and out else None)
+                if isinstance(last_h, torch.Tensor):
+                    active_runner.track_step_output(last_h)
+            return out
 
     @functools.wraps(upstream)
     def forward(self, *args, **kwargs):
@@ -1698,9 +1798,14 @@ def _text_model_tape_sac_forward(upstream):
         probe = inputs_embeds if isinstance(inputs_embeds, torch.Tensor) else input_ids
         if not isinstance(probe, torch.Tensor):
             return upstream(self, *args, **kwargs)
+        existing_mono = getattr(self, "_halo_inkling2_monolithic_runner", None)
         existing_runner = getattr(self, "_halo_inkling2_graph_runner", None)
-        graph_captured_bytes = existing_runner.captured_pool_bytes if existing_runner is not None else 0
-        graph_extra_bytes = existing_runner.captured_extra_bytes if existing_runner is not None else 0
+        graph_captured_bytes = (existing_mono.captured_pool_bytes if existing_mono is not None else 0) + (
+            existing_runner.captured_pool_bytes if existing_runner is not None else 0
+        )
+        graph_extra_bytes = (existing_mono.captured_extra_bytes if existing_mono is not None else 0) + (
+            existing_runner.captured_extra_bytes if existing_runner is not None else 0
+        )
         ctx = get_or_create_tape_sac_controller(self).begin_forward(
             self,
             probe,
@@ -1714,21 +1819,15 @@ def _text_model_tape_sac_forward(upstream):
                 not getattr(layer, "gradient_checkpointing", False) for layer in layers
             )
             if all_uncheckpointed and probe.ndim >= 2:
-                runner = get_or_create_inkling2_graph_runner(self)
-                with runner.step_scope(
-                    layers,
-                    batch_size=int(probe.shape[0]),
-                    seq_len=int(probe.shape[1]),
-                    device=probe.device,
-                    all_uncheckpointed=True,
-                    build_call_pieces=_build_inkling2_call_pieces,
-                ) as active_runner:
-                    out = upstream(self, *args, **kwargs)
-                    if active_runner is not None and active_runner.is_replaying:
-                        last_h = getattr(out, "last_hidden_state", out[0] if isinstance(out, tuple) and out else None)
-                        if isinstance(last_h, torch.Tensor):
-                            active_runner.track_step_output(last_h)
-                    return out
+                return _run_uncheckpointed_with_graphs(
+                    self,
+                    args,
+                    kwargs,
+                    input_ids=input_ids,
+                    inputs_embeds=inputs_embeds,
+                    probe=probe,
+                    layers=layers,
+                )
             return upstream(self, *args, **kwargs)
         # Prevent DynamicCache allocation when TapeSAC temporarily disables layer.gradient_checkpointing.
         if use_cache_idx >= 0 and len(args) > use_cache_idx:
@@ -1737,25 +1836,24 @@ def _text_model_tape_sac_forward(upstream):
             kwargs = {**kwargs, "use_cache": False}
         with ctx:
             if ctx.all_uncheckpointed and layers and probe.ndim >= 2:
-                runner = get_or_create_inkling2_graph_runner(self)
-                with runner.step_scope(
-                    layers,
-                    batch_size=int(probe.shape[0]),
-                    seq_len=int(probe.shape[1]),
-                    device=probe.device,
-                    all_uncheckpointed=True,
-                    build_call_pieces=_build_inkling2_call_pieces,
-                ) as active_runner:
-                    out = upstream(self, *args, **kwargs)
-                    if active_runner is not None and active_runner.is_replaying:
-                        last_h = getattr(out, "last_hidden_state", out[0] if isinstance(out, tuple) and out else None)
-                        if isinstance(last_h, torch.Tensor):
-                            active_runner.track_step_output(last_h)
-                    return out
-            if existing_runner is not None and existing_runner.is_captured and not ctx.all_uncheckpointed:
-                # 1-way hysteresis: immediately release captured graphs when TapeSAC downgrades tiers.
-                existing_runner.invalidate(abandon=True)
-                if probe.is_cuda:
+                return _run_uncheckpointed_with_graphs(
+                    self,
+                    args,
+                    kwargs,
+                    input_ids=input_ids,
+                    inputs_embeds=inputs_embeds,
+                    probe=probe,
+                    layers=layers,
+                )
+            if not ctx.all_uncheckpointed:
+                released = False
+                if existing_mono is not None and existing_mono.is_captured:
+                    existing_mono.invalidate(abandon=True)
+                    released = True
+                if existing_runner is not None and existing_runner.is_captured:
+                    existing_runner.invalidate(abandon=True)
+                    released = True
+                if released and probe.is_cuda:
                     with contextlib.suppress(Exception):
                         torch.cuda.empty_cache()
             return upstream(self, *args, **kwargs)
@@ -1867,6 +1965,7 @@ def _layer_pre_attn_piece(
     *,
     is_full: bool,
     is_loop: bool,
+    allow_unpacked: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """Piece A: AttnRes + QKV MessageGate + InputRMSNorm + packed QKVR/KV LoRA + L2Clip + ShortConv+Norm."""
     dtype = hidden_states.dtype
@@ -2024,9 +2123,14 @@ def _layer_pre_attn_piece(
         else:
             packed = try_fused_packed_frozen_linear(attn, "_packed_attn_q_cache", q_in, q_prefix)
         if packed is None:
-            return None
-
-        if is_sliding and share_kv:
+            if not allow_unpacked:
+                return None
+            gate_raw = attn.o_proj.gate_proj(q_in)
+            q_raw = attn.q_proj.linear(q_in)
+            r_raw = attn.relative_position_bias.linear(q_in)
+            sink_raw = attn.sink_proj(q_in)
+            k_raw = v_raw = None
+        elif is_sliding and share_kv:
             gate_raw, q_raw, r_raw, sink_raw, k_raw, v_raw = packed
         else:
             gate_raw, q_raw, r_raw, sink_raw = packed
@@ -2071,7 +2175,8 @@ def _layer_post_attn_piece(
     position_ids: torch.Tensor,
     *,
     is_loop: bool,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    return_bs_next: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Piece B: SigmoidMul + O-LoRA + post-attn ShortConv + block-boundary/add_cast + MLP AttnRes + MLP MessageGate."""
     dtype = hidden_states.dtype
     hidden_size = hidden_states.shape[-1]
@@ -2132,6 +2237,8 @@ def _layer_post_attn_piece(
                 norm_eps=post_eps,
                 out_dtype=dtype,
             ).squeeze(-2)
+        if return_bs_next:
+            return mlp_in, residual, bs_mlp
         return mlp_in, residual
     finally:
         self.post_attention_convolution.document_positions = prev_pos
@@ -2267,6 +2374,884 @@ def _build_inkling2_call_pieces(
         return _layer_post_mlp_piece(layer, res, mlp_out, pos, out_dtype=out_dtype, is_loop=is_loop)
 
     return fn_a, params_a, fn_b, params_b, fn_c, params_c
+
+
+@dataclasses.dataclass(frozen=True)
+class _BackboneStepOp:
+    """One deterministic decoder-layer invocation inside an unrolled Inkling 2 / Inkling-2-Mini backbone schedule."""
+
+    call_idx: int
+    layer: nn.Module
+    is_full: bool
+    is_loop: bool
+    has_messages: bool
+    loop_layer_idx: int
+    is_block_boundary: bool
+    save_pre_loop_after: bool
+    restart_loop_before: bool
+    rel_extent: int
+    k_blocks_in: int
+    pre_k_blocks: int
+    prev_k_blocks: int
+
+
+_FULL_PLAIN_LAYER_CLASSES = (
+    inkling2_modeling.Inkling2FullDecoderLayer,
+    inkling2_loop_modeling.Inkling2LoopFullDecoderLayer,
+)
+_SLIDING_PLAIN_LAYER_CLASSES = (
+    inkling2_modeling.Inkling2SlidingDecoderLayer,
+    inkling2_loop_modeling.Inkling2LoopSlidingDecoderLayer,
+)
+
+
+def _classify_inkling2_layer(layer: nn.Module) -> tuple[bool, bool] | None:
+    """Return ``(is_full, is_loop)`` for supported Inkling 2 decoder layer classes, else ``None``."""
+    if isinstance(layer, inkling2_loop_modeling.Inkling2LoopFullLoopDecoderLayer):
+        return True, True
+    if isinstance(layer, inkling2_loop_modeling.Inkling2LoopSlidingLoopDecoderLayer):
+        return False, True
+    if isinstance(layer, _FULL_PLAIN_LAYER_CLASSES):
+        return True, False
+    if isinstance(layer, _SLIDING_PLAIN_LAYER_CLASSES):
+        return False, False
+    return None
+
+
+def _build_inkling2_backbone_schedule(
+    backbone: nn.Module,
+) -> tuple[tuple[_BackboneStepOp, ...], bool, int, int] | None:
+    """Unroll ``Inkling2TextModel`` / ``Inkling2LoopTextModel`` into its exact deterministic call sequence, returning
+    ``(ops, save_pre_loop_at_start, num_pre_loop_blocks, final_k_blocks)`` or ``None`` if unsupported."""
+    layers = getattr(backbone, "layers", None)
+    if not layers:
+        return None
+    if isinstance(backbone, inkling2_loop_modeling.Inkling2LoopTextModel):
+        cfg = backbone.config
+        loop_start = int(cfg.loop_layer_index_start)
+        loop_end = int(cfg.loop_layer_index_end)
+        loop_num_passes = int(cfg.loop_num_passes)
+        if not (0 <= loop_start <= loop_end <= len(layers) and loop_num_passes >= 1):
+            return None
+        is_loop_model = True
+    elif isinstance(backbone, inkling2_modeling.Inkling2TextModel):
+        loop_start = len(layers)
+        loop_end = len(layers)
+        loop_num_passes = 1
+        is_loop_model = False
+    else:
+        return None
+
+    ops: list[_BackboneStepOp] = []
+    k_bs = 0
+    pre_k = 0
+    save_pre_loop_at_start = is_loop_model and loop_start == 0 and loop_num_passes > 1
+
+    def _emit(
+        layer: nn.Module,
+        *,
+        has_messages: bool,
+        loop_layer_idx: int,
+        save_after: bool,
+        restart_before: bool,
+        prev_k: int,
+    ) -> bool:
+        nonlocal k_bs
+        cls_flags = _classify_inkling2_layer(layer)
+        if cls_flags is None:
+            return False
+        is_full, is_loop = cls_flags
+        if has_messages and not is_loop:
+            return False
+        attn = getattr(layer, "self_attn", None)
+        rpb = getattr(attn, "relative_position_bias", None)
+        if attn is None or rpb is None:
+            return False
+        rel_extent = int(getattr(rpb, "rel_extent", 0))
+        if not (1 <= rel_extent <= MAX_REL_EXTENT):
+            return False
+        is_boundary = bool(getattr(layer, "is_block_boundary", False))
+        if k_bs + 1 > MAX_FUSED_RESIDUAL_BLOCKS or (is_boundary and k_bs + 2 > MAX_FUSED_RESIDUAL_BLOCKS):
+            return False
+        if has_messages and prev_k + 1 > MAX_FUSED_RESIDUAL_BLOCKS:
+            return False
+        ops.append(
+            _BackboneStepOp(
+                call_idx=len(ops),
+                layer=layer,
+                is_full=is_full,
+                is_loop=is_loop,
+                has_messages=has_messages,
+                loop_layer_idx=loop_layer_idx,
+                is_block_boundary=is_boundary,
+                save_pre_loop_after=save_after,
+                restart_loop_before=restart_before,
+                rel_extent=rel_extent,
+                k_blocks_in=k_bs,
+                pre_k_blocks=pre_k,
+                prev_k_blocks=prev_k,
+            )
+        )
+        if is_boundary:
+            k_bs += 1
+        return True
+
+    # Pre-loop layers (or all layers for non-loop Inkling2TextModel).
+    for i, layer in enumerate(layers[:loop_start]):
+        save_after = is_loop_model and (i == loop_start - 1) and loop_num_passes > 1
+        if not _emit(
+            layer,
+            has_messages=False,
+            loop_layer_idx=-1,
+            save_after=save_after,
+            restart_before=False,
+            prev_k=0,
+        ):
+            return None
+    pre_k = k_bs
+
+    if is_loop_model:
+        # Pass 1 over looped layers (no messages yet).
+        for loop_layer_idx, layer in enumerate(layers[loop_start:loop_end]):
+            if not _emit(
+                layer,
+                has_messages=False,
+                loop_layer_idx=loop_layer_idx,
+                save_after=False,
+                restart_before=False,
+                prev_k=0,
+            ):
+                return None
+        # Passes 2..N restart from pre-loop state and receive messages from the previous pass.
+        for _pass_idx in range(1, loop_num_passes):
+            prev_k = max(0, k_bs - (pre_k + 1))
+            k_bs = pre_k
+            for loop_layer_idx, layer in enumerate(layers[loop_start:loop_end]):
+                if not _emit(
+                    layer,
+                    has_messages=True,
+                    loop_layer_idx=loop_layer_idx,
+                    save_after=False,
+                    restart_before=(loop_layer_idx == 0),
+                    prev_k=prev_k,
+                ):
+                    return None
+        # Post-loop layers.
+        for layer in layers[loop_end:]:
+            if not _emit(
+                layer,
+                has_messages=False,
+                loop_layer_idx=-1,
+                save_after=False,
+                restart_before=False,
+                prev_k=0,
+            ):
+                return None
+
+    if k_bs + 1 > MAX_FUSED_RESIDUAL_BLOCKS:
+        return None
+    return tuple(ops), save_pre_loop_at_start, pre_k, k_bs
+
+
+def _is_monolithic_sonic_moe_eligible(mlp: nn.Module, x_dtype: torch.dtype, device: torch.device) -> bool:
+    """Verify ``mlp`` runs strictly through single-GPU static-shape SonicMoE with warmed kernels and materialized
+    router load counters (no dynamic ``.nonzero()`` / ``torch.where()`` host syncs during CUDA Graph capture)."""
+    if not (
+        inkling2_sonic_moe_enabled()
+        and supports_inkling2_sonic_moe()
+        and x_dtype in SONIC_MOE_DTYPES
+        and hasattr(mlp, "dispatcher")
+        and getattr(mlp, "ep_size", 0) == 1
+        and getattr(mlp, "_use_grouped_mm", False)
+        and getattr(mlp, "_lowp", None) is None
+        and not getattr(mlp, "_expert_lora_attrs", None)
+        and getattr(mlp, "expert_tp_size", 0) == 1
+        and not getattr(mlp, "_capture_routing", False)
+        and not getattr(mlp, "fp32_experts", False)
+        and getattr(mlp, "gate_up_proj_bias", None) is None
+        and getattr(mlp, "down_proj_bias", None) is None
+        and not (torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") != x_dtype)
+        and not _has_hooks(mlp)
+        and "forward" not in mlp.__dict__
+        and bool(getattr(mlp, "_expert_kernels_warmed", False))
+    ):
+        return False
+    if getattr(mlp, "balancing_biases", None) is not None and not isinstance(
+        getattr(mlp, "expert_load_counter", None), torch.Tensor
+    ):
+        return False
+    shared_attr = getattr(mlp, "_shared_expert_attr", None)
+    if shared_attr and getattr(mlp, shared_attr, None) is not None:
+        return False
+    gate = getattr(mlp, "gate", None)
+    act_fn = getattr(mlp, "act_fn", None)
+    if gate is None or act_fn is None or _has_hooks(gate) or _has_hooks(act_fn):
+        return False
+    gate_softcap = getattr(getattr(act_fn, "gate_softcap", None), "softcap", None)
+    up_softcap = getattr(getattr(act_fn, "up_softcap", None), "softcap", None)
+    if gate_softcap is None or up_softcap is None or gate_softcap <= 0 or up_softcap <= 0:
+        return False
+    if bool(getattr(mlp, "has_frozen_banks", False)):
+        return True
+    w1_param = getattr(mlp, "gate_up_proj", None)
+    w2_param = getattr(mlp, "down_proj", None)
+    return bool(
+        isinstance(w1_param, torch.Tensor)
+        and isinstance(w2_param, torch.Tensor)
+        and w1_param.is_cuda
+        and w2_param.is_cuda
+        and w1_param.device == device
+        and w2_param.device == device
+        and w1_param.dtype in _FAST_LORA_DTYPES
+        and w2_param.dtype in _FAST_LORA_DTYPES
+        and not hasattr(w1_param, "to_local")
+        and not hasattr(w2_param, "to_local")
+    )
+
+
+def _can_run_monolithic_backbone(
+    backbone: nn.Module,
+    x_dtype: torch.dtype,
+    device: torch.device,
+    *,
+    allow_cpu_for_test: bool = False,
+) -> tuple[tuple[_BackboneStepOp, ...], bool, int, int] | None:
+    """Validate full-backbone monolithic / full-seam-chained capture eligibility, returning the unrolled schedule or
+    ``None`` to fall back cleanly to piecewise or eager execution."""
+    sched = _build_inkling2_backbone_schedule(backbone)
+    if sched is None:
+        return None
+    ops, save_pre_loop_at_start, num_pre_loop_blocks, final_k_blocks = sched
+    is_cuda = device.type == "cuda"
+    if not is_cuda and not allow_cpu_for_test:
+        return None
+    if is_cuda and not (
+        supports_inkling2_relative_attn()
+        and supports_inkling2_short_conv()
+        and supports_inkling2_residual()
+        and supports_inkling2_norms_gates()
+        and x_dtype in FUSED_RESIDUAL_DTYPES
+        and x_dtype in FUSED_NORM_GATE_DTYPES
+    ):
+        return None
+
+    final_input = getattr(backbone, "final_input", None)
+    final_norm = getattr(backbone, "norm", None)
+    if final_input is None or final_norm is None or _has_hooks(final_input) or _has_hooks(final_norm):
+        return None
+    if is_cuda and not (
+        _is_fusable_residual(final_input, device, num_queries=1) and _is_fusable_rms_norm(final_norm, device)
+    ):
+        return None
+
+    needs_messages = any(op.has_messages for op in ops)
+    if needs_messages:
+        msg_in = getattr(backbone, "message_input", None)
+        if msg_in is None or _has_hooks(msg_in):
+            return None
+        if is_cuda:
+            msg_norm = getattr(msg_in, "norm", None)
+            msg_q = getattr(msg_in, "query", None)
+            if not (
+                isinstance(msg_q, torch.Tensor)
+                and msg_q.is_cuda
+                and msg_q.device == device
+                and msg_q.dtype in FUSED_RESIDUAL_DTYPES
+                and not hasattr(msg_q, "to_local")
+                and msg_norm is not None
+                and getattr(msg_norm, "weight", None) is None
+                and hasattr(msg_norm, "eps")
+                and not _has_hooks(msg_norm)
+            ):
+                return None
+
+    checked_layers: set[int] = set()
+    for op in ops:
+        layer = op.layer
+        lid = id(layer)
+        is_full = op.is_full
+        if lid not in checked_layers:
+            checked_layers.add(lid)
+            attn = layer.self_attn
+            rpb = attn.relative_position_bias
+            if (
+                not isinstance(attn, _ATTENTION_CLASSES)
+                or _has_hooks(layer)
+                or _has_hooks(attn)
+                or _has_hooks(layer.post_attention_convolution)
+                or _has_hooks(layer.post_mlp_convolution)
+                or (attn.training and attn.attention_dropout)
+                or rpb.proj.shape != (REL_BIAS_DIM, rpb.rel_extent)
+            ):
+                return None
+            for sub in (
+                attn.q_proj,
+                attn.k_proj,
+                attn.v_proj,
+                attn.o_proj,
+                attn.relative_position_bias,
+                attn.sink_proj,
+                attn.o_proj.gate_proj,
+            ):
+                if _has_hooks(sub) or "forward" in sub.__dict__:
+                    return None
+            if is_cuda:
+                if (
+                    attn.config._attn_implementation != INKLING2_RELATIVE_FLEX
+                    or not rpb.proj.is_cuda
+                    or rpb.proj.device != device
+                    or rpb.proj.dtype not in FUSED_REL_ATTN_DTYPES
+                    or hasattr(rpb.proj, "to_local")
+                    or not _is_fusable_residual(layer.attention_input, device, num_queries=3 if is_full else 1)
+                    or not _is_fusable_residual(layer.mlp_input, device, num_queries=1)
+                    or not _is_fusable_rms_norm(layer.post_attention_layernorm, device)
+                ):
+                    return None
+                if is_full:
+                    if not (
+                        _is_fusable_rms_norm(layer.q_input_layernorm, device)
+                        and _is_fusable_rms_norm(layer.k_input_layernorm, device)
+                        and _is_fusable_rms_norm(layer.v_input_layernorm, device)
+                    ):
+                        return None
+                elif not _is_fusable_rms_norm(layer.input_layernorm, device):
+                    return None
+                if not _is_monolithic_sonic_moe_eligible(layer.mlp, x_dtype, device):
+                    return None
+        if (
+            op.has_messages
+            and is_cuda
+            and not (
+                _is_fusable_message_gate(layer.q_message_gate, device)
+                and _is_fusable_message_gate(layer.k_message_gate, device)
+                and _is_fusable_message_gate(layer.v_message_gate, device)
+                and _is_fusable_message_gate(layer.mlp_message_gate, device)
+            )
+        ):
+            return None
+
+    return ops, save_pre_loop_at_start, num_pre_loop_blocks, final_k_blocks
+
+
+def _plan_inkling2_monolithic_meta(
+    backbone: nn.Module,
+    seq_len: int,
+    x_dtype: torch.dtype,
+    device: torch.device,
+    *,
+    allow_cpu_for_test: bool = False,
+) -> tuple[int, int, int] | None:
+    """Return ``(num_calls, max_compressible_sliding_calls, num_full_attn_seams)`` for VRAM headroom solving."""
+    sched = _can_run_monolithic_backbone(backbone, x_dtype, device, allow_cpu_for_test=allow_cpu_for_test)
+    if sched is None:
+        return None
+    ops, _, _, _ = sched
+    n_seams = sum(1 for op in ops if op.is_full and seq_len > op.rel_extent)
+    max_compressible = sum(1 for op in ops if not op.is_full)
+    return len(ops), max_compressible, n_seams
+
+
+def _build_inkling2_monolithic_plan(
+    backbone: nn.Module,
+    sig: MonolithicBackboneSignature,
+    shared_pos_ids: torch.Tensor,
+    n_compress: int,
+    *,
+    allow_cpu_for_test: bool = False,
+) -> MonolithicBuildPlan | None:
+    """Construct the exact monolithic (1 segment, 0 seams) or full-seam-chained (``F + 1`` segments, ``F`` seams)
+    CUDA Graph plan with zero-copy carry links, optional In-Graph Selective Pool Compression on the cheapest sliding
+    calls, and fail-closed 100% trainable-parameter coverage verification."""
+    sched = _can_run_monolithic_backbone(backbone, sig.x_dtype, sig.device, allow_cpu_for_test=allow_cpu_for_test)
+    if sched is None:
+        return None
+    ops, save_pre_loop_at_start, num_pre_loop_blocks, _final_k_blocks = sched
+    seam_indices = tuple(i for i, op in enumerate(ops) if op.is_full and sig.seq_len > op.rel_extent)
+    n_seams = len(seam_indices)
+
+    # Choose the cheapest non-seam sliding calls (non-message calls first) for optional in-graph pool compression.
+    sliding_candidates = sorted(
+        (op.call_idx for op in ops if not op.is_full),
+        key=lambda idx: (int(ops[idx].has_messages), idx),
+    )
+    compress_calls = tuple(sorted(sliding_candidates[: max(0, int(n_compress))]))
+    compress_set = frozenset(compress_calls)
+
+    # Exact liveness flags at every full-attention seam: zero dead carries, zero missing carries.
+    seam_flags: list[tuple[bool, bool, bool]] = []
+    for p in seam_indices:
+        op_p = ops[p]
+        has_msg = op_p.has_messages
+        pre_already_saved = save_pre_loop_at_start or any(ops[j].save_pre_loop_after for j in range(p))
+        will_restart_after = any(ops[j].restart_loop_before for j in range(p + 1, len(ops)))
+        need_pre = pre_already_saved and will_restart_after
+        need_prev = False
+        if op_p.has_messages:
+            for j in range(p + 1, len(ops)):
+                if ops[j].restart_loop_before or not ops[j].has_messages:
+                    break
+                need_prev = True
+                break
+        seam_flags.append((has_msg, need_pre, need_prev))
+
+    ckpt_fn = scoped_checkpoint_func(functools.partial(torch_checkpoint.checkpoint, use_reentrant=False))
+    out_dtype = sig.x_dtype
+    hidden_size = sig.hidden_size
+    device = sig.device
+    use_fused_final = (
+        device.type == "cuda"
+        and _is_fusable_residual(backbone.final_input, device, num_queries=1)
+        and _is_fusable_rms_norm(backbone.norm, device)
+    )
+
+    def _run_non_seam_op(
+        op: _BackboneStepOp,
+        h_in: torch.Tensor,
+        bs_in: torch.Tensor,
+        msg_in: torch.Tensor | None,
+        pos: torch.Tensor,
+        *,
+        need_bs_next: bool,
+    ):
+        pre = _layer_pre_attn_piece(
+            op.layer, h_in, bs_in, msg_in, pos, is_full=op.is_full, is_loop=op.is_loop, allow_unpacked=True
+        )
+        if pre is None:
+            raise RuntimeError("Pre-attention piece became ineligible during monolithic CUDA graph capture.")
+        gate_raw, q_s, k_s, v_s, r_s, sinks = pre
+        attn = op.layer.self_attn
+        attn_out = inkling2_relative_attention(
+            q_s,
+            k_s,
+            v_s,
+            r_s,
+            attn.relative_position_bias.proj,
+            sinks,
+            attn.scaling,
+            position_ids=pos,
+            attention_mask=None,
+            sliding_window=attn.sliding_window,
+        )
+        if need_bs_next:
+            mlp_in, residual, bs_next = _layer_post_attn_piece(
+                op.layer,
+                h_in,
+                bs_in,
+                msg_in,
+                gate_raw,
+                attn_out,
+                pos,
+                is_loop=op.is_loop,
+                return_bs_next=True,
+            )
+            mlp_out = _run_layer_mlp(op.layer, mlp_in)
+            new_h = _layer_post_mlp_piece(op.layer, residual, mlp_out, pos, out_dtype=out_dtype, is_loop=op.is_loop)
+            return new_h, bs_next
+        mlp_in, residual = _layer_post_attn_piece(
+            op.layer, h_in, bs_in, msg_in, gate_raw, attn_out, pos, is_loop=op.is_loop, return_bs_next=False
+        )
+        mlp_out = _run_layer_mlp(op.layer, mlp_in)
+        return _layer_post_mlp_piece(op.layer, residual, mlp_out, pos, out_dtype=out_dtype, is_loop=op.is_loop)
+
+    def _pre_attn_mods(op: _BackboneStepOp) -> list[nn.Module | None]:
+        layer = op.layer
+        attn = layer.self_attn
+        rpb = attn.relative_position_bias
+        mods: list[nn.Module | None] = [
+            layer.attention_input,
+            attn.o_proj.gate_proj,
+            attn.q_proj,
+            attn.k_proj,
+            attn.v_proj,
+            attn.sink_proj,
+            rpb.linear,
+            rpb.norm,
+        ]
+        if op.is_full:
+            mods.extend([layer.q_input_layernorm, layer.k_input_layernorm, layer.v_input_layernorm])
+        else:
+            mods.append(layer.input_layernorm)
+        if op.is_loop and op.has_messages:
+            mods.extend([layer.q_message_gate, layer.k_message_gate, layer.v_message_gate])
+        return mods
+
+    def _post_attn_mods(op: _BackboneStepOp) -> list[nn.Module | None]:
+        layer = op.layer
+        mods: list[nn.Module | None] = [
+            layer.self_attn.o_proj.linear,
+            layer.post_attention_convolution,
+            layer.mlp_input,
+            layer.post_attention_layernorm,
+            layer.mlp,
+            layer.post_mlp_convolution,
+        ]
+        if op.is_loop and op.has_messages:
+            mods.append(layer.mlp_message_gate)
+        return mods
+
+    specs: list[
+        tuple[
+            Callable[..., torch.Tensor | tuple[torch.Tensor, ...]],
+            tuple[torch.Tensor, ...],
+            tuple[nn.Parameter, ...],
+            bool,
+        ]
+    ] = []
+    fwd_input_links: dict[int, tuple[tuple[int, int, int], ...]] = {}
+    seam_runners: list[Callable[..., torch.Tensor]] = []
+    seam_carry_counts: list[int] = []
+    all_covered_ids: set[int] = set()
+    any_upstream_grad = sig.x_requires_grad
+
+    for seg_idx in range(n_seams + 1):
+        start_seam_pos = seam_indices[seg_idx - 1] if seg_idx > 0 else None
+        end_seam_pos = seam_indices[seg_idx] if seg_idx < n_seams else None
+        start_flags = seam_flags[seg_idx - 1] if seg_idx > 0 else (False, False, False)
+        end_flags = seam_flags[seg_idx] if seg_idx < n_seams else (False, False, False)
+
+        mid_lo = 0 if start_seam_pos is None else start_seam_pos + 1
+        mid_hi = len(ops) if end_seam_pos is None else end_seam_pos
+        mid_ops = ops[mid_lo:mid_hi]
+        start_op = ops[start_seam_pos] if start_seam_pos is not None else None
+        end_op = ops[end_seam_pos] if end_seam_pos is not None else None
+        is_last = end_op is None
+
+        seg_mods: list[nn.Module | None] = []
+        if start_op is not None:
+            seg_mods.extend(_post_attn_mods(start_op))
+        for op in mid_ops:
+            if op.has_messages:
+                seg_mods.append(backbone.message_input)
+            seg_mods.append(op.layer)
+        if end_op is not None:
+            if end_op.has_messages:
+                seg_mods.append(backbone.message_input)
+            seg_mods.extend(_pre_attn_mods(end_op))
+        if is_last:
+            seg_mods.extend([backbone.final_input, backbone.norm])
+
+        seg_params = unique_trainable_params(seg_mods)
+        for p in seg_params:
+            all_covered_ids.add(id(p))
+
+        # Build base dummy user inputs for this segment (carry inputs on seg_idx > 0 are zero-copy linked to seg_idx - 1).
+        if seg_idx == 0:
+            x_dummy = torch.zeros(
+                (sig.batch_size, sig.seq_len, hidden_size),
+                device=device,
+                dtype=out_dtype,
+                requires_grad=sig.x_requires_grad,
+            )
+            base_inputs: tuple[torch.Tensor, ...] = (x_dummy, shared_pos_ids)
+        else:
+            assert start_op is not None
+            s_has_msg, s_need_pre, s_need_prev = start_flags
+            attn_s = start_op.layer.self_attn
+            gate_mod = attn_s.o_proj.gate_proj
+            gate_base = gate_mod.get_base_layer() if hasattr(gate_mod, "get_base_layer") else gate_mod
+            gate_width = int(gate_base.out_features)
+            head_dim = int(attn_s.q_proj.head_dim)
+            if gate_width % head_dim != 0:
+                return None
+            num_heads = gate_width // head_dim
+            seam_proj = attn_s.relative_position_bias.proj
+            attn_out_req = any_upstream_grad or bool(seam_proj.requires_grad)
+
+            carry_dummies: list[torch.Tensor] = [
+                torch.zeros(
+                    (sig.batch_size, sig.seq_len, gate_width),
+                    device=device,
+                    dtype=out_dtype,
+                    requires_grad=any_upstream_grad,
+                ),
+                torch.zeros(
+                    (sig.batch_size, sig.seq_len, hidden_size),
+                    device=device,
+                    dtype=out_dtype,
+                    requires_grad=any_upstream_grad,
+                ),
+                torch.zeros(
+                    (sig.batch_size, sig.seq_len, start_op.k_blocks_in, hidden_size),
+                    device=device,
+                    dtype=out_dtype,
+                    requires_grad=(any_upstream_grad and start_op.k_blocks_in > 0),
+                ),
+            ]
+            if s_has_msg:
+                carry_dummies.append(
+                    torch.zeros(
+                        (sig.batch_size, sig.seq_len, 4, hidden_size),
+                        device=device,
+                        dtype=torch.float32,
+                        requires_grad=any_upstream_grad,
+                    )
+                )
+            if s_need_pre:
+                carry_dummies.append(
+                    torch.zeros(
+                        (sig.batch_size, sig.seq_len, hidden_size),
+                        device=device,
+                        dtype=out_dtype,
+                        requires_grad=any_upstream_grad,
+                    )
+                )
+                carry_dummies.append(
+                    torch.zeros(
+                        (sig.batch_size, sig.seq_len, start_op.pre_k_blocks, hidden_size),
+                        device=device,
+                        dtype=out_dtype,
+                        requires_grad=(any_upstream_grad and start_op.pre_k_blocks > 0),
+                    )
+                )
+            if s_need_prev:
+                carry_dummies.append(
+                    torch.zeros(
+                        (sig.batch_size, sig.seq_len, start_op.prev_k_blocks, hidden_size),
+                        device=device,
+                        dtype=out_dtype,
+                        requires_grad=(any_upstream_grad and start_op.prev_k_blocks > 0),
+                    )
+                )
+                carry_dummies.append(
+                    torch.zeros(
+                        (sig.batch_size, sig.seq_len, hidden_size),
+                        device=device,
+                        dtype=out_dtype,
+                        requires_grad=any_upstream_grad,
+                    )
+                )
+            attn_out_dummy = torch.zeros(
+                (sig.batch_size, sig.seq_len, num_heads, head_dim),
+                device=device,
+                dtype=out_dtype,
+                requires_grad=attn_out_req,
+            )
+            base_inputs = (attn_out_dummy, *carry_dummies, shared_pos_ids)
+            n_carry_in = len(carry_dummies)
+            fwd_input_links[seg_idx] = tuple((1 + c_i, seg_idx - 1, 5 + c_i) for c_i in range(n_carry_in))
+
+        if seg_params:
+            any_upstream_grad = True
+        if end_op is not None:
+            end_attn = end_op.layer.self_attn
+            end_proj = end_attn.relative_position_bias.proj
+            all_covered_ids.add(id(end_proj))
+            if end_proj.requires_grad:
+                any_upstream_grad = True
+
+            def _make_seam_runner(
+                _proj: torch.Tensor = end_proj,
+                _scaling: float = float(end_attn.scaling),
+            ) -> Callable[..., torch.Tensor]:
+                def _seam(
+                    q_s: torch.Tensor,
+                    k_s: torch.Tensor,
+                    v_s: torch.Tensor,
+                    r_s: torch.Tensor,
+                    sinks: torch.Tensor,
+                    live_pos: torch.Tensor,
+                ) -> torch.Tensor:
+                    return inkling2_relative_attention(
+                        q_s,
+                        k_s,
+                        v_s,
+                        r_s,
+                        _proj,
+                        sinks,
+                        _scaling,
+                        position_ids=live_pos,
+                        attention_mask=None,
+                        sliding_window=None,
+                    )
+
+                return _seam
+
+            seam_runners.append(_make_seam_runner())
+            e_has_msg, e_need_pre, e_need_prev = end_flags
+            seam_carry_counts.append(3 + int(e_has_msg) + 2 * int(e_need_pre) + 2 * int(e_need_prev))
+
+        def _make_seg_fn(
+            _seg_idx: int = seg_idx,
+            _start_op: _BackboneStepOp | None = start_op,
+            _mid_ops: tuple[_BackboneStepOp, ...] = mid_ops,
+            _end_op: _BackboneStepOp | None = end_op,
+            _start_flags: tuple[bool, bool, bool] = start_flags,
+            _end_flags: tuple[bool, bool, bool] = end_flags,
+            _is_last: bool = is_last,
+        ) -> Callable[..., torch.Tensor | tuple[torch.Tensor, ...]]:
+            s_has_msg, s_need_pre, s_need_prev = _start_flags
+            e_has_msg, e_need_pre, e_need_prev = _end_flags
+
+            def _fn(*seg_args: torch.Tensor):
+                pos = seg_args[-1]
+                pre_h: torch.Tensor | None = None
+                pre_bs: torch.Tensor | None = None
+                prev_bs: torch.Tensor | None = None
+                prev_h: torch.Tensor | None = None
+
+                if _seg_idx == 0:
+                    h = seg_args[0]
+                    bs = h.new_zeros(*h.shape[:-1], 0, h.shape[-1])
+                    if save_pre_loop_at_start:
+                        pre_h, pre_bs = h, bs
+                else:
+                    assert _start_op is not None
+                    attn_out = seg_args[0]
+                    gate_raw = seg_args[1]
+                    h = seg_args[2]
+                    bs = seg_args[3]
+                    cursor = 4
+                    msg_s: torch.Tensor | None = None
+                    if s_has_msg:
+                        msg_s = seg_args[cursor]
+                        cursor += 1
+                    if s_need_pre:
+                        pre_h = seg_args[cursor]
+                        pre_bs = seg_args[cursor + 1]
+                        cursor += 2
+                    if s_need_prev:
+                        prev_bs = seg_args[cursor]
+                        prev_h = seg_args[cursor + 1]
+                        cursor += 2
+                    mlp_in, residual, bs_next = _layer_post_attn_piece(
+                        _start_op.layer,
+                        h,
+                        bs,
+                        msg_s,
+                        gate_raw,
+                        attn_out,
+                        pos,
+                        is_loop=_start_op.is_loop,
+                        return_bs_next=True,
+                    )
+                    mlp_out = _run_layer_mlp(_start_op.layer, mlp_in)
+                    h = _layer_post_mlp_piece(
+                        _start_op.layer, residual, mlp_out, pos, out_dtype=out_dtype, is_loop=_start_op.is_loop
+                    )
+                    bs = bs_next
+                    if _start_op.save_pre_loop_after:
+                        pre_h, pre_bs = h, bs
+
+                for op in _mid_ops:
+                    if op.restart_loop_before:
+                        assert pre_h is not None and pre_bs is not None
+                        prev_bs = bs[..., num_pre_loop_blocks + 1 :, :]
+                        prev_h = h
+                        h, bs = pre_h, pre_bs
+                    msg: torch.Tensor | None = None
+                    if op.has_messages:
+                        assert prev_bs is not None and prev_h is not None
+                        msg = backbone.message_input(prev_bs, prev_h, op.loop_layer_idx)
+                    if op.call_idx in compress_set:
+                        if msg is not None:
+                            new_h = ckpt_fn(
+                                lambda h_t, bs_t, msg_t, _op=op, _pos=pos: _run_non_seam_op(
+                                    _op, h_t, bs_t, msg_t, _pos, need_bs_next=False
+                                ),
+                                h,
+                                bs,
+                                msg,
+                            )
+                        else:
+                            new_h = ckpt_fn(
+                                lambda h_t, bs_t, _op=op, _pos=pos: _run_non_seam_op(
+                                    _op, h_t, bs_t, None, _pos, need_bs_next=False
+                                ),
+                                h,
+                                bs,
+                            )
+                        if op.is_block_boundary:
+                            bs = torch.cat([bs, h.unsqueeze(-2)], dim=-2)
+                        h = new_h
+                    else:
+                        h, bs = _run_non_seam_op(op, h, bs, msg, pos, need_bs_next=True)
+                    if op.save_pre_loop_after:
+                        pre_h, pre_bs = h, bs
+
+                if _end_op is not None:
+                    if _end_op.restart_loop_before:
+                        assert pre_h is not None and pre_bs is not None
+                        prev_bs = bs[..., num_pre_loop_blocks + 1 :, :]
+                        prev_h = h
+                        h, bs = pre_h, pre_bs
+                    msg_e: torch.Tensor | None = None
+                    if _end_op.has_messages:
+                        assert prev_bs is not None and prev_h is not None
+                        msg_e = backbone.message_input(prev_bs, prev_h, _end_op.loop_layer_idx)
+                    pre_e = _layer_pre_attn_piece(
+                        _end_op.layer,
+                        h,
+                        bs,
+                        msg_e,
+                        pos,
+                        is_full=_end_op.is_full,
+                        is_loop=_end_op.is_loop,
+                        allow_unpacked=True,
+                    )
+                    if pre_e is None:
+                        raise RuntimeError("Pre-attention piece became ineligible at monolithic seam.")
+                    gate_e, q_e, k_e, v_e, r_e, sinks_e = pre_e
+                    outs: list[torch.Tensor] = [q_e, k_e, v_e, r_e, sinks_e, gate_e, h, bs]
+                    if e_has_msg:
+                        assert msg_e is not None
+                        outs.append(msg_e)
+                    if e_need_pre:
+                        assert pre_h is not None and pre_bs is not None
+                        outs.extend([pre_h, pre_bs])
+                    if e_need_prev:
+                        assert prev_bs is not None and prev_h is not None
+                        outs.extend([prev_bs, prev_h])
+                    return tuple(outs)
+
+                assert _is_last
+                if use_fused_final:
+                    return inkling2_attention_residual(
+                        bs,
+                        h,
+                        backbone.final_input.query.view(1, hidden_size),
+                        float(backbone.final_input.norm.eps),
+                        norm_weights=backbone.norm.weight.unsqueeze(0),
+                        norm_eps=_rms_eps(backbone.norm),
+                        out_dtype=out_dtype,
+                    ).squeeze(-2)
+                final_h = backbone.final_input(bs, h)[0]
+                return backbone.norm(final_h).to(out_dtype)
+
+            return _fn
+
+        specs.append((_make_seg_fn(), base_inputs, seg_params, is_last))
+
+    # Fail-closed 100% trainable-parameter coverage check across layers, message_input, final_input, and norm.
+    has_any_messages = any(op.has_messages for op in ops)
+    check_roots: list[tuple[str, nn.Module]] = [(f"layers[{i}]", lyr) for i, lyr in enumerate(backbone.layers)]
+    if has_any_messages and getattr(backbone, "message_input", None) is not None:
+        check_roots.append(("message_input", backbone.message_input))
+    check_roots.append(("final_input", backbone.final_input))
+    check_roots.append(("norm", backbone.norm))
+    if not has_any_messages:
+        for lyr in backbone.layers:
+            for mg_name in ("q_message_gate", "k_message_gate", "v_message_gate", "mlp_message_gate"):
+                mg = getattr(lyr, mg_name, None)
+                if mg is not None:
+                    for p in mg.parameters():
+                        all_covered_ids.add(id(p))
+    for root_name, root_mod in check_roots:
+        for p_name, p in root_mod.named_parameters():
+            if p.requires_grad and id(p) not in all_covered_ids:
+                logger.info(
+                    f"Inkling2MonolithicBackboneRunner skipped: uncovered trainable param '{root_name}.{p_name}'"
+                )
+                return None
+
+    return MonolithicBuildPlan(
+        specs=tuple(specs),
+        fwd_input_links=fwd_input_links,
+        seam_runners=tuple(seam_runners),
+        seam_carry_counts=tuple(seam_carry_counts),
+        num_calls=len(ops),
+        compressed_calls=compress_calls,
+        extra_bytes=0,
+    )
 
 
 def _run_fused_decoder_layer(
@@ -2785,23 +3770,30 @@ def _decoder_layer_forward(upstream, *, is_full: bool, is_loop: bool):
 def crossing_taps(position_ids: torch.Tensor, kernel_size: int) -> tuple[tuple[int, torch.Tensor], ...]:
     """Per lag, the tokens of a one-row ``position_ids`` whose tap at that lag reaches into the previous document:
     ``position < lag <= token index``. Empty on a row holding one document."""
-    cache = getattr(position_ids, _CROSSING_TAPS_ATTR, None)
-    if cache is None:
-        cache = {}
-        setattr(position_ids, _CROSSING_TAPS_ATTR, cache)
-    if kernel_size not in cache:
-        positions = position_ids[0]
-        index = torch.arange(positions.shape[0], device=positions.device)
-        taps = []
-        for lag in range(1, kernel_size):
-            tokens = torch.nonzero((positions < lag) & (index >= lag)).squeeze(-1)
-            if tokens.numel():
-                taps.append((lag, tokens))
-        cache[kernel_size] = tuple(taps)
-    return cache[kernel_size]
+    force_live = bool(getattr(position_ids, "_halo_graph_force_pos", False))
+    cache = None if force_live else getattr(position_ids, _CROSSING_TAPS_ATTR, None)
+    if not force_live:
+        if cache is None:
+            cache = {}
+            setattr(position_ids, _CROSSING_TAPS_ATTR, cache)
+        if kernel_size in cache:
+            return cache[kernel_size]
+    positions = position_ids[0]
+    index = torch.arange(positions.shape[0], device=positions.device)
+    taps = []
+    for lag in range(1, kernel_size):
+        tokens = torch.nonzero((positions < lag) & (index >= lag)).squeeze(-1)
+        if tokens.numel():
+            taps.append((lag, tokens))
+    result = tuple(taps)
+    if cache is not None:
+        cache[kernel_size] = result
+    return result
 
 
 def _has_restart(position_ids: torch.Tensor) -> bool:
+    if getattr(position_ids, "_halo_graph_force_pos", False):
+        return positions_restart(position_ids)
     restarts = getattr(position_ids, _RESTARTS_ATTR, None)
     if restarts is None:
         restarts = positions_restart(position_ids)
@@ -2833,10 +3825,11 @@ def _resolve_sconv_pos_ids(
     convolution: nn.Module,
     hidden_states: torch.Tensor,
 ) -> tuple[tuple[tuple[int, torch.Tensor], ...], torch.Tensor | None]:
-    """Return ``(crossing_taps, pos_ids_for_triton)``, bypassing host-syncing ``crossing_taps`` when ``document_positions``
-    is a CUDA-graph static buffer marked ``_halo_graph_force_pos`` so the captured kernel handles restarts on GPU."""
+    """Return ``(crossing_taps, pos_ids_for_triton)``, bypassing host-syncing ``crossing_taps`` on CUDA when
+    ``document_positions`` is a CUDA-graph static buffer marked ``_halo_graph_force_pos`` so the captured kernel
+    handles restarts on GPU."""
     positions = getattr(convolution, "document_positions", None)
-    if positions is not None and getattr(positions, "_halo_graph_force_pos", False):
+    if positions is not None and hidden_states.is_cuda and getattr(positions, "_halo_graph_force_pos", False):
         return (), positions
     taps = _layer_crossing_taps(convolution, hidden_states)
     return taps, (positions if taps else None)

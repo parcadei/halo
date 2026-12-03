@@ -18,6 +18,7 @@ from torch.autograd.function import once_differentiable
 
 from halo.kernels.grouped_mm import (
     build_cu_seqlens_and_lpt,
+    gather_rows_i32,
     get_quack_grouped_caps,
     grouped_mm_varlen_k,
     grouped_mm_varlen_m,
@@ -62,6 +63,13 @@ _RECOMPUTE_EPHEMERAL_OBSERVER: Callable[[int], None] | None = None
 _OFFLOAD_BYTES_OBSERVER: Callable[[int], None] | None = None
 _OFFLOAD_SESSION_GETTER: Callable[[], Any] | None = None
 _DEQUANT_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def _is_cuda_graph_capturing() -> bool:
+    try:
+        return bool(torch.cuda.is_current_stream_capturing())
+    except RuntimeError:
+        return False
 
 
 def _get_dequant_stream(device: torch.device) -> torch.cuda.Stream:
@@ -416,6 +424,7 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
             if (
                 in_recompute
                 and tokens.is_cuda
+                and not _is_cuda_graph_capturing()
                 and _has_bank_recompute_headroom is not None
                 and _has_bank_recompute_headroom(tokens.device, w1.nbytes, w1.nbytes // 2)
             ):
@@ -426,7 +435,7 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
             if (
                 w2_bank is not None
                 and tokens.is_cuda
-                and not torch.cuda.is_current_stream_capturing()
+                and not _is_cuda_graph_capturing()
                 and _has_bank_recompute_headroom is not None
                 and _has_bank_recompute_headroom(tokens.device, w1.nbytes // 2, 0)
             ):
@@ -465,7 +474,7 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
                 or (w1_param is not None and w1_param.requires_grad)
                 or (w2_param is not None and w2_param.requires_grad)
             )
-            and (not tokens.is_cuda or not torch.cuda.is_current_stream_capturing())
+            and (not tokens.is_cuda or not _is_cuda_graph_capturing())
         ):
             off_session = _OFFLOAD_SESSION_GETTER()
             if off_session is not None:
@@ -485,6 +494,7 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
             if (
                 in_recompute
                 and tokens.is_cuda
+                and not _is_cuda_graph_capturing()
                 and _has_bank_recompute_headroom is not None
                 and _has_bank_recompute_headroom(tokens.device, w2.nbytes, 0)
             ):
@@ -599,7 +609,7 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
             and ctx.w1_bank is not None
             and cached_w1 is None
             and do.is_cuda
-            and not torch.cuda.is_current_stream_capturing()
+            and not _is_cuda_graph_capturing()
             and _has_bank_recompute_headroom is not None
             and _has_bank_recompute_headroom(do.device, w2.nbytes * 2, 0)
         ):
@@ -758,5 +768,7 @@ def warm_inkling2_sonic_moe_kernels(
     gu = torch.zeros((16, 2 * width), device=device, dtype=dtype)
     dat = torch.zeros((16, width), device=device, dtype=dtype)
     sw = torch.zeros((16,), device=device, dtype=dtype)
+    idx_w = torch.zeros((16,), device=device, dtype=torch.int32)
+    gather_rows_i32(dat, idx_w)
     _softcapped_swiglu_packed_fwd(gu, 4.0, 25.0)
     _dswiglu_ds_bwd(gu, dat, sw, 4.0, 25.0, write_dgu=True, write_ds=True, write_aprime=needs_w2_grad)
