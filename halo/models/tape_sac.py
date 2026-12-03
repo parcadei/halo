@@ -1,18 +1,28 @@
-"""OOM-proof 0-sensitive-path 4-tier selective activation checkpointing (TapeSAC) planner for Gemma 4.
+"""OOM-proof 0-sensitive-path 5-tier selective activation checkpointing & PCIe Gen5 offload (TapeSAC) for Gemma 4.
 
-When a run enables whole-layer gradient checkpointing across all decoder layers, ``TapeSACController`` calibrates on
-Steps 1-2 (at full checkpointing, ``+0 B`` extra memory), synchronizes telemetry across all ranks via one
-``dist.all_reduce(MAX)`` collective, and solves a deterministic 4-tier Pareto knapsack under a strict VRAM budget
-(``<= 0.72`` total device memory for EP, ``<= 0.80`` for dense, with a ``>= max(10 GiB, 14%)`` headroom floor):
+Supports two automatic modes with zero edits to sensitive trainer/distributed paths:
 
-  - ``TIER_0``: Full uncheckpointed layer (``0`` recompute; unlocks SonicMoE + QuACK + async DeepEP).
-  - ``TIER_1``: Sub-block checkpoint dense ``mlp`` only (``use_reentrant=False``; ``0`` DeepEP/MoE/FA3 recompute).
-  - ``TIER_2``: Sub-block checkpoint routed ``experts`` via the layer's scoped ``_gradient_checkpointing_func``
-                (keeps ``RecomputeScope`` DeepEP replay intact; ``0`` attention/dense-MLP recompute).
-  - ``TIER_F``: Full whole-layer checkpointing (stock Halo path, ``+0 B`` extra memory).
+1. **GC-On Mode** (all decoder layers start with ``gradient_checkpointing=True``):
+   Calibrates on Steps 1-2 at full ``TIER_F`` (``+0 B`` extra memory), synchronizes telemetry across all ranks via one
+   ``dist.all_reduce(MAX)`` collective, and solves a deterministic 5-tier Pareto knapsack under a strict VRAM budget
+   (``<= 0.72`` total device memory for EP, ``<= 0.80`` for dense, with a ``>= max(10 GiB, 14%)`` headroom floor):
 
-If ``gradient_checkpointing`` is already ``False`` or non-uniform (explicit ``every_n_layers``), or on tight long
-context (``16k``/``32k``/``batch=max``), the controller stays inert / at ``TIER_F`` with zero OOM risk.
+     - ``TIER_0``:       Full uncheckpointed layer in HBM (``0`` recompute, ``0`` PCIe traffic).
+     - ``TIER_OFFLOAD``: Uncheckpointed layer with slack-bounded async PCIe Gen5 pinned-host activation offload +
+                         1-layer backward lookahead prefetch (``0`` recompute, ``~80%`` lower layer HBM).
+     - ``TIER_1``:       Sub-block checkpoint dense ``mlp`` only (``use_reentrant=False``; ``0`` DeepEP/MoE/FA3 recompute).
+     - ``TIER_2``:       Sub-block checkpoint routed ``experts`` via scoped ``_gradient_checkpointing_func``
+                         (keeps ``RecomputeScope`` DeepEP replay intact; ``0`` attention/dense-MLP recompute).
+     - ``TIER_F``:       Full whole-layer checkpointing via ``scoped_checkpoint_func`` (``+0 B`` extra memory).
+
+2. **Defensive GC-Off Mode** (all decoder layers start with ``gradient_checkpointing=False``, e.g., ``ep2.yaml``):
+   Monitors live HBM growth across the first 2 layers on Step 1 (or when sequence tokens grow past ``max_safe_tokens``)
+   and predicts full-model peak VRAM across all ``L`` layers with one world-uniform ``dist.all_reduce(MAX)``:
+     - If predicted peak fits safely (``<= 0.85 * total_vram``, e.g., ``4096x1``), stays 100% inert (``0`` overhead,
+       ``0`` extra CUDA streams, ``0`` collectives on Steps 2+).
+     - If predicted peak would OOM (e.g., ``8k``/``16k``/``32k``/``batch=max``), dynamically engages ``TIER_OFFLOAD``
+       (slack-bounded by measured PCIe BW and ``min(25% MemAvailable / local_world_size, 32 GiB)`` host RAM) and
+       scoped ``TIER_F`` fallback on remaining layers ``2..L-1`` BEFORE Step 1 OOMs, then locks the plan for Steps 2+.
 """
 
 from __future__ import annotations
@@ -20,7 +30,11 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
+import os
+import re
+import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -29,7 +43,7 @@ import torch.nn as nn
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.env import env_flag
-from halo.models.gradient_checkpointing import in_backward_pass
+from halo.models.gradient_checkpointing import in_backward_pass, scoped_checkpoint_func
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -38,31 +52,366 @@ from halo.runtime.ranks import is_global_main_process
 logger = logging.getLogger(__name__)
 
 # Tier encodings (stored on each decoder layer as ``_halo_tape_sac_tier`` during forward).
-TIER_0 = 0  # Full uncheckpointed (0 recompute)
+TIER_0 = 0  # Full uncheckpointed in HBM (0 recompute, 0 PCIe)
 TIER_1 = 1  # Checkpoint dense MLP only (0 DeepEP / MoE / FA3 recompute)
 TIER_2 = 2  # Checkpoint MoE branch via scoped _gradient_checkpointing_func (0 attention / dense MLP recompute)
 TIER_F = 3  # Full whole-layer checkpointing (+0 B extra VRAM)
+TIER_OFFLOAD = 4  # Uncheckpointed + slack-bounded async PCIe Gen5 pinned-host activation offload (0 recompute)
 
 TAPE_SAC_TIER_ATTR = "_halo_tape_sac_tier"
 _CONTROLLER_ATTR = "_halo_tape_sac_controller"
+_OFFLOAD_ENGINE_ATTR = "_halo_tape_sac_offload_engine"
+_LAYER_IDX_ATTR = "_halo_tape_sac_layer_idx"
 
 # Hard safety limits (stricter than Halo's static planner to absorb dropless EP routing skew).
 EP_BUDGET_FRACTION = 0.72
 DENSE_BUDGET_FRACTION = 0.80
+DEFENSIVE_GC_OFF_FRACTION = 0.85
 MIN_HEADROOM_BYTES = 10 * (1024**3)
 MIN_HEADROOM_FRACTION = 0.14
+DEFENSIVE_MIN_HEADROOM_FRACTION = 0.12
 
-# Conservative per-tier activation ratios relative to a full uncheckpointed layer.
-# On Gemma 4, SonicMoE drops sorted_tokens/gated/down_out (~35-45% of MoE layer activations); we cap the credit at
-# 0.85x so EP skew cannot push peaks past the budget.
+# Conservative per-tier HBM activation ratios relative to a full uncheckpointed layer.
 _SONIC_MOE_CREDIT_RATIO = 0.85
 _TIER_1_BYTE_RATIO = 0.78  # Dense MLP checkpointed (reduces saved activations by ~22%)
 _TIER_2_BYTE_RATIO = 0.50  # Routed MoE sub-block checkpointed (reduces saved activations by ~50%)
+_TIER_OFFLOAD_HBM_RATIO = 0.20  # Large activations offloaded to pinned host RAM (leaves ~20% metadata/small tensors)
+_TIER_OFFLOAD_HOST_RATIO = 0.80  # Fraction of layer activations moved to pinned host RAM
+
+# PCIe Gen5 offload guardrails.
+_OFFLOAD_MAX_HOST_BYTES_PER_RANK = 32 * (1024**3)
+_OFFLOAD_HOST_MEM_FRACTION = 0.25
+_OFFLOAD_PCIE_SLACK_FRACTION = 0.85
+_OFFLOAD_MIN_TENSOR_BYTES = 1024 * 1024  # 1 MiB threshold keeps small routing metadata on GPU
+_PCIE_PROBE_BYTES = 32 * (1024**2)  # 32 MiB one-shot PCIe BW probe
+
+_pcie_bw_cache: dict[int, float] = {}
+_MEMAVAILABLE_RE = re.compile(r"^MemAvailable:\s+(\d+)\s+kB", re.MULTILINE)
 
 
 def tape_sac_enabled() -> bool:
-    """Opt-out switch for Gemma 4 TapeSAC (on by default; inert when GC is disabled)."""
+    """Opt-out switch for Gemma 4 TapeSAC (on by default)."""
     return env_flag("HALO_TAPE_SAC", True)
+
+
+def tape_sac_offload_enabled() -> bool:
+    """Opt-out switch for slack-bounded PCIe Gen5 pinned-host activation offload (on by default)."""
+    return env_flag("HALO_TAPE_SAC_OFFLOAD", True)
+
+
+def _read_host_mem_available_bytes() -> int:
+    """Read ``MemAvailable`` from Linux ``/proc/meminfo`` (returns 0 gracefully on unsupported OSes)."""
+    try:
+        text = Path("/proc/meminfo").read_text(encoding="utf-8")
+    except OSError:
+        return 0
+    match = _MEMAVAILABLE_RE.search(text)
+    if not match:
+        return 0
+    return int(match.group(1)) * 1024
+
+
+def compute_host_offload_budget_bytes(
+    *,
+    mem_available_bytes: int | None = None,
+    local_world_size: int | None = None,
+) -> int:
+    """Per-rank pinned host memory cap: ``min(0.25 * MemAvailable / local_world_size, 32 GiB)``."""
+    if not tape_sac_offload_enabled():
+        return 0
+    avail = _read_host_mem_available_bytes() if mem_available_bytes is None else int(mem_available_bytes)
+    if avail <= 0:
+        return 0
+    if local_world_size is None:
+        try:
+            local_world_size = max(1, int(os.environ.get("LOCAL_WORLD_SIZE", "1")))
+        except ValueError:
+            local_world_size = 1
+    per_rank = int((avail * _OFFLOAD_HOST_MEM_FRACTION) // max(1, local_world_size))
+    return min(per_rank, _OFFLOAD_MAX_HOST_BYTES_PER_RANK)
+
+
+def measure_pcie_bandwidth_bps(device: torch.device) -> float:
+    """Measure conservative unidirectional pinned PCIe BW (bytes/sec) via a one-shot 32 MiB CUDA-event probe."""
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return 0.0
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _pcie_bw_cache.get(idx)
+    if cached is not None:
+        return cached
+    try:
+        n_elem = _PCIE_PROBE_BYTES // 2
+        host_buf = torch.empty(n_elem, dtype=torch.bfloat16, pin_memory=True)
+        dev_buf = torch.empty(n_elem, dtype=torch.bfloat16, device=device)
+        # Warmup once before timing.
+        host_buf.copy_(dev_buf, non_blocking=True)
+        dev_buf.copy_(host_buf, non_blocking=True)
+        torch.cuda.synchronize(device)
+
+        d2h_times: list[float] = []
+        h2d_times: list[float] = []
+        for _ in range(3):
+            s0 = torch.cuda.Event(enable_timing=True)
+            e0 = torch.cuda.Event(enable_timing=True)
+            s0.record()
+            host_buf.copy_(dev_buf, non_blocking=True)
+            e0.record()
+            e0.synchronize()
+            d2h_times.append(max(1e-6, float(s0.elapsed_time(e0)) / 1000.0))
+
+            s1 = torch.cuda.Event(enable_timing=True)
+            e1 = torch.cuda.Event(enable_timing=True)
+            s1.record()
+            dev_buf.copy_(host_buf, non_blocking=True)
+            e1.record()
+            e1.synchronize()
+            h2d_times.append(max(1e-6, float(s1.elapsed_time(e1)) / 1000.0))
+
+        del host_buf, dev_buf
+        d2h_bps = _PCIE_PROBE_BYTES / sorted(d2h_times)[1]
+        h2d_bps = _PCIE_PROBE_BYTES / sorted(h2d_times)[1]
+        bw = min(d2h_bps, h2d_bps)
+    except Exception:
+        bw = 0.0
+    _pcie_bw_cache[idx] = bw
+    return bw
+
+
+def pcie_offload_slack_ok(
+    *,
+    layer_offload_bytes: int,
+    pcie_bw_bps: float,
+    layer_fwd_sec: float,
+) -> bool:
+    """Return True iff async PCIe transfer hides inside 85% of the measured per-layer forward compute time."""
+    if layer_offload_bytes <= 0 or pcie_bw_bps <= 0.0 or layer_fwd_sec <= 0.0:
+        return False
+    transfer_sec = float(layer_offload_bytes) / float(pcie_bw_bps)
+    return transfer_sec <= (_OFFLOAD_PCIE_SLACK_FRACTION * layer_fwd_sec)
+
+
+class _OffloadEntry:
+    """One offloaded activation tensor with async D2H/H2D synchronization events."""
+
+    __slots__ = (
+        "d2h_evt",
+        "device",
+        "dtype",
+        "gpu_tensor",
+        "h2d_evt",
+        "host_buf",
+        "layer_idx",
+        "nbytes",
+        "prefetched",
+        "shape",
+    )
+
+    def __init__(
+        self,
+        *,
+        layer_idx: int,
+        host_buf: torch.Tensor,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        device: torch.device,
+        nbytes: int,
+        d2h_evt: Any,
+    ) -> None:
+        self.layer_idx = layer_idx
+        self.host_buf = host_buf
+        self.shape = shape
+        self.dtype = dtype
+        self.device = device
+        self.nbytes = nbytes
+        self.d2h_evt = d2h_evt
+        self.h2d_evt: Any = None
+        self.gpu_tensor: torch.Tensor | None = None
+        self.prefetched: bool = False
+
+
+class _OffloadToken:
+    """Lightweight handle stored by PyTorch autograd instead of the large GPU activation tensor."""
+
+    __slots__ = ("entry",)
+
+    def __init__(self, entry: _OffloadEntry) -> None:
+        self.entry = entry
+
+
+class ActivationOffloadEngine:
+    """Double-buffered async PCIe Gen5 pinned-host activation offloader with 1-layer backward lookahead prefetch.
+
+    Streams (``_d2h_stream`` and ``_h2d_stream``) are allocated lazily ONLY when a ``TIER_OFFLOAD`` layer actually
+    executes on CUDA, ensuring zero extra CUDA streams or pinned memory when all layers fit in HBM.
+    """
+
+    def __init__(
+        self,
+        device: torch.device,
+        *,
+        host_budget_bytes: int,
+        min_tensor_bytes: int = _OFFLOAD_MIN_TENSOR_BYTES,
+    ) -> None:
+        self.device = device
+        self.host_budget_bytes = max(0, int(host_budget_bytes))
+        self.min_tensor_bytes = max(1, int(min_tensor_bytes))
+        self._d2h_stream: torch.cuda.Stream | None = None
+        self._h2d_stream: torch.cuda.Stream | None = None
+        self._pinned_free: dict[tuple[tuple[int, ...], torch.dtype], list[torch.Tensor]] = {}
+        self._pinned_allocated_bytes: int = 0
+        self._step_bytes_in_flight: int = 0
+        self._layer_entries: dict[int, list[_OffloadEntry]] = {}
+        self._prefetched_layers: set[int] = set()
+        self._param_storage_ptrs: set[int] = set()
+
+    def _ensure_streams(self) -> None:
+        if self.device.type != "cuda" or not torch.cuda.is_available():
+            return
+        if self._d2h_stream is None:
+            self._d2h_stream = torch.cuda.Stream(device=self.device)
+        if self._h2d_stream is None:
+            self._h2d_stream = torch.cuda.Stream(device=self.device)
+
+    def begin_step(self, model: nn.Module) -> None:
+        """Recycle completed host buffers from the prior step and snapshot parameter storage pointers."""
+        for entries in self._layer_entries.values():
+            for entry in entries:
+                entry.gpu_tensor = None
+                key = (entry.shape, entry.dtype)
+                self._pinned_free.setdefault(key, []).append(entry.host_buf)
+        self._layer_entries.clear()
+        self._prefetched_layers.clear()
+        self._step_bytes_in_flight = 0
+        ptrs: set[int] = set()
+        for p in model.parameters():
+            if p.numel() > 0:
+                ptrs.add(p.untyped_storage().data_ptr())
+        for b in model.buffers():
+            if b.numel() > 0:
+                ptrs.add(b.untyped_storage().data_ptr())
+        self._param_storage_ptrs = ptrs
+
+    def _acquire_host_buf(self, shape: tuple[int, ...], dtype: torch.dtype, nbytes: int) -> torch.Tensor | None:
+        key = (shape, dtype)
+        free_list = self._pinned_free.get(key)
+        if free_list:
+            return free_list.pop()
+        if self._pinned_allocated_bytes + nbytes > self.host_budget_bytes:
+            # Drop unused pooled buffers of mismatched shapes before giving up on budget.
+            for other_key in list(self._pinned_free):
+                bufs = self._pinned_free.pop(other_key)
+                for b in bufs:
+                    self._pinned_allocated_bytes = max(0, self._pinned_allocated_bytes - b.numel() * b.element_size())
+            if self._pinned_allocated_bytes + nbytes > self.host_budget_bytes:
+                return None
+        use_pin = self.device.type == "cuda" and torch.cuda.is_available()
+        buf = torch.empty(shape, dtype=dtype, pin_memory=use_pin)
+        self._pinned_allocated_bytes += nbytes
+        return buf
+
+    def _prefetch_layer(self, layer_idx: int) -> None:
+        if layer_idx < 0 or layer_idx in self._prefetched_layers:
+            return
+        entries = self._layer_entries.get(layer_idx)
+        if not entries:
+            return
+        self._prefetched_layers.add(layer_idx)
+        for entry in entries:
+            self._ensure_entry_prefetched(entry)
+
+    def _ensure_entry_prefetched(self, entry: _OffloadEntry) -> None:
+        if entry.prefetched and entry.gpu_tensor is not None:
+            return
+        if entry.device.type == "cuda" and torch.cuda.is_available():
+            self._ensure_streams()
+            assert self._h2d_stream is not None
+            if entry.d2h_evt is not None:
+                self._h2d_stream.wait_event(entry.d2h_evt)
+            with torch.cuda.stream(self._h2d_stream):
+                gpu_t = torch.empty(entry.shape, dtype=entry.dtype, device=entry.device)
+                gpu_t.copy_(entry.host_buf, non_blocking=True)
+                h2d_evt = torch.cuda.Event()
+                h2d_evt.record(self._h2d_stream)
+            entry.gpu_tensor = gpu_t
+            entry.h2d_evt = h2d_evt
+            entry.prefetched = True
+        else:
+            entry.gpu_tensor = entry.host_buf.to(device=entry.device, copy=True)
+            entry.h2d_evt = None
+            entry.prefetched = True
+
+    @contextlib.contextmanager
+    def layer_context(self, layer_idx: int):
+        """Scope ``saved_tensors_hooks`` around a ``TIER_OFFLOAD`` layer's forward pass."""
+        if self.host_budget_bytes <= 0:
+            yield
+            return
+
+        def _pack(tensor: torch.Tensor):
+            if (
+                not isinstance(tensor, torch.Tensor)
+                or isinstance(tensor, nn.Parameter)
+                or not tensor.is_contiguous()
+                or tensor.device != self.device
+            ):
+                return tensor
+            nbytes = tensor.numel() * tensor.element_size()
+            if nbytes < self.min_tensor_bytes or self._step_bytes_in_flight + nbytes > self.host_budget_bytes:
+                return tensor
+            if tensor.untyped_storage().data_ptr() in self._param_storage_ptrs:
+                return tensor
+            host_buf = self._acquire_host_buf(tuple(tensor.shape), tensor.dtype, nbytes)
+            if host_buf is None:
+                return tensor
+
+            if tensor.is_cuda and torch.cuda.is_available():
+                self._ensure_streams()
+                assert self._d2h_stream is not None
+                cur_stream = torch.cuda.current_stream(tensor.device)
+                self._d2h_stream.wait_stream(cur_stream)
+                tensor.record_stream(self._d2h_stream)
+                with torch.cuda.stream(self._d2h_stream):
+                    host_buf.copy_(tensor, non_blocking=True)
+                    d2h_evt = torch.cuda.Event()
+                    d2h_evt.record(self._d2h_stream)
+            else:
+                host_buf.copy_(tensor)
+                d2h_evt = None
+
+            self._step_bytes_in_flight += nbytes
+            entry = _OffloadEntry(
+                layer_idx=layer_idx,
+                host_buf=host_buf,
+                shape=tuple(tensor.shape),
+                dtype=tensor.dtype,
+                device=tensor.device,
+                nbytes=nbytes,
+                d2h_evt=d2h_evt,
+            )
+            self._layer_entries.setdefault(layer_idx, []).append(entry)
+            return _OffloadToken(entry)
+
+        def _unpack(packed: Any) -> torch.Tensor:
+            if not isinstance(packed, _OffloadToken):
+                return packed
+            entry = packed.entry
+            # Trigger 1-layer lookahead H2D prefetch for layer l-1 while layer l computes backward.
+            self._prefetch_layer(entry.layer_idx - 1)
+            self._ensure_entry_prefetched(entry)
+            gpu_t = entry.gpu_tensor
+            assert gpu_t is not None
+            if entry.device.type == "cuda" and torch.cuda.is_available():
+                cur_stream = torch.cuda.current_stream(entry.device)
+                if entry.h2d_evt is not None:
+                    cur_stream.wait_event(entry.h2d_evt)
+                gpu_t.record_stream(cur_stream)
+            # Release engine's GPU reference immediately so autograd frees HBM as soon as this node finishes.
+            entry.gpu_tensor = None
+            entry.prefetched = False
+            return gpu_t
+
+        with torch.autograd.graph.saved_tensors_hooks(_pack, _unpack):
+            yield
 
 
 @dataclass(frozen=True)
@@ -77,6 +426,8 @@ class TapeSACCalibration:
     cal_tokens: int
     ep_group_size: int
     sonic_moe_active: bool
+    offload_host_budget_bytes: int = 0
+    offload_pcie_ok: bool = False
 
 
 def compute_available_budget_bytes(
@@ -108,12 +459,13 @@ def solve_tape_sac_tiers(
     *,
     token_scale: float = 1.0,
 ) -> tuple[int, ...]:
-    """Deterministic 4-tier Pareto knapsack assigning ``TIER_0 / TIER_1 / TIER_2 / TIER_F`` per layer.
+    """Deterministic 5-tier Pareto knapsack assigning ``TIER_0 / TIER_OFFLOAD / TIER_1 / TIER_2 / TIER_F`` per layer.
 
     Upgrades layers back-to-front (higher layer indices free activations earlier in backward):
-      1. ``TIER_F -> TIER_1`` (highest recompute-saved / byte: eliminates 100% of DeepEP + MoE + FA3 recompute).
+      1. ``TIER_F -> TIER_1`` (eliminates 100% of DeepEP + MoE + FA3 recompute).
       2. ``TIER_1 -> TIER_0`` (eliminates dense MLP recompute as well).
-      3. ``TIER_F -> TIER_2`` for any remaining layers (eliminates attention + dense MLP recompute).
+      3. ``TIER_F -> TIER_OFFLOAD`` (when PCIe BW & host RAM gates pass: 0 recompute at ~20% HBM!).
+      4. ``TIER_F -> TIER_2`` for any remaining layers that fit under Tier-2.
     """
     if num_layers <= 0:
         return ()
@@ -132,21 +484,41 @@ def solve_tape_sac_tiers(
 
     cost_t1 = max(1, int(cost_t0 * _TIER_1_BYTE_RATIO))
     cost_t2 = max(1, int(cost_t0 * _TIER_2_BYTE_RATIO))
-    if avail < cost_t2:
+    cost_off_hbm = max(1, int(cost_t0 * _TIER_OFFLOAD_HBM_RATIO))
+    cost_off_host = max(1, int(cost_t0 * _TIER_OFFLOAD_HOST_RATIO))
+    can_offload = cal.offload_pcie_ok and cal.offload_host_budget_bytes >= cost_off_host
+
+    min_upgrade_cost = min(cost_t2, cost_off_hbm) if can_offload else cost_t2
+    if avail < min_upgrade_cost:
         return (TIER_F,) * num_layers
 
     tiers = [TIER_F] * num_layers
     rem = avail
+    rem_host = cal.offload_host_budget_bytes if can_offload else 0
 
-    # Phase 1: F -> T1 (eliminates DeepEP + MoE + FA3 recompute first).
+    if can_offload and avail < num_layers * cost_t0:
+        # Pareto-optimal when HBM cannot hold all layers at TIER_0: TIER_OFFLOAD yields 0 recompute at 1/5th the HBM
+        # cost (slack-bounded PCIe Gen5 hides transfer behind compute), so maximize 0-recompute layers first.
+        for idx in range(num_layers - 1, -1, -1):
+            if rem >= cost_off_hbm and rem_host >= cost_off_host:
+                tiers[idx] = TIER_OFFLOAD
+                rem -= cost_off_hbm
+                rem_host -= cost_off_host
+        # Promote TIER_OFFLOAD -> TIER_0 with leftover HBM (frees host RAM and eliminates PCIe traffic).
+        delta_0_off = max(0, cost_t0 - cost_off_hbm)
+        for idx in range(num_layers - 1, -1, -1):
+            if tiers[idx] == TIER_OFFLOAD and rem >= delta_0_off:
+                tiers[idx] = TIER_0
+                rem -= delta_0_off
+                rem_host += cost_off_host
+
+    # Phase 1: F -> T1 (eliminates DeepEP + MoE + FA3 recompute on any remaining TIER_F layers).
     for idx in range(num_layers - 1, -1, -1):
-        if rem >= cost_t1:
+        if tiers[idx] == TIER_F and rem >= cost_t1:
             tiers[idx] = TIER_1
             rem -= cost_t1
-        else:
-            break
 
-    # Phase 2: T1 -> T0 (eliminates dense MLP recompute with remaining budget).
+    # Phase 2: T1 -> T0 (eliminates dense MLP recompute with remaining HBM budget).
     delta_01 = max(0, cost_t0 - cost_t1)
     if delta_01 == 0:
         for idx in range(num_layers):
@@ -163,6 +535,61 @@ def solve_tape_sac_tiers(
         if tiers[idx] == TIER_F and rem >= cost_t2:
             tiers[idx] = TIER_2
             rem -= cost_t2
+
+    return tuple(tiers)
+
+
+def solve_defensive_gc_off_tiers(
+    num_layers: int,
+    *,
+    start_layer: int,
+    predicted_peak_bytes: int,
+    safe_cap_bytes: int,
+    layer_delta_bytes: int,
+    offload_host_budget_bytes: int,
+    offload_pcie_ok: bool,
+) -> tuple[int, ...]:
+    """Solve a world-uniform defensive tier plan when ``gradient_checkpointing=False`` is predicted to OOM.
+
+    Layers ``0 .. start_layer - 1`` have already run uncheckpointed (``TIER_0``). For remaining layers
+    ``start_layer .. num_layers - 1``, peels off excess HBM with ``TIER_OFFLOAD`` first (0 recompute, saves ~80%
+    layer HBM) up to the host RAM & PCIe slack gates, then falls back to scoped ``TIER_F`` (saves ~95% layer HBM)
+    until predicted peak drops safely below ``safe_cap_bytes``.
+    """
+    if num_layers <= 0:
+        return ()
+    tiers = [TIER_0] * num_layers
+    excess = predicted_peak_bytes - safe_cap_bytes
+    if excess <= 0 or layer_delta_bytes <= 0:
+        return tuple(tiers)
+
+    offload_save = max(1, int(layer_delta_bytes * _TIER_OFFLOAD_HOST_RATIO))
+    ckpt_save = max(1, int(layer_delta_bytes * 0.92))
+    rem_host = offload_host_budget_bytes if offload_pcie_ok else 0
+
+    # First engage TIER_OFFLOAD (0 recompute) on remaining layers while host RAM + PCIe slack permit.
+    if offload_pcie_ok and rem_host >= offload_save:
+        for idx in range(start_layer, num_layers):
+            if excess <= 0:
+                break
+            if rem_host >= offload_save:
+                tiers[idx] = TIER_OFFLOAD
+                excess -= offload_save
+                rem_host -= offload_save
+
+    # If still over the safe HBM ceiling (e.g., 32k/64k or small host RAM), escalate layers to scoped TIER_F.
+    if excess > 0:
+        for idx in range(start_layer, num_layers):
+            if excess <= 0:
+                break
+            if tiers[idx] == TIER_0:
+                tiers[idx] = TIER_F
+                excess -= ckpt_save
+            elif tiers[idx] == TIER_OFFLOAD:
+                # Releasing a TIER_OFFLOAD layer to TIER_F frees its remaining ~12% HBM + returns host RAM.
+                extra_save = max(1, ckpt_save - offload_save)
+                tiers[idx] = TIER_F
+                excess -= extra_save
 
     return tuple(tiers)
 
@@ -212,9 +639,18 @@ def _infer_ep_and_sonic(layers: list[GradientCheckpointingLayer]) -> tuple[int, 
     return ep_size, sonic_eligible
 
 
+def _ensure_layer_scoped_checkpoint_func(layer: GradientCheckpointingLayer) -> None:
+    """Install a ``RecomputeScope``-wrapped non-reentrant checkpoint func on a GC-off layer before engaging TIER_F."""
+    cur = getattr(layer, "_gradient_checkpointing_func", None)
+    if cur is None:
+        base_fn = functools.partial(torch.utils.checkpoint.checkpoint, use_reentrant=False)
+        layer._gradient_checkpointing_func = scoped_checkpoint_func(base_fn)
+    elif not getattr(cur, "_ep_scoped", False):
+        layer._gradient_checkpointing_func = scoped_checkpoint_func(cur)
+
+
 class TapeSACController:
-    """Per-model stateful controller managing Step-1 warmup, Step-2 calibration, world-uniform consensus, and
-    per-step dynamic sequence-length tier rescaling."""
+    """Per-model stateful controller managing GC-on 5-tier calibration AND defensive GC-off OOM prevention."""
 
     def __init__(
         self,
@@ -224,26 +660,56 @@ class TapeSACController:
         device: torch.device,
         ep_group_size: int,
         sonic_moe_active: bool,
+        gc_originally_on: bool = True,
     ) -> None:
         self.model = model
         self.layers = layers
         self.device = device
         self.ep_group_size = ep_group_size
         self.sonic_moe_active = sonic_moe_active
+        self.gc_originally_on = gc_originally_on
 
-        # Lifecycle: "warmup" (Step 1) -> "calibrate" (Step 2) -> "active" (Step 3+).
-        self.phase: str = "warmup"
+        for idx, layer in enumerate(self.layers):
+            setattr(layer, _LAYER_IDX_ATTR, idx)
+
+        self._offload_engine: ActivationOffloadEngine | None = None
+        self._host_budget_bytes: int = compute_host_offload_budget_bytes()
+
+        # GC-On lifecycle: "warmup" (Step 1) -> "calibrate" (Step 2) -> "active" (Step 3+).
+        # GC-Off lifecycle: "defensive_monitor" (checks Step 1 Layer 2; inert on 4k, activates offload/SAC on 16k+!).
+        self.phase: str = "warmup" if gc_originally_on else "defensive_monitor"
         self.calibration: TapeSACCalibration | None = None
-        self.base_tiers: tuple[int, ...] = (TIER_F,) * len(layers)
+        default_tier = TIER_F if gc_originally_on else TIER_0
+        self.base_tiers: tuple[int, ...] = (default_tier,) * len(layers)
 
         self._warmup_backward_done = False
         self._cal_backward_done = False
         self._cal_tokens = 0
         self._sample_input_bytes = 0
         self._sample_layer_delta_bytes = 0
+        self._sample_layer_fwd_sec = 0.0
         self._sample_layer = self.layers[len(self.layers) // 2]
         self._orig_sample_ckpt = getattr(self._sample_layer, "_gradient_checkpointing_func", None)
-        self._install_sample_probe()
+
+        # Defensive GC-off tracking.
+        self._max_safe_tokens: int = 0
+        self._defensive_plans_by_tokens: dict[int, tuple[int, ...]] = {}
+        self._defensive_probe_l0_mem: int = 0
+        self._defensive_probe_l0_time: float = 0.0
+        self._defensive_cur_tokens: int = 0
+
+        if gc_originally_on:
+            self._install_sample_probe()
+
+    def _get_offload_engine(self) -> ActivationOffloadEngine:
+        if self._offload_engine is None:
+            self._offload_engine = ActivationOffloadEngine(
+                self.device,
+                host_budget_bytes=self._host_budget_bytes,
+            )
+            for layer in self.layers:
+                setattr(layer, _OFFLOAD_ENGINE_ATTR, self._offload_engine)
+        return self._offload_engine
 
     def _install_sample_probe(self) -> None:
         orig_ckpt = self._orig_sample_ckpt
@@ -258,6 +724,11 @@ class TapeSACController:
                         inp = call_args[0] if call_args else call_kwargs.get("hidden_states")
                         if isinstance(inp, torch.Tensor):
                             self._sample_input_bytes = inp.numel() * inp.element_size()
+                        t0 = time.perf_counter()
+                        try:
+                            return function(*call_args, **call_kwargs)
+                        finally:
+                            self._sample_layer_fwd_sec = max(self._sample_layer_fwd_sec, time.perf_counter() - t0)
                     return function(*call_args, **call_kwargs)
                 if self.phase == "warmup":
                     self._warmup_backward_done = True
@@ -292,14 +763,48 @@ class TapeSACController:
         non_torch = max(0, int(total_cuda - free_cuda) - cur_res)
         local_delta = int(self._sample_layer_delta_bytes)
         cal_tokens = max(1, int(self._cal_tokens))
+        host_budget = int(self._host_budget_bytes)
 
-        # One world-uniform MAX collective so every EP/DP rank solves the exact same tier assignment.
+        # Measure PCIe BW once ONLY if host offload budget is available.
+        pcie_ok_local = 0
+        if host_budget > 0 and local_delta > 0 and self._sample_layer_fwd_sec > 0.0:
+            bw = measure_pcie_bandwidth_bps(self.device)
+            offload_bytes = int(local_delta * _TIER_OFFLOAD_HOST_RATIO)
+            pcie_ok_local = int(
+                pcie_offload_slack_ok(
+                    layer_offload_bytes=offload_bytes,
+                    pcie_bw_bps=bw,
+                    layer_fwd_sec=self._sample_layer_fwd_sec,
+                )
+            )
+
+        # One world-uniform MAX collective (negated values compute MIN across ranks).
         world_vals = _world_max_int64(
-            [peak_alloc, peak_res, non_torch, local_delta, -int(total_cuda), cal_tokens],
+            [
+                peak_alloc,
+                peak_res,
+                non_torch,
+                local_delta,
+                -int(total_cuda),
+                cal_tokens,
+                -host_budget,
+                -pcie_ok_local,
+            ],
             self.device,
         )
-        w_peak_alloc, w_peak_res, w_non_torch, w_delta, neg_min_total, w_cal_tokens = world_vals
+        (
+            w_peak_alloc,
+            w_peak_res,
+            w_non_torch,
+            w_delta,
+            neg_min_total,
+            w_cal_tokens,
+            neg_min_host,
+            neg_min_pcie_ok,
+        ) = world_vals
         w_total = max(0, -neg_min_total)
+        w_host_budget = max(0, -neg_min_host)
+        w_pcie_ok = (-neg_min_pcie_ok) > 0
 
         self.calibration = TapeSACCalibration(
             total_device_bytes=w_total,
@@ -310,12 +815,14 @@ class TapeSACController:
             cal_tokens=max(1, w_cal_tokens),
             ep_group_size=self.ep_group_size,
             sonic_moe_active=self.sonic_moe_active,
+            offload_host_budget_bytes=w_host_budget,
+            offload_pcie_ok=w_pcie_ok,
         )
         self.base_tiers = solve_tape_sac_tiers(len(self.layers), self.calibration, token_scale=1.0)
         self.phase = "active"
 
         if is_global_main_process():
-            counts = {t: self.base_tiers.count(t) for t in (TIER_0, TIER_1, TIER_2, TIER_F)}
+            counts = {t: self.base_tiers.count(t) for t in (TIER_0, TIER_OFFLOAD, TIER_1, TIER_2, TIER_F)}
             avail = compute_available_budget_bytes(
                 total_device_bytes=w_total,
                 peak_alloc_bytes=w_peak_alloc,
@@ -325,21 +832,32 @@ class TapeSACController:
             )
             logger.info(
                 "Gemma4 TapeSAC calibrated (layers=%d, ep=%d, cal_tokens=%d, peak=%.2f GiB, avail=%.2f GiB, "
-                "layer_delta=%.1f MiB, tiers=T0:%d/T1:%d/T2:%d/TF:%d)",
+                "layer_delta=%.1f MiB, offload_host=%.1f GiB, pcie_ok=%s, tiers=T0:%d/TOFF:%d/T1:%d/T2:%d/TF:%d)",
                 len(self.layers),
                 self.ep_group_size,
                 self.calibration.cal_tokens,
                 w_peak_alloc / (1024**3),
                 avail / (1024**3),
                 w_delta / (1024**2),
+                w_host_budget / (1024**3),
+                w_pcie_ok,
                 counts[TIER_0],
+                counts[TIER_OFFLOAD],
                 counts[TIER_1],
                 counts[TIER_2],
                 counts[TIER_F],
             )
 
     def resolve_step_tiers(self, cur_tokens: int) -> tuple[int, ...]:
-        """Advance calibration state and return this forward step's world-uniform per-layer tiers."""
+        """Advance GC-on calibration state and return this forward step's world-uniform per-layer tiers."""
+        if not self.gc_originally_on:
+            if cur_tokens > 0 and cur_tokens <= self._max_safe_tokens:
+                return (TIER_0,) * len(self.layers)
+            cached = self._defensive_plans_by_tokens.get(cur_tokens)
+            if cached is not None:
+                return cached
+            return (TIER_0,) * len(self.layers)
+
         if self.phase == "warmup":
             if self._warmup_backward_done:
                 self.phase = "calibrate"
@@ -363,17 +881,183 @@ class TapeSACController:
             return solve_tape_sac_tiers(len(self.layers), self.calibration, token_scale=scale)
         return self.base_tiers
 
+    def _apply_tiers(self, tiers: tuple[int, ...], *, start_idx: int = 0) -> None:
+        has_offload = any(t == TIER_OFFLOAD for t in tiers[start_idx:])
+        if has_offload:
+            engine = self._get_offload_engine()
+            if start_idx == 0:
+                engine.begin_step(self.model)
+        for idx in range(start_idx, len(self.layers)):
+            layer = self.layers[idx]
+            tier = tiers[idx]
+            setattr(layer, TAPE_SAC_TIER_ATTR, tier)
+            if tier in (TIER_F, TIER_2):
+                _ensure_layer_scoped_checkpoint_func(layer)
+            layer.gradient_checkpointing = tier == TIER_F
+
+    @contextlib.contextmanager
+    def _defensive_gc_off_step_context(self, cur_tokens: int):
+        """Zero-overhead defensive monitor for ``gradient_checkpointing=False`` runs.
+
+        On ``4k`` (fits comfortably), runs one Layer-2 probe on Step 1, latches ``_max_safe_tokens``, and becomes a
+        1-comparison no-op on Steps 2+. On ``8k``/``16k``/``32k``/``batch=max``, predicts OOM at Layer 2 and engages
+        ``TIER_OFFLOAD`` + scoped ``TIER_F`` on layers ``2..L-1`` BEFORE Step 1 OOMs!
+        """
+        num_layers = len(self.layers)
+        # Fast path: already verified safe for this token count -> ZERO hooks, ZERO collectives, ZERO overhead!
+        if cur_tokens > 0 and cur_tokens <= self._max_safe_tokens:
+            yield
+            return
+
+        # Fast path: previously calibrated defensive plan for this token count.
+        cached_plan = self._defensive_plans_by_tokens.get(cur_tokens)
+        if cached_plan is not None:
+            try:
+                self._apply_tiers(cached_plan, start_idx=0)
+                yield
+            finally:
+                for layer in self.layers:
+                    setattr(layer, TAPE_SAC_TIER_ATTR, TIER_0)
+                    layer.gradient_checkpointing = False
+            return
+
+        # Probe Step 1 (or newly grown token length) at Layer 0 and Layer probe_idx = min(2, L - 1).
+        probe_idx = min(2, num_layers - 1)
+        if probe_idx <= 0:
+            yield
+            return
+
+        self._defensive_cur_tokens = cur_tokens
+        handles: list[Any] = []
+        triggered_mid_step = [False]
+
+        def _on_layer0_pre(_mod: nn.Module, _inp: Any) -> None:
+            if in_backward_pass():
+                return
+            self._defensive_probe_l0_mem = int(torch.cuda.memory_allocated(self.device))
+            self._defensive_probe_l0_time = time.perf_counter()
+
+        def _on_probe_layer_post(_mod: nn.Module, _inp: Any, _out: Any) -> None:
+            if in_backward_pass():
+                return
+            mem_now = int(torch.cuda.memory_allocated(self.device))
+            elapsed = max(1e-6, time.perf_counter() - self._defensive_probe_l0_time)
+            delta_per_layer = max(0, (mem_now - self._defensive_probe_l0_mem) // probe_idx)
+            layer_fwd_sec = elapsed / float(probe_idx)
+
+            free_cuda, total_cuda = torch.cuda.mem_get_info(self.device)
+            cur_res = int(torch.cuda.memory_reserved(self.device))
+            non_torch = max(0, int(total_cuda - free_cuda) - cur_res)
+            head_margin = max(6 * (1024**3), int(total_cuda * 0.06))
+            pred_peak = mem_now + (num_layers - probe_idx) * delta_per_layer + head_margin
+
+            host_budget = int(self._host_budget_bytes)
+            pcie_ok_local = 0
+            if host_budget > 0 and delta_per_layer > 0:
+                bw = measure_pcie_bandwidth_bps(self.device)
+                pcie_ok_local = int(
+                    pcie_offload_slack_ok(
+                        layer_offload_bytes=int(delta_per_layer * _TIER_OFFLOAD_HOST_RATIO),
+                        pcie_bw_bps=bw,
+                        layer_fwd_sec=layer_fwd_sec,
+                    )
+                )
+
+            w_vals = _world_max_int64(
+                [
+                    pred_peak,
+                    delta_per_layer,
+                    non_torch,
+                    -int(total_cuda),
+                    cur_tokens,
+                    -host_budget,
+                    -pcie_ok_local,
+                ],
+                self.device,
+            )
+            w_pred_peak, w_delta, w_non_torch, neg_min_total, w_tokens, neg_min_host, neg_min_pcie = w_vals
+            w_total = max(0, -neg_min_total)
+            w_host_budget = max(0, -neg_min_host)
+            w_pcie_ok = (-neg_min_pcie) > 0
+
+            min_headroom = max(MIN_HEADROOM_BYTES, int(w_total * DEFENSIVE_MIN_HEADROOM_FRACTION))
+            safe_cap = max(0, min(int(w_total * DEFENSIVE_GC_OFF_FRACTION), w_total - min_headroom) - w_non_torch)
+
+            if w_pred_peak <= safe_cap:
+                self._max_safe_tokens = max(self._max_safe_tokens, w_tokens)
+                return
+
+            # Predicted OOM on GC-off run! Engage TIER_OFFLOAD + scoped TIER_F on remaining layers BEFORE OOM!
+            step1_tiers = solve_defensive_gc_off_tiers(
+                num_layers,
+                start_layer=probe_idx,
+                predicted_peak_bytes=w_pred_peak,
+                safe_cap_bytes=safe_cap,
+                layer_delta_bytes=w_delta,
+                offload_host_budget_bytes=w_host_budget,
+                offload_pcie_ok=w_pcie_ok,
+            )
+            steady_tiers = solve_defensive_gc_off_tiers(
+                num_layers,
+                start_layer=0,
+                predicted_peak_bytes=w_pred_peak,
+                safe_cap_bytes=safe_cap,
+                layer_delta_bytes=w_delta,
+                offload_host_budget_bytes=w_host_budget,
+                offload_pcie_ok=w_pcie_ok,
+            )
+            self._defensive_plans_by_tokens[cur_tokens] = steady_tiers
+            if w_tokens != cur_tokens:
+                self._defensive_plans_by_tokens[w_tokens] = steady_tiers
+
+            triggered_mid_step[0] = True
+            if any(t == TIER_OFFLOAD for t in step1_tiers[probe_idx:]):
+                self._get_offload_engine().begin_step(self.model)
+            self._apply_tiers(step1_tiers, start_idx=probe_idx)
+
+            if is_global_main_process():
+                counts = {t: steady_tiers.count(t) for t in (TIER_0, TIER_OFFLOAD, TIER_1, TIER_2, TIER_F)}
+                logger.info(
+                    "Gemma4 TapeSAC defensive GC-off activated (tokens=%d, pred_peak=%.2f GiB > safe=%.2f GiB, "
+                    "delta=%.1f MiB/layer, offload_host=%.1f GiB, pcie_ok=%s, steady=T0:%d/TOFF:%d/TF:%d)",
+                    w_tokens,
+                    w_pred_peak / (1024**3),
+                    safe_cap / (1024**3),
+                    w_delta / (1024**2),
+                    w_host_budget / (1024**3),
+                    w_pcie_ok,
+                    counts[TIER_0],
+                    counts[TIER_OFFLOAD],
+                    counts[TIER_F],
+                )
+
+        handles.append(self.layers[0].register_forward_pre_hook(_on_layer0_pre))
+        # Post-hook on layer (probe_idx - 1) so layers[probe_idx..L-1] receive their defensive tier BEFORE entering __call__.
+        handles.append(self.layers[probe_idx - 1].register_forward_hook(_on_probe_layer_post))
+        try:
+            yield
+        finally:
+            for h in handles:
+                h.remove()
+            if triggered_mid_step[0]:
+                for layer in self.layers:
+                    setattr(layer, TAPE_SAC_TIER_ATTR, TIER_0)
+                    layer.gradient_checkpointing = False
+
     @contextlib.contextmanager
     def step_context(self, cur_tokens: int):
-        """Apply this step's TapeSAC tiers during forward and restore every layer to ``TIER_F`` on exit."""
+        """Apply this step's TapeSAC tiers during forward and restore every layer to its original GC state on exit."""
+        if not self.gc_originally_on:
+            with self._defensive_gc_off_step_context(cur_tokens):
+                yield
+            return
+
         tiers = self.resolve_step_tiers(cur_tokens)
         if all(t == TIER_F for t in tiers):
             yield
             return
         try:
-            for layer, tier in zip(self.layers, tiers, strict=True):
-                setattr(layer, TAPE_SAC_TIER_ATTR, tier)
-                layer.gradient_checkpointing = tier == TIER_F
+            self._apply_tiers(tiers, start_idx=0)
             yield
         finally:
             for layer in self.layers:
@@ -391,20 +1075,25 @@ def _get_or_init_controller(model: nn.Module) -> TapeSACController | None:
     if not layers:
         setattr(model, _CONTROLLER_ATTR, False)
         return None
-    # Activate ONLY when ALL layers uniformly start at gradient_checkpointing=True (respects GC=False and
-    # explicit every_n_layers policies).
-    if not all(bool(getattr(layer, "gradient_checkpointing", False)) for layer in layers):
+
+    gc_flags = [bool(getattr(layer, "gradient_checkpointing", False)) for layer in layers]
+    all_on = all(gc_flags)
+    all_off = not any(gc_flags)
+    if not (all_on or all_off):
+        # Respect explicit mixed every_n_layers user policies.
         setattr(model, _CONTROLLER_ATTR, False)
         return None
+
     # Refuse pipeline-parallel split models where this rank owns a subset of decoder layers.
     expected_layers = get_config_field(getattr(model, "config", None), "num_hidden_layers")
     if isinstance(expected_layers, int) and expected_layers > 0 and len(layers) != expected_layers:
         setattr(model, _CONTROLLER_ATTR, False)
         return None
-    # Require checkpoint functions installed on CUDA layers.
-    if getattr(layers[len(layers) // 2], "_gradient_checkpointing_func", None) is None:
+
+    if all_on and getattr(layers[len(layers) // 2], "_gradient_checkpointing_func", None) is None:
         setattr(model, _CONTROLLER_ATTR, False)
         return None
+
     first_param = next((p for p in layers[0].parameters() if p.is_cuda), None)
     if first_param is None:
         return None
@@ -415,6 +1104,7 @@ def _get_or_init_controller(model: nn.Module) -> TapeSACController | None:
         device=first_param.device,
         ep_group_size=ep_size,
         sonic_moe_active=sonic_active,
+        gc_originally_on=all_on,
     )
     setattr(model, _CONTROLLER_ATTR, controller)
     return controller
@@ -427,7 +1117,7 @@ def tape_sac_step_context(
     input_ids: torch.Tensor | None = None,
     inputs_embeds: torch.Tensor | None = None,
 ):
-    """Context manager wrapping Gemma 4 forward passes; 0-cost no-op during eval, ``no_grad``, or when GC is off."""
+    """Context manager wrapping Gemma 4 forward passes; 0-cost no-op during eval, ``no_grad``, or safe GC-off."""
     if not (model.training and torch.is_grad_enabled()) or torch.compiler.is_compiling():
         yield
         return
@@ -440,7 +1130,24 @@ def tape_sac_step_context(
         yield
 
 
+@contextlib.contextmanager
+def tape_sac_layer_context(layer: nn.Module):
+    """Per-layer activation offload hook context; zero-overhead no-op unless layer is assigned ``TIER_OFFLOAD``."""
+    if getattr(layer, TAPE_SAC_TIER_ATTR, TIER_0) != TIER_OFFLOAD or not torch.is_grad_enabled():
+        yield
+        return
+    engine = getattr(layer, _OFFLOAD_ENGINE_ATTR, None)
+    if engine is None:
+        yield
+        return
+    layer_idx = int(getattr(layer, _LAYER_IDX_ATTR, 0))
+    with engine.layer_context(layer_idx):
+        yield
+
+
 __all__ = [
+    "ActivationOffloadEngine",
+    "DEFENSIVE_GC_OFF_FRACTION",
     "DENSE_BUDGET_FRACTION",
     "EP_BUDGET_FRACTION",
     "MIN_HEADROOM_BYTES",
@@ -450,10 +1157,17 @@ __all__ = [
     "TIER_1",
     "TIER_2",
     "TIER_F",
+    "TIER_OFFLOAD",
     "TapeSACCalibration",
     "TapeSACController",
     "compute_available_budget_bytes",
+    "compute_host_offload_budget_bytes",
+    "measure_pcie_bandwidth_bps",
+    "pcie_offload_slack_ok",
+    "solve_defensive_gc_off_tiers",
     "solve_tape_sac_tiers",
     "tape_sac_enabled",
+    "tape_sac_layer_context",
+    "tape_sac_offload_enabled",
     "tape_sac_step_context",
 ]

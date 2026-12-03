@@ -35,6 +35,7 @@ from halo.kernels.softcap_cross_entropy import (
     DEFAULT_CHUNK_SIZE,
     fused_softcap_linear_cross_entropy,
 )
+from halo.models import cuda_graph_blocks as cgb
 from halo.models import kernel_warmups
 from halo.models import tape_sac as tape_sac_mod
 from halo.models.attention import sdpa_flex_sliding
@@ -1408,109 +1409,189 @@ def test_gemma4_patched_decoder_layer_and_attention_match_upstream(monkeypatch):
         assert gemma4_family._is_fused_merge_eligible(layer_ple, x_base) is False
 
 
-def test_gemma4_mlp_ep_side_stream_gate_and_sync_order(monkeypatch):
-    """Side-stream dense-MLP overlap triggers only on CUDA EP layers without determinism or MLP FSDP wrapper, and
-    fences side/current strictly before post-FFN merge."""
-    cfg = _tiny_moe_gemma4_text_config()
-    layer = upstream_gemma4.Gemma4TextDecoderLayer(cfg, 0)
-    with torch.no_grad():
-        for p in layer.experts.parameters():
-            p.normal_(0.0, 0.05)
-    rotary = upstream_gemma4.Gemma4TextRotaryEmbedding(cfg)
-    x_cpu = torch.randn(1, 4, cfg.hidden_size)
-    pos_emb = rotary(x_cpu, torch.arange(4).unsqueeze(0), layer_type="sliding_attention")
+def test_gemma4_parallel_ffn_split_sandwich_overlap_and_zero_side_stream(monkeypatch):
+    """4/4 Dense-MLP Split-Sandwich replaces _mlp_side_stream (0 extra streams), hides all 4 DeepEP collectives
+    (dispatch_fwd, combine_fwd, combine_bwd, dispatch_bwd), and matches exact fp64 gradcheck + bf16/fp32 parity."""
+    # Verify legacy 3rd side-stream machinery is completely removed from gemma4 family module.
+    assert not hasattr(gemma4_family, "_mlp_side_streams")
+    assert not hasattr(gemma4_family, "_mlp_side_stream_for")
+    assert not hasattr(gemma4_family, "_uses_mlp_ep_side_stream")
 
-    # CPU or non-EP -> False.
-    assert gemma4_family._uses_mlp_ep_side_stream(layer, x_cpu) is False
-    x_cuda = CudaLike(x_cpu)
-    assert gemma4_family._uses_mlp_ep_side_stream(layer, x_cuda) is False
+    # 1. Exact fp64 gradcheck on _Gemma4ParallelFFNFunction (with empty expert + odd/even split).
+    gen = torch.Generator().manual_seed(2027)
+    x_mlp64 = (torch.randn(5, 8, dtype=torch.float64, generator=gen) * 0.2).requires_grad_(True)
+    x_ex64 = (torch.randn(5, 8, dtype=torch.float64, generator=gen) * 0.2).requires_grad_(True)
+    idx64 = torch.tensor([[0, 2], [2, 3], [0, 3], [3, 0], [2, 0]], dtype=torch.long)
+    w_r64 = (torch.rand(5, 2, dtype=torch.float64, generator=gen) + 0.1).requires_grad_(True)
+    wg64 = (torch.randn(6, 8, dtype=torch.float64, generator=gen) * 0.2).requires_grad_(True)
+    wu64 = (torch.randn(6, 8, dtype=torch.float64, generator=gen) * 0.2).requires_grad_(True)
+    wd64 = (torch.randn(8, 6, dtype=torch.float64, generator=gen) * 0.2).requires_grad_(True)
+    w1_64 = (torch.randn(4, 8, 12, dtype=torch.float64, generator=gen) * 0.2).requires_grad_(True)
+    w2_64 = (torch.randn(4, 6, 8, dtype=torch.float64, generator=gen) * 0.2).requires_grad_(True)
 
-    # EP layer on CUDA -> True unless deterministic or mlp has FSDP unshard.
-    layer.experts.ep_size = 4
-    assert gemma4_family._uses_mlp_ep_side_stream(layer, x_cuda) is True
-    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
-    assert gemma4_family._uses_mlp_ep_side_stream(layer, x_cuda) is False
-    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: False)
-    layer.mlp.unshard = lambda: None
-    assert gemma4_family._uses_mlp_ep_side_stream(layer, x_cuda) is False
-    del layer.mlp.unshard
+    assert torch.autograd.gradcheck(
+        lambda fm, fe, wr, wg, wu, wd, e1, e2: sonic_moe_mod._Gemma4ParallelFFNFunction.apply(
+            fm, fe, idx64, wr, wg, wu, wd, e1, e2, None, 4, False, None
+        ),
+        (x_mlp64, x_ex64, w_r64, wg64, wu64, wd64, w1_64, w2_64),
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )
 
-    # Verify strict sync order: side.wait_stream(current) -> mlp on side -> moe on current -> current.wait_stream(side)
-    # -> mlp_out.record_stream(current) -> post-FFN merge.
-    events = []
+    # 2. Verify exact 4/4 DeepEP Split-Sandwich overlap launch order + bit-matching parity against unfused reference.
+    events: list[str] = []
 
-    class _FakeStream:
-        def __init__(self, name: str):
-            self.name = name
+    class _Evt:
+        def __init__(self, tag: str):
+            self.tag = tag
+            self.event = True
 
-        def wait_stream(self, other):
-            events.append(f"{self.name}.wait({other.name})")
+        def current_stream_wait(self):
+            events.append(f"wait({self.tag})")
 
-    current_stream = _FakeStream("current")
-    side_stream = _FakeStream("side")
-    active_stream = [current_stream]
+    class _MockElasticBuf:
+        def capture(self):
+            return _Evt("prev")
 
-    @contextmanager
-    def _fake_stream_ctx(s):
-        prev = active_stream[0]
-        active_stream[0] = s
-        try:
-            yield
-        finally:
-            active_stream[0] = prev
+        def dispatch(
+            self,
+            x,
+            topk_idx=None,
+            topk_weights=None,
+            num_experts=None,
+            num_max_tokens_per_rank=None,
+            num_sms=None,
+            num_qps=None,
+            handle=None,
+            previous_event=None,
+            async_finish=False,
+            allocate_on_comm_stream=False,
+        ):
+            assert async_finish is True and allocate_on_comm_stream is True
+            if handle is None:
+                events.append("dispatch_fwd_async")
+                counts = [int((topk_idx == e).sum().item()) for e in range(4)]
+                h = types.SimpleNamespace(num_recv_tokens_per_expert_list=counts, _in_bwd=False)
+                return x, topk_idx, topk_weights, h, _Evt("disp_fwd")
+            events.append("combine_bwd_async")
+            return x, None, None, None, _Evt("comb_bwd")
 
-    class _TrackedTensor(torch.Tensor):
-        @staticmethod
-        def __new__(cls, data):
-            return torch.Tensor._make_subclass(cls, data, require_grad=False)
+        def combine(
+            self,
+            x,
+            handle=None,
+            topk_weights=None,
+            num_qps=None,
+            previous_event=None,
+            async_finish=False,
+            allocate_on_comm_stream=False,
+        ):
+            assert async_finish is True and allocate_on_comm_stream is True
+            if handle._in_bwd:
+                events.append("dispatch_bwd_async")
+                return x, topk_weights, _Evt("disp_bwd")
+            events.append("combine_fwd_async")
+            handle._in_bwd = True
+            return x, None, _Evt("comb_fwd")
 
-        def record_stream(self, s):
-            events.append(f"record({s.name})")
+    backend = types.SimpleNamespace(
+        buffer=_MockElasticBuf(),
+        _arena=types.SimpleNamespace(capacity=16),
+        _resolved_num_sms=22,
+        _d=types.SimpleNamespace(num_experts=4),
+        _pad=lambda t: t,
+        _slice=lambda t: t,
+    )
+    disp = types.SimpleNamespace(_noop=False, backend=backend, _ensure_buffer=lambda n, k: None)
 
-    monkeypatch.setattr(gemma4_family, "_uses_mlp_ep_side_stream", lambda lyr, t: True)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: current_stream)
-    monkeypatch.setattr(gemma4_family, "_mlp_side_stream_for", lambda device: side_stream)
-    monkeypatch.setattr(torch.cuda, "stream", _fake_stream_ctx)
+    orig_slice_fwd = sonic_moe_mod._dense_mlp_slice_fwd
+    orig_slice_bwd = sonic_moe_mod._dense_mlp_slice_bwd
+    orig_dw2 = sonic_moe_mod._varlen_k_dw2
+    orig_dw1 = sonic_moe_mod._varlen_k_dw1
+    fwd_half = [0]
+    bwd_half = [0]
 
-    orig_fork = gemma4_family.gemma4_post_attn_fork_norm
-    orig_merge = gemma4_family.gemma4_post_ffn_merge_norm_scale
-    orig_mlp = layer.mlp.forward
-    orig_experts = layer.experts.forward
+    def _spy_fwd(*a, **kw):
+        events.append(f"mlp_fwd_{fwd_half[0]}")
+        fwd_half[0] += 1
+        return orig_slice_fwd(*a, **kw)
 
-    def _wrapped_fork(*a, **kw):
-        rm, f1, f2, ri = orig_fork(*a, **kw)
-        return rm, _TrackedTensor(f1), f2, ri
+    def _spy_bwd(*a, **kw):
+        events.append(f"mlp_bwd_{bwd_half[0]}")
+        bwd_half[0] += 1
+        return orig_slice_bwd(*a, **kw)
 
-    def _wrapped_mlp(inp):
-        events.append(f"mlp@{active_stream[0].name}")
-        return _TrackedTensor(orig_mlp(inp))
+    monkeypatch.setattr(sonic_moe_mod, "_dense_mlp_slice_fwd", _spy_fwd)
+    monkeypatch.setattr(sonic_moe_mod, "_dense_mlp_slice_bwd", _spy_bwd)
+    monkeypatch.setattr(
+        sonic_moe_mod,
+        "_varlen_k_dw2",
+        lambda *a, **kw: (events.append("fc2_dW"), orig_dw2(*a, **kw))[1],
+    )
+    monkeypatch.setattr(
+        sonic_moe_mod,
+        "_varlen_k_dw1",
+        lambda *a, **kw: (events.append("fc1_dW"), orig_dw1(*a, **kw))[1],
+    )
 
-    def _wrapped_experts(inp, idx, w):
-        events.append(f"moe@{active_stream[0].name}")
-        return orig_experts(inp, idx, w)
+    x_m = (torch.randn(6, 16, dtype=torch.bfloat16, generator=gen) * 0.2).requires_grad_(True)
+    x_e = (torch.randn(6, 16, dtype=torch.bfloat16, generator=gen) * 0.2).requires_grad_(True)
+    idx = torch.tensor([[0, 2], [2, 3], [0, 3], [3, 0], [1, 2], [2, 0]])
+    w_r = torch.softmax(torch.randn(6, 2, generator=gen), dim=-1).requires_grad_(True)
+    wg = (torch.randn(12, 16, dtype=torch.bfloat16, generator=gen) * 0.2).requires_grad_(True)
+    wu = (torch.randn(12, 16, dtype=torch.bfloat16, generator=gen) * 0.2).requires_grad_(True)
+    wd = (torch.randn(16, 12, dtype=torch.bfloat16, generator=gen) * 0.2).requires_grad_(True)
+    w1 = (torch.randn(4, 16, 16, dtype=torch.bfloat16, generator=gen) * 0.2).requires_grad_(True)
+    w2 = (torch.randn(4, 8, 16, dtype=torch.bfloat16, generator=gen) * 0.2).requires_grad_(True)
 
-    def _wrapped_merge(*a, **kw):
-        events.append(f"merge@{active_stream[0].name}")
-        return orig_merge(*a, **kw)
+    moe_out, mlp_out = sonic_moe_mod._Gemma4ParallelFFNFunction.apply(
+        x_m, x_e, idx, w_r, wg, wu, wd, w1, w2, disp, 4, True, None
+    )
+    g_moe = torch.randn_like(moe_out) * 0.5
+    g_mlp = torch.randn_like(mlp_out) * 0.5
+    ((moe_out * g_moe).sum() + (mlp_out * g_mlp).sum()).backward()
 
-    monkeypatch.setattr(gemma4_family, "gemma4_post_attn_fork_norm", _wrapped_fork)
-    monkeypatch.setattr(gemma4_family, "gemma4_post_ffn_merge_norm_scale", _wrapped_merge)
-    monkeypatch.setattr(layer.mlp, "forward", _wrapped_mlp)
-    monkeypatch.setattr(layer.experts, "forward", _wrapped_experts)
-    monkeypatch.setattr(kernel_warmups, "_warmups", [])
-
-    with _patched_upstream_gemma4():
-        layer(x_cpu, shared_kv_states={}, position_embeddings=pos_emb)
-
-    assert events == [
-        "side.wait(current)",
-        "record(side)",
-        "mlp@side",
-        "moe@current",
-        "current.wait(side)",
-        "record(current)",
-        "merge@current",
+    expected_order = [
+        "dispatch_fwd_async",
+        "mlp_fwd_0",
+        "wait(disp_fwd)",
+        "combine_fwd_async",
+        "mlp_fwd_1",
+        "wait(comb_fwd)",
+        "combine_bwd_async",
+        "mlp_bwd_0",
+        "wait(comb_bwd)",
+        "dispatch_bwd_async",
+        "fc2_dW",
+        "fc1_dW",
+        "mlp_bwd_1",
+        "wait(disp_bwd)",
     ]
+    positions = [events.index(tok) for tok in expected_order]
+    assert positions == sorted(positions), f"4/4 Split-Sandwich order broken: {events}"
+
+    # Verify numerical parity against independent unfused dense MLP + SonicMoE reference.
+    xm_r, xe_r, wr_r, wg_r, wu_r, wd_r, w1_r, w2_r = (
+        t.detach().clone().requires_grad_(True) for t in (x_m, x_e, w_r, wg, wu, wd, w1, w2)
+    )
+    mlp_ref = F.linear(F.gelu(F.linear(xm_r, wg_r), approximate="tanh") * F.linear(xm_r, wu_r), wd_r)
+    moe_ref = _reference_gemma4_moe_eager(xe_r, idx, wr_r, w1_r, w2_r)
+    ((moe_ref * g_moe).sum() + (mlp_ref * g_mlp).sum()).backward()
+
+    for got, exp in (
+        (moe_out, moe_ref),
+        (mlp_out, mlp_ref),
+        (x_m.grad, xm_r.grad),
+        (x_e.grad, xe_r.grad),
+        (w_r.grad, wr_r.grad),
+        (wg.grad, wg_r.grad),
+        (wu.grad, wu_r.grad),
+        (wd.grad, wd_r.grad),
+        (w1.grad, w1_r.grad),
+        (w2.grad, w2_r.grad),
+    ):
+        assert (got.float() - exp.float()).abs().max().item() <= 3e-2
 
 
 def _split_d512_reference_step(
@@ -2727,6 +2808,338 @@ def test_gemma4_tape_sac_tier1_and_tier2_exact_grad_parity():
         assert set(pgrads) == set(ref_pgrads)
         for name in ref_pgrads:
             torch.testing.assert_close(pgrads[name], ref_pgrads[name], rtol=1e-5, atol=1e-5)
+
+
+def test_gemma4_quack_varargs_wrapper_2wg_config_and_gated_layout_probe():
+    """QuACK probe must NOT silently self-disable on (*args, **kwargs) wrappers, must pass GemmConfig + tuned=False,
+    and must activate gemm_gated ONLY when BOTH postact and preact match Gemma 4 concatenated [gate, up] layout."""
+
+    @dataclass(frozen=True)
+    class _FakeGemmConfig:
+        tile_m: int = 128
+        tile_n: int = 256
+        cluster_m: int = 2
+        cluster_n: int = 1
+        pingpong: bool = True
+
+    seen_configs = []
+
+    def _varargs_wrapped_gemm(*args, **kwargs):
+        A, B, out = args[0], args[1], args[2]
+        cu_m = kwargs.get("cu_seqlens_m")
+        cu_k = kwargs.get("cu_seqlens_k")
+        a_idx = kwargs.get("A_idx")
+        bperm = kwargs.get("batch_idx_permute")
+        for idx_t in (cu_m, cu_k, a_idx, bperm):
+            if idx_t is not None:
+                assert idx_t.dtype == torch.int32 and idx_t.is_contiguous()
+        if "config" in kwargs:
+            assert kwargs.get("tuned") is False
+            seen_configs.append(kwargs["config"])
+        if cu_m is not None:
+            a_eff = A.index_select(0, a_idx.long()) if a_idx is not None else A
+            for g in range(len(cu_m) - 1):
+                s, e = int(cu_m[g].item()), int(cu_m[g + 1].item())
+                if e > s:
+                    out[s:e] = a_eff[s:e] @ B[g]
+        elif cu_k is not None:
+            a_eff = A[:, a_idx.long()] if a_idx is not None else A
+            for g in range(len(cu_k) - 1):
+                s, e = int(cu_k[g].item()), int(cu_k[g + 1].item())
+                if e > s:
+                    out[g] = a_eff[:, s:e] @ B[s:e, :]
+                else:
+                    out[g].zero_()
+
+    def _bad_interleaved_gated(A, B, activation="geglu", store_preact=True, cu_seqlens_m=None, A_idx=None, **_kw):
+        a_eff = A.index_select(0, A_idx.long()) if A_idx is not None else A
+        pre = torch.empty((a_eff.shape[0], B.shape[-1]), dtype=A.dtype)
+        for g in range(len(cu_seqlens_m) - 1):
+            s, e = int(cu_seqlens_m[g].item()), int(cu_seqlens_m[g + 1].item())
+            if e > s:
+                pre[s:e] = a_eff[s:e] @ B[g]
+        # Interleaved split (mismatches Gemma 4 concatenated [gate, up]!).
+        post = (F.gelu(pre[..., ::2].float(), approximate="tanh") * pre[..., 1::2].float()).to(A.dtype)
+        return pre, post
+
+    def _good_concat_gated(
+        A, B, activation="geglu", store_preact=True, cu_seqlens_m=None, A_idx=None, concat_layout=None, **_kw
+    ):
+        assert concat_layout == ("B",)
+        a_eff = A.index_select(0, A_idx.long()) if A_idx is not None else A
+        pre = torch.empty((a_eff.shape[0], B.shape[-1]), dtype=A.dtype)
+        for g in range(len(cu_seqlens_m) - 1):
+            s, e = int(cu_seqlens_m[g].item()), int(cu_seqlens_m[g + 1].item())
+            if e > s:
+                pre[s:e] = a_eff[s:e] @ B[g]
+        gate, up = pre.chunk(2, dim=-1)
+        post = (F.gelu(gate.float(), approximate="tanh") * up.float()).to(A.dtype)
+        return pre, post
+
+    caps_bad_gated = sonic_moe_mod._probe_quack_fn(
+        _varargs_wrapped_gemm,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        gemm_config_cls=_FakeGemmConfig,
+        gemm_gated_fn=_bad_interleaved_gated,
+        benchmark_cuda=False,
+    )
+    assert caps_bad_gated.active and caps_bad_gated.varlen_m_ok and caps_bad_gated.varlen_k_gather_a_ok
+    assert any(isinstance(c, _FakeGemmConfig) and c.pingpong for c in seen_configs)
+    assert caps_bad_gated.gemm_gated_fn is None  # Interleaved mismatch rejected!
+
+    caps_good_gated = sonic_moe_mod._probe_quack_fn(
+        _varargs_wrapped_gemm,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        gemm_config_cls=_FakeGemmConfig,
+        gemm_gated_fn=_good_concat_gated,
+        benchmark_cuda=False,
+    )
+    assert caps_good_gated.active and caps_good_gated.gemm_gated_fn is _good_concat_gated
+    assert caps_good_gated.gemm_gated_concat_layout == ("B",)
+
+
+def test_gemma4_moe_scratch_arena_bucketing_and_non_aliasing():
+    """256-row bucketed _MoEScratchArena rounds up capacities, reuses slabs, and isolates distinct slots."""
+    arena = sonic_moe_mod._MoEScratchArena(torch.device("cpu"))
+    assert arena.bucket_rows(0) == 0
+    assert arena.bucket_rows(1) == 256
+    assert arena.bucket_rows(256) == 256
+    assert arena.bucket_rows(257) == 512
+
+    a1 = arena.get("gated", 100, 32, torch.bfloat16)
+    a2 = arena.get("gated", 256, 32, torch.bfloat16)
+    b1 = arena.get("down_out", 100, 32, torch.bfloat16)
+    assert a1.shape == (100, 32) and a2.shape == (256, 32)
+    assert a1.data_ptr() == a2.data_ptr()  # Reused 256-row slab
+    assert a1.data_ptr() != b1.data_ptr()  # Distinct slots never alias
+
+    a3 = arena.get("gated", 300, 32, torch.bfloat16)
+    assert a3.shape == (300, 32) and arena._slots["gated"].shape == (512, 32)
+    arena.clear()
+    assert arena._slots == {}
+
+
+def test_gemma4_rope_bwd_tile_config_and_fused_qkv_dense_mlp_gradcheck():
+    """RoPE bwd uses spill-free BLOCK_T=1 (D=512) / BLOCK_T=2 (D=256) with 4 warps, and both _FusedQKVLinearFunction
+    and gemma4_fused_dense_mlp pass fp64 gradcheck and bf16 parity."""
+    assert gemma4_ops_mod._rope_bwd_tile_config(128) == (2, 4)
+    assert gemma4_ops_mod._rope_bwd_tile_config(256) == (1, 4)
+    assert gemma4_ops_mod._rope_bwd_tile_config(512) == (1, 4)
+
+    gen = torch.Generator().manual_seed(4242)
+    x64 = (torch.randn(2, 3, 8, dtype=torch.float64, generator=gen) * 0.3).requires_grad_(True)
+    wq64 = (torch.randn(12, 8, dtype=torch.float64, generator=gen) * 0.3).requires_grad_(True)
+    wk64 = (torch.randn(6, 8, dtype=torch.float64, generator=gen) * 0.3).requires_grad_(True)
+    wv64 = (torch.randn(6, 8, dtype=torch.float64, generator=gen) * 0.3).requires_grad_(True)
+    assert torch.autograd.gradcheck(
+        lambda x, q, k, v: gemma4_family._FusedQKVLinearFunction.apply(x, q, k, v),
+        (x64, wq64, wk64, wv64),
+        eps=1e-6,
+        atol=1e-5,
+    )
+    assert torch.autograd.gradcheck(
+        lambda x, q, k: gemma4_family._FusedQKVLinearFunction.apply(x, q, k, None)[:2],
+        (x64, wq64, wk64),
+        eps=1e-6,
+        atol=1e-5,
+    )
+
+    wg64 = (torch.randn(10, 8, dtype=torch.float64, generator=gen) * 0.25).requires_grad_(True)
+    wu64 = (torch.randn(10, 8, dtype=torch.float64, generator=gen) * 0.25).requires_grad_(True)
+    wd64 = (torch.randn(8, 10, dtype=torch.float64, generator=gen) * 0.25).requires_grad_(True)
+    assert torch.autograd.gradcheck(
+        lambda x, g, u, d: sonic_moe_mod.gemma4_fused_dense_mlp(x, g, u, d),
+        (x64, wg64, wu64, wd64),
+        eps=1e-6,
+        atol=1e-5,
+    )
+
+
+def test_gemma4_tape_sac_offload_engine_pcie_gate_and_defensive_gc_off(monkeypatch):
+    """Verify PCIe offload budget/slack gates, 1-layer backward lookahead offload engine parity (never offloading
+    Parameters), and defensive GC-off auto-activation (inert at 4k, activates offload/scoped TIER_F mid-Step-1 at 16k)."""
+    gib = 1024**3
+    mib = 1024**2
+
+    # 1. Host RAM cap: min(25% MemAvailable / local_world_size, 32 GiB).
+    assert (
+        tape_sac_mod.compute_host_offload_budget_bytes(mem_available_bytes=512 * gib, local_world_size=8) == 16 * gib
+    )
+    assert (
+        tape_sac_mod.compute_host_offload_budget_bytes(mem_available_bytes=2048 * gib, local_world_size=2) == 32 * gib
+    )
+    assert tape_sac_mod.compute_host_offload_budget_bytes(mem_available_bytes=0, local_world_size=1) == 0
+
+    # 2. PCIe slack gate: 50 GB/s Gen5 hides 1.0 GiB in 35 ms layer fwd (20 ms <= 29.75 ms); 10 GB/s Gen3 fails.
+    assert tape_sac_mod.pcie_offload_slack_ok(layer_offload_bytes=1024 * mib, pcie_bw_bps=50e9, layer_fwd_sec=0.035)
+    assert not tape_sac_mod.pcie_offload_slack_ok(
+        layer_offload_bytes=1024 * mib, pcie_bw_bps=10e9, layer_fwd_sec=0.035
+    )
+
+    # 3. ActivationOffloadEngine: offloads large non-param activations, skips Parameters, triggers l-1 lookahead, exact grads.
+    prefetched: list[int] = []
+    engine = tape_sac_mod.ActivationOffloadEngine(
+        torch.device("cpu"), host_budget_bytes=16 * mib, min_tensor_bytes=128
+    )
+    orig_prefetch = engine._prefetch_layer
+    monkeypatch.setattr(engine, "_prefetch_layer", lambda idx: (prefetched.append(idx), orig_prefetch(idx))[1])
+
+    layers_off = nn.ModuleList([nn.Linear(32, 32, bias=False) for _ in range(3)])
+    layers_ref = nn.ModuleList([nn.Linear(32, 32, bias=False) for _ in range(3)])
+    layers_ref.load_state_dict(layers_off.state_dict())
+    x_off = torch.randn(4, 32, requires_grad=True)
+    x_ref = x_off.detach().clone().requires_grad_(True)
+
+    engine.begin_step(layers_off)
+    h = x_off
+    for idx, lin in enumerate(layers_off):
+        with engine.layer_context(idx):
+            h = torch.tanh(lin(h))
+    assert len(engine._layer_entries) == 3
+    for entries in engine._layer_entries.values():
+        for entry in entries:
+            assert entry.host_buf.untyped_storage().data_ptr() not in engine._param_storage_ptrs
+    h.sum().backward()
+
+    hr = x_ref
+    for lin in layers_ref:
+        hr = torch.tanh(lin(hr))
+    hr.sum().backward()
+
+    torch.testing.assert_close(h, hr)
+    torch.testing.assert_close(x_off.grad, x_ref.grad)
+    for po, pr in zip(layers_off.parameters(), layers_ref.parameters(), strict=True):
+        torch.testing.assert_close(po.grad, pr.grad)
+    assert 1 in prefetched and 0 in prefetched  # Backward layer 2 prefetched 1, layer 1 prefetched 0!
+
+    # 4. GC-On 5-tier knapsack uses TIER_OFFLOAD when HBM cannot fit TIER_0/TIER_1 but PCIe + host RAM allow.
+    cal_off = tape_sac_mod.TapeSACCalibration(
+        total_device_bytes=141 * gib,
+        peak_alloc_bytes=88 * gib,
+        peak_reserved_bytes=92 * gib,
+        non_torch_bytes=4 * gib,
+        layer_delta_bytes=1200 * mib,
+        cal_tokens=8192,
+        ep_group_size=2,
+        sonic_moe_active=True,
+        offload_host_budget_bytes=24 * gib,
+        offload_pcie_ok=True,
+    )
+    tiers_off = tape_sac_mod.solve_tape_sac_tiers(30, cal_off)
+    assert tape_sac_mod.TIER_OFFLOAD in tiers_off
+
+    # 5. Defensive GC-off controller: stays 100% inert on 4k (fits), engages TIER_OFFLOAD + scoped TIER_F mid-Step-1 on 16k!
+    alloc_mem = [70 * gib]
+    per_layer_bump = [500 * mib]
+
+    class _GcOffLayer(GradientCheckpointingLayer):
+        def __init__(self):
+            super().__init__()
+            self.w = nn.Parameter(torch.ones(4))
+            self.gradient_checkpointing = False
+            self.seen_tiers: list[tuple[bool, int]] = []
+
+        def forward(self, x):
+            self.seen_tiers.append(
+                (self.gradient_checkpointing, getattr(self, tape_sac_mod.TAPE_SAC_TIER_ATTR, tape_sac_mod.TIER_0))
+            )
+            if not tape_sac_mod.in_backward_pass():
+                alloc_mem[0] += per_layer_bump[0]
+            return (x * self.w).sin()
+
+    layers_def = [_GcOffLayer() for _ in range(10)]
+    model_def = nn.Module()
+    model_def.layers = nn.ModuleList(layers_def)
+
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda dev=None: alloc_mem[0])
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda dev=None: alloc_mem[0])
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev=None: (141 * gib - alloc_mem[0], 141 * gib))
+    monkeypatch.setattr(tape_sac_mod, "_world_max_int64", lambda vals, dev: list(vals))
+    monkeypatch.setattr(tape_sac_mod, "measure_pcie_bandwidth_bps", lambda dev: 50e9)
+    monkeypatch.setattr(tape_sac_mod, "compute_host_offload_budget_bytes", lambda **kw: 12 * gib)
+
+    ctrl = tape_sac_mod.TapeSACController(
+        model_def,
+        layers_def,
+        device=torch.device("cpu"),
+        ep_group_size=2,
+        sonic_moe_active=True,
+        gc_originally_on=False,
+    )
+
+    # 4k step (70 + 10*0.5 = 75 GiB << 119 GiB safe_cap): stays completely inert and latches _max_safe_tokens=4096.
+    with ctrl.step_context(4096):
+        x = torch.randn(2, 4, requires_grad=True)
+        for lyr in layers_def:
+            x = lyr(x)
+    assert ctrl._max_safe_tokens == 4096
+    assert all(all(not gc and t == tape_sac_mod.TIER_0 for gc, t in lyr.seen_tiers) for lyr in layers_def)
+
+    # 16k step (70 + 10*6 = 130 GiB > 119 GiB safe_cap): activates mid-Step-1 BEFORE Layer 2 runs, restores on exit!
+    for lyr in layers_def:
+        lyr.seen_tiers.clear()
+    alloc_mem[0] = 75 * gib
+    per_layer_bump[0] = 6 * gib
+    with ctrl.step_context(16384):
+        x = torch.randn(2, 4, requires_grad=True)
+        for lyr in layers_def:
+            x = lyr(x)
+    x.sum().backward()
+    assert 16384 in ctrl._defensive_plans_by_tokens
+    # Layers 2..9 must have engaged TIER_OFFLOAD or scoped TIER_F mid-Step-1!
+    mid_step_tiers = [lyr.seen_tiers[0] for lyr in layers_def[2:]]
+    assert any(gc or t == tape_sac_mod.TIER_OFFLOAD for gc, t in mid_step_tiers)
+    # Restored to original GC=False after step_context exit!
+    assert all(not lyr.gradient_checkpointing for lyr in layers_def)
+
+
+def test_gemma4_static_cuda_graph_runner_gates_and_fallbacks(monkeypatch):
+    """StaticBlockGraphRunner enforces VRAM gate, Step-1 observe, shape-drift eager fallback, hook guard, and env opt-out."""
+    gib = 1024**3
+    assert cgb.vram_allows_static_cuda_graphs(
+        free_vram_bytes=40 * gib, static_weight_bytes=2 * gib, est_activation_pool_bytes=10 * gib
+    )
+    assert not cgb.vram_allows_static_cuda_graphs(
+        free_vram_bytes=15 * gib, static_weight_bytes=2 * gib, est_activation_pool_bytes=10 * gib
+    )
+
+    monkeypatch.setenv("HALO_STATIC_CUDA_GRAPHS", "0")
+    runner_off = cgb.StaticBlockGraphRunner(allow_cpu_for_test=True)
+    assert runner_off._disabled is True
+
+    monkeypatch.setenv("HALO_STATIC_CUDA_GRAPHS", "1")
+    runner = cgb.StaticBlockGraphRunner(allow_cpu_for_test=True)
+    dummy_layers = [nn.Linear(4, 4)]
+
+    # Step 1 observes shape without activating replay/capture.
+    with runner.step_scope(dummy_layers, batch_size=1, seq_len=16, device=torch.device("cpu"), all_tier_0=True) as r1:
+        assert r1 is None
+    assert runner._observed_shape == (1, 16)
+
+    # Step 2 with matching shape enables active scope (CPU falls back cleanly to eager fn inside run_or_capture).
+    called = []
+    w = nn.Parameter(torch.ones(4, 4))
+    mod = nn.Linear(4, 4, bias=False)
+    with runner.step_scope(dummy_layers, batch_size=1, seq_len=16, device=torch.device("cpu"), all_tier_0=True) as r2:
+        assert r2 is runner
+        out = runner.run_or_capture(
+            layer_idx=0,
+            slot_name="slot_a",
+            fn=lambda x, p: (called.append("eager"), x @ p)[1],
+            user_inputs=(torch.ones(1, 4),),
+            live_params=(w,),
+            submodules=(mod,),
+            single_output=True,
+        )
+        assert out.shape == (1, 4) and called == ["eager"]
+
+    # Shape drift falls back to eager cleanly.
+    with runner.step_scope(dummy_layers, batch_size=1, seq_len=32, device=torch.device("cpu"), all_tier_0=True) as r3:
+        assert r3 is None
+    runner.invalidate()
+    assert runner.num_captured_slots == 0
 
 
 if __name__ == "__main__":

@@ -53,12 +53,20 @@ def _norm_num_warps(block_d: int) -> int:
 
 
 def _rope_tile_config(block_half_d: int) -> tuple[int, int]:
-    """``(block_t, num_warps)`` ensuring 8 elements/thread along ``D`` for 128-bit vectorized bf16 loads/stores."""
+    """``(block_t, num_warps)`` for forward RoPE ensuring 8 elements/thread along ``D`` for 128-bit bf16 ops."""
     if block_half_d <= 128:
         return 8, 4
     if block_half_d <= 256:
         return 4, 4
     return 2, 8
+
+
+def _rope_bwd_tile_config(block_half_d: int) -> tuple[int, int]:
+    """``(block_t, num_warps)`` for ``_qk_norm_rope_bwd_kernel`` keeping all FP32 grad accumulators inside Hopper's
+    64 KiB per-CTA register file (eliminates local-memory spills on ``D=512`` global layers at 4 CTAs/SM)."""
+    if block_half_d <= 128:
+        return 2, 4
+    return 1, 4
 
 
 @functools.lru_cache(maxsize=16)
@@ -2141,9 +2149,9 @@ class _QKNormRopeFunction(torch.autograd.Function):
         total_heads = h_q + (h_kv if (has_kv and k_eq_v) else (2 * h_kv if has_kv else 0))
         half_d = head_dim // 2
         block_half_d = _next_pow2(half_d)
-        block_t, num_warps = _rope_tile_config(block_half_d)
+        block_t, num_warps = _rope_bwd_tile_config(block_half_d)
         n_t_blocks = triton.cdiv(n_tokens, block_t)
-        target_t_ctas = max(4, (_bwd_num_ctas(q_c.device) + total_heads - 1) // total_heads)
+        target_t_ctas = max(4, (4 * _sm_count(q_c.device) + total_heads - 1) // total_heads)
         num_ctas_t = min(n_t_blocks, target_t_ctas)
 
         pdwq = torch.empty((num_ctas_t * h_q, head_dim), dtype=torch.float32, device=q_c.device) if needs_wq else None

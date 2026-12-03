@@ -1,10 +1,13 @@
-"""Toolkit patches for Gemma 4: fused decoder-layer fork/merge norms, fused attention Q/K/V-norm+RoPE, parallel
-dense-MLP/EP side-stream overlap, valid-token compacted softcapped linear cross-entropy, and rank-local warm-up."""
+"""Toolkit patches for Gemma 4: fused decoder-layer fork/merge norms, fused attention QKV + Q/K/V-norm+RoPE,
+4/4 dense-MLP split-sandwich DeepEP overlap (zero 3rd side stream), valid-token compacted softcapped linear
+cross-entropy, and rank-local warm-up."""
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import logging
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -21,6 +24,8 @@ from halo.kernels.gemma4_ops import (
 )
 from halo.kernels.gemma4_sonic_moe import (
     SONIC_MOE_DTYPES,
+    gemma4_fused_dense_mlp,
+    gemma4_parallel_ffn_forward,
     gemma4_sonic_ep_moe_forward,
     is_gelu_tanh_activation,
     sonic_moe_enabled,
@@ -33,10 +38,23 @@ from halo.kernels.softcap_cross_entropy import (
     warm_softcap_cross_entropy_kernels,
 )
 from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING, prefers_fa3_bshd_sliding
+from halo.models.cuda_graph_blocks import (
+    active_static_graph_runner,
+    get_or_create_static_graph_runner,
+)
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass, patch_layer_forward
 from halo.models.introspection.config_access import get_config_field, model_type_matches
+from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
+from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.kernel_warmups import register_kernel_warmup
-from halo.models.tape_sac import TAPE_SAC_TIER_ATTR, TIER_1, TIER_2, TIER_F, tape_sac_step_context
+from halo.models.tape_sac import (
+    TAPE_SAC_TIER_ATTR,
+    TIER_0,
+    TIER_1,
+    TIER_2,
+    tape_sac_layer_context,
+    tape_sac_step_context,
+)
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
 
@@ -55,9 +73,6 @@ _FUSED_ATTN_ATTR = "_halo_gemma4_fused_attn"
 _DEFAULT_VOCAB_SIZE = 262144
 _DEFAULT_HIDDEN_SIZE = 2816
 _DEFAULT_HEAD_DIMS = (256, 512)
-
-# Per-device side CUDA stream for overlapping dense Gemma4TextMLP with DeepEP routed experts.
-_mlp_side_streams: dict[int, torch.cuda.Stream] = {}
 
 
 class _ValidCountSlot:
@@ -316,27 +331,108 @@ def _is_fused_merge_eligible(layer: nn.Module, hidden_states: torch.Tensor) -> b
     return layer_scalar is not None and not hasattr(layer_scalar, "to_local") and layer_scalar.numel() == 1
 
 
-def _uses_mlp_ep_side_stream(layer: nn.Module, hidden_states: torch.Tensor) -> bool:
+def _is_plain_no_bias_linear(module: nn.Module | None, dtype: torch.dtype) -> bool:
     if (
-        not hidden_states.is_cuda
-        or not getattr(layer, "enable_moe_block", False)
-        or torch.are_deterministic_algorithms_enabled()
-        or hasattr(layer.mlp, "unshard")
+        type(module) is not nn.Linear
+        or "forward" in module.__dict__
+        or module.bias is not None
+        or not _has_no_hooks(module)
     ):
         return False
-    experts = getattr(layer, "experts", None)
-    if experts is None:
+    weight = getattr(module, "weight", None)
+    return isinstance(weight, torch.Tensor) and not hasattr(weight, "to_local") and weight.dtype == dtype
+
+
+def _is_plain_gemma4_mlp(mlp: nn.Module | None, hidden_states: torch.Tensor) -> bool:
+    """Check whether ``mlp`` is a plain bias-free GeGLU-tanh Gemma4 dense MLP (no hooks, no LoRA, no DTensor,
+    no per-MLP FSDP unshard wrapper)."""
+    if (
+        mlp is None
+        or hidden_states.dtype not in FUSED_GEMMA4_DTYPES
+        or "forward" in mlp.__dict__
+        or hasattr(mlp, "unshard")
+        or not _has_no_hooks(mlp)
+    ):
         return False
-    return getattr(experts, "ep_size", 1) > 1 or getattr(experts, "ep_group", None) is not None
+    dtype = hidden_states.dtype
+    if not (
+        _is_plain_no_bias_linear(getattr(mlp, "gate_proj", None), dtype)
+        and _is_plain_no_bias_linear(getattr(mlp, "up_proj", None), dtype)
+        and _is_plain_no_bias_linear(getattr(mlp, "down_proj", None), dtype)
+    ):
+        return False
+    is_gelu = getattr(mlp, "_halo_fused_gelu_tanh", None)
+    if is_gelu is None:
+        is_gelu = is_gelu_tanh_activation(getattr(mlp, "act_fn", None))
+        mlp._halo_fused_gelu_tanh = is_gelu
+    return bool(is_gelu)
 
 
-def _mlp_side_stream_for(device: torch.device) -> torch.cuda.Stream:
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    stream = _mlp_side_streams.get(idx)
-    if stream is None:
-        stream = torch.cuda.Stream(device=idx)
-        _mlp_side_streams[idx] = stream
-    return stream
+def _is_fused_qkv_eligible(attn: nn.Module, hidden_states: torch.Tensor, *, k_eq_v: bool) -> bool:
+    """Check whether ``q_proj``, ``k_proj``, and optional ``v_proj`` are plain bias-free linears matching dtype."""
+    dtype = hidden_states.dtype
+    if not (
+        _is_plain_no_bias_linear(getattr(attn, "q_proj", None), dtype)
+        and _is_plain_no_bias_linear(getattr(attn, "k_proj", None), dtype)
+    ):
+        return False
+    return k_eq_v or _is_plain_no_bias_linear(getattr(attn, "v_proj", None), dtype)
+
+
+class _FusedQKVLinearFunction(torch.autograd.Function):
+    """Single-node autograd projection for shared-input ``(Q, K[, V])`` linear layers.
+
+    Saves ``hidden_states`` once instead of 3x, eliminates 2 Python autograd nodes per layer, and accumulates
+    ``d_x = dQ @ W_q + dK @ W_k + dV @ W_v`` in-place via ``torch.addmm_`` with zero weight-concat copies.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_q: torch.Tensor,
+        w_k: torch.Tensor,
+        w_v: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        orig_shape = x.shape
+        x_flat = x.reshape(-1, orig_shape[-1]).contiguous()
+        q = torch.mm(x_flat, w_q.T).view(*orig_shape[:-1], w_q.shape[0])
+        k = torch.mm(x_flat, w_k.T).view(*orig_shape[:-1], w_k.shape[0])
+        v = torch.mm(x_flat, w_v.T).view(*orig_shape[:-1], w_v.shape[0]) if w_v is not None else None
+        ctx.save_for_backward(x_flat, w_q, w_k, w_v)
+        ctx.orig_shape = orig_shape
+        return q, k, v
+
+    @staticmethod
+    def backward(ctx, dq: torch.Tensor | None, dk: torch.Tensor | None, dv: torch.Tensor | None):
+        x_flat, w_q, w_k, w_v = ctx.saved_tensors
+        needs_x, needs_wq, needs_wk, needs_wv = ctx.needs_input_grad
+        dq_f = dq.reshape(-1, w_q.shape[0]).contiguous() if dq is not None else None
+        dk_f = dk.reshape(-1, w_k.shape[0]).contiguous() if dk is not None else None
+        dv_f = dv.reshape(-1, w_v.shape[0]).contiguous() if (w_v is not None and dv is not None) else None
+
+        d_x = None
+        if needs_x:
+            if dq_f is not None:
+                d_x = torch.mm(dq_f, w_q)
+            if dk_f is not None:
+                if d_x is None:
+                    d_x = torch.mm(dk_f, w_k)
+                else:
+                    d_x.addmm_(dk_f, w_k)
+            if dv_f is not None and w_v is not None:
+                if d_x is None:
+                    d_x = torch.mm(dv_f, w_v)
+                else:
+                    d_x.addmm_(dv_f, w_v)
+            if d_x is None:
+                d_x = torch.zeros_like(x_flat)
+            d_x = d_x.view(ctx.orig_shape)
+
+        d_wq = torch.mm(dq_f.T, x_flat) if (needs_wq and dq_f is not None) else None
+        d_wk = torch.mm(dk_f.T, x_flat) if (needs_wk and dk_f is not None) else None
+        d_wv = torch.mm(dv_f.T, x_flat) if (needs_wv and dv_f is not None) else None
+        return d_x, d_wq, d_wk, d_wv
 
 
 def _is_fused_qk_rope_eligible(attn: nn.Module, hidden_states: torch.Tensor) -> bool:
@@ -471,6 +567,41 @@ def _score_hidden_or_fallback(
     return loss, logits, None
 
 
+def _static_graph_step_context(
+    model: nn.Module,
+    *,
+    input_ids: torch.Tensor | None,
+    inputs_embeds: torch.Tensor | None,
+    cache: Any,
+    use_cache: bool | None,
+):
+    """Enter per-step StaticBlockGraphRunner scope when training on CUDA with all layers at TIER_0 and no KV cache."""
+    if not (model.training and torch.is_grad_enabled()) or bool(use_cache) or cache is not None:
+        return contextlib.nullcontext(None)
+    ref_tensor = inputs_embeds if isinstance(inputs_embeds, torch.Tensor) else input_ids
+    if not isinstance(ref_tensor, torch.Tensor) or ref_tensor.ndim < 2 or not ref_tensor.is_cuda:
+        return contextlib.nullcontext(None)
+    backbone = backbone_with_layers(base_transformers_model(model))
+    layers = list(decoder_layers(backbone)) if backbone is not None else []
+    if not layers:
+        return contextlib.nullcontext(None)
+    all_tier_0 = all(
+        not bool(getattr(layer, "gradient_checkpointing", False))
+        and getattr(layer, TAPE_SAC_TIER_ATTR, TIER_0) == TIER_0
+        for layer in layers
+    )
+    if not all_tier_0:
+        return contextlib.nullcontext(None)
+    runner = get_or_create_static_graph_runner(model)
+    return runner.step_scope(
+        layers,
+        batch_size=int(ref_tensor.shape[0]),
+        seq_len=int(ref_tensor.shape[1]),
+        device=ref_tensor.device,
+        all_tier_0=all_tier_0,
+    )
+
+
 def _patch_conditional_generation(cls: type) -> bool:
     if getattr(cls.forward, _FUSED_HEAD_ATTR, False):
         return False
@@ -501,11 +632,16 @@ def _patch_conditional_generation(cls: type) -> bool:
         mm_encoder_outputs=None,
         **kwargs,
     ):
-        with tape_sac_step_context(self, input_ids=input_ids, inputs_embeds=inputs_embeds):
+        with (
+            tape_sac_step_context(self, input_ids=input_ids, inputs_embeds=inputs_embeds),
+            _static_graph_step_context(
+                self, input_ids=input_ids, inputs_embeds=inputs_embeds, cache=cache, use_cache=use_cache
+            ) as graph_runner,
+        ):
             if not _uses_fused_softcap_ce(
                 self, labels=labels, logits_to_keep=logits_to_keep, use_cache=use_cache, cache=cache, kwargs=kwargs
             ):
-                return original_forward(
+                out = original_forward(
                     self,
                     input_ids=input_ids,
                     pixel_values=pixel_values,
@@ -527,6 +663,9 @@ def _patch_conditional_generation(cls: type) -> bool:
                     mm_encoder_outputs=mm_encoder_outputs,
                     **kwargs,
                 )
+                if graph_runner is not None:
+                    graph_runner.track_step_output(getattr(out, "loss", None) or getattr(out, "logits", None))
+                return out
 
             # Compute valid-token compaction indices before the backbone runs to avoid draining the stream afterwards.
             valid_idx = _prepare_valid_token_indices(labels, self.lm_head.out_features)
@@ -557,6 +696,8 @@ def _patch_conditional_generation(cls: type) -> bool:
             loss, logits, token_accuracy = _score_hidden_or_fallback(
                 self, outputs.last_hidden_state, labels, num_items_in_batch, kwargs, valid_idx=valid_idx
             )
+            if graph_runner is not None:
+                graph_runner.track_step_output(loss if loss is not None else outputs.last_hidden_state)
             out = gemma4_modeling.Gemma4CausalLMOutputWithPast(
                 loss=loss,
                 logits=logits,
@@ -597,11 +738,16 @@ def _patch_causal_lm(cls: type) -> bool:
         per_layer_inputs=None,
         **kwargs,
     ):
-        with tape_sac_step_context(self, input_ids=input_ids, inputs_embeds=inputs_embeds):
+        with (
+            tape_sac_step_context(self, input_ids=input_ids, inputs_embeds=inputs_embeds),
+            _static_graph_step_context(
+                self, input_ids=input_ids, inputs_embeds=inputs_embeds, cache=cache, use_cache=use_cache
+            ) as graph_runner,
+        ):
             if not _uses_fused_softcap_ce(
                 self, labels=labels, logits_to_keep=logits_to_keep, use_cache=use_cache, cache=cache, kwargs=kwargs
             ):
-                return original_forward(
+                out = original_forward(
                     self,
                     input_ids=input_ids,
                     attention_mask=attention_mask,
@@ -614,6 +760,9 @@ def _patch_causal_lm(cls: type) -> bool:
                     per_layer_inputs=per_layer_inputs,
                     **kwargs,
                 )
+                if graph_runner is not None:
+                    graph_runner.track_step_output(getattr(out, "loss", None) or getattr(out, "logits", None))
+                return out
 
             valid_idx = _prepare_valid_token_indices(labels, self.lm_head.out_features)
             num_items_in_batch = kwargs.get("num_items_in_batch")
@@ -633,6 +782,8 @@ def _patch_causal_lm(cls: type) -> bool:
             loss, logits, token_accuracy = _score_hidden_or_fallback(
                 self, outputs.last_hidden_state, labels, num_items_in_batch, kwargs, valid_idx=valid_idx
             )
+            if graph_runner is not None:
+                graph_runner.track_step_output(loss if loss is not None else outputs.last_hidden_state)
             out = gemma4_modeling.Gemma4CausalLMOutputWithPast(
                 loss=loss,
                 logits=logits,
@@ -683,168 +834,212 @@ def _patch_decoder_layer(cls: type) -> bool:
                 **kwargs,
             )
 
-        residual = hidden_states
-        attn_in = _apply_plain_gemma4_rms_norm(self.input_layernorm, hidden_states)
-        attn_out, _ = self.self_attn(
-            hidden_states=attn_in,
-            position_embeddings=position_embeddings,
-            attention_mask=attention_mask,
-            shared_kv_states=shared_kv_states,
-            position_ids=position_ids,
-            cache=cache,
-            **kwargs,
-        )
-
-        use_fused_fork = residual.dtype == attn_out.dtype and _is_fused_fork_eligible(self, attn_out)
-        if use_fused_fork:
-            res_mid, ffn1_in, ffn2_in, router_in = gemma4_post_attn_fork_norm(
-                residual,
-                attn_out,
-                self.post_attention_layernorm.weight,
-                self.pre_feedforward_layernorm.weight,
-                self.pre_feedforward_layernorm_2.weight,
-                self.router.scale,
-                scalar_root_size=self.router.scalar_root_size,
-                eps_post_attn=self.post_attention_layernorm.eps,
-                eps_mid=self.pre_feedforward_layernorm.eps,
+        with tape_sac_layer_context(self):
+            residual = hidden_states
+            attn_in = _apply_plain_gemma4_rms_norm(self.input_layernorm, hidden_states)
+            attn_out, _ = self.self_attn(
+                hidden_states=attn_in,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                shared_kv_states=shared_kv_states,
+                position_ids=position_ids,
+                cache=cache,
+                **kwargs,
             )
-        else:
-            res_mid = residual + self.post_attention_layernorm(attn_out)
-            ffn1_in = self.pre_feedforward_layernorm(res_mid)
-            ffn2_in = None
-            router_in = None
 
-        def _prepare_moe_inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            if use_fused_fork and router_in is not None and ffn2_in is not None:
-                router_flat = router_in.view(-1, router_in.shape[-1])
-                expert_scores = self.router.proj(router_flat)
-                top_k_weights, top_k_index = gemma4_router_topk_softmax_scale(
-                    expert_scores,
-                    self.router.per_expert_scale,
-                    top_k=self.router.config.top_k_experts,
+            use_fused_fork = residual.dtype == attn_out.dtype and _is_fused_fork_eligible(self, attn_out)
+            graph_runner = active_static_graph_runner()
+            layer_idx = graph_runner.layer_index(self) if graph_runner is not None else None
+            precomputed_moe: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+            if (
+                use_fused_fork
+                and graph_runner is not None
+                and layer_idx is not None
+                and _is_plain_no_bias_linear(getattr(self.router, "proj", None), residual.dtype)
+            ):
+                eps_post_attn = self.post_attention_layernorm.eps
+                eps_mid = self.pre_feedforward_layernorm.eps
+                root_size = self.router.scalar_root_size
+                top_k_experts = self.router.config.top_k_experts
+
+                def _slot_b_fn(
+                    res_in: torch.Tensor,
+                    att_in: torch.Tensor,
+                    w_post: torch.Tensor,
+                    w_ffn1: torch.Tensor,
+                    w_ffn2: torch.Tensor,
+                    w_rscale: torch.Tensor,
+                    w_rproj: torch.Tensor,
+                    w_pes: torch.Tensor,
+                ):
+                    rm, f1, f2, rin = gemma4_post_attn_fork_norm(
+                        res_in,
+                        att_in,
+                        w_post,
+                        w_ffn1,
+                        w_ffn2,
+                        w_rscale,
+                        scalar_root_size=root_size,
+                        eps_post_attn=eps_post_attn,
+                        eps_mid=eps_mid,
+                    )
+                    scores = F.linear(rin.view(-1, rin.shape[-1]), w_rproj)
+                    tk_w, tk_idx = gemma4_router_topk_softmax_scale(scores, w_pes, top_k=top_k_experts)
+                    return rm, f1, f2, tk_w, tk_idx
+
+                res_mid, ffn1_in, ffn2_in, top_k_weights, top_k_index = graph_runner.run_or_capture(
+                    layer_idx=layer_idx,
+                    slot_name="slot_b",
+                    fn=_slot_b_fn,
+                    user_inputs=(residual, attn_out),
+                    live_params=(
+                        self.post_attention_layernorm.weight,
+                        self.pre_feedforward_layernorm.weight,
+                        self.pre_feedforward_layernorm_2.weight,
+                        self.router.scale,
+                        self.router.proj.weight,
+                        self.router.per_expert_scale,
+                    ),
+                    submodules=(
+                        self.post_attention_layernorm,
+                        self.pre_feedforward_layernorm,
+                        self.pre_feedforward_layernorm_2,
+                        self.router,
+                        self.router.proj,
+                    ),
+                    single_output=False,
                 )
-                experts_in = ffn2_in.view(-1, ffn2_in.shape[-1])
+                router_in = None
+                precomputed_moe = (ffn2_in.view(-1, ffn2_in.shape[-1]), top_k_index, top_k_weights)
+            elif use_fused_fork:
+                res_mid, ffn1_in, ffn2_in, router_in = gemma4_post_attn_fork_norm(
+                    residual,
+                    attn_out,
+                    self.post_attention_layernorm.weight,
+                    self.pre_feedforward_layernorm.weight,
+                    self.pre_feedforward_layernorm_2.weight,
+                    self.router.scale,
+                    scalar_root_size=self.router.scalar_root_size,
+                    eps_post_attn=self.post_attention_layernorm.eps,
+                    eps_mid=self.pre_feedforward_layernorm.eps,
+                )
             else:
-                flat = res_mid.reshape(-1, res_mid.shape[-1])
-                _, top_k_weights, top_k_index = self.router(flat)
-                experts_in = self.pre_feedforward_layernorm_2(flat)
-            return experts_in, top_k_index, top_k_weights
+                res_mid = residual + self.post_attention_layernorm(attn_out)
+                ffn1_in = self.pre_feedforward_layernorm(res_mid)
+                ffn2_in = None
+                router_in = None
 
-        sac_tier = getattr(self, TAPE_SAC_TIER_ATTR, TIER_F)
+            def _prepare_moe_inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                if precomputed_moe is not None:
+                    return precomputed_moe
+                if use_fused_fork and router_in is not None and ffn2_in is not None:
+                    router_flat = router_in.view(-1, router_in.shape[-1])
+                    expert_scores = self.router.proj(router_flat)
+                    tk_w, tk_idx = gemma4_router_topk_softmax_scale(
+                        expert_scores,
+                        self.router.per_expert_scale,
+                        top_k=self.router.config.top_k_experts,
+                    )
+                    experts_in = ffn2_in.view(-1, ffn2_in.shape[-1])
+                else:
+                    flat = res_mid.reshape(-1, res_mid.shape[-1])
+                    _, tk_w, tk_idx = self.router(flat)
+                    experts_in = self.pre_feedforward_layernorm_2(flat)
+                return experts_in, tk_idx, tk_w
 
-        def _run_mlp(inp: torch.Tensor) -> torch.Tensor:
-            if sac_tier == TIER_1 and torch.is_grad_enabled() and inp.requires_grad:
-                return torch.utils.checkpoint.checkpoint(self.mlp, inp, use_reentrant=False)
-            return self.mlp(inp)
+            sac_tier = getattr(self, TAPE_SAC_TIER_ATTR, TIER_0)
+            plain_mlp = _is_plain_gemma4_mlp(getattr(self, "mlp", None), res_mid)
 
-        def _make_mlp_side_launcher(current: torch.cuda.Stream, side: torch.cuda.Stream):
-            def _launch_mlp_on_side() -> torch.Tensor:
-                side.wait_stream(current)
-                ffn1_in.record_stream(side)
-                for param in self.mlp.parameters():
-                    if param.is_cuda:
-                        param.record_stream(side)
-                if torch.is_grad_enabled():
-                    # Ensure all MLP backward ops (including weight-grad accumulation) on side complete before
-                    # layer backward exits into FSDP2 post-backward reduce-scatter / reshard on current.
-                    hook_target = residual if residual.requires_grad else (res_mid if res_mid.requires_grad else None)
-                    if hook_target is not None:
+            def _run_mlp(inp: torch.Tensor) -> torch.Tensor:
+                if sac_tier == TIER_1 and torch.is_grad_enabled() and inp.requires_grad:
+                    return torch.utils.checkpoint.checkpoint(self.mlp, inp, use_reentrant=False)
+                if plain_mlp:
+                    return gemma4_fused_dense_mlp(
+                        inp, self.mlp.gate_proj.weight, self.mlp.up_proj.weight, self.mlp.down_proj.weight
+                    )
+                return self.mlp(inp)
 
-                        def _sync_side_after_layer_bwd(
-                            grad: torch.Tensor, _side: torch.cuda.Stream = side
-                        ) -> torch.Tensor:
-                            torch.cuda.current_stream(grad.device).wait_stream(_side)
-                            return grad
-
-                        hook_target.register_hook(_sync_side_after_layer_bwd)
-                with torch.cuda.stream(side):
-                    return _run_mlp(ffn1_in)
-
-            return _launch_mlp_on_side
-
-        use_side_stream = _uses_mlp_ep_side_stream(self, res_mid)
-        if (
-            sac_tier == TIER_2
-            and torch.is_grad_enabled()
-            and hasattr(self, "_gradient_checkpointing_func")
-            and res_mid.requires_grad
-        ):
-            # TapeSAC Tier-2: keep attention + dense MLP uncheckpointed while checkpointing ONLY the routed MoE
-            # sub-block through the layer's already-scoped checkpoint function (preserving RecomputeScope).
-            mlp_out = self.mlp(ffn1_in)
-            experts_in, top_k_index, top_k_weights = _prepare_moe_inputs()
-
-            def _moe_subblock(inp: torch.Tensor, w: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
-                return self.experts(inp, idx, w).reshape(res_mid.shape)
-
-            moe_out = self._gradient_checkpointing_func(_moe_subblock, experts_in, top_k_weights, top_k_index)
-        elif _is_sonic_ep_moe_eligible(getattr(self, "experts", None), res_mid):
-            experts_in, top_k_index, top_k_weights = _prepare_moe_inputs()
-            if use_side_stream:
-                # Launch 22-SM DeepEP dispatch FIRST (async) and 110-SM dense MLP SECOND on side stream so
-                # Hopper's single HW FIFO under CUDA_DEVICE_MAX_CONNECTIONS=1 co-schedules both concurrently.
-                current = torch.cuda.current_stream(res_mid.device)
-                side = _mlp_side_stream_for(res_mid.device)
-                moe_flat, mlp_out = gemma4_sonic_ep_moe_forward(
-                    self.experts,
-                    experts_in,
-                    top_k_index,
-                    top_k_weights,
-                    overlap_mlp_fn=_make_mlp_side_launcher(current, side),
+            if (
+                sac_tier == TIER_2
+                and torch.is_grad_enabled()
+                and hasattr(self, "_gradient_checkpointing_func")
+                and res_mid.requires_grad
+            ):
+                # TapeSAC Tier-2: keep attention + dense MLP uncheckpointed while checkpointing ONLY the routed MoE
+                # sub-block through the layer's already-scoped checkpoint function (preserving RecomputeScope).
+                mlp_out = (
+                    gemma4_fused_dense_mlp(
+                        ffn1_in, self.mlp.gate_proj.weight, self.mlp.up_proj.weight, self.mlp.down_proj.weight
+                    )
+                    if plain_mlp
+                    else self.mlp(ffn1_in)
                 )
-                moe_out = moe_flat.reshape(res_mid.shape)
-                current.wait_stream(side)
-                mlp_out.record_stream(current)
+                experts_in, top_k_index, top_k_weights = _prepare_moe_inputs()
+
+                def _moe_subblock(inp: torch.Tensor, w: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+                    return self.experts(inp, idx, w).reshape(res_mid.shape)
+
+                moe_out = self._gradient_checkpointing_func(_moe_subblock, experts_in, top_k_weights, top_k_index)
+            elif _is_sonic_ep_moe_eligible(getattr(self, "experts", None), res_mid):
+                experts_in, top_k_index, top_k_weights = _prepare_moe_inputs()
+                # 4/4 Dense-MLP Split-Sandwich DeepEP overlap strictly on default_stream + comm_stream (0 extra streams):
+                # hides dispatch_fwd, combine_fwd, combine_bwd, and dispatch_bwd while dropping ~18 GiB 3rd-stream pool!
+                use_split_sandwich = (
+                    plain_mlp and sac_tier != TIER_1 and not getattr(self.experts.dispatcher, "_noop", True)
+                )
+                if use_split_sandwich:
+                    moe_flat, mlp_flat = gemma4_parallel_ffn_forward(
+                        self.mlp,
+                        self.experts,
+                        ffn1_in,
+                        experts_in,
+                        top_k_index,
+                        top_k_weights,
+                    )
+                    moe_out = moe_flat.reshape(res_mid.shape)
+                    mlp_out = mlp_flat.reshape(res_mid.shape)
+                else:
+                    mlp_out = _run_mlp(ffn1_in)
+                    moe_flat, _ = gemma4_sonic_ep_moe_forward(self.experts, experts_in, top_k_index, top_k_weights)
+                    moe_out = moe_flat.reshape(res_mid.shape)
             else:
                 mlp_out = _run_mlp(ffn1_in)
-                moe_flat, _ = gemma4_sonic_ep_moe_forward(self.experts, experts_in, top_k_index, top_k_weights)
-                moe_out = moe_flat.reshape(res_mid.shape)
-        elif use_side_stream:
-            current = torch.cuda.current_stream(res_mid.device)
-            side = _mlp_side_stream_for(res_mid.device)
-            mlp_out = _make_mlp_side_launcher(current, side)()
-            experts_in, top_k_index, top_k_weights = _prepare_moe_inputs()
-            moe_out = self.experts(experts_in, top_k_index, top_k_weights).reshape(res_mid.shape)
-            current.wait_stream(side)
-            mlp_out.record_stream(current)
-        else:
-            mlp_out = _run_mlp(ffn1_in)
-            experts_in, top_k_index, top_k_weights = _prepare_moe_inputs()
-            moe_out = self.experts(experts_in, top_k_index, top_k_weights).reshape(res_mid.shape)
+                experts_in, top_k_index, top_k_weights = _prepare_moe_inputs()
+                moe_out = self.experts(experts_in, top_k_index, top_k_weights).reshape(res_mid.shape)
 
-        if (
-            mlp_out.dtype == res_mid.dtype
-            and moe_out.dtype == res_mid.dtype
-            and _is_fused_merge_eligible(self, res_mid)
-        ):
-            return gemma4_post_ffn_merge_norm_scale(
-                res_mid,
-                mlp_out,
-                moe_out,
-                self.post_feedforward_layernorm_1.weight,
-                self.post_feedforward_layernorm_2.weight,
-                self.post_feedforward_layernorm.weight,
-                self.layer_scalar,
-                eps1=self.post_feedforward_layernorm_1.eps,
-                eps2=self.post_feedforward_layernorm_2.eps,
-                eps_post=self.post_feedforward_layernorm.eps,
-            )
+            if (
+                mlp_out.dtype == res_mid.dtype
+                and moe_out.dtype == res_mid.dtype
+                and _is_fused_merge_eligible(self, res_mid)
+            ):
+                return gemma4_post_ffn_merge_norm_scale(
+                    res_mid,
+                    mlp_out,
+                    moe_out,
+                    self.post_feedforward_layernorm_1.weight,
+                    self.post_feedforward_layernorm_2.weight,
+                    self.post_feedforward_layernorm.weight,
+                    self.layer_scalar,
+                    eps1=self.post_feedforward_layernorm_1.eps,
+                    eps2=self.post_feedforward_layernorm_2.eps,
+                    eps_post=self.post_feedforward_layernorm.eps,
+                )
 
-        hidden_states_1 = self.post_feedforward_layernorm_1(mlp_out)
-        hidden_states_2 = self.post_feedforward_layernorm_2(moe_out)
-        hidden_states = self.post_feedforward_layernorm(hidden_states_1 + hidden_states_2)
-        hidden_states = res_mid + hidden_states
+            hidden_states_1 = self.post_feedforward_layernorm_1(mlp_out)
+            hidden_states_2 = self.post_feedforward_layernorm_2(moe_out)
+            hidden_states = self.post_feedforward_layernorm(hidden_states_1 + hidden_states_2)
+            hidden_states = res_mid + hidden_states
 
-        if self.hidden_size_per_layer_input:
-            ple_residual = hidden_states
-            hidden_states = self.per_layer_input_gate(hidden_states)
-            hidden_states = self.act_fn(hidden_states)
-            hidden_states = hidden_states * per_layer_input
-            hidden_states = self.per_layer_projection(hidden_states)
-            hidden_states = self.post_per_layer_input_norm(hidden_states)
-            hidden_states = ple_residual + hidden_states
+            if self.hidden_size_per_layer_input:
+                ple_residual = hidden_states
+                hidden_states = self.per_layer_input_gate(hidden_states)
+                hidden_states = self.act_fn(hidden_states)
+                hidden_states = hidden_states * per_layer_input
+                hidden_states = self.per_layer_projection(hidden_states)
+                hidden_states = self.post_per_layer_input_norm(hidden_states)
+                hidden_states = ple_residual + hidden_states
 
-        return (hidden_states * self.layer_scalar).to(hidden_states.dtype)
+            return (hidden_states * self.layer_scalar).to(hidden_states.dtype)
 
     setattr(forward, _FUSED_LAYER_ATTR, True)
     patch_layer_forward(cls, forward)
@@ -882,20 +1077,20 @@ def _patch_text_attention(cls: type) -> bool:
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
         cos, sin = position_embeddings
-        q_raw = self.q_proj(hidden_states).view(hidden_shape)
-        use_bshd = (
-            cache is None
-            and getattr(self.config, "_attn_implementation", None) == SDPA_FLEX_SLIDING
-            and prefers_fa3_bshd_sliding(
-                attention_mask,
-                self.sliding_window,
-                self.head_dim,
-                q_raw.dtype,
-                q_raw.device,
-            )
-        )
 
         if self.is_kv_shared_layer:
+            q_raw = self.q_proj(hidden_states).view(hidden_shape)
+            use_bshd = (
+                cache is None
+                and getattr(self.config, "_attn_implementation", None) == SDPA_FLEX_SLIDING
+                and prefers_fa3_bshd_sliding(
+                    attention_mask,
+                    self.sliding_window,
+                    self.head_dim,
+                    q_raw.dtype,
+                    q_raw.device,
+                )
+            )
             query_states, _, _ = gemma4_qk_norm_rope(
                 q_raw,
                 None,
@@ -910,23 +1105,139 @@ def _patch_text_attention(cls: type) -> bool:
             )
             key_states, value_states = shared_kv_states[self.layer_type]
         else:
-            k_raw = self.k_proj(hidden_states).view(hidden_shape)
             k_eq_v = self.v_proj is None
-            v_raw = None if k_eq_v else self.v_proj(hidden_states).view(hidden_shape)
-            query_states, key_states, value_states = gemma4_qk_norm_rope(
-                q_raw,
-                k_raw,
-                v_raw,
-                self.q_norm.weight,
-                self.k_norm.weight,
-                cos,
-                sin,
-                k_eq_v=k_eq_v,
-                eps_q=self.q_norm.eps,
-                eps_k=self.k_norm.eps,
-                eps_v=self.v_norm.eps,
-                bshd_output=use_bshd,
+            use_bshd = (
+                cache is None
+                and getattr(self.config, "_attn_implementation", None) == SDPA_FLEX_SLIDING
+                and prefers_fa3_bshd_sliding(
+                    attention_mask,
+                    self.sliding_window,
+                    self.head_dim,
+                    hidden_states.dtype,
+                    hidden_states.device,
+                )
             )
+            fused_qkv = _is_fused_qkv_eligible(self, hidden_states, k_eq_v=k_eq_v)
+            graph_runner = active_static_graph_runner()
+            attn_layer_idx = getattr(self, "layer_idx", None)
+            if fused_qkv and cache is None and graph_runner is not None and isinstance(attn_layer_idx, int):
+                eps_q = self.q_norm.eps
+                eps_k = self.k_norm.eps
+                eps_v = self.v_norm.eps
+
+                if k_eq_v:
+
+                    def _slot_a_keqv(
+                        x_in: torch.Tensor,
+                        c_in: torch.Tensor,
+                        s_in: torch.Tensor,
+                        wq: torch.Tensor,
+                        wk: torch.Tensor,
+                        wqn: torch.Tensor,
+                        wkn: torch.Tensor,
+                    ):
+                        qp, kp, _ = _FusedQKVLinearFunction.apply(x_in, wq, wk, None)
+                        return gemma4_qk_norm_rope(
+                            qp.view(hidden_shape),
+                            kp.view(hidden_shape),
+                            None,
+                            wqn,
+                            wkn,
+                            c_in,
+                            s_in,
+                            k_eq_v=True,
+                            eps_q=eps_q,
+                            eps_k=eps_k,
+                            eps_v=eps_v,
+                            bshd_output=use_bshd,
+                        )
+
+                    query_states, key_states, value_states = graph_runner.run_or_capture(
+                        layer_idx=attn_layer_idx,
+                        slot_name="slot_a",
+                        fn=_slot_a_keqv,
+                        user_inputs=(hidden_states, cos, sin),
+                        live_params=(
+                            self.q_proj.weight,
+                            self.k_proj.weight,
+                            self.q_norm.weight,
+                            self.k_norm.weight,
+                        ),
+                        submodules=(self.q_proj, self.k_proj, self.q_norm, self.k_norm, self.v_norm),
+                        single_output=False,
+                    )
+                else:
+
+                    def _slot_a_qkv(
+                        x_in: torch.Tensor,
+                        c_in: torch.Tensor,
+                        s_in: torch.Tensor,
+                        wq: torch.Tensor,
+                        wk: torch.Tensor,
+                        wv: torch.Tensor,
+                        wqn: torch.Tensor,
+                        wkn: torch.Tensor,
+                    ):
+                        qp, kp, vp = _FusedQKVLinearFunction.apply(x_in, wq, wk, wv)
+                        return gemma4_qk_norm_rope(
+                            qp.view(hidden_shape),
+                            kp.view(hidden_shape),
+                            vp.view(hidden_shape),
+                            wqn,
+                            wkn,
+                            c_in,
+                            s_in,
+                            k_eq_v=False,
+                            eps_q=eps_q,
+                            eps_k=eps_k,
+                            eps_v=eps_v,
+                            bshd_output=use_bshd,
+                        )
+
+                    query_states, key_states, value_states = graph_runner.run_or_capture(
+                        layer_idx=attn_layer_idx,
+                        slot_name="slot_a",
+                        fn=_slot_a_qkv,
+                        user_inputs=(hidden_states, cos, sin),
+                        live_params=(
+                            self.q_proj.weight,
+                            self.k_proj.weight,
+                            self.v_proj.weight,
+                            self.q_norm.weight,
+                            self.k_norm.weight,
+                        ),
+                        submodules=(self.q_proj, self.k_proj, self.v_proj, self.q_norm, self.k_norm, self.v_norm),
+                        single_output=False,
+                    )
+            else:
+                if fused_qkv:
+                    q_proj_out, k_proj_out, v_proj_out = _FusedQKVLinearFunction.apply(
+                        hidden_states,
+                        self.q_proj.weight,
+                        self.k_proj.weight,
+                        None if k_eq_v else self.v_proj.weight,
+                    )
+                    q_raw = q_proj_out.view(hidden_shape)
+                    k_raw = k_proj_out.view(hidden_shape)
+                    v_raw = None if k_eq_v else v_proj_out.view(hidden_shape)
+                else:
+                    q_raw = self.q_proj(hidden_states).view(hidden_shape)
+                    k_raw = self.k_proj(hidden_states).view(hidden_shape)
+                    v_raw = None if k_eq_v else self.v_proj(hidden_states).view(hidden_shape)
+                query_states, key_states, value_states = gemma4_qk_norm_rope(
+                    q_raw,
+                    k_raw,
+                    v_raw,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    cos,
+                    sin,
+                    k_eq_v=k_eq_v,
+                    eps_q=self.q_norm.eps,
+                    eps_k=self.k_norm.eps,
+                    eps_v=self.v_norm.eps,
+                    bshd_output=use_bshd,
+                )
             if cache is not None:
                 key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
 
