@@ -233,6 +233,7 @@ def test_sdpa_flex_sliding_routes_short_sliding_to_fa2_and_long_to_flex():
         return torch.zeros((q.shape[0], q.shape[2], q.shape[1], v.shape[3]), dtype=v.dtype)
 
     with (
+        patch.object(sdpa_flex_sliding, "_fa3_sliding_serves", return_value=False),
         patch.object(sdpa_flex_sliding, "_flash_attn_func", fake_fa2),
         patch.object(sdpa_flex_sliding, "_block_sparse_attention", spy_flex),
     ):
@@ -1654,10 +1655,13 @@ def test_split_d512_algorithm_matches_fp64_sdpa_and_dispatch_rules(monkeypatch):
 
     # Dispatch predicate checks.
     monkeypatch.setattr(cwa_mod, "triton", types.SimpleNamespace())
+    monkeypatch.setattr(cwa_mod, "_SPLIT_D512_MIN_SEQ", 128)
     q512 = CudaLike(torch.empty((1, 16, 128, 512), dtype=torch.bfloat16))
     k512 = CudaLike(torch.empty((1, 2, 128, 512), dtype=torch.bfloat16))
     v512 = CudaLike(torch.empty((1, 2, 128, 512), dtype=torch.bfloat16))
     assert cwa_mod._uses_split_d512_flash(q512, k512, v512, None) is True
+    q64 = CudaLike(torch.empty((1, 16, 64, 512), dtype=torch.bfloat16))
+    assert cwa_mod._uses_split_d512_flash(q64, q64, q64, None) is False  # below threshold uses cuBLAS tiled path
     assert cwa_mod._uses_split_d512_flash(q512, k512, v512, 32) is False
     assert cwa_mod._uses_split_d512_flash(q, k, v, None) is False  # CPU
     q256 = CudaLike(torch.empty((1, 16, 128, 256), dtype=torch.bfloat16))

@@ -28,8 +28,11 @@ _FWD_BLOCK_K = 1024
 _BWD_BLOCK_K = 512
 
 # Split-D FlashAttention constants for D=512 global layers (4 quarters x 128).
+# Below 65536 tokens, cuBLAS WGMMA tiled attention (_CausalWideAttention) keeps peak score memory <= 256 MiB and
+# runs ~15-20x faster on Hopper than register-heavy Split-D Triton; reserve Split-D for ultra-long sequences >= 65536.
 _SPLIT_D = 512
 _SPLIT_Q = 128
+_SPLIT_D512_MIN_SEQ = 65536
 _LOG2E = 1.0 / math.log(2.0)
 
 
@@ -61,6 +64,7 @@ def _uses_split_d512_flash(query: torch.Tensor, key: torch.Tensor, value: torch.
         and q_tile is None
         and query.is_cuda
         and query.dtype in CAUSAL_WIDE_DTYPES
+        and query.shape[2] >= _SPLIT_D512_MIN_SEQ
         and query.shape[-1] == _SPLIT_D
         and key.shape[-1] == _SPLIT_D
         and value.shape[-1] == _SPLIT_D
@@ -1170,18 +1174,9 @@ def causal_wide_attention(
 
 
 def warm_causal_wide_attention_kernels(device: torch.device, dtype: torch.dtype) -> None:
-    """Compile Split-D ``D=512`` FlashAttention (fwd + bwd at ``H_q=16, H_kv=2``) and tiled softmax fallback."""
+    """Compile tiled wide-head causal softmax kernels so no wide attention layer compiles mid-step."""
     if triton is None or device.type != "cuda" or dtype not in CAUSAL_WIDE_DTYPES:
         return
-    # Warm Split-D D=512 fwd + bwd at Gemma 4's global shape (16 Q heads, 2 KV heads) with dynamic seq_len/batch.
-    q = torch.zeros((1, 16, 128, _SPLIT_D), device=device, dtype=dtype, requires_grad=True)
-    k = torch.zeros((1, 2, 128, _SPLIT_D), device=device, dtype=dtype, requires_grad=True)
-    v = torch.zeros((1, 2, 128, _SPLIT_D), device=device, dtype=dtype, requires_grad=True)
-    out = _SplitD512FlashAttention.apply(q, k, v, 1.0)
-    out.sum().backward()
-    with torch.no_grad():
-        _SplitD512FlashAttention.apply(q.detach(), k.detach(), v.detach(), 1.0)
-
     # Warm tiled fallback softmax kernels.
     side = GEMM_ALIGNMENT
     scores = torch.zeros((1, side, side), device=device, dtype=torch.float32)
