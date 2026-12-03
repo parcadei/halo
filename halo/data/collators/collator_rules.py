@@ -198,8 +198,9 @@ def reject_unpackable_family(model_config, *, allow_cross_document_linear_attent
     """The rules of :func:`reject_multi_document_rows` a bake can answer, for corpora training would then refuse. A bake
     fixes no backend, so the family takes its best: flash where it has one. The kernel rule reads the training host."""
     reject_compressed_kv_rows(model_config, flag)
-    attn_impl = "flash_attention_2" if declares_flash_attention(model_config) else "sdpa"
-    reject_dense_attention_rows(model_config, attn_impl, padding_free=False, packing=True)
+    if has_dense_kernel_row_refusal(model_config, padding_free=False, packing=True):
+        attn_impl = "flash_attention_2" if declares_flash_attention(model_config) else "sdpa"
+        reject_dense_attention_rows(model_config, attn_impl, padding_free=False, packing=True)
     reject_unmarked_sequence_mixer_rows(
         model_config, flag, allow_cross_document_linear_attention=allow_cross_document_linear_attention
     )

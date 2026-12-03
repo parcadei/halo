@@ -22,16 +22,17 @@ import pyarrow.parquet as pq
 import pytest
 from datasets import Dataset, DatasetDict, Features, Sequence, Value, load_from_disk
 from datasets.table import InMemoryTable, MemoryMappedTable
-from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers, trainers
+from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, pre_tokenizers, trainers
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
 from trl.data_utils import pack_dataset
 
+from halo.data.collators import collator_rules
 from halo.data.collators.packing import DataCollatorWithPacking
 from halo.data.pipeline import coordinated_map as coordinated_map_module
 from halo.data.pipeline.coordinated_map import coordinated_pack, scratch_dataset_maps
 from halo.data.pipeline.rejected_rows import is_valid_example
 from halo.data.pipeline.text_rows import build_text_row_processor
-from halo.data.preprocessed import preparation, prepare_dataset_tool, text_batch
+from halo.data.preprocessed import native_text_engine, preparation, prepare_dataset_tool, text_batch
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.preprocessed.prepare_dataset_tool import PrepareDatasetArguments
@@ -2247,6 +2248,359 @@ def test_parallel_ipc_write_in_memory_dataset_dict_parity_and_fallbacks(tmp_path
             {"train": Dataset(InMemoryTable(chunks[0].slice(0, 0)))}, str(tmp_path / "empty")
         )
         is False
+    )
+
+
+def _build_tekken_bpe_tokenizer(
+    *,
+    ignore_merges: bool = True,
+    extra_added: tuple[str, ...] = ("<|a|>", "<|ab|>", "[INST]", "[/INST]"),
+) -> PreTrainedTokenizerFast:
+    """In-process byte-level BPE tokenizer matching the exact Tekken v15 Split + ByteLevel pre-tokenizer."""
+    backend = Tokenizer(models.BPE(ignore_merges=ignore_merges))
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(
+                pattern=Regex(native_text_engine.TEKKEN_V15_PATTERN),
+                behavior="isolated",
+                invert=False,
+            ),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, trim_offsets=False, use_regex=False),
+        ]
+    )
+    backend.decoder = decoders.ByteLevel()
+    specials = [_PAD, _EOS, _SPECIAL, *extra_added]
+    trainer = trainers.BpeTrainer(
+        vocab_size=640,
+        min_frequency=2,
+        special_tokens=specials,
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+    )
+    corpus = [
+        *_sample_texts(300, seed=91),
+        "Hello World! 1234567890 foo_bar baz/qux\r\n   trailing   ",
+        "The quick brown fox jumps over the lazy dog. ABCdef café naïve résumé",
+        "aaaaabbbbbcccccdddddeeeee ababababababababababab",
+    ]
+    backend.train_from_iterator(corpus, trainer=trainer)
+    return PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        eos_token=_EOS,
+        pad_token=_PAD,
+        additional_special_tokens=[_SPECIAL, *extra_added],
+    )
+
+
+@pytest.mark.parametrize("compression", ["SNAPPY", "ZSTD", "GZIP", "NONE"])
+@pytest.mark.parametrize("is_large", [False, True], ids=["string", "large_string"])
+def test_native_c99_parquet_plain_unpack_codecs_large_string_and_fail_closed(
+    tmp_path, monkeypatch, compression, is_large
+):
+    if not native_text_engine.is_compiler_available():
+        pytest.skip("C compiler unavailable")
+
+    rng = random.Random(401)
+    dict_prefix = [f"dict-prefix-{i % 5} " + ("alpha beta " * 12) for i in range(400)]
+    plain_rows = [f"plain-{i}-" + " ".join(rng.choice(_WORDS) for _ in range(28)) for i in range(1600)]
+    texts = dict_prefix + plain_rows
+    str_type = pa.large_string() if is_large else pa.string()
+    path = tmp_path / f"native_{compression}_{is_large}.parquet"
+    pq.write_table(
+        pa.table({"id": pa.array(range(len(texts)), type=pa.int64()), "text": pa.array(texts, type=str_type)}),
+        path,
+        compression=compression,
+        use_dictionary=True,
+        data_page_size=8192,
+        dictionary_pagesize_limit=4096,
+        write_batch_size=256,
+        data_page_version="1.0",
+    )
+
+    monkeypatch.setattr(loading, "_MIN_PARALLEL_PARQUET_COL_BYTES", 1024)
+    monkeypatch.setattr(loading, "available_cpu_count", lambda: 8)
+    ref_table = pq.read_table(path)
+    expected_fp = loading._parquet_content_fingerprint(str(path))
+
+    loaded = loading._load_local_parquet(str(path))
+    assert loaded["train"].data.table.equals(ref_table)
+    assert loaded["train"].data.table.schema == ref_table.schema
+    assert loaded["train"].data.table.column("text").num_chunks == 1
+    assert loaded["train"]._fingerprint == expected_fp
+
+    # Fail-closed guard: corrupt/truncated plain page returns None from native unpacker.
+    out_data = np.empty(64, dtype=np.uint8)
+    out_offs = np.zeros(3, dtype=np.int64 if is_large else np.int32)
+    assert (
+        native_text_engine.unpack_parquet_plain_pages_native(
+            [pa.py_buffer(b"\x02\x00\x00\x00\x02\x00")],  # RLE def levels all-0 (null!)
+            [1],
+            has_def_levels=True,
+            is_large=is_large,
+            init_row=0,
+            init_byte=0,
+            out_data=out_data,
+            out_offs=out_offs,
+            num_threads=2,
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("ignore_merges", [True, False], ids=["ignore_merges", "apply_merges"])
+@pytest.mark.parametrize("compact_json", [False, True], ids=["pretty_json", "compact_json"])
+@pytest.mark.parametrize("string_merges", [False, True], ids=["array_merges", "string_merges"])
+def test_native_c99_tekken_bpe_exact_parity_against_hf_tokenizers(
+    tmp_path, ignore_merges, compact_json, string_merges
+):
+    if not native_text_engine.is_compiler_available():
+        pytest.skip("C compiler unavailable")
+
+    # Include >2 trigger bytes ('<', '[', '{') in one variant to exercise both SIMD memchr and general trie paths.
+    extra_added = ("<|a|>", "<|ab|>", "[INST]", "{END}") if string_merges else ("<|a|>", "<|ab|>", "[INST]", "[/INST]")
+    hf_tok = _build_tekken_bpe_tokenizer(ignore_merges=ignore_merges, extra_added=extra_added)
+    tok_json = tmp_path / "tokenizer.json"
+    raw_obj = json.loads(hf_tok.backend_tokenizer.to_str())
+    if string_merges:
+        raw_obj["model"]["merges"] = [
+            f"{a} {b}" if isinstance(m, list) else m
+            for m in raw_obj["model"]["merges"]
+            for a, b in ([m] if isinstance(m, list) else [(m, "")])
+        ]
+    if compact_json:
+        tok_json.write_text(json.dumps(raw_obj, separators=(",", ":")), encoding="utf-8")
+    else:
+        tok_json.write_text(json.dumps(raw_obj, indent=2), encoding="utf-8")
+
+    assert native_text_engine.is_native_bpe_eligible_json(str(tok_json))
+    native_model = native_text_engine.try_load_native_bpe(
+        str(tok_json),
+        eos_token=_EOS,
+        specials=list(hf_tok.all_special_tokens),
+        num_proc=4,
+    )
+    assert native_model is not None
+    assert native_model.vocab_size == len(hf_tok)
+    assert native_model.eos_id == hf_tok.eos_token_id
+
+    adversarial_texts = [
+        "Hello world! The quick brown fox jumps over 1234567890 lazy dogs.",
+        "   leading   spaces   \r\n\r\n   trailing   spaces   ",
+        "   ",
+        "e\u0301 A\u0301b \u0300 !\u0300 café naïve résumé Ünïcodé",
+        "中文测试 日本語 한국어 Кириллица Ελληνικά 🚀🔥✨",
+        "\u00a0\u2003\t\n\r\n///!@#///\r\n",
+        "<|a|><|ab|><|a|> [INST]alpha[/INST] {END} <not_special [also_not {nope",
+        "a" * 600,  # >256 bytes: exercises heap-based O(L log L) long-piece BPE
+        "ab" * 180,  # >256 bytes alternating pair merges
+        "x",
+        "1234567890",
+        "ALLCAPS TitleCase camelCase snake_case kebab-case",
+        *_sample_texts(280, seed=505),
+    ]
+    ref_backend = Tokenizer.from_file(str(tok_json))
+    ref_backend.no_truncation()
+    ref_backend.no_padding()
+
+    for is_large in (False, True):
+        str_type = pa.large_string() if is_large else pa.string()
+        base_arr = pa.array(["prefix_ignored", *adversarial_texts, "suffix_ignored"], type=str_type)
+        sliced_arr = base_arr.slice(1, len(adversarial_texts))
+        for add_eos in (True, False):
+            for truncate, cap in ((False, 0), (True, 16), (True, 0)):
+                chunks = native_text_engine.encode_native_bpe_chunks(
+                    native_model,
+                    [sliced_arr],
+                    eos_id=native_model.eos_id,
+                    add_eos=add_eos,
+                    truncate=truncate,
+                    cap=cap,
+                    num_proc=4,
+                )
+                assert chunks is not None
+                actual = [row for chunk in chunks for row in chunk.to_pylist()]
+                expected = []
+                for text in adversarial_texts:
+                    ids = ref_backend.encode(text, add_special_tokens=False).ids
+                    if truncate and len(ids) > cap:
+                        ids = ids[:cap]
+                    if add_eos:
+                        ids = [*ids, native_model.eos_id]
+                    if ids:
+                        expected.append(ids)
+                assert actual == expected
+    native_model.close()
+
+
+@pytest.mark.parametrize("append_eos", [True, False], ids=["eos", "no_eos"])
+def test_native_c99_fused_bfd_pack_exact_parity_against_trl(tmp_path, append_eos):
+    if not native_text_engine.is_compiler_available():
+        pytest.skip("C compiler unavailable")
+
+    hf_tok = _build_tekken_bpe_tokenizer(ignore_merges=True)
+    model_dir = _write_clean_local_tokenizer_dir(tmp_path, hf_tok, f"tekken_bfd_{append_eos}")
+    cfg = PreprocessingConfig(
+        model_name_or_path=str(model_dir),
+        mode="text",
+        text_field="text",
+        max_length=32,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        append_eos=append_eos,
+        num_proc=4,
+    )
+    # 2,350 docs -> 3 BFD batches (1000 + 1000 + 350) including exact seq_length boundaries and >seq_length docs.
+    rows = [
+        *_sample_texts(2340, seed=606),
+        "alpha " * 31,
+        "alpha " * 32,
+        "alpha " * 80,  # exercises early-stop truncation at seq_length
+        "beta <|ab|> gamma [INST] delta [/INST]",
+        "e\u0301 " * 25,
+        "1234567890 " * 10,
+        "a" * 400,
+        "short",
+        "   ",
+        "中文 🚀",
+    ]
+    # Multi-chunk Arrow table + sliced view to exercise chunk concatenation and slicing.
+    part_a = pa.array(rows[:1200], type=pa.string())
+    part_b = pa.array(["skip", *rows[1200:]], type=pa.string()).slice(1, len(rows) - 1200)
+    ds = Dataset(InMemoryTable(pa.table({"text": pa.chunked_array([part_a, part_b])})))
+
+    tok = prepare_dataset_tool.load_tokenizer(cfg)
+    assert prepare_dataset_tool.is_deferred_local_tokenizer(tok)
+    packed = fast_tokenize_and_pack_text_dataset(ds, tok, cfg, "train")
+    assert prepare_dataset_tool.is_deferred_local_tokenizer(tok)
+    assert len(tok) == len(hf_tok)
+
+    ref_tokenized = Dataset.from_list(_stock_tokenize_rows(rows, hf_tok, cfg)).remove_columns(["attention_mask"])
+    ref_packed = pack_dataset(ref_tokenized, seq_length=cfg.max_length, strategy="bfd")
+    assert packed["input_ids"] == ref_packed["input_ids"]
+    assert packed["seq_lengths"] == ref_packed["seq_lengths"]
+
+
+def test_native_c99_bpe_fail_closed_guards_and_deferred_transparency(tmp_path, monkeypatch):
+    if not native_text_engine.is_compiler_available() or prepare_dataset_tool._DEFERRED_LOCAL_TOKENIZER_CLS is None:
+        pytest.skip("C compiler or TokenizersBackend unavailable")
+
+    hf_tok = _build_tekken_bpe_tokenizer(ignore_merges=True)
+    clean_dir = _write_clean_local_tokenizer_dir(tmp_path, hf_tok, "tekken_clean")
+    clean_json = clean_dir / "tokenizer.json"
+    base_obj = json.loads(clean_json.read_text(encoding="utf-8"))
+
+    # 1. Fail-closed header / structural rejections.
+    for tag, mutator in (
+        ("single_word", lambda o: o["added_tokens"][0].update({"single_word": True})),
+        ("lstrip", lambda o: o["added_tokens"][0].update({"lstrip": True})),
+        ("rstrip", lambda o: o["added_tokens"][0].update({"rstrip": True})),
+        ("normalized", lambda o: o["added_tokens"][0].update({"normalized": True})),
+        ("bad_regex", lambda o: o["pre_tokenizer"]["pretokenizers"][0]["pattern"].update({"Regex": r"\w+"})),
+        ("normalizer", lambda o: o.update({"normalizer": {"type": "NFC"}})),
+        ("byte_fallback", lambda o: o["model"].update({"byte_fallback": True})),
+        ("unk_token", lambda o: o["model"].update({"unk_token": "<unk>"})),
+        ("sparse_id", lambda o: o["model"]["vocab"].update({"sparse_tok": 999999})),
+    ):
+        obj = json.loads(json.dumps(base_obj))
+        mutator(obj)
+        bad_path = tmp_path / f"bad_{tag}.json"
+        bad_path.write_text(json.dumps(obj, indent=2), encoding="utf-8")
+        assert (
+            native_text_engine.try_load_native_bpe(
+                str(bad_path), eos_token=_EOS, specials=list(hf_tok.all_special_tokens), num_proc=2
+            )
+            is None
+        ), f"guard {tag} must fail closed"
+
+    # 2. Missing special token configured only in tokenizer_config.json fails closed to materialized HF tokenizer.
+    assert (
+        native_text_engine.try_load_native_bpe(
+            str(clean_json), eos_token=_EOS, specials=[*hf_tok.all_special_tokens, "<|absent|>"], num_proc=2
+        )
+        is None
+    )
+
+    # 3. End-to-end run_dataset_preparation on clean Tekken dir skips ALL fork sessions & matches HF+TRL bit-for-bit.
+    rows = _sample_texts(320, seed=707)
+    pq_path = tmp_path / "tekken_in.parquet"
+    pq.write_table(pa.table({"text": rows}), pq_path)
+    out_dir = tmp_path / "tekken_out"
+
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(prepare_dataset_tool, "PartialState", lambda: types.SimpleNamespace(num_processes=1))
+    monkeypatch.setattr(
+        prepare_dataset_tool.AutoConfig,
+        "from_pretrained",
+        staticmethod(lambda *a, **kw: types.SimpleNamespace(model_type="mistral3")),
+    )
+    monkeypatch.setattr(prepare_dataset_tool, "reject_unpackable_family", lambda *a, **kw: None)
+
+    # Monkeypatching start_bfd_planner_pool / start_overlapped_local_parquet_load must never be triggered on native path.
+    def _must_not_call(*_a, **_kw):
+        raise AssertionError("fork session must not be spawned on native C99 path")
+
+    monkeypatch.setattr(prepare_dataset_tool, "start_bfd_planner_pool", _must_not_call)
+    monkeypatch.setattr(prepare_dataset_tool, "start_overlapped_local_parquet_load", _must_not_call)
+
+    cfg = PreprocessingConfig(
+        model_name_or_path=str(clean_dir),
+        mode="text",
+        text_field="text",
+        max_length=24,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        append_eos=True,
+        num_proc=2,
+    )
+    prepare_dataset_tool.run_dataset_preparation(
+        PrepareDatasetArguments(input=str(pq_path), output=str(out_dir), overwrite=True), cfg
+    )
+    baked = load_from_disk(str(out_dir))["train"]
+    ref_tok = AutoTokenizer.from_pretrained(str(clean_dir), local_files_only=True)
+    ref_tokenized = Dataset.from_list(_stock_tokenize_rows(rows, ref_tok, cfg)).remove_columns(["attention_mask"])
+    ref_packed = pack_dataset(ref_tokenized, seq_length=cfg.max_length, strategy="bfd")
+    assert baked["input_ids"] == ref_packed["input_ids"]
+    assert baked["seq_lengths"] == ref_packed["seq_lengths"]
+
+    # 4. Pickling a deferred tokenizer that cached _halo_native_bpe strips the C handle cleanly.
+    tok = prepare_dataset_tool.load_tokenizer(cfg)
+    _ = tokenize_dataset(Dataset.from_dict({"text": rows[:32]}), tok, cfg, "train")
+    assert getattr(tok, "_halo_native_bpe", None) is not None
+    restored = pickle.loads(pickle.dumps(tok))
+    assert getattr(restored, "_halo_native_bpe", None) is None
+    assert restored.backend_tokenizer.to_str() == ref_tok.backend_tokenizer.to_str()
+
+    # 5. Compiler unavailable falls back cleanly to standard path with bit-exact output.
+    tok_no_cc = prepare_dataset_tool.load_tokenizer(cfg)
+    monkeypatch.setattr(text_batch, "is_compiler_available", lambda: False)
+    out_no_cc = tokenize_dataset(Dataset.from_dict({"text": rows[:32]}), tok_no_cc, cfg, "train")
+    assert out_no_cc["input_ids"] == [r["input_ids"] for r in _stock_tokenize_rows(rows[:32], ref_tok, cfg)]
+
+
+def test_reject_unpackable_family_skips_flash_attention_probe_without_dense_leak(monkeypatch):
+    # Non-leaking family (e.g. mistral3/llama): declares_flash_attention must NOT be invoked (avoids modeling imports).
+    safe_cfg = types.SimpleNamespace(model_type="llama")
+    monkeypatch.setattr(collator_rules, "reject_compressed_kv_rows", lambda *_a, **_kw: None)
+    monkeypatch.setattr(collator_rules, "reject_unmarked_sequence_mixer_rows", lambda *_a, **_kw: None)
+    monkeypatch.setattr(collator_rules, "has_dense_packing_leak", lambda cfg: cfg.model_type == "leaking")
+    monkeypatch.setattr(
+        collator_rules,
+        "declares_flash_attention",
+        lambda _cfg: (_ for _ in ()).throw(AssertionError("declares_flash_attention must not run without dense leak")),
+    )
+    collator_rules.reject_unpackable_family(
+        safe_cfg, allow_cross_document_linear_attention=False, flag="--pack_sequences"
+    )
+
+    # Leaking family: declares_flash_attention IS checked; sdpa refuses and flash_attention_2 passes.
+    leaking_cfg = types.SimpleNamespace(model_type="leaking")
+    monkeypatch.setattr(collator_rules, "declares_flash_attention", lambda _cfg: False)
+    with pytest.raises(ValueError, match="packing=True"):
+        collator_rules.reject_unpackable_family(
+            leaking_cfg, allow_cross_document_linear_attention=False, flag="--pack_sequences"
+        )
+    monkeypatch.setattr(collator_rules, "declares_flash_attention", lambda _cfg: True)
+    collator_rules.reject_unpackable_family(
+        leaking_cfg, allow_cross_document_linear_attention=False, flag="--pack_sequences"
     )
 
 

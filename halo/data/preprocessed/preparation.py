@@ -27,9 +27,9 @@ logger = logging.getLogger(__name__)
 # Preserves test monkeypatching of ``tokenize_dataset`` or ``coordinated_pack`` on this module.
 _DEFAULT_TOKENIZE_DATASET = tokenize_dataset
 _DEFAULT_COORDINATED_PACK = coordinated_pack
-# Parallel Arrow IPC split threshold: small tables stay 1 file; large in-memory tables stream across <=8 IPC files.
+# Parallel Arrow IPC split threshold: small tables stay 1 file; large in-memory tables stream across <=16 IPC files.
 _PARALLEL_IPC_MIN_BYTES = 32 << 20
-_MAX_PARALLEL_IPC_FILES = 8
+_MAX_PARALLEL_IPC_FILES = 16
 
 
 def shard_dataset(

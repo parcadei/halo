@@ -28,6 +28,11 @@ except ImportError:
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
 from halo.data.preprocessed.metadata import is_preprocessed_dataset, load_preprocessed_metadata
+from halo.data.preprocessed.native_text_engine import (
+    ensure_native_lib_async,
+    is_compiler_available,
+    unpack_parquet_plain_pages_native,
+)
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE
 from halo.data.render_columns import (
     drop_empty_conversation_rows,
@@ -587,11 +592,88 @@ def _unpack_string_column_pages(
     return pa.chunked_array(chunks, type=arrow_type) if chunks else pa.chunked_array([], type=arrow_type)
 
 
+def _unpack_string_column_pages_native(
+    pages: list[tuple[tuple[object, ...], int, int]],
+    raw_pages: list[pa.Buffer],
+    *,
+    is_large: bool,
+    has_def_levels: bool,
+    num_rows: int,
+    num_threads: int,
+) -> pa.ChunkedArray | None:
+    """Fast 16-thread C99 unpack for a column with optional dict prefix + PLAIN pages; returns ``None`` if ineligible."""
+    has_dict = bool(pages) and pages[0][0][0] == 2
+    plain_start = 1 if has_dict else 0
+    while plain_start < len(pages) and pages[plain_start][0][0] == 0 and pages[plain_start][0][3][1] != 0:
+        plain_start += 1
+    plain_pages = pages[plain_start:]
+    if len(plain_pages) < _MIN_PARALLEL_PARQUET_PAGES or any(h[0] != 0 or h[3][1] != 0 for h, _, _ in plain_pages):
+        return None
+
+    off_dtype = np.int64 if is_large else np.int32
+    arrow_type = pa.large_string() if is_large else pa.string()
+    d_rows = 0
+    d_bytes = 0
+    d_arr: pa.Array | None = None
+    d_offs: np.ndarray | None = None
+    if plain_start > 0:
+        dict_chunked = _unpack_string_column_pages(
+            pages[:plain_start], raw_pages[:plain_start], is_large=is_large, has_def_levels=has_def_levels
+        )
+        if dict_chunked is None:
+            return None
+        d_arr = dict_chunked.combine_chunks()
+        d_rows = len(d_arr)
+        d_offs = np.frombuffer(d_arr.buffers()[1], dtype=off_dtype)
+        d_bytes = int(d_offs[d_rows])
+
+    raw_plain = raw_pages[plain_start:]
+    total_plain_uncomp = sum(int(h[1]) for h, _, _ in plain_pages)
+    if any(len(buf) != int(h[1]) for (h, _, _), buf in zip(plain_pages, raw_plain, strict=True)):
+        return None
+    if not is_large and d_bytes + total_plain_uncomp > _PARQUET_INT32_MAX:
+        return None
+    if d_rows + sum(int(h[3][0]) for h, _, _ in plain_pages) != num_rows:
+        return None
+
+    out_data = np.empty(max(1, d_bytes + total_plain_uncomp), dtype=np.uint8)
+    out_offs = np.empty(num_rows + 1, dtype=off_dtype)
+    if d_arr is not None and d_offs is not None:
+        out_offs[: d_rows + 1] = d_offs[: d_rows + 1]
+        if d_bytes > 0:
+            out_data[:d_bytes] = np.frombuffer(d_arr.buffers()[2], dtype=np.uint8)[:d_bytes]
+    else:
+        out_offs[0] = 0
+
+    written = unpack_parquet_plain_pages_native(
+        raw_plain,
+        [int(h[3][0]) for h, _, _ in plain_pages],
+        has_def_levels=has_def_levels,
+        is_large=is_large,
+        init_row=d_rows,
+        init_byte=d_bytes,
+        out_data=out_data,
+        out_offs=out_offs,
+        num_threads=num_threads,
+    )
+    if written is None:
+        return None
+    arr = pa.Array.from_buffers(
+        arrow_type,
+        num_rows,
+        [None, pa.py_buffer(out_offs), pa.py_buffer(out_data[:written])],
+    )
+    return pa.chunked_array([arr], type=arrow_type)
+
+
 def _try_read_parquet_parallel_pages(path: str, file_mm: mmap.mmap) -> tuple[pa.Table, str] | None:
     """Decode single-row-group large non-null string columns across CPU cores via PyArrow's GIL-free codecs."""
     cpus = max(1, available_cpu_count())
     if cpus <= 1:
         return None
+    use_native = is_compiler_available()
+    if use_native:
+        ensure_native_lib_async()
     try:
         pf = pq.ParquetFile(path)
         meta = pf.metadata
@@ -696,12 +778,23 @@ def _try_read_parquet_parallel_pages(path: str, file_mm: mmap.mmap) -> tuple[pa.
 
         decoded_cols: dict[str, pa.ChunkedArray] = {}
         for spec_idx, (_, col_name, _, is_large, has_def, pages) in enumerate(parallel_specs):
-            chunked = _unpack_string_column_pages(
-                pages,
-                raw_by_spec[spec_idx],  # type: ignore[arg-type]
-                is_large=is_large,
-                has_def_levels=has_def,
-            )
+            chunked: pa.ChunkedArray | None = None
+            if use_native:
+                chunked = _unpack_string_column_pages_native(
+                    pages,
+                    raw_by_spec[spec_idx],  # type: ignore[arg-type]
+                    is_large=is_large,
+                    has_def_levels=has_def,
+                    num_rows=meta.num_rows,
+                    num_threads=cpus,
+                )
+            if chunked is None:
+                chunked = _unpack_string_column_pages(
+                    pages,
+                    raw_by_spec[spec_idx],  # type: ignore[arg-type]
+                    is_large=is_large,
+                    has_def_levels=has_def,
+                )
             if chunked is None:
                 return None
             decoded_cols[col_name] = chunked
@@ -1437,10 +1530,25 @@ def _supports_direct_parquet_load(path: str) -> tuple[bool, int]:
 
 
 def _load_local_parquet(path: str) -> DatasetDict:
-    """Read a local Parquet file via forked MAP_SHARED / parallel page decode or PyArrow overlapped with fingerprint."""
+    """Read a local Parquet file via native C99 / forked MAP_SHARED / parallel page decode or PyArrow + fingerprint."""
     _clamp_pyarrow_threads()
     file_size = os.path.getsize(path)
     if file_size >= _MIN_PARALLEL_PARQUET_COL_BYTES:
+        if is_compiler_available() and pq.read_table is _DEFAULT_PQ_READ_TABLE:
+            try:
+                with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                    parallel_result = _try_read_parquet_parallel_pages(path, mm)
+                    if parallel_result is not None:
+                        table, fingerprint = parallel_result
+                        return DatasetDict(
+                            {
+                                "train": Dataset(
+                                    InMemoryTable(table), split=NamedSplit("train"), fingerprint=fingerprint
+                                )
+                            }
+                        )
+            except (OSError, ValueError):
+                pass
         forked_session = _try_start_forked_parquet_session(path)
         if forked_session is not None:
             try:
@@ -1449,16 +1557,21 @@ def _load_local_parquet(path: str) -> DatasetDict:
                     return forked_ds
             finally:
                 forked_session.close()
-        try:
-            with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-                parallel_result = _try_read_parquet_parallel_pages(path, mm)
-                if parallel_result is not None:
-                    table, fingerprint = parallel_result
-                    return DatasetDict(
-                        {"train": Dataset(InMemoryTable(table), split=NamedSplit("train"), fingerprint=fingerprint)}
-                    )
-        except (OSError, ValueError):
-            pass
+        if not is_compiler_available() or pq.read_table is not _DEFAULT_PQ_READ_TABLE:
+            try:
+                with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                    parallel_result = _try_read_parquet_parallel_pages(path, mm)
+                    if parallel_result is not None:
+                        table, fingerprint = parallel_result
+                        return DatasetDict(
+                            {
+                                "train": Dataset(
+                                    InMemoryTable(table), split=NamedSplit("train"), fingerprint=fingerprint
+                                )
+                            }
+                        )
+            except (OSError, ValueError):
+                pass
     with ThreadPoolExecutor(max_workers=1) as pool:
         fp_future = pool.submit(_parquet_content_fingerprint, path)
         table = _read_parquet_table_fast(path)

@@ -49,6 +49,13 @@ from halo.data.pipeline.coordinated_map import (
 from halo.data.pipeline.map_cache_key import rank_stable_dataset_id, stamp_cache_key
 from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.native_text_engine import (
+    NativeBpeModel,
+    encode_and_pack_bfd_native,
+    encode_native_bpe_chunks,
+    is_compiler_available,
+    try_load_native_bpe,
+)
 from halo.data.sources.loading import effective_available_ram_bytes
 from halo.hardware import available_cpu_count, available_host_ram_bytes
 from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy
@@ -625,6 +632,68 @@ def start_hf_parity_session(
         return _SubprocessHfParitySession(tok_json_path, request_payload=request_payload)
     except Exception:
         return None
+
+
+_DEFAULT_START_HF_PARITY_SESSION = start_hf_parity_session
+
+
+def _try_resolve_native_bpe_model(
+    tokenizer: Any,
+    *,
+    split_special_tokens: bool,
+    num_proc: int,
+) -> NativeBpeModel | None:
+    """Resolve a strictly validated process-local C99 BPE model for a clean local tokenizer, else ``None``."""
+    if (
+        split_special_tokens
+        or start_hf_parity_session is not _DEFAULT_START_HF_PARITY_SESSION
+        or not is_compiler_available()
+    ):
+        return None
+    tok_dict = getattr(tokenizer, "__dict__", {})
+    is_deferred = bool(tok_dict.get("_halo_deferred", False))
+    if is_deferred:
+        if tok_dict.get("_halo_hf_parity_session") is not None:
+            return None
+        tok_json_path = tok_dict.get("_halo_deferred_tok_json_path")
+    else:
+        backend = getattr(tokenizer, "backend_tokenizer", None)
+        if (
+            backend is None
+            or tok_dict.get("_halo_tokenizer_backend_id") != id(backend)
+            or backend.truncation is not None
+            or backend.padding is not None
+            or getattr(backend, "encode_special_tokens", False)
+        ):
+            return None
+        tok_json_path = tok_dict.get("_halo_tokenizer_json_path")
+    if not isinstance(tok_json_path, str) or not os.path.isfile(tok_json_path):
+        return None
+
+    cached = tok_dict.get("_halo_native_bpe")
+    if (
+        isinstance(cached, NativeBpeModel)
+        and cached.handle
+        and tok_dict.get("_halo_native_bpe_source_path") == tok_json_path
+    ):
+        if is_deferred:
+            tokenizer._halo_verified_vocab_size = cached.vocab_size
+            tokenizer._halo_verified_eos_id = cached.eos_id
+        return cached
+
+    specials = [tok for tok in getattr(tokenizer, "all_special_tokens", ()) if isinstance(tok, str) and tok]
+    eos_token = tokenizer.eos_token
+    model = try_load_native_bpe(tok_json_path, eos_token=eos_token, specials=specials, num_proc=num_proc)
+    if model is None:
+        return None
+
+    if is_deferred:
+        tokenizer._halo_verified_vocab_size = model.vocab_size
+        tokenizer._halo_verified_eos_id = model.eos_id
+    with contextlib.suppress(AttributeError, TypeError):
+        tokenizer._halo_native_bpe = model
+        tokenizer._halo_native_bpe_source_path = tok_json_path
+    return model
 
 
 def supports_fast_text_tokenization(tokenizer: Any, config: PreprocessingConfig) -> bool:
@@ -1918,68 +1987,57 @@ def fast_tokenize_text_dataset(
     def _run() -> Dataset:
         raw_col = dataset.data.column(config.text_field)
         indices = dataset._indices.column(0) if dataset._indices is not None else None
-        deferred_res = (
-            _try_resolve_deferred_gigatoken(
-                tokenizer,
-                raw_col,
-                indices,
-                original_len=original_len,
-                split_special_tokens=split_special_tokens,
-            )
-            if _is_deferred_local_tokenizer(tokenizer)
-            else None
+        native_model = _try_resolve_native_bpe_model(
+            tokenizer,
+            split_special_tokens=split_special_tokens,
+            num_proc=num_proc,
         )
-        if deferred_res is not None:
-            gt_tok, vocab_size, eos_id, backend_hash = deferred_res
+        native_table: pa.Table | None = None
+        if native_model is not None:
+            eos_id = native_model.eos_id if _is_deferred_local_tokenizer(tokenizer) else tokenizer.eos_token_id
             add_eos = config.append_eos and eos_id is not None
             cap = max(0, config.max_length - 1 if add_eos else config.max_length)
-            use_int32 = vocab_size <= _INT32_MAX and (eos_id is None or 0 <= eos_id <= _INT32_MAX)
-            list_id_type = pa.list_(pa.int32() if use_int32 else pa.int64())
-            valid_chunks = _extract_valid_string_chunks(raw_col, indices)
-            offs_all, vals_all = _encode_gigatoken_flat(gt_tok, valid_chunks, num_proc=num_proc, add_eos=add_eos)
-            table = _build_tokenized_table_from_flat(
-                offs_all,
-                vals_all,
-                eos_id=eos_id,
-                add_eos=add_eos,
-                truncate=truncate,
-                cap=cap,
-                use_int32=use_int32,
-                list_id_type=list_id_type,
-                include_attention_mask=include_attention_mask,
-                num_proc=num_proc,
-            )
-        else:
-            if _is_deferred_local_tokenizer(tokenizer):
-                tokenizer._materialize()
-            eos_id = tokenizer.eos_token_id
-            add_eos = config.append_eos and eos_id is not None
-            cap = max(0, config.max_length - 1 if add_eos else config.max_length)
-            use_int32 = len(tokenizer) <= _INT32_MAX and (eos_id is None or 0 <= eos_id <= _INT32_MAX)
-            list_id_type = pa.list_(pa.int32() if use_int32 else pa.int64())
-            shared_tok, canonical_json = _resolve_clean_tokenizer(tokenizer.backend_tokenizer, split_special_tokens)
-            gt_tok = _try_resolve_verified_gigatoken(
-                tokenizer,
-                shared_tok,
-                raw_col,
-                indices,
-                original_len=original_len,
-                split_special_tokens=split_special_tokens,
-            )
-            if gt_tok is not None:
+            if eos_id is None or 0 <= eos_id <= _INT32_MAX:
                 valid_chunks = _extract_valid_string_chunks(raw_col, indices)
-                if canonical_json is None and num_proc > 1:
-                    with ThreadPoolExecutor(max_workers=1) as hash_pool:
-                        hash_future = hash_pool.submit(_compute_backend_hash, shared_tok, None)
-                        offs_all, vals_all = _encode_gigatoken_flat(
-                            gt_tok, valid_chunks, num_proc=num_proc, add_eos=add_eos
-                        )
-                        backend_hash = hash_future.result()
-                else:
-                    offs_all, vals_all = _encode_gigatoken_flat(
-                        gt_tok, valid_chunks, num_proc=num_proc, add_eos=add_eos
+                native_chunks = encode_native_bpe_chunks(
+                    native_model,
+                    valid_chunks,
+                    eos_id=eos_id,
+                    add_eos=add_eos,
+                    truncate=truncate,
+                    cap=cap,
+                    num_proc=num_proc,
+                )
+                if native_chunks is not None:
+                    native_table = _assemble_tokenized_table(
+                        native_chunks,
+                        pa.list_(pa.int32()),
+                        include_attention_mask=include_attention_mask,
                     )
-                    backend_hash = _compute_backend_hash(shared_tok, canonical_json)
+                    backend_hash = native_model.backend_hash
+
+        if native_table is not None:
+            table = native_table
+        else:
+            deferred_res = (
+                _try_resolve_deferred_gigatoken(
+                    tokenizer,
+                    raw_col,
+                    indices,
+                    original_len=original_len,
+                    split_special_tokens=split_special_tokens,
+                )
+                if _is_deferred_local_tokenizer(tokenizer)
+                else None
+            )
+            if deferred_res is not None:
+                gt_tok, vocab_size, eos_id, backend_hash = deferred_res
+                add_eos = config.append_eos and eos_id is not None
+                cap = max(0, config.max_length - 1 if add_eos else config.max_length)
+                use_int32 = vocab_size <= _INT32_MAX and (eos_id is None or 0 <= eos_id <= _INT32_MAX)
+                list_id_type = pa.list_(pa.int32() if use_int32 else pa.int64())
+                valid_chunks = _extract_valid_string_chunks(raw_col, indices)
+                offs_all, vals_all = _encode_gigatoken_flat(gt_tok, valid_chunks, num_proc=num_proc, add_eos=add_eos)
                 table = _build_tokenized_table_from_flat(
                     offs_all,
                     vals_all,
@@ -1993,32 +2051,77 @@ def fast_tokenize_text_dataset(
                     num_proc=num_proc,
                 )
             else:
-                backend_hash = _compute_backend_hash(shared_tok, canonical_json)
-                slice_kwargs = {
-                    "shared_tok": shared_tok,
-                    "eos_id": eos_id,
-                    "add_eos": add_eos,
-                    "truncate": truncate,
-                    "cap": cap,
-                    "list_id_type": list_id_type,
-                    "include_attention_mask": include_attention_mask,
-                }
-                if use_fork:
-                    table = _tokenize_forked(raw_col, indices, num_proc, **slice_kwargs)
-                else:
-                    ranges = _partition_by_byte_length(raw_col, indices, num_tasks)
-                    if num_workers == 1 or len(ranges) == 1:
-                        tables = [
-                            _tokenize_slice(raw_col, indices, start, end, **slice_kwargs) for start, end in ranges
-                        ]
+                if _is_deferred_local_tokenizer(tokenizer):
+                    tokenizer._materialize()
+                eos_id = tokenizer.eos_token_id
+                add_eos = config.append_eos and eos_id is not None
+                cap = max(0, config.max_length - 1 if add_eos else config.max_length)
+                use_int32 = len(tokenizer) <= _INT32_MAX and (eos_id is None or 0 <= eos_id <= _INT32_MAX)
+                list_id_type = pa.list_(pa.int32() if use_int32 else pa.int64())
+                shared_tok, canonical_json = _resolve_clean_tokenizer(
+                    tokenizer.backend_tokenizer, split_special_tokens
+                )
+                gt_tok = _try_resolve_verified_gigatoken(
+                    tokenizer,
+                    shared_tok,
+                    raw_col,
+                    indices,
+                    original_len=original_len,
+                    split_special_tokens=split_special_tokens,
+                )
+                if gt_tok is not None:
+                    valid_chunks = _extract_valid_string_chunks(raw_col, indices)
+                    if canonical_json is None and num_proc > 1:
+                        with ThreadPoolExecutor(max_workers=1) as hash_pool:
+                            hash_future = hash_pool.submit(_compute_backend_hash, shared_tok, None)
+                            offs_all, vals_all = _encode_gigatoken_flat(
+                                gt_tok, valid_chunks, num_proc=num_proc, add_eos=add_eos
+                            )
+                            backend_hash = hash_future.result()
                     else:
-                        with ThreadPoolExecutor(max_workers=min(num_workers, len(ranges))) as pool:
-                            futures = [
-                                pool.submit(_tokenize_slice, raw_col, indices, start, end, **slice_kwargs)
-                                for start, end in ranges
+                        offs_all, vals_all = _encode_gigatoken_flat(
+                            gt_tok, valid_chunks, num_proc=num_proc, add_eos=add_eos
+                        )
+                        backend_hash = _compute_backend_hash(shared_tok, canonical_json)
+                    table = _build_tokenized_table_from_flat(
+                        offs_all,
+                        vals_all,
+                        eos_id=eos_id,
+                        add_eos=add_eos,
+                        truncate=truncate,
+                        cap=cap,
+                        use_int32=use_int32,
+                        list_id_type=list_id_type,
+                        include_attention_mask=include_attention_mask,
+                        num_proc=num_proc,
+                    )
+                else:
+                    backend_hash = _compute_backend_hash(shared_tok, canonical_json)
+                    slice_kwargs = {
+                        "shared_tok": shared_tok,
+                        "eos_id": eos_id,
+                        "add_eos": add_eos,
+                        "truncate": truncate,
+                        "cap": cap,
+                        "list_id_type": list_id_type,
+                        "include_attention_mask": include_attention_mask,
+                    }
+                    if use_fork:
+                        table = _tokenize_forked(raw_col, indices, num_proc, **slice_kwargs)
+                    else:
+                        ranges = _partition_by_byte_length(raw_col, indices, num_tasks)
+                        if num_workers == 1 or len(ranges) == 1:
+                            tables = [
+                                _tokenize_slice(raw_col, indices, start, end, **slice_kwargs) for start, end in ranges
                             ]
-                            tables = [future.result() for future in futures]
-                    table = pa.concat_tables(tables)
+                        else:
+                            with ThreadPoolExecutor(max_workers=min(num_workers, len(ranges))) as pool:
+                                futures = [
+                                    pool.submit(_tokenize_slice, raw_col, indices, start, end, **slice_kwargs)
+                                    for start, end in ranges
+                                ]
+                                tables = [future.result() for future in futures]
+                        table = pa.concat_tables(tables)
 
         kept_len = table.num_rows
         if original_len > 0 and kept_len == 0:
@@ -2063,24 +2166,30 @@ def fast_tokenize_and_pack_text_dataset(
         raw_col = dataset.data.column(config.text_field)
         indices = dataset._indices.column(0) if dataset._indices is not None else None
         bfd_pool = getattr(tokenizer, "__dict__", {}).get("_halo_bfd_planner_pool")
-        deferred_res = (
-            _try_resolve_deferred_gigatoken(
-                tokenizer,
-                raw_col,
-                indices,
-                original_len=original_len,
-                split_special_tokens=split_special_tokens,
-            )
-            if _is_deferred_local_tokenizer(tokenizer)
-            else None
+        native_model = _try_resolve_native_bpe_model(
+            tokenizer,
+            split_special_tokens=split_special_tokens,
+            num_proc=num_proc,
         )
-        if deferred_res is not None:
-            gt_tok, vocab_size, eos_id, backend_hash = deferred_res
+        native_packed: tuple[pa.Table, int] | None = None
+        if native_model is not None:
+            eos_id = native_model.eos_id if _is_deferred_local_tokenizer(tokenizer) else tokenizer.eos_token_id
             add_eos = config.append_eos and eos_id is not None
-            use_int32 = vocab_size <= _INT32_MAX and (eos_id is None or 0 <= eos_id <= _INT32_MAX)
-            valid_chunks = _extract_valid_string_chunks(raw_col, indices)
-            offs_all, vals_all = _encode_gigatoken_flat(gt_tok, valid_chunks, num_proc=num_proc, add_eos=add_eos)
-            kept_len = len(offs_all) - 1
+            if eos_id is None or 0 <= eos_id <= _INT32_MAX:
+                valid_chunks = _extract_valid_string_chunks(raw_col, indices)
+                native_packed = encode_and_pack_bfd_native(
+                    native_model,
+                    valid_chunks,
+                    seq_length=config.max_length,
+                    batch_rows=_PACK_BATCH_ROWS,
+                    eos_id=eos_id,
+                    add_eos=add_eos,
+                    num_proc=num_proc,
+                )
+
+        if native_packed is not None:
+            packed_table, kept_len = native_packed
+            backend_hash = native_model.backend_hash
             if original_len > 0 and kept_len == 0:
                 raise ValueError(
                     f"Every example in the '{split_name}' split was dropped during tokenization "
@@ -2093,46 +2202,24 @@ def fast_tokenize_and_pack_text_dataset(
                 kept_len,
                 f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
             )
-            packed_table = _pack_bfd_from_flat(
-                offs_all,
-                vals_all,
-                seq_length=config.max_length,
-                eos_id=eos_id,
-                add_eos=add_eos,
-                use_int32=use_int32,
-                num_proc=num_proc,
-                bfd_planner_pool=bfd_pool,
-            )
         else:
-            if _is_deferred_local_tokenizer(tokenizer):
-                tokenizer._materialize()
-            eos_id = tokenizer.eos_token_id
-            add_eos = config.append_eos and eos_id is not None
-            use_int32 = len(tokenizer) <= _INT32_MAX and (eos_id is None or 0 <= eos_id <= _INT32_MAX)
-            list_id_type = pa.list_(pa.int32() if use_int32 else pa.int64())
-            shared_tok, canonical_json = _resolve_clean_tokenizer(tokenizer.backend_tokenizer, split_special_tokens)
-            gt_tok = _try_resolve_verified_gigatoken(
-                tokenizer,
-                shared_tok,
-                raw_col,
-                indices,
-                original_len=original_len,
-                split_special_tokens=split_special_tokens,
+            deferred_res = (
+                _try_resolve_deferred_gigatoken(
+                    tokenizer,
+                    raw_col,
+                    indices,
+                    original_len=original_len,
+                    split_special_tokens=split_special_tokens,
+                )
+                if _is_deferred_local_tokenizer(tokenizer)
+                else None
             )
-            if gt_tok is not None:
+            if deferred_res is not None:
+                gt_tok, vocab_size, eos_id, backend_hash = deferred_res
+                add_eos = config.append_eos and eos_id is not None
+                use_int32 = vocab_size <= _INT32_MAX and (eos_id is None or 0 <= eos_id <= _INT32_MAX)
                 valid_chunks = _extract_valid_string_chunks(raw_col, indices)
-                if canonical_json is None and num_proc > 1:
-                    with ThreadPoolExecutor(max_workers=1) as hash_pool:
-                        hash_future = hash_pool.submit(_compute_backend_hash, shared_tok, None)
-                        offs_all, vals_all = _encode_gigatoken_flat(
-                            gt_tok, valid_chunks, num_proc=num_proc, add_eos=add_eos
-                        )
-                        backend_hash = hash_future.result()
-                else:
-                    offs_all, vals_all = _encode_gigatoken_flat(
-                        gt_tok, valid_chunks, num_proc=num_proc, add_eos=add_eos
-                    )
-                    backend_hash = _compute_backend_hash(shared_tok, canonical_json)
+                offs_all, vals_all = _encode_gigatoken_flat(gt_tok, valid_chunks, num_proc=num_proc, add_eos=add_eos)
                 kept_len = len(offs_all) - 1
                 if original_len > 0 and kept_len == 0:
                     raise ValueError(
@@ -2157,65 +2244,120 @@ def fast_tokenize_and_pack_text_dataset(
                     bfd_planner_pool=bfd_pool,
                 )
             else:
-                backend_hash = _compute_backend_hash(shared_tok, canonical_json)
-                use_fork = (
-                    sys.platform.startswith("linux")
-                    and hasattr(os, "fork")
-                    and num_proc > 1
-                    and original_len >= _MIN_ROWS_PER_WORKER * 2
+                if _is_deferred_local_tokenizer(tokenizer):
+                    tokenizer._materialize()
+                eos_id = tokenizer.eos_token_id
+                add_eos = config.append_eos and eos_id is not None
+                use_int32 = len(tokenizer) <= _INT32_MAX and (eos_id is None or 0 <= eos_id <= _INT32_MAX)
+                list_id_type = pa.list_(pa.int32() if use_int32 else pa.int64())
+                shared_tok, canonical_json = _resolve_clean_tokenizer(
+                    tokenizer.backend_tokenizer, split_special_tokens
                 )
-                env_parallel = os.environ.get("TOKENIZERS_PARALLELISM")
-                rayon_enabled = env_parallel is None or env_parallel.strip().lower() not in _FALSY_PARALLELISM_ENV
-                num_workers = (
-                    1 if rayon_enabled else max(1, min(num_proc, max(1, original_len // _MIN_ROWS_PER_WORKER)))
+                gt_tok = _try_resolve_verified_gigatoken(
+                    tokenizer,
+                    shared_tok,
+                    raw_col,
+                    indices,
+                    original_len=original_len,
+                    split_special_tokens=split_special_tokens,
                 )
-                num_tasks = 1 if num_workers == 1 else min(original_len, num_workers * _TASKS_PER_WORKER)
-                slice_kwargs = {
-                    "shared_tok": shared_tok,
-                    "eos_id": eos_id,
-                    "add_eos": add_eos,
-                    "truncate": False,
-                    "cap": max(0, config.max_length - 1 if add_eos else config.max_length),
-                    "list_id_type": list_id_type,
-                    "include_attention_mask": False,
-                }
-                if use_fork:
-                    tok_table = _tokenize_forked(raw_col, indices, num_proc, **slice_kwargs)
-                else:
-                    ranges = _partition_by_byte_length(raw_col, indices, num_tasks)
-                    if num_workers == 1 or len(ranges) == 1:
-                        tables = [
-                            _tokenize_slice(raw_col, indices, start, end, **slice_kwargs) for start, end in ranges
-                        ]
+                if gt_tok is not None:
+                    valid_chunks = _extract_valid_string_chunks(raw_col, indices)
+                    if canonical_json is None and num_proc > 1:
+                        with ThreadPoolExecutor(max_workers=1) as hash_pool:
+                            hash_future = hash_pool.submit(_compute_backend_hash, shared_tok, None)
+                            offs_all, vals_all = _encode_gigatoken_flat(
+                                gt_tok, valid_chunks, num_proc=num_proc, add_eos=add_eos
+                            )
+                            backend_hash = hash_future.result()
                     else:
-                        with ThreadPoolExecutor(max_workers=min(num_workers, len(ranges))) as pool:
-                            futures = [
-                                pool.submit(_tokenize_slice, raw_col, indices, start, end, **slice_kwargs)
-                                for start, end in ranges
-                            ]
-                            tables = [future.result() for future in futures]
-                    tok_table = pa.concat_tables(tables)
-                kept_len = tok_table.num_rows
-                if original_len > 0 and kept_len == 0:
-                    raise ValueError(
-                        f"Every example in the '{split_name}' split was dropped during tokenization "
-                        f"({original_len} → 0). The usual cause is a wrong field name (check conversation_field / text_field) "
-                        f"or an assistant_message_template that does not match the rendered assistant turn, "
-                        f"not max_length={config.max_length}. Inspect one raw example against the config."
+                        offs_all, vals_all = _encode_gigatoken_flat(
+                            gt_tok, valid_chunks, num_proc=num_proc, add_eos=add_eos
+                        )
+                        backend_hash = _compute_backend_hash(shared_tok, canonical_json)
+                    kept_len = len(offs_all) - 1
+                    if original_len > 0 and kept_len == 0:
+                        raise ValueError(
+                            f"Every example in the '{split_name}' split was dropped during tokenization "
+                            f"({original_len} → 0). The usual cause is a wrong field name (check conversation_field / text_field) "
+                            f"or an assistant_message_template that does not match the rendered assistant turn, "
+                            f"not max_length={config.max_length}. Inspect one raw example against the config."
+                        )
+                    report_rejected_rows(
+                        original_len,
+                        kept_len,
+                        f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
                     )
-                report_rejected_rows(
-                    original_len,
-                    kept_len,
-                    f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
-                )
-                tok_ds = Dataset(InMemoryTable(tok_table)).with_format("arrow")
-                starts = range(0, kept_len, _PACK_BATCH_ROWS)
-                packed_parts = _try_fast_pack_bfd_in_memory(tok_ds, starts, config.max_length, num_proc)
-                if packed_parts is None:
-                    packer = _coordinated_map._TRL_PACKERS["bfd"]
-                    packed_parts = [packer(tok_ds[s : s + _PACK_BATCH_ROWS], config.max_length) for s in starts]
-                non_empty = [chunk for chunk in packed_parts if chunk.num_rows > 0]
-                packed_table = pa.concat_tables(non_empty) if non_empty else packed_parts[0]
+                    packed_table = _pack_bfd_from_flat(
+                        offs_all,
+                        vals_all,
+                        seq_length=config.max_length,
+                        eos_id=eos_id,
+                        add_eos=add_eos,
+                        use_int32=use_int32,
+                        num_proc=num_proc,
+                        bfd_planner_pool=bfd_pool,
+                    )
+                else:
+                    backend_hash = _compute_backend_hash(shared_tok, canonical_json)
+                    use_fork = (
+                        sys.platform.startswith("linux")
+                        and hasattr(os, "fork")
+                        and num_proc > 1
+                        and original_len >= _MIN_ROWS_PER_WORKER * 2
+                    )
+                    env_parallel = os.environ.get("TOKENIZERS_PARALLELISM")
+                    rayon_enabled = env_parallel is None or env_parallel.strip().lower() not in _FALSY_PARALLELISM_ENV
+                    num_workers = (
+                        1 if rayon_enabled else max(1, min(num_proc, max(1, original_len // _MIN_ROWS_PER_WORKER)))
+                    )
+                    num_tasks = 1 if num_workers == 1 else min(original_len, num_workers * _TASKS_PER_WORKER)
+                    slice_kwargs = {
+                        "shared_tok": shared_tok,
+                        "eos_id": eos_id,
+                        "add_eos": add_eos,
+                        "truncate": False,
+                        "cap": max(0, config.max_length - 1 if add_eos else config.max_length),
+                        "list_id_type": list_id_type,
+                        "include_attention_mask": False,
+                    }
+                    if use_fork:
+                        tok_table = _tokenize_forked(raw_col, indices, num_proc, **slice_kwargs)
+                    else:
+                        ranges = _partition_by_byte_length(raw_col, indices, num_tasks)
+                        if num_workers == 1 or len(ranges) == 1:
+                            tables = [
+                                _tokenize_slice(raw_col, indices, start, end, **slice_kwargs) for start, end in ranges
+                            ]
+                        else:
+                            with ThreadPoolExecutor(max_workers=min(num_workers, len(ranges))) as pool:
+                                futures = [
+                                    pool.submit(_tokenize_slice, raw_col, indices, start, end, **slice_kwargs)
+                                    for start, end in ranges
+                                ]
+                                tables = [future.result() for future in futures]
+                        tok_table = pa.concat_tables(tables)
+                    kept_len = tok_table.num_rows
+                    if original_len > 0 and kept_len == 0:
+                        raise ValueError(
+                            f"Every example in the '{split_name}' split was dropped during tokenization "
+                            f"({original_len} → 0). The usual cause is a wrong field name (check conversation_field / text_field) "
+                            f"or an assistant_message_template that does not match the rendered assistant turn, "
+                            f"not max_length={config.max_length}. Inspect one raw example against the config."
+                        )
+                    report_rejected_rows(
+                        original_len,
+                        kept_len,
+                        f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
+                    )
+                    tok_ds = Dataset(InMemoryTable(tok_table)).with_format("arrow")
+                    starts = range(0, kept_len, _PACK_BATCH_ROWS)
+                    packed_parts = _try_fast_pack_bfd_in_memory(tok_ds, starts, config.max_length, num_proc)
+                    if packed_parts is None:
+                        packer = _coordinated_map._TRL_PACKERS["bfd"]
+                        packed_parts = [packer(tok_ds[s : s + _PACK_BATCH_ROWS], config.max_length) for s in starts]
+                    non_empty = [chunk for chunk in packed_parts if chunk.num_rows > 0]
+                    packed_table = pa.concat_tables(non_empty) if non_empty else packed_parts[0]
 
         fp_payload = (
             f"{rank_stable_dataset_id(dataset)}|{original_len}|{kept_len}|{config.text_field}"
