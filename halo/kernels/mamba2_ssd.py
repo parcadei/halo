@@ -1,8 +1,10 @@
-"""Deterministic hybrid cuBLAS-WGMMA + Triton Mamba-2 SSD kernels with native per-document isolation via ``seq_idx``.
-Forward runs segmented chunk cumsum, group-packed ``CB`` and chunk-state ``bmm_fp32`` contractions, FP32 state passing
-into compact BF16 ``prev_states``, cuBLAS ``y_off`` projection, and zero-spill causal chunk scan; backward computes
-exact zero-atomic adjoints via a single lower-triangular ``dCB`` + cancellation-free ``ddA_cs`` kernel and grouped
-``bmm_fp32`` contractions."""
+"""Deterministic hybrid cuBLAS-WGMMA + Triton Mamba-2 SSD v4 kernels with native per-document isolation via
+``seq_idx`` and 2-stage associative Intra-Card-CP state passing. Forward runs segmented chunk cumsum, group-packed
+BF16 ``CB`` and L2-resident BF16 chunk-state WGMMA contractions, parallel Intra-Card-CP FP32 state passing into compact
+BF16 ``prev_states``, cuBLAS ``y_off`` projection, and zero-spill causal chunk scan; backward computes exact
+zero-atomic adjoints via parallel reverse Intra-Card-CP state passing, transposed-read ``dx``/``ddt`` with fused
+``x_w`` emission, a single lower-triangular ``dCB`` + cancellation-free ``ddA_cs`` kernel, and grouped ``bmm_fp32``
+contractions."""
 
 from __future__ import annotations
 
@@ -47,6 +49,15 @@ def mamba2_ssd_triton_available() -> bool:
 
 def _next_pow2(n: int) -> int:
     return 1 << (max(1, n) - 1).bit_length()
+
+
+def _cp_partitions(nchunks: int) -> int:
+    """Associative Intra-Card-CP partition count cutting serial state-passing depth by 4x at 4k and 8x at 16k+."""
+    if nchunks >= 64:
+        return 8
+    if nchunks >= 16:
+        return 4
+    return 1
 
 
 def _scan_tile_config(device: torch.device, chunk_size: int, p_pad: int) -> tuple[int, int, int]:
@@ -482,6 +493,126 @@ if triton is not None and tl is not None:
                 scale = _safe_exp(a_last, ct)
                 h_state = scale * h_state + s_c
 
+    @triton.jit(do_not_specialize=["T", "nchunks", "part_len"])
+    def _ssd_state_passing_cp_summary_fwd_kernel(
+        chunk_states_ptr,
+        dA_cs_ptr,
+        carry_through_ptr,
+        prev_states_ptr,
+        S_part_ptr,
+        gamma_part_ptr,
+        ct_part_ptr,
+        T,
+        nchunks,
+        part_len,
+        H: tl.constexpr,
+        L: tl.constexpr,
+        PN: tl.constexpr,
+        BLOCK_PN: tl.constexpr,
+        P_CP: tl.constexpr,
+        HAS_SEQ_IDX: tl.constexpr,
+    ):
+        pid_bh = tl.program_id(0).to(tl.int64)
+        pid_pn = tl.program_id(1).to(tl.int64)
+        p = tl.program_id(2).to(tl.int64)
+        b = pid_bh // H
+        h = pid_bh % H
+        pn_offs = pid_pn * BLOCK_PN + tl.arange(0, BLOCK_PN)
+        in_pn = pn_offs < PN
+
+        nchunks_i64 = tl.full((), 0, dtype=tl.int64) + nchunks
+        T_i64 = tl.full((), 0, dtype=tl.int64) + T
+        part_len_i64 = tl.full((), 0, dtype=tl.int64) + part_len
+        c_start = p * part_len_i64
+        c_end = tl.minimum(c_start + part_len_i64, nchunks_i64)
+
+        h_loc = tl.zeros((BLOCK_PN,), dtype=tl.float32)
+        log_g = tl.full((), 0.0, dtype=tl.float32)
+        ct_all = tl.full((), 1, dtype=tl.int32)
+        zero_i32 = tl.full((), 0, dtype=tl.int32)
+        one_i32 = tl.full((), 1, dtype=tl.int32)
+
+        for step in range(0, part_len):
+            c_i64 = c_start + (tl.full((), 0, dtype=tl.int64) + step)
+            if c_i64 < c_end:
+                bc = b * nchunks_i64 + c_i64
+                state_off = (bc * H + h) * PN + pn_offs.to(tl.int64)
+                if p == 0:
+                    tl.store(prev_states_ptr + state_off, h_loc.to(prev_states_ptr.dtype.element_ty), mask=in_pn)
+                s_c = tl.load(chunk_states_ptr + state_off, mask=in_pn, other=0.0).to(tl.float32)
+                k_last = tl.minimum(tl.full((), L - 1, dtype=tl.int64), T_i64 - 1 - c_i64 * L)
+                a_last = tl.load(dA_cs_ptr + (bc * H + h) * L + k_last)
+                ct = tl.load(carry_through_ptr + bc) != 0 if HAS_SEQ_IDX else c_i64 > 0
+                scale = _safe_exp(a_last, ct)
+                h_loc = scale * h_loc + s_c
+                ct_all = tl.where((ct_all != 0) & ct, one_i32, zero_i32)
+                log_g = tl.where(ct_all != 0, log_g + a_last, 0.0)
+
+        sum_off = ((b * P_CP + p) * H + h) * PN + pn_offs.to(tl.int64)
+        tl.store(S_part_ptr + sum_off, h_loc, mask=in_pn)
+        if pid_pn == 0:
+            meta_off = (b * P_CP + p) * H + h
+            tl.store(gamma_part_ptr + meta_off, log_g)
+            tl.store(ct_part_ptr + meta_off, ct_all)
+
+    @triton.jit(do_not_specialize=["T", "nchunks", "part_len"])
+    def _ssd_state_passing_cp_finalize_fwd_kernel(
+        chunk_states_ptr,
+        dA_cs_ptr,
+        carry_through_ptr,
+        S_part_ptr,
+        gamma_part_ptr,
+        ct_part_ptr,
+        prev_states_ptr,
+        T,
+        nchunks,
+        part_len,
+        H: tl.constexpr,
+        L: tl.constexpr,
+        PN: tl.constexpr,
+        BLOCK_PN: tl.constexpr,
+        P_CP: tl.constexpr,
+        HAS_SEQ_IDX: tl.constexpr,
+    ):
+        pid_bh = tl.program_id(0).to(tl.int64)
+        pid_pn = tl.program_id(1).to(tl.int64)
+        p = tl.program_id(2).to(tl.int64) + 1
+        b = pid_bh // H
+        h = pid_bh % H
+        pn_offs = pid_pn * BLOCK_PN + tl.arange(0, BLOCK_PN)
+        in_pn = pn_offs < PN
+
+        nchunks_i64 = tl.full((), 0, dtype=tl.int64) + nchunks
+        T_i64 = tl.full((), 0, dtype=tl.int64) + T
+        part_len_i64 = tl.full((), 0, dtype=tl.int64) + part_len
+        c_start = p * part_len_i64
+        c_end = tl.minimum(c_start + part_len_i64, nchunks_i64)
+
+        h_state = tl.zeros((BLOCK_PN,), dtype=tl.float32)
+        for q in range(0, P_CP - 1):
+            q_i64 = tl.full((), 0, dtype=tl.int64) + q
+            if q_i64 < p:
+                s_q = tl.load(
+                    S_part_ptr + ((b * P_CP + q_i64) * H + h) * PN + pn_offs.to(tl.int64), mask=in_pn, other=0.0
+                )
+                meta_q = (b * P_CP + q_i64) * H + h
+                g_q = tl.load(gamma_part_ptr + meta_q)
+                ct_q = tl.load(ct_part_ptr + meta_q) != 0
+                h_state = _safe_exp(g_q, ct_q) * h_state + s_q
+
+        for step in range(0, part_len):
+            c_i64 = c_start + (tl.full((), 0, dtype=tl.int64) + step)
+            if c_i64 < c_end:
+                bc = b * nchunks_i64 + c_i64
+                state_off = (bc * H + h) * PN + pn_offs.to(tl.int64)
+                tl.store(prev_states_ptr + state_off, h_state.to(prev_states_ptr.dtype.element_ty), mask=in_pn)
+                if c_i64 < c_end - 1:
+                    s_c = tl.load(chunk_states_ptr + state_off, mask=in_pn, other=0.0).to(tl.float32)
+                    k_last = tl.minimum(tl.full((), L - 1, dtype=tl.int64), T_i64 - 1 - c_i64 * L)
+                    a_last = tl.load(dA_cs_ptr + (bc * H + h) * L + k_last)
+                    ct = tl.load(carry_through_ptr + bc) != 0 if HAS_SEQ_IDX else c_i64 > 0
+                    h_state = _safe_exp(a_last, ct) * h_state + s_c
+
     @triton.jit(do_not_specialize=["T", "nchunks"])
     def _ssd_chunk_scan_fwd_kernel(
         x_ptr,
@@ -574,7 +705,7 @@ if triton is not None and tl is not None:
                 CB_ptr + cb_base + m_offs[:, None].to(tl.int64) * L + k_offs[None, :].to(tl.int64),
                 mask=valid_mk,
                 other=0.0,
-            )
+            ).to(tl.float32)
             a_k = tl.load(dA_cs_ptr + dA_base + k_offs, mask=valid_k, other=0.0)
             dt_k = tl.load(dt_eff_ptr + dA_base + k_offs, mask=valid_k, other=0.0)
             decay = _safe_exp(a_m[:, None] - a_k[None, :], valid_mk)
@@ -728,10 +859,143 @@ if triton is not None and tl is not None:
 
             dh_next = scale * dh_next + dp_c
 
+    @triton.jit(do_not_specialize=["T", "nchunks", "part_len"])
+    def _ssd_state_passing_cp_summary_bwd_kernel(
+        dP_ptr,
+        prev_states_ptr,
+        dA_cs_ptr,
+        carry_through_ptr,
+        dS_ptr,
+        ddA_cs_end_partial_ptr,
+        dS_part_ptr,
+        gamma_part_ptr,
+        ct_part_ptr,
+        T,
+        nchunks,
+        part_len,
+        H: tl.constexpr,
+        L: tl.constexpr,
+        PN: tl.constexpr,
+        BLOCK_PN: tl.constexpr,
+        NUM_PN_BLOCKS: tl.constexpr,
+        P_CP: tl.constexpr,
+        HAS_SEQ_IDX: tl.constexpr,
+    ):
+        pid_bh = tl.program_id(0).to(tl.int64)
+        pid_pn = tl.program_id(1).to(tl.int64)
+        p = tl.program_id(2).to(tl.int64) + 1
+        b = pid_bh // H
+        h = pid_bh % H
+        pn_offs = pid_pn * BLOCK_PN + tl.arange(0, BLOCK_PN)
+        in_pn = pn_offs < PN
+
+        nchunks_i64 = tl.full((), 0, dtype=tl.int64) + nchunks
+        T_i64 = tl.full((), 0, dtype=tl.int64) + T
+        part_len_i64 = tl.full((), 0, dtype=tl.int64) + part_len
+        c_start = p * part_len_i64
+        c_end = tl.minimum(c_start + part_len_i64, nchunks_i64)
+
+        dh_loc = tl.zeros((BLOCK_PN,), dtype=tl.float32)
+        log_g = tl.full((), 0.0, dtype=tl.float32)
+        ct_all = tl.full((), 1, dtype=tl.int32)
+        zero_i32 = tl.full((), 0, dtype=tl.int32)
+        one_i32 = tl.full((), 1, dtype=tl.int32)
+
+        for step in range(0, part_len):
+            c_i64 = c_end - 1 - (tl.full((), 0, dtype=tl.int64) + step)
+            if c_i64 >= c_start:
+                bc = b * nchunks_i64 + c_i64
+                state_off = (bc * H + h) * PN + pn_offs.to(tl.int64)
+                k_last = tl.minimum(tl.full((), L - 1, dtype=tl.int64), T_i64 - 1 - c_i64 * L)
+                a_last = tl.load(dA_cs_ptr + (bc * H + h) * L + k_last)
+                ct = tl.load(carry_through_ptr + bc) != 0 if HAS_SEQ_IDX else c_i64 > 0
+                scale = _safe_exp(a_last, ct)
+                if p == P_CP - 1:
+                    tl.store(dS_ptr + state_off, dh_loc.to(dS_ptr.dtype.element_ty), mask=in_pn)
+                    h_c = tl.load(prev_states_ptr + state_off, mask=in_pn, other=0.0).to(tl.float32)
+                    ddA_part = tl.where(ct, scale * tl.sum(dh_loc * h_c, axis=0), 0.0)
+                    tl.store(ddA_cs_end_partial_ptr + (bc * H + h) * NUM_PN_BLOCKS + pid_pn, ddA_part)
+                dp_c = tl.load(dP_ptr + state_off, mask=in_pn, other=0.0).to(tl.float32)
+                dh_loc = scale * dh_loc + dp_c
+                ct_all = tl.where((ct_all != 0) & ct, one_i32, zero_i32)
+                log_g = tl.where(ct_all != 0, log_g + a_last, 0.0)
+
+        sum_off = ((b * P_CP + p) * H + h) * PN + pn_offs.to(tl.int64)
+        tl.store(dS_part_ptr + sum_off, dh_loc, mask=in_pn)
+        if pid_pn == 0:
+            meta_off = (b * P_CP + p) * H + h
+            tl.store(gamma_part_ptr + meta_off, log_g)
+            tl.store(ct_part_ptr + meta_off, ct_all)
+
+    @triton.jit(do_not_specialize=["T", "nchunks", "part_len"])
+    def _ssd_state_passing_cp_finalize_bwd_kernel(
+        dP_ptr,
+        prev_states_ptr,
+        dA_cs_ptr,
+        carry_through_ptr,
+        dS_part_ptr,
+        gamma_part_ptr,
+        ct_part_ptr,
+        dS_ptr,
+        ddA_cs_end_partial_ptr,
+        T,
+        nchunks,
+        part_len,
+        H: tl.constexpr,
+        L: tl.constexpr,
+        PN: tl.constexpr,
+        BLOCK_PN: tl.constexpr,
+        NUM_PN_BLOCKS: tl.constexpr,
+        P_CP: tl.constexpr,
+        HAS_SEQ_IDX: tl.constexpr,
+    ):
+        pid_bh = tl.program_id(0).to(tl.int64)
+        pid_pn = tl.program_id(1).to(tl.int64)
+        p = tl.program_id(2).to(tl.int64)
+        b = pid_bh // H
+        h = pid_bh % H
+        pn_offs = pid_pn * BLOCK_PN + tl.arange(0, BLOCK_PN)
+        in_pn = pn_offs < PN
+
+        nchunks_i64 = tl.full((), 0, dtype=tl.int64) + nchunks
+        T_i64 = tl.full((), 0, dtype=tl.int64) + T
+        part_len_i64 = tl.full((), 0, dtype=tl.int64) + part_len
+        c_start = p * part_len_i64
+        c_end = tl.minimum(c_start + part_len_i64, nchunks_i64)
+
+        dh_next = tl.zeros((BLOCK_PN,), dtype=tl.float32)
+        for step_q in range(0, P_CP - 1):
+            q_i64 = (P_CP - 1) - (tl.full((), 0, dtype=tl.int64) + step_q)
+            if q_i64 > p:
+                ds_q = tl.load(
+                    dS_part_ptr + ((b * P_CP + q_i64) * H + h) * PN + pn_offs.to(tl.int64), mask=in_pn, other=0.0
+                )
+                meta_q = (b * P_CP + q_i64) * H + h
+                g_q = tl.load(gamma_part_ptr + meta_q)
+                ct_q = tl.load(ct_part_ptr + meta_q) != 0
+                dh_next = _safe_exp(g_q, ct_q) * dh_next + ds_q
+
+        for step in range(0, part_len):
+            c_i64 = c_end - 1 - (tl.full((), 0, dtype=tl.int64) + step)
+            if c_i64 >= c_start:
+                bc = b * nchunks_i64 + c_i64
+                state_off = (bc * H + h) * PN + pn_offs.to(tl.int64)
+                tl.store(dS_ptr + state_off, dh_next.to(dS_ptr.dtype.element_ty), mask=in_pn)
+                k_last = tl.minimum(tl.full((), L - 1, dtype=tl.int64), T_i64 - 1 - c_i64 * L)
+                a_last = tl.load(dA_cs_ptr + (bc * H + h) * L + k_last)
+                ct = tl.load(carry_through_ptr + bc) != 0 if HAS_SEQ_IDX else c_i64 > 0
+                scale = _safe_exp(a_last, ct)
+                h_c = tl.load(prev_states_ptr + state_off, mask=in_pn, other=0.0).to(tl.float32)
+                ddA_part = tl.where(ct, scale * tl.sum(dh_next * h_c, axis=0), 0.0)
+                tl.store(ddA_cs_end_partial_ptr + (bc * H + h) * NUM_PN_BLOCKS + pid_pn, ddA_part)
+                if c_i64 > c_start:
+                    dp_c = tl.load(dP_ptr + state_off, mask=in_pn, other=0.0).to(tl.float32)
+                    dh_next = scale * dh_next + dp_c
+
     @triton.jit(do_not_specialize=["T", "nchunks"])
     def _ssd_bwd_dx_ddt_kernel(
         x_ptr,
-        CB_T_ptr,
+        CB_ptr,
         du_state_raw_ptr,
         D_ptr,
         dout_ptr,
@@ -739,6 +1003,7 @@ if triton is not None and tl is not None:
         dA_cs_ptr,
         seg_id_ptr,
         dx_ptr,
+        x_w_ptr,
         ddt_scan_ptr,
         ddA_cs_state_neg_ptr,
         state_dot_partial_ptr,
@@ -765,6 +1030,7 @@ if triton is not None and tl is not None:
         NUM_M_TILES: tl.constexpr,
         HAS_D: tl.constexpr,
         HAS_SEQ_IDX: tl.constexpr,
+        WRITE_XW: tl.constexpr,
     ):
         pid_bc = tl.program_id(0).to(tl.int64)
         h = tl.program_id(1).to(tl.int64)
@@ -816,6 +1082,15 @@ if triton is not None and tl is not None:
             other=0.0,
         ).to(tl.float32)
         dt_s = tl.load(dt_eff_ptr + dA_base + s_offs, mask=valid_s, other=0.0)
+        if WRITE_XW:
+            xw_s = tl.where(valid_state[:, None], x_s0 * (state_decay * dt_s)[:, None], 0.0).to(
+                x_w_ptr.dtype.element_ty
+            )
+            tl.store(
+                x_w_ptr + ((bcg * L + s_offs[:, None].to(tl.int64)) * H_PER_G + q) * P + p_offs[None, :].to(tl.int64),
+                xw_s,
+                mask=(s_offs[:, None] < L) & in_p[None, :],
+            )
         is_before_last = valid_state & (s_offs.to(tl.int64) < k_last)
         ddA_st_neg = tl.where(is_before_last, tl.sum(du_acc * x_s0, axis=1) * dt_s, 0.0)
         tl.store(ddA_cs_state_neg_ptr + dA_base + s_offs.to(tl.int64), ddA_st_neg, mask=s_offs < L)
@@ -838,10 +1113,10 @@ if triton is not None and tl is not None:
                 valid_sk = valid_s[:, None] & valid_k[None, :] & causal_T
 
             bc_sk = tl.load(
-                CB_T_ptr + cb_base + s_offs[:, None].to(tl.int64) * L + k_offs[None, :].to(tl.int64),
+                CB_ptr + cb_base + k_offs[None, :].to(tl.int64) * L + s_offs[:, None].to(tl.int64),
                 mask=valid_sk,
                 other=0.0,
-            )
+            ).to(tl.float32)
             a_k = tl.load(dA_cs_ptr + dA_base + k_offs, mask=valid_k, other=0.0)
             decay = _safe_exp(a_k[None, :] - a_s[:, None], valid_sk)
             w_sk = tl.where(valid_sk, bc_sk * decay, 0.0).to(tl.bfloat16)
@@ -969,7 +1244,7 @@ if triton is not None and tl is not None:
                 CB_ptr + cb_base + m_offs[:, None].to(tl.int64) * L + k_offs[None, :].to(tl.int64),
                 mask=valid_mk_strict,
                 other=0.0,
-            )
+            ).to(tl.float32)
 
             x_b_base = b * stride_xb
             do_b_base = b * stride_dob
@@ -1263,8 +1538,8 @@ def _mamba2_ssd_fwd_impl(
         dt_eff = torch.empty((batch, nchunks, heads, chunk_size), device=device, dtype=torch.float32)
         dA_cs = torch.empty((batch, nchunks, heads, chunk_size), device=device, dtype=torch.float32)
 
-        # Stage F1: segmented dt + dA cumsum.
-        block_h = min(32, _next_pow2(heads))
+        # Stage F1: segmented dt + dA cumsum (block_h <= 16 doubles CTA wave occupancy on 132-SM GPUs).
+        block_h = max(2, min(16, _next_pow2(heads)))
         _ssd_dt_cumsum_fwd_kernel[(batch * nchunks, triton.cdiv(heads, block_h), 1)](
             dt,
             A_f32,
@@ -1294,7 +1569,7 @@ def _mamba2_ssd_fwd_impl(
             num_warps=2,
         )
 
-        # Stage F2: pack group B/C, compute shared fp32 CB and fp32 chunk_states via cuBLAS WGMMA.
+        # Stage F2: pack group B/C, compute L2-resident BF16 CB and chunk_states via Hopper cuBLAS WGMMA (fp32 accum).
         B_pack = torch.empty((bcg, chunk_size, dstate), device=device, dtype=x.dtype)
         C_pack = torch.empty((bcg, chunk_size, dstate), device=device, dtype=x.dtype)
         _ssd_pack_bc_kernel[(bcg, num_l_tiles, 1)](
@@ -1317,7 +1592,7 @@ def _mamba2_ssd_fwd_impl(
             BLOCK_L=block_l,
             num_warps=4,
         )
-        CB = bmm_fp32(C_pack, B_pack.transpose(1, 2))
+        CB = torch.bmm(C_pack, B_pack.transpose(1, 2))
 
         x_w = torch.empty((bcg, chunk_size, heads_per_group * head_dim), device=device, dtype=x.dtype)
         _ssd_prep_xw_kernel[(batch * nchunks, heads, num_l_tiles)](
@@ -1341,27 +1616,73 @@ def _mamba2_ssd_fwd_impl(
             HAS_SEQ_IDX=has_seq_idx,
             num_warps=4,
         )
-        chunk_states = bmm_fp32(x_w.transpose(1, 2), B_pack)
+        chunk_states = torch.bmm(x_w.transpose(1, 2), B_pack)
         del x_w
 
-        # Stage F3: FP32 state-passing scan -> compact BF16 prev_states (L2-resident, zero cast for cuBLAS).
+        # Stage F3: FP32 state-passing scan (2-stage associative Intra-Card-CP when nchunks >= 16) -> BF16 prev_states.
         prev_states = torch.empty((batch, nchunks, heads, head_dim, dstate), device=device, dtype=x.dtype)
         pn = head_dim * dstate
         num_pn_blocks = triton.cdiv(pn, _STATE_PASS_BLOCK_PN)
-        _ssd_state_passing_fwd_kernel[(batch * heads, num_pn_blocks, 1)](
-            chunk_states,
-            dA_cs,
-            carry_through,
-            prev_states,
-            length,
-            nchunks,
-            H=heads,
-            L=chunk_size,
-            PN=pn,
-            BLOCK_PN=_STATE_PASS_BLOCK_PN,
-            HAS_SEQ_IDX=has_seq_idx,
-            num_warps=4,
-        )
+        p_cp = _cp_partitions(nchunks)
+        if p_cp == 1:
+            _ssd_state_passing_fwd_kernel[(batch * heads, num_pn_blocks, 1)](
+                chunk_states,
+                dA_cs,
+                carry_through,
+                prev_states,
+                length,
+                nchunks,
+                H=heads,
+                L=chunk_size,
+                PN=pn,
+                BLOCK_PN=_STATE_PASS_BLOCK_PN,
+                HAS_SEQ_IDX=has_seq_idx,
+                num_warps=4,
+            )
+        else:
+            part_len = triton.cdiv(nchunks, p_cp)
+            S_part = torch.empty((batch, p_cp, heads, pn), device=device, dtype=torch.float32)
+            gamma_part = torch.empty((batch, p_cp, heads), device=device, dtype=torch.float32)
+            ct_part = torch.empty((batch, p_cp, heads), device=device, dtype=torch.int32)
+            _ssd_state_passing_cp_summary_fwd_kernel[(batch * heads, num_pn_blocks, p_cp - 1)](
+                chunk_states,
+                dA_cs,
+                carry_through,
+                prev_states,
+                S_part,
+                gamma_part,
+                ct_part,
+                length,
+                nchunks,
+                part_len,
+                H=heads,
+                L=chunk_size,
+                PN=pn,
+                BLOCK_PN=_STATE_PASS_BLOCK_PN,
+                P_CP=p_cp,
+                HAS_SEQ_IDX=has_seq_idx,
+                num_warps=4,
+            )
+            _ssd_state_passing_cp_finalize_fwd_kernel[(batch * heads, num_pn_blocks, p_cp - 1)](
+                chunk_states,
+                dA_cs,
+                carry_through,
+                S_part,
+                gamma_part,
+                ct_part,
+                prev_states,
+                length,
+                nchunks,
+                part_len,
+                H=heads,
+                L=chunk_size,
+                PN=pn,
+                BLOCK_PN=_STATE_PASS_BLOCK_PN,
+                P_CP=p_cp,
+                HAS_SEQ_IDX=has_seq_idx,
+                num_warps=4,
+            )
+            del S_part, gamma_part, ct_part
         del chunk_states
 
         # Stage F4: cuBLAS WGMMA y_off_raw + zero-spill causal chunk scan over shared CB.
@@ -1524,39 +1845,93 @@ def _mamba2_ssd_bwd_impl(
             num_warps=4,
         )
         del y_off_raw
-        dP = bmm_fp32(dout_w.transpose(1, 2), C_pack)
+        dP = torch.bmm(dout_w.transpose(1, 2), C_pack)
 
-        # Stage B2: reverse FP32 state passing -> compact BF16 dS + zero-atomic ddA_cs_end partials.
+        # Stage B2: reverse FP32 state passing (2-stage Intra-Card-CP when nchunks >= 16) -> BF16 dS + ddA_end partials.
         pn = head_dim * dstate
         num_pn_blocks = triton.cdiv(pn, _STATE_PASS_BLOCK_PN)
         dS = torch.empty((batch, nchunks, heads, head_dim, dstate), device=device, dtype=x.dtype)
         ddA_cs_end_partial = torch.empty((batch, nchunks, heads, num_pn_blocks), device=device, dtype=torch.float32)
-        _ssd_state_passing_bwd_kernel[(batch * heads, num_pn_blocks, 1)](
-            dP,
-            prev_states,
-            dA_cs,
-            carry_through_t,
-            dS,
-            ddA_cs_end_partial,
-            length,
-            nchunks,
-            H=heads,
-            L=chunk_size,
-            PN=pn,
-            BLOCK_PN=_STATE_PASS_BLOCK_PN,
-            NUM_PN_BLOCKS=num_pn_blocks,
-            HAS_SEQ_IDX=has_seq_idx,
-            num_warps=4,
-        )
+        p_cp = _cp_partitions(nchunks)
+        if p_cp == 1:
+            _ssd_state_passing_bwd_kernel[(batch * heads, num_pn_blocks, 1)](
+                dP,
+                prev_states,
+                dA_cs,
+                carry_through_t,
+                dS,
+                ddA_cs_end_partial,
+                length,
+                nchunks,
+                H=heads,
+                L=chunk_size,
+                PN=pn,
+                BLOCK_PN=_STATE_PASS_BLOCK_PN,
+                NUM_PN_BLOCKS=num_pn_blocks,
+                HAS_SEQ_IDX=has_seq_idx,
+                num_warps=4,
+            )
+        else:
+            part_len = triton.cdiv(nchunks, p_cp)
+            dS_part = torch.empty((batch, p_cp, heads, pn), device=device, dtype=torch.float32)
+            gamma_part = torch.empty((batch, p_cp, heads), device=device, dtype=torch.float32)
+            ct_part = torch.empty((batch, p_cp, heads), device=device, dtype=torch.int32)
+            _ssd_state_passing_cp_summary_bwd_kernel[(batch * heads, num_pn_blocks, p_cp - 1)](
+                dP,
+                prev_states,
+                dA_cs,
+                carry_through_t,
+                dS,
+                ddA_cs_end_partial,
+                dS_part,
+                gamma_part,
+                ct_part,
+                length,
+                nchunks,
+                part_len,
+                H=heads,
+                L=chunk_size,
+                PN=pn,
+                BLOCK_PN=_STATE_PASS_BLOCK_PN,
+                NUM_PN_BLOCKS=num_pn_blocks,
+                P_CP=p_cp,
+                HAS_SEQ_IDX=has_seq_idx,
+                num_warps=4,
+            )
+            _ssd_state_passing_cp_finalize_bwd_kernel[(batch * heads, num_pn_blocks, p_cp - 1)](
+                dP,
+                prev_states,
+                dA_cs,
+                carry_through_t,
+                dS_part,
+                gamma_part,
+                ct_part,
+                dS,
+                ddA_cs_end_partial,
+                length,
+                nchunks,
+                part_len,
+                H=heads,
+                L=chunk_size,
+                PN=pn,
+                BLOCK_PN=_STATE_PASS_BLOCK_PN,
+                NUM_PN_BLOCKS=num_pn_blocks,
+                P_CP=p_cp,
+                HAS_SEQ_IDX=has_seq_idx,
+                num_warps=4,
+            )
+            del dS_part, gamma_part, ct_part
         del dP
 
-        # Stage B3: du_state_raw via cuBLAS WGMMA + dx, ddt_scan, ddA_cs_state_neg, state_dot_partial, dD_partial.
+        # Stage B3: du_state_raw via cuBLAS WGMMA + transposed-read CB dx/ddt + fused x_w emission for Stage B4b.
         dS_g = dS.view(bcg, heads_per_group * head_dim, dstate)
         du_state_raw = torch.bmm(B_pack, dS_g.transpose(1, 2))
-        CB_T = CB.transpose(1, 2).contiguous()
 
         num_m_tiles_scan = triton.cdiv(chunk_size, block_m_scan)
         dx = dx_out if dx_out is not None else torch.empty(x.shape, device=device, dtype=x.dtype)
+        x_w = (
+            torch.empty((bcg, chunk_size, heads_per_group * head_dim), device=device, dtype=x.dtype) if need_dB else dx
+        )
         ddt_scan = torch.empty((batch, nchunks, heads, chunk_size), device=device, dtype=torch.float32)
         ddA_cs_state_neg = torch.empty((batch, nchunks, heads, chunk_size), device=device, dtype=torch.float32)
         state_dot_partial = torch.empty((batch, nchunks, heads, num_m_tiles_scan), device=device, dtype=torch.float32)
@@ -1566,7 +1941,7 @@ def _mamba2_ssd_bwd_impl(
         )
         _ssd_bwd_dx_ddt_kernel[(batch * nchunks, heads, num_m_tiles_scan)](
             x,
-            CB_T,
+            CB,
             du_state_raw,
             D_c if has_D else A,
             dout,
@@ -1574,6 +1949,7 @@ def _mamba2_ssd_bwd_impl(
             dA_cs,
             seg_id_t,
             dx,
+            x_w,
             ddt_scan,
             ddA_cs_state_neg,
             state_dot_partial,
@@ -1600,10 +1976,11 @@ def _mamba2_ssd_bwd_impl(
             NUM_M_TILES=num_m_tiles_scan,
             HAS_D=has_D,
             HAS_SEQ_IDX=has_seq_idx,
+            WRITE_XW=need_dB,
             num_warps=4,
             num_stages=stages_scan,
         )
-        del du_state_raw, CB_T
+        del du_state_raw
         dD = dD_partial.sum(dim=(0, 1, 3)).to(d_dtype) if has_D and need_dD else None
 
         # Stage B4a: single lower-triangular dM = dout @ x^T -> group-summed dCB_g + cancellation-free ddA partials.
@@ -1658,32 +2035,9 @@ def _mamba2_ssd_bwd_impl(
 
         dB_acc: torch.Tensor | None = None
         if need_dB:
-            x_w = torch.empty((bcg, chunk_size, heads_per_group * head_dim), device=device, dtype=x.dtype)
-            _ssd_prep_xw_kernel[(batch * nchunks, heads, num_l_tiles)](
-                x,
-                dt_eff,
-                dA_cs,
-                seg_id_t,
-                x_w,
-                length,
-                nchunks,
-                x.stride(0),
-                x.stride(1),
-                x.stride(2),
-                H=heads,
-                G=groups,
-                H_PER_G=heads_per_group,
-                L=chunk_size,
-                P=head_dim,
-                P_PAD=p_pad,
-                BLOCK_L=block_l,
-                HAS_SEQ_IDX=has_seq_idx,
-                num_warps=4,
-            )
             dB_acc = bmm_fp32(dCB_g.transpose(1, 2), C_pack)
             bmm_fp32(x_w, dS_g, out=dB_acc)
-            del x_w
-        del dCB_g, dS
+        del x_w, dCB_g, dS
 
         dB: torch.Tensor | None = None
         dC: torch.Tensor | None = None
@@ -1740,7 +2094,7 @@ def _mamba2_ssd_bwd_impl(
             ddt_bias_partial = (
                 torch.empty((batch, nchunks, heads), device=device, dtype=torch.float32) if has_dt_bias else dA_partial
             )
-            block_h = max(2, min(32, _next_pow2(heads)))
+            block_h = max(2, min(16, _next_pow2(heads)))
             pn_blocks_pad = max(2, _next_pow2(num_pn_blocks))
             state_dot_pad = max(2, _next_pow2(num_m_tiles_scan))
             _ssd_bwd_ddA_dt_kernel[(batch * nchunks, triton.cdiv(heads, block_h), 1)](
@@ -2580,4 +2934,103 @@ def warm_mamba2_ssd_kernels(
             seq_idx=seq_idx,
         )
         torch.autograd.grad(out, grad_targets, torch.zeros_like(out))
+    # Pre-compile Intra-Card-CP state-passing binaries (P_CP=4 for 4k-8k and P_CP=8 for 16k+) so training never JITs.
+    pn = head_dim * dstate
+    num_pn_blocks = triton.cdiv(pn, _STATE_PASS_BLOCK_PN)
+    for p_cp in (4, 8):
+        nchunks_w = p_cp * 2
+        length_w = nchunks_w * chunk_size
+        part_len_w = 2
+        cs_w = torch.zeros((1, nchunks_w, heads, head_dim, dstate), device=device, dtype=torch.bfloat16)
+        prev_w = torch.empty_like(cs_w)
+        ds_w = torch.empty_like(cs_w)
+        dA_w = torch.zeros((1, nchunks_w, heads, chunk_size), device=device, dtype=torch.float32)
+        ct_w = torch.ones((1, nchunks_w), device=device, dtype=torch.int32)
+        part_s = torch.empty((1, p_cp, heads, pn), device=device, dtype=torch.float32)
+        part_g = torch.empty((1, p_cp, heads), device=device, dtype=torch.float32)
+        part_ct = torch.empty((1, p_cp, heads), device=device, dtype=torch.int32)
+        ddA_end_w = torch.empty((1, nchunks_w, heads, num_pn_blocks), device=device, dtype=torch.float32)
+        for has_seq in (False, True):
+            _ssd_state_passing_cp_summary_fwd_kernel[(heads, num_pn_blocks, p_cp - 1)](
+                cs_w,
+                dA_w,
+                ct_w,
+                prev_w,
+                part_s,
+                part_g,
+                part_ct,
+                length_w,
+                nchunks_w,
+                part_len_w,
+                H=heads,
+                L=chunk_size,
+                PN=pn,
+                BLOCK_PN=_STATE_PASS_BLOCK_PN,
+                P_CP=p_cp,
+                HAS_SEQ_IDX=has_seq,
+                num_warps=4,
+            )
+            _ssd_state_passing_cp_finalize_fwd_kernel[(heads, num_pn_blocks, p_cp - 1)](
+                cs_w,
+                dA_w,
+                ct_w,
+                part_s,
+                part_g,
+                part_ct,
+                prev_w,
+                length_w,
+                nchunks_w,
+                part_len_w,
+                H=heads,
+                L=chunk_size,
+                PN=pn,
+                BLOCK_PN=_STATE_PASS_BLOCK_PN,
+                P_CP=p_cp,
+                HAS_SEQ_IDX=has_seq,
+                num_warps=4,
+            )
+            _ssd_state_passing_cp_summary_bwd_kernel[(heads, num_pn_blocks, p_cp - 1)](
+                cs_w,
+                prev_w,
+                dA_w,
+                ct_w,
+                ds_w,
+                ddA_end_w,
+                part_s,
+                part_g,
+                part_ct,
+                length_w,
+                nchunks_w,
+                part_len_w,
+                H=heads,
+                L=chunk_size,
+                PN=pn,
+                BLOCK_PN=_STATE_PASS_BLOCK_PN,
+                NUM_PN_BLOCKS=num_pn_blocks,
+                P_CP=p_cp,
+                HAS_SEQ_IDX=has_seq,
+                num_warps=4,
+            )
+            _ssd_state_passing_cp_finalize_bwd_kernel[(heads, num_pn_blocks, p_cp - 1)](
+                cs_w,
+                prev_w,
+                dA_w,
+                ct_w,
+                part_s,
+                part_g,
+                part_ct,
+                ds_w,
+                ddA_end_w,
+                length_w,
+                nchunks_w,
+                part_len_w,
+                H=heads,
+                L=chunk_size,
+                PN=pn,
+                BLOCK_PN=_STATE_PASS_BLOCK_PN,
+                NUM_PN_BLOCKS=num_pn_blocks,
+                P_CP=p_cp,
+                HAS_SEQ_IDX=has_seq,
+                num_warps=4,
+            )
     torch.cuda.synchronize(device)

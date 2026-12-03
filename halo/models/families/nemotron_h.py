@@ -4,6 +4,7 @@ signature fails loud. The composite's head accessors, which change no forward, a
 
 import functools
 import logging
+import sys
 from types import ModuleType
 from typing import NamedTuple
 
@@ -17,6 +18,7 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 from transformers.activations import ReLUSquaredActivation
 
+from halo.env import env_flag
 from halo.kernels.compacted_ce import FUSED_CE_DTYPES, warm_compacted_ce_kernels
 from halo.kernels.fused_lora_linear import fused_lora_linear, fused_lora_linear_supported
 from halo.kernels.fused_relu2 import FusedReLUSquaredActivation, warm_fused_relu2_kernels
@@ -39,6 +41,14 @@ from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import config_model_types
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
+from halo.models.tape_sac import (
+    TIER_1,
+    TIER_F,
+    TapeSACController,
+    register_tape_sac_replay,
+    replay_rms_norm,
+    tape_sac_tier1_region,
+)
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
@@ -48,6 +58,8 @@ logger = logging.getLogger(__name__)
 # Documents share a scan while the padded batch they make costs at most this over their tokens. A short document's cost
 # is mostly the scan's own, so a row of them gains from sharing, and a skewed row pays the longest for every member.
 _MAX_PADDED_AREA = 1.25
+# Dedicated per-device side stream for deadlock-free shared-expert + DeepEP dual-stream overlap.
+_shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 
 
 class _RowLayout(NamedTuple):
@@ -489,10 +501,13 @@ def _native_nemotron_rms_norm_forward(self, hidden_states: torch.Tensor) -> torc
     eps = float(getattr(self, "variance_epsilon", getattr(self, "eps", 1e-6)))
     shape = (hidden_states.shape[-1],)
     if weight.dtype == hidden_states.dtype:
-        return F.rms_norm(hidden_states, shape, weight, eps)
-    if not weight.requires_grad and hidden_states.dtype in (torch.bfloat16, torch.float16):
-        return F.rms_norm(hidden_states, shape, weight.to(hidden_states.dtype), eps)
-    return F.rms_norm(hidden_states.float(), shape, weight.float(), eps).type_as(hidden_states)
+        out = F.rms_norm(hidden_states, shape, weight, eps)
+    elif not weight.requires_grad and hidden_states.dtype in (torch.bfloat16, torch.float16):
+        out = F.rms_norm(hidden_states, shape, weight.to(hidden_states.dtype), eps)
+    else:
+        out = F.rms_norm(hidden_states.float(), shape, weight.float(), eps).type_as(hidden_states)
+    register_tape_sac_replay(out, replay_rms_norm, (hidden_states, self, eps))
+    return out
 
 
 def _native_llama_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -501,11 +516,14 @@ def _native_llama_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.T
     eps = float(getattr(self, "variance_epsilon", getattr(self, "eps", 1e-6)))
     shape = (hidden_states.shape[-1],)
     if weight.dtype == hidden_states.dtype:
-        return F.rms_norm(hidden_states, shape, weight, eps)
-    if not weight.requires_grad and hidden_states.dtype in (torch.bfloat16, torch.float16):
-        return F.rms_norm(hidden_states, shape, weight.to(hidden_states.dtype), eps)
-    normed = F.rms_norm(hidden_states, shape, None, eps)
-    return (weight * normed).to(hidden_states.dtype)
+        out = F.rms_norm(hidden_states, shape, weight, eps)
+    elif not weight.requires_grad and hidden_states.dtype in (torch.bfloat16, torch.float16):
+        out = F.rms_norm(hidden_states, shape, weight.to(hidden_states.dtype), eps)
+    else:
+        normed = F.rms_norm(hidden_states, shape, None, eps)
+        out = (weight * normed).to(hidden_states.dtype)
+    register_tape_sac_replay(out, replay_rms_norm, (hidden_states, self, eps))
+    return out
 
 
 def _is_rebindable_llama_liger_norm(module: nn.Module) -> bool:
@@ -557,6 +575,156 @@ def _patch_rms_norm() -> None:
         return original_forward(self, hidden_states)
 
     patch_layer_forward(norm_cls, forward)
+
+
+def _stock_ep_shared_overlap_enabled() -> bool:
+    mod = sys.modules.get("halo.distributed.expert_parallel.moe_layer.layer")
+    return bool(getattr(mod, "_SHARED_OVERLAP_ENABLED", False)) if mod is not None else False
+
+
+def _get_shared_overlap_stream(device: torch.device) -> torch.cuda.Stream:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream = _shared_overlap_streams.get(idx)
+    if stream is None:
+        stream = torch.cuda.Stream(device=idx)
+        _shared_overlap_streams[idx] = stream
+    return stream
+
+
+def _can_overlap_ep_shared_expert(mixer: nn.Module, hidden_states: torch.Tensor) -> bool:
+    """Whether ``mixer`` is an EP MoE layer with a shared expert eligible for deadlock-free dual-stream overlap."""
+    if (
+        not env_flag("HALO_NEMOTRON_SHARED_OVERLAP", True)
+        or not isinstance(hidden_states, torch.Tensor)
+        or not hidden_states.is_cuda
+        or torch.compiler.is_compiling()
+        or _stock_ep_shared_overlap_enabled()
+        or _has_module_hooks(mixer)
+    ):
+        return False
+    shared_attr = getattr(mixer, "_shared_expert_attr", None)
+    if not isinstance(shared_attr, str) or getattr(mixer, shared_attr, None) is None:
+        return False
+    return (
+        callable(getattr(mixer, "_route_hidden_states", None))
+        and callable(getattr(mixer, "_dispatch_compute_combine", None))
+        and callable(getattr(mixer, "_shared_expert_output", None))
+        and hasattr(mixer, "dispatcher")
+    )
+
+
+def _run_ep_shared_overlapped_moe(moe: nn.Module, normed_hidden: torch.Tensor) -> torch.Tensor:
+    """Execute EP routed MoE + dense shared expert on two streams in deadlock-free order:
+    1. Launch routed path FIRST (lower autograd ``sequence_nr``) so 22-SM DeepEP combine enters the GPU queue ahead
+       of the dense shared-expert FFN, co-scheduling across 22 + 110 SMs even under ``CUDA_DEVICE_MAX_CONNECTIONS=1``.
+    2. Launch ``shared_experts`` SECOND on a side stream waiting on an input event recorded before dispatch (higher
+       ``sequence_nr``), guaranteeing strict deterministic backward ``AccumulateGrad`` hook order
+       (``shared_experts`` -> ``router``) on every rank with zero NCCL all-reduce races."""
+    current = torch.cuda.current_stream(normed_hidden.device)
+    side = _get_shared_overlap_stream(normed_hidden.device)
+    ev_in = torch.cuda.Event()
+    ev_in.record(current)
+
+    orig_shape = normed_hidden.shape
+    flat = normed_hidden.view(-1, orig_shape[-1])
+    topk_indices, topk_weights = moe._route_hidden_states(flat)
+    routed = moe._dispatch_compute_combine(flat, topk_indices.long(), topk_weights.float(), normed_hidden.dtype).view(
+        *orig_shape
+    )
+
+    side.wait_event(ev_in)
+    normed_hidden.record_stream(side)
+    with torch.cuda.stream(side):
+        shared = moe._shared_expert_output(normed_hidden)
+    current.wait_stream(side)
+    shared.record_stream(current)
+    return routed + shared
+
+
+def _patch_block_forward() -> None:
+    """Wrap ``NemotronHBlock.forward`` (preserving ``GradientCheckpointingLayer`` outermost) to enter TapeSAC Tier-1
+    replay regions when scheduled and run deadlock-free shared-expert + DeepEP dual-stream overlap on EP MoE blocks."""
+    block_cls = nemotron_modeling.NemotronHBlock
+    original_forward = block_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(
+        self,
+        hidden_states,
+        cache=None,
+        attention_mask=None,
+        position_ids=None,
+        use_cache=False,
+        **kwargs,
+    ):
+        def _body():
+            if self.block_type == "moe" and _can_overlap_ep_shared_expert(self.mixer, hidden_states):
+                residual = hidden_states
+                normed = self.norm(hidden_states.to(dtype=self.norm.weight.dtype))
+                return residual + _run_ep_shared_overlapped_moe(self.mixer, normed)
+            return original_forward(
+                self,
+                hidden_states,
+                cache=cache,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                use_cache=use_cache,
+                **kwargs,
+            )
+
+        if getattr(self, "_halo_tape_sac_tier", TIER_F) == TIER_1 and self.training and torch.is_grad_enabled():
+            with tape_sac_tier1_region():
+                return _body()
+        return _body()
+
+    patch_layer_forward(block_cls, forward)
+
+
+def _patch_model_tape_sac() -> None:
+    """Attach a lazy, world-synchronized :class:`TapeSACController` to ``NemotronHModel.forward`` so idle HBM
+    eliminates redundant checkpoint recompute while remaining strictly OOM-proof and restoring all flags in finally."""
+    model_cls = nemotron_modeling.NemotronHModel
+    original_forward = model_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(
+        self,
+        input_ids=None,
+        inputs_embeds=None,
+        position_ids=None,
+        cache=None,
+        use_cache=None,
+        attention_mask=None,
+        **kwargs,
+    ):
+        controller = getattr(self, "_halo_tape_sac_controller", None)
+        if controller is None:
+            controller = TapeSACController(self.layers, getattr(self, "config", None))
+            self._halo_tape_sac_controller = controller
+        token_tensor = inputs_embeds if inputs_embeds is not None else input_ids
+        effective_cache = cache if cache is not None else kwargs.get("past_key_values")
+        with controller.step_context(
+            token_tensor,
+            training=self.training,
+            use_cache=use_cache,
+            cache=effective_cache,
+        ) as tiers:
+            out = original_forward(
+                self,
+                input_ids=input_ids,
+                inputs_embeds=inputs_embeds,
+                position_ids=position_ids,
+                cache=cache,
+                use_cache=use_cache,
+                attention_mask=attention_mask,
+                **kwargs,
+            )
+            if tiers is not None:
+                last_h = out[0] if isinstance(out, tuple) else getattr(out, "last_hidden_state", None)
+                controller.track_in_flight(last_h)
+            return out
+
+    model_cls.forward = forward
 
 
 def _patch_gated_rms_norm() -> None:
@@ -812,6 +980,16 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(
         nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
     )
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHBlock.forward,
+        ("self", "hidden_states", "cache", "attention_mask", "position_ids", "use_cache", "kwargs"),
+        patch,
+    )
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHModel.forward,
+        ("self", "input_ids", "inputs_embeds", "position_ids", "cache", "use_cache", "attention_mask", "kwargs"),
+        patch,
+    )
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
@@ -823,12 +1001,14 @@ def apply_nemotron_h_patches() -> None:
     _patch_relu_squared_activations()
     _patch_rms_norm()
     _patch_gated_rms_norm()
+    _patch_block_forward()
+    _patch_model_tape_sac()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     register_kernel_warmup(warm_mamba2_ssd)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan (BF16 Triton SSD with per-group fp32 fallback), native F.rms_norm, "
-            "gated RMSNorm, fused ReLU^2, zero-cast BF16 LoRA projections, time-step limit, Radio's lambda1, and "
-            "PEFT's Mamba target check to admit out_proj"
+            "Patched Nemotron-H's Mamba scan (BF16 Triton SSD v4 with Intra-Card-CP and per-group fp32 fallback), "
+            "native F.rms_norm, gated RMSNorm, fused ReLU^2, zero-cast BF16 LoRA projections, TapeSAC, deadlock-free "
+            "shared-expert overlap, time-step limit, Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
         )

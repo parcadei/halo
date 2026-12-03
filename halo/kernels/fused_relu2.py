@@ -8,6 +8,8 @@ import torch.nn.functional as F
 from torch import nn
 from torch.autograd.function import once_differentiable
 
+from halo.models.tape_sac import register_tape_sac_replay
+
 try:
     import triton
     import triton.language as tl
@@ -110,11 +112,16 @@ def fused_relu2_eager(x: torch.Tensor) -> torch.Tensor:
     return torch.square(F.relu(x))
 
 
+def _replay_relu2(x: torch.Tensor) -> torch.Tensor:
+    with torch.no_grad():
+        return fused_relu2(x)
+
+
 def fused_relu2(x: torch.Tensor) -> torch.Tensor:
     """Compute ``relu(x).square()`` using the single-pass Triton kernel on CUDA when supported, else eager PyTorch."""
-    if fused_relu2_supported(x):
-        return _FusedReLU2.apply(x)
-    return fused_relu2_eager(x)
+    out = _FusedReLU2.apply(x) if fused_relu2_supported(x) else fused_relu2_eager(x)
+    register_tape_sac_replay(out, _replay_relu2, (x,))
+    return out
 
 
 class FusedReLUSquaredActivation(nn.Module):

@@ -742,5 +742,110 @@ def test_mamba2_ssd_supported_rejects_2d_D_mismatched_shapes_and_tensor_subclass
     assert ssd_mod.mamba2_ssd_supported(x, dt, A, B, C[:, :8], 16, D=D_1d) is False
 
 
+def test_intra_card_cp_partitioning_and_associative_state_passing_identity():
+    """Verify Intra-Card-CP partition schedule and 2-stage forward/backward associative state passing match serial scans
+    identically across divisible and non-divisible chunk counts with arbitrary document resets."""
+    assert ssd_mod._cp_partitions(1) == 1
+    assert ssd_mod._cp_partitions(15) == 1
+    assert ssd_mod._cp_partitions(16) == 4
+    assert ssd_mod._cp_partitions(32) == 4
+    assert ssd_mod._cp_partitions(63) == 4
+    assert ssd_mod._cp_partitions(64) == 8
+    assert ssd_mod._cp_partitions(128) == 8
+
+    for nchunks in (16, 17, 32, 65):
+        p_cp = ssd_mod._cp_partitions(nchunks)
+        part_len = (nchunks + p_cp - 1) // p_cp
+        assert (p_cp - 1) * part_len < nchunks, f"Empty final partition for nchunks={nchunks}, p_cp={p_cp}"
+
+        torch.manual_seed(_SEED + nchunks)
+        B_sz, H, PN = 2, 3, 12
+        cs = torch.randn(B_sz, nchunks, H, PN, dtype=torch.float64) * 0.3
+        dP = torch.randn(B_sz, nchunks, H, PN, dtype=torch.float64) * 0.3
+        a_last = -torch.rand(B_sz, nchunks, H, dtype=torch.float64) * 0.4 - 0.05
+        ct = torch.ones(B_sz, nchunks, dtype=torch.bool)
+        ct[:, 0] = False
+        ct[0, 5] = False  # reset right on a partition boundary
+        ct[0, 11] = False  # reset inside a partition
+        ct[1, nchunks - 2] = False  # reset inside final partition
+
+        # Serial reference forward & backward
+        prev_ref = torch.zeros_like(cs)
+        h = torch.zeros(B_sz, H, PN, dtype=torch.float64)
+        for c in range(nchunks):
+            prev_ref[:, c] = h
+            sc = torch.where(ct[:, c, None], torch.exp(a_last[:, c]), torch.zeros_like(a_last[:, c]))
+            h = sc[:, :, None] * h + cs[:, c]
+
+        dS_ref = torch.zeros_like(cs)
+        dh = torch.zeros(B_sz, H, PN, dtype=torch.float64)
+        for c in range(nchunks - 1, -1, -1):
+            dS_ref[:, c] = dh
+            sc = torch.where(ct[:, c, None], torch.exp(a_last[:, c]), torch.zeros_like(a_last[:, c]))
+            dh = sc[:, :, None] * dh + dP[:, c]
+
+        # 2-stage associative Intra-Card-CP forward
+        prev_cp = torch.zeros_like(cs)
+        S_part = torch.zeros(B_sz, p_cp, H, PN, dtype=torch.float64)
+        g_part = torch.zeros(B_sz, p_cp, H, dtype=torch.float64)
+        ct_part = torch.ones(B_sz, p_cp, H, dtype=torch.bool)
+        for p in range(p_cp - 1):
+            c_s, c_e = p * part_len, min((p + 1) * part_len, nchunks)
+            h_loc = torch.zeros(B_sz, H, PN, dtype=torch.float64)
+            log_g = torch.zeros(B_sz, H, dtype=torch.float64)
+            ct_all = torch.ones(B_sz, H, dtype=torch.bool)
+            for c in range(c_s, c_e):
+                if p == 0:
+                    prev_cp[:, c] = h_loc
+                sc = torch.where(ct[:, c, None], torch.exp(a_last[:, c]), torch.zeros_like(a_last[:, c]))
+                h_loc = sc[:, :, None] * h_loc + cs[:, c]
+                ct_all = ct_all & ct[:, c, None]
+                log_g = torch.where(ct_all, log_g + a_last[:, c], torch.zeros_like(log_g))
+            S_part[:, p], g_part[:, p], ct_part[:, p] = h_loc, log_g, ct_all
+        for p in range(1, p_cp):
+            h_st = torch.zeros(B_sz, H, PN, dtype=torch.float64)
+            for q in range(p):
+                sc_q = torch.where(ct_part[:, q], torch.exp(g_part[:, q]), torch.zeros_like(g_part[:, q]))
+                h_st = sc_q[:, :, None] * h_st + S_part[:, q]
+            c_s, c_e = p * part_len, min((p + 1) * part_len, nchunks)
+            for c in range(c_s, c_e):
+                prev_cp[:, c] = h_st
+                if c < c_e - 1:
+                    sc = torch.where(ct[:, c, None], torch.exp(a_last[:, c]), torch.zeros_like(a_last[:, c]))
+                    h_st = sc[:, :, None] * h_st + cs[:, c]
+        torch.testing.assert_close(prev_cp, prev_ref, rtol=1e-12, atol=1e-12)
+
+        # 2-stage associative Intra-Card-CP backward
+        dS_cp = torch.zeros_like(cs)
+        dS_part = torch.zeros(B_sz, p_cp, H, PN, dtype=torch.float64)
+        gb_part = torch.zeros(B_sz, p_cp, H, dtype=torch.float64)
+        ctb_part = torch.ones(B_sz, p_cp, H, dtype=torch.bool)
+        for p in range(1, p_cp):
+            c_s, c_e = p * part_len, min((p + 1) * part_len, nchunks)
+            dh_loc = torch.zeros(B_sz, H, PN, dtype=torch.float64)
+            log_g = torch.zeros(B_sz, H, dtype=torch.float64)
+            ct_all = torch.ones(B_sz, H, dtype=torch.bool)
+            for c in range(c_e - 1, c_s - 1, -1):
+                if p == p_cp - 1:
+                    dS_cp[:, c] = dh_loc
+                sc = torch.where(ct[:, c, None], torch.exp(a_last[:, c]), torch.zeros_like(a_last[:, c]))
+                dh_loc = sc[:, :, None] * dh_loc + dP[:, c]
+                ct_all = ct_all & ct[:, c, None]
+                log_g = torch.where(ct_all, log_g + a_last[:, c], torch.zeros_like(log_g))
+            dS_part[:, p], gb_part[:, p], ctb_part[:, p] = dh_loc, log_g, ct_all
+        for p in range(p_cp - 1):
+            dh_st = torch.zeros(B_sz, H, PN, dtype=torch.float64)
+            for q in range(p_cp - 1, p, -1):
+                sc_q = torch.where(ctb_part[:, q], torch.exp(gb_part[:, q]), torch.zeros_like(gb_part[:, q]))
+                dh_st = sc_q[:, :, None] * dh_st + dS_part[:, q]
+            c_s, c_e = p * part_len, min((p + 1) * part_len, nchunks)
+            for c in range(c_e - 1, c_s - 1, -1):
+                dS_cp[:, c] = dh_st
+                if c > c_s:
+                    sc = torch.where(ct[:, c, None], torch.exp(a_last[:, c]), torch.zeros_like(a_last[:, c]))
+                    dh_st = sc[:, :, None] * dh_st + dP[:, c]
+        torch.testing.assert_close(dS_cp, dS_ref, rtol=1e-12, atol=1e-12)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

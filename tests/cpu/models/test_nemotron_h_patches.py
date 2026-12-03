@@ -43,6 +43,8 @@ _EXPERTS = nemotron_modeling.NemotronHExperts
 _MLP = nemotron_modeling.NemotronHMLP
 _RMS_NORM = nemotron_modeling.NemotronHRMSNorm
 _GATED_NORM = nemotron_modeling.NemotronHRMSNormGated
+_BLOCK = nemotron_modeling.NemotronHBlock
+_MODEL = nemotron_modeling.NemotronHModel
 _SCALE = radio_modeling.RadioLayerScale
 # The module's attributes as a fresh process holds them; workers collect before any test runs a patch.
 _STOCK_ATTRIBUTES = {
@@ -56,6 +58,8 @@ _STOCK_ATTRIBUTES = {
     (_MLP, "forward"): _MLP.forward,
     (_RMS_NORM, "forward"): _RMS_NORM.forward,
     (_GATED_NORM, "forward"): _GATED_NORM.forward,
+    (_BLOCK, "forward"): _BLOCK.forward,
+    (_MODEL, "forward"): _MODEL.forward,
     (_SCALE, "__init__"): _SCALE.__init__,
     (peft_tuners_utils, "_check_lora_target_modules_mamba"): peft_tuners_utils._check_lora_target_modules_mamba,
 }
