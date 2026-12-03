@@ -40,6 +40,8 @@ _cta_tile_shape_m: Any = None
 
 gptoss_swiglu_oai_bias_mod: Any = None
 gptoss_swiglu_oai_nobias_mod: Any = None
+gptoss_swiglu_oai_bias_nod_mod: Any = None
+gptoss_swiglu_oai_nobias_nod_mod: Any = None
 gptoss_dswiglu_oai_moe_mod: Any = None
 gptoss_dswiglu_oai_moe_nobias_mod: Any = None
 
@@ -75,6 +77,26 @@ try:
 
     @gemm_epilogue(
         outputs=("postact",),
+        ops={"bias": RowVecLoad("bias")},
+        mode="acc_pair",
+    )
+    def gptoss_swiglu_oai_bias_nod_mod(acc, bias):
+        """Remat-only GPT-OSS FC1 epilogue: add per-expert bias and emit clamped SwiGLU without writing D."""
+        v = acc + bias
+        g, u = unpack(v)
+        return {"postact": swiglu_oai(g, u, alpha=1.702, limit=7.0)}
+
+    @gemm_epilogue(
+        outputs=("postact",),
+        mode="acc_pair",
+    )
+    def gptoss_swiglu_oai_nobias_nod_mod(acc):
+        """Remat-only bias-free GPT-OSS FC1 epilogue: emit clamped SwiGLU without writing D."""
+        g, u = unpack(acc)
+        return {"postact": swiglu_oai(g, u, alpha=1.702, limit=7.0)}
+
+    @gemm_epilogue(
+        outputs=("postact",),
         ops={"score": ColVecLoad("score")},
         reduces={"dscore": ColVecReduce("dscore", scaled=True)},
         mode="packed_cd_b16x2",
@@ -98,12 +120,14 @@ except Exception:
     _QUACK_EPI_AVAILABLE = False
 
 
-# Valid SM90 2-warpgroup ping-pong candidates satisfying both SM90 tile_n <= 208 and acc_pair tile_n % 32 == 0,
-# plus cluster_n == 1 required for gather_A (A_idx).
+# Valid SM90 2-warpgroup ping-pong candidates satisfying SM90 tile_n <= 192, acc_pair tile_n % 32 == 0,
+# and cluster_n == 1 required for gather_A (A_idx), across both 2x1 and 1x1 cluster shapes.
 _SM90_EPI_TILE_SPECS: tuple[tuple[str, int, int, int, int, bool], ...] = (
     ("128x192_pp", 128, 192, 2, 1, True),
     ("128x160_pp", 128, 160, 2, 1, True),
     ("128x128_pp", 128, 128, 2, 1, True),
+    ("128x192_1x1_pp", 128, 192, 1, 1, True),
+    ("128x160_1x1_pp", 128, 160, 1, 1, True),
     ("128x128_1x1_pp", 128, 128, 1, 1, True),
 )
 
@@ -172,8 +196,11 @@ def _ref_gptoss_swiglu_oai_interleaved(
     offs: torch.Tensor,
     alpha: float = _GPTOSS_DEFAULT_ALPHA,
     limit: float = _GPTOSS_DEFAULT_LIMIT,
+    *,
+    target_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact fp32 reference matching GPT-OSS interleaved ``[g0, u0, ...]`` preact + clamped SwiGLU."""
+    out_dtype = target_dtype if target_dtype is not None else gate_up.dtype
     pre = gate_up.float()
     if bias is not None:
         offs_list = offs.tolist()
@@ -182,13 +209,33 @@ def _ref_gptoss_swiglu_oai_interleaved(
             if end > start:
                 pre[start:end] = pre[start:end] + bias[e].float()
             start = end
-    pre_q = pre.to(gate_up.dtype)
+    pre_q = pre.to(out_dtype)
     g = pre[..., ::2]
     u = pre[..., 1::2]
     g_c = g.clamp(max=limit)
     u_c = u.clamp(min=-limit, max=limit)
-    post = (g_c * torch.sigmoid(alpha * g_c) * (u_c + 1.0)).to(gate_up.dtype)
+    post = (g_c * torch.sigmoid(alpha * g_c) * (u_c + 1.0)).to(out_dtype)
     return pre_q, post
+
+
+def _check_parity(
+    got: torch.Tensor,
+    ref: torch.Tensor,
+    *,
+    rtol: float,
+    atol: float,
+) -> tuple[bool, float, float]:
+    """ULP-aware finite + relative/absolute parity check returning ``(ok, max_abs, max_rel)``."""
+    got_f = got.float()
+    ref_f = ref.float()
+    if not bool(torch.isfinite(got_f).all().item()):
+        return False, float("inf"), float("inf")
+    diff = (got_f - ref_f).abs()
+    tol = atol + rtol * ref_f.abs()
+    max_abs = float(diff.max().item()) if diff.numel() else 0.0
+    max_rel = float((diff / ref_f.abs().clamp_min(1.0)).max().item()) if diff.numel() else 0.0
+    ok = bool((diff <= tol).all().item())
+    return ok, max_abs, max_rel
 
 
 def _ref_gptoss_dswiglu_oai_interleaved(
@@ -252,44 +299,60 @@ def _build_and_probe_fwd_op(
     num_experts: int,
     hidden: int,
     intermediate: int,
+    skip_reasons: list[str] | None = None,
 ) -> _ResolvedEpiOp | None:
-    """Probe SM90 fused FC1 epilogue across distinct buffers, dynamic shapes, empty experts, and clamp boundaries."""
-    mod = gptoss_swiglu_oai_bias_mod if has_bias else gptoss_swiglu_oai_nobias_mod
+    """Probe SM90 fused FC1 epilogue across distinct buffers, dynamic shapes (4x expansion), changing ``stride(0)``,
+    empty experts, and clamp boundaries."""
+    if store_d:
+        mod = gptoss_swiglu_oai_bias_mod if has_bias else gptoss_swiglu_oai_nobias_mod
+    else:
+        mod = gptoss_swiglu_oai_bias_nod_mod if has_bias else gptoss_swiglu_oai_nobias_nod_mod
+        if mod is None:
+            mod = gptoss_swiglu_oai_bias_mod if has_bias else gptoss_swiglu_oai_nobias_mod
     if mod is None:
+        if skip_reasons is not None:
+            skip_reasons.append("mod_unavailable")
         return None
     wire_hidden = hidden + 16
-    specs = ((24, [16, 0, 16]), (24, [16, 0, 16]), (36, [24, 0, 24]))
+    # Exercise (0) strided wire_h=144 + empty expert, (1) contiguous stride=128 + distinct buffers,
+    # and (2) 4x dynamic M expansion (n_sorted=128) on the exact same compiled symbolic plan.
+    specs = (
+        (24, [16, 0, 16], 144),
+        (24, [16, 0, 16], 128),
+        (96, [64, 0, 64], 144),
+    )
     probe_experts = 3
     probe_h = 128
-    probe_wire_h = 144
     probe_w = 128
     gen = torch.Generator(device=device).manual_seed(29)
     cases = []
-    for n_tokens, counts in specs:
+    for n_tokens, counts, wire_h in specs:
         total = sum(counts)
         offs = torch.tensor(counts, dtype=torch.int32, device=device).cumsum(0, dtype=torch.int32)
         cu_offs = F.pad(offs, (1, 0)).to(torch.int32)
         a_idx = ((torch.arange(total, dtype=torch.int32, device=device) * 7) % n_tokens).to(torch.int32)
-        # Scale up to ~10.0 so both |gate| > 7.0 and |up| > 7.0 clamp boundaries are actively exercised.
-        x_full = torch.randn((n_tokens, probe_wire_h), device=device, dtype=dtype, generator=gen) * 1.5
+        # Keep matmul std moderate (~1.7 with bias, ~3.4 without) while spanning well past +-7.0 clamp limits.
+        x_full = torch.randn((n_tokens, wire_h), device=device, dtype=dtype, generator=gen) * 0.5
         x_in = x_full[:, :probe_h]
         if not use_gather_a:
             x_in = x_in.index_select(0, a_idx.long()).contiguous()
-        w1 = torch.randn((probe_experts, probe_h, 2 * probe_w), device=device, dtype=dtype, generator=gen) * 0.8
+        w1_scale = 0.3 if has_bias else 0.6
+        w1 = torch.randn((probe_experts, probe_h, 2 * probe_w), device=device, dtype=dtype, generator=gen) * w1_scale
         b1 = (
-            torch.randn((probe_experts, 2 * probe_w), device=device, dtype=bias_dtype or dtype, generator=gen) * 2.0
+            torch.randn((probe_experts, 2 * probe_w), device=device, dtype=bias_dtype or dtype, generator=gen) * 3.0
             if has_bias
             else None
         )
         cases.append((offs, cu_offs, a_idx if use_gather_a else None, x_in, w1, b1))
 
-    tol = 6e-2 if dtype == torch.bfloat16 else 5e-3
+    rtol = 2e-2 if dtype == torch.bfloat16 else 5e-3
+    atol = 6e-2 if dtype == torch.bfloat16 else 5e-3
     b_kn = True
 
-    # Real-size benchmark tensors for tile selection (1 synthetic forward shape matching live EP layer geometry).
-    bench_tokens = max(512, num_experts * 128)
-    bench_per_e = max(64, (bench_tokens // max(1, num_experts)))
-    bench_total = bench_per_e * num_experts
+    # Real-size benchmark tensors for tile selection (256 tokens/expert = 2 M-tiles/expert for fair cluster_m=2 vs 1).
+    bench_per_e = 256
+    bench_total = bench_per_e * max(1, num_experts)
+    bench_tokens = max(512, bench_total)
     bench_offs = torch.arange(1, num_experts + 1, device=device, dtype=torch.int32) * bench_per_e
     bench_cu = F.pad(bench_offs, (1, 0)).to(torch.int32)
     bench_idx = torch.arange(bench_total, device=device, dtype=torch.int32) % bench_tokens if use_gather_a else None
@@ -339,7 +402,8 @@ def _build_and_probe_fwd_op(
                 _launch=False,
             )
             parity_ok = True
-            for offs, cu_offs, a_idx, x_in, w1, b1 in cases:
+            fail_reason = ""
+            for case_idx, (offs, cu_offs, a_idx, x_in, w1, b1) in enumerate(cases):
                 total = int(cu_offs[-1].item())
                 d_buf = torch.empty((total, 2 * probe_w), device=device, dtype=dtype) if store_d else None
                 post_buf = torch.empty((total, probe_w), device=device, dtype=dtype)
@@ -356,22 +420,30 @@ def _build_and_probe_fwd_op(
                     cu_seqlens_m=cu_offs,
                     A_idx=a_idx,
                 )
-                # Reference matmul in fp32
+                # Keep raw matmul in fp32 before adding bias to match hardware fp32 WGMMA accumulation.
                 src = x_in.index_select(0, a_idx.long()) if a_idx is not None else x_in
-                ref_raw = torch.empty((total, 2 * probe_w), device=device, dtype=dtype)
+                ref_raw = torch.empty((total, 2 * probe_w), device=device, dtype=torch.float32)
                 start = 0
                 for e, end in enumerate(offs.tolist()):
                     if end > start:
-                        ref_raw[start:end] = (src[start:end].float() @ w1[e].float()).to(dtype)
+                        ref_raw[start:end] = src[start:end].float() @ w1[e].float()
                     start = end
-                ref_pre, ref_post = _ref_gptoss_swiglu_oai_interleaved(ref_raw, b1, offs)
-                if (post_buf.float() - ref_post.float()).abs().max().item() > tol:
+                ref_pre, ref_post = _ref_gptoss_swiglu_oai_interleaved(ref_raw, b1, offs, target_dtype=dtype)
+                post_ok, post_abs, post_rel = _check_parity(post_buf, ref_post, rtol=rtol, atol=atol)
+                if not post_ok:
                     parity_ok = False
+                    fail_reason = f"case{case_idx} postact max_abs={post_abs:.4g} max_rel={post_rel:.4g}"
                     break
-                if store_d and d_buf is not None and (d_buf.float() - ref_pre.float()).abs().max().item() > tol:
-                    parity_ok = False
-                    break
+                if store_d and d_buf is not None:
+                    d_ok, d_abs, d_rel = _check_parity(d_buf, ref_pre, rtol=rtol, atol=atol)
+                    if not d_ok:
+                        parity_ok = False
+                        fail_reason = f"case{case_idx} preact max_abs={d_abs:.4g} max_rel={d_rel:.4g}"
+                        break
             if not parity_ok:
+                if skip_reasons is not None:
+                    skip_reasons.append(f"{cfg_name}: {fail_reason}")
+                logger.debug("GptOss QuACK fwd epilogue candidate %s failed parity: %s", cfg_name, fail_reason)
                 continue
 
             # Step 2: compile live-shape plan and micro-benchmark.
@@ -444,6 +516,8 @@ def _build_and_probe_fwd_op(
             if best is None or cand.median_us < best.median_us:
                 best = cand
         except Exception as exc:
+            if skip_reasons is not None:
+                skip_reasons.append(f"{cfg_name}: {type(exc).__name__}: {exc}")
             logger.debug("GptOss QuACK fwd epilogue candidate %s skipped: %s", cfg_name, exc)
             continue
     return best
@@ -458,25 +532,31 @@ def _build_and_probe_bwd_op(
     num_experts: int,
     hidden: int,
     intermediate: int,
+    skip_reasons: list[str] | None = None,
 ) -> _ResolvedEpiOp | None:
-    """Probe SM90 fused backward ``dswiglu_oai_moe_mod`` across distinct buffers, dynamic shapes, empty experts,
-    and clamp boundaries (``|x| > 7.0``, ``|y| > 7.0``)."""
+    """Probe SM90 fused backward ``dswiglu_oai_moe_mod`` across distinct buffers, dynamic shapes (4x expansion),
+    changing ``stride(0)``, empty experts, and clamp boundaries (``|x| > 7.0``, ``|y| > 7.0``)."""
     mod = gptoss_dswiglu_oai_moe_mod if has_bias else gptoss_dswiglu_oai_moe_nobias_mod
     if mod is None:
+        if skip_reasons is not None:
+            skip_reasons.append("mod_unavailable")
         return None
-    specs = ((24, [16, 0, 16]), (24, [16, 0, 16]), (36, [24, 0, 24]))
+    specs = (
+        (24, [16, 0, 16], 144),
+        (24, [16, 0, 16], 128),
+        (96, [64, 0, 64], 144),
+    )
     probe_experts = 3
     probe_h = 128
-    probe_wire_h = 144
     probe_w = 128
     gen = torch.Generator(device=device).manual_seed(41)
     cases = []
-    for n_tokens, counts in specs:
+    for n_tokens, counts, wire_h in specs:
         total = sum(counts)
         offs = torch.tensor(counts, dtype=torch.int32, device=device).cumsum(0, dtype=torch.int32)
         cu_offs = F.pad(offs, (1, 0)).to(torch.int32)
         a_idx = ((torch.arange(total, dtype=torch.int32, device=device) * 7) % n_tokens).to(torch.int32)
-        g_full = torch.randn((n_tokens, probe_wire_h), device=device, dtype=dtype, generator=gen) * 0.5
+        g_full = torch.randn((n_tokens, wire_h), device=device, dtype=dtype, generator=gen) * 0.5
         g_in = g_full[:, :probe_h]
         if not use_gather_a:
             g_in = g_in.index_select(0, a_idx.long()).contiguous()
@@ -486,14 +566,16 @@ def _build_and_probe_bwd_op(
         score = torch.rand((total,), device=device, dtype=torch.float32, generator=gen) * 0.8 + 0.1
         cases.append((offs, cu_offs, a_idx if use_gather_a else None, g_in, w2, preact, score))
 
-    tol_bf16 = 8e-2 if dtype == torch.bfloat16 else 8e-3
-    tol_reduce = 2e-1 if dtype == torch.bfloat16 else 2e-2
+    rtol_act = 2e-2 if dtype == torch.bfloat16 else 5e-3
+    atol_act = 8e-2 if dtype == torch.bfloat16 else 8e-3
+    rtol_red = 3e-2 if dtype == torch.bfloat16 else 1e-2
+    atol_red = 2e-1 if dtype == torch.bfloat16 else 2e-2
     # w2 is already physically stored as [E, N=intermediate, K=hidden] contiguous, matching b_kn=False directly.
     b_kn = False
 
-    bench_tokens = max(512, num_experts * 128)
-    bench_per_e = max(64, bench_tokens // max(1, num_experts))
-    bench_total = bench_per_e * num_experts
+    bench_per_e = 256
+    bench_total = bench_per_e * max(1, num_experts)
+    bench_tokens = max(512, bench_total)
     bench_offs = torch.arange(1, num_experts + 1, device=device, dtype=torch.int32) * bench_per_e
     bench_cu = F.pad(bench_offs, (1, 0)).to(torch.int32)
     bench_idx = torch.arange(bench_total, device=device, dtype=torch.int32) % bench_tokens if use_gather_a else None
@@ -538,7 +620,8 @@ def _build_and_probe_bwd_op(
                 _launch=False,
             )
             parity_ok = True
-            for offs, cu_offs, a_idx, g_in, w2, preact, score in cases:
+            fail_reason = ""
+            for case_idx, (offs, cu_offs, a_idx, g_in, w2, preact, score) in enumerate(cases):
                 total = int(cu_offs[-1].item())
                 dh_buf = torch.empty_like(preact)
                 ap_buf = torch.empty((total, probe_w), device=device, dtype=dtype)
@@ -563,22 +646,31 @@ def _build_and_probe_bwd_op(
                 ref_dh, ref_ap, ref_ds, ref_db1 = _ref_gptoss_dswiglu_oai_interleaved(
                     g_in, w2, preact, score, offs, a_idx, has_bias=has_bias
                 )
-                if (
-                    (dh_buf.float() - ref_dh.float()).abs().max().item() > tol_bf16
-                    or (ap_buf.float() - ref_ap.float()).abs().max().item() > tol_bf16
-                    or (dscore.float() - ref_ds.float()).abs().max().item() > tol_reduce
-                ):
+                dh_ok, dh_abs, dh_rel = _check_parity(dh_buf, ref_dh, rtol=rtol_act, atol=atol_act)
+                ap_ok, ap_abs, ap_rel = _check_parity(ap_buf, ref_ap, rtol=rtol_act, atol=atol_act)
+                ds_ok, ds_abs, ds_rel = _check_parity(dscore, ref_ds, rtol=rtol_red, atol=atol_red)
+                if not (dh_ok and ap_ok and ds_ok):
                     parity_ok = False
+                    fail_reason = (
+                        f"case{case_idx} dh=({dh_abs:.4g},{dh_rel:.4g}) "
+                        f"ap=({ap_abs:.4g},{ap_rel:.4g}) ds=({ds_abs:.4g},{ds_rel:.4g})"
+                    )
                     break
                 if has_bias and db1_got is not None and ref_db1 is not None:
                     # Empty expert (index 1) MUST be exactly zero.
                     if db1_got[1].abs().max().item() != 0.0:
                         parity_ok = False
+                        fail_reason = f"case{case_idx} empty_expert_db1={db1_got[1].abs().max().item():.4g}"
                         break
-                    if (db1_got.float() - ref_db1.float()).abs().max().item() > tol_reduce:
+                    db_ok, db_abs, db_rel = _check_parity(db1_got, ref_db1, rtol=rtol_red, atol=atol_red)
+                    if not db_ok:
                         parity_ok = False
+                        fail_reason = f"case{case_idx} db1 max_abs={db_abs:.4g} max_rel={db_rel:.4g}"
                         break
             if not parity_ok:
+                if skip_reasons is not None:
+                    skip_reasons.append(f"{cfg_name}: {fail_reason}")
+                logger.debug("GptOss QuACK bwd epilogue candidate %s failed parity: %s", cfg_name, fail_reason)
                 continue
 
             # Compile and benchmark at live EP geometry.
@@ -661,6 +753,8 @@ def _build_and_probe_bwd_op(
             if best is None or cand.median_us < best.median_us:
                 best = cand
         except Exception as exc:
+            if skip_reasons is not None:
+                skip_reasons.append(f"{cfg_name}: {type(exc).__name__}: {exc}")
             logger.debug("GptOss QuACK bwd epilogue candidate %s skipped: %s", cfg_name, exc)
             continue
     return best
@@ -686,6 +780,7 @@ def resolve_gptoss_quack_epilogue(
     if key in _EPILOGUE_BUNDLE_CACHE:
         return _EPILOGUE_BUNDLE_CACHE[key]
 
+    fwd_reasons: list[str] = []
     # Probe gather_A=True first (eliminates input gather copy); fall back to gather_A=False if gather_A fails.
     fwd_store_d = _build_and_probe_fwd_op(
         has_bias=has_bias,
@@ -697,6 +792,7 @@ def resolve_gptoss_quack_epilogue(
         num_experts=num_experts,
         hidden=hidden,
         intermediate=intermediate,
+        skip_reasons=fwd_reasons,
     )
     if fwd_store_d is None:
         fwd_store_d = _build_and_probe_fwd_op(
@@ -709,6 +805,7 @@ def resolve_gptoss_quack_epilogue(
             num_experts=num_experts,
             hidden=hidden,
             intermediate=intermediate,
+            skip_reasons=fwd_reasons,
         )
 
     fwd_no_d = None
@@ -725,6 +822,7 @@ def resolve_gptoss_quack_epilogue(
             intermediate=intermediate,
         )
 
+    bwd_reasons: list[str] = []
     bwd_dx2 = _build_and_probe_bwd_op(
         has_bias=has_bias,
         use_gather_a=True,
@@ -733,6 +831,7 @@ def resolve_gptoss_quack_epilogue(
         num_experts=num_experts,
         hidden=hidden,
         intermediate=intermediate,
+        skip_reasons=bwd_reasons,
     )
     if bwd_dx2 is None:
         bwd_dx2 = _build_and_probe_bwd_op(
@@ -743,6 +842,7 @@ def resolve_gptoss_quack_epilogue(
             num_experts=num_experts,
             hidden=hidden,
             intermediate=intermediate,
+            skip_reasons=bwd_reasons,
         )
 
     bundle = GptOssQuackEpilogueBundle(
@@ -754,6 +854,19 @@ def resolve_gptoss_quack_epilogue(
     )
     if not bundle.fwd_verified and not bundle.bwd_verified:
         _EPILOGUE_BUNDLE_CACHE[key] = None
+        if key not in _EPILOGUE_LOGGED:
+            _EPILOGUE_LOGGED.add(key)
+            logger.warning(
+                "GptOss QuACK fused SM90 SwiGLU epilogue unavailable on %s (E=%d, H=%d, M=%d, bias=%s): "
+                "fc1_fwd=[%s], dx2_bwd=[%s]",
+                dtype,
+                num_experts,
+                hidden,
+                intermediate,
+                has_bias,
+                "; ".join(fwd_reasons[:2]),
+                "; ".join(bwd_reasons[:2]),
+            )
         return None
     _EPILOGUE_BUNDLE_CACHE[key] = bundle
     if key not in _EPILOGUE_LOGGED:
@@ -762,12 +875,12 @@ def resolve_gptoss_quack_epilogue(
             f"{'gather' if fwd_store_d.use_gather_a else 'plain'}:{fwd_store_d.config_name} "
             f"({fwd_store_d.median_us:.0f}us)"
             if fwd_store_d is not None
-            else "off"
+            else f"off ({'; '.join(fwd_reasons[:2]) or 'skipped'})"
         )
         bwd_desc = (
             f"{'gather' if bwd_dx2.use_gather_a else 'plain'}:{bwd_dx2.config_name} ({bwd_dx2.median_us:.0f}us)"
             if bwd_dx2 is not None
-            else "off"
+            else f"off ({'; '.join(bwd_reasons[:2]) or 'skipped'})"
         )
         logger.info(
             "GptOss QuACK fused SM90 SwiGLU epilogue active on %s (E=%d, H=%d, M=%d, bias=%s): fc1_fwd=%s, dx2_bwd=%s",

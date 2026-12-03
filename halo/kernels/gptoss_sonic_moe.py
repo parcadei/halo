@@ -219,6 +219,8 @@ def _can_defer_dw1(w1: torch.Tensor, n_rows: int, two_m: int, elem_size: int, ow
         return False
     if w1.is_cuda and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
         return False
+    if _scratch_arena_enabled():
+        return False
     # Under 32K selective remat pressure, do not keep an extra layer's recv_x + dh alive across layer boundaries.
     return not _should_remat_gate_up(n_rows, two_m, elem_size, w1.device)
 

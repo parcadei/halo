@@ -190,6 +190,7 @@ class _LaunchStagingSlot:
         "dev_index",
         "dev_packed",
         "event",
+        "in_flight",
         "pinned_hparams",
         "pinned_index",
         "pinned_packed",
@@ -208,6 +209,7 @@ class _LaunchStagingSlot:
         with torch.cuda.device(device):
             self.event = torch.cuda.Event()
         self.used = False
+        self.in_flight = False
 
 
 class _LaunchStagingPool:
@@ -223,31 +225,43 @@ class _LaunchStagingPool:
 
     def acquire(self, num_tensors: int) -> _LaunchStagingSlot:
         needed = max(_MAX_TENSORS_PER_LAUNCH, num_tensors)
-        # Reuse any already-completed slot BEFORE growing the pool so pin_memory() (cudaHostAlloc)
-        # never stalls the CUDA context on Steps 2..N while backward/clip drains on GPU.
+        # Reuse any already-completed, non-in-flight slot BEFORE growing the pool so pin_memory() (cudaHostAlloc)
+        # never stalls the CUDA context on Steps 2..N while backward/clip drains on GPU. Marking ``in_flight=True``
+        # before returning guarantees back-to-back pre-staging across multiple pipelined layers never aliases a slot.
         n_slots = len(self._slots)
         for offset in range(n_slots):
             idx = (self._cursor + offset) % n_slots
             slot = self._slots[idx]
-            if not slot.used or slot.event.query():
+            if not slot.in_flight and (not slot.used or slot.event.query()):
                 self._cursor = (idx + 1) % n_slots
                 if slot.capacity < needed:
                     slot = _LaunchStagingSlot(self._device, needed)
                     self._slots[idx] = slot
+                slot.in_flight = True
                 return slot
         if n_slots < _STAGING_POOL_SLOTS:
             slot = _LaunchStagingSlot(self._device, needed)
+            slot.in_flight = True
             self._slots.append(slot)
             self._cursor = 0
             return slot
-        idx = self._cursor
-        slot = self._slots[idx]
-        self._cursor = (idx + 1) % n_slots
-        if slot.used and not slot.event.query():
-            slot.event.synchronize()
-        if slot.capacity < needed:
-            slot = _LaunchStagingSlot(self._device, needed)
-            self._slots[idx] = slot
+        for offset in range(n_slots):
+            idx = (self._cursor + offset) % n_slots
+            slot = self._slots[idx]
+            if slot.in_flight:
+                continue
+            self._cursor = (idx + 1) % n_slots
+            if slot.used and not slot.event.query():
+                slot.event.synchronize()
+            if slot.capacity < needed:
+                slot = _LaunchStagingSlot(self._device, needed)
+                self._slots[idx] = slot
+            slot.in_flight = True
+            return slot
+        # Every slot in the pool is currently staged and awaiting launch: grow rather than aliasing an in-flight slot.
+        slot = _LaunchStagingSlot(self._device, needed)
+        slot.in_flight = True
+        self._slots.append(slot)
         return slot
 
 
@@ -274,13 +288,17 @@ def _stage_launch_tables(
         _staging_pools[device] = pool
     k = index.shape[1]
     slot = pool.acquire(k)
-    idx_i64, hp_off_i64, hp_i64, used_i64 = _packed_i64_layout(k)
-    slot.pinned_packed[:idx_i64].view(_INDEX_ROWS, k).copy_(index)
-    slot.pinned_packed[hp_off_i64 : hp_off_i64 + hp_i64].view(torch.float32).view(_HPARAM_ROWS, k).copy_(hparams)
-    slot.dev_packed[:used_i64].copy_(slot.pinned_packed[:used_i64], non_blocking=True)
-    dev_index = slot.dev_packed[:idx_i64].view(_INDEX_ROWS, k)
-    dev_hparams = slot.dev_packed[hp_off_i64 : hp_off_i64 + hp_i64].view(torch.float32).view(_HPARAM_ROWS, k)
-    return dev_index, dev_hparams, slot
+    try:
+        idx_i64, hp_off_i64, hp_i64, used_i64 = _packed_i64_layout(k)
+        slot.pinned_packed[:idx_i64].view(_INDEX_ROWS, k).copy_(index)
+        slot.pinned_packed[hp_off_i64 : hp_off_i64 + hp_i64].view(torch.float32).view(_HPARAM_ROWS, k).copy_(hparams)
+        slot.dev_packed[:used_i64].copy_(slot.pinned_packed[:used_i64], non_blocking=True)
+        dev_index = slot.dev_packed[:idx_i64].view(_INDEX_ROWS, k)
+        dev_hparams = slot.dev_packed[hp_off_i64 : hp_off_i64 + hp_i64].view(torch.float32).view(_HPARAM_ROWS, k)
+        return dev_index, dev_hparams, slot
+    except Exception:
+        _release_aborted_staging_slot(slot)
+        raise
 
 
 def _finish_staging_slot(
@@ -292,6 +310,13 @@ def _finish_staging_slot(
     if slot is not None:
         slot.event.record(stream if stream is not None else torch.cuda.current_stream(device))
         slot.used = True
+        slot.in_flight = False
+
+
+def _release_aborted_staging_slot(slot: _LaunchStagingSlot | None) -> None:
+    """Clear ``in_flight`` on an acquired slot that never reached kernel launch (exception unwind)."""
+    if slot is not None:
+        slot.in_flight = False
 
 
 @triton.constexpr_function
@@ -1671,67 +1696,82 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             ]
         ] = []
         pipe_device: torch.device | None = None
-        for layer_idx in layer_indices:
-            chunks: list[
-                tuple[str, list[_FusedUpdate], Tensor, Tensor, int, Tensor | None, _LaunchStagingSlot | None]
-            ] = []
-            scale_refs: list[Any] = []
-            layer_dev: torch.device | None = None
-            for kind, bucket in (("bf16", pipe_bf16.get(layer_idx)), ("fp32", pipe_fp32.get(layer_idx))):
-                if not bucket:
-                    continue
-                for launch_key, updates in bucket.items():
-                    if not updates:
+        acquired_slots: list[_LaunchStagingSlot] = []
+        try:
+            for layer_idx in layer_indices:
+                chunks: list[
+                    tuple[str, list[_FusedUpdate], Tensor, Tensor, int, Tensor | None, _LaunchStagingSlot | None]
+                ] = []
+                scale_refs: list[Any] = []
+                layer_dev: torch.device | None = None
+                for kind, bucket in (("bf16", pipe_bf16.get(layer_idx)), ("fp32", pipe_fp32.get(layer_idx))):
+                    if not bucket:
                         continue
-                    _, grad_divisor = launch_key
-                    dev = updates[0].tensors[0].device
-                    layer_dev = dev
-                    pipe_device = dev
-                    cap = _tensors_per_launch(dev)
-                    scale = resolve_scale(dev, grad_divisor)
-                    if scale is not None:
-                        scale_refs.append(scale)
-                    for part_idx, start in enumerate(range(0, len(updates), cap)):
-                        sub = updates[start : start + cap]
-                        cache_key = ("pipe", layer_idx, kind, launch_key, part_idx)
-                        idx_tbl, hp_tbl, num_progs = _resolve_chunk_tables(sub, layout_cache, cache_key, dev)
-                        dev_idx, dev_hp, slot = _stage_launch_tables(dev, idx_tbl, hp_tbl)
-                        chunks.append((kind, sub, dev_idx, dev_hp, num_progs, scale, slot))
-            if chunks and layer_dev is not None:
-                staged_layers.append((layer_idx, layer_dev, chunks, scale_refs))
+                    for launch_key, updates in bucket.items():
+                        if not updates:
+                            continue
+                        _, grad_divisor = launch_key
+                        dev = updates[0].tensors[0].device
+                        layer_dev = dev
+                        pipe_device = dev
+                        cap = _tensors_per_launch(dev)
+                        scale = resolve_scale(dev, grad_divisor)
+                        if scale is not None:
+                            scale_refs.append(scale)
+                        for part_idx, start in enumerate(range(0, len(updates), cap)):
+                            sub = updates[start : start + cap]
+                            cache_key = ("pipe", layer_idx, kind, launch_key, part_idx)
+                            idx_tbl, hp_tbl, num_progs = _resolve_chunk_tables(sub, layout_cache, cache_key, dev)
+                            dev_idx, dev_hp, slot = _stage_launch_tables(dev, idx_tbl, hp_tbl)
+                            if slot is not None:
+                                acquired_slots.append(slot)
+                            chunks.append((kind, sub, dev_idx, dev_hp, num_progs, scale, slot))
+                if chunks and layer_dev is not None:
+                    staged_layers.append((layer_idx, layer_dev, chunks, scale_refs))
 
-        if not staged_layers or pipe_device is None:
-            return
+            if not staged_layers or pipe_device is None:
+                return
 
-        default_stream = torch.cuda.current_stream(pipe_device)
-        opt_stream = self._get_pipe_stream(pipe_device)
-        step_ready_evt = torch.cuda.Event()
-        step_ready_evt.record(default_stream)
-        opt_stream.wait_event(step_ready_evt)
+            default_stream = torch.cuda.current_stream(pipe_device)
+            opt_stream = self._get_pipe_stream(pipe_device)
+            step_ready_evt = torch.cuda.Event()
+            step_ready_evt.record(default_stream)
+            opt_stream.wait_event(step_ready_evt)
 
-        with torch.cuda.stream(opt_stream):
-            for layer_idx, layer_dev, chunks, scale_refs in staged_layers:
-                table_size = _tensors_per_launch(layer_dev)
-                for kind, sub, dev_idx, dev_hp, num_progs, scale, slot in chunks:
-                    try:
-                        if kind == "bf16":
-                            _launch_fused(sub, dev_idx, dev_hp, num_progs, scale, skip, table_size)
-                        else:
-                            _launch_fused_fp32(sub, dev_idx, dev_hp, num_progs, scale, skip, table_size)
-                    finally:
-                        _finish_staging_slot(slot, layer_dev, stream=opt_stream)
-                done_evt = torch.cuda.Event()
-                done_evt.record(opt_stream)
-                layer_key = self._pipelined_layers[layer_idx][0]
-                refs: list[Any] = list(pipe_grads[layer_idx])
-                refs.extend(scale_refs)
-                if skip is not None:
-                    refs.append(skip)
-                self._pending_pipe_layers[id(layer_key)] = _PendingPipelinedLayer(
-                    device=layer_dev,
-                    event=done_evt,
-                    refs=tuple(refs),
-                )
+            with torch.cuda.stream(opt_stream):
+                for layer_idx, layer_dev, chunks, scale_refs in staged_layers:
+                    table_size = _tensors_per_launch(layer_dev)
+                    for kind, sub, dev_idx, dev_hp, num_progs, scale, slot in chunks:
+                        try:
+                            if kind == "bf16":
+                                _launch_fused(sub, dev_idx, dev_hp, num_progs, scale, skip, table_size)
+                            else:
+                                _launch_fused_fp32(sub, dev_idx, dev_hp, num_progs, scale, skip, table_size)
+                            for upd in sub:
+                                local_g = upd.tensors[1]
+                                if local_g.is_cuda:
+                                    local_g.record_stream(opt_stream)
+                        finally:
+                            _finish_staging_slot(slot, layer_dev, stream=opt_stream)
+                    done_evt = torch.cuda.Event()
+                    done_evt.record(opt_stream)
+                    layer_key = self._pipelined_layers[layer_idx][0]
+                    refs: list[Any] = list(pipe_grads[layer_idx])
+                    refs.extend(scale_refs)
+                    if skip is not None:
+                        refs.append(skip)
+                    for ref in refs:
+                        if isinstance(ref, Tensor) and ref.is_cuda:
+                            ref.record_stream(opt_stream)
+                    self._pending_pipe_layers[id(layer_key)] = _PendingPipelinedLayer(
+                        device=layer_dev,
+                        event=done_evt,
+                        refs=tuple(refs),
+                    )
+        finally:
+            for slot in acquired_slots:
+                if slot.in_flight:
+                    _release_aborted_staging_slot(slot)
 
 
 def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_parameters: Sequence[str]):

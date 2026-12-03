@@ -10,6 +10,7 @@ import copy
 import functools
 import inspect
 import math
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -3119,31 +3120,38 @@ def test_adamw_bf16_staging_pool_reuse_first_and_sm90_streaming_dispatch(monkeyp
             self.capacity = capacity
             self.event = _FakeEvent(ready=True)
             self.used = False
+            self.in_flight = False
 
     monkeypatch.setattr(adamw_bf16, "_LaunchStagingSlot", _FakeSlot)
     pool = adamw_bf16._LaunchStagingPool(torch.device("cpu"))
+    fake_stream = object()
 
-    # Acquire slot 0, mark used & ready -> next acquire reuses slot 0 without allocating a second slot!
+    # Acquire slot 0, finish & mark ready -> next acquire reuses slot 0 without allocating a second slot!
     s0 = pool.acquire(16)
-    s0.used = True
+    assert s0.in_flight is True
+    adamw_bf16._finish_staging_slot(s0, torch.device("cpu"), stream=fake_stream)
+    assert s0.used is True and s0.in_flight is False
     s0_again = pool.acquire(16)
     assert s0_again is s0 and alloc_count == 1
+    adamw_bf16._finish_staging_slot(s0_again, torch.device("cpu"), stream=fake_stream)
 
-    # While slot 0 is in-flight (not ready), acquiring grows to slot 1.
+    # While slot 0 is pending GPU completion (not ready), acquiring grows to slot 1.
     s0.event.ready = False
     s1 = pool.acquire(16)
     assert s1 is not s0 and alloc_count == 2
-    s1.used = True
+    adamw_bf16._finish_staging_slot(s1, torch.device("cpu"), stream=fake_stream)
     s1.event.ready = False
 
     # Completing slot 0 lets the next acquire immediately reuse slot 0 rather than growing to slot 2.
     s0.event.ready = True
     s_reused = pool.acquire(16)
     assert s_reused is s0 and alloc_count == 2
+    adamw_bf16._finish_staging_slot(s_reused, torch.device("cpu"), stream=fake_stream)
 
     # Growing beyond existing capacity reallocates in place without exceeding pool slots.
     s_big = pool.acquire(512)
     assert s_big.capacity == 512 and alloc_count == 3
+    adamw_bf16._finish_staging_slot(s_big, torch.device("cpu"), stream=fake_stream)
 
     # Verify _fused_adam_bf16_step records slot completion in finally even if _launch_fused raises.
     finished: list[object] = []
@@ -4103,6 +4111,397 @@ def test_selective_gate_up_remat_thresholds_and_exact_parity(monkeypatch):
         torch.testing.assert_close(w2m.grad, w2r.grad, rtol=1e-6, atol=1e-6)
         torch.testing.assert_close(b1m.grad, b1r.grad, rtol=1e-6, atol=1e-6)
         torch.testing.assert_close(b2m.grad, b2r.grad, rtol=1e-6, atol=1e-6)
+
+
+def test_launch_staging_pool_isolates_inflight_pipelined_slots_and_reuses_after_finish(monkeypatch):
+    """Back-to-back pre-staging across 24 pipelined layers MUST acquire 24 distinct slots (zero cross-layer
+    table overwrite), grow rather than alias if all slots are in-flight, release cleanly on abort, and reuse
+    completed slots on subsequent steps with zero extra allocations."""
+    if adamw_bf16 is None:
+        pytest.skip("triton unavailable")
+    adamw_mod = adamw_bf16
+
+    class _FakeEvent:
+        def __init__(self):
+            self.recorded = False
+            self.done = False
+            self.stream = None
+
+        def record(self, stream=None):
+            self.recorded = True
+            self.stream = stream
+
+        def query(self):
+            return self.done
+
+        def synchronize(self):
+            self.done = True
+
+    created_slots: list[object] = []
+
+    class _FakeSlot:
+        def __init__(self, device, capacity: int):
+            self.capacity = capacity
+            idx_i64, hp_off_i64, hp_i64, total_i64 = adamw_mod._packed_i64_layout(capacity)
+            self.pinned_packed = torch.zeros(total_i64, dtype=torch.int64)
+            self.dev_packed = torch.zeros(total_i64, dtype=torch.int64)
+            self.pinned_index = self.pinned_packed[:idx_i64]
+            self.pinned_hparams = self.pinned_packed[hp_off_i64 : hp_off_i64 + hp_i64].view(torch.float32)
+            self.dev_index = self.dev_packed[:idx_i64]
+            self.dev_hparams = self.dev_packed[hp_off_i64 : hp_off_i64 + hp_i64].view(torch.float32)
+            self.event = _FakeEvent()
+            self.used = False
+            self.in_flight = False
+            created_slots.append(self)
+
+    monkeypatch.setattr(adamw_mod, "_LaunchStagingSlot", _FakeSlot)
+    monkeypatch.setattr(adamw_mod, "_STAGING_POOL_SLOTS", 24)
+    dev = torch.device("cpu")
+    pool = adamw_mod._LaunchStagingPool(dev)
+
+    # Step 2 simulation: pre-stage 24 layers back-to-back BEFORE any _finish_staging_slot call.
+    k = 4
+    idx_i64, _, _, _ = adamw_mod._packed_i64_layout(k)
+    step2_slots = []
+    for layer_id in range(24):
+        slot = pool.acquire(k)
+        assert slot.in_flight is True
+        slot.dev_packed[:idx_i64].fill_(1000 + layer_id)
+        step2_slots.append(slot)
+
+    # All 24 in-flight slots MUST be distinct objects and preserve their exact per-layer tables.
+    assert len({id(s) for s in step2_slots}) == 24
+    for layer_id, slot in enumerate(step2_slots):
+        assert int(slot.dev_packed[0].item()) == 1000 + layer_id
+
+    # Overflow past _STAGING_POOL_SLOTS while all 24 remain in-flight MUST grow rather than alias!
+    overflow_slot = pool.acquire(k)
+    assert overflow_slot.in_flight is True
+    assert id(overflow_slot) not in {id(s) for s in step2_slots}
+    # Abort unwind clears in_flight without marking used=True.
+    adamw_mod._release_aborted_staging_slot(overflow_slot)
+    assert overflow_slot.in_flight is False
+    assert overflow_slot.used is False
+
+    # Finish all 24 slots on a mock optimizer stream, then complete their events.
+    fake_opt_stream = object()
+    for slot in step2_slots:
+        adamw_mod._finish_staging_slot(slot, dev, stream=fake_opt_stream)
+        assert slot.used is True
+        assert slot.in_flight is False
+        assert slot.event.stream is fake_opt_stream
+        slot.event.done = True
+
+    # Step 3 simulation: re-acquire 24 slots simultaneously -> ZERO new allocations and still 24 distinct slots!
+    count_before = len(created_slots)
+    step3_slots = [pool.acquire(k) for _ in range(24)]
+    assert len(created_slots) == count_before
+    assert len({id(s) for s in step3_slots}) == 24
+    for slot in step3_slots:
+        adamw_mod._finish_staging_slot(slot, dev, stream=fake_opt_stream)
+
+
+def test_gptoss_quack_epilogue_probe_ulp_parity_dynamic_shapes_and_skip_diagnostics(monkeypatch):
+    """Startup probes for fc1_fwd and dx2_bwd verify ULP-aware bf16 parity across clamp boundaries, changing
+    stride(0), 4x dynamic total_M expansion, and empty experts, while rejecting unclamped/corrupted outputs and
+    recording concise skip reasons."""
+    qepi = qe
+
+    @dataclass(frozen=True)
+    class _FakeCfg:
+        tile_m: int
+        tile_n: int
+        cluster_m: int
+        cluster_n: int
+        pingpong: bool
+        max_swizzle_size: int = 8
+        use_tma_gather: bool = False
+
+    class _FakeEvt:
+        def __init__(self, enable_timing=False):
+            pass
+
+        def record(self):
+            pass
+
+        def elapsed_time(self, _other):
+            return 0.25
+
+    observed_fwd_shapes: list[tuple[int, int]] = []
+    observed_bwd_shapes: list[tuple[int, int]] = []
+    inject_mode = {"kind": "healthy"}
+
+    class _FakeFwdMod:
+        def gemm(self, A, B, D, C, *, epi_args, tile_M, tile_N, cluster_M, cluster_N, pingpong, **kwargs):
+            return ("fwd", tile_M, tile_N, cluster_M, D is not None)
+
+    class _FakeBwdMod:
+        def _alloc_sinks(self, epi, lead, width, cfg, device, is_bwd, *, num_seqs):
+            sinks = {
+                "dscore": torch.zeros((lead[0], 1), device=device, dtype=torch.float32),
+                "dbias_g": torch.zeros((num_seqs, width), device=device, dtype=torch.float32),
+                "dbias_u": torch.zeros((num_seqs, width), device=device, dtype=torch.float32),
+            }
+            epi.update(sinks)
+            return sinks
+
+        def _finalize_sink(self, name, sink, cu_offs, plan):
+            return sink.squeeze(-1) if name == "dscore" else sink
+
+        def gemm(self, A, B, D, C, *, epi_args, tile_M, tile_N, cluster_M, cluster_N, pingpong, **kwargs):
+            return ("bwd", tile_M, tile_N, cluster_M)
+
+    def _fake_run_plan(plan, A, B, D, C, epi_vals, *, cu_seqlens_m, A_idx=None):
+        offs = cu_seqlens_m[1:]
+        total = int(offs[-1].item())
+        if plan[0] == "fwd":
+            observed_fwd_shapes.append((total, int(A.stride(0))))
+            src = A.index_select(0, A_idx.long()) if A_idx is not None else A
+            raw = torch.empty((total, B.shape[-1]), device=A.device, dtype=torch.float32)
+            start = 0
+            for e, end in enumerate(offs.tolist()):
+                if end > start:
+                    raw[start:end] = src[start:end].float() @ B[e].float()
+                start = end
+            limit = 1e6 if inject_mode["kind"] == "unclamped" else 7.0
+            pre_q, post = qepi._ref_gptoss_swiglu_oai_interleaved(
+                raw, epi_vals.get("bias"), offs, limit=limit, target_dtype=A.dtype
+            )
+            if D is not None:
+                D.copy_(pre_q)
+            epi_vals["postact"].copy_(post)
+            return
+
+        observed_bwd_shapes.append((total, int(A.stride(0))))
+        dh, ap, ds, db1 = qepi._ref_gptoss_dswiglu_oai_interleaved(
+            A, B, C, epi_vals["score"], offs, A_idx, has_bias="dbias_g" in epi_vals
+        )
+        D.copy_(dh)
+        epi_vals["postact"].copy_(ap)
+        epi_vals["dscore"][:, 0].copy_(ds)
+        if "dbias_g" in epi_vals and db1 is not None:
+            epi_vals["dbias_g"].copy_(db1[..., ::2])
+            epi_vals["dbias_u"].copy_(db1[..., 1::2])
+            if inject_mode["kind"] == "empty_leak":
+                epi_vals["dbias_g"][1].fill_(0.5)
+
+    monkeypatch.setattr(qepi, "_GemmConfig", _FakeCfg)
+    monkeypatch.setattr(qepi, "_run_gemm_epi_plan", _fake_run_plan)
+    monkeypatch.setattr(qepi, "gptoss_swiglu_oai_bias_mod", _FakeFwdMod())
+    monkeypatch.setattr(qepi, "gptoss_swiglu_oai_bias_nod_mod", _FakeFwdMod())
+    monkeypatch.setattr(qepi, "gptoss_dswiglu_oai_moe_mod", _FakeBwdMod())
+    monkeypatch.setattr(qepi, "_SM90_EPI_TILE_SPECS", (("128x192_1x1_pp", 128, 192, 1, 1, True),))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_a, **_k: None)
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvt)
+
+    cpu = torch.device("cpu")
+    fwd_reasons: list[str] = []
+    op_fwd = qepi._build_and_probe_fwd_op(
+        has_bias=True,
+        store_d=True,
+        use_gather_a=True,
+        device=cpu,
+        dtype=torch.bfloat16,
+        bias_dtype=torch.bfloat16,
+        num_experts=2,
+        hidden=128,
+        intermediate=128,
+        skip_reasons=fwd_reasons,
+    )
+    assert op_fwd is not None and not fwd_reasons
+    # Verify probe exercised strided (144), contiguous (128), and 4x dynamic total_M (32 -> 128)!
+    assert (32, 144) in observed_fwd_shapes
+    assert (32, 128) in observed_fwd_shapes
+    assert (128, 144) in observed_fwd_shapes
+
+    op_nod = qepi._build_and_probe_fwd_op(
+        has_bias=True,
+        store_d=False,
+        use_gather_a=True,
+        device=cpu,
+        dtype=torch.bfloat16,
+        bias_dtype=torch.bfloat16,
+        num_experts=2,
+        hidden=128,
+        intermediate=128,
+    )
+    assert op_nod is not None and op_nod.store_d is False
+
+    bwd_reasons: list[str] = []
+    op_bwd = qepi._build_and_probe_bwd_op(
+        has_bias=True,
+        use_gather_a=True,
+        device=cpu,
+        dtype=torch.bfloat16,
+        num_experts=2,
+        hidden=128,
+        intermediate=128,
+        skip_reasons=bwd_reasons,
+    )
+    assert op_bwd is not None and not bwd_reasons
+    assert (32, 144) in observed_bwd_shapes
+    assert (32, 128) in observed_bwd_shapes
+    assert (128, 144) in observed_bwd_shapes
+
+    # Unclamped forward activation MUST fail parity and report diagnostic reason.
+    inject_mode["kind"] = "unclamped"
+    bad_fwd_reasons: list[str] = []
+    assert (
+        qepi._build_and_probe_fwd_op(
+            has_bias=True,
+            store_d=True,
+            use_gather_a=True,
+            device=cpu,
+            dtype=torch.bfloat16,
+            bias_dtype=torch.bfloat16,
+            num_experts=2,
+            hidden=128,
+            intermediate=128,
+            skip_reasons=bad_fwd_reasons,
+        )
+        is None
+    )
+    assert bad_fwd_reasons and "postact" in bad_fwd_reasons[0]
+
+    # Empty-expert db1 leakage MUST fail parity and report diagnostic reason.
+    inject_mode["kind"] = "empty_leak"
+    bad_bwd_reasons: list[str] = []
+    assert (
+        qepi._build_and_probe_bwd_op(
+            has_bias=True,
+            use_gather_a=True,
+            device=cpu,
+            dtype=torch.bfloat16,
+            num_experts=2,
+            hidden=128,
+            intermediate=128,
+            skip_reasons=bad_bwd_reasons,
+        )
+        is None
+    )
+    assert bad_bwd_reasons and "empty_expert_db1" in bad_bwd_reasons[0]
+
+
+def test_multistep_pipelined_adamw_deferred_dw1_and_shared_norm_three_step_parity(monkeypatch):
+    """Full 3-step loop (Step 1 sync -> Step 2 pipelined -> Step 3 pipelined) combining step-boundary pipelined
+    AdamWBF16, cross-layer deferred dW1, and shared zero-H2D norm accumulation matches the synchronous baseline
+    across all 3 steps with zero dangling deferred tasks or stale pending layers."""
+    if AdamWBF16 is None or flush_all_pipelined_optimizers is None:
+        pytest.skip("triton unavailable")
+
+    torch.manual_seed(907)
+    cfg = _tiny_gptoss_config(num_hidden_layers=3, hidden_size=24, intermediate_size=16, num_local_experts=4)
+    model = GptOssForCausalLM(cfg)
+    monkeypatch.setattr(ep_cfg_mod, "supports_grouped_mm", lambda: True)
+    ep_cfg = EPConfig(1, stage_world_size=1, nvlink_domain_size=1, experts_fsdp_managed=False, use_grouped_gemm=True)
+    ep_cfg.finalize_expert_assignment(4)
+    layers_opt = [EPGptOssMoELayer(model.model.layers[i].mlp, ep_cfg) for i in range(3)]
+    layers_ref = [copy.deepcopy(lyr) for lyr in layers_opt]
+
+    # Guard check: opt-in scratch arena must disable deferred dW1 to prevent buffer aliasing.
+    monkeypatch.setenv("HALO_GPTOSS_DEFER_DW1", "1")
+    monkeypatch.setenv("HALO_GPTOSS_SCRATCH_ARENA", "1")
+    assert not gptoss_sonic_moe._can_defer_dw1(layers_opt[1].gate_up_proj, 64, 32, 2, layers_opt[1])
+    monkeypatch.setenv("HALO_GPTOSS_SCRATCH_ARENA", "0")
+
+    def _attach_backend(layer_list):
+        for lyr in layer_list:
+
+            class _Backend:
+                wire_hidden = 32
+                needs_wire_pad = True
+
+                def dispatch_forward(self, x, topk_idx, topk_weights, *, keep_wire_width=False):
+                    counts = tuple(int((topk_idx == e).sum().item()) for e in range(4))
+                    recv_x = pad_last_dim_zero(x, self.wire_hidden) if keep_wire_width else x
+                    return recv_x, topk_idx, topk_weights, {"n": x.shape[0]}, counts
+
+                def combine_forward(self, x, topk_weights, handle):
+                    return x[:, :24]
+
+                def combine_backward(self, grad_combined_x, handle, *, keep_wire_width=False):
+                    return pad_last_dim_zero(grad_combined_x, self.wire_hidden) if keep_wire_width else grad_combined_x
+
+                def combine_backward_async(self, grad_combined_x, handle, *, keep_wire_width=False):
+                    out = pad_last_dim_zero(grad_combined_x, self.wire_hidden) if keep_wire_width else grad_combined_x
+                    return out, None
+
+                def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+                    return grad_recv_x[:, :24], grad_recv_topk_weights, None
+
+            lyr.ep_size = 2
+            lyr.dispatcher._noop = False
+            lyr.dispatcher.backend = _Backend()
+            lyr.dispatcher._ensure_buffer = lambda *_a, **_k: None
+
+    _attach_backend(layers_opt)
+    _attach_backend(layers_ref)
+
+    def _make_opt(layer_list, *, pipelined: bool):
+        named = [(f"l{i}.{n}", p) for i, lyr in enumerate(layer_list) for n, p in lyr.named_parameters()]
+        opt = AdamWBF16(
+            [{"params": [p for _, p in named], "param_names": [n for n, _ in named]}],
+            lr=1e-2,
+            weight_decay=0.01,
+            use_triton=False,
+        )
+        if pipelined:
+            opt._defer_eager_for_test = True
+            entries = [(lyr, [p for _, p in lyr.expert_named_params()]) for lyr in layer_list]
+            assert opt.configure_pipelined_expert_layers(entries, enabled=True) == 3
+        return opt
+
+    opt_pipe = _make_opt(layers_opt, pipelined=True)
+    opt_ref = _make_opt(layers_ref, pipelined=False)
+
+    step_inputs = [torch.randn(2, 6, 24) * 0.4 for _ in range(3)]
+    step_cots = [torch.randn(2, 6, 24) * 0.5 for _ in range(3)]
+
+    for step_idx in range(3):
+        # Optimized path: pipelined AdamW + deferred dW1 + shared norm accumulator.
+        monkeypatch.setenv("HALO_GPTOSS_DEFER_DW1", "1")
+        shared_acc = torch.zeros((), dtype=torch.float32)
+        for lyr in layers_opt:
+            lyr._sonic_norm_step_token = 100 + step_idx
+            lyr._sonic_norm_acc = shared_acc
+            lyr._sonic_norm_seen_ids = set()
+            lyr._sonic_norm_failed = False
+        h = step_inputs[step_idx].clone().requires_grad_(True)
+        for lyr in layers_opt:
+            h, _ = lyr(h)
+        out_opt = h
+        out_opt.backward(step_cots[step_idx])
+        assert getattr(gptoss_sonic_moe._deferred_dw1_state, "task", None) is None
+        # Verify shared norm accumulator equals exact sum of expert squared norms at every step.
+        exp_params = [p for lyr in layers_opt for _, p in lyr.expert_named_params() if p.grad is not None]
+        expected_sq = sum(p.grad.float().pow(2).sum() for p in exp_params)
+        torch.testing.assert_close(shared_acc, expected_sq, rtol=1e-5, atol=1e-6)
+        opt_pipe.step()
+        opt_pipe.zero_grad(set_to_none=True)
+        # Step 1 (step_idx == 0) initializes moments synchronously; Steps 2 & 3 leave layers 1..2 pending!
+        if step_idx == 0:
+            assert len(opt_pipe._pending_pipe_layers) == 0
+        else:
+            assert len(opt_pipe._pending_pipe_layers) == 2
+
+        # Reference path: synchronous AdamW + non-deferred dW1.
+        monkeypatch.setenv("HALO_GPTOSS_DEFER_DW1", "0")
+        hr = step_inputs[step_idx].clone().requires_grad_(True)
+        for lyr in layers_ref:
+            hr, _ = lyr(hr)
+        out_ref = hr
+        out_ref.backward(step_cots[step_idx])
+        opt_ref.step()
+        opt_ref.zero_grad(set_to_none=True)
+
+        torch.testing.assert_close(out_opt, out_ref, rtol=1e-5, atol=1e-5, msg=f"step {step_idx} out")
+
+    # Flush remaining pending layers from Step 3 and verify exact parameter parity across all 3 layers!
+    assert flush_all_pipelined_optimizers() == 2
+    assert len(opt_pipe._pending_pipe_layers) == 0
+    for i, (l_opt, l_ref) in enumerate(zip(layers_opt, layers_ref, strict=True)):
+        for (name, p_o), (_, p_r) in zip(l_opt.named_parameters(), l_ref.named_parameters(), strict=True):
+            torch.testing.assert_close(p_o, p_r, rtol=1e-5, atol=1e-5, msg=f"L{i}.{name}")
 
 
 if __name__ == "__main__":
