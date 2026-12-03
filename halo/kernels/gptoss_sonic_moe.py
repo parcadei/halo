@@ -55,8 +55,8 @@ class _QuackTileConfig(NamedTuple):
 
 
 class _QuackBackendPlan(NamedTuple):
-    """Resolved per-(device, dtype) grouped-GEMM backend plan allowing independent tile/backend
-    selection for ``varlen_m`` (forward/dX) and ``varlen_k`` (dW1/dW2)."""
+    """Resolved per-(device, dtype, shape) grouped-GEMM backend plan allowing independent per-op tile/backend
+    selection across ``fc1``, ``fc2``, ``dx2``, ``dx1``, ``dw1``, and ``dw2``."""
 
     mode: str
     varlen_m_cfg: _QuackTileConfig | None
@@ -65,19 +65,30 @@ class _QuackBackendPlan(NamedTuple):
     varlen_k_lpt: bool = False
     zeros_empty_varlen_k: bool = False
     supports_add_to_output: bool = False
+    cfg_fc1: _QuackTileConfig | None = None
+    cfg_fc2: _QuackTileConfig | None = None
+    cfg_dx2: _QuackTileConfig | None = None
+    cfg_dx1: _QuackTileConfig | None = None
+    cfg_dw1: _QuackTileConfig | None = None
+    cfg_dw2: _QuackTileConfig | None = None
+    fc1_mode: str = ""
+    dx2_mode: str = ""
 
 
 # Valid SM90 gather_A-legal 2-warpgroup candidates (cluster_n=1, tile_n != 208, is_dynamic_persistent=False):
-# 128x192_pp / 128x256_pp are 2-WG ping-pong; 256x192/160/128_coop are 2-WG cooperative.
+# 128x192/160/256/128_pp are 2-WG ping-pong; 256x192/160/128_coop are 2-WG cooperative.
 # 160 and 192 divide GptOss hidden/intermediate dims (2880, 5760) with zero N-tile remainder.
 _SM90_QUACK_CANDIDATES: tuple[_QuackTileConfig, ...] = (
     _QuackTileConfig("128x192_pp", 128, 192, 2, 1, True),
+    _QuackTileConfig("128x160_pp", 128, 160, 2, 1, True),
     _QuackTileConfig("128x256_pp", 128, 256, 2, 1, True),
+    _QuackTileConfig("128x128_pp", 128, 128, 2, 1, True),
     _QuackTileConfig("256x192_coop", 256, 192, 2, 1, False),
     _QuackTileConfig("256x160_coop", 256, 160, 2, 1, False),
     _QuackTileConfig("256x128_coop", 256, 128, 2, 1, False),
 )
 _SM90_QUACK_BY_NAME: dict[str, _QuackTileConfig] = {cfg.name: cfg for cfg in _SM90_QUACK_CANDIDATES}
+_QUACK_MAX_REGRESSION_RATIO = 1.00
 
 # Roofline Triton adjoint tiling: 1024 bf16 elems / 128 threads (4 warps) = 8 bf16/thread (LDG.128/STG.128),
 # keeping register pressure ~24-40 regs/thread with zero local-memory spilling on hidden/inter=2880 (3 tiles).
@@ -159,12 +170,12 @@ def _two_wave_bwd_mode() -> str:
 # Per-(dispatch_group_id, forward_generation) rank-uniform decision cache for 2-wave token-split overlap.
 _two_wave_gen_cache: dict[tuple[int, int], bool] = {}
 
-# Cached per-(device_index, dtype) QuACK capability probe result & resolved backend plan:
+# Cached per-(device_index, dtype[, num_experts, hidden, intermediate]) QuACK capability probe & backend plan:
 #   "quack_full"        -> varlen_m/k + A_idx + m-major dW2 view verified on 2 distinct buffers
 #   "quack_nmajor_dw2"  -> varlen_m/k + A_idx verified, dW2 written n-major then transposed
 #   "grouped_mm"        -> fallback to torch._grouped_mm / eager
-_quack_mode_cache: dict[tuple[int, torch.dtype], str] = {}
-_quack_plan_cache: dict[tuple[int, torch.dtype], _QuackBackendPlan] = {}
+_quack_mode_cache: dict[tuple, str] = {}
+_quack_plan_cache: dict[tuple, _QuackBackendPlan] = {}
 # Symbolic-layout plan cache bypassing QuACK's shape-keyed _gemm_plan_cache (which misses on every
 # dynamic DeepEP N_recv / total_M). Keyed strictly on layout metadata, never dynamic row counts.
 _quack_direct_plan_cache: dict[tuple, object] = {}
@@ -675,21 +686,53 @@ def _time_cuda_callable_us(fn: Callable, *, warmup: int = 2, iters: int = 6) -> 
     return (start.elapsed_time(end) * 1000.0) / iters
 
 
-def _benchmark_quack_candidates(
+def _best_quack_cfg_time(
+    candidates: list[_QuackTileConfig],
+    run_cfg_fn: Callable[[_QuackTileConfig], None],
+    *,
+    warmup: int = 2,
+    iters: int = 5,
+) -> tuple[_QuackTileConfig | None, float]:
+    best_cfg: _QuackTileConfig | None = None
+    best_us = float("inf")
+    for cfg in candidates:
+        try:
+            t_us = _time_cuda_callable_us(lambda c=cfg: run_cfg_fn(c), warmup=warmup, iters=iters)
+        except Exception:
+            continue
+        if t_us < best_us:
+            best_cfg, best_us = cfg, t_us
+    return best_cfg, best_us
+
+
+def _arbitrate_quack_per_op(
     device: torch.device,
     dtype: torch.dtype,
-    candidates: tuple[_QuackTileConfig, ...],
+    vm_verified: list[_QuackTileConfig],
+    vk_verified: list[tuple[_QuackTileConfig, str]],
     direct_fns: tuple[Callable, Callable],
     *,
     num_experts: int,
     hidden: int,
     intermediate: int,
-) -> tuple[list[tuple[float, _QuackTileConfig | None]], list[tuple[float, _QuackTileConfig | None]], float, float]:
-    """Time ``varlen_m`` and ``varlen_k`` candidates vs ``torch._grouped_mm`` on skewed shapes; temporary CUDA
-    buffers live strictly inside this scope so peak training VRAM is unaffected."""
+) -> tuple[
+    str,
+    _QuackTileConfig | None,
+    _QuackTileConfig | None,
+    str,
+    _QuackTileConfig | None,
+    _QuackTileConfig | None,
+    _QuackTileConfig | None,
+    _QuackTileConfig | None,
+    bool,
+    str,
+]:
+    """Per-operation 3-way tile arbitration across all 6 GPT-OSS MoE GEMM shapes (``fc1``, ``fc2``, ``dx2``, ``dx1``,
+    ``dw1``, ``dw2``) on realistic skewed counts. Temporary benchmark buffers stay strictly within this scope."""
     e_bench = max(2, min(num_experts, 32))
     h_bench = max(128, (hidden // 16) * 16)
-    two_m_bench = max(128, ((2 * intermediate) // 16) * 16)
+    m_bench = max(128, (intermediate // 16) * 16)
+    two_m_bench = 2 * m_bench
     wire_bench = ((h_bench + 255) // 256) * 256
     n_recv = 4096
     counts = _skewed_bench_counts(e_bench, n_recv * 4)
@@ -700,64 +743,179 @@ def _benchmark_quack_candidates(
         torch.int32
     )
     a_idx_i32 = ((torch.arange(total_rows, dtype=torch.int32, device=device) * 13) % n_recv).to(torch.int32)
+    a_idx_i64 = a_idx_i32.long()
     x_wire = torch.randn((n_recv, wire_bench), device=device, dtype=dtype) * 0.02
     x_slice = x_wire[:, :h_bench]
     w1 = torch.randn((e_bench, h_bench, two_m_bench), device=device, dtype=dtype) * 0.02
+    w2 = torch.randn((e_bench, m_bench, h_bench), device=device, dtype=dtype) * 0.02
+    act = torch.randn((total_rows, m_bench), device=device, dtype=dtype) * 0.02
     dh = torch.randn((total_rows, two_m_bench), device=device, dtype=dtype) * 0.02
-    out_vm = torch.empty((total_rows, two_m_bench), device=device, dtype=dtype)
-    out_vk = torch.empty((e_bench, h_bench, two_m_bench), device=device, dtype=dtype)
+    out_2m = torch.empty((total_rows, two_m_bench), device=device, dtype=dtype)
+    out_m = torch.empty((total_rows, m_bench), device=device, dtype=dtype)
+    out_h = torch.empty((total_rows, h_bench), device=device, dtype=dtype)
+    out_dw1 = torch.empty((e_bench, h_bench, two_m_bench), device=device, dtype=dtype)
+    out_dw2 = torch.empty((e_bench, m_bench, h_bench), device=device, dtype=dtype)
+    out_dw2_t = torch.empty((e_bench, h_bench, m_bench), device=device, dtype=dtype)
+    tags: list[str] = []
 
-    vm_scores: list[tuple[float, _QuackTileConfig | None]] = []
-    vk_scores: list[tuple[float, _QuackTileConfig | None]] = []
-    # Baseline: PyTorch grouped_mm INCLUDING the gather copy that QuACK's A_idx eliminates.
-    try:
-        gmm_vm_us = _time_cuda_callable_us(lambda: _ref_varlen_m(x_slice, w1, offs, a_idx_i32))
-        vm_scores.append((gmm_vm_us, None))
-    except Exception:
-        gmm_vm_us = float("inf")
-    try:
-        gmm_vk_us = _time_cuda_callable_us(lambda: _ref_varlen_k(x_slice.T, dh, offs, a_idx_i32, transpose_out=False))
-        vk_scores.append((gmm_vk_us, None))
-    except Exception:
-        gmm_vk_us = float("inf")
-
-    for cfg in candidates:
+    def _arb_gathered_vm(label: str, b_mat: torch.Tensor, dst: torch.Tensor) -> tuple[str, _QuackTileConfig | None]:
         try:
-            vm_us = _time_cuda_callable_us(
-                lambda c=cfg: _run_quack_direct_cached(
-                    c,
-                    x_slice,
-                    w1,
-                    out_vm,
-                    cu_seqlens_m=cu_offs,
-                    A_idx=a_idx_i32,
-                    batch_idx_permute=lpt,
-                    direct_fns=direct_fns,
-                )
+            gmm_us = _time_cuda_callable_us(
+                lambda: F.grouped_mm(x_slice.index_select(0, a_idx_i64), b_mat, offs=offs), warmup=2, iters=5
             )
-            vm_scores.append((vm_us, cfg))
         except Exception:
-            pass
+            gmm_us = float("inf")
+        g_cfg, g_us = _best_quack_cfg_time(
+            vm_verified,
+            lambda c: _run_quack_direct_cached(
+                c,
+                x_slice,
+                b_mat,
+                dst,
+                cu_seqlens_m=cu_offs,
+                A_idx=a_idx_i32,
+                batch_idx_permute=lpt,
+                direct_fns=direct_fns,
+            ),
+        )
+        p_cfg, p_us = _best_quack_cfg_time(
+            vm_verified,
+            lambda c: _run_quack_direct_cached(
+                c,
+                x_slice.index_select(0, a_idx_i64),
+                b_mat,
+                dst,
+                cu_seqlens_m=cu_offs,
+                A_idx=None,
+                batch_idx_permute=lpt,
+                direct_fns=direct_fns,
+            ),
+        )
+        if g_cfg is not None and g_us <= min(p_us, gmm_us) * _QUACK_MAX_REGRESSION_RATIO:
+            tags.append(f"{label}=gather:{g_cfg.name}({g_us:.0f}us|plain:{p_us:.0f}us|gmm:{gmm_us:.0f}us)")
+            return "gather", g_cfg
+        if p_cfg is not None and p_us <= gmm_us * _QUACK_MAX_REGRESSION_RATIO:
+            tags.append(f"{label}=plain:{p_cfg.name}({p_us:.0f}us|gather:{g_us:.0f}us|gmm:{gmm_us:.0f}us)")
+            return "plain", p_cfg
+        tags.append(f"{label}=gmm({gmm_us:.0f}us|gather:{g_us:.0f}us|plain:{p_us:.0f}us)")
+        return "grouped_mm", None
+
+    def _arb_plain_vm(
+        label: str, a_mat: torch.Tensor, b_mat: torch.Tensor, dst: torch.Tensor
+    ) -> _QuackTileConfig | None:
         try:
-            vk_us = _time_cuda_callable_us(
-                lambda c=cfg: _run_quack_direct_cached(
+            gmm_us = _time_cuda_callable_us(lambda: F.grouped_mm(a_mat, b_mat, offs=offs), warmup=2, iters=5)
+        except Exception:
+            gmm_us = float("inf")
+        p_cfg, p_us = _best_quack_cfg_time(
+            vm_verified,
+            lambda c: _run_quack_direct_cached(
+                c, a_mat, b_mat, dst, cu_seqlens_m=cu_offs, A_idx=None, batch_idx_permute=lpt, direct_fns=direct_fns
+            ),
+        )
+        if p_cfg is not None and p_us <= gmm_us * _QUACK_MAX_REGRESSION_RATIO:
+            tags.append(f"{label}={p_cfg.name}({p_us:.0f}us|gmm:{gmm_us:.0f}us)")
+            return p_cfg
+        tags.append(f"{label}=gmm({gmm_us:.0f}us|best:{p_cfg.name if p_cfg else 'none'}:{p_us:.0f}us)")
+        return None
+
+    fc1_mode, cfg_fc1 = _arb_gathered_vm("fc1", w1, out_2m)
+    dx2_mode, cfg_dx2 = _arb_gathered_vm("dx2", w2.transpose(-1, -2), out_m)
+    cfg_fc2 = _arb_plain_vm("fc2", act, w2, out_h)
+    cfg_dx1 = _arb_plain_vm("dx1", dh, w1.transpose(-1, -2), out_h)
+
+    vk_all_cfgs = [cfg for cfg, _ in vk_verified]
+    vk_full_cfgs = [cfg for cfg, mode in vk_verified if mode == "quack_full"]
+    try:
+        gmm_dw1_us = _time_cuda_callable_us(
+            lambda: F.grouped_mm(x_slice.index_select(0, a_idx_i64).T, dh, offs=offs), warmup=2, iters=5
+        )
+    except Exception:
+        gmm_dw1_us = float("inf")
+    dw1_cfg, dw1_us = _best_quack_cfg_time(
+        vk_all_cfgs,
+        lambda c: _run_quack_direct_cached(
+            c,
+            x_slice.T,
+            dh,
+            out_dw1,
+            cu_seqlens_k=cu_offs,
+            A_idx=a_idx_i32,
+            batch_idx_permute=None,
+            direct_fns=direct_fns,
+        ),
+    )
+    if dw1_cfg is not None and dw1_us <= gmm_dw1_us * _QUACK_MAX_REGRESSION_RATIO:
+        cfg_dw1: _QuackTileConfig | None = dw1_cfg
+        tags.append(f"dw1={dw1_cfg.name}({dw1_us:.0f}us|gmm:{gmm_dw1_us:.0f}us)")
+    else:
+        cfg_dw1 = None
+        tags.append(f"dw1=gmm({gmm_dw1_us:.0f}us|best:{dw1_cfg.name if dw1_cfg else 'none'}:{dw1_us:.0f}us)")
+
+    try:
+        gmm_dw2_us = _time_cuda_callable_us(
+            lambda: F.grouped_mm(act.T, x_slice.index_select(0, a_idx_i64), offs=offs), warmup=2, iters=5
+        )
+    except Exception:
+        gmm_dw2_us = float("inf")
+    dw2_nmajor = False
+    if vk_full_cfgs:
+        dw2_cfg, dw2_us = _best_quack_cfg_time(
+            vk_full_cfgs,
+            lambda c: _run_quack_direct_cached(
+                c,
+                x_slice.T,
+                act,
+                out_dw2.transpose(-1, -2),
+                cu_seqlens_k=cu_offs,
+                A_idx=a_idx_i32,
+                batch_idx_permute=None,
+                direct_fns=direct_fns,
+            ),
+        )
+        if dw2_cfg is not None and dw2_us <= gmm_dw2_us * _QUACK_MAX_REGRESSION_RATIO:
+            cfg_dw2: _QuackTileConfig | None = dw2_cfg
+            tags.append(f"dw2={dw2_cfg.name}({dw2_us:.0f}us|gmm:{gmm_dw2_us:.0f}us)")
+        else:
+            cfg_dw2 = None
+            tags.append(f"dw2=gmm({gmm_dw2_us:.0f}us|best:{dw2_cfg.name if dw2_cfg else 'none'}:{dw2_us:.0f}us)")
+    else:
+        dw2_nmajor = True
+        dw2_cfg, dw2_us = _best_quack_cfg_time(
+            vk_all_cfgs,
+            lambda c: (
+                _run_quack_direct_cached(
                     c,
                     x_slice.T,
-                    dh,
-                    out_vk,
+                    act,
+                    out_dw2_t,
                     cu_seqlens_k=cu_offs,
                     A_idx=a_idx_i32,
                     batch_idx_permute=None,
                     direct_fns=direct_fns,
-                )
-            )
-            vk_scores.append((vk_us, cfg))
-        except Exception:
-            pass
+                ),
+                out_dw2_t.transpose(-1, -2).contiguous(),
+            ),
+        )
+        if dw2_cfg is not None and dw2_us <= gmm_dw2_us * _QUACK_MAX_REGRESSION_RATIO:
+            cfg_dw2 = dw2_cfg
+            tags.append(f"dw2=nmajor:{dw2_cfg.name}({dw2_us:.0f}us|gmm:{gmm_dw2_us:.0f}us)")
+        else:
+            cfg_dw2 = None
+            tags.append(f"dw2=gmm({gmm_dw2_us:.0f}us|best:{dw2_cfg.name if dw2_cfg else 'none'}:{dw2_us:.0f}us)")
 
-    vm_scores.sort(key=lambda item: item[0])
-    vk_scores.sort(key=lambda item: item[0])
-    return vm_scores, vk_scores, gmm_vm_us, gmm_vk_us
+    return (
+        fc1_mode,
+        cfg_fc1,
+        cfg_fc2,
+        dx2_mode,
+        cfg_dx2,
+        cfg_dx1,
+        cfg_dw1,
+        cfg_dw2,
+        dw2_nmajor,
+        ", ".join(tags),
+    )
 
 
 def _select_best_quack_plan(
@@ -768,8 +926,8 @@ def _select_best_quack_plan(
     hidden: int = 2880,
     intermediate: int = 2880,
 ) -> tuple[_QuackBackendPlan, str]:
-    """Benchmark SM90 Cooperative/Ping-Pong QuACK tile configs against ``torch._grouped_mm`` independently for
-    ``varlen_m`` and ``varlen_k`` on realistic skewed GPT-OSS shapes, then verify parity on the winners."""
+    """Verify SM90 Cooperative/Ping-Pong QuACK tile configs and arbitrate all 6 GPT-OSS MoE GEMM operations
+    (``fc1``, ``fc2``, ``dx2``, ``dx1``, ``dw1``, ``dw2``) independently against ``torch._grouped_mm``."""
     override = _quack_config_override()
     if override == "grouped_mm":
         return _QuackBackendPlan("grouped_mm", None, None), "override=grouped_mm"
@@ -806,10 +964,11 @@ def _select_best_quack_plan(
         zeros_empty, supports_add = _probe_quack_varlen_k_features(
             runner, device=device, dtype=dtype, dw2_nmajor=dw2_nmajor, varlen_k_lpt=vk_lpt
         )
+        direct_cfg = cfg if direct_fns is not None else None
         plan = _QuackBackendPlan(
             mode,
-            cfg if direct_fns is not None else None,
-            cfg if direct_fns is not None else None,
+            direct_cfg,
+            direct_cfg,
             dw2_nmajor=dw2_nmajor,
             varlen_k_lpt=vk_lpt,
             zeros_empty_varlen_k=zeros_empty,
@@ -821,23 +980,10 @@ def _select_best_quack_plan(
             f"vk_lpt={vk_lpt}, zeros_empty={zeros_empty}, add_out={supports_add}",
         )
 
-    vm_scores, vk_scores, gmm_vm_us, gmm_vk_us = _benchmark_quack_candidates(
-        device,
-        dtype,
-        candidates,
-        direct_fns,
-        num_experts=num_experts,
-        hidden=hidden,
-        intermediate=intermediate,
-    )
-
-    # Pick fastest verified varlen_m config (or grouped_mm if it beat every verified QuACK config).
-    best_vm_cfg: _QuackTileConfig | None = None
-    best_vm_us = gmm_vm_us
-    for us, cfg in vm_scores:
-        if cfg is None:
-            best_vm_cfg, best_vm_us = None, us
-            break
+    # Verify each candidate once on tiny distinct-buffer/dynamic-shape parity checks before timing real shapes.
+    vm_verified: list[_QuackTileConfig] = []
+    vk_verified: list[tuple[_QuackTileConfig, str]] = []
+    for cfg in candidates:
         runner = _make_direct_quack_runner(cfg, direct_fns=direct_fns)
         if (
             verify_quack_distinct_buffer_parity(
@@ -845,35 +991,70 @@ def _select_best_quack_plan(
             )
             != "grouped_mm"
         ):
-            best_vm_cfg, best_vm_us = cfg, us
-            break
-
-    # Pick fastest verified varlen_k config (and probe m-major dW2, varlen_k LPT, zeros_empty, add_to_output).
-    best_vk_cfg: _QuackTileConfig | None = None
-    best_vk_us = gmm_vk_us
-    dw2_nmajor = False
-    vk_lpt = False
-    zeros_empty = False
-    supports_add = False
-    for us, cfg in vk_scores:
-        if cfg is None:
-            best_vk_cfg, best_vk_us = None, us
-            break
-        runner = _make_direct_quack_runner(cfg, direct_fns=direct_fns)
+            vm_verified.append(cfg)
         vk_mode = verify_quack_distinct_buffer_parity(
             runner, device=device, dtype=dtype, check_varlen_m=False, check_varlen_k=True, varlen_k_lpt=False
         )
         if vk_mode != "grouped_mm":
-            best_vk_cfg, best_vk_us = cfg, us
-            dw2_nmajor = vk_mode == "quack_nmajor_dw2"
-            vk_lpt_mode = verify_quack_distinct_buffer_parity(
-                runner, device=device, dtype=dtype, check_varlen_m=False, check_varlen_k=True, varlen_k_lpt=True
+            vk_verified.append((cfg, vk_mode))
+
+    if not vm_verified and not vk_verified:
+        return _QuackBackendPlan("grouped_mm", None, None), "all SM90 QuACK candidates failed parity"
+
+    (
+        fc1_mode,
+        cfg_fc1,
+        cfg_fc2,
+        dx2_mode,
+        cfg_dx2,
+        cfg_dx1,
+        cfg_dw1,
+        cfg_dw2,
+        dw2_nmajor,
+        op_summary,
+    ) = _arbitrate_quack_per_op(
+        device,
+        dtype,
+        vm_verified,
+        vk_verified,
+        direct_fns,
+        num_experts=num_experts,
+        hidden=hidden,
+        intermediate=intermediate,
+    )
+
+    best_vm_cfg = cfg_fc1 or cfg_fc2 or cfg_dx2 or cfg_dx1
+    best_vk_cfg = cfg_dw1 or cfg_dw2
+    vk_winners = tuple(dict.fromkeys(c for c in (cfg_dw1, cfg_dw2) if c is not None))
+    vk_lpt = False
+    zeros_empty = False
+    supports_add = False
+    if vk_winners:
+        vk_mode_by_cfg = dict(vk_verified)
+        vk_lpt = all(
+            verify_quack_distinct_buffer_parity(
+                _make_direct_quack_runner(c, direct_fns=direct_fns),
+                device=device,
+                dtype=dtype,
+                check_varlen_m=False,
+                check_varlen_k=True,
+                varlen_k_lpt=True,
             )
-            vk_lpt = vk_lpt_mode == vk_mode
-            zeros_empty, supports_add = _probe_quack_varlen_k_features(
-                runner, device=device, dtype=dtype, dw2_nmajor=dw2_nmajor, varlen_k_lpt=vk_lpt
+            == vk_mode_by_cfg.get(c, "quack_full")
+            for c in vk_winners
+        )
+        feat_results = [
+            _probe_quack_varlen_k_features(
+                _make_direct_quack_runner(c, direct_fns=direct_fns),
+                device=device,
+                dtype=dtype,
+                dw2_nmajor=dw2_nmajor if c is cfg_dw2 else False,
+                varlen_k_lpt=vk_lpt,
             )
-            break
+            for c in vk_winners
+        ]
+        zeros_empty = all(z for z, _ in feat_results)
+        supports_add = all(a for _, a in feat_results)
 
     if best_vm_cfg is None and best_vk_cfg is None:
         mode = "grouped_mm"
@@ -882,14 +1063,8 @@ def _select_best_quack_plan(
     else:
         mode = "quack_full"
 
-    vm_label = best_vm_cfg.name if best_vm_cfg is not None else "grouped_mm"
-    vk_label = best_vk_cfg.name if best_vk_cfg is not None else "grouped_mm"
-    vm_all = ", ".join(f"{(c.name if c else 'grouped_mm')}={u:.0f}us" for u, c in vm_scores)
-    vk_all = ", ".join(f"{(c.name if c else 'grouped_mm')}={u:.0f}us" for u, c in vk_scores)
     summary = (
-        f"varlen_m={vm_label} ({best_vm_us:.0f}us; [{vm_all}]), "
-        f"varlen_k={vk_label} ({best_vk_us:.0f}us, lpt={vk_lpt}, zeros_empty={zeros_empty}, "
-        f"add_out={supports_add}; [{vk_all}]), direct_plan_cache=True"
+        f"{op_summary}; vk_lpt={vk_lpt}, zeros_empty={zeros_empty}, add_out={supports_add}, direct_plan_cache=True"
     )
     return (
         _QuackBackendPlan(
@@ -900,9 +1075,33 @@ def _select_best_quack_plan(
             varlen_k_lpt=vk_lpt,
             zeros_empty_varlen_k=zeros_empty,
             supports_add_to_output=supports_add,
+            cfg_fc1=cfg_fc1,
+            cfg_fc2=cfg_fc2,
+            cfg_dx2=cfg_dx2,
+            cfg_dx1=cfg_dx1,
+            cfg_dw1=cfg_dw1,
+            cfg_dw2=cfg_dw2,
+            fc1_mode=fc1_mode,
+            dx2_mode=dx2_mode,
         ),
         summary,
     )
+
+
+def _lookup_quack_plan(
+    device: torch.device,
+    dtype: torch.dtype,
+    *,
+    num_experts: int | None = None,
+    hidden: int | None = None,
+    intermediate: int | None = None,
+) -> _QuackBackendPlan | None:
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    if num_experts is not None and hidden is not None and intermediate is not None:
+        plan = _quack_plan_cache.get((dev_idx, dtype, num_experts, hidden, intermediate))
+        if plan is not None:
+            return plan
+    return _quack_plan_cache.get((dev_idx, dtype))
 
 
 def resolve_quack_mode(
@@ -913,27 +1112,30 @@ def resolve_quack_mode(
     hidden: int = 2880,
     intermediate: int = 2880,
 ) -> str:
-    """Resolve and cache the QuACK grouped-GEMM capability and fastest verified tile plan on ``(device, dtype)``."""
+    """Resolve and cache the QuACK grouped-GEMM capability and fastest verified per-op tile plan."""
     if not quack_moe_enabled() or device.type != "cuda" or dtype not in (torch.bfloat16, torch.float16):
         return "grouped_mm"
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    key = (dev_idx, dtype)
-    cached = _quack_mode_cache.get(key)
+    shape_key = (dev_idx, dtype, num_experts, hidden, intermediate)
+    base_key = (dev_idx, dtype)
+    cached = _quack_mode_cache.get(shape_key)
     if cached is not None:
         return cached
     if torch.cuda.get_device_capability(dev_idx)[0] < 9:
-        _quack_mode_cache[key] = "grouped_mm"
-        _quack_plan_cache[key] = _QuackBackendPlan("grouped_mm", None, None)
+        plan = _QuackBackendPlan("grouped_mm", None, None)
+        _quack_mode_cache[shape_key] = _quack_mode_cache[base_key] = "grouped_mm"
+        _quack_plan_cache[shape_key] = _quack_plan_cache[base_key] = plan
         return "grouped_mm"
     if _load_quack_direct() is None and _load_quack_gemm() is None:
-        _quack_mode_cache[key] = "grouped_mm"
-        _quack_plan_cache[key] = _QuackBackendPlan("grouped_mm", None, None)
+        plan = _QuackBackendPlan("grouped_mm", None, None)
+        _quack_mode_cache[shape_key] = _quack_mode_cache[base_key] = "grouped_mm"
+        _quack_plan_cache[shape_key] = _quack_plan_cache[base_key] = plan
         return "grouped_mm"
     plan, summary = _select_best_quack_plan(
         torch.device("cuda", dev_idx), dtype, num_experts=num_experts, hidden=hidden, intermediate=intermediate
     )
-    _quack_plan_cache[key] = plan
-    _quack_mode_cache[key] = plan.mode
+    _quack_plan_cache[shape_key] = _quack_plan_cache[base_key] = plan
+    _quack_mode_cache[shape_key] = _quack_mode_cache[base_key] = plan.mode
     if is_global_main_process():
         logger.info(f"GptOss SonicMoE grouped GEMM backend on {dtype}: {plan.mode} ({summary})")
     return plan.mode
@@ -989,6 +1191,40 @@ def _alloc_varlen_k_output(
     return torch.empty(shape, device=device, dtype=dtype)
 
 
+def _resolve_varlen_m_op(plan: _QuackBackendPlan | None, op_kind: str) -> tuple[str, _QuackTileConfig | None]:
+    """Return ``(dispatch_mode, tile_cfg)`` for a ``varlen_m`` op (``fc1``/``fc2``/``dx2``/``dx1``)."""
+    if plan is None:
+        return "default", None
+    has_per_op = bool(plan.fc1_mode or plan.dx2_mode)
+    if has_per_op:
+        if op_kind == "fc1":
+            return plan.fc1_mode, plan.cfg_fc1
+        if op_kind == "dx2":
+            return plan.dx2_mode, plan.cfg_dx2
+        if op_kind == "fc2":
+            return ("plain", plan.cfg_fc2) if plan.cfg_fc2 is not None else ("grouped_mm", None)
+        if op_kind == "dx1":
+            return ("plain", plan.cfg_dx1) if plan.cfg_dx1 is not None else ("grouped_mm", None)
+    if plan.varlen_m_cfg is None:
+        return "grouped_mm", None
+    return "default", plan.varlen_m_cfg
+
+
+def _resolve_varlen_k_op(plan: _QuackBackendPlan | None, op_kind: str) -> tuple[bool, _QuackTileConfig | None]:
+    """Return ``(force_grouped_mm, tile_cfg)`` for a ``varlen_k`` op (``dw1``/``dw2``)."""
+    if plan is None:
+        return False, None
+    has_per_op = bool(plan.fc1_mode or plan.dx2_mode)
+    if has_per_op:
+        if op_kind == "dw1":
+            return (plan.cfg_dw1 is None), plan.cfg_dw1
+        if op_kind == "dw2":
+            return (plan.cfg_dw2 is None), plan.cfg_dw2
+    if plan.varlen_k_cfg is None:
+        return True, None
+    return False, plan.varlen_k_cfg
+
+
 def sonic_varlen_m_gemm(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -1000,6 +1236,7 @@ def sonic_varlen_m_gemm(
     mode: str = "grouped_mm",
     out: torch.Tensor | None = None,
     plan: _QuackBackendPlan | None = None,
+    op_kind: str = "",
 ) -> torch.Tensor:
     """Compute grouped ``A[A_idx] @ B`` with cached-plan QuACK SM90 persistent WGMMA + gather_A when active,
     else ``grouped_mm``. Writes into ``out`` when provided."""
@@ -1009,27 +1246,32 @@ def sonic_varlen_m_gemm(
         return out if out is not None else A.new_empty((0, out_n))
     if mode.startswith("quack") and cu_offs is not None and A.is_cuda:
         if plan is None:
-            dev_idx = A.device.index if A.device.index is not None else torch.cuda.current_device()
-            plan = _quack_plan_cache.get((dev_idx, A.dtype))
-        if plan is not None and plan.varlen_m_cfg is None:
+            plan = _lookup_quack_plan(A.device, A.dtype)
+        op_mode, op_cfg = _resolve_varlen_m_op(plan, op_kind)
+        if op_mode == "grouped_mm":
             res = _ref_varlen_m(A, B, offs_i32, A_idx_i32)
             if out is not None:
                 out.copy_(res)
                 return out
             return res
-        if A.stride(-1) != 1:
-            A = A.contiguous()
+        a_src = A
+        a_idx_use = A_idx_i32
+        if op_mode == "plain" and a_idx_use is not None:
+            a_src = a_src.index_select(0, a_idx_use.long())
+            a_idx_use = None
+        if a_src.stride(-1) != 1:
+            a_src = a_src.contiguous()
         cu_m = cu_offs if cu_offs.dtype is torch.int32 else cu_offs.to(torch.int32)
         a_idx = (
-            None if A_idx_i32 is None else (A_idx_i32 if A_idx_i32.dtype is torch.int32 else A_idx_i32.to(torch.int32))
+            None if a_idx_use is None else (a_idx_use if a_idx_use.dtype is torch.int32 else a_idx_use.to(torch.int32))
         )
         perm = None if lpt_perm is None else (lpt_perm if lpt_perm.dtype is torch.int32 else lpt_perm.to(torch.int32))
-        dst = out if out is not None else torch.empty((total_m, out_n), device=A.device, dtype=A.dtype)
+        dst = out if out is not None else torch.empty((total_m, out_n), device=a_src.device, dtype=a_src.dtype)
         direct = _quack_direct_fns if _quack_direct_checked else _load_quack_direct()
-        if plan is not None and plan.varlen_m_cfg is not None and direct is not None:
+        if op_cfg is not None and direct is not None:
             _run_quack_direct_cached(
-                plan.varlen_m_cfg,
-                A,
+                op_cfg,
+                a_src,
                 B,
                 dst,
                 cu_seqlens_m=cu_m,
@@ -1041,7 +1283,7 @@ def sonic_varlen_m_gemm(
         gemm_fn = _load_quack_gemm()
         if gemm_fn is not None:
             gemm_fn(
-                A,
+                a_src,
                 B,
                 out=dst,
                 cu_seqlens_m=cu_m,
@@ -1071,6 +1313,7 @@ def sonic_varlen_k_gemm(
     mode: str = "grouped_mm",
     accum_into: torch.Tensor | None = None,
     plan: _QuackBackendPlan | None = None,
+    op_kind: str = "",
 ) -> torch.Tensor:
     """Compute grouped weight gradient ``A_m_major[:, A_idx] @ B_kn`` (or its transpose for ``dW2``).
     When ``accum_into`` is provided, accumulates in-place (via QuACK ``add_to_output=True`` when verified,
@@ -1083,9 +1326,9 @@ def sonic_varlen_k_gemm(
         return accum_into if accum_into is not None else B_kn.new_zeros(out_shape)
     if mode.startswith("quack") and cu_offs is not None and A_m_major.is_cuda:
         if plan is None:
-            dev_idx = B_kn.device.index if B_kn.device.index is not None else torch.cuda.current_device()
-            plan = _quack_plan_cache.get((dev_idx, B_kn.dtype))
-        if plan is not None and plan.varlen_k_cfg is None:
+            plan = _lookup_quack_plan(B_kn.device, B_kn.dtype)
+        force_gmm, op_cfg = _resolve_varlen_k_op(plan, op_kind)
+        if force_gmm:
             delta = _ref_varlen_k(A_m_major, B_kn, offs_i32, A_idx_i32, transpose_out=transpose_out)
             if accum_into is not None:
                 accum_into.add_(delta)
@@ -1100,7 +1343,7 @@ def sonic_varlen_k_gemm(
             None if A_idx_i32 is None else (A_idx_i32 if A_idx_i32.dtype is torch.int32 else A_idx_i32.to(torch.int32))
         )
         direct = _quack_direct_fns if _quack_direct_checked else _load_quack_direct()
-        use_direct = plan is not None and plan.varlen_k_cfg is not None and direct is not None
+        use_direct = op_cfg is not None and direct is not None
         zeros_empty = bool(plan.zeros_empty_varlen_k) if plan is not None else False
         can_add_in_place = (
             accum_into is not None
@@ -1112,11 +1355,17 @@ def sonic_varlen_k_gemm(
         )
         vk_perm = (
             lpt_perm
-            if (use_direct and plan.varlen_k_lpt and lpt_perm is not None and lpt_perm.dtype is torch.int32)
+            if (
+                use_direct
+                and plan is not None
+                and plan.varlen_k_lpt
+                and lpt_perm is not None
+                and lpt_perm.dtype is torch.int32
+            )
             else None
         )
         if use_direct:
-            cfg = plan.varlen_k_cfg
+            cfg = op_cfg
             if can_add_in_place and accum_into is not None:
                 target = accum_into.transpose(-1, -2) if transpose_out else accum_into
                 _run_quack_direct_cached(
@@ -1662,6 +1911,16 @@ def _sonic_gather_reduce_dx(dx_sorted: torch.Tensor, inv_map: torch.Tensor, wire
     return out
 
 
+def _finalize_deferred_bias(
+    grad_or_partial: torch.Tensor | None, target_dtype: torch.dtype | None
+) -> torch.Tensor | None:
+    """Finalize a split-partial ``[num_splits, num_experts, width]`` fp32 bias buffer into ``target_dtype``, or
+    pass through an already-reduced 2D gradient unchanged."""
+    if grad_or_partial is not None and grad_or_partial.ndim == 3 and target_dtype is not None:
+        return _reduce_splits_to_dtype(grad_or_partial, target_dtype)
+    return grad_or_partial
+
+
 def _sonic_db2_and_ds_bias(
     grad_out: torch.Tensor,
     down_bias: torch.Tensor | None,
@@ -1674,6 +1933,7 @@ def _sonic_db2_and_ds_bias(
     need_db2: bool,
     need_ds: bool,
     partial_ds_bias_out: torch.Tensor | None = None,
+    defer_split_reduce: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     num_experts = offs_i32.shape[0]
     n_sorted = sorted_token_idx.shape[0]
@@ -1746,7 +2006,7 @@ def _sonic_db2_and_ds_bias(
         num_warps=_SONIC_NUM_WARPS,
     )
     if need_db2 and num_splits > 1:
-        db2 = _reduce_splits_to_dtype(partial, down_bias.dtype)
+        db2 = partial if defer_split_reduce else _reduce_splits_to_dtype(partial, down_bias.dtype)
     if not need_ds_bias:
         return db2, None
     if partial_ds_bias_out is not None:
@@ -1773,6 +2033,7 @@ def _sonic_dglu_ds_aprime_db1(
     a_prime_out: torch.Tensor | None = None,
     shared_partial_ds: torch.Tensor | None = None,
     partial_ds_row_offset: int = 0,
+    defer_split_reduce: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     n_rows, two_m = gate_up.shape
     width = two_m // 2
@@ -1904,7 +2165,7 @@ def _sonic_dglu_ds_aprime_db1(
         num_warps=_SONIC_NUM_WARPS,
     )
     if write_db1 and num_splits > 1:
-        db1 = _reduce_splits_to_dtype(partial_db1, gate_up_bias.dtype)
+        db1 = partial_db1 if defer_split_reduce else _reduce_splits_to_dtype(partial_db1, gate_up_bias.dtype)
     ds = None
     if need_ds:
         if shared_partial_ds is not None:
@@ -2007,7 +2268,13 @@ def _sonic_expert_forward_body(
     n_sorted = int(a_idx_i32.shape[0])
     width = w2_c.shape[1]
     plan = (
-        _quack_plan_cache.get((recv_x.device.index if recv_x.device.index is not None else 0, output_dtype))
+        _lookup_quack_plan(
+            recv_x.device,
+            output_dtype,
+            num_experts=int(w1_c.shape[0]),
+            hidden=hidden_dim,
+            intermediate=width,
+        )
         if (quack_mode.startswith("quack") and recv_x.is_cuda)
         else None
     )
@@ -2021,6 +2288,7 @@ def _sonic_expert_forward_body(
         lpt_perm=lpt_perm,
         mode=quack_mode,
         plan=plan,
+        op_kind="fc1",
     )
     cast_bf16_b1 = gate_up.dtype == torch.bfloat16 and (b1 is None or b1.dtype == torch.bfloat16)
     gated_buf = arena.get("gated_fwd", n_sorted, width, device=gate_up.device, dtype=gate_up.dtype) if arena else None
@@ -2038,6 +2306,7 @@ def _sonic_expert_forward_body(
         mode=quack_mode,
         out=down_buf,
         plan=plan,
+        op_kind="fc2",
     )
     del gated
     cast_bf16_b2 = down_out.dtype == torch.bfloat16 and (b2 is None or b2.dtype == torch.bfloat16)
@@ -2074,6 +2343,7 @@ def _sonic_expert_backward_dx_and_db(
     need_db1: bool,
     need_db2: bool,
     slot_suffix: str = "",
+    defer_bias_reduce: bool = False,
 ) -> tuple[
     torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None
 ]:
@@ -2087,7 +2357,13 @@ def _sonic_expert_backward_dx_and_db(
     width = two_m // 2
     arena = _get_scratch_arena(go_c.device) if _scratch_arena_enabled() else None
     plan = (
-        _quack_plan_cache.get((go_c.device.index if go_c.device.index is not None else 0, output_dtype))
+        _lookup_quack_plan(
+            go_c.device,
+            output_dtype,
+            num_experts=int(w1_c.shape[0]),
+            hidden=hidden_dim,
+            intermediate=width,
+        )
         if (quack_mode.startswith("quack") and go_c.is_cuda)
         else None
     )
@@ -2106,6 +2382,7 @@ def _sonic_expert_backward_dx_and_db(
         mode=quack_mode,
         out=da_buf,
         plan=plan,
+        op_kind="dx2",
     )
 
     shared_partial_ds: torch.Tensor | None = None
@@ -2131,6 +2408,7 @@ def _sonic_expert_backward_dx_and_db(
         need_db2=need_db2,
         need_ds=need_ds,
         partial_ds_bias_out=partial_ds_bias_out,
+        defer_split_reduce=defer_bias_reduce,
     )
     # B3: fused recompute A + ds + A' = s*A + dH + d_b1 (BLOCK_W=1024, num_warps=4, LDG.128/STG.128).
     cast_bf16_b1 = gate_up.dtype == torch.bfloat16 and (b1 is None or b1.dtype == torch.bfloat16)
@@ -2159,6 +2437,7 @@ def _sonic_expert_backward_dx_and_db(
         a_prime_out=a_prime_buf,
         shared_partial_ds=shared_partial_ds,
         partial_ds_row_offset=partial_ds_offset,
+        defer_split_reduce=defer_bias_reduce,
     )
     del da_tilde, ds_bias, shared_partial_ds
 
@@ -2180,6 +2459,7 @@ def _sonic_expert_backward_dx_and_db(
             mode=quack_mode,
             out=dx_sorted_buf,
             plan=plan,
+            op_kind="dx1",
         )
         dx_recv = _sonic_gather_reduce_dx(dx_sorted, inv_map, wire_hidden)
         del dx_sorted
@@ -2211,7 +2491,13 @@ def _sonic_expert_backward_dw(
     """Deferred weight gradients ``dW2 = (A')^T @ dO[tok]`` and ``dW1 = X[tok]^T @ dH``, designed to execute on
     the compute stream concurrently with async DeepEP ``dispatch_backward``."""
     plan = (
-        _quack_plan_cache.get((recv_x.device.index if recv_x.device.index is not None else 0, output_dtype))
+        _lookup_quack_plan(
+            recv_x.device,
+            output_dtype,
+            num_experts=int(offs_i32.shape[0]),
+            hidden=hidden_dim,
+            intermediate=int(a_prime.shape[1]),
+        )
         if (quack_mode.startswith("quack") and recv_x.is_cuda)
         else None
     )
@@ -2232,6 +2518,7 @@ def _sonic_expert_backward_dw(
             mode=quack_mode,
             accum_into=in_place_w2,
             plan=plan,
+            op_kind="dw2",
         )
         if in_place_w2 is not None:
             dw2 = dw2_part
@@ -2259,6 +2546,7 @@ def _sonic_expert_backward_dw(
             mode=quack_mode,
             accum_into=in_place_w1,
             plan=plan,
+            op_kind="dw1",
         )
         if in_place_w1 is not None:
             dw1 = dw1_part
@@ -2450,11 +2738,11 @@ def _resolve_two_wave_backward(
     """Rank-uniform gating for 4/4 Dual-Chunk (Split-Sandwich) DeepEP <-> SonicMoE overlap strictly on 2 streams
     (``default_stream`` + DeepEP ``comm_stream``).
 
-    Activates when ``T >= 512`` and ``(T * top_k) // E_local >= 512`` (at least 256 rows/expert per half-wave =
-    2+ QuACK 128-row tiles): enables EP2 ``T >= 2048`` (``4k``, ``8k``, ``16k``) and EP8 ``T >= 512`` (``1k..32k``),
-    while keeping EP2 ``1024x1`` on zero-overhead 1-wave. Caches a single MIN consensus per
-    ``(dispatch_group, forward_generation)`` so every rank agrees even on unbalanced batches."""
-    del ep_size
+    On small EP groups (e.g. EP2 with ``E_local=16`` and 796 MB/layer weights), splitting into 2 waves doubles
+    expert weight HBM reads while halving per-wave rows/expert into the weight-BW-bound regime under skew.
+    Automatic 2-wave therefore activates only when ``ep_size >= 8`` (4x smaller per-rank weights and larger
+    8-GPU all-to-all latency) AND ``(T * top_k) // E_local >= 2048`` (``>= 1024`` mean rows/expert per half-wave,
+    i.e. ``T >= 2048`` on EP8). Caches a single MIN consensus per ``(dispatch_group, forward_generation)``."""
     mode = _two_wave_bwd_mode()
     if mode in ("0", "false", "no", "off"):
         return False
@@ -2464,7 +2752,9 @@ def _resolve_two_wave_backward(
         return False
     if mode == "force":
         return num_tokens >= 2
-    threshold_tokens = max(512, (512 * max(experts_per_rank, 1) + max(top_k, 1) - 1) // max(top_k, 1))
+    if ep_size < 8:
+        return False
+    threshold_tokens = max(2048, (2048 * max(experts_per_rank, 1) + max(top_k, 1) - 1) // max(top_k, 1))
     group = getattr(dispatcher, "dispatch_group", None)
     if group is None or not dist.is_available() or not dist.is_initialized():
         return num_tokens >= threshold_tokens
@@ -2820,12 +3110,14 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
                 need_ds=need_ds,
                 need_db1=need_db1,
                 need_db2=need_db2,
+                defer_bias_reduce=True,
             )
 
             grad_recv_w = _pack_grad_recv_weights(grad_sw, dest, ctx.recv_weights_shape) if need_ds else None
             del grad_sw
 
-            # Launch async DeepEP dispatch_backward FIRST, then run deferred dW2 + dW1 SECOND on compute stream.
+            # Launch async DeepEP dispatch_backward FIRST, then run deferred dW2 + dW1 + split-bias reductions
+            # SECOND on compute stream to maximize comm/compute overlap without extra weight reads.
             dx_contig = dx_recv if dx_recv.is_contiguous() else dx_recv.contiguous()
             grad_x, grad_w, overlap_evt = backend.dispatch_backward_async(dx_contig, grad_recv_w, ctx.handle)
             try:
@@ -2849,6 +3141,8 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
                     need_dw2=need_dw2,
                 )
                 del dh, a_prime, grad_out
+                db1 = _finalize_deferred_bias(db1, b1.dtype if b1 is not None else None)
+                db2 = _finalize_deferred_bias(db2, b2.dtype if b2 is not None else None)
                 _record_layer_expert_norm_sq(owner, w1, w2, b1, b2, dw1, dw2, db1, db2)
             finally:
                 if overlap_evt is not None:

@@ -44,7 +44,8 @@ class _NormStagingSlot:
         size = _INDEX_ROWS * _MAX_TENSORS_PER_LAUNCH
         self.pinned_index = torch.empty(size, dtype=torch.int64, pin_memory=True)
         self.dev_index = torch.empty(size, dtype=torch.int64, device=device)
-        self.event = torch.cuda.Event()
+        with torch.cuda.device(device):
+            self.event = torch.cuda.Event()
         self.used = False
 
 
@@ -59,12 +60,23 @@ class _NormStagingPool:
         self._cursor = 0
 
     def acquire(self) -> _NormStagingSlot:
-        if len(self._slots) < _STAGING_POOL_SLOTS:
+        # Reuse any already-completed slot BEFORE growing the pool so pin_memory() (cudaHostAlloc)
+        # never stalls the CUDA context on Steps 2..N while backward/clip drains on GPU.
+        n_slots = len(self._slots)
+        for offset in range(n_slots):
+            idx = (self._cursor + offset) % n_slots
+            slot = self._slots[idx]
+            if not slot.used or slot.event.query():
+                self._cursor = (idx + 1) % n_slots
+                return slot
+        if n_slots < _STAGING_POOL_SLOTS:
             slot = _NormStagingSlot(self._device)
             self._slots.append(slot)
+            self._cursor = 0
             return slot
-        slot = self._slots[self._cursor]
-        self._cursor = (self._cursor + 1) % _STAGING_POOL_SLOTS
+        idx = self._cursor
+        slot = self._slots[idx]
+        self._cursor = (idx + 1) % n_slots
         if slot.used and not slot.event.query():
             slot.event.synchronize()
         return slot
@@ -227,21 +239,23 @@ def fused_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
             align_elems = (_VEC_ALIGN_BYTES // accepted[0].element_size()) if is_aligned else 1
             dev_index, slot = _stage_index_table(shard_device, index)
             partials = torch.empty((num_programs,), device=shard_device, dtype=torch.float32)
-            _fused_grad_norm_sq_kernel[(num_programs,)](
-                accepted[0],
-                dev_index,
-                partials,
-                len(accepted),
-                TABLE_SIZE=_MAX_TENSORS_PER_LAUNCH,
-                NUM_HALVINGS=_NUM_HALVINGS,
-                BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
-                BLOCK_SIZE=_BLOCK_SIZE,
-                VEC_ALIGNED=is_aligned,
-                ALIGN_ELEMS=align_elems,
-                num_warps=_NUM_WARPS,
-            )
-            slot.event.record(torch.cuda.current_stream(shard_device))
-            slot.used = True
+            try:
+                _fused_grad_norm_sq_kernel[(num_programs,)](
+                    accepted[0],
+                    dev_index,
+                    partials,
+                    len(accepted),
+                    TABLE_SIZE=_MAX_TENSORS_PER_LAUNCH,
+                    NUM_HALVINGS=_NUM_HALVINGS,
+                    BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
+                    BLOCK_SIZE=_BLOCK_SIZE,
+                    VEC_ALIGNED=is_aligned,
+                    ALIGN_ELEMS=align_elems,
+                    num_warps=_NUM_WARPS,
+                )
+            finally:
+                slot.event.record(torch.cuda.current_stream(shard_device))
+                slot.used = True
             batch_sum = partials.sum(dtype=torch.float32).to(device)
             total = batch_sum if total is None else total + batch_sum
 

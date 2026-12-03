@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.compute import _WARMUP_TOKENS
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.kernels.fused_add_rmsnorm import warm_fused_add_rmsnorm_kernels
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.gptoss_moe_fused import (
     GptOssFusedGluBiasPacked,
@@ -281,6 +282,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
             torch.enable_grad(),
             torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
         ):
+            warm_fused_add_rmsnorm_kernels(hidden, dtype, dtype, device)
             warm_gptoss_moe_kernels(
                 _WARMUP_TOKENS,
                 self.experts_per_rank,

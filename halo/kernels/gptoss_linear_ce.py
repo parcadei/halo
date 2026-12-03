@@ -28,6 +28,9 @@ _CHUNK_ROW_ALIGNMENT = 256
 _MAX_CHUNK_ROWS = 4096
 _MAX_BLOCK_V = 8192
 _MIN_BLOCK_V = 256
+_SCALE_BLOCK_SIZE = 4096
+_SCALE_BLOCKS_PER_PROGRAM = 32
+_SCALE_NUM_WARPS = 8
 
 
 def triton_linear_ce_available() -> bool:
@@ -123,6 +126,58 @@ if triton is not None:
                 is_target = cols_i64 == target
                 grad = tl.where(is_valid, probs - tl.where(is_target, 1.0, 0.0), 0.0)
                 tl.store(logits_ptr + row_base + cols_i64, grad.to(logits_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit(do_not_specialize=["n_elements"])
+    def _inplace_scale_by_fp32_scalar_kernel(
+        x_ptr,
+        scale_ptr,
+        n_elements,
+        BLOCKS_PER_PROGRAM: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        """Vectorized 128-bit streaming in-place multiply ``x *= scale_fp32`` with exact fp32 math (replaces
+        unvectorized mixed-dtype ``elementwise_kernel<128, 4>`` and saves the ``[V, H]`` output allocation)."""
+        pid = tl.program_id(0).to(tl.int64)
+        scale = tl.load(scale_ptr).to(tl.float32)
+        n64 = tl.cast(n_elements, tl.int64)
+        first_block = pid * BLOCKS_PER_PROGRAM
+        total_blocks = tl.cdiv(n64, BLOCK_SIZE)
+        end_block = tl.minimum(first_block + BLOCKS_PER_PROGRAM, total_blocks)
+        full_end = tl.minimum(end_block, n64 // BLOCK_SIZE)
+        lane = tl.arange(0, BLOCK_SIZE).to(tl.int64)
+
+        for block in range(first_block, full_end):
+            offs = block * BLOCK_SIZE + lane
+            vals = tl.load(x_ptr + offs, eviction_policy="evict_first").to(tl.float32)
+            tl.store(x_ptr + offs, (vals * scale).to(x_ptr.dtype.element_ty), eviction_policy="evict_first")
+
+        if end_block > full_end:
+            offs = full_end * BLOCK_SIZE + lane
+            mask = offs < n64
+            vals = tl.load(x_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            tl.store(x_ptr + offs, (vals * scale).to(x_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
+
+
+def _scale_tensor_inplace_fp32(tensor: torch.Tensor, scale_fp32: torch.Tensor) -> torch.Tensor:
+    """Multiply contiguous ``tensor`` in place by 0-dim fp32 ``scale_fp32`` using 128-bit streaming Triton on CUDA."""
+    n = tensor.numel()
+    if n == 0:
+        return tensor
+    if triton is not None and tensor.is_cuda and tensor.is_contiguous():
+        scale_c = scale_fp32 if scale_fp32.is_contiguous() else scale_fp32.contiguous()
+        elems_per_prog = _SCALE_BLOCK_SIZE * _SCALE_BLOCKS_PER_PROGRAM
+        grid = (triton.cdiv(n, elems_per_prog),)
+        _inplace_scale_by_fp32_scalar_kernel[grid](
+            tensor,
+            scale_c,
+            n,
+            BLOCKS_PER_PROGRAM=_SCALE_BLOCKS_PER_PROGRAM,
+            BLOCK_SIZE=_SCALE_BLOCK_SIZE,
+            num_warps=_SCALE_NUM_WARPS,
+        )
+        return tensor
+    tensor.mul_(scale_fp32)
+    return tensor
 
 
 def _chunk_ce_fwd_bwd_inplace(
@@ -223,10 +278,14 @@ class _BigChunkLinearCrossEntropy(torch.autograd.Function):
             ctx.save_for_backward(None, None)
             return zero_loss, predicted
 
-        h_contig = hidden.contiguous()
+        h_contig = hidden if hidden.is_contiguous() else hidden.contiguous()
         w_compute = weight if weight.dtype == h_contig.dtype else weight.to(h_contig.dtype)
-        w_compute = w_compute.contiguous()
-        t_contig = targets.to(dtype=torch.long).contiguous()
+        w_compute = w_compute if w_compute.is_contiguous() else w_compute.contiguous()
+        t_contig = (
+            targets
+            if (targets.dtype is torch.long and targets.is_contiguous())
+            else targets.to(dtype=torch.long).contiguous()
+        )
 
         total_loss = hidden.new_zeros((), dtype=torch.float32)
         predicted = torch.empty((n_rows,), device=hidden.device, dtype=torch.long) if want_predicted else None
@@ -269,6 +328,7 @@ class _BigChunkLinearCrossEntropy(torch.autograd.Function):
         return total_loss, predicted
 
     @staticmethod
+    @torch.autograd.function.once_differentiable
     def backward(ctx, grad_loss: torch.Tensor | None, _grad_pred: torch.Tensor | None):
         if grad_loss is None:
             return None, None, None, None, None, None
@@ -286,9 +346,9 @@ class _BigChunkLinearCrossEntropy(torch.autograd.Function):
             return grad_h, grad_w, None, None, None, None
 
         dh, dW = ctx.saved_tensors
-        grad_scale = grad_loss.to(dtype=torch.float32)
-        grad_h = (dh * grad_scale) if dh is not None else None
-        grad_w = (dW * grad_scale) if dW is not None else None
+        grad_scale = grad_loss if grad_loss.dtype is torch.float32 else grad_loss.to(dtype=torch.float32)
+        grad_h = _scale_tensor_inplace_fp32(dh, grad_scale) if dh is not None else None
+        grad_w = _scale_tensor_inplace_fp32(dW, grad_scale) if dW is not None else None
         return grad_h, grad_w, None, None, None, None
 
 

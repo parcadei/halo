@@ -26,6 +26,7 @@ from transformers.models.gpt_oss import modeling_gpt_oss
 from transformers.models.gpt_oss.modeling_gpt_oss import load_balancing_loss_func
 
 try:
+    from halo.optimizers import adamw_bf16
     from halo.optimizers.adamw_bf16 import (
         _BLOCKS_PER_PROGRAM,
         AdamWBF16,
@@ -35,6 +36,7 @@ try:
         _StaticChunkLayout,
     )
 except ImportError:
+    adamw_bf16 = None
     _BLOCKS_PER_PROGRAM = None
     AdamWBF16 = None
     _cached_param_index = None
@@ -43,7 +45,12 @@ except ImportError:
     _StaticChunkLayout = None
 
 from halo.callbacks import gradient_checkpointing_plan as gc_plan_cb
-from halo.callbacks.gradient_checkpointing_plan import AutoTapeSACCallback, MemoryReader
+from halo.callbacks.gradient_checkpointing_plan import (
+    AutoTapeSACCallback,
+    MemoryReader,
+    StepMemoryProbe,
+    step_memory_across_ranks_additive,
+)
 from halo.callbacks.model_flops import _is_expert_param
 from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.checkpoint.tools.ep_shard_merge import group_expert_weights
@@ -65,10 +72,12 @@ from halo.distributed.fsdp import (
     layers_per_shard_group,
 )
 from halo.distributed.tensor_parallel import local_linears, parallelize_attention
-from halo.kernels import gptoss_sonic_moe
+from halo.kernels import fused_grad_norm, gptoss_sonic_moe
+from halo.kernels.fused_add_rmsnorm import fused_add_rmsnorm, fused_add_rmsnorm_eager
 from halo.kernels.fused_grad_norm import _build_norm_index_table, fused_grad_norm_sq
 from halo.kernels.gptoss_linear_ce import (
     CP_HEAD_CHUNK_BUDGET_BYTES,
+    _scale_tensor_inplace_fp32,
     big_chunk_ce_rows,
     big_chunk_linear_cross_entropy_sum,
 )
@@ -103,7 +112,9 @@ from halo.models.families.gpt_oss import (
 )
 from halo.models.gradient_checkpointing import RecomputeScope, enable_scoped_gradient_checkpointing
 from halo.models.gradient_checkpointing_plan import (
+    AUTO_TAPESAC_DENSE_BUDGET_FRACTION,
     AUTO_TAPESAC_EP_BUDGET_FRACTION,
+    AUTO_TAPESAC_MAX_FRAG_OVERHEAD_FRACTION,
     CHECKPOINTING_OFF,
     StepMemory,
     apply_continuous_checkpointing_policy,
@@ -2063,11 +2074,14 @@ def test_sonic_kernel_restored_fast_tile_and_split_schedule():
     assert not hasattr(gptoss_sonic_moe, "_SONIC_MAX_SPLITS")
     assert set(gptoss_sonic_moe._SM90_QUACK_BY_NAME) == {
         "128x192_pp",
+        "128x160_pp",
         "128x256_pp",
+        "128x128_pp",
         "256x192_coop",
         "256x160_coop",
         "256x128_coop",
     }
+    assert gptoss_sonic_moe._QUACK_MAX_REGRESSION_RATIO == 1.00
     src = inspect.getsource(gptoss_sonic_moe)
     assert 'eviction_policy="evict_first"' in src
     assert "tl.max_contiguous" in src
@@ -2448,18 +2462,26 @@ def test_two_wave_dual_chunk_overlap_gating_and_exact_parity(monkeypatch):
         def _require_recv_counts(self, counts):
             return counts
 
-    # Verify gating thresholds: EP2 1k stays 1-wave (0 launch overhead), EP2 >=2k (incl. 4k/8k) & EP8 >=512 run 2-wave.
+    # Verify roofline gating thresholds: weight-BW-bound EP2/EP4 stay 1-wave (avoids doubling W1/W2 reads and
+    # DeepEP launch overhead), EP8 activates 2-wave at T >= 2048, and HALO_GPTOSS_TWO_WAVE_BWD=force overrides.
     monkeypatch.setenv("HALO_GPTOSS_TWO_WAVE_BWD", "1")
     d_ep2 = _FakeDispatcher(16)
     assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 1024, 4, 16, 2, torch.device("cpu")) is False
-    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 2048, 4, 16, 2, torch.device("cpu")) is True
-    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 4096, 4, 16, 2, torch.device("cpu")) is True
-    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 8192, 4, 16, 2, torch.device("cpu")) is True
-    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 256, 4, 4, 8, torch.device("cpu")) is False
-    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 512, 4, 4, 8, torch.device("cpu")) is True
-    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 1024, 4, 4, 8, torch.device("cpu")) is True
-    monkeypatch.setenv("HALO_GPTOSS_TWO_WAVE_BWD", "0")
+    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 2048, 4, 16, 2, torch.device("cpu")) is False
+    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 4096, 4, 16, 2, torch.device("cpu")) is False
     assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 8192, 4, 16, 2, torch.device("cpu")) is False
+    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 16384, 4, 16, 2, torch.device("cpu")) is False
+    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 4096, 4, 8, 4, torch.device("cpu")) is False
+    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 256, 4, 4, 8, torch.device("cpu")) is False
+    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 512, 4, 4, 8, torch.device("cpu")) is False
+    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 1024, 4, 4, 8, torch.device("cpu")) is False
+    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 2048, 4, 4, 8, torch.device("cpu")) is True
+    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 4096, 4, 4, 8, torch.device("cpu")) is True
+    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 8192, 4, 4, 8, torch.device("cpu")) is True
+    monkeypatch.setenv("HALO_GPTOSS_TWO_WAVE_BWD", "force")
+    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 4096, 4, 16, 2, torch.device("cpu")) is True
+    monkeypatch.setenv("HALO_GPTOSS_TWO_WAVE_BWD", "0")
+    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 8192, 4, 4, 8, torch.device("cpu")) is False
 
     # Verify exact forward + backward numerical parity AND 4/4 async ordering between 1-wave and 2-wave (with empty
     # experts in Wave 1!).
@@ -2866,6 +2888,653 @@ def test_tapesac_pcie_tier_offload_ram_cap_pareto_and_exact_roundtrip(tmp_path):
         torch.testing.assert_close(p_o.grad, p_r.grad, rtol=1e-5, atol=1e-5)
     mgr.clear_step()
     assert mgr._layer_handles == {}
+
+
+def test_quack_per_op_plan_routing_and_shape_keyed_lookup(monkeypatch):
+    """Per-op 3-way QuACK tile routing honors independent fc1/fc2/dx2/dx1/dw1/dw2 plans, grouped_mm fallback,
+    legacy single-config plans, and shape-keyed cache lookup."""
+    c_fc1 = gptoss_sonic_moe._SM90_QUACK_BY_NAME["128x192_pp"]
+    c_fc2 = gptoss_sonic_moe._SM90_QUACK_BY_NAME["128x160_pp"]
+    c_dx2 = gptoss_sonic_moe._SM90_QUACK_BY_NAME["256x160_coop"]
+    c_dw1 = gptoss_sonic_moe._SM90_QUACK_BY_NAME["128x128_pp"]
+
+    plan = gptoss_sonic_moe._QuackBackendPlan(
+        mode="quack_full",
+        varlen_m_cfg=c_fc1,
+        varlen_k_cfg=c_dw1,
+        cfg_fc1=c_fc1,
+        cfg_fc2=c_fc2,
+        cfg_dx2=c_dx2,
+        cfg_dx1=None,
+        cfg_dw1=c_dw1,
+        cfg_dw2=None,
+        fc1_mode="gather",
+        dx2_mode="plain",
+    )
+    assert gptoss_sonic_moe._resolve_varlen_m_op(plan, "fc1") == ("gather", c_fc1)
+    assert gptoss_sonic_moe._resolve_varlen_m_op(plan, "dx2") == ("plain", c_dx2)
+    assert gptoss_sonic_moe._resolve_varlen_m_op(plan, "fc2") == ("plain", c_fc2)
+    assert gptoss_sonic_moe._resolve_varlen_m_op(plan, "dx1") == ("grouped_mm", None)
+    assert gptoss_sonic_moe._resolve_varlen_k_op(plan, "dw1") == (False, c_dw1)
+    assert gptoss_sonic_moe._resolve_varlen_k_op(plan, "dw2") == (True, None)
+
+    # Explicit grouped_mm override on a gathered op forces grouped_mm even though varlen_m_cfg is set.
+    plan_gmm = plan._replace(fc1_mode="grouped_mm", cfg_fc1=None)
+    assert gptoss_sonic_moe._resolve_varlen_m_op(plan_gmm, "fc1") == ("grouped_mm", None)
+
+    # Legacy single-config plan (per-op fields default to None / "") still routes through varlen_m_cfg/varlen_k_cfg.
+    legacy = gptoss_sonic_moe._QuackBackendPlan("quack_full", c_fc1, c_dw1)
+    assert gptoss_sonic_moe._resolve_varlen_m_op(legacy, "fc1") == ("default", c_fc1)
+    assert gptoss_sonic_moe._resolve_varlen_m_op(legacy, "fc2") == ("default", c_fc1)
+    assert gptoss_sonic_moe._resolve_varlen_k_op(legacy, "dw2") == (False, c_dw1)
+
+    # Shape-keyed cache lookup prefers exact (dev_idx, dtype, E, H, M) over (dev_idx, dtype) fallback.
+    fake_cache: dict[tuple, object] = {
+        (0, torch.bfloat16): legacy,
+        (0, torch.bfloat16, 16, 2880, 2880): plan,
+    }
+    monkeypatch.setattr(gptoss_sonic_moe, "_quack_plan_cache", fake_cache)
+    assert (
+        gptoss_sonic_moe._lookup_quack_plan(
+            torch.device("cuda", 0), torch.bfloat16, num_experts=16, hidden=2880, intermediate=2880
+        )
+        is plan
+    )
+    assert (
+        gptoss_sonic_moe._lookup_quack_plan(
+            torch.device("cuda", 0), torch.bfloat16, num_experts=4, hidden=2880, intermediate=2880
+        )
+        is legacy
+    )
+    assert (
+        gptoss_sonic_moe._lookup_quack_plan(
+            torch.device("cuda", 1), torch.bfloat16, num_experts=16, hidden=2880, intermediate=2880
+        )
+        is None
+    )
+
+
+def test_one_wave_deferred_bias_reduction_exact_parity():
+    """Deferring db1/db2 split reductions into the dispatch_backward overlap window matches eager backward exactly."""
+    torch.manual_seed(31)
+    n_tok, top_k, n_exp, hidden, inter = 16, 2, 5, 16, 12
+    # Expert 3 intentionally receives 0 tokens.
+    experts = torch.tensor(
+        [[0, 1], [1, 2], [2, 4], [0, 4]] * 4,
+        dtype=torch.long,
+    )
+    scores = torch.softmax(torch.randn(n_tok, top_k), dim=-1)
+    x = torch.randn(n_tok, hidden)
+    d_out = torch.randn(n_tok, hidden)
+    w1 = torch.randn(n_exp, hidden, 2 * inter) * 0.2
+    w2 = torch.randn(n_exp, inter, hidden) * 0.2
+    b1 = torch.randn(n_exp, 2 * inter) * 0.1
+    b2 = torch.randn(n_exp, hidden) * 0.1
+
+    counts = tuple(int((experts == e).sum().item()) for e in range(n_exp))
+    sorted_tok, sorted_w, sorted_exp, offs, cu_offs, lpt, inv_map, _ = gptoss_sonic_moe.sort_routing_by_expert_sonic(
+        experts, scores, n_exp, counts
+    )
+    _, gate_up, cu_offs, lpt, a_idx, _, _ = gptoss_sonic_moe._sonic_expert_forward_body(
+        x,
+        sorted_w,
+        w1,
+        w2,
+        b1,
+        b2,
+        sorted_tok,
+        sorted_exp,
+        offs,
+        inv_map,
+        counts,
+        hidden,
+        hidden,
+        1.702,
+        7.0,
+        x.dtype,
+        "grouped_mm",
+        cu_offs=cu_offs,
+        lpt_perm=lpt,
+    )
+    dx_e, ds_e, act_e, dh_e, db1_e, db2_e = gptoss_sonic_moe._sonic_expert_backward_dx_and_db(
+        d_out,
+        x,
+        gate_up,
+        sorted_w,
+        w1,
+        w2,
+        b1,
+        b2,
+        sorted_tok,
+        sorted_exp,
+        offs,
+        cu_offs,
+        lpt,
+        a_idx,
+        inv_map,
+        hidden_dim=hidden,
+        wire_hidden=hidden,
+        alpha=1.702,
+        limit=7.0,
+        output_dtype=x.dtype,
+        quack_mode="grouped_mm",
+        need_dx=True,
+        need_ds=True,
+        need_db1=True,
+        need_db2=True,
+        defer_bias_reduce=False,
+    )
+    dx_d, ds_d, act_d, dh_d, db1_raw, db2_raw = gptoss_sonic_moe._sonic_expert_backward_dx_and_db(
+        d_out,
+        x,
+        gate_up,
+        sorted_w,
+        w1,
+        w2,
+        b1,
+        b2,
+        sorted_tok,
+        sorted_exp,
+        offs,
+        cu_offs,
+        lpt,
+        a_idx,
+        inv_map,
+        hidden_dim=hidden,
+        wire_hidden=hidden,
+        alpha=1.702,
+        limit=7.0,
+        output_dtype=x.dtype,
+        quack_mode="grouped_mm",
+        need_dx=True,
+        need_ds=True,
+        need_db1=True,
+        need_db2=True,
+        defer_bias_reduce=True,
+    )
+    db1_d = gptoss_sonic_moe._finalize_deferred_bias(db1_raw, b1.dtype)
+    db2_d = gptoss_sonic_moe._finalize_deferred_bias(db2_raw, b2.dtype)
+    for got, ref in (
+        (dx_d, dx_e),
+        (ds_d, ds_e),
+        (act_d, act_e),
+        (dh_d, dh_e),
+        (db1_d, db1_e),
+        (db2_d, db2_e),
+    ):
+        assert torch.equal(got, ref)
+    assert torch.all(db1_d[3] == 0) and torch.all(db2_d[3] == 0)
+    # Also verify 3D partial-split reduction in _finalize_deferred_bias directly.
+    partials = torch.randn(4, n_exp, hidden, dtype=torch.float32)
+    reduced = gptoss_sonic_moe._finalize_deferred_bias(partials, torch.bfloat16)
+    assert reduced.dtype == torch.bfloat16
+    assert torch.equal(reduced, partials.sum(dim=0).to(torch.bfloat16))
+    assert gptoss_sonic_moe._finalize_deferred_bias(None, torch.bfloat16) is None
+
+
+def test_adamw_bf16_staging_pool_reuse_first_and_sm90_streaming_dispatch(monkeypatch):
+    """_LaunchStagingPool reuses completed slots before allocating new pinned buffers, enforces 16B alignment,
+    records completion events even on launch exceptions, and dispatches SM90 streaming kernel cleanly."""
+    if adamw_bf16 is None:
+        pytest.skip("triton / adamw_bf16 unavailable")
+
+    for k in (1, 2, 7, 15, 256):
+        idx_i64, hp_off_i64, hp_i64, total_i64 = adamw_bf16._packed_i64_layout(k)
+        assert idx_i64 == 7 * k
+        assert hp_off_i64 >= idx_i64 and hp_off_i64 % 2 == 0  # 16-byte aligned start for fp32 hparams
+        assert hp_i64 == 4 * k
+        assert total_i64 == hp_off_i64 + hp_i64
+
+    alloc_count = 0
+
+    class _FakeEvent:
+        def __init__(self, ready: bool = True):
+            self.ready = ready
+            self.sync_calls = 0
+            self.recorded = 0
+
+        def query(self) -> bool:
+            return self.ready
+
+        def synchronize(self) -> None:
+            self.sync_calls += 1
+            self.ready = True
+
+        def record(self, _stream=None) -> None:
+            self.recorded += 1
+
+    class _FakeSlot:
+        def __init__(self, _device, capacity: int):
+            nonlocal alloc_count
+            alloc_count += 1
+            self.capacity = capacity
+            self.event = _FakeEvent(ready=True)
+            self.used = False
+
+    monkeypatch.setattr(adamw_bf16, "_LaunchStagingSlot", _FakeSlot)
+    pool = adamw_bf16._LaunchStagingPool(torch.device("cpu"))
+
+    # Acquire slot 0, mark used & ready -> next acquire reuses slot 0 without allocating a second slot!
+    s0 = pool.acquire(16)
+    s0.used = True
+    s0_again = pool.acquire(16)
+    assert s0_again is s0 and alloc_count == 1
+
+    # While slot 0 is in-flight (not ready), acquiring grows to slot 1.
+    s0.event.ready = False
+    s1 = pool.acquire(16)
+    assert s1 is not s0 and alloc_count == 2
+    s1.used = True
+    s1.event.ready = False
+
+    # Completing slot 0 lets the next acquire immediately reuse slot 0 rather than growing to slot 2.
+    s0.event.ready = True
+    s_reused = pool.acquire(16)
+    assert s_reused is s0 and alloc_count == 2
+
+    # Growing beyond existing capacity reallocates in place without exceeding pool slots.
+    s_big = pool.acquire(512)
+    assert s_big.capacity == 512 and alloc_count == 3
+
+    # Verify _fused_adam_bf16_step records slot completion in finally even if _launch_fused raises.
+    finished: list[object] = []
+    sentinel_slot = _FakeSlot(torch.device("cpu"), 256)
+    monkeypatch.setattr(
+        adamw_bf16,
+        "_resolve_chunk_tables",
+        lambda updates, cache, key, dev: (torch.zeros(7, 1, dtype=torch.int64), torch.zeros(8, 1), 1),
+    )
+    monkeypatch.setattr(adamw_bf16, "_stage_launch_tables", lambda dev, idx, hp: (idx, hp, sentinel_slot))
+    monkeypatch.setattr(adamw_bf16, "_finish_staging_slot", lambda slot, dev: finished.append(slot))
+    monkeypatch.setattr(adamw_bf16, "_tensors_per_launch", lambda _dev: 256)
+    monkeypatch.setattr(adamw_bf16, "_launch_fused", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    p = torch.zeros(16, dtype=torch.bfloat16)
+    upd = adamw_bf16._FusedUpdate(p, (p, p, p, p), (0.9, 0.999, 1e-3, 1.0, 1e-8, 1.0, 0.1, 0.001), 0, (True,) * 5)
+    with pytest.raises(RuntimeError, match="boom"):
+        adamw_bf16._fused_adam_bf16_step([upd], None, None, layout_cache={}, cache_key=("k",))
+    assert finished == [sentinel_slot]
+
+    # Verify _launch_fused routes to _adam_bf16_sr_streaming_kernel with NO_TAIL on SM90 unless _adam_bf16_sr_kernel
+    # is monkeypatched.
+    monkeypatch.undo()
+    stream_calls: list[dict] = []
+    orig_calls: list[dict] = []
+
+    class _CaptureKernel:
+        def __init__(self, sink: list[dict]):
+            self.sink = sink
+
+        def __getitem__(self, grid):
+            def _run(*args, **kwargs):
+                self.sink.append({"grid": grid, **kwargs})
+
+            return _run
+
+    monkeypatch.setattr(adamw_bf16, "_use_streaming_bf16_kernel", lambda _dev: True)
+    monkeypatch.setattr(adamw_bf16, "_adam_bf16_sr_streaming_kernel", _CaptureKernel(stream_calls))
+    p_aligned = torch.zeros(adamw_bf16.SR_BLOCK_SIZE, dtype=torch.bfloat16)
+    upd_aligned = adamw_bf16._FusedUpdate(
+        p_aligned, (p_aligned,) * 4, (0.9, 0.999, 1e-3, 1.0, 1e-8, 1.0, 0.1, 0.001), 0, (True,) * 5
+    )
+    adamw_bf16._launch_fused(
+        [upd_aligned], torch.zeros(7, 1, dtype=torch.int64), torch.zeros(8, 1), 1, None, None, 256
+    )
+    assert len(stream_calls) == 1 and stream_calls[0]["NO_TAIL"] is True
+
+    p_odd = torch.zeros(adamw_bf16.SR_BLOCK_SIZE + 7, dtype=torch.bfloat16)
+    upd_odd = adamw_bf16._FusedUpdate(
+        p_odd, (p_odd,) * 4, (0.9, 0.999, 1e-3, 1.0, 1e-8, 1.0, 0.1, 0.001), 0, (False, True, True, True, True)
+    )
+    adamw_bf16._launch_fused([upd_odd], torch.zeros(7, 1, dtype=torch.int64), torch.zeros(8, 1), 1, None, None, 256)
+    assert len(stream_calls) == 2 and stream_calls[1]["NO_TAIL"] is False
+
+    # Monkeypatching _adam_bf16_sr_kernel bypasses the streaming fast path so launcher tests intercept it directly.
+    monkeypatch.setattr(adamw_bf16, "_adam_bf16_sr_kernel", _CaptureKernel(orig_calls))
+    adamw_bf16._launch_fused(
+        [upd_aligned], torch.zeros(7, 1, dtype=torch.int64), torch.zeros(8, 1), 1, None, None, 256
+    )
+    assert len(stream_calls) == 2 and len(orig_calls) == 1
+
+
+def test_norm_staging_pool_and_valid_count_ring_reuse_first(monkeypatch):
+    """Both _NormStagingPool and _ValidCountRing reuse completed slots before calling pin_memory()."""
+    norm_allocs = 0
+    ring_allocs = 0
+
+    class _Evt:
+        def __init__(self):
+            self.ready = True
+            self.syncs = 0
+
+        def query(self) -> bool:
+            return self.ready
+
+        def synchronize(self) -> None:
+            self.syncs += 1
+            self.ready = True
+
+    class _FakeNormSlot:
+        def __init__(self, _dev):
+            nonlocal norm_allocs
+            norm_allocs += 1
+            self.event = _Evt()
+            self.used = False
+
+    class _FakeValidSlot:
+        def __init__(self):
+            nonlocal ring_allocs
+            ring_allocs += 1
+            self.event = _Evt()
+            self.used = False
+
+    monkeypatch.setattr(fused_grad_norm, "_NormStagingSlot", _FakeNormSlot)
+    npool = fused_grad_norm._NormStagingPool(torch.device("cpu"))
+    n0 = npool.acquire()
+    n0.used = True
+    assert npool.acquire() is n0 and norm_allocs == 1
+    n0.event.ready = False
+    n1 = npool.acquire()
+    assert n1 is not n0 and norm_allocs == 2
+    n0.event.ready = True
+    assert npool.acquire() is n0 and norm_allocs == 2
+
+    monkeypatch.setattr(gpt_oss_family, "_ValidCountSlot", _FakeValidSlot)
+    vring = gpt_oss_family._ValidCountRing()
+    v0 = vring.acquire()
+    v0.used = True
+    assert vring.acquire() is v0 and ring_allocs == 1
+    v0.event.ready = False
+    v1 = vring.acquire()
+    assert v1 is not v0 and ring_allocs == 2
+    v0.event.ready = True
+    assert vring.acquire() is v0 and ring_allocs == 2
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("weight_grad", [True, False], ids=["w_grad", "w_frozen"])
+def test_fused_add_rmsnorm_parity_and_decoder_layer_guards(dtype, weight_grad, monkeypatch):
+    """fused_add_rmsnorm matches GptOssRMSNorm(residual + delta) in forward+backward and _can_use_fused_add_rmsnorm
+    rejects hooked/FSDP2/DTensor/non-zero-offset norms."""
+    torch.manual_seed(77)
+    b, s, d = 2, 11, 64
+    norm = modeling_gpt_oss.GptOssRMSNorm(d, eps=1e-5).to(dtype=dtype)
+    with torch.no_grad():
+        norm.weight.copy_(torch.randn(d, dtype=dtype) * 0.5 + 1.0)
+    norm.weight.requires_grad_(weight_grad)
+
+    r_ref = torch.randn(b, s, d, dtype=dtype, requires_grad=True)
+    d_ref = torch.randn(b, s, d, dtype=dtype, requires_grad=True)
+    r_got = r_ref.detach().clone().requires_grad_(True)
+    d_got = d_ref.detach().clone().requires_grad_(True)
+    w_got = norm.weight.detach().clone().requires_grad_(weight_grad)
+
+    h_ref = r_ref + d_ref
+    y_ref = norm(h_ref)
+    h_got, y_got = fused_add_rmsnorm(r_got, d_got, w_got, eps=norm.variance_epsilon)
+    h_eag, y_eag = fused_add_rmsnorm_eager(r_got.detach(), d_got.detach(), w_got.detach(), eps=norm.variance_epsilon)
+    assert torch.equal(h_got, h_ref) and torch.equal(h_got, h_eag)
+    assert torch.equal(y_got, y_ref) and torch.equal(y_got, y_eag)
+
+    gh = torch.randn_like(h_ref)
+    gy = torch.randn_like(y_ref)
+    (h_ref * gh + y_ref * gy).sum().backward()
+    (h_got * gh + y_got * gy).sum().backward()
+    atol = 1e-6 if dtype == torch.float32 else 1e-2
+    rtol = 1e-5 if dtype == torch.float32 else 1e-2
+    torch.testing.assert_close(r_got.grad, r_ref.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(d_got.grad, d_ref.grad, atol=atol, rtol=rtol)
+    if weight_grad:
+        torch.testing.assert_close(w_got.grad, norm.weight.grad, atol=atol, rtol=rtol)
+    else:
+        assert w_got.grad is None
+
+    # Guard checks: CPU tensor -> False; hooked / FSDP2 / DTensor / offset!=0 -> False; plain CUDA-like -> True.
+    assert gpt_oss_family._can_use_fused_add_rmsnorm(norm, r_got) is False
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    fake_x = torch.randn(b, s, d, dtype=dtype).as_subclass(_FakeCudaTensor)
+    fake_w = torch.randn(d, dtype=dtype).as_subclass(_FakeCudaTensor)
+    norm_fake = modeling_gpt_oss.GptOssRMSNorm(d, eps=1e-5)
+    norm_fake._parameters["weight"] = nn.Parameter(fake_w)
+    assert gpt_oss_family._can_use_fused_add_rmsnorm(norm_fake, fake_x) is True
+
+    # Non-zero offset rejected.
+    norm_fake.offset = 1.0
+    assert gpt_oss_family._can_use_fused_add_rmsnorm(norm_fake, fake_x) is False
+    norm_fake.offset = 0.0
+
+    # FSDP2-wrapped norm rejected.
+    norm_fake._get_fsdp_state = lambda: object()
+    assert gpt_oss_family._can_use_fused_add_rmsnorm(norm_fake, fake_x) is False
+    delattr(norm_fake, "_get_fsdp_state")
+
+    # Hooked norm rejected.
+    hook = norm_fake.register_forward_hook(lambda m, i, o: o)
+    assert gpt_oss_family._can_use_fused_add_rmsnorm(norm_fake, fake_x) is False
+    hook.remove()
+
+    # DTensor weight rejected.
+    norm_fake.weight._local_tensor = torch.empty(1)
+    assert gpt_oss_family._can_use_fused_add_rmsnorm(norm_fake, fake_x) is False
+    delattr(norm_fake.weight, "_local_tensor")
+    assert gpt_oss_family._can_use_fused_add_rmsnorm(norm_fake, fake_x) is True
+
+    # Verify _gpt_oss_decoder_layer_forward mid-layer fusion matches UPSTREAM_GPT_OSS_DECODER_LAYER_FORWARD exactly.
+    if dtype == torch.float32 and weight_grad:
+        torch.manual_seed(19)
+        cfg = _tiny_gptoss_config(num_hidden_layers=1)
+        layer = modeling_gpt_oss.GptOssDecoderLayer(cfg, layer_idx=0)
+        x_in = torch.randn(1, 6, cfg.hidden_size, requires_grad=True)
+        cos = torch.ones(1, 6, cfg.head_dim // 2)
+        sin = torch.zeros(1, 6, cfg.head_dim // 2)
+        ref_out = gpt_oss_family.UPSTREAM_GPT_OSS_DECODER_LAYER_FORWARD(
+            layer, hidden_states=x_in, position_embeddings=(cos, sin)
+        )
+        fused_calls = []
+        orig_fused = gpt_oss_family.fused_add_rmsnorm
+
+        def _spy_fused(r, delta, w, eps=1e-5):
+            fused_calls.append(eps)
+            return orig_fused(r, delta, w, eps=eps)
+
+        monkeypatch.setattr(gpt_oss_family, "_can_use_fused_add_rmsnorm", lambda n, h: True)
+        monkeypatch.setattr(gpt_oss_family, "fused_add_rmsnorm", _spy_fused)
+        got_out = gpt_oss_family._gpt_oss_decoder_layer_forward(
+            layer, hidden_states=x_in, position_embeddings=(cos, sin)
+        )
+        assert len(fused_calls) == 1
+        torch.testing.assert_close(got_out, ref_out, atol=1e-6, rtol=1e-5)
+
+
+def test_gpt_oss_flash_attention_sinkless_fast_path_on_reset_sinks(monkeypatch):
+    """_run_gpt_oss_flash_attention passes s_aux=None on FA3/FA2 when reset_sinks neutralized and froze sinks,
+    while preserving s_aux for live frozen or trainable sinks."""
+    seen_s_aux: list[object] = []
+
+    def _fake_flash_forward(q, k, v, *args, **kwargs):
+        seen_s_aux.append(kwargs.get("s_aux"))
+        return q.clone()
+
+    monkeypatch.setattr(gpt_oss_family._flash_utils, "_flash_attention_forward", _fake_flash_forward)
+
+    cfg = _tiny_gptoss_config(num_hidden_layers=1)
+    cfg._attn_implementation = "flash_attention_3"
+    attn = modeling_gpt_oss.GptOssAttention(cfg, layer_idx=0)
+    q = torch.randn(1, 4, cfg.num_attention_heads, cfg.head_dim)
+    k = torch.randn(1, 4, cfg.num_key_value_heads, cfg.head_dim)
+    v = torch.randn(1, 4, cfg.num_key_value_heads, cfg.head_dim)
+
+    # Case 1: reset_sinks neutralized + frozen -> s_aux=None fast path.
+    cfg._halo_sinks_reset = True
+    attn.sinks.requires_grad_(False)
+    gpt_oss_family._run_gpt_oss_flash_attention(attn, q, k, v, None, (1, 4), {})
+    assert seen_s_aux[-1] is None
+
+    # Case 2: live frozen sinks (_halo_sinks_reset=False) -> preserves s_aux tensor.
+    cfg._halo_sinks_reset = False
+    gpt_oss_family._run_gpt_oss_flash_attention(attn, q, k, v, None, (1, 4), {})
+    assert isinstance(seen_s_aux[-1], torch.Tensor)
+
+    # Case 3: trainable sinks even if flag were stale -> preserves s_aux tensor.
+    cfg._halo_sinks_reset = True
+    attn.sinks.requires_grad_(True)
+    gpt_oss_family._run_gpt_oss_flash_attention(attn, q, k, v, None, (1, 4), {})
+    assert isinstance(seen_s_aux[-1], torch.Tensor)
+
+
+def test_linear_ce_inplace_fp32_scalar_scale_parity():
+    """In-place fp32-scalar scaling and @once_differentiable chunked linear CE match exact eager CE."""
+    torch.manual_seed(47)
+    for dtype in (torch.float32, torch.bfloat16):
+        x = torch.randn(17, 33, dtype=dtype)
+        scale = torch.tensor(0.375, dtype=torch.float32)
+        expected = (x.float() * scale).to(dtype)
+        got = _scale_tensor_inplace_fp32(x.clone(), scale)
+        torch.testing.assert_close(got, expected, atol=1e-6 if dtype == torch.float32 else 1e-2, rtol=1e-5)
+
+    n, h, v = 32, 24, 64
+    hidden_ref = torch.randn(n, h, requires_grad=True)
+    weight_ref = torch.randn(v, h, requires_grad=True)
+    targets = torch.randint(0, v, (n,))
+    targets[0] = -100
+    targets[7] = -100
+    loss_ref = F.cross_entropy(hidden_ref @ weight_ref.t(), targets, ignore_index=-100, reduction="sum")
+    (loss_ref * 0.25).backward()
+
+    hidden_got = hidden_ref.detach().clone().requires_grad_(True)
+    weight_got = weight_ref.detach().clone().requires_grad_(True)
+    loss_got, _ = big_chunk_linear_cross_entropy_sum(hidden_got, weight_got, targets, chunk_rows=16)
+    (loss_got * 0.25).backward()
+    torch.testing.assert_close(loss_got, loss_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(hidden_got.grad, hidden_ref.grad, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(weight_got.grad, weight_ref.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_auto_tapesac_additive_fragmentation_budget_and_probe_preservation():
+    """Additive fragmentation recovers real H200 ep8-cp8 VRAM budget without sacrificing headroom, and StepMemoryProbe
+    preserves Step-2 peak/reserved_peak across external peak resets while keeping optimizer peak out of backward_peak."""
+    gib = 2**30
+    assert AUTO_TAPESAC_EP_BUDGET_FRACTION == 0.84
+    assert AUTO_TAPESAC_DENSE_BUDGET_FRACTION == 0.86
+    assert AUTO_TAPESAC_MAX_FRAG_OVERHEAD_FRACTION == 0.18
+
+    # Realistic H200 ep8-cp8 16k-64k reading: peak=36 GiB, reserved=56 GiB, non_torch=4 GiB, total=140 GiB.
+    # Multiplicative scaling gave only ~62.2 GiB; additive fragmentation yields 140*0.84 - 4 - 20 = 93.6 GiB.
+    ep8_step = StepMemory(
+        peak=36 * gib,
+        head_phase_peak=35 * gib,
+        backward_peak=36 * gib,
+        layer_recompute_bytes=2 * gib,
+        layer_input_bytes=64 * 2**20,
+        reserved_peak=56 * gib,
+        non_torch_bytes=4 * gib,
+    )
+    budget = plan_budget_bytes_for_fraction(ep8_step, 140 * gib, AUTO_TAPESAC_EP_BUDGET_FRACTION)
+    expected = int(140 * gib * 0.84) - 4 * gib - 20 * gib
+    assert budget == expected
+    assert resolve_continuous_policy(ep8_step, 24, budget, seq_scale=1.0)[:2] == (0, False)
+
+    # Extreme transient slab fragmentation (50 GiB delta) is capped at 18% of device VRAM (25.2 GiB on 140 GiB).
+    frag_step = StepMemory(
+        peak=36 * gib,
+        head_phase_peak=35 * gib,
+        backward_peak=36 * gib,
+        layer_recompute_bytes=1 * gib,
+        layer_input_bytes=64 * 2**20,
+        reserved_peak=86 * gib,
+        non_torch_bytes=4 * gib,
+    )
+    capped_budget = plan_budget_bytes_for_fraction(frag_step, 140 * gib, AUTO_TAPESAC_EP_BUDGET_FRACTION)
+    assert capped_budget == int(140 * gib * 0.84) - 4 * gib - int(140 * gib * 0.18)
+
+    # Tight EP2 16k reading (peak=102.5 GiB, reserved=121.1 GiB) stays safely 24/24 full GC.
+    tight_step = StepMemory(
+        peak=int(102.5 * gib),
+        head_phase_peak=int(101 * gib),
+        backward_peak=int(102.5 * gib),
+        layer_recompute_bytes=2 * gib,
+        layer_input_bytes=64 * 2**20,
+        reserved_peak=int(121.1 * gib),
+        non_torch_bytes=4 * gib,
+    )
+    tight_budget = plan_budget_bytes_for_fraction(tight_step, 140 * gib, AUTO_TAPESAC_EP_BUDGET_FRACTION)
+    assert resolve_continuous_policy(tight_step, 24, tight_budget, seq_scale=1.0)[:2] == (24, False)
+
+    # Single-rank additive world consensus preserves exact peak + additive fragmentation delta.
+    world = step_memory_across_ranks_additive(ep8_step)
+    assert world == ep8_step
+
+    # StepMemoryProbe preserves Step-2 peak/backward_peak/reserved_peak even if another callback resets peak stats
+    # after mark_backward_end(), while preserving reading.peak > reading.backward_peak when optimizer peak is higher.
+    class _ToyLayer(GradientCheckpointingLayer):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(8, 8)
+
+        def forward(self, x):
+            return self.proj(x)
+
+    class _ToyBackbone(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList([_ToyLayer(), _ToyLayer()])
+
+        def forward(self, x):
+            for layer in self.layers:
+                x = layer(x)
+            return x
+
+    model = _ToyBackbone()
+    for layer in model.layers:
+        layer.gradient_checkpointing = True
+        layer._gradient_checkpointing_func = functools.partial(torch.utils.checkpoint.checkpoint, use_reentrant=False)
+
+    mem = {"cur": 1000, "peak": 1000, "res_peak": 5000}
+
+    def _alloc():
+        mem["cur"] += 100
+        mem["peak"] = max(mem["peak"], mem["cur"])
+        mem["res_peak"] = max(mem["res_peak"], mem["cur"] + 4000)
+        return mem["cur"]
+
+    def _reset():
+        mem["peak"] = mem["cur"]
+        mem["res_peak"] = mem["cur"]
+
+    reader = MemoryReader(_alloc, lambda: mem["peak"], lambda: mem["res_peak"], _reset, lambda: 250)
+    probe = StepMemoryProbe(model, reader)
+    x = torch.randn(2, 8, requires_grad=True)
+    model(x).sum().backward()
+    probe.mark_backward_end()
+    bwd_peak_before_reset = mem["peak"]
+    res_peak_before_reset = mem["res_peak"]
+    # Simulate an external callback calling torch.cuda.reset_peak_memory_stats() before on_step_end!
+    mem["cur"] = 200
+    _reset()
+    reading = probe.close()
+    assert reading is not None
+    assert reading.backward_peak >= bwd_peak_before_reset
+    assert reading.peak >= bwd_peak_before_reset
+    assert reading.reserved_peak >= res_peak_before_reset
+
+    # Now verify optimizer peak > backward peak keeps backward_peak strictly below peak.
+    mem = {"cur": 1000, "peak": 1000, "res_peak": 2000}
+    probe2 = StepMemoryProbe(model, reader)
+    model(torch.randn(2, 8, requires_grad=True)).sum().backward()
+    probe2.mark_backward_end()
+    bwd_p2 = mem["peak"]
+    mem["peak"] = bwd_p2 + 50_000
+    mem["res_peak"] = bwd_p2 + 60_000
+    reading2 = probe2.close()
+    assert reading2 is not None
+    assert reading2.backward_peak == bwd_p2
+    assert reading2.peak == bwd_p2 + 50_000
+    assert reading2.peak > reading2.backward_peak
+    assert reading2.reserved_peak == bwd_p2 + 60_000
 
 
 if __name__ == "__main__":

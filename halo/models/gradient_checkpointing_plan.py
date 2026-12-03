@@ -23,12 +23,14 @@ CHECKPOINTING_OFF = 0
 # step, so an EP group plans with more headroom than its measured step showed.
 DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.75
-# Conservative ceiling for automatic continuous TapeSAC relaxation on EP/CP runs (leaves >= max(10 GiB, 14%)
-# headroom and caps EP at 72% for routing skew, sequence-length peaks, and allocator fragmentation).
-AUTO_TAPESAC_EP_BUDGET_FRACTION = 0.72
-AUTO_TAPESAC_DENSE_BUDGET_FRACTION = 0.80
+# Additive-fragmentation ceiling for automatic continuous TapeSAC relaxation on EP/CP runs: leaves
+# >= max(10 GiB, 9%) headroom and subtracts observed allocator fragmentation (capped at 18% of total VRAM)
+# rather than scaling total device memory multiplicatively by peak/reserved_peak.
+AUTO_TAPESAC_EP_BUDGET_FRACTION = 0.84
+AUTO_TAPESAC_DENSE_BUDGET_FRACTION = 0.86
 AUTO_TAPESAC_MIN_HEADROOM_BYTES = 10 * 2**30
-AUTO_TAPESAC_MIN_HEADROOM_FRACTION = 0.14
+AUTO_TAPESAC_MIN_HEADROOM_FRACTION = 0.09
+AUTO_TAPESAC_MAX_FRAG_OVERHEAD_FRACTION = 0.18
 # PCIe Gen5 Tier-0.5 activation offload bounds: cap pinned host RAM at 25% of per-rank MemAvailable (<= 32 GiB),
 # only offload tensors >= 1 MiB, keep at most 2 layers prefetched in GPU VRAM, and require DMA <= 85% of layer time.
 OFFLOAD_HOST_RAM_FRACTION = 0.25
@@ -229,14 +231,23 @@ def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> i
 
 
 def plan_budget_bytes_for_fraction(step: StepMemory, total_device_bytes: int, fraction: float) -> int:
-    """Device budget for an explicit ``fraction`` subject to a ``>= max(10 GiB, 14%)`` headroom floor (when
-    ``total_device_bytes`` is a real GPU size > 10 GiB), net of non-torch memory and scaled by fragmentation."""
+    """Device budget for an explicit ``fraction`` subject to a ``>= max(10 GiB, 9%)`` headroom floor (when
+    ``total_device_bytes`` is a real GPU size > 10 GiB), net of non-torch memory and additive allocator fragmentation
+    overhead (``min(reserved_peak - base_peak, 0.18 * total_device_bytes)``)."""
+    if total_device_bytes <= 0:
+        return 0
     headroom = int(total_device_bytes * AUTO_TAPESAC_MIN_HEADROOM_FRACTION)
     if total_device_bytes > AUTO_TAPESAC_MIN_HEADROOM_BYTES:
         headroom = max(headroom, AUTO_TAPESAC_MIN_HEADROOM_BYTES)
     capped_total = min(int(total_device_bytes * fraction), max(0, total_device_bytes - headroom))
-    device_share = max(0, capped_total - step.non_torch_bytes)
-    return device_share * step.peak // max(step.reserved_peak, step.peak, 1)
+    usable_reserved = max(0, capped_total - max(0, step.non_torch_bytes))
+    base_peak = max(step.peak, step.head_phase_peak, step.backward_peak, 1)
+    reserved_peak = max(step.reserved_peak, base_peak)
+    frag_overhead = min(
+        max(0, reserved_peak - base_peak),
+        int(total_device_bytes * AUTO_TAPESAC_MAX_FRAG_OVERHEAD_FRACTION),
+    )
+    return max(0, usable_reserved - frag_overhead)
 
 
 def continuous_checkpoint_indices(num_layers: int, checkpointed_count: int) -> set[int]:

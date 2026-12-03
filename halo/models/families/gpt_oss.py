@@ -4,6 +4,7 @@ family patches so ``LIGER_FAMILY_SPECS`` stays unchanged while avoiding the full
 from __future__ import annotations
 
 import logging
+import os
 
 import torch
 import torch.nn as nn
@@ -18,6 +19,7 @@ from transformers.modeling_outputs import MoeCausalLMOutputWithPast
 from transformers.models.gpt_oss import modeling_gpt_oss
 from transformers.models.gpt_oss.modeling_gpt_oss import load_balancing_loss_func
 
+from halo.kernels.fused_add_rmsnorm import fused_add_rmsnorm
 from halo.kernels.gptoss_linear_ce import big_chunk_linear_cross_entropy_sum
 from halo.kernels.gptoss_rope import apply_gptoss_half_rope_qk
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
@@ -63,12 +65,21 @@ class _ValidCountRing:
         self._cursor = 0
 
     def acquire(self) -> _ValidCountSlot:
-        if len(self._slots) < _VALID_COUNT_RING_SLOTS:
+        # Reuse any already-completed slot BEFORE growing so cudaHostAlloc never stalls Steps 2..N.
+        n_slots = len(self._slots)
+        for offset in range(n_slots):
+            idx = (self._cursor + offset) % n_slots
+            slot = self._slots[idx]
+            if not slot.used or slot.event.query():
+                self._cursor = (idx + 1) % n_slots
+                return slot
+        if n_slots < _VALID_COUNT_RING_SLOTS:
             slot = _ValidCountSlot()
             self._slots.append(slot)
+            self._cursor = 0
             return slot
         slot = self._slots[self._cursor]
-        self._cursor = (self._cursor + 1) % _VALID_COUNT_RING_SLOTS
+        self._cursor = (self._cursor + 1) % n_slots
         if slot.used and not slot.event.query():
             slot.event.synchronize()
         return slot
@@ -143,7 +154,7 @@ def compute_gpt_oss_aux_loss(
         tokens_per_expert_sum = torch.histc(
             selected_experts.reshape(-1).to(histc_dtype), bins=num_experts, min=0, max=num_experts
         ).to(torch.float32)
-        router_prob_sum = routing_weights.float().sum(dim=0)
+        router_prob_sum = routing_weights.sum(dim=0, dtype=torch.float32)
         total_rows: torch.Tensor | float = float(stacked.shape[0])
     else:
         flat_mask = attention_mask.reshape(-1).to(device=device, dtype=torch.float32)
@@ -431,9 +442,21 @@ def _run_gpt_oss_flash_attention(
     is_causal = attn_kwargs.pop("is_causal", None)
     is_causal = is_causal if is_causal is not None else attn.is_causal
     s_aux = attn.sinks
-    s_aux_arg = (
-        (s_aux if s_aux.dtype == query_states.dtype else s_aux.to(query_states.dtype)) if s_aux is not None else None
-    )
+    # When reset_sinks neutralized and froze sinks (filled with dtype.min, contributing exp(-3.38e38) == 0.0),
+    # pass s_aux=None so FlashAttention dispatches to its sinkless fast-path kernel on every layer.
+    if (
+        s_aux is not None
+        and not s_aux.requires_grad
+        and getattr(attn.config, "_halo_sinks_reset", False) is True
+        and getattr(attn.config, "_attn_implementation", None) in _ZERO_TRANSPOSE_FLASH_IMPLS
+    ):
+        s_aux_arg = None
+    else:
+        s_aux_arg = (
+            (s_aux if s_aux.dtype == query_states.dtype else s_aux.to(query_states.dtype))
+            if s_aux is not None
+            else None
+        )
 
     attn_output = _flash_utils._flash_attention_forward(
         query_states,
@@ -571,6 +594,41 @@ def _gpt_oss_model_forward(
         return out
 
 
+def _fused_add_rmsnorm_enabled() -> bool:
+    return os.environ.get("HALO_GPTOSS_FUSED_ADD_RMSNORM", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _can_use_fused_add_rmsnorm(norm: nn.Module, hidden_states: torch.Tensor) -> bool:
+    """True when ``post_attention_layernorm`` is a plain unhooked CUDA ``GptOssRMSNorm``/``LigerRMSNorm`` whose
+    weight is unsharded (valid inside FSDP2-unsharded decoder layers, EP2/EP8, and Ulysses EP8-CP8)."""
+    if not hidden_states.is_cuda:
+        return False
+    if not (
+        isinstance(norm, modeling_gpt_oss.GptOssRMSNorm) or type(norm).__name__ in ("GptOssRMSNorm", "LigerRMSNorm")
+    ):
+        return False
+    if float(getattr(norm, "offset", 0.0)) != 0.0 or not getattr(norm, "with_scale", True):
+        return False
+    if (
+        getattr(norm, "_forward_pre_hooks", None)
+        or getattr(norm, "_forward_hooks", None)
+        or getattr(norm, "_backward_pre_hooks", None)
+        or getattr(norm, "_backward_hooks", None)
+    ):
+        return False
+    if hasattr(norm, "_get_fsdp_state"):
+        return False
+    weight = getattr(norm, "weight", None)
+    if not isinstance(weight, torch.Tensor) or not weight.is_cuda or hasattr(weight, "_local_tensor"):
+        return False
+    return (
+        weight.ndim == 1
+        and hidden_states.ndim >= 2
+        and hidden_states.shape[-1] == weight.shape[0]
+        and (hasattr(norm, "variance_epsilon") or hasattr(norm, "eps"))
+    )
+
+
 def _gpt_oss_decoder_layer_forward(
     self,
     hidden_states: torch.Tensor,
@@ -613,6 +671,31 @@ def _gpt_oss_decoder_layer_forward(
             res_post_attn, normed_post_attn = fn_b(hidden_states, attn_out)
             mlp_out, _ = self.mlp(normed_post_attn)
             return res_post_attn + mlp_out
+
+    if (
+        cache is None
+        and kwargs.get("past_key_values") is None
+        and not bool(use_cache)
+        and not bool(kwargs.get("output_attentions", False))
+        and _fused_add_rmsnorm_enabled()
+        and _can_use_fused_add_rmsnorm(self.post_attention_layernorm, hidden_states)
+    ):
+        residual = hidden_states
+        normed = self.input_layernorm(hidden_states)
+        attn_out, _ = self.self_attn(
+            hidden_states=normed,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            use_cache=use_cache,
+            position_embeddings=position_embeddings,
+            **kwargs,
+        )
+        post_norm = self.post_attention_layernorm
+        eps = float(getattr(post_norm, "variance_epsilon", getattr(post_norm, "eps", 1e-5)))
+        residual, normed_post_attn = fused_add_rmsnorm(residual, attn_out, post_norm.weight, eps=eps)
+        mlp_out, _ = self.mlp(normed_post_attn)
+        return residual + mlp_out
 
     return UPSTREAM_GPT_OSS_DECODER_LAYER_FORWARD(
         self,

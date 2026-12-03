@@ -106,6 +106,8 @@ class StepMemoryProbe:
         self._reader = reader
         self._head_phase_peak = 0
         self._backward_peak: int | None = None
+        self._pre_opt_peak = 0
+        self._reserved_peak = 0
         self._recompute: list[int] = []
         self._mlp_recompute: list[int] = []
         self._mlp_start_stack: list[int] = []
@@ -151,7 +153,8 @@ class StepMemoryProbe:
 
     def mark_backward_end(self) -> None:
         """Take the peak of the step's forwards and backwards, before the optimizer step allocates its own."""
-        self._backward_peak = self._reader.peak()
+        self._backward_peak = max(self._pre_opt_peak, self._head_phase_peak, self._reader.peak())
+        self._reserved_peak = max(self._reserved_peak, self._reader.reserved_peak())
 
     def close(self) -> StepMemory | None:
         """Restore the checkpoint functions; the step's reading, or None when no layer recomputed (nothing
@@ -168,14 +171,21 @@ class StepMemoryProbe:
             self._layer_fwd_events.clear()
         if not self._recompute:
             return None
-        peak = self._reader.peak()
+        raw_peak = self._reader.peak()
+        bwd_peak = (
+            max(self._backward_peak, self._head_phase_peak, self._pre_opt_peak)
+            if self._backward_peak is not None
+            else max(raw_peak, self._head_phase_peak, self._pre_opt_peak)
+        )
+        peak = max(raw_peak, self._head_phase_peak, bwd_peak)
+        reserved_peak = max(self._reader.reserved_peak(), self._reserved_peak, peak)
         return StepMemory(
             peak=peak,
             head_phase_peak=self._head_phase_peak,
-            backward_peak=peak if self._backward_peak is None else self._backward_peak,
+            backward_peak=bwd_peak,
             layer_recompute_bytes=max(self._recompute),
             layer_input_bytes=self._layer_input,
-            reserved_peak=self._reader.reserved_peak(),
+            reserved_peak=reserved_peak,
             non_torch_bytes=self._reader.non_torch(),
         )
 
@@ -208,10 +218,13 @@ class StepMemoryProbe:
             return out
         if not self._in_backward_recompute:
             self._head_phase_peak = max(self._head_phase_peak, self._reader.peak())
+            self._reserved_peak = max(self._reserved_peak, self._reader.reserved_peak())
             self._in_backward_recompute = True
         start = self._reader.allocated()
         output = function(*args, **kwargs)
         self._recompute.append(self._reader.allocated() - start)
+        self._pre_opt_peak = max(self._pre_opt_peak, self._reader.peak())
+        self._reserved_peak = max(self._reserved_peak, self._reader.reserved_peak())
         return output
 
 
@@ -232,6 +245,27 @@ def step_memory_across_ranks(local: StepMemory) -> StepMemory:
         ]
     )
     reserved = -(-peak * world_ratio // RESERVED_RATIO_SCALE)
+    return StepMemory(peak, head, backward, recompute, -neg_input, reserved, non_torch)
+
+
+def step_memory_across_ranks_additive(local: StepMemory) -> StepMemory:
+    """COLLECTIVE, one all-reduce: takes world MIN of ``layer_input_bytes`` and world MAX of peaks, recompute bytes,
+    non-torch bytes, and additive allocator fragmentation ``max(0, reserved_peak - base_peak)``."""
+    local_base = max(local.peak, local.head_phase_peak, local.backward_peak, 1)
+    local_frag = max(0, local.reserved_peak - local_base)
+    peak, head, backward, recompute, neg_input, world_frag, non_torch = rank_max(
+        [
+            local.peak,
+            local.head_phase_peak,
+            local.backward_peak,
+            local.layer_recompute_bytes,
+            -local.layer_input_bytes,
+            local_frag,
+            local.non_torch_bytes,
+        ]
+    )
+    world_base = max(peak, head, backward)
+    reserved = world_base + max(0, world_frag)
     return StepMemory(peak, head, backward, recompute, -neg_input, reserved, non_torch)
 
 
@@ -385,7 +419,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             None if reading is not None else "no checkpointed layer recomputed in the measured step",
             "The checkpointing plan's measurement",
         )
-        world = step_memory_across_ranks(reading)
+        world = step_memory_across_ranks_additive(reading)
         budget = plan_budget_bytes(world, self.total_device_bytes, self.context.ep_group_size)
         every_n, predicted = resolve_policy(world, self.context.num_layers, budget, self.floor_index)
         self.plan = GradientCheckpointingPlan(every_n_layers=every_n, fingerprint=self.context.fingerprint)
@@ -457,8 +491,8 @@ class AutoTapeSACCallback(TrainerCallback):
     checkpointing under Ulysses CP) for EP/CP runs with ``gradient_checkpointing=True`` and no explicit plan.
 
     Measures steady-state step :data:`MEASURE_STEP`, scales per-layer activation cost by ``max_tokens / step2_tokens``
-    for OOM safety on variable-length batches, agrees a world-uniform policy under the 72% EP budget ceiling, and
-    applies it from step 3 onward.
+    for OOM safety on variable-length batches, agrees a world-uniform policy under the 84% EP additive-fragmentation
+    budget ceiling, and applies it from step 3 onward.
     """
 
     def __init__(
@@ -528,7 +562,7 @@ class AutoTapeSACCallback(TrainerCallback):
         # Every rank must have measured recomputation; if GC was disabled externally, keep current flags intact.
         if rank_min([1 if reading is not None else 0])[0] == 0:
             return
-        world = step_memory_across_ranks(reading)
+        world = step_memory_across_ranks_additive(reading)
         world_mlp = rank_max([mlp_bytes])[0] if self.allow_moe_only else 0
         world_min_tokens = rank_min([self._measured_micro_tokens])[0]
         if self.max_micro_tokens is not None and self.max_micro_tokens > 0 and world_min_tokens > 0:
