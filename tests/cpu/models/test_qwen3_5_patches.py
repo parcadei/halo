@@ -5,6 +5,7 @@ bypass, fused GDN gate/beta/memo dispatch, post-load norm rebinding, and kernel 
 
 from __future__ import annotations
 
+import functools
 import math
 import types
 
@@ -1138,6 +1139,97 @@ def test_rebind_swiglu_mlps_and_qwen3_attention_packed_lora_integration(monkeypa
     assert out.shape == (1, 3, 16)
     assert rope_seen == ["called"]
     assert getattr(q3_attn, "_halo_packed_qkv", None) is not None
+
+
+@pytest.mark.parametrize("act_dtype,w_dtype", [(torch.float32, torch.float32), (torch.bfloat16, torch.float32)])
+def test_fused_overlap_shared_expert_matches_reference_and_preserves_deadlock_free_backward_order(act_dtype, w_dtype):
+    torch.manual_seed(77)
+    bsz, seq, dim, inter = 2, 6, 32, 24
+    x0 = torch.randn(bsz, seq, dim, dtype=act_dtype) * 0.5
+    gw0 = torch.randn(inter, dim, dtype=w_dtype) * 0.1
+    uw0 = torch.randn(inter, dim, dtype=w_dtype) * 0.1
+    dw0 = torch.randn(dim, inter, dtype=w_dtype) * 0.1
+    sg0 = torch.randn(1, dim, dtype=w_dtype) * 0.1
+    dy = torch.randn(bsz, seq, dim, dtype=act_dtype) * 0.5
+
+    x_f = x0.clone().requires_grad_(True)
+    gw_f, uw_f, dw_f, sg_f = (t.clone().requires_grad_(True) for t in (gw0, uw0, dw0, sg0))
+    y_f = qwen3_5._FusedOverlapSharedExpertFunction.apply(x_f, gw_f, uw_f, dw_f, sg_f, None, None)
+    (y_f * dy).sum().backward()
+
+    x_r = x0.clone().requires_grad_(True)
+    gw_r, uw_r, dw_r, sg_r = (t.clone().requires_grad_(True) for t in (gw0, uw0, dw0, sg0))
+    u1_r = F.linear(x_r, gw_r.to(act_dtype))
+    u2_r = F.linear(x_r, uw_r.to(act_dtype))
+    se_r = F.linear(F.silu(u1_r) * u2_r, dw_r.to(act_dtype))
+    y_r = (se_r.float() * torch.sigmoid(F.linear(x_r, sg_r.to(act_dtype)).float())).to(act_dtype)
+    (y_r * dy).sum().backward()
+
+    tol = 2e-2 if act_dtype == torch.bfloat16 else 1e-4
+    torch.testing.assert_close(y_f, y_r, rtol=tol, atol=tol)
+    torch.testing.assert_close(x_f.grad, x_r.grad, rtol=tol, atol=tol)
+    torch.testing.assert_close(gw_f.grad, gw_r.grad, rtol=tol, atol=tol)
+    torch.testing.assert_close(uw_f.grad, uw_r.grad, rtol=tol, atol=tol)
+    torch.testing.assert_close(dw_f.grad, dw_r.grad, rtol=tol, atol=tol)
+    torch.testing.assert_close(sg_f.grad, sg_r.grad, rtol=tol, atol=tol)
+    assert gw_f.grad.dtype == w_dtype and dw_f.grad.dtype == w_dtype and sg_f.grad.dtype == w_dtype
+
+    # Empty batch check.
+    x_empty = torch.empty((0, seq, dim), dtype=act_dtype, requires_grad=True)
+    y_empty = qwen3_5._FusedOverlapSharedExpertFunction.apply(x_empty, gw0, uw0, dw0, sg0, None, None)
+    assert y_empty.shape == (0, seq, dim)
+
+    # Deadlock-free Case B backward ordering: shared_bwd + shared AccumulateGrad MUST run strictly BEFORE routed
+    # DeepEP combine_bwd + router AccumulateGrad (guaranteed by sequence_nr(shared) > sequence_nr(routed)).
+    events: list[str] = []
+    w_router = torch.randn(dim, dim, requires_grad=True)
+    w_router.register_post_accumulate_grad_hook(lambda _p: events.append("acc_router"))
+    gw_ord = gw0.float().clone().requires_grad_(True)
+    uw_ord = uw0.float().clone().requires_grad_(True)
+    dw_ord = dw0.float().clone().requires_grad_(True)
+    sg_ord = sg0.float().clone().requires_grad_(True)
+    sg_ord.register_post_accumulate_grad_hook(lambda _p: events.append("acc_shared"))
+
+    class _FakeCombine(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, t):
+            return t.clone()
+
+        @staticmethod
+        def backward(ctx, g):
+            events.append("combine_bwd")
+            return g
+
+    x_ord = x0.float().clone().requires_grad_(True)
+    routed = _FakeCombine.apply(F.linear(x_ord, w_router))
+    shared = qwen3_5._FusedOverlapSharedExpertFunction.apply(x_ord, gw_ord, uw_ord, dw_ord, sg_ord, None, None)
+    (routed + shared).sum().backward()
+    assert events.index("acc_shared") < events.index("combine_bwd") < events.index("acc_router"), events
+
+
+def test_liger_qwen3_moe_swiglu_rebind_and_decoder_layer_patches():
+    class LigerQwen3MoeSwiGLUMLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = nn.Linear(8, 12, bias=False)
+            self.up_proj = nn.Linear(8, 12, bias=False)
+            self.down_proj = nn.Linear(12, 8, bias=False)
+            self.act_fn = nn.SiLU()
+
+        def forward(self, x):
+            return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+    class _Wrap(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = types.SimpleNamespace(model_type="qwen3_5_moe")
+            self.shared_expert = LigerQwen3MoeSwiGLUMLP()
+
+    m = _Wrap()
+    assert qwen3_5._is_rebindable_swiglu_mlp(m.shared_expert)
+    qwen3_5.rebind_qwen3_5_and_qwen3_norms(m)
+    assert isinstance(m.shared_expert.forward, functools.partial)
+    assert m.shared_expert.forward.func is qwen3_5._fused_swiglu_mlp_forward
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ import functools
 import inspect
 import logging
 import math
+import os
 from types import ModuleType
 
 import peft.tuners.lora.layer as peft_lora_layer
@@ -28,6 +29,9 @@ from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.modeling_outputs import CausalLMOutputWithPast, MoeCausalLMOutputWithPast
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.distributed.expert_parallel.moe_layer.grad_sync import should_sync_gradients
+from halo.distributed.expert_parallel.moe_layer.layer import _SHARED_OVERLAP_ENABLED
+from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPSharedExpertsMoELayerBase
 from halo.hardware import is_hopper_gpu
 from halo.kernels.compacted_ce import compacted_linear_cross_entropy, warm_compacted_ce_kernels
 from halo.kernels.fla_launch import (
@@ -35,8 +39,14 @@ from halo.kernels.fla_launch import (
     uses_fla_l2norm_fixed_nb,
     warm_fla_l2norm_layout,
 )
+from halo.kernels.fp32_matmul import mm_fp32
 from halo.kernels.fused_glu import GluCombine, is_silu_activation
 from halo.kernels.gdn_ops import split_qkv_contiguous, warm_gdn_ops_kernels
+from halo.kernels.gdn_persistent import (
+    persistent_gated_delta_rule,
+    supports_persistent_gdn,
+    warm_persistent_gdn_kernels,
+)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.packed_lora import (
     _FusedSingleLoraLinear,
@@ -56,6 +66,15 @@ from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import config_model_types, text_config
+from halo.models.tape_sac import (
+    TIER_2,
+    active_tape_sac_region,
+    can_subblock_checkpoint,
+    current_layer_sac_state,
+    get_or_create_tape_sac_controller,
+    layer_sac_context,
+    register_tape_sac_replay,
+)
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names
 from halo.runtime.ranks import is_global_main_process
 
@@ -68,12 +87,14 @@ _LORA_FAST_DTYPES = (torch.bfloat16, torch.float16)
 _ZERO_CENTERED_NORM_NAMES = frozenset({"LigerRMSNormForQwen3Next", "Qwen3_5RMSNorm", "Qwen3_5MoeRMSNorm"})
 _QWEN3_LLAMA_NORM_NAMES = frozenset({"Qwen3RMSNorm"})
 _QWEN3_5_ATTN_NAMES = frozenset({"Qwen3_5Attention", "Qwen3_5MoeAttention"})
-_SWIGLU_MLP_NAMES = frozenset({"LigerSwiGLUMLP", "Qwen3MLP", "Qwen3_5MLP", "Qwen3_5MoeMLP"})
+_SWIGLU_MLP_NAMES = frozenset({"LigerSwiGLUMLP", "LigerQwen3MoeSwiGLUMLP", "Qwen3MLP", "Qwen3_5MLP", "Qwen3_5MoeMLP"})
 _TRITON_WARM_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _SILU_COMBINE = GluCombine.silu()
 _USE_TOP_LEFT_MASK = flash_utils.flash_attn_supports_top_left_mask()
 _HOPPER_FA3_MAX_ERR = 2.5e-2
 _HOPPER_FA3_VERIFIED: dict[tuple[int, torch.dtype, int], bool] = {}
+_SHARED_OVERLAP_STREAMS: dict[int, torch.cuda.Stream] = {}
+_SHARED_READY_EVENTS: dict[int, torch.cuda.Event] = {}
 
 _FusedLoraLinearFunction = _FusedSingleLoraLinear
 
@@ -646,9 +667,6 @@ def _build_fused_gdn_forward(modeling_module: ModuleType, orig_forward):
             **kwargs,
         )
         mixed_qkv = mixed_qkv.transpose(1, 2)
-        query, key, value = split_qkv_contiguous(
-            mixed_qkv, self.key_dim, self.value_dim, self.head_k_dim, self.head_v_dim
-        )
 
         cu_seqlens = kwargs.get("cu_seq_lens_q", kwargs.get("cu_seqlens"))
         gdn_kwargs: dict[str, object] = {
@@ -663,33 +681,74 @@ def _build_fused_gdn_forward(modeling_module: ModuleType, orig_forward):
         ):
             gdn_kwargs["chunk_indices"] = _gdn_chunk_indices(cu_seqlens)
 
-        if supports_gate:
-            g_arg = a
-            gdn_kwargs["use_gate_in_kernel"] = True
-            gdn_kwargs["A_log"] = self.A_log
-            gdn_kwargs["dt_bias"] = self.dt_bias
-        else:
-            g_arg = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
-
-        if supports_beta:
-            beta_arg = b
-            gdn_kwargs["use_beta_sigmoid_in_kernel"] = True
-        else:
-            beta_arg = b.sigmoid()
-
-        # Call fla directly: transformers' hub-kernel wrapper strips **kwargs keys (use_gate_in_kernel, A_log, dt_bias).
-        core_attn_out, _ = fla_gdn_chunk.chunk_gated_delta_rule(
-            query,
-            key,
-            value,
-            g=g_arg,
-            beta=beta_arg,
-            initial_state=None,
-            output_final_state=False,
-            use_qk_l2norm_in_kernel=True,
-            cu_seqlens=cu_seqlens,
-            **gdn_kwargs,
+        use_persistent = os.environ.get("HALO_GDN_PERSISTENT", "1").strip().lower() not in {
+            "0",
+            "false",
+            "off",
+        } and supports_persistent_gdn(
+            mixed_qkv,
+            a,
+            b,
+            self.A_log,
+            self.dt_bias,
+            key_dim=self.key_dim,
+            value_dim=self.value_dim,
+            head_k_dim=self.head_k_dim,
+            head_v_dim=self.head_v_dim,
+            chunk_size=int(chunk_size),
+            state_v_first=bool(gdn_kwargs.get("state_v_first", False)),
+            allow_neg_eigval=bool(kwargs.get("allow_neg_eigval", False)),
+            cp_context=gdn_kwargs.get("cp_context"),
         )
+        if use_persistent:
+            _, save_h = current_layer_sac_state()
+            core_attn_out = persistent_gated_delta_rule(
+                mixed_qkv,
+                a,
+                b,
+                self.A_log,
+                self.dt_bias,
+                key_dim=self.key_dim,
+                value_dim=self.value_dim,
+                head_k_dim=self.head_k_dim,
+                head_v_dim=self.head_v_dim,
+                scale=gdn_kwargs.get("scale"),
+                cu_seqlens=cu_seqlens,
+                cu_seqlens_cpu=gdn_kwargs.get("cu_seqlens_cpu"),
+                chunk_indices=gdn_kwargs.get("chunk_indices"),
+                save_h=save_h,
+            )
+        else:
+            query, key, value = split_qkv_contiguous(
+                mixed_qkv, self.key_dim, self.value_dim, self.head_k_dim, self.head_v_dim
+            )
+            if supports_gate:
+                g_arg = a
+                gdn_kwargs["use_gate_in_kernel"] = True
+                gdn_kwargs["A_log"] = self.A_log
+                gdn_kwargs["dt_bias"] = self.dt_bias
+            else:
+                g_arg = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
+
+            if supports_beta:
+                beta_arg = b
+                gdn_kwargs["use_beta_sigmoid_in_kernel"] = True
+            else:
+                beta_arg = b.sigmoid()
+
+            # Call fla directly: transformers' hub-kernel wrapper strips **kwargs keys (use_gate_in_kernel, A_log, dt_bias).
+            core_attn_out, _ = fla_gdn_chunk.chunk_gated_delta_rule(
+                query,
+                key,
+                value,
+                g=g_arg,
+                beta=beta_arg,
+                initial_state=None,
+                output_final_state=False,
+                use_qk_l2norm_in_kernel=True,
+                cu_seqlens=cu_seqlens,
+                **gdn_kwargs,
+            )
 
         core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
         z = z.reshape(-1, self.head_v_dim)
@@ -993,16 +1052,23 @@ def _build_fused_qwen3_attn_forward(orig_forward):
 
 def _fused_swiglu_mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
     """Packed frozen-base LoRA Gate+Up feeding ``GluCombine.silu().packed`` (zero split/cat copies), or full-SFT
-    shared-input multi-linear Gate+Up feeding ``GluCombine.silu()``."""
+    shared-input multi-linear Gate+Up feeding ``GluCombine.silu()``; registers Tier-1 TapeSAC replay when active."""
     projs = (self.gate_proj, self.up_proj)
     packed_gu = try_fused_packed_lora_linear(self, "_halo_packed_gate_up", projs, x, return_packed=True)
     if packed_gu is not None:
-        return self.down_proj(_SILU_COMBINE.packed(packed_gu))
+        act = _SILU_COMBINE.packed(packed_gu)
+        if active_tape_sac_region() is not None:
+            register_tape_sac_replay(act, _SILU_COMBINE.packed, (packed_gu,))
+        return self.down_proj(act)
     multi_gu = try_fused_multi_linear(projs, x)
     if multi_gu is not None:
         gate, up = multi_gu
-        return self.down_proj(_SILU_COMBINE(gate, up))
-    return self.down_proj(_SILU_COMBINE(self.gate_proj(x), self.up_proj(x)))
+    else:
+        gate, up = self.gate_proj(x), self.up_proj(x)
+    act = _SILU_COMBINE(gate, up)
+    if active_tape_sac_region() is not None:
+        register_tape_sac_replay(act, _SILU_COMBINE, (gate, up))
+    return self.down_proj(act)
 
 
 def _build_fused_swiglu_mlp_forward(orig_forward):
@@ -1130,20 +1196,31 @@ def _zero_centered_rmsnorm_forward(self, hidden_states: torch.Tensor) -> torch.T
     eps = getattr(self, "variance_epsilon", None)
     if eps is None:
         eps = self.eps
-    return zero_centered_rmsnorm(hidden_states, self.weight, float(eps))
+    eps_f = float(eps)
+    out = zero_centered_rmsnorm(hidden_states, self.weight, eps_f)
+    if active_tape_sac_region() is not None:
+        register_tape_sac_replay(out, zero_centered_rmsnorm, (hidden_states, self.weight, eps_f))
+    return out
+
+
+def _native_llama_rmsnorm_eval(hidden_states: torch.Tensor, weight: torch.Tensor, eps_f: float) -> torch.Tensor:
+    if weight.dtype == hidden_states.dtype:
+        return F.rms_norm(hidden_states, (hidden_states.shape[-1],), weight, eps_f)
+    if not weight.requires_grad:
+        return F.rms_norm(hidden_states, (hidden_states.shape[-1],), weight.to(hidden_states.dtype), eps_f)
+    normed = F.rms_norm(hidden_states, (hidden_states.shape[-1],), None, eps_f)
+    return (weight * normed).to(hidden_states.dtype)
 
 
 def _native_llama_rmsnorm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     eps = getattr(self, "variance_epsilon", None)
     if eps is None:
         eps = self.eps
-    weight = self.weight
-    if weight.dtype == hidden_states.dtype:
-        return F.rms_norm(hidden_states, (hidden_states.shape[-1],), weight, float(eps))
-    if not weight.requires_grad:
-        return F.rms_norm(hidden_states, (hidden_states.shape[-1],), weight.to(hidden_states.dtype), float(eps))
-    normed = F.rms_norm(hidden_states, (hidden_states.shape[-1],), None, float(eps))
-    return (weight * normed).to(hidden_states.dtype)
+    eps_f = float(eps)
+    out = _native_llama_rmsnorm_eval(hidden_states, self.weight, eps_f)
+    if active_tape_sac_region() is not None:
+        register_tape_sac_replay(out, _native_llama_rmsnorm_eval, (hidden_states, self.weight, eps_f))
+    return out
 
 
 def _is_zero_centered_norm_instance(module: nn.Module) -> bool:
@@ -1404,6 +1481,17 @@ def warm_qwen3_5_kernels(model: nn.Module) -> None:
             dtype=dtype,
             device=device,
         )
+        gate_dts = {gd for _, dt, gd, dev in gdn_gate_layouts if dev == device and dt == dtype} or {torch.float32}
+        for gate_dt in sorted(gate_dts, key=str):
+            warm_persistent_gdn_kernels(
+                key_dim=key_dim,
+                value_dim=value_dim,
+                head_k_dim=head_k_dim,
+                head_v_dim=head_v_dim,
+                dtype=dtype,
+                gate_dtype=gate_dt,
+                device=device,
+            )
 
     for dim, x_dtype, w_dtype, device in sorted(norm_layouts, key=str):
         _warm_zero_centered_norm(dim, x_dtype, w_dtype, device)
@@ -1442,10 +1530,440 @@ def warm_qwen3_5_kernels(model: nn.Module) -> None:
                 warm_compacted_ce_kernels(w.device, ce_dtype, vocab_size=int(w.shape[0]))
 
 
+def _shared_mm_grad(
+    lhs: torch.Tensor, rhs: torch.Tensor, target_dtype: torch.dtype, compute_dtype: torch.dtype
+) -> torch.Tensor:
+    if target_dtype == torch.float32 and compute_dtype in _LORA_FAST_DTYPES:
+        if lhs.is_cuda:
+            return torch.mm(lhs, rhs, out_dtype=torch.float32)
+        return mm_fp32(lhs, rhs)
+    out = torch.mm(lhs, rhs)
+    return out if out.dtype == target_dtype else out.to(target_dtype)
+
+
+class _FusedOverlapSharedExpertFunction(torch.autograd.Function):
+    """Deadlock-free dual-stream Qwen3.5 shared-expert op for multi-rank sync micro-steps: executes forward on a side
+    CUDA stream overlapping DeepEP combine (waiting only on a pre-dispatch ready event), returns the output on the
+    default stream with strictly higher ``sequence_nr`` than the routed branch, and executes backward strictly on the
+    default stream BEFORE ``DeepEPCombineBackward`` so NCCL ``all_reduce`` order is 100% rank-uniform."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        gate_w: torch.Tensor,
+        up_w: torch.Tensor,
+        down_w: torch.Tensor,
+        sgate_w: torch.Tensor,
+        side_stream,
+        ready_event,
+    ) -> torch.Tensor:
+        orig_shape = hidden_states.shape
+        hidden_dim = orig_shape[-1]
+        n_rows = hidden_states.numel() // hidden_dim if hidden_dim else 0
+        compute_dtype = hidden_states.dtype
+        device = hidden_states.device
+
+        ctx.orig_shape = orig_shape
+        ctx.compute_dtype = compute_dtype
+        ctx.gate_dtype = gate_w.dtype
+        ctx.up_dtype = up_w.dtype
+        ctx.down_dtype = down_w.dtype
+        ctx.sgate_dtype = sgate_w.dtype
+        ctx.empty = n_rows == 0
+
+        if n_rows == 0:
+            ctx.save_for_backward(None, None, None, None, None, gate_w, up_w, down_w, sgate_w)
+            return torch.empty_like(hidden_states)
+
+        def _compute_fwd():
+            with torch.amp.autocast(device_type=device.type, enabled=False):
+                x_2d = hidden_states.reshape(n_rows, hidden_dim).contiguous()
+                g_c = gate_w if gate_w.dtype == compute_dtype else gate_w.to(compute_dtype)
+                u_c = up_w if up_w.dtype == compute_dtype else up_w.to(compute_dtype)
+                d_c = down_w if down_w.dtype == compute_dtype else down_w.to(compute_dtype)
+                sg_c = sgate_w if sgate_w.dtype == compute_dtype else sgate_w.to(compute_dtype)
+                u1 = torch.mm(x_2d, g_c.t())
+                u2 = torch.mm(x_2d, u_c.t())
+                h = _SILU_COMBINE(u1, u2)
+                se = torch.mm(h, d_c.t())
+                s = torch.sigmoid(torch.mm(x_2d, sg_c.t()).float())
+                out_2d = (se.float() * s).to(compute_dtype)
+                return x_2d, u1, u2, se, s, g_c, u_c, d_c, sg_c, out_2d
+
+        if side_stream is not None and device.type == "cuda":
+            current = torch.cuda.current_stream(device)
+            if ready_event is not None:
+                side_stream.wait_event(ready_event)
+            else:
+                side_stream.wait_stream(current)
+            hidden_states.record_stream(side_stream)
+            with torch.cuda.stream(side_stream):
+                x_2d, u1, u2, se, s, g_c, u_c, d_c, sg_c, out_2d = _compute_fwd()
+            current.wait_stream(side_stream)
+            for tensor in (x_2d, u1, u2, se, s, g_c, u_c, d_c, sg_c, out_2d):
+                tensor.record_stream(current)
+        else:
+            x_2d, u1, u2, se, s, g_c, u_c, d_c, sg_c, out_2d = _compute_fwd()
+
+        ctx.save_for_backward(x_2d, u1, u2, se, s, g_c, u_c, d_c, sg_c)
+        return out_2d.view(orig_shape)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x_2d, u1, u2, se, s, g_c, u_c, d_c, sg_c = ctx.saved_tensors
+        needs_x, needs_g, needs_u, needs_d, needs_sg = ctx.needs_input_grad[:5]
+
+        if ctx.empty:
+            return (
+                torch.zeros(ctx.orig_shape, device=grad_out.device, dtype=ctx.compute_dtype) if needs_x else None,
+                torch.zeros(g_c.shape, device=g_c.device, dtype=ctx.gate_dtype) if needs_g else None,
+                torch.zeros(u_c.shape, device=u_c.device, dtype=ctx.up_dtype) if needs_u else None,
+                torch.zeros(d_c.shape, device=d_c.device, dtype=ctx.down_dtype) if needs_d else None,
+                torch.zeros(sg_c.shape, device=sg_c.device, dtype=ctx.sgate_dtype) if needs_sg else None,
+                None,
+                None,
+            )
+
+        compute_dtype = ctx.compute_dtype
+        hidden_dim = ctx.orig_shape[-1]
+        n_rows = grad_out.numel() // hidden_dim
+
+        with torch.amp.autocast(device_type=grad_out.device.type, enabled=False):
+            d_out_2d = grad_out.reshape(n_rows, hidden_dim).contiguous()
+            if d_out_2d.dtype != compute_dtype:
+                d_out_2d = d_out_2d.to(compute_dtype)
+
+            d_out_f = d_out_2d.float()
+            d_se = (d_out_f * s).to(compute_dtype)
+            d_s = (d_out_f * se.float()).sum(dim=-1, keepdim=True)
+            dz_s = (d_s * s * (1.0 - s)).to(compute_dtype)
+
+            u1_f = u1.float()
+            u2_f = u2.float()
+            sig1 = torch.sigmoid(u1_f)
+            silu1 = u1_f * sig1
+
+            d_down_w = None
+            if needs_d:
+                h = (silu1 * u2_f).to(compute_dtype)
+                d_down_w = _shared_mm_grad(d_se.t(), h, ctx.down_dtype, compute_dtype)
+
+            dh = torch.mm(d_se, d_c).float()
+            du2 = (dh * silu1).to(compute_dtype)
+            du1 = (dh * u2_f * sig1 * (1.0 + u1_f * (1.0 - sig1))).to(compute_dtype)
+
+            d_gate_w = _shared_mm_grad(du1.t(), x_2d, ctx.gate_dtype, compute_dtype) if needs_g else None
+            d_up_w = _shared_mm_grad(du2.t(), x_2d, ctx.up_dtype, compute_dtype) if needs_u else None
+            d_sg_w = _shared_mm_grad(dz_s.t(), x_2d, ctx.sgate_dtype, compute_dtype) if needs_sg else None
+
+            d_x = None
+            if needs_x:
+                d_x_2d = torch.mm(du1, g_c)
+                torch.addmm(d_x_2d, du2, u_c, beta=1.0, alpha=1.0, out=d_x_2d)
+                torch.addmm(d_x_2d, dz_s, sg_c, beta=1.0, alpha=1.0, out=d_x_2d)
+                d_x = d_x_2d.view(ctx.orig_shape)
+
+        return d_x, d_gate_w, d_up_w, d_down_w, d_sg_w, None, None
+
+
+def _resolve_shared_expert_linear_weights(
+    moe: nn.Module,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Resolve plain bias-free SiLU ``shared_expert.{gate,up,down}_proj`` + ``shared_expert_gate`` weights for
+    :class:`_FusedOverlapSharedExpertFunction`."""
+    se = getattr(moe, "shared_expert", None)
+    sg = getattr(moe, "shared_expert_gate", None)
+    if se is None or sg is None or _has_any_hooks(se) or _has_any_hooks(sg):
+        return None
+    if type(sg) is not nn.Linear or sg.bias is not None:
+        return None
+    act_fn = getattr(se, "act_fn", None)
+    if act_fn is not None and not is_silu_activation(act_fn):
+        return None
+    gp = getattr(se, "gate_proj", None)
+    up = getattr(se, "up_proj", None)
+    dp = getattr(se, "down_proj", None)
+    if (
+        type(gp) is not nn.Linear
+        or type(up) is not nn.Linear
+        or type(dp) is not nn.Linear
+        or gp.bias is not None
+        or up.bias is not None
+        or dp.bias is not None
+        or _has_any_hooks(gp)
+        or _has_any_hooks(up)
+        or _has_any_hooks(dp)
+    ):
+        return None
+    weights = (gp.weight, up.weight, dp.weight, sg.weight)
+    if any(_is_dtensor(w) for w in weights):
+        return None
+    return weights
+
+
+def _run_qwen3_5_ep_moe_overlap(moe: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Deadlock-free Shared-Expert + DeepEP dual-stream overlap for ``EPQwen3_5MoELayer``:
+    launches 22-SM DeepEP routed dispatch/compute/combine FIRST on the current stream and 110-SM ``shared_expert``
+    SECOND on a per-device side stream waiting only on a pre-dispatch event. Uses full async forward+backward overlap
+    when no NCCL grad-sync hooks fire (LoRA / non-sync micro-steps), and strictly ordered default-stream backward via
+    :class:`_FusedOverlapSharedExpertFunction` on final sync micro-steps."""
+    if (
+        _SHARED_OVERLAP_ENABLED
+        or os.environ.get("HALO_EP_SHARED_DUAL_STREAM", "1").strip().lower() in {"0", "false", "off"}
+        or not hidden_states.is_cuda
+        or not isinstance(moe, EPSharedExpertsMoELayerBase)
+        or getattr(moe, "ep_size", 1) <= 1
+        or _has_any_hooks(moe)
+    ):
+        out = moe(hidden_states)
+        return out[0] if isinstance(out, tuple) else out
+
+    shared_mod = getattr(moe, moe._shared_expert_attr, None)
+    if shared_mod is None:
+        out = moe(hidden_states)
+        return out[0] if isinstance(out, tuple) else out
+
+    device = hidden_states.device
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    side = _SHARED_OVERLAP_STREAMS.get(dev_idx)
+    if side is None:
+        side = torch.cuda.Stream(device=dev_idx)
+        _SHARED_OVERLAP_STREAMS[dev_idx] = side
+    ready_event = _SHARED_READY_EVENTS.get(dev_idx)
+    if ready_event is None:
+        ready_event = torch.cuda.Event()
+        _SHARED_READY_EVENTS[dev_idx] = ready_event
+
+    current = torch.cuda.current_stream(device)
+    ready_event.record(current)
+
+    orig_shape = hidden_states.shape
+    flat = hidden_states.view(-1, orig_shape[-1])
+    topk_indices, topk_weights = moe._route_hidden_states(flat)
+    routed = moe._dispatch_compute_combine(flat, topk_indices.long(), topk_weights.float(), hidden_states.dtype).view(
+        *orig_shape
+    )
+
+    ep_cfg = getattr(moe, "ep_config", None)
+    has_sync_race = bool(
+        moe.training
+        and torch.is_grad_enabled()
+        and ep_cfg is not None
+        and getattr(ep_cfg, "uses_backward_grad_hooks", False)
+        and getattr(ep_cfg, "has_grad_sync_peers", False)
+        and should_sync_gradients()
+    )
+
+    if not has_sync_race:
+        side.wait_event(ready_event)
+        hidden_states.record_stream(side)
+        with torch.cuda.stream(side):
+            shared = moe._shared_expert_output(hidden_states)
+        current.wait_stream(side)
+        shared.record_stream(current)
+        return routed + shared
+
+    resolved_w = _resolve_shared_expert_linear_weights(moe)
+    if resolved_w is not None:
+        gate_w, up_w, down_w, sgate_w = resolved_w
+        shared = _FusedOverlapSharedExpertFunction.apply(
+            hidden_states, gate_w, up_w, down_w, sgate_w, side, ready_event
+        )
+        return routed + shared
+
+    # Fallback when shared expert has custom hooks/biases/LoRA on a sync micro-step: safe serial order.
+    return routed + moe._shared_expert_output(hidden_states)
+
+
+def _extract_backbone_hidden(outputs) -> torch.Tensor | None:
+    lhs = getattr(outputs, "last_hidden_state", None)
+    if isinstance(lhs, torch.Tensor):
+        return lhs
+    if isinstance(outputs, tuple) and outputs and isinstance(outputs[0], torch.Tensor):
+        return outputs[0]
+    return None
+
+
+def _build_tape_sac_text_model_forward(orig_forward):
+    """Wrap a HuggingFace ``TextModel.forward`` with :class:`TapeSACController` without duplicating mask/RoPE/cache
+    code. No-ops cleanly during eval, inference, cached decode, or when disabled."""
+
+    @takes_legacy_cache_names
+    @functools.wraps(orig_forward)
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        inputs_embeds: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        **kwargs,
+    ):
+        def _call_orig():
+            return orig_forward(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                **kwargs,
+            )
+
+        if not self.training or not torch.is_grad_enabled() or cache is not None or use_cache:
+            return _call_orig()
+
+        src = inputs_embeds if inputs_embeds is not None else input_ids
+        if src is None or src.ndim < 2:
+            return _call_orig()
+
+        num_layers = getattr(getattr(self, "config", None), "num_hidden_layers", len(self.layers))
+        layers = list(self.layers[:num_layers])
+        if not layers:
+            return _call_orig()
+
+        device = (
+            inputs_embeds.device
+            if inputs_embeds is not None
+            else (
+                self.embed_tokens.weight.device
+                if hasattr(self, "embed_tokens") and hasattr(self.embed_tokens, "weight")
+                else src.device
+            )
+        )
+        ctrl = get_or_create_tape_sac_controller(self)
+        return ctrl.run_backbone_forward(
+            self,
+            layers,
+            batch_size=int(src.shape[0]),
+            seq_len=int(src.shape[1]),
+            device=device,
+            call_orig=_call_orig,
+            extract_output_tensor=_extract_backbone_hidden,
+        )
+
+    forward._halo_tape_sac_backbone = True
+    return forward
+
+
+def _build_qwen3_5_decoder_layer_forward(orig_forward, *, is_moe: bool):
+    """Decoder-layer wrapper supporting TapeSAC (Tier-0/1/2/F, preserving ``RecomputeScope`` via
+    ``self._gradient_checkpointing_func`` on Tier-2 MLP/MoE sub-blocks) and deadlock-free EP shared-expert overlap."""
+
+    @takes_legacy_cache_names
+    @functools.wraps(orig_forward)
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        **kwargs,
+    ) -> torch.Tensor:
+        with layer_sac_context(self) as (tier, _save_h):
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+
+            if self.block_type == "linear_attention":
+                hidden_states = self.linear_attn(
+                    hidden_states=hidden_states,
+                    cache=cache,
+                    attention_mask=attention_mask,
+                    **kwargs,
+                )
+            else:
+                hidden_states, _ = self.self_attn(
+                    hidden_states=hidden_states,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    cache=cache,
+                    position_embeddings=position_embeddings,
+                    **kwargs,
+                )
+
+            hidden_states = residual + hidden_states
+            residual = hidden_states
+
+            def _run_mlp(h: torch.Tensor) -> torch.Tensor:
+                normed = self.post_attention_layernorm(h)
+                if is_moe:
+                    return _run_qwen3_5_ep_moe_overlap(self.mlp, normed)
+                out = self.mlp(normed)
+                return out[0] if isinstance(out, tuple) else out
+
+            if (
+                tier == TIER_2
+                and self.training
+                and torch.is_grad_enabled()
+                and can_subblock_checkpoint(self, hidden_states)
+            ):
+                mlp_out = self._gradient_checkpointing_func(_run_mlp, hidden_states)
+            else:
+                mlp_out = _run_mlp(hidden_states)
+
+            return residual + mlp_out
+
+    forward._halo_tape_sac_layer = True
+    return forward
+
+
+def _build_qwen3_decoder_layer_forward(orig_forward):
+    """``Qwen3DecoderLayer`` wrapper supporting TapeSAC Tier-0/1/2/F."""
+
+    @takes_legacy_cache_names
+    @functools.wraps(orig_forward)
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        use_cache: bool | None = False,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        with layer_sac_context(self) as (tier, _save_h):
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+            hidden_states, _ = self.self_attn(
+                hidden_states=hidden_states,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                use_cache=use_cache,
+                position_embeddings=position_embeddings,
+                **kwargs,
+            )
+            hidden_states = residual + hidden_states
+            residual = hidden_states
+
+            def _run_mlp(h: torch.Tensor) -> torch.Tensor:
+                return self.mlp(self.post_attention_layernorm(h))
+
+            if (
+                tier == TIER_2
+                and self.training
+                and torch.is_grad_enabled()
+                and can_subblock_checkpoint(self, hidden_states)
+            ):
+                mlp_out = self._gradient_checkpointing_func(_run_mlp, hidden_states)
+            else:
+                mlp_out = _run_mlp(hidden_states)
+
+            return residual + mlp_out
+
+    forward._halo_tape_sac_layer = True
+    return forward
+
+
 def apply_qwen3_5_patches() -> None:
-    """Install Qwen3.5 (dense and MoE) runtime patches: compacted FLCE on MoE heads, fused GDN gate/beta/memo and
-    QKV split, single-pass partial-RoPE, Hopper-verified FA3 dispatch, fused strided gated attention output, and
-    packed LoRA / multi-linear projections. Idempotent."""
+    """Install Qwen3.5 (dense and MoE) runtime patches: compacted FLCE on MoE heads, persistent fused GDN with
+    saved-state toggle, single-pass partial-RoPE, Hopper-verified FA3 dispatch, fused strided gated attention output,
+    packed LoRA / multi-linear projections, 0-sensitive-path TapeSAC, and deadlock-free EP shared-expert overlap."""
     if "qwen3_5" in _patched_families:
         return
     patch_layer_forward(
@@ -1455,6 +1973,22 @@ def apply_qwen3_5_patches() -> None:
     patch_layer_forward(
         qwen3_5_moe_modeling.Qwen3_5MoeForCausalLM,
         _build_qwen3_5_moe_causal_lm_forward(qwen3_5_moe_modeling.Qwen3_5MoeForCausalLM.forward),
+    )
+    patch_layer_forward(
+        qwen3_5_moe_modeling.Qwen3_5MoeTextModel,
+        _build_tape_sac_text_model_forward(qwen3_5_moe_modeling.Qwen3_5MoeTextModel.forward),
+    )
+    patch_layer_forward(
+        qwen3_5_modeling.Qwen3_5TextModel,
+        _build_tape_sac_text_model_forward(qwen3_5_modeling.Qwen3_5TextModel.forward),
+    )
+    patch_layer_forward(
+        qwen3_5_moe_modeling.Qwen3_5MoeDecoderLayer,
+        _build_qwen3_5_decoder_layer_forward(qwen3_5_moe_modeling.Qwen3_5MoeDecoderLayer.forward, is_moe=True),
+    )
+    patch_layer_forward(
+        qwen3_5_modeling.Qwen3_5DecoderLayer,
+        _build_qwen3_5_decoder_layer_forward(qwen3_5_modeling.Qwen3_5DecoderLayer.forward, is_moe=False),
     )
     patch_layer_forward(
         qwen3_5_moe_modeling.Qwen3_5MoeGatedDeltaNet,
@@ -1482,19 +2016,27 @@ def apply_qwen3_5_patches() -> None:
     _patched_families.add("qwen3_5")
     if is_global_main_process():
         logger.info(
-            "Patched Qwen3.5 (compacted FLCE, fused GDN gate/beta/memo/split, partial RoPE, "
-            "Hopper FA3 probe, gated attn output, packed/multi-linear projections)"
+            "Patched Qwen3.5 (compacted FLCE, persistent GDN, partial RoPE, Hopper FA3 probe, "
+            "gated attn output, packed/multi-linear projections, TapeSAC, EP shared-expert overlap)"
         )
 
 
 def apply_qwen3_patches() -> None:
     """Install Qwen3 runtime patches: compacted FLCE on ``Qwen3ForCausalLM``, packed frozen-base LoRA / multi-linear
-    QKV and SwiGLU MLP projections, and zero-cast 1-bit-dropout single LoRA linear. Idempotent."""
+    QKV and SwiGLU MLP projections, zero-cast 1-bit-dropout single LoRA linear, and 0-sensitive-path TapeSAC."""
     if "qwen3" in _patched_families:
         return
     patch_layer_forward(
         qwen3_modeling.Qwen3ForCausalLM,
         _build_qwen3_causal_lm_forward(qwen3_modeling.Qwen3ForCausalLM.forward),
+    )
+    patch_layer_forward(
+        qwen3_modeling.Qwen3Model,
+        _build_tape_sac_text_model_forward(qwen3_modeling.Qwen3Model.forward),
+    )
+    patch_layer_forward(
+        qwen3_modeling.Qwen3DecoderLayer,
+        _build_qwen3_decoder_layer_forward(qwen3_modeling.Qwen3DecoderLayer.forward),
     )
     patch_layer_forward(
         qwen3_modeling.Qwen3Attention,
@@ -1511,4 +2053,4 @@ def apply_qwen3_patches() -> None:
         )
     _patched_families.add("qwen3")
     if is_global_main_process():
-        logger.info("Patched Qwen3 (compacted FLCE, packed frozen-base LoRA QKV + SwiGLU, 1-bit fused LoRA linear)")
+        logger.info("Patched Qwen3 (compacted FLCE, packed LoRA QKV + SwiGLU, 1-bit LoRA linear, TapeSAC)")

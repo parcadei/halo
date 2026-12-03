@@ -1,0 +1,423 @@
+#!/usr/bin/env python
+"""Adversarial unit tests for persistent Document-Parallel + Affine Intra-Card-CP + Split-d_v GatedDeltaNet:
+partition planning (short single-pass docs, long multi-part docs, empty segments), exact affine forward/backward
+state equivalence across P_cp in {1, 2, 4, 8} and Gate-Driven Cutoff (gamma <= -36), full autograd parity against
+FP64 token-by-token recurrence, guards, and Linux-only Triton interpret + SM90 zero-WGMMA / zero-spill PTX audit."""
+
+from __future__ import annotations
+
+import importlib
+import math
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from halo.kernels import gdn_persistent
+from halo.kernels.gdn_persistent import (
+    _GDN_DECAY_CUTOFF_LOG2,
+    _gdn_affine_bwd_dhu_eager,
+    _gdn_affine_fwd_h_eager,
+    build_partition_plan,
+    persistent_gated_delta_rule,
+    supports_persistent_gdn,
+)
+
+
+def _chunk_gdn_prepare_inputs(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    chunk_size: int = 64,
+):
+    """Exact chunk-local gate cumsum (base-2) and WY (w, u) matching fla's equations in FP32."""
+    bsz, seq_len, num_k, k_dim = k.shape
+    num_v, v_dim = v.shape[2], v.shape[3]
+    group = num_v // num_k
+    g_step = -torch.exp(a_log.float()) * F.softplus(a.float() + dt_bias.float())
+    beta = torch.sigmoid(b.float())
+
+    g_flat = g_step.reshape(bsz * seq_len, num_v)
+    beta_flat = beta.reshape(bsz * seq_len, num_v)
+    k_flat = k.reshape(bsz * seq_len, num_k, k_dim).float()
+    v_flat = v.reshape(bsz * seq_len, num_v, v_dim).float()
+
+    g_cs = torch.zeros_like(g_flat)
+    w_flat = torch.zeros((bsz * seq_len, num_v, k_dim), dtype=torch.float32)
+    u_flat = torch.zeros((bsz * seq_len, num_v, v_dim), dtype=torch.float32)
+
+    bounds = (
+        [(i * seq_len, (i + 1) * seq_len) for i in range(bsz)]
+        if cu_seqlens is None
+        else [(int(cu_seqlens[i]), int(cu_seqlens[i + 1])) for i in range(len(cu_seqlens) - 1)]
+    )
+    rcp_ln2 = 1.0 / math.log(2.0)
+    for bos, eos in bounds:
+        doc_len = eos - bos
+        for c0 in range(0, doc_len, chunk_size):
+            t0 = bos + c0
+            t1 = min(bos + c0 + chunk_size, eos)
+            L = t1 - t0
+            gc = torch.cumsum(g_flat[t0:t1], dim=0) * rcp_ln2  # [L, HV]
+            g_cs[t0:t1] = gc
+            bc = beta_flat[t0:t1].transpose(0, 1)  # [HV, L]
+            kc = k_flat[t0:t1].transpose(0, 1).repeat_interleave(group, dim=0)  # [HV, L, K]
+            vc = v_flat[t0:t1].transpose(0, 1)  # [HV, L, V]
+            gct = gc.transpose(0, 1)  # [HV, L]
+            # Strict lower-triangular A_raw = beta * exp2(g_i - g_j) * <k_i, k_j>
+            kkt = torch.bmm(kc, kc.transpose(1, 2))
+            decay = torch.exp2(gct[:, :, None] - gct[:, None, :])
+            tril = torch.tril(torch.ones((L, L), dtype=torch.bool), diagonal=-1)
+            a_raw = torch.where(tril.unsqueeze(0), kkt * decay * bc[:, :, None], torch.zeros_like(kkt))
+            eye = torch.eye(L, dtype=torch.float32).unsqueeze(0).expand(num_v, L, L)
+            a_inv = torch.linalg.solve_triangular(eye + a_raw, eye, upper=False, unitriangular=True)
+            kbg = kc * (bc * torch.exp2(gct))[:, :, None]
+            vb = vc * bc[:, :, None]
+            w_flat[t0:t1] = torch.bmm(a_inv, kbg).transpose(0, 1)
+            u_flat[t0:t1] = torch.bmm(a_inv, vb).transpose(0, 1)
+
+    return (
+        g_cs.view(bsz, seq_len, num_v),
+        w_flat.view(bsz, seq_len, num_v, k_dim),
+        u_flat.view(bsz, seq_len, num_v, v_dim),
+    )
+
+
+def test_partition_plan_short_long_packed_and_empty_segments():
+    # Short docs (<= 16 chunks = 1024 tokens): single pass, zero multi-part overhead.
+    cu_short = torch.tensor([0, 256, 768, 1024], dtype=torch.int64)
+    plan_short = build_partition_plan(
+        batch_size=1,
+        seq_len=1024,
+        cu_seqlens=cu_short,
+        cu_seqlens_cpu=cu_short,
+        chunk_indices=None,
+        device=torch.device("cpu"),
+    )
+    assert not plan_short.has_multi_part
+    assert plan_short.total_chunks == 4 + 8 + 4
+    assert plan_short.interior_ids.numel() == 0
+    assert plan_short.fwd_pass3_ids.numel() == 0
+    assert plan_short.bwd_pass3_ids.numel() == 0
+    assert plan_short.fwd_pass1_ids.tolist() == [0, 1, 2]
+
+    # Mixed packed docs with empty segment + long 2048-token doc (32 chunks -> P=2) + 2560-token doc (40 chunks -> P=3).
+    cu_mix = torch.tensor([0, 300, 300, 2348, 4908], dtype=torch.int64)
+    plan_mix = build_partition_plan(
+        batch_size=1,
+        seq_len=4908,
+        cu_seqlens=cu_mix,
+        cu_seqlens_cpu=cu_mix,
+        chunk_indices=None,
+        device=torch.device("cpu"),
+    )
+    assert plan_mix.has_multi_part
+    assert plan_mix.multi_doc_ids.tolist() == [2, 3]
+    # Doc 0: 5 chunks (1 part); Doc 1: 0 chunks (0 parts); Doc 2: 32 chunks (2 parts); Doc 3: 40 chunks (3 parts).
+    assert plan_mix.total_chunks == 5 + 0 + 32 + 40
+    assert plan_mix.part_meta.shape == (1 + 2 + 3, 7)
+    # Only Doc 3's middle partition is strictly interior (0 < p < n_parts - 1).
+    assert plan_mix.interior_ids.numel() == 1
+    assert plan_mix.doc_part_span.tolist() == [[0, 1], [1, 0], [1, 2], [3, 3]]
+
+    # Dense 4096 -> 64 chunks -> P=4 partitions of 16 chunks each.
+    plan_4k = build_partition_plan(
+        batch_size=1,
+        seq_len=4096,
+        cu_seqlens=None,
+        cu_seqlens_cpu=None,
+        chunk_indices=None,
+        device=torch.device("cpu"),
+    )
+    assert plan_4k.has_multi_part
+    assert plan_4k.part_meta.shape == (4, 7)
+    assert plan_4k.interior_ids.tolist() == [1, 2]
+    assert plan_4k.fwd_pass1_ids.tolist() == [0, 1, 2]
+    assert plan_4k.fwd_pass3_ids.tolist() == [1, 2, 3]
+    assert plan_4k.bwd_pass1_ids.tolist() == [1, 2, 3]
+    assert plan_4k.bwd_pass3_ids.tolist() == [0, 1, 2]
+
+
+@pytest.mark.parametrize("max_chunks_per_part", [1, 2, 3])
+@pytest.mark.parametrize("use_varlen", [False, True])
+@pytest.mark.parametrize("strong_decay", [False, True])
+def test_affine_intra_card_cp_fwd_and_bwd_exact_equivalence_and_decay_cutoff(
+    max_chunks_per_part, use_varlen, strong_decay
+):
+    torch.manual_seed(101 + max_chunks_per_part)
+    bsz, seq_len, num_k, num_v, k_dim, v_dim = (1, 350, 2, 4, 16, 16) if use_varlen else (2, 230, 2, 4, 16, 16)
+    cu = torch.tensor([0, 195, 195, 350], dtype=torch.int64) if use_varlen else None
+    scale = k_dim**-0.5
+
+    q = F.normalize(torch.randn(bsz, seq_len, num_k, k_dim), dim=-1)
+    k = F.normalize(torch.randn(bsz, seq_len, num_k, k_dim), dim=-1)
+    v = torch.randn(bsz, seq_len, num_v, v_dim) * 0.5
+    # Under strong_decay, push a_log high so partition cumulative log2 decay crosses _GDN_DECAY_CUTOFF_LOG2 (-36).
+    a_log = torch.full((num_v,), 1.5 if strong_decay else -1.2)
+    dt_bias = torch.full((num_v,), 1.0 if strong_decay else -0.5)
+    a = torch.randn(bsz, seq_len, num_v) * 0.3
+    b = torch.randn(bsz, seq_len, num_v) * 0.3
+    do = torch.randn(bsz, seq_len, num_v, v_dim) * 0.5
+    dv_local = torch.randn(bsz, seq_len, num_v, v_dim) * 0.5
+
+    g, w, u = _chunk_gdn_prepare_inputs(k, v, a, b, a_log, dt_bias, cu, chunk_size=64)
+
+    plan_serial = build_partition_plan(
+        batch_size=bsz,
+        seq_len=seq_len,
+        cu_seqlens=cu,
+        cu_seqlens_cpu=cu,
+        chunk_indices=None,
+        device=torch.device("cpu"),
+        max_chunks_per_part=1024,
+    )
+    assert not plan_serial.has_multi_part
+    h_ref, vn_ref, _, _ = _gdn_affine_fwd_h_eager(k, w, u, g, plan_serial)
+    dh_ref, dv_ref = _gdn_affine_bwd_dhu_eager(q, k, w, g, do, dv_local, scale, plan_serial, None, None)
+
+    plan_cp = build_partition_plan(
+        batch_size=bsz,
+        seq_len=seq_len,
+        cu_seqlens=cu,
+        cu_seqlens_cpu=cu,
+        chunk_indices=None,
+        device=torch.device("cpu"),
+        max_chunks_per_part=max_chunks_per_part,
+        max_parts_per_doc=8,
+    )
+    assert plan_cp.has_multi_part
+    h_cp, vn_cp, part_m, skip_m = _gdn_affine_fwd_h_eager(k, w, u, g, plan_cp)
+    dh_cp, dv_cp = _gdn_affine_bwd_dhu_eager(q, k, w, g, do, dv_local, scale, plan_cp, part_m, skip_m)
+
+    if strong_decay and plan_cp.interior_ids.numel() > 0:
+        assert skip_m is not None and bool(skip_m[plan_cp.interior_ids].any())
+        assert _GDN_DECAY_CUTOFF_LOG2 == -36.0
+
+    torch.testing.assert_close(h_cp, h_ref, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(vn_cp, vn_ref, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(dh_cp, dh_ref, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(dv_cp, dv_ref, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("use_varlen", [False, True])
+@pytest.mark.parametrize("save_h", [True, False])
+def test_persistent_gdn_end_to_end_autograd_matches_fp64_token_recurrence(use_varlen, save_h):
+    torch.manual_seed(55)
+    bsz, seq_len = (1, 140) if use_varlen else (2, 75)
+    num_k, num_v, hk, hv = 2, 4, 16, 16
+    key_dim, val_dim = num_k * hk, num_v * hv
+    cu = torch.tensor([0, 70, 140], dtype=torch.int64) if use_varlen else None
+
+    mixed0 = torch.randn(bsz, seq_len, 2 * key_dim + val_dim) * 0.4
+    a0 = torch.randn(bsz, seq_len, num_v) * 0.3
+    b0 = torch.randn(bsz, seq_len, num_v) * 0.3
+    alog0 = torch.randn(num_v) * 0.2 - 1.0
+    dt0 = torch.randn(num_v) * 0.2
+    dout = torch.randn(bsz, seq_len, num_v, hv) * 0.4
+
+    mixed = mixed0.clone().requires_grad_(True)
+    a = a0.clone().requires_grad_(True)
+    b = b0.clone().requires_grad_(True)
+    alog = alog0.clone().requires_grad_(True)
+    dt = dt0.clone().requires_grad_(True)
+    out = persistent_gated_delta_rule(
+        mixed,
+        a,
+        b,
+        alog,
+        dt,
+        key_dim=key_dim,
+        value_dim=val_dim,
+        head_k_dim=hk,
+        head_v_dim=hv,
+        cu_seqlens=cu,
+        cu_seqlens_cpu=cu,
+        save_h=save_h,
+    )
+    (out * dout).sum().backward()
+
+    # Independent FP64 token-by-token oracle.
+    m64 = mixed0.double().requires_grad_(True)
+    a64 = a0.double().requires_grad_(True)
+    b64 = b0.double().requires_grad_(True)
+    al64 = alog0.double().requires_grad_(True)
+    dt64 = dt0.double().requires_grad_(True)
+
+    qr, kr, vr = torch.split(m64, [key_dim, key_dim, val_dim], dim=-1)
+    qn = qr.reshape(bsz, seq_len, num_k, hk)
+    kn = kr.reshape(bsz, seq_len, num_k, hk)
+    qn = qn * torch.rsqrt((qn * qn).sum(dim=-1, keepdim=True) + 1e-6)
+    kn = kn * torch.rsqrt((kn * kn).sum(dim=-1, keepdim=True) + 1e-6)
+    qf = qn.repeat_interleave(num_v // num_k, dim=2).reshape(bsz * seq_len, num_v, hk)
+    kf = kn.repeat_interleave(num_v // num_k, dim=2).reshape(bsz * seq_len, num_v, hk)
+    vf = vr.reshape(bsz * seq_len, num_v, hv)
+    gf = (-torch.exp(al64) * F.softplus(a64 + dt64)).reshape(bsz * seq_len, num_v)
+    bf = torch.sigmoid(b64).reshape(bsz * seq_len, num_v)
+
+    bounds = [(0, 70), (70, 140)] if use_varlen else [(0, seq_len), (seq_len, 2 * seq_len)]
+    outs64 = []
+    for bos, eos in bounds:
+        st = torch.zeros((num_v, hk, hv), dtype=torch.float64)
+        for t in range(bos, eos):
+            st = st * torch.exp(gf[t])[:, None, None]
+            kv = (st * kf[t][:, :, None]).sum(dim=1)
+            st = st + kf[t][:, :, None] * ((vf[t] - kv) * bf[t][:, None])[:, None, :]
+            outs64.append((st * qf[t][:, :, None]).sum(dim=1) * (hk**-0.5))
+    out_ref = torch.stack(outs64, dim=0).reshape(bsz, seq_len, num_v, hv)
+    (out_ref * dout.double()).sum().backward()
+
+    torch.testing.assert_close(out.double(), out_ref, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(mixed.grad.double(), m64.grad, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(a.grad.double(), a64.grad, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(b.grad.double(), b64.grad, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(alog.grad.double(), al64.grad, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(dt.grad.double(), dt64.grad, rtol=1e-4, atol=1e-4)
+
+
+def test_supports_persistent_gdn_rejects_ineligible_inputs():
+    mixed = torch.randn(1, 64, 512)
+    a = torch.randn(1, 64, 4)
+    b = torch.randn(1, 64, 4)
+    alog = torch.randn(4)
+    dt = torch.randn(4)
+    # CPU tensor rejected.
+    assert not supports_persistent_gdn(mixed, a, b, alog, dt, key_dim=128, value_dim=256, head_k_dim=64, head_v_dim=64)
+    # Non-64 chunk size, state_v_first, allow_neg_eigval, cp_context rejected.
+    assert not supports_persistent_gdn(
+        mixed, a, b, alog, dt, key_dim=128, value_dim=256, head_k_dim=64, head_v_dim=64, chunk_size=32
+    )
+    assert not supports_persistent_gdn(
+        mixed, a, b, alog, dt, key_dim=128, value_dim=256, head_k_dim=64, head_v_dim=64, state_v_first=True
+    )
+    assert not supports_persistent_gdn(
+        mixed, a, b, alog, dt, key_dim=128, value_dim=256, head_k_dim=64, head_v_dim=64, allow_neg_eigval=True
+    )
+
+
+def test_sm90_persistent_gdn_kernels_ptx_zero_wgmma_and_zero_local_spills():
+    """On hosts with a real Triton compiler, compile every SM90 dot-bearing persistent GDN kernel to SM90 PTX and
+    assert zero ``wgmma.`` instructions and zero ``st.local`` / ``ld.local`` register spills."""
+    triton = pytest.importorskip("triton")
+    if not hasattr(triton, "compile"):
+        pytest.skip("Triton compiler unavailable on this host")
+    GPUTarget = importlib.import_module("triton.backends.compiler").GPUTarget
+    ASTSource = importlib.import_module("triton.compiler").ASTSource
+
+    target = GPUTarget("cuda", 90, 32)
+    specs = [
+        (
+            "recompute_w_u_vnew",
+            gdn_persistent._gdn_recompute_w_u_vnew_kernel,
+            {
+                "k_ptr": "*bf16",
+                "v_ptr": "*bf16",
+                "beta_ptr": "*fp32",
+                "a_mat_ptr": "*bf16",
+                "g_ptr": "*fp32",
+                "h_ptr": "*bf16",
+                "w_ptr": "*bf16",
+                "u_ptr": "*bf16",
+                "v_new_ptr": "*bf16",
+                "cu_seqlens_ptr": "*i64",
+                "chunk_indices_ptr": "*i64",
+                "T": "i32",
+            },
+            {"H": 16, "HV": 32, "K": 128, "V": 128, "BT": 64, "BM": 32, "BV": 32, "IS_VARLEN": True},
+        ),
+        (
+            "fwd_h_partition",
+            gdn_persistent._gdn_fwd_h_partition_kernel,
+            {
+                "k_ptr": "*bf16",
+                "w_ptr": "*bf16",
+                "u_ptr": "*bf16",
+                "g_ptr": "*fp32",
+                "h_ptr": "*bf16",
+                "v_new_ptr": "*bf16",
+                "init_h_ptr": "*fp32",
+                "final_b_ptr": "*fp32",
+                "part_meta_ptr": "*i64",
+                "part_ids_ptr": "*i64",
+            },
+            {
+                "H": 16,
+                "HV": 32,
+                "K": 128,
+                "V": 128,
+                "BT": 64,
+                "BV": 32,
+                "USE_INIT": True,
+                "WRITE_OUTPUTS": True,
+                "STORE_FINAL_B": True,
+                "ONLY_PART0_WRITES": False,
+            },
+        ),
+        (
+            "fwd_m_partition",
+            gdn_persistent._gdn_fwd_m_partition_kernel,
+            {
+                "k_ptr": "*bf16",
+                "w_ptr": "*bf16",
+                "g_ptr": "*fp32",
+                "part_m_ptr": "*bf16",
+                "skip_m_ptr": "*u8",
+                "part_meta_ptr": "*i64",
+                "interior_ids_ptr": "*i64",
+            },
+            {"H": 16, "HV": 32, "K": 128, "BT": 64, "BK_OUT": 32},
+        ),
+        (
+            "affine_scan_fwd",
+            gdn_persistent._gdn_affine_scan_kernel,
+            {
+                "part_m_ptr": "*bf16",
+                "part_b_ptr": "*fp32",
+                "skip_m_ptr": "*u8",
+                "out_init_ptr": "*fp32",
+                "doc_part_span_ptr": "*i64",
+                "multi_doc_ids_ptr": "*i64",
+            },
+            {"HV": 32, "K": 128, "V": 128, "BV": 32, "REVERSE": False},
+        ),
+        (
+            "bwd_dhu_partition",
+            gdn_persistent._gdn_bwd_dhu_partition_kernel,
+            {
+                "q_ptr": "*bf16",
+                "k_ptr": "*bf16",
+                "w_ptr": "*bf16",
+                "g_ptr": "*fp32",
+                "do_ptr": "*bf16",
+                "dv_local_ptr": "*bf16",
+                "dh_ptr": "*bf16",
+                "dv_out_ptr": "*bf16",
+                "init_dh_ptr": "*fp32",
+                "final_d_ptr": "*fp32",
+                "part_meta_ptr": "*i64",
+                "doc_part_span_ptr": "*i64",
+                "part_ids_ptr": "*i64",
+                "scale": "fp32",
+            },
+            {
+                "H": 16,
+                "HV": 32,
+                "K": 128,
+                "V": 128,
+                "BT": 64,
+                "BV": 32,
+                "USE_INIT": True,
+                "WRITE_OUTPUTS": True,
+                "STORE_FINAL_D": True,
+                "ONLY_LAST_PART_WRITES": False,
+            },
+        ),
+    ]
+    for name, fn, sig, consts in specs:
+        src = ASTSource(fn=fn, signature=sig, constexprs=consts)
+        ptx = triton.compile(src, target=target, options={"num_warps": 4, "num_stages": 1}).asm["ptx"]
+        assert "wgmma." not in ptx, f"{name} emitted SM90 wgmma instruction!"
+        assert "st.local" not in ptx and "ld.local" not in ptx, f"{name} spilled registers to local memory!"
