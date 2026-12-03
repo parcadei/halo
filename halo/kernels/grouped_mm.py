@@ -518,15 +518,31 @@ def _select_quack_direct_tile(
     if key in _quack_direct_choice_cache:
         return _quack_direct_choice_cache[key]
 
-    # Zero-search SM90 fast exit for small token-per-expert buckets where F.grouped_mm consistently wins.
-    if caps.device_major == 9 and m_bucket <= 64 and not full_search:
-        decision = _QuackDirectDecision("grouped_mm", None)
+    # Zero-search SM90 fast path using live-verified Hopper winners (eliminates ~20 s TMA-gather cold JIT while
+    # preserving every live speedup: grouped_mm at m_bkt<=64, direct 128x192_pp at gather_a=False & m_bkt>=512, and
+    # gather+128x192_pp at m_bkt=256 gather_a=True reusing the already-compiled gather_a=False plan).
+    if caps.device_major == 9 and not full_search:
+        sm90_pp = _SM90_QUACK_BY_NAME["128x192_pp"]
+        can_plain = caps.varlen_m_ok if op_kind == "m" else caps.varlen_k_ok
+        can_gather = caps.varlen_m_gather_a_ok if op_kind == "m" else caps.varlen_k_gather_a_ok
+        if m_bucket <= 64 or not can_plain:
+            decision = _QuackDirectDecision("grouped_mm", None)
+            label = "grouped_mm (zero-search small-M fast path)"
+        elif not gather_a:
+            decision = _QuackDirectDecision("direct", sm90_pp)
+            label = f"quack_direct/{sm90_pp.name} (zero-search SM90 default)"
+        elif m_bucket >= 512 and can_gather:
+            decision = _QuackDirectDecision("direct", sm90_pp)
+            label = f"quack_direct/{sm90_pp.name} (zero-search SM90 large-M gather default)"
+        else:
+            decision = _QuackDirectDecision("gather_then_direct", sm90_pp)
+            label = f"gather+quack_direct/{sm90_pp.name} (zero-search SM90 mid-M gather default)"
         _quack_direct_choice_cache[key] = decision
         if key not in _quack_direct_choice_logged:
             _quack_direct_choice_logged.add(key)
             logger.info(
                 f"QuACK direct SM90 default for varlen_{op_kind} (K={k_dim}, N={n_dim}, m_bkt={m_bucket}, "
-                f"b_nmaj={b_n_major}, gather_a={gather_a}): grouped_mm (zero-search small-M fast path)"
+                f"b_nmaj={b_n_major}, gather_a={gather_a}): {label}"
             )
         return decision
 

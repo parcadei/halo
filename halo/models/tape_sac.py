@@ -721,11 +721,13 @@ class TapeSACStepContext:
 
     @property
     def all_uncheckpointed(self) -> bool:
+        """True iff every layer invocation runs at pure ``TIER_0`` (never ``TIER_OFFLOAD``, ``TIER_2``, or
+        ``TIER_F``), ensuring static CUDA Graph capture never crowds VRAM on offload/checkpointed long-context runs."""
         return (
             not self.is_calibrating
             and self.tiers is not None
             and len(self.tiers) > 0
-            and all(t in (TIER_0, TIER_OFFLOAD) for t in self.tiers)
+            and all(t == TIER_0 for t in self.tiers)
         )
 
     def __enter__(self) -> TapeSACStepContext:

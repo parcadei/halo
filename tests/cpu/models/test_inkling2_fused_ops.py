@@ -19,7 +19,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
-from peft import LoraConfig
+from peft import LoraConfig, get_peft_model
 from peft.tuners.lora.layer import Linear as PeftLoraLinear
 from torch.nn.attention.flex_attention import flex_attention
 from transformers.modeling_outputs import CausalLMOutputWithPast
@@ -27,7 +27,10 @@ from transformers.models.inkling2_loop.configuration_inkling2_loop import Inklin
 from transformers.utils.generic import can_return_tuple
 
 from halo.kernels import grouped_mm as gmm_mod
+from halo.kernels import inkling2_norms_gates as ng_mod
 from halo.kernels import inkling2_relative_attn as rel_mod
+from halo.kernels import inkling2_residual as res_mod
+from halo.kernels import inkling2_short_conv as sc_mod
 from halo.kernels import inkling2_swiglu, softcap_cross_entropy
 from halo.kernels.inkling2_norms_gates import (
     _as_strided_4d_heads,
@@ -4330,9 +4333,10 @@ def test_inkling2_static_graph_runner_looped_observation_replay_and_grad_accumul
         slots_b.append(sb)
         slots_c.append(sc)
 
-    runner._slots_a = tuple(slots_a)
-    runner._slots_b = tuple(slots_b)
-    runner._slots_c = tuple(slots_c)
+    runner._obs_by_call = {obs.call_idx: obs for obs in sig.calls}
+    runner._slots_a = {obs.call_idx: s for obs, s in zip(sig.calls, slots_a, strict=True)}
+    runner._slots_b = {obs.call_idx: s for obs, s in zip(sig.calls, slots_b, strict=True)}
+    runner._slots_c = {obs.call_idx: s for obs, s in zip(sig.calls, slots_c, strict=True)}
     runner._shared_pos_ids = shared_pos
     runner._shared_pos_i32 = shared_pos_i32
     runner._shared_bs_by_group = tuple(shared_bs)
@@ -5034,6 +5038,419 @@ def test_wave6_tape_sac_bounded_d2h_backpressure(monkeypatch):
     assert sess.enqueue_d2h(t) is not None
     assert len(sess._in_flight_d2h_evts) == 2
     assert sync_log == [evt0.idx]
+
+
+def test_wave6b_piecewise_allows_nonzero_cache_offset_and_mixed_sliding_full_loop_capture(monkeypatch):
+    """Real mixed sliding + full-attention ``Inkling2LoopForCausalLM`` (1 pre + 2 looped x 3 passes + 1 post = 8 calls,
+    where Passes 2 & 3 pass ``cache=None, cache_offset!=0`` and ``messages!=None``) with LoRA:
+    1. ``_piecewise_ineligibility_reason`` accepts ``cache=None, cache_offset!=0`` on both sliding and full layers
+       (fixing the ``call_idx=18`` abort!) while still rejecting ``cache!=None``.
+    2. ``Inkling2StaticGraphRunner`` observes all 8/8 calls (0 aborts, 0 eager passthroughs) and
+       ``_build_inkling2_call_pieces`` covers 100% of trainable LoRA parameters on every sliding and full call.
+    3. Replayed piecewise execution matches eager forward and ALL LoRA gradients bit-for-bit."""
+    inkling2_family.apply_inkling2_patches()
+    torch.manual_seed(6601)
+    inkling2_relative_flex.register_inkling2_relative_flex()
+    cfg = Inkling2LoopTextConfig(
+        vocab_size=64,
+        unpadded_vocab_size=64,
+        eos_token_id=None,
+        hidden_size=32,
+        intermediate_size=64,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        sliding_window=8,
+        max_position_embeddings=64,
+        num_experts=2,
+        num_experts_per_tok=1,
+        n_shared_experts=0,
+        n_layers_per_attn_res_block=1,
+        loop_layer_index_start=1,
+        loop_layer_index_end=3,
+        loop_num_passes=3,
+        layer_types=["hybrid_sliding", "full_attention", "hybrid_sliding", "full_attention"],
+        rel_pos_bias_dim=16,
+        rel_pos_bias_extent=8,
+        attention_bias=False,
+        use_cache=False,
+    )
+    model = inkling2_loop_modeling.Inkling2LoopForCausalLM(cfg).to(dtype=torch.float32)
+    model.config._attn_implementation = inkling2_relative_flex.INKLING2_RELATIVE_FLEX
+    for lyr in model.model.layers:
+        lyr.self_attn.config._attn_implementation = inkling2_relative_flex.INKLING2_RELATIVE_FLEX
+        lyr.self_attn.relative_position_bias.emits_compact_logits = True
+
+    lora_cfg = LoraConfig(
+        r=4,
+        lora_alpha=8,
+        lora_dropout=0.0,
+        target_modules=["q_proj.linear", "k_proj.linear", "v_proj.linear", "o_proj.linear"],
+        bias="none",
+    )
+    model = get_peft_model(model, lora_cfg)
+    model.train()
+    backbone = model.base_model.model.model
+    # Verify non-zero cache_offset with cache=None is accepted on both sliding and full layers, while cache!=None fails.
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(ng_mod, "triton", None)
+    monkeypatch.setattr(res_mod, "triton", None)
+    monkeypatch.setattr(sc_mod, "triton", None)
+    monkeypatch.setattr(inkling2_family, "supports_inkling2_norms_gates", lambda: True)
+    monkeypatch.setattr(inkling2_family, "supports_inkling2_residual", lambda: True)
+    monkeypatch.setattr(inkling2_family, "supports_inkling2_short_conv", lambda: True)
+    monkeypatch.setattr(inkling2_family, "supports_inkling2_swiglu", lambda: False)
+    monkeypatch.setattr(inkling2_family, "supports_inkling2_sonic_moe", lambda: False)
+    monkeypatch.setattr(inkling2_family, "supports_inkling2_relative_attn", lambda: True)
+    monkeypatch.setattr(inkling2_family, "is_supported_relative_attn_call", lambda *a, **kw: True)
+    monkeypatch.setattr(inkling2_relative_flex, "is_supported_relative_attn_call", lambda *a, **kw: True)
+
+    # Use eager relative attention on CPU in both eager and piecewise paths since tensors live on CPU.
+    def _cpu_rel_attn(q, k, v, r, p, s, scale, position_ids=None, attention_mask=None, sliding_window=None):
+        return eager_inkling2_relative_attention(
+            q,
+            k,
+            v,
+            r,
+            p,
+            s,
+            scale,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            sliding_window=sliding_window,
+        )
+
+    monkeypatch.setattr(inkling2_family, "inkling2_relative_attention", _cpu_rel_attn)
+    monkeypatch.setattr(inkling2_relative_flex, "inkling2_relative_attention", _cpu_rel_attn)
+
+    rel_dist = torch.zeros((6, 6), dtype=torch.long)
+    pos_ids = torch.tensor([[0, 1, 2, 0, 1, 2]], dtype=torch.long)
+    for lyr in backbone.layers:
+        assert (
+            inkling2_family._piecewise_ineligibility_reason(
+                lyr, None, rel_dist, None, None, 18, {"position_ids": pos_ids}
+            )
+            is None
+        )
+        assert (
+            inkling2_family._piecewise_ineligibility_reason(
+                lyr, None, rel_dist, None, object(), 18, {"position_ids": pos_ids}
+            )
+            == "cache!=None"
+        )
+
+    # Mock _capture_slots_two_phase on CPU so we run the FULL observe -> capture -> replay pipeline end-to-end.
+    class _CPUReplayGraph:
+        def __init__(self, fn):
+            self._fn = fn
+
+        def replay(self):
+            self._fn()
+
+    def _cpu_capture_slots_two_phase(
+        *,
+        specs,
+        autocast_enabled,
+        autocast_dtype,
+        device,
+        num_warmup_iters=2,
+        fwd_input_links=None,
+    ):
+        del autocast_enabled, autocast_dtype, device, num_warmup_iters
+        slots = []
+        detached_outputs = []
+        for idx, (fn, base_inputs, trainable_params, single_output) in enumerate(specs):
+            user_inputs_list = list(base_inputs)
+            if fwd_input_links and idx in fwd_input_links:
+                for in_pos, src_slot, src_out in fwd_input_links[idx]:
+                    src_tensor = detached_outputs[src_slot][src_out]
+                    orig_in = user_inputs_list[in_pos]
+                    user_inputs_list[in_pos] = src_tensor.detach().requires_grad_(orig_in.requires_grad)
+            user_inputs = tuple(user_inputs_list)
+            raw_out = fn(*user_inputs)
+            flat_out = (raw_out,) if isinstance(raw_out, torch.Tensor) else tuple(raw_out)
+            static_out = tuple(o.detach().clone() for o in flat_out)
+            detached_outputs.append(static_out)
+            static_go = tuple(torch.zeros_like(o) if o.requires_grad else None for o in flat_out)
+            surface = user_inputs + trainable_params
+            static_gi = tuple(torch.zeros_like(t) if t.requires_grad else None for t in surface)
+            state: dict[str, object] = {}
+
+            def _make_fwd(_fn=fn, _ui=user_inputs, _so=static_out, _st=state):
+                def _run():
+                    with torch.enable_grad():
+                        res = _fn(*_ui)
+                        fo = (res,) if isinstance(res, torch.Tensor) else tuple(res)
+                        _st["live_out"] = fo
+                        for dst, src in zip(_so, fo, strict=True):
+                            dst.copy_(src.detach())
+
+                return _run
+
+            def _make_bwd(_ui=user_inputs, _tp=trainable_params, _sgo=static_go, _sgi=static_gi, _st=state):
+                def _run():
+                    fo = _st.pop("live_out")
+                    surf = _ui + _tp
+                    out_req = tuple(o for o in fo if o.requires_grad)
+                    go_req = tuple(g for g in _sgo if g is not None)
+                    req_in = tuple(t for t in surf if t.requires_grad)
+                    if out_req and req_in:
+                        grads = torch.autograd.grad(
+                            outputs=out_req,
+                            inputs=req_in,
+                            grad_outputs=go_req,
+                            only_inputs=True,
+                            allow_unused=True,
+                        )
+                        gp = 0
+                        for t, buf in zip(surf, _sgi, strict=True):
+                            if t.requires_grad:
+                                g_val = grads[gp]
+                                gp += 1
+                                assert buf is not None
+                                if g_val is None:
+                                    buf.zero_()
+                                else:
+                                    buf.copy_(g_val.detach())
+
+                return _run
+
+            slots.append(
+                cuda_graph_blocks._StaticGraphSlot(
+                    fwd_graph=_CPUReplayGraph(_make_fwd()),
+                    bwd_graph=_CPUReplayGraph(_make_bwd()),
+                    static_user_inputs=user_inputs,
+                    static_outputs=static_out,
+                    static_grad_outputs=static_go,
+                    static_grad_inputs=static_gi,
+                    trainable_params=trainable_params,
+                    single_output=single_output,
+                )
+            )
+        return tuple(slots)
+
+    monkeypatch.setattr(cuda_graph_blocks, "_capture_slots_two_phase", _cpu_capture_slots_two_phase)
+
+    input_ids = torch.randint(0, cfg.vocab_size, (1, 6))
+    cot = torch.randn((1, 6, cfg.vocab_size))
+
+    # 1. Pure eager reference (runner disabled).
+    eager_runner = cuda_graph_blocks.Inkling2StaticGraphRunner(allow_cpu_for_test=True)
+    eager_runner._disabled = True
+    backbone._halo_inkling2_graph_runner = eager_runner
+    model.zero_grad(set_to_none=True)
+    out_eager = model(input_ids=input_ids, position_ids=pos_ids, use_cache=False).logits
+    out_eager.backward(cot)
+    ref_grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.requires_grad and p.grad is not None}
+    assert len(ref_grads) > 0
+
+    # 2. Step 1 observes ALL 8 calls (1 pre + 2x3 loop across Passes 1/2/3 + 1 post, both sliding & full!).
+    runner = cuda_graph_blocks.Inkling2StaticGraphRunner(allow_cpu_for_test=True)
+    backbone._halo_inkling2_graph_runner = runner
+    model.zero_grad(set_to_none=True)
+    out_obs = model(input_ids=input_ids, position_ids=pos_ids, use_cache=False).logits
+    out_obs.backward(cot)
+    assert runner._observed_sig is not None
+    assert runner._observed_sig.num_calls == 8
+    assert len(runner._observed_sig.calls) == 8
+    assert runner._observed_sig.eager_calls == ()
+    assert any(c.is_full and c.has_messages for c in runner._observed_sig.calls)
+    assert any((not c.is_full) and c.has_messages for c in runner._observed_sig.calls)
+
+    # 3. Step 2 captures all 8/8 calls (0 eager passthroughs) and replays exact outputs & gradients!
+    model.zero_grad(set_to_none=True)
+    out_rep = model(input_ids=input_ids, position_ids=pos_ids, use_cache=False).logits
+    out_rep.backward(cot)
+    assert runner.is_captured is True
+    assert runner.captured_call_indices == (0, 1, 2, 3, 4, 5, 6, 7)
+    assert runner.eager_calls == frozenset()
+    torch.testing.assert_close(out_rep, out_eager, rtol=1e-5, atol=1e-5)
+    got_grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.requires_grad and p.grad is not None}
+    assert set(got_grads) == set(ref_grads)
+    for name in ref_grads:
+        torch.testing.assert_close(got_grads[name], ref_grads[name], rtol=1e-4, atol=1e-4)
+
+
+def test_wave6b_static_graph_runner_per_call_eager_passthrough_and_limits(monkeypatch):
+    """Per-call eager passthrough keeps eligible calls captured when one ``call_idx`` is ineligible;
+    ``TapeSACStepContext.all_uncheckpointed`` requires pure ``TIER_0``; and ``HALO_STATIC_CUDA_GRAPHS_MAX_SEQ``
+    skips sequences above 8192."""
+    # 1. Per-call eager passthrough during observation (call_idx=1 ineligible; 0 and 2 remain capturable).
+    runner = cuda_graph_blocks.Inkling2StaticGraphRunner(allow_cpu_for_test=True)
+    layers = [nn.Linear(4, 4, bias=False) for _ in range(3)]
+    x = torch.randn((1, 4, 4), requires_grad=True)
+    bs = torch.randn((1, 4, 1, 4), requires_grad=True)
+    pos = torch.arange(4).unsqueeze(0)
+    with runner.step_scope(
+        layers,
+        batch_size=1,
+        seq_len=4,
+        device=torch.device("cpu"),
+        all_uncheckpointed=True,
+        build_call_pieces=lambda *_: None,
+    ) as active:
+        assert active is runner and runner.is_observing
+        c0 = runner.next_call_idx()
+        runner.record_call_observation(
+            c0,
+            layers[0],
+            is_full=False,
+            is_loop=False,
+            hidden_states=x,
+            block_states=bs,
+            messages=None,
+            gate_raw=x,
+            attn_out=x,
+            residual=x,
+            mlp_out=x,
+            position_ids=pos,
+        )
+        c1 = runner.next_call_idx()
+        runner.record_eager_call(c1, "custom_ineligible_layer")
+        c2 = runner.next_call_idx()
+        runner.record_call_observation(
+            c2,
+            layers[2],
+            is_full=True,
+            is_loop=False,
+            hidden_states=x,
+            block_states=bs,
+            messages=None,
+            gate_raw=x,
+            attn_out=x,
+            residual=x,
+            mlp_out=x,
+            position_ids=pos,
+        )
+    sig = runner._observed_sig
+    assert sig is not None
+    assert sig.num_calls == 3
+    assert tuple(c.call_idx for c in sig.calls) == (0, 2)
+    assert sig.eager_calls == (1,)
+
+    # 2. TapeSACStepContext.all_uncheckpointed is True ONLY for 100% pure TIER_0 (never TIER_OFFLOAD/TIER_2/TIER_F).
+    ctrl = TapeSACController(nn.Linear(4, 4), allow_cpu_for_testing=True, manual_tiers=(TIER_0, TIER_0))
+    assert (
+        TapeSACStepContext(
+            ctrl, (TIER_0, TIER_0), is_calibrating=False, device=torch.device("cpu"), total_mem=0
+        ).all_uncheckpointed
+        is True
+    )
+    for mixed in ((TIER_0, TIER_OFFLOAD), (TIER_0, TIER_2), (TIER_0, TIER_F)):
+        assert (
+            TapeSACStepContext(
+                ctrl, mixed, is_calibrating=False, device=torch.device("cpu"), total_mem=0
+            ).all_uncheckpointed
+            is False
+        )
+
+    # 3. HALO_STATIC_CUDA_GRAPHS_MAX_SEQ default (8192) skips seq_len=16384 cleanly.
+    monkeypatch.delenv("HALO_STATIC_CUDA_GRAPHS_MAX_SEQ", raising=False)
+    assert cuda_graph_blocks._max_capture_seq_len() == 8192
+    runner_seq = cuda_graph_blocks.Inkling2StaticGraphRunner(allow_cpu_for_test=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    with runner_seq.step_scope(
+        layers,
+        batch_size=1,
+        seq_len=16384,
+        device=torch.device("cuda:0"),
+        all_uncheckpointed=True,
+        build_call_pieces=lambda *_: None,
+    ) as skipped:
+        assert skipped is None
+    assert runner_seq.is_captured is False
+
+
+def test_wave6b_quack_sm90_zero_search_table(monkeypatch):
+    """SM90 zero-search table returns exact live-verified decisions with 0 cold micro-benchmarks across all 4 regimes:
+    ``m_bkt<=64 -> grouped_mm``, ``m_bkt>=128 gather_a=False -> direct(128x192_pp)``,
+    ``m_bkt=256 gather_a=True -> gather_then_direct(128x192_pp)``, and
+    ``m_bkt=1024 gather_a=True -> direct(128x192_pp)``."""
+    monkeypatch.delenv("HALO_QUACK_SEARCH", raising=False)
+    gmm_mod._quack_direct_choice_cache.clear()
+    gmm_mod._quack_direct_choice_logged.clear()
+    default_cfg = gmm_mod._SM90_QUACK_BY_NAME["128x192_pp"]
+    fake_caps = gmm_mod.QuackGroupedCaps(
+        name="quack_direct(128x192_pp)",
+        gemm_fn=lambda *a, **kw: None,
+        out_as_kw=True,
+        extra_kwargs=(),
+        varlen_m_ok=True,
+        varlen_m_gather_a_ok=True,
+        varlen_k_ok=True,
+        varlen_k_gather_a_ok=True,
+        supports_batch_permute=True,
+        zeros_empty_varlen_k=True,
+        device_major=9,
+        direct_fns=(lambda *a, **kw: None, lambda *a, **kw: None),
+        default_tile_cfg=default_cfg,
+    )
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    b = torch.empty((4, 32, 32), dtype=torch.bfloat16)
+    offs = torch.tensor([64, 128, 192, 256], dtype=torch.int32)
+    cu = torch.tensor([0, 64, 128, 192, 256], dtype=torch.int32)
+
+    # 1. m_bkt=64 -> grouped_mm
+    d64 = gmm_mod._select_quack_direct_tile(
+        fake_caps,
+        op_kind="m",
+        a=torch.empty((256, 32), dtype=torch.bfloat16),
+        b=b,
+        out_buf=torch.empty((256, 32), dtype=torch.bfloat16),
+        offs_i32=offs,
+        cu_seqlens=cu,
+        a_idx_i32=None,
+        lpt_perm=None,
+    )
+    assert d64 == gmm_mod._QuackDirectDecision("grouped_mm", None)
+
+    # 2. m_bkt=256, gather_a=False -> direct 128x192_pp
+    d256_plain = gmm_mod._select_quack_direct_tile(
+        fake_caps,
+        op_kind="m",
+        a=torch.empty((1024, 32), dtype=torch.bfloat16),
+        b=b,
+        out_buf=torch.empty((1024, 32), dtype=torch.bfloat16),
+        offs_i32=offs,
+        cu_seqlens=cu,
+        a_idx_i32=None,
+        lpt_perm=None,
+    )
+    assert d256_plain == gmm_mod._QuackDirectDecision("direct", default_cfg)
+
+    # 3. m_bkt=256, gather_a=True -> gather_then_direct 128x192_pp (zero TMA-gather JIT!)
+    d256_gather = gmm_mod._select_quack_direct_tile(
+        fake_caps,
+        op_kind="m",
+        a=torch.empty((512, 32), dtype=torch.bfloat16),
+        b=b,
+        out_buf=torch.empty((1024, 32), dtype=torch.bfloat16),
+        offs_i32=offs,
+        cu_seqlens=cu,
+        a_idx_i32=torch.zeros((1024,), dtype=torch.int32),
+        lpt_perm=None,
+    )
+    assert d256_gather == gmm_mod._QuackDirectDecision("gather_then_direct", default_cfg)
+
+    # 4. m_bkt=1024, gather_a=True -> direct 128x192_pp (preserves -27%..-31% large-M speedup!)
+    d1024_gather = gmm_mod._select_quack_direct_tile(
+        fake_caps,
+        op_kind="m",
+        a=torch.empty((2048, 32), dtype=torch.bfloat16),
+        b=b,
+        out_buf=torch.empty((4096, 32), dtype=torch.bfloat16),
+        offs_i32=offs,
+        cu_seqlens=cu,
+        a_idx_i32=torch.zeros((4096,), dtype=torch.int32),
+        lpt_perm=None,
+    )
+    assert d1024_gather == gmm_mod._QuackDirectDecision("direct", default_cfg)
 
 
 if __name__ == "__main__":

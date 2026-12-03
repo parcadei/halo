@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_WARMUP_ITERS = 2
 _DEFAULT_MIN_FREE_GB = 12.0
+_DEFAULT_MAX_SEQ_LEN = 8192
 _POS_I32_CACHE_ATTR = "_inkling2_pos_i32_cache"
 _GRAPH_FORCE_POS_ATTR = "_halo_graph_force_pos"
 _tls = threading.local()
@@ -57,6 +58,17 @@ def _min_free_capture_bytes() -> int:
         except ValueError:
             pass
     return int(_DEFAULT_MIN_FREE_GB * (1 << 30))
+
+
+def _max_capture_seq_len() -> int:
+    """Maximum sequence length eligible for static piecewise CUDA Graph capture (default 8192; 0 disables cap)."""
+    raw = os.environ.get("HALO_STATIC_CUDA_GRAPHS_MAX_SEQ", "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    return _DEFAULT_MAX_SEQ_LEN
 
 
 def _is_dtensor(tensor: torch.Tensor | None) -> bool:
@@ -157,6 +169,7 @@ class Inkling2CaptureSignature:
     autocast_dtype: torch.dtype | None
     device: torch.device
     calls: tuple[CallObservation, ...]
+    eager_calls: tuple[int, ...] = ()
 
 
 class _StaticGraphSlot:
@@ -443,6 +456,7 @@ class Inkling2StaticGraphRunner:
         self._observing_ac_enabled: bool = False
         self._observing_ac_dtype: torch.dtype | None = None
         self._observing_calls: list[CallObservation] = []
+        self._observing_eager_calls: dict[int, str] = {}
         self._observing_aborted: bool = False
         self._observing_bs_groups: dict[int, int] = {}
         self._observing_bs_keepalive: list[torch.Tensor] = []
@@ -454,9 +468,11 @@ class Inkling2StaticGraphRunner:
         self._observing_abort_reason: str = ""
         self._abandoned_sigs: set[tuple[int, int, torch.device, bool, torch.dtype | None]] = set()
         self._param_guards: tuple[tuple[nn.Parameter, int, bool], ...] = ()
-        self._slots_a: tuple[_StaticGraphSlot, ...] = ()
-        self._slots_b: tuple[_StaticGraphSlot, ...] = ()
-        self._slots_c: tuple[_StaticGraphSlot, ...] = ()
+        self._obs_by_call: dict[int, CallObservation] = {}
+        self._eager_calls: frozenset[int] = frozenset()
+        self._slots_a: dict[int, _StaticGraphSlot] = {}
+        self._slots_b: dict[int, _StaticGraphSlot] = {}
+        self._slots_c: dict[int, _StaticGraphSlot] = {}
         self._shared_pos_ids: torch.Tensor | None = None
         self._shared_pos_i32: torch.Tensor | None = None
         self._shared_bs_by_group: tuple[torch.Tensor, ...] = ()
@@ -492,6 +508,16 @@ class Inkling2StaticGraphRunner:
         """Estimated static IO/input buffer overhead above normal eager activations, or ``0`` when uncaptured."""
         return self._captured_extra_bytes if self._captured else 0
 
+    @property
+    def eager_calls(self) -> frozenset[int]:
+        """Set of ``call_idx`` invocations kept on eager passthrough alongside captured calls."""
+        return self._eager_calls
+
+    @property
+    def captured_call_indices(self) -> tuple[int, ...]:
+        """Sorted ``call_idx`` invocations currently captured as piecewise static CUDA Graphs."""
+        return tuple(sorted(self._obs_by_call)) if self._captured else ()
+
     def _log_skip_once(self, reason: str) -> None:
         if not self._skip_logged and is_global_main_process():
             self._skip_logged = True
@@ -522,9 +548,11 @@ class Inkling2StaticGraphRunner:
         self._captured_pool_bytes = 0
         self._captured_extra_bytes = 0
         self._param_guards = ()
-        self._slots_a = ()
-        self._slots_b = ()
-        self._slots_c = ()
+        self._obs_by_call = {}
+        self._eager_calls = frozenset()
+        self._slots_a = {}
+        self._slots_b = {}
+        self._slots_c = {}
         self._shared_pos_ids = None
         self._shared_pos_i32 = None
         self._shared_bs_by_group = ()
@@ -541,6 +569,17 @@ class Inkling2StaticGraphRunner:
             self._observing_aborted = True
             if reason and not self._observing_abort_reason:
                 self._observing_abort_reason = reason
+
+    def record_eager_call(self, call_idx: int, reason: str = "") -> None:
+        """Record an individual ineligible ``call_idx`` as an eager passthrough without aborting capture for the
+        remaining eligible layers in the stack."""
+        if not self.is_observing:
+            return
+        expected_idx = len(self._observing_calls) + len(self._observing_eager_calls)
+        if call_idx != expected_idx:
+            self.abort_observation(f"non-monotonic eager call_idx={call_idx} (expected {expected_idx})")
+            return
+        self._observing_eager_calls[call_idx] = reason or "ineligible"
 
     def record_call_observation(
         self,
@@ -560,8 +599,9 @@ class Inkling2StaticGraphRunner:
     ) -> None:
         if not self.is_observing:
             return
-        if call_idx != len(self._observing_calls):
-            self._observing_aborted = True
+        expected_idx = len(self._observing_calls) + len(self._observing_eager_calls)
+        if call_idx != expected_idx:
+            self.abort_observation(f"non-monotonic call_idx={call_idx} (expected {expected_idx})")
             return
         bs_id = id(block_states)
         bs_group = self._observing_bs_groups.get(bs_id)
@@ -610,14 +650,19 @@ class Inkling2StaticGraphRunner:
             return
         self._observing_step = False
         calls = tuple(self._observing_calls)
+        eager_map = dict(self._observing_eager_calls)
         aborted = self._observing_aborted
         abort_reason = self._observing_abort_reason
         self._observing_calls.clear()
+        self._observing_eager_calls.clear()
         self._observing_bs_groups.clear()
         self._observing_bs_keepalive.clear()
         self._observing_aborted = False
         self._observing_abort_reason = ""
         if aborted or not calls:
+            if not abort_reason and eager_map:
+                first_idx, first_reason = next(iter(eager_map.items()))
+                abort_reason = f"all {len(eager_map)} calls ineligible (first call_idx={first_idx}: {first_reason})"
             self._log_skip_once(
                 f"observation aborted ({abort_reason})" if abort_reason else "observation aborted or recorded 0 calls"
             )
@@ -630,8 +675,14 @@ class Inkling2StaticGraphRunner:
                     f"(pos={obs.pos_shape}/{obs.pos_dtype}/{obs.device} vs {obs0.pos_shape}/{obs0.pos_dtype}/{obs0.device})"
                 )
                 return
+        if eager_map and is_global_main_process():
+            sample = ", ".join(f"{idx}:{rsn}" for idx, rsn in list(eager_map.items())[:4])
+            logger.info(
+                f"Inkling2StaticGraphRunner observed {len(calls)} capturable + {len(eager_map)} eager-passthrough "
+                f"calls ({sample})"
+            )
         self._observed_sig = Inkling2CaptureSignature(
-            num_calls=len(calls),
+            num_calls=len(calls) + len(eager_map),
             batch_size=self._observing_batch_size,
             seq_len=self._observing_seq_len,
             pos_shape=obs0.pos_shape,
@@ -640,6 +691,7 @@ class Inkling2StaticGraphRunner:
             autocast_dtype=self._observing_ac_dtype,
             device=obs0.device,
             calls=calls,
+            eager_calls=tuple(sorted(eager_map)),
         )
 
     def _has_capture_headroom(self, device: torch.device) -> bool:
@@ -719,6 +771,8 @@ class Inkling2StaticGraphRunner:
                 ]
             ] = []
             fwd_links: dict[int, tuple[tuple[int, int, int], ...]] = {}
+            captured_obs: list[CallObservation] = []
+            extra_eager: list[int] = []
             shared_x_list: list[torch.Tensor] = []
             shared_msg_list: list[torch.Tensor | None] = []
             est_extra_bytes = int(shared_pos_ids.nbytes + shared_pos_i32.nbytes) + sum(
@@ -728,12 +782,12 @@ class Inkling2StaticGraphRunner:
             for obs in sig.calls:
                 layer = layer_by_id.get(obs.layer_id)
                 if layer is None:
-                    self._log_skip_once(f"layer missing for call_idx={obs.call_idx}")
-                    return False
+                    extra_eager.append(obs.call_idx)
+                    continue
                 built = build_call_pieces(layer, obs)
                 if built is None:
-                    self._log_skip_once(f"build_call_pieces returned None for call_idx={obs.call_idx}")
-                    return False
+                    extra_eager.append(obs.call_idx)
+                    continue
                 fn_a, params_a, fn_b, params_b, fn_c, params_c = built
 
                 # Share hidden_states, block_states (by group), and messages buffers between Piece A and Piece B.
@@ -768,7 +822,7 @@ class Inkling2StaticGraphRunner:
                 )
                 est_extra_bytes += int(attn_b.nbytes + mlp_c.nbytes)
 
-                slot_a_idx = 3 * obs.call_idx
+                slot_a_idx = len(specs)
                 slot_b_idx = slot_a_idx + 1
                 slot_c_idx = slot_a_idx + 2
 
@@ -787,10 +841,15 @@ class Inkling2StaticGraphRunner:
                 specs.append((fn_a, inputs_a, params_a, False))
                 specs.append((fn_b, inputs_b, params_b, False))
                 specs.append((fn_c, inputs_c, params_c, True))
+                captured_obs.append(obs)
 
                 # Alias Piece B's gate_raw directly to Piece A's output 0, and Piece C's residual to Piece B's output 1.
                 fwd_links[slot_b_idx] = ((gate_in_pos, slot_a_idx, 0),)
                 fwd_links[slot_c_idx] = ((0, slot_b_idx, 1),)
+
+            if not captured_obs:
+                self._log_skip_once("build_call_pieces returned None for all observed calls")
+                return False
 
             all_slots = _capture_slots_two_phase(
                 specs=specs,
@@ -801,9 +860,11 @@ class Inkling2StaticGraphRunner:
             )
             post_alloc = int(torch.cuda.memory_allocated(device)) if is_cuda else 0
 
-            self._slots_a = tuple(all_slots[3 * i] for i in range(sig.num_calls))
-            self._slots_b = tuple(all_slots[3 * i + 1] for i in range(sig.num_calls))
-            self._slots_c = tuple(all_slots[3 * i + 2] for i in range(sig.num_calls))
+            self._obs_by_call = {obs.call_idx: obs for obs in captured_obs}
+            self._eager_calls = frozenset(sig.eager_calls) | frozenset(extra_eager)
+            self._slots_a = {obs.call_idx: all_slots[3 * i] for i, obs in enumerate(captured_obs)}
+            self._slots_b = {obs.call_idx: all_slots[3 * i + 1] for i, obs in enumerate(captured_obs)}
+            self._slots_c = {obs.call_idx: all_slots[3 * i + 2] for i, obs in enumerate(captured_obs)}
             self._shared_pos_ids = shared_pos_ids
             self._shared_pos_i32 = shared_pos_i32
             self._shared_bs_by_group = shared_bs_by_group
@@ -818,11 +879,15 @@ class Inkling2StaticGraphRunner:
             elapsed = time.perf_counter() - t0
             if is_global_main_process():
                 gib = float(1 << 30)
+                n_full = sum(1 for o in captured_obs if o.is_full)
+                n_slid = len(captured_obs) - n_full
+                eager_note = f", {len(self._eager_calls)} eager-passthrough" if self._eager_calls else ""
                 logger.info(
-                    f"Inkling2StaticGraphRunner captured {sig.num_calls} layer invocations "
-                    f"({3 * sig.num_calls} piecewise fwd+bwd CUDA graphs, {n_groups} shared block_states groups) "
-                    f"for batch={sig.batch_size} seq={sig.seq_len} in {elapsed:.2f}s "
-                    f"(pool={self._captured_pool_bytes / gib:.2f} GiB, est_extra={self._captured_extra_bytes / gib:.2f} GiB)"
+                    f"Inkling2StaticGraphRunner captured {len(captured_obs)}/{sig.num_calls} layer invocations "
+                    f"({n_slid} sliding + {n_full} full{eager_note}, {3 * len(captured_obs)} piecewise fwd+bwd "
+                    f"CUDA graphs, {n_groups} shared block_states groups) for batch={sig.batch_size} seq={sig.seq_len} "
+                    f"in {elapsed:.2f}s (pool={self._captured_pool_bytes / gib:.2f} GiB, "
+                    f"est_extra={self._captured_extra_bytes / gib:.2f} GiB)"
                 )
             return True
         except Exception as exc:
@@ -944,6 +1009,13 @@ class Inkling2StaticGraphRunner:
             yield None
             return
 
+        max_seq = _max_capture_seq_len()
+        if max_seq > 0 and seq_len > max_seq and not self._allow_cpu_for_test:
+            self._log_skip_once(f"seq_len={seq_len} exceeds HALO_STATIC_CUDA_GRAPHS_MAX_SEQ={max_seq}")
+            self._abandoned_sigs.add(cur_sig_key)
+            yield None
+            return
+
         if not self._allow_cpu_for_test:
             plain_ok, plain_reason = _check_single_gpu_plain_model(layers)
             if not plain_ok:
@@ -982,6 +1054,7 @@ class Inkling2StaticGraphRunner:
 
         # First eligible uncheckpointed step: observe exact per-call shapes, dtypes, and block_states groups.
         self._observing_calls.clear()
+        self._observing_eager_calls.clear()
         self._observing_bs_groups.clear()
         self._observing_bs_keepalive.clear()
         self._observing_aborted = False
@@ -1023,9 +1096,9 @@ class Inkling2StaticGraphRunner:
     ) -> bool:
         if not self.is_replaying or self._captured_sig is None:
             return False
-        if not (0 <= call_idx < self._captured_sig.num_calls):
+        obs = self._obs_by_call.get(call_idx)
+        if obs is None:
             return False
-        obs = self._captured_sig.calls[call_idx]
         if (
             obs.layer_id != id(layer)
             or obs.is_full != is_full
@@ -1059,8 +1132,7 @@ class Inkling2StaticGraphRunner:
         messages: torch.Tensor | None,
         position_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
-        assert self._captured_sig is not None
-        obs = self._captured_sig.calls[call_idx]
+        obs = self._obs_by_call[call_idx]
         slot = self._slots_a[call_idx]
         pos_arg = self._copy_shared_pos(position_ids)
         skip_mask = 0
@@ -1080,9 +1152,11 @@ class Inkling2StaticGraphRunner:
         gate_raw: torch.Tensor,
         attn_out: torch.Tensor,
     ) -> bool:
-        if not self.is_replaying or self._captured_sig is None or not (0 <= call_idx < self._captured_sig.num_calls):
+        if not self.is_replaying or self._captured_sig is None:
             return False
-        obs = self._captured_sig.calls[call_idx]
+        obs = self._obs_by_call.get(call_idx)
+        if obs is None:
+            return False
         return (
             tuple(gate_raw.shape) == obs.gate_shape
             and gate_raw.dtype == obs.gate_dtype
@@ -1130,9 +1204,11 @@ class Inkling2StaticGraphRunner:
         residual: torch.Tensor,
         mlp_out: torch.Tensor,
     ) -> bool:
-        if not self.is_replaying or self._captured_sig is None or not (0 <= call_idx < self._captured_sig.num_calls):
+        if not self.is_replaying or self._captured_sig is None:
             return False
-        obs = self._captured_sig.calls[call_idx]
+        obs = self._obs_by_call.get(call_idx)
+        if obs is None:
+            return False
         return (
             tuple(residual.shape) == obs.residual_shape
             and residual.dtype == obs.residual_dtype

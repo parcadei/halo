@@ -1780,6 +1780,66 @@ def _install_tape_sac_layer_call(layer_cls: type) -> None:
     layer_cls.__call__ = _tape_sac_call
 
 
+def _piecewise_ineligibility_reason(
+    self: nn.Module,
+    attention_mask: torch.Tensor | None,
+    relative_distance: torch.Tensor | None,
+    conv_mask: torch.Tensor | None,
+    cache,
+    cache_offset: int,
+    extra_kwargs: dict,
+) -> str | None:
+    """Return ``None`` iff this decoder-layer invocation can execute through the 3-piece static CUDA Graph
+    decomposition (Piece A pre-attention -> eager relative/FA3 attention -> Piece B post-attention/pre-MLP -> eager
+    MLP -> Piece C post-MLP), otherwise a short diagnostic string.
+
+    Note: ``cache_offset`` is unused whenever ``cache is None`` (e.g. Inkling2Loop passes 2..N pass non-zero
+    ``cache_offset`` during uncached training)."""
+    del cache_offset
+    if cache is not None:
+        return "cache!=None"
+    if attention_mask is not None:
+        return "attention_mask!=None"
+    if conv_mask is not None:
+        return "conv_mask!=None"
+    if relative_distance is None:
+        return "relative_distance=None"
+    if relative_distance.shape[-2] != relative_distance.shape[-1]:
+        return f"non-square relative_distance {tuple(relative_distance.shape)}"
+    if "position_ids" not in extra_kwargs:
+        return "missing position_ids"
+    if extra_kwargs.get("seq_idx") is not None:
+        return "seq_idx!=None"
+    if not supports_inkling2_relative_attn():
+        return "relative_attn unavailable"
+    if not supports_inkling2_short_conv():
+        return "short_conv unavailable"
+    attn = self.self_attn
+    if not _can_run_packed_attention(attn, relative_distance, None, extra_kwargs):
+        return "packed_attention ineligible"
+    if _has_hooks(attn):
+        return "self_attn hook"
+    if _has_hooks(self.post_attention_convolution):
+        return "post_attn_conv hook"
+    if _has_hooks(self.post_mlp_convolution):
+        return "post_mlp_conv hook"
+    if attn.config._attn_implementation != INKLING2_RELATIVE_FLEX:
+        return f"attn_impl={attn.config._attn_implementation!r}"
+    if attn.training and attn.attention_dropout:
+        return "attention_dropout>0"
+    rpb = attn.relative_position_bias
+    if not (
+        getattr(rpb, "emits_compact_logits", False)
+        and rpb.proj.is_cuda
+        and rpb.proj.dtype in FUSED_REL_ATTN_DTYPES
+        and not hasattr(rpb.proj, "to_local")
+        and rpb.proj.shape == (REL_BIAS_DIM, rpb.rel_extent)
+        and 1 <= rpb.rel_extent <= MAX_REL_EXTENT
+    ):
+        return "rpb ineligible"
+    return None
+
+
 def _can_use_piecewise_decoder_layer(
     self: nn.Module,
     attention_mask: torch.Tensor | None,
@@ -1789,39 +1849,12 @@ def _can_use_piecewise_decoder_layer(
     cache_offset: int,
     extra_kwargs: dict,
 ) -> bool:
-    """Whether this decoder-layer invocation can execute through the 3-piece static CUDA Graph decomposition
-    (Piece A pre-attention -> eager relative attention -> Piece B post-attention/pre-MLP -> eager MLP -> Piece C
-    post-MLP)."""
-    if (
-        cache is not None
-        or cache_offset != 0
-        or attention_mask is not None
-        or conv_mask is not None
-        or relative_distance is None
-        or relative_distance.shape[-2] != relative_distance.shape[-1]
-        or "position_ids" not in extra_kwargs
-        or extra_kwargs.get("seq_idx") is not None
-        or not supports_inkling2_relative_attn()
-    ):
-        return False
-    attn = self.self_attn
-    if (
-        not _can_run_packed_attention(attn, relative_distance, None, extra_kwargs)
-        or _has_hooks(attn)
-        or _has_hooks(self.post_attention_convolution)
-        or _has_hooks(self.post_mlp_convolution)
-        or attn.config._attn_implementation != INKLING2_RELATIVE_FLEX
-        or (attn.training and attn.attention_dropout)
-    ):
-        return False
-    rpb = attn.relative_position_bias
+    """Whether this decoder-layer invocation can execute through the 3-piece static CUDA Graph decomposition."""
     return (
-        getattr(rpb, "emits_compact_logits", False)
-        and rpb.proj.is_cuda
-        and rpb.proj.dtype in FUSED_REL_ATTN_DTYPES
-        and not hasattr(rpb.proj, "to_local")
-        and rpb.proj.shape == (REL_BIAS_DIM, rpb.rel_extent)
-        and 1 <= rpb.rel_extent <= MAX_REL_EXTENT
+        _piecewise_ineligibility_reason(
+            self, attention_mask, relative_distance, conv_mask, cache, cache_offset, extra_kwargs
+        )
+        is None
     )
 
 
@@ -2259,9 +2292,10 @@ def _run_fused_decoder_layer(
     runner = active_inkling2_graph_runner()
     if runner is not None and not in_backward_pass():
         call_idx = runner.next_call_idx()
-        if _can_use_piecewise_decoder_layer(
+        ineligible_reason = _piecewise_ineligibility_reason(
             self, attention_mask, relative_distance, conv_mask, cache, cache_offset, kwargs
-        ):
+        )
+        if ineligible_reason is None:
             position_ids = kwargs["position_ids"]
             attn = self.self_attn
             rpb = attn.relative_position_bias
@@ -2346,11 +2380,12 @@ def _run_fused_decoder_layer(
                         position_ids=position_ids,
                     )
                     return next_hidden
-                runner.abort_observation(
-                    f"call_idx={call_idx} pre_piece_none={pre is None} or unsupported relative_attn"
+                runner.record_eager_call(
+                    call_idx,
+                    "pre_piece_none" if pre is None else "unsupported_relative_attn",
                 )
         else:
-            runner.abort_observation(f"call_idx={call_idx} ineligible for piecewise decoder layer")
+            runner.record_eager_call(call_idx, ineligible_reason)
 
     dtype = hidden_states.dtype
     block_residual = hidden_states
