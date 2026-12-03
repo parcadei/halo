@@ -13,6 +13,7 @@ from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
+from halo.kernels.fused_grad_norm import fused_grad_norm_sq
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
 
@@ -48,10 +49,7 @@ def local_grad_shards(params) -> list[torch.Tensor]:
 def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     """This rank's summed squared L2 norms, 0-dim on ``device``, accumulated in fp32 rather than the shard's bf16. An
     empty list returns a zero, since every caller reduces the result across ranks."""
-    if not shards:
-        return torch.zeros((), device=device, dtype=torch.float32)
-    norms = torch._foreach_norm(shards, dtype=torch.float32)
-    return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
+    return fused_grad_norm_sq(shards, device=device)
 
 
 def clip_coefficient(max_norm: float | torch.Tensor, total_norm: torch.Tensor) -> torch.Tensor:

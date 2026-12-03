@@ -7,62 +7,22 @@ import logging
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from transformers.modeling_outputs import MoeCausalLMOutputWithPast
 from transformers.models.gpt_oss import modeling_gpt_oss
 from transformers.models.gpt_oss.modeling_gpt_oss import load_balancing_loss_func
 
+from halo.kernels.gptoss_linear_ce import big_chunk_linear_cross_entropy_sum
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
-
-try:
-    from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy as _liger_flce
-except ImportError:
-    _liger_flce = None
 
 logger = logging.getLogger(__name__)
 
 # Matches ``halo.model_loading.liger.dispatch.LIGER_APPLIED_CONFIG_ATTR`` without an upward import.
 _LIGER_APPLIED_CONFIG_ATTR = "_halo_liger_applied_config"
 
-# Chunk width for the pure-torch fallback used only in off-CUDA unit tests of the compacted loss path.
-_CPU_CHUNK_ROWS = 1024
-
 # Captured before ``apply_gpt_oss_patches`` rebinds ``GptOssForCausalLM.forward``.
 UPSTREAM_GPT_OSS_CAUSAL_LM_FORWARD = modeling_gpt_oss.GptOssForCausalLM.forward
-
-
-def _unpack_liger_flce_result(result, *, want_predicted: bool) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Normalize ``liger_fused_linear_cross_entropy`` returns across liger-kernel versions."""
-    if hasattr(result, "loss"):
-        return result.loss, (getattr(result, "predicted_tokens", None) if want_predicted else None)
-    if isinstance(result, tuple):
-        return result[0], (result[1] if want_predicted and len(result) > 1 else None)
-    return result, None
-
-
-def _chunked_torch_ce_sum(
-    hidden: torch.Tensor,
-    weight: torch.Tensor,
-    targets: torch.Tensor,
-    *,
-    ignore_index: int,
-    want_predicted: bool,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Chunked fp32 cross-entropy sum for CPU/off-Liger verification matching Liger's reduction semantics."""
-    total_loss = hidden.new_zeros((), dtype=torch.float32)
-    predicted_chunks: list[torch.Tensor] = []
-    for start in range(0, hidden.size(0), _CPU_CHUNK_ROWS):
-        end = start + _CPU_CHUNK_ROWS
-        chunk_logits = F.linear(hidden[start:end], weight).float()
-        total_loss = total_loss + F.cross_entropy(
-            chunk_logits, targets[start:end], ignore_index=ignore_index, reduction="sum"
-        )
-        if want_predicted:
-            predicted_chunks.append(chunk_logits.argmax(dim=-1))
-    predicted = torch.cat(predicted_chunks, dim=0) if want_predicted else None
-    return total_loss, predicted
 
 
 def compute_compacted_flce_loss(
@@ -74,9 +34,10 @@ def compute_compacted_flce_loss(
     num_items_in_batch: torch.Tensor | int | None = None,
     ignore_index: int = LABEL_IGNORE_INDEX,
     return_token_accuracy: bool = False,
+    chunk_rows: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Compacted fused linear cross-entropy over supervised (non-``ignore_index``) positions with zero host sync inside
-    the kernel. Uses Liger on CUDA and chunked fp32 CE off CUDA."""
+    """Compacted big-chunk linear cross-entropy over supervised (non-``ignore_index``) positions with zero backward
+    host sync. Uses Triton online-softmax CE on CUDA and chunked fp32 CE off CUDA."""
     if shift_labels is None:
         if labels is None:
             raise ValueError("compute_compacted_flce_loss requires labels or shift_labels")
@@ -107,26 +68,14 @@ def compute_compacted_flce_loss(
         compact_hidden = flat_hidden.index_select(0, valid_idx)
         compact_targets = flat_targets.index_select(0, valid_idx)
 
-    if _liger_flce is not None and compact_hidden.is_cuda and lm_head_weight.is_cuda:
-        result = _liger_flce(
-            compact_hidden,
-            lm_head_weight,
-            compact_targets,
-            None,
-            ignore_index=ignore_index,
-            reduction="sum",
-            accum_dtype=torch.float32,
-            return_predicted_tokens=return_token_accuracy,
-        )
-        ce_sum, predicted = _unpack_liger_flce_result(result, want_predicted=return_token_accuracy)
-    else:
-        ce_sum, predicted = _chunked_torch_ce_sum(
-            compact_hidden,
-            lm_head_weight,
-            compact_targets,
-            ignore_index=ignore_index,
-            want_predicted=return_token_accuracy,
-        )
+    ce_sum, predicted = big_chunk_linear_cross_entropy_sum(
+        compact_hidden,
+        lm_head_weight,
+        compact_targets,
+        ignore_index=ignore_index,
+        want_predicted=return_token_accuracy,
+        chunk_rows=chunk_rows,
+    )
 
     if num_items_in_batch is not None:
         if torch.is_tensor(num_items_in_batch):
@@ -173,7 +122,7 @@ def _uses_fused_ce(
     # Replicated lm_head (plain tensor) qualifies under selective attention-only TP; DTensor-sharded head does not.
     if getattr(head.weight, "device_mesh", None) is not None:
         return False
-    return bool(head.weight.is_cuda and _liger_flce is not None)
+    return bool(head.weight.is_cuda)
 
 
 def _gpt_oss_causal_lm_forward(

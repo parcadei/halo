@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import functools
 import inspect
 import math
 from pathlib import Path
@@ -30,6 +31,12 @@ from halo.distributed.expert_parallel.deepep.backends import _ElasticBackend
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.tensor_parallel import local_linears, parallelize_attention
+from halo.kernels.fused_grad_norm import _build_norm_index_table, fused_grad_norm_sq
+from halo.kernels.gptoss_linear_ce import (
+    CP_HEAD_CHUNK_BUDGET_BYTES,
+    big_chunk_ce_rows,
+    big_chunk_linear_cross_entropy_sum,
+)
 from halo.kernels.gptoss_moe_fused import (
     GptOssFusedGluBiasPacked,
     GptOssFusedGluBiasSplit,
@@ -615,6 +622,12 @@ def test_tp2_gptoss_qkv_uses_single_sum_grad_across_group(monkeypatch):
             return grad * 2.0, None
 
     with fake_process_group_mesh(rank=0, world_size=2) as tp_mesh:
+        # FakeProcessGroup scatters are no-ops, leaving default src_data_rank=0 receive buffers uninitialized (NaN).
+        monkeypatch.setattr(
+            local_linears,
+            "distribute_tensor",
+            functools.partial(local_linears.distribute_tensor, src_data_rank=None),
+        )
         parallelize_attention._parallelize_or_raise(
             attn, tp_mesh, parallelize_attention._attention_tp_plan(attn), "gptoss"
         )
@@ -653,6 +666,8 @@ def test_tp2_gptoss_qkv_uses_single_sum_grad_across_group(monkeypatch):
         ref_out.sum().backward()
         assert len(calls) == 3
 
+        assert torch.isfinite(out).all() and torch.isfinite(ref_out).all()
+        assert torch.isfinite(x.grad).all() and torch.isfinite(rx.grad).all()
         torch.testing.assert_close(out, ref_out, rtol=1e-6, atol=1e-6)
         torch.testing.assert_close(x.grad, rx.grad, rtol=1e-5, atol=1e-5)
 
@@ -779,7 +794,132 @@ def test_grad_sync_and_clipping_defer_expert_divide_and_scale_norm():
 
 
 # ---------------------------------------------------------------------------
-# 8. Static Triton 3.6.0 / int64 stride safety checks on new kernel files
+# 8. Big-chunk linear cross-entropy & fused multi-tensor grad norm
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("chunk_rows", [None, 3, 7], ids=["auto_single", "chunk3", "chunk7"])
+@pytest.mark.parametrize("grad_scale", [1.0, 0.25], ids=["scale1", "scale025"])
+def test_big_chunk_linear_ce_parity_single_and_multi_chunk(dtype, chunk_rows, grad_scale):
+    torch.manual_seed(61)
+    n_rows, hidden_dim, vocab = 19, 24, 48
+    h0 = (torch.randn(n_rows, hidden_dim) * 0.5).to(dtype)
+    w0 = (torch.randn(vocab, hidden_dim) * 0.2).to(dtype)
+    targets = torch.randint(0, vocab, (n_rows,))
+    targets[::4] = -100
+
+    h = h0.clone().requires_grad_(True)
+    w = w0.clone().requires_grad_(True)
+    loss, pred = big_chunk_linear_cross_entropy_sum(
+        h, w, targets, ignore_index=-100, want_predicted=True, chunk_rows=chunk_rows
+    )
+    (loss * grad_scale).backward()
+
+    rh = h0.clone().requires_grad_(True)
+    rw = w0.clone().requires_grad_(True)
+    logits = F.linear(rh, rw).float()
+    ref_loss = F.cross_entropy(logits, targets, ignore_index=-100, reduction="sum")
+    (ref_loss * grad_scale).backward()
+
+    tol = (1e-5, 1e-5) if dtype is torch.float32 else (2e-2, 2e-2)
+    assert loss.dtype is torch.float32 and loss.shape == ()
+    torch.testing.assert_close(loss, ref_loss, rtol=tol[0], atol=tol[1])
+    supervised = targets != -100
+    assert torch.equal(pred[supervised], logits.argmax(dim=-1)[supervised])
+    assert torch.all(pred[~supervised] == -1)
+    assert h.grad.dtype is dtype and w.grad.dtype is dtype
+    torch.testing.assert_close(h.grad.float(), rh.grad.float(), rtol=tol[0], atol=tol[1])
+    torch.testing.assert_close(w.grad.float(), rw.grad.float(), rtol=tol[0], atol=tol[1])
+
+
+def test_big_chunk_linear_ce_edge_cases_and_budget_sizing():
+    torch.manual_seed(67)
+    assert big_chunk_ce_rows(201088, torch.bfloat16) == 4096
+    assert big_chunk_ce_rows(201088, torch.bfloat16, budget_bytes=CP_HEAD_CHUNK_BUDGET_BYTES) == 2048
+
+    hidden_dim, vocab = 16, 32
+    w0 = torch.randn(vocab, hidden_dim) * 0.2
+
+    # Empty batch: graph-connected zero loss and exact zero-shaped grads.
+    h_empty = torch.empty((0, hidden_dim), requires_grad=True)
+    w_empty = w0.clone().requires_grad_(True)
+    t_empty = torch.empty((0,), dtype=torch.long)
+    loss_e, pred_e = big_chunk_linear_cross_entropy_sum(h_empty, w_empty, t_empty, want_predicted=True)
+    loss_e.backward()
+    assert loss_e.item() == 0.0 and pred_e.numel() == 0
+    assert h_empty.grad.shape == (0, hidden_dim) and torch.count_nonzero(w_empty.grad) == 0
+
+    # All-ignored rows: zero loss, -1 predictions, zero grads.
+    h_ign = torch.randn(6, hidden_dim, requires_grad=True)
+    w_ign = w0.clone().requires_grad_(True)
+    t_ign = torch.full((6,), -100, dtype=torch.long)
+    loss_i, pred_i = big_chunk_linear_cross_entropy_sum(h_ign, w_ign, t_ign, want_predicted=True, chunk_rows=2)
+    loss_i.backward()
+    assert loss_i.item() == 0.0 and torch.all(pred_i == -1)
+    assert torch.count_nonzero(h_ign.grad) == 0 and torch.count_nonzero(w_ign.grad) == 0
+
+    # Frozen head / frozen hidden / no_grad eval.
+    h_base = torch.randn(8, hidden_dim)
+    targets = torch.randint(0, vocab, (8,))
+    h_f = h_base.clone().requires_grad_(True)
+    w_frozen = w0.clone().requires_grad_(False)
+    loss_fh, _ = big_chunk_linear_cross_entropy_sum(h_f, w_frozen, targets, chunk_rows=3)
+    loss_fh.backward()
+    assert h_f.grad is not None and w_frozen.grad is None
+
+    h_frozen = h_base.clone().requires_grad_(False)
+    w_f = w0.clone().requires_grad_(True)
+    loss_fw, _ = big_chunk_linear_cross_entropy_sum(h_frozen, w_f, targets, chunk_rows=3)
+    loss_fw.backward()
+    assert h_frozen.grad is None and w_f.grad is not None
+
+    with torch.no_grad():
+        eval_loss, eval_pred = big_chunk_linear_cross_entropy_sum(
+            h_base, w0, targets, want_predicted=True, chunk_rows=3
+        )
+        assert not eval_loss.requires_grad
+        torch.testing.assert_close(eval_loss, loss_fh.detach(), rtol=1e-6, atol=1e-6)
+        assert torch.equal(eval_pred, F.linear(h_base, w0).argmax(dim=-1))
+
+    # Mixed dtype: bf16 hidden + fp32 weight keeps each input's gradient dtype.
+    h_mix = h_base.to(torch.bfloat16).requires_grad_(True)
+    w_mix = w0.clone().requires_grad_(True)
+    loss_m, _ = big_chunk_linear_cross_entropy_sum(h_mix, w_mix, targets, chunk_rows=3)
+    loss_m.backward()
+    assert h_mix.grad.dtype is torch.bfloat16 and w_mix.grad.dtype is torch.float32
+
+
+def test_fused_grad_norm_table_and_invariants():
+    torch.manual_seed(71)
+    t_empty = torch.empty((0,), dtype=torch.bfloat16)
+    t_noncontig = torch.randn(4, 6, dtype=torch.bfloat16).t()
+    t_a = torch.randn(1024, dtype=torch.bfloat16)
+    t_b = torch.randn(300_000, dtype=torch.bfloat16)
+
+    index, total_programs, accepted, rejected = _build_norm_index_table([t_empty, t_noncontig, t_a, t_b])
+    assert len(accepted) == 2 and len(rejected) == 2
+    assert index.shape == (3, 2)
+    assert index[0].tolist() == [0, 1]
+    assert index[1].tolist() == [1024, 300_000]
+    assert total_programs == 3
+
+    # Empty, mixed dtypes/layouts, NaN, and Inf preservation match per-tensor fp32 squared norms.
+    assert fused_grad_norm_sq([], device="cpu").item() == 0.0
+    shards = [t_a, t_noncontig, torch.randn(16, dtype=torch.float32)]
+    got = fused_grad_norm_sq(shards, device="cpu")
+    want = sum(s.norm(dtype=torch.float32) ** 2 for s in shards)
+    assert got.dtype is torch.float32 and got.shape == ()
+    torch.testing.assert_close(got, want, rtol=1e-6, atol=0)
+
+    nan_shard = torch.tensor([1.0, float("nan")], dtype=torch.bfloat16)
+    assert torch.isnan(fused_grad_norm_sq([t_a, nan_shard], device="cpu"))
+    inf_shard = torch.tensor([1.0, float("inf")], dtype=torch.bfloat16)
+    assert torch.isinf(fused_grad_norm_sq([t_a, inf_shard], device="cpu"))
+
+
+# ---------------------------------------------------------------------------
+# 9. Static Triton 3.6.0 / int64 stride safety checks on new kernel files
 # ---------------------------------------------------------------------------
 
 
@@ -789,6 +929,8 @@ def test_grad_sync_and_clipping_defer_expert_divide_and_scale_norm():
         "halo/kernels/gptoss_moe_fused.py",
         "halo/kernels/gptoss_sink_rescale.py",
         "halo/kernels/gptoss_rope.py",
+        "halo/kernels/gptoss_linear_ce.py",
+        "halo/kernels/fused_grad_norm.py",
     ],
 )
 def test_new_triton_kernels_obey_int64_indexing_and_explicit_predicates(rel_path):

@@ -13,16 +13,18 @@ except ImportError:
     tl = None
 
 _BLOCK_H = 1024
-_SEG_BLOCK_W = 512
+_PERM_NUM_WARPS = 8
+_SEG_BLOCK_W = 1024
 _SEG_SPLIT_THRESHOLD = 1024
-_SEG_NUM_SPLITS = 16
+_SEG_NUM_SPLITS = 8
+_SEG_NUM_WARPS = 8
 
 
 def _glu_tile(n_rows: int, width: int) -> tuple[tuple[int, int], dict[str, int]]:
-    block_m, rows = (1024, 4) if width <= 1024 else (512, 8)
+    block_m, rows, num_warps = (512, 4, 4) if width <= 512 else (1024, 4, 8)
     grid_rows = (n_rows + rows - 1) // rows
     grid_cols = (width + block_m - 1) // block_m
-    return (grid_rows, grid_cols), {"BLOCK_M": block_m, "ROWS": rows}
+    return (grid_rows, grid_cols), {"BLOCK_M": block_m, "ROWS": rows, "num_warps": num_warps}
 
 
 if triton is not None:
@@ -332,12 +334,30 @@ def segmented_sum_by_offs(
     if num_splits == 1:
         out = torch.empty((num_experts, width), device=src.device, dtype=dtype)
         _segmented_sum_kernel[grid](
-            src, offs_i32, out, n_rows, num_experts, width, src.stride(0), 1, BLOCK_W=_SEG_BLOCK_W
+            src,
+            offs_i32,
+            out,
+            n_rows,
+            num_experts,
+            width,
+            src.stride(0),
+            1,
+            BLOCK_W=_SEG_BLOCK_W,
+            num_warps=_SEG_NUM_WARPS,
         )
         return out
     partial = torch.empty((num_splits, num_experts, width), device=src.device, dtype=torch.float32)
     _segmented_sum_kernel[grid](
-        src, offs_i32, partial, n_rows, num_experts, width, src.stride(0), num_splits, BLOCK_W=_SEG_BLOCK_W
+        src,
+        offs_i32,
+        partial,
+        n_rows,
+        num_experts,
+        width,
+        src.stride(0),
+        num_splits,
+        BLOCK_W=_SEG_BLOCK_W,
+        num_warps=_SEG_NUM_WARPS,
     )
     return partial.sum(dim=0).to(dtype)
 
@@ -663,6 +683,7 @@ class GptOssGatherPermute(torch.autograd.Function):
             hidden,
             tokens.stride(0),
             BLOCK_H=_BLOCK_H,
+            num_warps=_PERM_NUM_WARPS,
         )
         return out
 
@@ -700,6 +721,7 @@ class GptOssGatherPermute(torch.autograd.Function):
             HAS_BIAS=False,
             CAST_BF16=False,
             BLOCK_H=_BLOCK_H,
+            num_warps=_PERM_NUM_WARPS,
         )
         return out, None, None, None
 
@@ -781,6 +803,7 @@ class GptOssWeightedUnpermuteBias(torch.autograd.Function):
             HAS_BIAS=has_bias,
             CAST_BF16=cast_bf16,
             BLOCK_H=_BLOCK_H,
+            num_warps=_PERM_NUM_WARPS,
         )
         return out
 
@@ -834,6 +857,7 @@ class GptOssWeightedUnpermuteBias(torch.autograd.Function):
             HAS_BIAS=ctx.has_bias and ctx.weight_grad,
             CAST_BF16=ctx.cast_bf16,
             BLOCK_H=_BLOCK_H,
+            num_warps=_PERM_NUM_WARPS,
         )
         grad_bias = segmented_sum_by_offs(grad_expert, offs, out_dtype=ctx.bias_dtype) if ctx.bias_grad else None
         return (
@@ -925,5 +949,14 @@ def warm_gptoss_moe_kernels(
             partial = torch.empty((1, num_experts, width), device=device, dtype=torch.float32)
             dummy = torch.zeros((rows, width), device=device, dtype=dtype)
             _segmented_sum_kernel[(num_experts, triton.cdiv(width, _SEG_BLOCK_W), 1)](
-                dummy, offs, partial, rows, num_experts, width, dummy.stride(0), 1, BLOCK_W=_SEG_BLOCK_W
+                dummy,
+                offs,
+                partial,
+                rows,
+                num_experts,
+                width,
+                dummy.stride(0),
+                1,
+                BLOCK_W=_SEG_BLOCK_W,
+                num_warps=_SEG_NUM_WARPS,
             )

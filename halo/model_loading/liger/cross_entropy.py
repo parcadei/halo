@@ -15,6 +15,12 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
+from halo.kernels.gptoss_linear_ce import (
+    CP_HEAD_CHUNK_BUDGET_BYTES,
+    big_chunk_ce_rows,
+    big_chunk_linear_cross_entropy_sum,
+    triton_linear_ce_available,
+)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
@@ -254,6 +260,25 @@ def fused_head_ce_sum(
     fused_hidden = transform.scale_hidden(hidden)
     if transform.logit_scale is not None:
         fused_hidden = fused_hidden * transform.logit_scale
+    if (
+        fused_hidden.is_cuda
+        and weight.is_cuda
+        and bias is None
+        and transform.softcap is None
+        and triton_linear_ce_available()
+    ):
+        chunk_rows = big_chunk_ce_rows(weight.shape[0], fused_hidden.dtype, budget_bytes=CP_HEAD_CHUNK_BUDGET_BYTES)
+        n_rows = fused_hidden.size(0)
+        if n_rows >= 512 and n_rows * weight.shape[0] * fused_hidden.element_size() >= CP_HEAD_CHUNK_BUDGET_BYTES:
+            chunk_rows = min(chunk_rows, max(256, (n_rows // 2 // 256) * 256))
+        return big_chunk_linear_cross_entropy_sum(
+            fused_hidden,
+            weight,
+            targets,
+            ignore_index=LABEL_IGNORE_INDEX,
+            want_predicted=True,
+            chunk_rows=chunk_rows,
+        )
     result = liger_fused_linear_cross_entropy(
         fused_hidden,
         weight,
