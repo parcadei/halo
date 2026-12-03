@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import mmap
 import os
+import pickle
 import random
 import struct
 import sys
@@ -1429,6 +1432,426 @@ def test_fast_local_tokenizer_load_parity_guards_and_gigatoken_prefetch(tmp_path
         assert len(captured) == 1
         assert getattr(captured[0], "_halo_gigatoken", None) is not None
         assert getattr(captured[0], "_halo_gigatoken_backend_id", None) == id(captured[0].backend_tokenizer)
+
+
+# ---------------- Parallel Parquet DataPage decode, deferred local tokenizer, flat BFD planner ----------------
+
+
+@pytest.mark.parametrize("compression", ["SNAPPY", "ZSTD", "GZIP", "NONE"])
+@pytest.mark.parametrize("use_dictionary", [True, False], ids=["dict", "plain"])
+def test_parallel_parquet_page_reader_matches_pyarrow_across_codecs_and_encodings(
+    tmp_path, monkeypatch, compression, use_dictionary
+):
+    if compression != "NONE":
+        codec_key = "UNCOMPRESSED" if compression == "NONE" else compression
+        codec_name = loading._PARQUET_CODEC_MAP.get(codec_key)
+        if codec_name is not None and not pa.Codec.is_available(codec_name):
+            pytest.skip(f"pyarrow codec {codec_name!r} unavailable")
+
+    rng = random.Random(17)
+    # Mix repeated strings (to exercise RLE_DICTIONARY pages) with unique strings (to trigger fallback to PLAIN pages).
+    repeated = [f"repeated-prefix-{i % 5} " + ("alpha beta " * 12) for i in range(600)]
+    unique = [f"unique-doc-{i}-" + " ".join(rng.choice(_WORDS) for _ in range(30)) for i in range(1400)]
+    texts = repeated + unique
+    ids = [f"id-{i}" for i in range(len(texts))]
+    nums = list(range(len(texts)))
+    schema = pa.schema(
+        [
+            pa.field("id", pa.string(), nullable=True),
+            pa.field("text", pa.string(), nullable=True),
+            pa.field("large_text", pa.large_string(), nullable=False),
+            pa.field("num", pa.int64(), nullable=False),
+        ],
+        metadata={b"custom_key": b"custom_val"},
+    )
+    table = pa.table({"id": ids, "text": texts, "large_text": texts, "num": nums}, schema=schema)
+    path = tmp_path / f"sample_{compression}_{use_dictionary}.parquet"
+    pq.write_table(
+        table,
+        path,
+        compression=compression,
+        use_dictionary=use_dictionary,
+        data_page_size=8192,
+        dictionary_pagesize_limit=4096,
+        write_batch_size=256,
+        data_page_version="1.0",
+    )
+
+    monkeypatch.setattr(loading, "_MIN_PARALLEL_PARQUET_COL_BYTES", 1024)
+    monkeypatch.setattr(loading, "available_cpu_count", lambda: 4)
+
+    with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        res = loading._try_read_parquet_parallel_pages(str(path), mm)
+    assert res is not None
+    fast_table, fp = res
+    ref_table = pq.read_table(path)
+    assert fast_table.equals(ref_table)
+    assert fast_table.schema == ref_table.schema
+    assert fast_table["text"].num_chunks == 1
+    assert fast_table["large_text"].num_chunks == 1
+
+    with open(path, "rb") as fh:
+        expected_fp = (
+            hashlib.file_digest(fh, loading.xxhash.xxh3_128).hexdigest()
+            if loading.xxhash is not None
+            else hashlib.file_digest(fh, "sha256").hexdigest()[:32]
+        )
+    assert fp == expected_fp
+    assert loading._parquet_content_fingerprint(str(path)) == expected_fp
+
+    loaded = load_dataset_from_source(str(path))
+    assert isinstance(loaded, DatasetDict)
+    assert loaded["train"]._fingerprint == expected_fp
+    assert loaded["train"].to_dict() == ref_table.to_pydict()
+
+
+def test_parallel_parquet_page_reader_fails_closed_on_nulls_multi_rg_v2_and_corrupt_inputs(tmp_path, monkeypatch):
+    monkeypatch.setattr(loading, "_MIN_PARALLEL_PARQUET_COL_BYTES", 1024)
+    monkeypatch.setattr(loading, "available_cpu_count", lambda: 4)
+
+    base_texts = [f"row-{i}-" + ("word " * 25) for i in range(600)]
+
+    # 1. Constant bit_width=0 dictionary page still decodes bit-exact.
+    const_path = tmp_path / "const_dict.parquet"
+    const_tbl = pa.table({"text": ["identical-value " * 40] * 1024})
+    pq.write_table(
+        const_tbl,
+        const_path,
+        compression="SNAPPY",
+        use_dictionary=True,
+        data_page_size=1024,
+        write_batch_size=128,
+        data_page_version="1.0",
+    )
+    with open(const_path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        res = loading._try_read_parquet_parallel_pages(str(const_path), mm)
+    if res is not None:
+        assert res[0].equals(pq.read_table(const_path))
+
+    # 2. Nullable column with actual nulls -> returns None, load_dataset_from_source falls back cleanly.
+    null_texts = [None if i % 100 == 0 else t for i, t in enumerate(base_texts)]
+    null_path = tmp_path / "with_nulls.parquet"
+    pq.write_table(pa.table({"text": null_texts}), null_path, compression="SNAPPY", data_page_size=4096)
+    with open(null_path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        assert loading._try_read_parquet_parallel_pages(str(null_path), mm) is None
+    assert load_dataset_from_source(str(null_path))["train"].data.table.equals(pq.read_table(null_path))
+
+    # 3. Multiple row groups -> returns None and falls back cleanly.
+    multi_rg_path = tmp_path / "multi_rg.parquet"
+    pq.write_table(
+        pa.table({"text": base_texts}),
+        multi_rg_path,
+        compression="SNAPPY",
+        row_group_size=200,
+        data_page_size=4096,
+    )
+    with open(multi_rg_path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        assert loading._try_read_parquet_parallel_pages(str(multi_rg_path), mm) is None
+    assert load_dataset_from_source(str(multi_rg_path))["train"].data.table.equals(pq.read_table(multi_rg_path))
+
+    # 4. DataPage v2 -> returns None and falls back cleanly.
+    v2_path = tmp_path / "v2.parquet"
+    pq.write_table(
+        pa.table({"text": base_texts}),
+        v2_path,
+        compression="SNAPPY",
+        data_page_size=4096,
+        data_page_version="2.0",
+    )
+    with open(v2_path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        assert loading._try_read_parquet_parallel_pages(str(v2_path), mm) is None
+    assert load_dataset_from_source(str(v2_path))["train"].data.table.equals(pq.read_table(v2_path))
+
+    # 5. Unmapped codec (LZ4_RAW, which PyArrow metadata reports ambiguously as "LZ4") falls back cleanly.
+    lz4_path = tmp_path / "lz4_raw.parquet"
+    pq.write_table(
+        pa.table({"text": base_texts}),
+        lz4_path,
+        compression="LZ4_RAW",
+        data_page_size=4096,
+        write_batch_size=128,
+        data_page_version="1.0",
+    )
+    with open(lz4_path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        assert loading._try_read_parquet_parallel_pages(str(lz4_path), mm) is None
+    assert load_dataset_from_source(str(lz4_path))["train"].data.table.equals(pq.read_table(lz4_path))
+
+    # 6. Single-CPU host -> returns None cleanly.
+    monkeypatch.setattr(loading, "available_cpu_count", lambda: 1)
+    single_path = tmp_path / "single_cpu.parquet"
+    pq.write_table(pa.table({"text": base_texts}), single_path, compression="SNAPPY", data_page_size=4096)
+    with open(single_path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        assert loading._try_read_parquet_parallel_pages(str(single_path), mm) is None
+
+    # 6. Malformed RLE/def-level payloads fail closed to None rather than raising or mis-decoding.
+    assert loading._decode_rle_bitpacked_hybrid(memoryview(b""), 0, 0, -1, 4) is None
+    assert loading._decode_rle_bitpacked_hybrid(memoryview(b""), 0, 0, 33, 4) is None
+    assert loading._decode_rle_bitpacked_hybrid(memoryview(b"\x04"), 0, 1, 1, 2) is None
+    # RLE run of 2 zeros (null definition levels) must be rejected by _verify_all_def_levels_present.
+    assert not loading._verify_all_def_levels_present(memoryview(b"\x04\x00"), 0, 2, 2)
+    assert loading._verify_all_def_levels_present(memoryview(b"\x04\x01"), 0, 2, 2)
+    # Empty file fingerprint via mmap path must match empty hash.
+    empty_file = tmp_path / "empty.bin"
+    empty_file.write_bytes(b"")
+    expected_empty = (
+        loading.xxhash.xxh3_128(b"").hexdigest()
+        if loading.xxhash is not None
+        else hashlib.sha256(b"").hexdigest()[:32]
+    )
+    assert loading._parquet_content_fingerprint(str(empty_file)) == expected_empty
+
+
+def _write_clean_local_tokenizer_dir(tmp_path, bpe_tokenizer, name: str, extra_cfg: dict | None = None):
+    model_dir = tmp_path / name
+    model_dir.mkdir()
+    bpe_tokenizer.backend_tokenizer.save(str(model_dir / "tokenizer.json"))
+    tok_cfg = {
+        "tokenizer_class": "TokenizersBackend",
+        "backend": "tokenizers",
+        "eos_token": _EOS,
+        "pad_token": _PAD,
+        "extra_special_tokens": [_SPECIAL],
+        "model_max_length": 4096,
+    }
+    if extra_cfg:
+        tok_cfg.update(extra_cfg)
+    (model_dir / "tokenizer_config.json").write_text(json.dumps(tok_cfg), encoding="utf-8")
+    return model_dir
+
+
+def test_deferred_local_tokenizer_transparency_guards_and_fail_closed_fallbacks(tmp_path, bpe_tokenizer, monkeypatch):
+    if prepare_dataset_tool._DEFERRED_LOCAL_TOKENIZER_CLS is None or text_batch.gigatoken is None:
+        pytest.skip("TokenizersBackend or gigatoken unavailable")
+
+    model_dir = _write_clean_local_tokenizer_dir(tmp_path, bpe_tokenizer, "deferred_clean")
+    ref_tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+    cfg = PreprocessingConfig(
+        model_name_or_path=str(model_dir),
+        mode="text",
+        text_field="text",
+        max_length=24,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        append_eos=True,
+        num_proc=2,
+    )
+
+    # 1. load_tokenizer returns a deferred TokenizersBackend without parsing tokenizer.json in-process.
+    tok = prepare_dataset_tool.load_tokenizer(cfg)
+    assert prepare_dataset_tool.is_deferred_local_tokenizer(tok)
+    assert isinstance(tok, prepare_dataset_tool._TOKENIZERS_BACKEND)
+    assert tok.eos_token == ref_tok.eos_token
+    assert tok.pad_token == ref_tok.pad_token
+    assert tok.all_special_tokens == ref_tok.all_special_tokens
+    assert tok.special_tokens_map == ref_tok.special_tokens_map
+    assert supports_fast_text_tokenization(tok, cfg)
+    assert prepare_dataset_tool.is_deferred_local_tokenizer(tok)
+
+    # 2. End-to-end deferred tokenization (1-shot subprocess HF parity) stays deferred and matches stock HF bit-for-bit.
+    rows = _sample_texts(320, seed=101)
+    ds = Dataset.from_dict({"text": rows})
+    tok_out = tokenize_dataset(ds, tok, cfg, split_name="train")
+    assert prepare_dataset_tool.is_deferred_local_tokenizer(tok)
+    assert len(tok) == len(ref_tok)
+    assert tok.eos_token_id == ref_tok.eos_token_id
+    assert prepare_dataset_tool.is_deferred_local_tokenizer(tok)
+    ref_rows = _stock_tokenize_rows(rows, _fresh_tokenizer(bpe_tokenizer), cfg)
+    assert tok_out["input_ids"] == [r["input_ids"] for r in ref_rows]
+
+    # 3. Direct HF access, __call__, attribute mutation, and pickling all materialize transparently with exact parity.
+    assert tok("alpha beta gamma")["input_ids"] == ref_tok("alpha beta gamma")["input_ids"]
+    assert not prepare_dataset_tool.is_deferred_local_tokenizer(tok)
+    assert tok.backend_tokenizer.to_str() == ref_tok.backend_tokenizer.to_str()
+
+    tok_mut = prepare_dataset_tool.load_tokenizer(cfg)
+    assert prepare_dataset_tool.is_deferred_local_tokenizer(tok_mut)
+    tok_mut.pad_token = _EOS
+    assert not prepare_dataset_tool.is_deferred_local_tokenizer(tok_mut)
+    assert tok_mut.pad_token == _EOS
+
+    tok_pkl = prepare_dataset_tool.load_tokenizer(cfg)
+    assert prepare_dataset_tool.is_deferred_local_tokenizer(tok_pkl)
+    roundtripped = pickle.loads(pickle.dumps(tok_pkl))
+    assert not prepare_dataset_tool.is_deferred_local_tokenizer(roundtripped)
+    assert roundtripped.backend_tokenizer.to_str() == ref_tok.backend_tokenizer.to_str()
+
+    # 4. Disqualifying configs/keys force eager materialization rather than deferring.
+    assert not prepare_dataset_tool.is_deferred_local_tokenizer(
+        prepare_dataset_tool.load_tokenizer(
+            PreprocessingConfig(model_name_or_path=str(model_dir), mode="text", eos_token=_EOS)
+        )
+    )
+    assert not prepare_dataset_tool.is_deferred_local_tokenizer(
+        prepare_dataset_tool.load_tokenizer(PreprocessingConfig(model_name_or_path=str(model_dir), mode="chat"))
+    )
+    split_dir = _write_clean_local_tokenizer_dir(
+        tmp_path, bpe_tokenizer, "split_special", {"split_special_tokens": True}
+    )
+    assert not prepare_dataset_tool.is_deferred_local_tokenizer(
+        prepare_dataset_tool.load_tokenizer(PreprocessingConfig(model_name_or_path=str(split_dir), mode="text"))
+    )
+    disq_dir = _write_clean_local_tokenizer_dir(tmp_path, bpe_tokenizer, "disq_key", {"add_bos_token": True})
+    assert not prepare_dataset_tool.is_deferred_local_tokenizer(
+        prepare_dataset_tool.load_tokenizer(PreprocessingConfig(model_name_or_path=str(disq_dir), mode="text"))
+    )
+
+    # 5. Missing special token in tokenizer.json (added only by TokenizersBackend.__init__) triggers fail-closed fallback.
+    missing_spec_dir = _write_clean_local_tokenizer_dir(
+        tmp_path, bpe_tokenizer, "missing_special", {"extra_special_tokens": [_SPECIAL, "<|only_in_cfg|>"]}
+    )
+    missing_cfg = PreprocessingConfig(
+        model_name_or_path=str(missing_spec_dir),
+        mode="text",
+        text_field="text",
+        max_length=24,
+        pack_sequences=True,
+        append_eos=True,
+        num_proc=1,
+    )
+    tok_missing = prepare_dataset_tool.load_tokenizer(missing_cfg)
+    assert prepare_dataset_tool.is_deferred_local_tokenizer(tok_missing)
+    ref_missing = AutoTokenizer.from_pretrained(str(missing_spec_dir), local_files_only=True)
+    missing_rows = ["alpha <|only_in_cfg|> beta", *rows[:299]]
+    out_missing = tokenize_dataset(Dataset.from_dict({"text": missing_rows}), tok_missing, missing_cfg, "train")
+    assert not prepare_dataset_tool.is_deferred_local_tokenizer(tok_missing)
+    assert len(tok_missing) == len(ref_missing)
+    assert out_missing["input_ids"] == [
+        r["input_ids"] for r in _stock_tokenize_rows(missing_rows, ref_missing, missing_cfg)
+    ]
+
+    # 6. single_word=True added token triggers subprocess ok=False -> fail-closed materialization with exact HF parity.
+    sw_tok = _fresh_tokenizer(bpe_tokenizer)
+    sw_tok.backend_tokenizer.add_special_tokens([AddedToken("alpha", single_word=True, special=True)])
+    sw_dir = _write_clean_local_tokenizer_dir(tmp_path, sw_tok, "single_word_dir")
+    sw_cfg = PreprocessingConfig(
+        model_name_or_path=str(sw_dir),
+        mode="text",
+        text_field="text",
+        max_length=24,
+        pack_sequences=True,
+        append_eos=True,
+        num_proc=1,
+    )
+    tok_sw = prepare_dataset_tool.load_tokenizer(sw_cfg)
+    assert prepare_dataset_tool.is_deferred_local_tokenizer(tok_sw)
+    ref_sw = AutoTokenizer.from_pretrained(str(sw_dir), local_files_only=True)
+    sw_rows = ["alpha xalphay beta", *rows[:299]]
+    out_sw = tokenize_dataset(Dataset.from_dict({"text": sw_rows}), tok_sw, sw_cfg, "train")
+    assert not prepare_dataset_tool.is_deferred_local_tokenizer(tok_sw)
+    assert out_sw["input_ids"] == [r["input_ids"] for r in _stock_tokenize_rows(sw_rows, ref_sw, sw_cfg)]
+
+    # 7. Subprocess spawn error fails closed cleanly to materialized HF tokenizer.
+    tok_err = prepare_dataset_tool.load_tokenizer(cfg)
+    monkeypatch.setattr(text_batch, "start_hf_parity_session", lambda *a, **kw: None)
+    out_err = tokenize_dataset(ds, tok_err, cfg, "train")
+    assert not prepare_dataset_tool.is_deferred_local_tokenizer(tok_err)
+    assert out_err["input_ids"] == [r["input_ids"] for r in ref_rows]
+
+
+def test_run_dataset_preparation_deferred_parity_and_session_cleanup_on_error(tmp_path, bpe_tokenizer, monkeypatch):
+    if prepare_dataset_tool._DEFERRED_LOCAL_TOKENIZER_CLS is None or text_batch.gigatoken is None:
+        pytest.skip("TokenizersBackend or gigatoken unavailable")
+
+    model_dir = _write_clean_local_tokenizer_dir(tmp_path, bpe_tokenizer, "prep_deferred")
+    rows = _sample_texts(320, seed=202)
+    pq_path = tmp_path / "input.parquet"
+    pq.write_table(pa.table({"text": rows}), pq_path)
+
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(prepare_dataset_tool, "PartialState", lambda: types.SimpleNamespace(num_processes=1))
+    monkeypatch.setattr(
+        prepare_dataset_tool.AutoConfig,
+        "from_pretrained",
+        staticmethod(lambda *a, **kw: types.SimpleNamespace(model_type="llama")),
+    )
+    monkeypatch.setattr(prepare_dataset_tool, "reject_unpackable_family", lambda *a, **kw: None)
+
+    out_dir = tmp_path / "baked_out"
+    args = PrepareDatasetArguments(input=str(pq_path), output=str(out_dir), overwrite=True)
+    cfg = PreprocessingConfig(
+        model_name_or_path=str(model_dir),
+        mode="text",
+        text_field="text",
+        max_length=24,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        append_eos=True,
+        num_proc=2,
+    )
+    prepare_dataset_tool.run_dataset_preparation(args, cfg)
+
+    baked = load_from_disk(str(out_dir))["train"]
+    ref_tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+    ref_tokenized = Dataset.from_list(_stock_tokenize_rows(rows, ref_tok, cfg)).remove_columns(["attention_mask"])
+    ref_packed = pack_dataset(ref_tokenized, seq_length=cfg.max_length, strategy="bfd")
+    assert baked["input_ids"] == ref_packed["input_ids"]
+    assert baked["seq_lengths"] == ref_packed["seq_lengths"]
+
+    # If bake raises before consuming the session, the spawned HF parity child is closed and reaped in finally.
+    created_sessions: list[object] = []
+    real_start = prepare_dataset_tool.start_hf_parity_session
+
+    def _tracking_start(*a, **kw):
+        sess = real_start(*a, **kw)
+        if sess is not None:
+            created_sessions.append(sess)
+        return sess
+
+    monkeypatch.setattr(prepare_dataset_tool, "start_hf_parity_session", _tracking_start)
+    monkeypatch.setattr(prepare_dataset_tool, "bake", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError, match="boom"):
+        prepare_dataset_tool.run_dataset_preparation(
+            PrepareDatasetArguments(input=str(pq_path), output=str(tmp_path / "baked_fail"), overwrite=True), cfg
+        )
+    assert len(created_sessions) == 1
+    assert created_sessions[0]._closed is True
+    assert created_sessions[0]._proc is None
+
+
+def test_plan_bfd_batch_flat_and_preallocated_pack_parity(monkeypatch):
+    rng = random.Random(77)
+    # 1. Exact agreement between plan_bfd_batch_flat and plan_bfd_batch across diverse length distributions.
+    for seq_length, lengths in (
+        (16, []),
+        (16, [16]),
+        (16, [1, 1, 1, 16, 15, 1, 8, 8, 7, 9, 4, 4, 4, 4]),
+        (64, [rng.randint(1, 64) for _ in range(1000)]),
+        (4096, [rng.choice([1, 2, 100, 1024, 2048, 4095, 4096, rng.randint(1, 4096)]) for _ in range(1000)]),
+    ):
+        arr = np.asarray(lengths, dtype=np.int64)
+        ref_bins, ref_lens = coordinated_map_module.plan_bfd_batch(arr, seq_length)
+        flat_idx, bin_counts, bins_len = coordinated_map_module.plan_bfd_batch_flat(arr, seq_length)
+        expected_flat = np.fromiter((idx for b in ref_bins for idx in b), dtype=np.int32)
+        expected_counts = np.fromiter((len(b) for b in ref_bins), dtype=np.int32)
+        assert np.array_equal(flat_idx, expected_flat)
+        assert np.array_equal(bin_counts, expected_counts)
+        assert np.array_equal(bins_len, np.asarray(ref_lens, dtype=np.int32))
+
+    # 2. _pack_bfd_from_flat parity with TRL pack_dataset across add_eos, int32/int64, empty-raw + EOS, and chunk splits.
+    docs = [[rng.randint(3, 500) for _ in range(rng.randint(1, 30))] for _ in range(250)]
+    offs = np.zeros(len(docs) + 1, dtype=np.int64)
+    np.cumsum([len(d) for d in docs], out=offs[1:])
+    vals = np.fromiter((t for d in docs for t in d), dtype=np.uint32)
+
+    monkeypatch.setattr(text_batch, "_MAX_ARROW_CHUNK_TOKENS", 600)
+    for add_eos in (True, False):
+        for use_int32 in (True, False):
+            packed_tbl = text_batch._pack_bfd_from_flat(
+                offs, vals, seq_length=24, eos_id=2, add_eos=add_eos, use_int32=use_int32, num_proc=4
+            )
+            ref_input = [{"input_ids": (d + [2]) if add_eos else d} for d in docs]
+            ref_packed = pack_dataset(Dataset.from_list(ref_input), seq_length=24, strategy="bfd")
+            assert packed_tbl["input_ids"].to_pylist() == ref_packed["input_ids"]
+            assert packed_tbl["seq_lengths"].to_pylist() == ref_packed["seq_lengths"]
+
+    # Edge case: all zero-length raw docs with add_eos=True (len(sv) == 0 -> every packed row is [eos_id]).
+    empty_offs = np.zeros(5, dtype=np.int64)
+    empty_vals = np.empty(0, dtype=np.uint32)
+    eos_only = text_batch._pack_bfd_from_flat(
+        empty_offs, empty_vals, seq_length=4, eos_id=9, add_eos=True, use_int32=True, num_proc=2
+    )
+    assert eos_only["input_ids"].to_pylist() == [[9, 9, 9, 9]]
+    assert eos_only["seq_lengths"].to_pylist() == [[1, 1, 1, 1]]
 
 
 if __name__ == "__main__":

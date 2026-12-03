@@ -1,6 +1,7 @@
 """Rank-coordinated dataset map, filter, whole-dataset transform and pack: the load rank runs each operation to a
 deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` to a directory all ranks share."""
 
+import array
 import bisect
 import contextlib
 import functools
@@ -495,6 +496,75 @@ def plan_bfd_batch(trunc_lens: np.ndarray, seq_length: int) -> tuple[list[list[i
                 bisect.insort(active_spaces, remaining)
             rem_queue.append(bin_idx)
     return bins_ids, bins_len
+
+
+def plan_bfd_batch_flat(trunc_lens: np.ndarray, seq_length: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """GC-free exact TRL BFD bin assignment returning flat ``int32`` ``(flat_idx, bin_counts, bins_len)`` arrays."""
+    n = len(trunc_lens)
+    if n == 0:
+        empty = np.empty(0, dtype=np.int32)
+        return empty, empty, empty
+    order = np.argsort(-trunc_lens, kind="stable").astype(np.int32, copy=False)
+    sorted_lens = trunc_lens[order].tolist()
+
+    # Intrusive singly-linked FIFO queues over array.array avoid per-bin list and per-space deque GC container churn.
+    active_spaces: list[int] = []
+    q_head: dict[int, int] = {}
+    q_tail: dict[int, int] = {}
+    bin_qnext = array.array("i")
+    bins_len = array.array("i")
+    doc_bin = array.array("i", [0]) * n
+    num_bins = 0
+    bisect_left = bisect.bisect_left
+    insort = bisect.insort
+    bins_len_append = bins_len.append
+    bin_qnext_append = bin_qnext.append
+
+    for i, length in enumerate(sorted_lens):
+        if length >= seq_length:
+            doc_bin[i] = num_bins
+            bins_len_append(length)
+            bin_qnext_append(-1)
+            num_bins += 1
+            continue
+        pos = bisect_left(active_spaces, length)
+        if pos < len(active_spaces):
+            space = active_spaces[pos]
+            bin_idx = q_head[space]
+            nxt = bin_qnext[bin_idx]
+            if nxt == -1:
+                del q_head[space]
+                del q_tail[space]
+                del active_spaces[pos]
+            else:
+                q_head[space] = nxt
+            doc_bin[i] = bin_idx
+            bins_len[bin_idx] += length
+            remaining = space - length
+        else:
+            bin_idx = num_bins
+            num_bins += 1
+            doc_bin[i] = bin_idx
+            bins_len_append(length)
+            bin_qnext_append(-1)
+            remaining = seq_length - length
+        if remaining > 0:
+            bin_qnext[bin_idx] = -1
+            tail = q_tail.get(remaining)
+            if tail is None:
+                q_head[remaining] = bin_idx
+                q_tail[remaining] = bin_idx
+                insort(active_spaces, remaining)
+            else:
+                bin_qnext[tail] = bin_idx
+                q_tail[remaining] = bin_idx
+
+    doc_bin_arr = np.asarray(doc_bin, dtype=np.int32)
+    # Stable argsort over bin_idx preserves exact within-bin insertion order from the descending-length loop.
+    flat_idx = order[np.argsort(doc_bin_arr, kind="stable")]
+    bin_counts = np.bincount(doc_bin_arr, minlength=num_bins).astype(np.int32, copy=False)
+    bins_len_arr = np.array(bins_len, dtype=np.int32)
+    return flat_idx, bin_counts, bins_len_arr
 
 
 def _supports_fast_bfd_table(table: pa.Table, seq_length: int) -> bool:

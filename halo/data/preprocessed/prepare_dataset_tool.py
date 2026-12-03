@@ -30,6 +30,7 @@ from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
+from halo.data.preprocessed.text_batch import _get_awkward, start_hf_parity_session
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
@@ -93,6 +94,142 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 _DEFAULT_AUTO_TOKENIZER = AutoTokenizer
 _TOKENIZERS_BACKEND = getattr(transformers, "TokenizersBackend", None)
 _TOKENIZER_OVERRIDE_FILES = ("special_tokens_map.json", "added_tokens.json", "chat_template.json")
+_DEFERRED_UNSET = object()
+# Config keys that mutate the loaded Rust tokenizer inside TokenizersBackend.__init__; any presence forces eager load.
+_DISQUALIFYING_DEFERRED_TOK_KEYS = frozenset(
+    {
+        "added_tokens_decoder",
+        "fix_mistral_regex",
+        "post_processor",
+        "tokenizer_truncation",
+        "tokenizer_padding",
+        "add_bos_token",
+        "add_eos_token",
+        "model_specific_special_tokens",
+    }
+)
+
+
+if _TOKENIZERS_BACKEND is not None:
+
+    class _DeferredLocalTokenizersBackend(_TOKENIZERS_BACKEND):
+        """Clean local ``TokenizersBackend`` that defers Rust JSON parse until first HF backend access.
+
+        For raw-text ``gigatoken`` runs, parity is verified against an isolated ``tokenizers.Tokenizer`` child process
+        overlapping ``gigatoken`` initialization; any HF backend access, mutation, or parity fallback materializes the
+        full ``TokenizersBackend`` in-place with identical attributes.
+        """
+
+        @classmethod
+        def _create_deferred(cls, tok_json_path: str, init_kwargs: dict) -> "_DeferredLocalTokenizersBackend":
+            obj = cls.__new__(cls)
+            special_map = dict.fromkeys(cls.SPECIAL_TOKENS_ATTRIBUTES)
+            for attr in cls.SPECIAL_TOKENS_ATTRIBUTES:
+                val = init_kwargs.get(attr)
+                if val is not None:
+                    special_map[attr] = val
+            raw_extra = init_kwargs.get("extra_special_tokens")
+            if raw_extra is None:
+                raw_extra = init_kwargs.get("additional_special_tokens")
+            extra_tokens = list(raw_extra) if raw_extra is not None else []
+            set_raw = object.__setattr__
+            set_raw(obj, "_halo_deferred", True)
+            set_raw(obj, "_halo_deferred_tok_json_path", tok_json_path)
+            set_raw(obj, "_halo_deferred_init_kwargs", dict(init_kwargs))
+            set_raw(obj, "_halo_tokenizer_json_path", tok_json_path)
+            set_raw(obj, "_halo_verified_vocab_size", None)
+            set_raw(obj, "_halo_verified_eos_id", _DEFERRED_UNSET)
+            set_raw(obj, "_special_tokens_map", special_map)
+            set_raw(obj, "_extra_special_tokens", extra_tokens)
+            set_raw(obj, "name_or_path", init_kwargs.get("name_or_path", ""))
+            set_raw(obj, "chat_template", init_kwargs.get("chat_template"))
+            set_raw(obj, "split_special_tokens", False)
+            set_raw(obj, "verbose", bool(init_kwargs.get("verbose", False)))
+            return obj
+
+        def _materialize(self) -> None:
+            if not self.__dict__.get("_halo_deferred", False):
+                return
+            tok_json_path = self.__dict__["_halo_deferred_tok_json_path"]
+            init_kwargs = dict(self.__dict__["_halo_deferred_init_kwargs"])
+            gt_tok = self.__dict__.get("_halo_gigatoken")
+            gt_source_path = self.__dict__.get("_halo_gigatoken_source_path")
+            hf_session = self.__dict__.get("_halo_hf_parity_session")
+            object.__setattr__(self, "_halo_deferred", False)
+            try:
+                _TOKENIZERS_BACKEND.__init__(self, tokenizer_file=tok_json_path, **init_kwargs)
+            except BaseException:
+                object.__setattr__(self, "_halo_deferred", True)
+                raise
+            backend = self._tokenizer
+            object.__setattr__(self, "_halo_tokenizer_json_path", tok_json_path)
+            object.__setattr__(self, "_halo_tokenizer_backend_id", id(backend))
+            if gt_tok is not None and gt_source_path == tok_json_path:
+                object.__setattr__(self, "_halo_gigatoken", gt_tok)
+                object.__setattr__(self, "_halo_gigatoken_source_path", gt_source_path)
+                object.__setattr__(self, "_halo_gigatoken_backend_id", id(backend))
+            if hf_session is not None:
+                object.__setattr__(self, "_halo_hf_parity_session", hf_session)
+
+        @property
+        def backend_tokenizer(self):
+            if self.__dict__.get("_halo_deferred", False):
+                self._materialize()
+            return self._tokenizer
+
+        def __len__(self) -> int:
+            if self.__dict__.get("_halo_deferred", False):
+                verified = self.__dict__.get("_halo_verified_vocab_size")
+                if verified is not None:
+                    return verified
+                self._materialize()
+            return super().__len__()
+
+        def __getattr__(self, key: str):
+            if self.__dict__.get("_halo_deferred", False):
+                if key == "eos_token_id":
+                    verified_eos = self.__dict__.get("_halo_verified_eos_id", _DEFERRED_UNSET)
+                    if verified_eos is not _DEFERRED_UNSET:
+                        return verified_eos
+                if key in self.SPECIAL_TOKENS_ATTRIBUTES or key == "extra_special_tokens":
+                    return super().__getattr__(key)
+                self._materialize()
+                return getattr(self, key)
+            return super().__getattr__(key)
+
+        def __setattr__(self, key: str, value) -> None:
+            if self.__dict__.get("_halo_deferred", False):
+                if key.startswith("_halo_"):
+                    object.__setattr__(self, key, value)
+                    return
+                self._materialize()
+            super().__setattr__(key, value)
+
+        def __getstate__(self) -> dict:
+            if self.__dict__.get("_halo_deferred", False):
+                self._materialize()
+            state = self.__dict__.copy()
+            for transient in (
+                "_halo_hf_parity_session",
+                "_halo_gigatoken",
+                "_halo_gigatoken_source_path",
+                "_halo_gigatoken_backend_id",
+            ):
+                state.pop(transient, None)
+            return state
+
+    _DEFERRED_LOCAL_TOKENIZER_CLS: type | None = _DeferredLocalTokenizersBackend
+else:
+    _DEFERRED_LOCAL_TOKENIZER_CLS = None
+
+
+def is_deferred_local_tokenizer(tokenizer: object) -> bool:
+    """Whether ``tokenizer`` is an unmaterialized ``_DeferredLocalTokenizersBackend`` instance."""
+    return (
+        _DEFERRED_LOCAL_TOKENIZER_CLS is not None
+        and type(tokenizer) is _DEFERRED_LOCAL_TOKENIZER_CLS
+        and bool(tokenizer.__dict__.get("_halo_deferred", False))
+    )
 
 
 def _has_serialized_added_token(value: object) -> bool:
@@ -102,6 +239,43 @@ def _has_serialized_added_token(value: object) -> bool:
     if isinstance(value, list):
         return any(_has_serialized_added_token(item) for item in value)
     return False
+
+
+def _can_defer_local_tokenizer(config: PreprocessingConfig, init_kwargs: dict) -> bool:
+    """Whether a clean local ``TokenizersBackend`` can defer HF JSON parsing to an overlapped parity child."""
+    if (
+        _DEFERRED_LOCAL_TOKENIZER_CLS is None
+        or gigatoken is None
+        or getattr(config, "is_vlm", False)
+        or getattr(config, "mode", None) != "text"
+        or getattr(config, "train_on_completions_only", False)
+        or getattr(config, "tokenizer_backend", "hf") != "hf"
+    ):
+        return False
+    if (
+        getattr(config, "pad_token", None)
+        or getattr(config, "eos_token", None)
+        or getattr(config, "bos_token", None)
+        or getattr(config, "chat_template", None)
+    ):
+        return False
+    if init_kwargs.get("split_special_tokens", False):
+        return False
+    if any(key in init_kwargs for key in _DISQUALIFYING_DEFERRED_TOK_KEYS):
+        return False
+    if not isinstance(init_kwargs.get("pad_token"), str):
+        return False
+    named_attrs = set(_DEFERRED_LOCAL_TOKENIZER_CLS.SPECIAL_TOKENS_ATTRIBUTES)
+    for key, val in init_kwargs.items():
+        if key in named_attrs:
+            if val is not None and not isinstance(val, str):
+                return False
+        elif key in ("extra_special_tokens", "additional_special_tokens"):
+            if val is not None and not (isinstance(val, (list, tuple)) and all(isinstance(t, str) for t in val)):
+                return False
+        elif key.endswith("_token"):
+            return False
+    return True
 
 
 def _try_fast_load_local_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer | None:
@@ -139,6 +313,8 @@ def _try_fast_load_local_tokenizer(config: PreprocessingConfig) -> PreTrainedTok
             with open(chat_template_path, encoding="utf-8") as fh:
                 init_kwargs["chat_template"] = fh.read()
         init_kwargs["name_or_path"] = model_dir
+        if _can_defer_local_tokenizer(config, init_kwargs):
+            return _DEFERRED_LOCAL_TOKENIZER_CLS._create_deferred(tok_json_path, init_kwargs)
         return _TOKENIZERS_BACKEND(tokenizer_file=tok_json_path, **init_kwargs)
     except Exception:
         return None
@@ -146,7 +322,7 @@ def _try_fast_load_local_tokenizer(config: PreprocessingConfig) -> PreTrainedTok
 
 def _record_local_tokenizer_source(tokenizer: object, model_dir: str) -> None:
     """Attach the clean local ``tokenizer.json`` path on this instance (never cached across loads)."""
-    if not os.path.isdir(model_dir):
+    if is_deferred_local_tokenizer(tokenizer) or not os.path.isdir(model_dir):
         return
     tok_json_path = os.path.join(model_dir, "tokenizer.json")
     backend = getattr(tokenizer, "backend_tokenizer", None)
@@ -173,9 +349,11 @@ def _gigatoken_prefetch_path(config: PreprocessingConfig) -> str | None:
 
 
 def _try_load_gigatoken_from_json(tok_json_path: str) -> object | None:
-    """Best-effort ``gigatoken.Tokenizer`` construction from a local ``tokenizer.json``; returns ``None`` if unsupported."""
+    """Best-effort ``gigatoken.Tokenizer`` construction (plus awkward import warm) from a local ``tokenizer.json``."""
     try:
-        return gigatoken.Tokenizer(tok_json_path)
+        gt_tok = gigatoken.Tokenizer(tok_json_path)
+        _get_awkward()
+        return gt_tok
     except Exception:
         return None
 
@@ -183,6 +361,13 @@ def _try_load_gigatoken_from_json(tok_json_path: str) -> object | None:
 def _attach_prefetched_gigatoken(tokenizer: object, gt_tokenizer: object | None, tok_json_path: str) -> None:
     """Attach a per-instance prefetched ``gigatoken.Tokenizer`` when ``tokenizer`` loaded that same backend."""
     if gt_tokenizer is None:
+        return
+    if is_deferred_local_tokenizer(tokenizer):
+        if tokenizer.__dict__.get("_halo_deferred_tok_json_path") != tok_json_path:
+            return
+        with contextlib.suppress(AttributeError, TypeError):
+            tokenizer._halo_gigatoken = gt_tokenizer
+            tokenizer._halo_gigatoken_source_path = tok_json_path
         return
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is None:
@@ -209,11 +394,15 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     apply_tokenizer_overrides(tokenizer, config)
     _record_local_tokenizer_source(tokenizer, config.model_name_or_path)
 
-    logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
+    if not is_deferred_local_tokenizer(tokenizer):
+        logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
     logger.info(f"Pad token: {tokenizer.pad_token}")
     logger.info(f"EOS token: {tokenizer.eos_token}")
 
     return tokenizer
+
+
+_DEFAULT_LOAD_TOKENIZER = load_tokenizer
 
 
 def load_vlm_processor(config: PreprocessingConfig):
@@ -469,22 +658,49 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_remote_output(output_type, output_key, scratch, args)
         load_model = load_vlm_processor if config.is_vlm else load_tokenizer
         prefetch_gt_path = _gigatoken_prefetch_path(config)
-        with ThreadPoolExecutor(max_workers=3 if prefetch_gt_path else 2) as pool:
-            model_future = pool.submit(load_model, config)
-            dataset_future = pool.submit(load_input_dataset, args)
-            gt_future = pool.submit(_try_load_gigatoken_from_json, prefetch_gt_path) if prefetch_gt_path else None
-            tokenizer_or_processor = model_future.result()
-            dataset = dataset_future.result()
-            if gt_future is not None:
-                _attach_prefetched_gigatoken(tokenizer_or_processor, gt_future.result(), prefetch_gt_path)
-        require_declared_columns(dataset, config, args.input)
+        launch_hf_parity = (
+            prefetch_gt_path is not None
+            and load_model is _DEFAULT_LOAD_TOKENIZER
+            and AutoTokenizer is _DEFAULT_AUTO_TOKENIZER
+            and _DEFERRED_LOCAL_TOKENIZER_CLS is not None
+            and getattr(config, "tokenizer_backend", "hf") == "hf"
+            and not config.trust_remote_code
+            and not config.pad_token
+            and not config.eos_token
+            and not config.bos_token
+            and not config.chat_template
+        )
+        hf_parity_session = start_hf_parity_session(prefetch_gt_path) if launch_hf_parity else None
         try:
-            bake(dataset, tokenizer_or_processor, config, staged, scratch)
-            if output_type == "local":
-                publish_local_output(staged, destination)
-        except BaseException:
-            shutil.rmtree(staged, ignore_errors=True)
-            raise
+            with ThreadPoolExecutor(max_workers=3 if prefetch_gt_path else 2) as pool:
+                # Submit dataset load first so its GIL-free Parquet decompression starts immediately beside gigatoken.
+                dataset_future = pool.submit(load_input_dataset, args)
+                model_future = pool.submit(load_model, config)
+                gt_future = pool.submit(_try_load_gigatoken_from_json, prefetch_gt_path) if prefetch_gt_path else None
+                tokenizer_or_processor = model_future.result()
+                dataset = dataset_future.result()
+                if gt_future is not None:
+                    _attach_prefetched_gigatoken(tokenizer_or_processor, gt_future.result(), prefetch_gt_path)
+            if hf_parity_session is not None:
+                if (
+                    is_deferred_local_tokenizer(tokenizer_or_processor)
+                    and tokenizer_or_processor.__dict__.get("_halo_deferred_tok_json_path") == prefetch_gt_path
+                ):
+                    tokenizer_or_processor._halo_hf_parity_session = hf_parity_session
+                else:
+                    hf_parity_session.close()
+                    hf_parity_session = None
+            require_declared_columns(dataset, config, args.input)
+            try:
+                bake(dataset, tokenizer_or_processor, config, staged, scratch)
+                if output_type == "local":
+                    publish_local_output(staged, destination)
+            except BaseException:
+                shutil.rmtree(staged, ignore_errors=True)
+                raise
+        finally:
+            if hf_parity_session is not None:
+                hf_parity_session.close()
         if output_type != "local":
             publish_remote_output(staged, output_type, output_key, args)
 

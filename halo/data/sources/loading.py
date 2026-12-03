@@ -1,11 +1,15 @@
 """Dataset loading from S3, the Hub or local disk into the train/test ``DatasetDict`` a trainer reads."""
 
+import array
 import hashlib
+import mmap
 import os
 import pickle
+import struct
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict, NamedSplit, concatenate_datasets, load_dataset, load_from_disk
@@ -70,6 +74,17 @@ _UNDECLARED = object()
 # Direct in-memory Parquet load limits: avoids HF's arrow-conversion rewrite and xxhash scan when RAM allows.
 _MAX_DIRECT_PARQUET_BYTES = 2 << 30
 _DIRECT_PARQUET_RAM_HEADROOM = 6
+# Single-row-group Parquet columns >= 8 MiB compressed decode their independent DataPages across CPU cores.
+_MIN_PARALLEL_PARQUET_COL_BYTES = 8 << 20
+_MIN_PARALLEL_PARQUET_PAGES = 4
+_PARQUET_INT32_MAX = (1 << 31) - 1
+_PARQUET_CODEC_MAP: dict[str, str | None] = {
+    "SNAPPY": "snappy",
+    "ZSTD": "zstd",
+    "GZIP": "gzip",
+    "UNCOMPRESSED": None,
+}
+_UNPACK_U32 = struct.Struct("<I").unpack_from
 _CGROUP_ROOT = "/sys/fs/cgroup"
 _PROC_SELF_CGROUP = "/proc/self/cgroup"
 _CGROUP_UNLIMITED_BYTES = 1 << 60
@@ -149,12 +164,539 @@ def _parquet_uncompressed_bytes(path: str) -> int | None:
         return None
 
 
+def _parquet_content_fingerprint_from_mm(mm: mmap.mmap) -> str:
+    """GIL-free 128-bit content fingerprint over an already-mapped file buffer."""
+    if xxhash is not None:
+        return xxhash.xxh3_128(mm).hexdigest()
+    return hashlib.sha256(mm).hexdigest()[:32]
+
+
 def _parquet_content_fingerprint(path: str) -> str:
     """Path- and mtime-independent 128-bit full-file content fingerprint over the bounded Parquet file."""
+    if xxhash is not None:
+        try:
+            if os.path.getsize(path) == 0:
+                return xxhash.xxh3_128(b"").hexdigest()
+            with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                return xxhash.xxh3_128(mm).hexdigest()
+        except (OSError, ValueError):
+            pass
     with open(path, "rb") as fh:
         if xxhash is not None:
             return hashlib.file_digest(fh, xxhash.xxh3_128).hexdigest()
         return hashlib.file_digest(fh, "sha256").hexdigest()[:32]
+
+
+def _read_thrift_varint(mv: memoryview, pos: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    while True:
+        byte = mv[pos]
+        pos += 1
+        val |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return val, pos
+        shift += 7
+
+
+def _zigzag_decode(val: int) -> int:
+    return (val >> 1) ^ -(val & 1)
+
+
+def _skip_thrift_field(mv: memoryview, pos: int, ftype: int) -> int:
+    if ftype in (1, 2):
+        return pos
+    if ftype == 3:
+        return pos + 1
+    if ftype in (4, 5, 6):
+        _, pos = _read_thrift_varint(mv, pos)
+        return pos
+    if ftype == 7:
+        return pos + 8
+    if ftype == 8:
+        length, pos = _read_thrift_varint(mv, pos)
+        return pos + length
+    if ftype in (9, 10):
+        header = mv[pos]
+        pos += 1
+        size = (header >> 4) & 0xF
+        elem_type = header & 0xF
+        if size == 15:
+            size, pos = _read_thrift_varint(mv, pos)
+        for _ in range(size):
+            pos = _skip_thrift_field(mv, pos, elem_type)
+        return pos
+    if ftype == 11:
+        size, pos = _read_thrift_varint(mv, pos)
+        if size > 0:
+            kv = mv[pos]
+            pos += 1
+            kt, vt = (kv >> 4) & 0xF, kv & 0xF
+            for _ in range(size):
+                pos = _skip_thrift_field(mv, pos, kt)
+                pos = _skip_thrift_field(mv, pos, vt)
+        return pos
+    if ftype == 12:
+        last_id = 0
+        while True:
+            header = mv[pos]
+            pos += 1
+            if header == 0:
+                return pos
+            delta = (header >> 4) & 0xF
+            t = header & 0xF
+            if delta == 0:
+                fid_zz, pos = _read_thrift_varint(mv, pos)
+                last_id = _zigzag_decode(fid_zz)
+            else:
+                last_id += delta
+            pos = _skip_thrift_field(mv, pos, t)
+    raise ValueError(f"Unsupported Thrift compact field type: {ftype}")
+
+
+def _read_parquet_data_page_header(mv: memoryview, pos: int) -> tuple[tuple[int | None, ...], int]:
+    last_id = 0
+    num_values = enc = def_enc = rep_enc = None
+    while True:
+        header = mv[pos]
+        pos += 1
+        if header == 0:
+            return (num_values, enc, def_enc, rep_enc), pos
+        delta = (header >> 4) & 0xF
+        t = header & 0xF
+        if delta == 0:
+            fid_zz, pos = _read_thrift_varint(mv, pos)
+            last_id = _zigzag_decode(fid_zz)
+        else:
+            last_id += delta
+        if last_id in (1, 2, 3, 4) and t == 5:
+            raw_v, pos = _read_thrift_varint(mv, pos)
+            val = _zigzag_decode(raw_v)
+            if last_id == 1:
+                num_values = val
+            elif last_id == 2:
+                enc = val
+            elif last_id == 3:
+                def_enc = val
+            elif last_id == 4:
+                rep_enc = val
+        else:
+            pos = _skip_thrift_field(mv, pos, t)
+
+
+def _read_parquet_dict_page_header(mv: memoryview, pos: int) -> tuple[tuple[int | None, int | None], int]:
+    last_id = 0
+    num_values = enc = None
+    while True:
+        header = mv[pos]
+        pos += 1
+        if header == 0:
+            return (num_values, enc), pos
+        delta = (header >> 4) & 0xF
+        t = header & 0xF
+        if delta == 0:
+            fid_zz, pos = _read_thrift_varint(mv, pos)
+            last_id = _zigzag_decode(fid_zz)
+        else:
+            last_id += delta
+        if last_id in (1, 2) and t == 5:
+            raw_v, pos = _read_thrift_varint(mv, pos)
+            val = _zigzag_decode(raw_v)
+            if last_id == 1:
+                num_values = val
+            elif last_id == 2:
+                enc = val
+        else:
+            pos = _skip_thrift_field(mv, pos, t)
+
+
+def _read_parquet_page_header(mv: memoryview, pos: int) -> tuple[tuple[object, ...], int]:
+    last_id = 0
+    ptype = uncomp = comp = None
+    dph = None
+    dict_hdr = None
+    while True:
+        header = mv[pos]
+        pos += 1
+        if header == 0:
+            return (ptype, uncomp, comp, dph, dict_hdr), pos
+        delta = (header >> 4) & 0xF
+        t = header & 0xF
+        if delta == 0:
+            fid_zz, pos = _read_thrift_varint(mv, pos)
+            last_id = _zigzag_decode(fid_zz)
+        else:
+            last_id += delta
+        if last_id in (1, 2, 3) and t == 5:
+            raw_v, pos = _read_thrift_varint(mv, pos)
+            val = _zigzag_decode(raw_v)
+            if last_id == 1:
+                ptype = val
+            elif last_id == 2:
+                uncomp = val
+            elif last_id == 3:
+                comp = val
+        elif last_id == 5 and t == 12:
+            dph, pos = _read_parquet_data_page_header(mv, pos)
+        elif last_id == 7 and t == 12:
+            dict_hdr, pos = _read_parquet_dict_page_header(mv, pos)
+        else:
+            pos = _skip_thrift_field(mv, pos, t)
+
+
+def _decode_rle_bitpacked_hybrid(mv: memoryview, pos: int, end: int, bit_width: int, count: int) -> np.ndarray | None:
+    """Decode Parquet RLE/bit-packed hybrid integer indices; returns ``None`` on malformed input."""
+    out = np.empty(count, dtype=np.int32)
+    if bit_width == 0:
+        out.fill(0)
+        return out
+    if bit_width < 0 or bit_width > 32:
+        return None
+    idx = 0
+    mask = (1 << bit_width) - 1
+    byte_width = (bit_width + 7) // 8
+    while idx < count and pos < end:
+        hdr, pos = _read_thrift_varint(mv, pos)
+        if hdr & 1:
+            n_vals = (hdr >> 1) * 8
+            n_bytes = (n_vals * bit_width + 7) // 8
+            if pos + n_bytes > end:
+                return None
+            take = min(n_vals, count - idx)
+            chunk_int = int.from_bytes(mv[pos : pos + n_bytes], "little")
+            pos += n_bytes
+            for k in range(take):
+                out[idx + k] = (chunk_int >> (k * bit_width)) & mask
+            idx += take
+        else:
+            run_len = hdr >> 1
+            if pos + byte_width > end:
+                return None
+            val = int.from_bytes(mv[pos : pos + byte_width], "little")
+            pos += byte_width
+            take = min(run_len, count - idx)
+            out[idx : idx + take] = val
+            idx += take
+    return out if idx == count else None
+
+
+def _scan_parquet_column_pages(
+    mv: memoryview,
+    start: int,
+    end: int,
+    expected_rows: int,
+) -> list[tuple[tuple[object, ...], int, int]] | None:
+    """Scan Thrift v1 page headers for a non-null string column chunk; returns ``None`` on any unsupported page."""
+    if start < 0 or end > len(mv) or start >= end:
+        return None
+    pos = start
+    pages: list[tuple[tuple[object, ...], int, int]] = []
+    seen_dict = False
+    total_rows = 0
+    try:
+        while pos < end:
+            hdr, pos = _read_parquet_page_header(mv, pos)
+            ptype, uncomp, comp, dph, dict_hdr = hdr
+            if not isinstance(uncomp, int) or not isinstance(comp, int) or uncomp < 0 or comp < 0 or pos + comp > end:
+                return None
+            if ptype == 2:
+                if seen_dict or dict_hdr is None:
+                    return None
+                d_vals, d_enc = dict_hdr
+                if not isinstance(d_vals, int) or d_vals < 0 or d_enc not in (0, 2):
+                    return None
+                seen_dict = True
+            elif ptype == 0:
+                if dph is None:
+                    return None
+                n_vals, enc, def_enc, rep_enc = dph
+                if not isinstance(n_vals, int) or n_vals < 0 or enc not in (0, 2, 8) or def_enc != 3 or rep_enc != 3:
+                    return None
+                if enc in (2, 8) and not seen_dict:
+                    return None
+                total_rows += n_vals
+            else:
+                return None
+            pages.append((hdr, pos, pos + comp))
+            pos += comp
+    except (IndexError, ValueError):
+        return None
+    if pos != end or total_rows != expected_rows or len(pages) < _MIN_PARALLEL_PARQUET_PAGES:
+        return None
+    return pages
+
+
+def _verify_all_def_levels_present(mv: memoryview, start: int, end: int, n_vals: int) -> bool:
+    """Confirm every RLE/bit-packed definition level equals 1 (no nulls) in O(1) for the common single-run page."""
+    if n_vals == 0:
+        return True
+    if start >= end:
+        return False
+    hdr, pos = _read_thrift_varint(mv, start)
+    # Standard non-null page encodes a single RLE run (even header) of >= n_vals ones.
+    if (hdr & 1) == 0 and (hdr >> 1) >= n_vals and pos < end and mv[pos] == 1:
+        return True
+    defs = _decode_rle_bitpacked_hybrid(mv, start, end, 1, n_vals)
+    return defs is not None and bool(np.all(defs == 1))
+
+
+def _unpack_string_column_pages(
+    pages: list[tuple[tuple[object, ...], int, int]],
+    raw_pages: list[pa.Buffer],
+    *,
+    is_large: bool,
+    has_def_levels: bool,
+) -> pa.ChunkedArray | None:
+    """Assemble decompressed Parquet string pages into contiguous Arrow string array chunk(s); ``None`` on mismatch."""
+    dict_strs: list[pa.Buffer] | None = None
+    off_typecode = "q" if is_large else "i"
+    arrow_type = pa.large_string() if is_large else pa.string()
+    chunks: list[pa.Array] = []
+    offs = array.array(off_typecode, [0])
+    offs_append = offs.append
+    # pa.Buffer slices are non-GC-tracked (unlike memoryview slices), avoiding 100+ GC cycles on 100k-row columns.
+    parts: list[pa.Buffer] = []
+    parts_append = parts.append
+    cur = 0
+    chunk_rows = 0
+
+    def _flush() -> None:
+        nonlocal offs, offs_append, parts, parts_append, cur, chunk_rows
+        if chunk_rows == 0:
+            return
+        data = b"".join(parts)
+        chunks.append(pa.Array.from_buffers(arrow_type, chunk_rows, [None, pa.py_buffer(offs), pa.py_buffer(data)]))
+        offs = array.array(off_typecode, [0])
+        offs_append = offs.append
+        parts = []
+        parts_append = parts.append
+        cur = 0
+        chunk_rows = 0
+
+    for (hdr, _, _), raw in zip(pages, raw_pages, strict=True):
+        ptype, uncomp, _, dph, dict_hdr = hdr
+        if len(raw) != uncomp:
+            return None
+        raw_slice = raw.slice
+        if ptype == 2:
+            dn = dict_hdr[0]
+            dp = 0
+            dict_strs = [None] * dn  # type: ignore[list-item]
+            for i in range(dn):
+                if dp + 4 > uncomp:
+                    return None
+                length = _UNPACK_U32(raw, dp)[0]
+                dp += 4
+                if dp + length > uncomp:
+                    return None
+                dict_strs[i] = raw_slice(dp, length)
+                dp += length
+            if dp != uncomp:
+                return None
+            continue
+
+        n_vals, enc, _, _ = dph
+        if has_def_levels:
+            if uncomp < 4:
+                return None
+            def_len = _UNPACK_U32(raw, 0)[0]
+            pos = 4 + def_len
+            if pos > uncomp:
+                return None
+            rmv = memoryview(raw)
+            try:
+                if not _verify_all_def_levels_present(rmv, 4, pos, n_vals):
+                    return None
+            finally:
+                rmv.release()
+        else:
+            pos = 0
+
+        if n_vals == 0:
+            if pos != uncomp:
+                return None
+            continue
+
+        if enc == 0:
+            for _ in range(n_vals):
+                if pos + 4 > uncomp:
+                    return None
+                length = _UNPACK_U32(raw, pos)[0]
+                pos += 4
+                if pos + length > uncomp:
+                    return None
+                if not is_large and cur + length > _PARQUET_INT32_MAX:
+                    _flush()
+                parts_append(raw_slice(pos, length))
+                pos += length
+                cur += length
+                offs_append(cur)
+                chunk_rows += 1
+            if pos != uncomp:
+                return None
+        else:
+            if dict_strs is None or pos >= uncomp:
+                return None
+            rmv = memoryview(raw)
+            try:
+                bit_width = rmv[pos]
+                pos += 1
+                indices = _decode_rle_bitpacked_hybrid(rmv, pos, uncomp, bit_width, n_vals)
+            finally:
+                rmv.release()
+            if indices is None:
+                return None
+            dict_len = len(dict_strs)
+            for idx in indices.tolist():
+                if idx < 0 or idx >= dict_len:
+                    return None
+                val = dict_strs[idx]
+                length = len(val)
+                if not is_large and cur + length > _PARQUET_INT32_MAX:
+                    _flush()
+                parts_append(val)
+                cur += length
+                offs_append(cur)
+                chunk_rows += 1
+
+    _flush()
+    return pa.chunked_array(chunks, type=arrow_type) if chunks else pa.chunked_array([], type=arrow_type)
+
+
+def _try_read_parquet_parallel_pages(path: str, file_mm: mmap.mmap) -> tuple[pa.Table, str] | None:
+    """Decode single-row-group large non-null string columns across CPU cores via PyArrow's GIL-free codecs."""
+    cpus = max(1, available_cpu_count())
+    if cpus <= 1:
+        return None
+    try:
+        pf = pq.ParquetFile(path)
+        meta = pf.metadata
+        if meta.num_row_groups != 1 or meta.num_rows <= 0:
+            return None
+        rg = meta.row_group(0)
+        arrow_schema = pf.schema_arrow
+        pq_schema = pf.schema
+        if len(arrow_schema) != rg.num_columns or len(pq_schema) != rg.num_columns:
+            return None
+    except (OSError, ValueError, pa.ArrowException):
+        return None
+
+    mv = memoryview(file_mm)
+    decomp_buckets: list[list[tuple[int, int, pa.Buffer]]] = []
+    raw_by_spec: list[list[pa.Buffer | None]] = []
+    try:
+        parallel_specs: list[tuple[int, str, str | None, bool, bool, list[tuple[tuple[object, ...], int, int]]]] = []
+        other_col_names: list[str] = []
+        for idx in range(rg.num_columns):
+            field = arrow_schema.field(idx)
+            col_meta = rg.column(idx)
+            pq_col = pq_schema.column(idx)
+            is_str = pa.types.is_string(field.type)
+            is_large_str = pa.types.is_large_string(field.type)
+            codec_key = col_meta.compression
+            if (
+                (is_str or is_large_str)
+                and col_meta.total_compressed_size >= _MIN_PARALLEL_PARQUET_COL_BYTES
+                and codec_key in _PARQUET_CODEC_MAP
+                and pq_col.max_repetition_level == 0
+                and pq_col.max_definition_level in (0, 1)
+                and (
+                    pq_col.max_definition_level == 0
+                    or (
+                        col_meta.statistics is not None
+                        and col_meta.statistics.has_null_count
+                        and col_meta.statistics.null_count == 0
+                    )
+                )
+            ):
+                codec_name = _PARQUET_CODEC_MAP[codec_key]
+                if codec_name is None or pa.Codec.is_available(codec_name):
+                    start = (
+                        col_meta.dictionary_page_offset if col_meta.has_dictionary_page else col_meta.data_page_offset
+                    )
+                    end = start + col_meta.total_compressed_size
+                    pages = _scan_parquet_column_pages(mv, start, end, meta.num_rows)
+                    if pages is not None:
+                        parallel_specs.append(
+                            (idx, field.name, codec_name, is_large_str, pq_col.max_definition_level == 1, pages)
+                        )
+                        continue
+            other_col_names.append(field.name)
+
+        if not parallel_specs:
+            return None
+
+        # Flatten all page decompression tasks across eligible columns into one GIL-free C++ pool.
+        flat_tasks: list[tuple[int, int, str | None, int, int, int]] = []
+        for spec_idx, (_, _, codec_name, _, _, pages) in enumerate(parallel_specs):
+            for page_idx, (hdr, s, e) in enumerate(pages):
+                flat_tasks.append((spec_idx, page_idx, codec_name, s, e, int(hdr[1])))
+
+        n_workers = min(cpus, len(flat_tasks))
+        buckets = [flat_tasks[i::n_workers] for i in range(n_workers)]
+
+        def _decompress_bucket(
+            items: list[tuple[int, int, str | None, int, int, int]],
+        ) -> list[tuple[int, int, pa.Buffer]]:
+            codecs: dict[str, pa.Codec] = {}
+            out: list[tuple[int, int, pa.Buffer]] = []
+            for spec_idx, page_idx, cname, s, e, uncomp in items:
+                slice_mv = mv[s:e]
+                try:
+                    if cname is None:
+                        out.append((spec_idx, page_idx, pa.py_buffer(slice_mv.tobytes())))
+                    else:
+                        codec = codecs.get(cname)
+                        if codec is None:
+                            codec = pa.Codec(cname)
+                            codecs[cname] = codec
+                        out.append((spec_idx, page_idx, codec.decompress(pa.py_buffer(slice_mv), uncomp)))
+                finally:
+                    slice_mv.release()
+            return out
+
+        with ThreadPoolExecutor(max_workers=cpus) as pool:
+            fp_future = pool.submit(_parquet_content_fingerprint_from_mm, file_mm)
+            other_future = (
+                pool.submit(pq.read_table, path, columns=other_col_names, use_threads=True, memory_map=True)
+                if other_col_names
+                else None
+            )
+            decomp_futures = [pool.submit(_decompress_bucket, bucket) for bucket in buckets]
+            decomp_buckets = [fut.result() for fut in decomp_futures]
+            other_table = other_future.result() if other_future is not None else None
+            fingerprint = fp_future.result()
+
+        raw_by_spec = [[None] * len(spec[5]) for spec in parallel_specs]
+        for bucket_out in decomp_buckets:
+            for spec_idx, page_idx, buf in bucket_out:
+                raw_by_spec[spec_idx][page_idx] = buf
+
+        decoded_cols: dict[str, pa.ChunkedArray] = {}
+        for spec_idx, (_, col_name, _, is_large, has_def, pages) in enumerate(parallel_specs):
+            chunked = _unpack_string_column_pages(
+                pages,
+                raw_by_spec[spec_idx],  # type: ignore[arg-type]
+                is_large=is_large,
+                has_def_levels=has_def,
+            )
+            if chunked is None:
+                return None
+            decoded_cols[col_name] = chunked
+
+        columns: list[pa.ChunkedArray] = []
+        for field in arrow_schema:
+            if field.name in decoded_cols:
+                columns.append(decoded_cols[field.name])
+            else:
+                columns.append(other_table.column(field.name))
+        return pa.Table.from_arrays(columns, schema=arrow_schema), fingerprint
+    except (OSError, ValueError, pa.ArrowException):
+        return None
+    finally:
+        decomp_buckets.clear()
+        raw_by_spec.clear()
+        mv.release()
 
 
 def _supports_direct_parquet_load(path: str) -> tuple[bool, int]:
@@ -177,8 +719,20 @@ def _supports_direct_parquet_load(path: str) -> tuple[bool, int]:
 
 
 def _load_local_parquet(path: str) -> DatasetDict:
-    """Read a local Parquet file via PyArrow overlapped with its content fingerprint, skipping HF's Arrow rewrite."""
+    """Read a local Parquet file via parallel page decode or PyArrow overlapped with its content fingerprint."""
     _clamp_pyarrow_threads()
+    file_size = os.path.getsize(path)
+    if file_size >= _MIN_PARALLEL_PARQUET_COL_BYTES:
+        try:
+            with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                parallel_result = _try_read_parquet_parallel_pages(path, mm)
+                if parallel_result is not None:
+                    table, fingerprint = parallel_result
+                    return DatasetDict(
+                        {"train": Dataset(InMemoryTable(table), split=NamedSplit("train"), fingerprint=fingerprint)}
+                    )
+        except (OSError, ValueError):
+            pass
     with ThreadPoolExecutor(max_workers=1) as pool:
         fp_future = pool.submit(_parquet_content_fingerprint, path)
         table = pq.read_table(path, use_threads=True, memory_map=True)
