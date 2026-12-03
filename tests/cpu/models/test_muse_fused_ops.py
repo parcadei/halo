@@ -1332,75 +1332,255 @@ def test_centered_rms_norm_residual_add_and_packed_lora_zero_memset_hot_path(mon
     assert zeros_calls == []
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton Philox dropout LoRA kernels")
+def test_fused_lora_grad_beta0_alpha_scaling_nan_safe(monkeypatch):
+    """``_mm_lora_grad`` and ``_bmm_lora_grad`` fold ``alpha=scaling`` into BLAS ``beta=0`` epilogues and never leak
+    NaN/Inf from uninitialized output buffers across fp32, bf16, and mixed bf16->fp32 dtypes."""
+    torch.manual_seed(36)
+    real_empty = torch.empty
+
+    def _nan_empty(*size, **kwargs):
+        out = real_empty(*size, **kwargs)
+        if out.is_floating_point():
+            out.fill_(float("nan"))
+        return out
+
+    monkeypatch.setattr(torch, "empty", _nan_empty)
+
+    for compute_dt, target_dt, atol, rtol in (
+        (torch.float32, torch.float32, 1e-5, 1e-5),
+        (torch.bfloat16, torch.bfloat16, 2e-2, 2e-2),
+        (torch.bfloat16, torch.float32, 2e-2, 2e-2),
+    ):
+        lhs = torch.randn(8, 12, dtype=compute_dt)
+        rhs = torch.randn(12, 16, dtype=compute_dt)
+        got = fused_lora._mm_lora_grad(lhs, rhs, 2.5, target_dt, compute_dt)
+        ref = (lhs.float() @ rhs.float() * 2.5).to(target_dt)
+        assert got.dtype == target_dt and torch.isfinite(got).all()
+        torch.testing.assert_close(got, ref, atol=atol, rtol=rtol)
+
+        b_lhs = torch.randn(3, 8, 12, dtype=compute_dt)
+        b_rhs = torch.randn(3, 12, 16, dtype=compute_dt)
+        b_got = fused_lora._bmm_lora_grad(b_lhs, b_rhs, 2.5, target_dt, compute_dt)
+        b_ref = (torch.bmm(b_lhs.float(), b_rhs.float()) * 2.5).to(target_dt)
+        assert b_got.dtype == target_dt and torch.isfinite(b_got).all()
+        torch.testing.assert_close(b_got, b_ref, atol=atol, rtol=rtol)
+
+
+def test_fused_lora_no_grad_fast_path_and_mixed_dropout_4branch_parity(monkeypatch):
+    """No-grad calls bypass ``autograd.Function`` while preserving exact RNG/numerical parity, mixed dropout+nodrop
+    packed groups match finite-diff gradients, and 4-branch all-LoRA packed groups (Spark QKV+Gate) match reference."""
+    monkeypatch.setattr(fused_lora, "_LORA_LINEAR_TYPES", (_MockLoraLinear,))
+    torch.manual_seed(37)
+
+    # No-grad fast path matches eval output exactly and never invokes _FusedLoraLinear.apply.
+    mod = _MockLoraLinear(
+        16, 24, rank=4, scaling=2.0, dropout_p=0.1, base_dtype=torch.bfloat16, lora_dtype=torch.float32
+    )
+    mod.eval()
+    x = torch.randn(2, 5, 16, dtype=torch.bfloat16)
+    ref_eval = mod(x)
+    with torch.no_grad():
+        got_nograd = fused_lora_linear(mod, x)
+    assert got_nograd.grad_fn is None
+    torch.testing.assert_close(got_nograd, ref_eval, atol=2e-2, rtol=2e-2)
+
+    # Forward->backward cast reuse: fp32 LoRA weights are cast to bf16 once in forward and saved directly in bf16
+    # so backward never repeats fp32->bf16 weight casts.
+    mod.train()
+    saved_dtypes: list[tuple[tuple[int, ...], torch.dtype]] = []
+    x_cast = torch.randn(2, 5, 16, dtype=torch.bfloat16, requires_grad=True)
+    with torch.autograd.graph.saved_tensors_hooks(
+        lambda t: (saved_dtypes.append((tuple(t.shape), t.dtype)), t)[1], lambda t: t
+    ):
+        y_cast = fused_lora_linear(mod, x_cast)
+    assert ((4, 16), torch.bfloat16) in saved_dtypes
+    assert ((24, 4), torch.bfloat16) in saved_dtypes
+    assert ((4, 16), torch.float32) not in saved_dtypes
+    assert ((24, 4), torch.float32) not in saved_dtypes
+    y_cast.sum().backward()
+    assert mod.lora_A["default"].weight.grad is not None and mod.lora_A["default"].weight.grad.dtype == torch.float32
+    assert mod.lora_B["default"].weight.grad is not None and mod.lora_B["default"].weight.grad.dtype == torch.float32
+
+    # 4-branch all-LoRA packed group with dropout=0.15 + scaling=2.0 (Spark QKV+Gate layout) under both checkpoint modes.
+    owner_ref = nn.Module()
+    owner_ref.q = _MockLoraLinear(
+        16, 16, rank=4, scaling=2.0, dropout_p=0.15, base_dtype=torch.float32, lora_dtype=torch.float32
+    )
+    owner_ref.k = _MockLoraLinear(
+        16, 8, rank=4, scaling=2.0, dropout_p=0.15, base_dtype=torch.float32, lora_dtype=torch.float32
+    )
+    owner_ref.v = _MockLoraLinear(
+        16, 8, rank=4, scaling=2.0, dropout_p=0.15, base_dtype=torch.float32, lora_dtype=torch.float32
+    )
+    owner_ref.g = _MockLoraLinear(
+        16, 16, rank=4, scaling=2.0, dropout_p=0.15, base_dtype=torch.float32, lora_dtype=torch.float32
+    )
+    x_ref = torch.randn(2, 4, 16, dtype=torch.float32, requires_grad=True)
+    dy = torch.randn(2, 4, 48, dtype=torch.float32)
+
+    torch.manual_seed(808)
+    y_ref = fused_packed_lora_linear(
+        owner_ref, "_p4", (owner_ref.q, owner_ref.k, owner_ref.v, owner_ref.g), x_ref, return_packed=True
+    )
+    (y_ref * dy).sum().backward()
+
+    for use_reentrant in (False, True):
+        owner_ck = copy.deepcopy(owner_ref)
+        for p in owner_ck.parameters():
+            p.grad = None
+        x_ck = x_ref.detach().clone().requires_grad_(True)
+        torch.manual_seed(808)
+        y_ck = torch.utils.checkpoint.checkpoint(
+            lambda inp: fused_packed_lora_linear(
+                owner_ck, "_p4", (owner_ck.q, owner_ck.k, owner_ck.v, owner_ck.g), inp, return_packed=True
+            ),
+            x_ck,
+            use_reentrant=use_reentrant,
+        )
+        (y_ck * dy).sum().backward()
+        torch.testing.assert_close(y_ck, y_ref, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(x_ck.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
+        for name in ("q", "k", "v", "g"):
+            torch.testing.assert_close(
+                getattr(owner_ck, name).lora_A["default"].weight.grad,
+                getattr(owner_ref, name).lora_A["default"].weight.grad,
+                atol=1e-5,
+                rtol=1e-5,
+            )
+
+    # Mixed dropout_p=0.0 + dropout_p=0.2 in one packed group: finite-diff check.
+    m_nodrop = _MockLoraLinear(
+        6, 5, rank=3, scaling=1.5, dropout_p=0.0, base_dtype=torch.float32, lora_dtype=torch.float32
+    )
+    m_drop = _MockLoraLinear(
+        6, 4, rank=3, scaling=0.75, dropout_p=0.2, base_dtype=torch.float32, lora_dtype=torch.float32
+    )
+    owner_mix = nn.Module()
+    owner_mix.m0, owner_mix.m1 = m_nodrop, m_drop
+    x0 = torch.randn(3, 6, dtype=torch.float32)
+    x0[:, 0] = 0.0
+    dy_mix = torch.randn(3, 9, dtype=torch.float32)
+    # Pre-pack once outside gradcheck.
+    _ = try_fused_packed_lora_linear(owner_mix, "_mix", (owner_mix.m0, owner_mix.m1), x0, return_packed=True)
+
+    def _mix_loss(xt):
+        torch.manual_seed(909)
+        out = try_fused_packed_lora_linear(owner_mix, "_mix", (owner_mix.m0, owner_mix.m1), xt, return_packed=True)
+        assert out is not None
+        return (out * dy_mix).sum()
+
+    xm = x0.clone().requires_grad_(True)
+    _mix_loss(xm).backward()
+    num_gx = torch.zeros_like(xm)
+    eps = 1e-3
+    with torch.no_grad():
+        for idx in range(x0.numel()):
+            fp, fm = x0.clone().view(-1), x0.clone().view(-1)
+            fp[idx] += eps
+            fm[idx] -= eps
+            num_gx.view(-1)[idx] = (_mix_loss(fp.view_as(x0)) - _mix_loss(fm.view_as(x0))) / (2 * eps)
+    torch.testing.assert_close(xm.grad, num_gx, atol=2e-3, rtol=2e-3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for 1-bit dropout & masked_scale_add kernels")
 @pytest.mark.parametrize(
     ("n_rows", "in_features", "rank", "n_branches", "dtype"),
     [
         (71, 137, 24, 1, torch.float32),
         (128, 1088, 64, 2, torch.float32),
-        (1088, 128, 64, 3, torch.float32),
-        (128, 1088, 64, 2, torch.bfloat16),
         (256, 512, 32, 3, torch.bfloat16),
+        (192, 256, 32, 4, torch.bfloat16),
+        (128, 1088, 64, 2, torch.bfloat16),
     ],
-    ids=["tail_1b_fp32", "splitk_2b_fp32", "splitm_3b_fp32", "splitk_2b_bf16", "qkv_3b_r32_bf16"],
+    ids=["tail_1b_fp32", "aligned_2b_fp32", "qkv_3b_r32_bf16", "spark_4b_r32_bf16", "mlp_2b_r64_bf16"],
 )
-def test_cuda_triton_philox_fused_dropout_lora_exact_fwd_bwd_and_gradcheck(
+def test_cuda_1bit_dropout_and_masked_scale_add_exact_parity_and_adjoint(
     monkeypatch, n_rows, in_features, rank, n_branches, dtype
 ):
-    """On CUDA, stateless Philox Triton LoRA kernels never call ``torch._fused_dropout`` or ``torch._masked_scale``,
-    produce exact fwd/bwd gradients matching the materialized Philox mask, and pass finite-diff gradient checks."""
+    """On CUDA, Wave 2D 1-bit pure-bandwidth dropout + cuBLAS batched GEMMs + 1-bit ``masked_scale_add`` never call
+    ``torch._fused_dropout`` / ``torch._masked_scale`` on ``p in [1e-3, 0.999]``, match bit-identical masks across
+    fwd/dW_A/dX (including genuine zeros), match no-mask Pass 1 outputs, and pass opt-in fused 1-bit dX parity."""
     monkeypatch.setattr(fused_lora, "_LORA_LINEAR_TYPES", (_MockLoraLinear,))
     device = torch.device("cuda")
     torch.manual_seed(40)
 
     def _forbid(*_a, **_k):
-        raise AssertionError("Stateless Philox Triton path must not invoke torch._fused_dropout / _masked_scale")
+        raise AssertionError("1-bit pure-bandwidth Triton path must not invoke torch._fused_dropout / _masked_scale")
 
     monkeypatch.setattr(torch, "_fused_dropout", _forbid)
     monkeypatch.setattr(torch, "_masked_scale", _forbid)
 
     x_2d = torch.randn(n_rows, in_features, device=device, dtype=dtype)
-    x_2d[:, 0] = 0.0  # genuine zeros must keep exact gradients when mask is True
+    x_2d[:, 0] = 0.0  # genuine zeros must keep exact gradients when bitmask bit is 1
     seeds = [101 + 17 * i for i in range(n_branches)]
     drop_ps = [0.25] * n_branches
-    do_drops = [True] * n_branches
     scalings = [1.5 + 0.25 * i for i in range(n_branches)]
+    eff_scales = [sc / (1.0 - p) for sc, p in zip(scalings, drop_ps, strict=True)]
     a_list = [torch.randn(rank, in_features, device=device, dtype=dtype) * 0.1 for _ in range(n_branches)]
     dh_list = [torch.randn(n_rows, rank, device=device, dtype=dtype) * 0.1 for _ in range(n_branches)]
 
-    # Probe exact per-element Philox keep mask via identity-like one-hot probes (only on small fp32 tail shape)
-    # and verify exact mathematical adjoint consistency <dX_lora, v> == <dH, fwd(v)> and <dW_A, dA> == <dH, fwd_dA>
-    # across ALL shapes (the exact inner-product adjoint test holds to machine precision iff fwd/dW_A/dX share the
-    # bit-identical Philox mask!).
-    h_list = fused_lora._triton_dropout_lora_a_fwd_group(x_2d, a_list, seeds, drop_ps, do_drops)
-    da_list = fused_lora._triton_dropout_lora_a_bwd_dwa_group(
-        x_2d, dh_list, seeds, drop_ps, do_drops, scalings, [dtype] * n_branches
-    )
+    # Pass-1 (need_mask=False) and Pass-2 (need_mask=True) with identical seeds produce bit-exact x_drop_batched.
+    x_drop_nomask, bm_none = fused_lora._triton_multi_branch_dropout_fwd(x_2d, drop_ps, need_mask=False, seeds=seeds)
+    assert bm_none is None
+    x_drop_b, bm_b = fused_lora._triton_multi_branch_dropout_fwd(x_2d, drop_ps, need_mask=True, seeds=seeds)
+    assert bm_b is not None
+    assert torch.equal(x_drop_nomask, x_drop_b)
+
+    # Forward LoRA-A + backward dW_A + backward dX_lora via cuBLAS + 1-bit masked_scale_add.
+    a_b = torch.stack(a_list, dim=0)
+    dh_b = torch.stack(dh_list, dim=0)
+    h_b = torch.bmm(x_drop_b, a_b.transpose(1, 2))
+    da_list = [
+        fused_lora._mm_lora_grad(dh_list[b].t(), x_drop_b[b], scalings[b], dtype, dtype) for b in range(n_branches)
+    ]
+    dx_lora_b = torch.bmm(dh_b, a_b)
     dx_base = torch.randn_like(x_2d)
     dx_tot = dx_base.clone()
-    fused_lora._triton_dropout_lora_dx_add_group(dx_tot, dh_list, a_list, seeds, drop_ps, do_drops, scalings)
+    fused_lora._triton_multi_branch_masked_scale_add_1bit(dx_tot, dx_lora_b, bm_b, eff_scales)
     dx_lora = dx_tot.float() - dx_base.float()
 
-    # Adjoint identity #1: <dX_lora, x_2d> == sum_b scaling_b * <dH_b, h_b> (exact iff fwd & dX use identical mask!).
+    # Adjoint identity #1: <dX_lora, x_2d> == sum_b scaling_b * <dH_b, h_b>.
     lhs_x = (dx_lora * x_2d.float()).sum()
-    rhs_x = sum(sc * (dh.float() * h.float()).sum() for sc, dh, h in zip(scalings, dh_list, h_list, strict=True))
+    rhs_x = sum(sc * (dh_list[b].float() * h_b[b].float()).sum() for b, sc in enumerate(scalings))
     atol, rtol = (1e-3, 1e-4) if dtype == torch.float32 else (5e-1, 3e-2)
     torch.testing.assert_close(lhs_x, rhs_x, atol=atol, rtol=rtol)
 
-    # Adjoint identity #2: for each branch b, <dW_A_b, A_b> == scaling_b * <dH_b, h_b> (exact iff fwd & dW_A share mask!).
+    # Adjoint identity #2: <dW_A_b, A_b> == scaling_b * <dH_b, h_b>.
     for b in range(n_branches):
         lhs_a = (da_list[b].float() * a_list[b].float()).sum()
-        rhs_a = scalings[b] * (dh_list[b].float() * h_list[b].float()).sum()
+        rhs_a = scalings[b] * (dh_list[b].float() * h_b[b].float()).sum()
         torch.testing.assert_close(lhs_a, rhs_a, atol=atol, rtol=rtol)
 
-    # Adjoint identity #3 with a fresh random direction v (proves genuine-zero x[:, 0] == 0 also matches mask!).
+    # Adjoint identity #3 with a fresh random direction v (verifies genuine zeros at x[:, 0] == 0 share bitmask!).
     v = torch.randn_like(x_2d)
-    hv_list = fused_lora._triton_dropout_lora_a_fwd_group(v, a_list, seeds, drop_ps, do_drops)
+    v_drop_b, _ = fused_lora._triton_multi_branch_dropout_fwd(v, drop_ps, need_mask=False, seeds=seeds)
+    hv_b = torch.bmm(v_drop_b, a_b.transpose(1, 2))
     lhs_v = (dx_lora * v.float()).sum()
-    rhs_v = sum(sc * (dh.float() * hv.float()).sum() for sc, dh, hv in zip(scalings, dh_list, hv_list, strict=True))
+    rhs_v = sum(sc * (dh_list[b].float() * hv_b[b].float()).sum() for b, sc in enumerate(scalings))
     torch.testing.assert_close(lhs_v, rhs_v, atol=atol, rtol=rtol)
 
-    # End-to-end autograd + warm_fused_lora_kernels smoke on CUDA.
+    # Verify u8 masked_scale_add kernel against unpacked 1-bit mask reference.
+    numel = n_rows * in_features
+    shifts = torch.arange(8, device=device, dtype=torch.uint8)
+    u8_mask = ((bm_b.unsqueeze(-1) >> shifts) & 1).reshape(n_branches, -1)[:, :numel].contiguous()
+    dx_u8 = dx_base.clone()
+    fused_lora._triton_multi_branch_masked_scale_add_u8(dx_u8, dx_lora_b, u8_mask, eff_scales)
+    torch.testing.assert_close(
+        dx_u8, dx_tot, atol=1e-5 if dtype == torch.float32 else 1e-2, rtol=1e-5 if dtype == torch.float32 else 1e-2
+    )
+
+    # Verify opt-in zero-Philox fused 1-bit dX kernel on K % 8 == 0 shapes.
+    if in_features % 8 == 0:
+        dx_fused = dx_base.clone()
+        fused_lora._triton_fused_1bit_lora_dx_add_group(dx_fused, dh_list, a_list, bm_b, eff_scales)
+        torch.testing.assert_close(
+            dx_fused,
+            dx_tot,
+            atol=2e-3 if dtype == torch.float32 else 3e-2,
+            rtol=2e-3 if dtype == torch.float32 else 3e-2,
+        )
+
+    # End-to-end autograd + warm_fused_lora_kernels + both checkpoint modes smoke on CUDA.
     warm_fused_lora_kernels(device, dtype, ranks=(rank,), branch_counts=(n_branches,))
     owner = nn.Module()
     mods = tuple(

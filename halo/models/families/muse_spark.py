@@ -733,7 +733,7 @@ def warm_muse_spark_kernels(model: nn.Module) -> None:
             warm_rope_and_sigmoid_mul_kernels(device, act_dtype, num_q_heads, num_kv_heads, head_dim)
             lora_warm_targets.add((device, act_dtype))
     for device, act_dtype in sorted(lora_warm_targets, key=str):
-        warm_fused_lora_kernels(device, act_dtype, ranks=(32, 64), branch_counts=(1, 2, 3))
+        warm_fused_lora_kernels(device, act_dtype, ranks=(32, 64), branch_counts=(1, 2, 3, 4))
     if head_layout is not None:
         device, dtype, vocab_size, logit_scale, softcap = head_layout
         for act_dtype in sorted({dtype, torch.bfloat16} & set(FUSED_CE_DTYPES), key=str):
