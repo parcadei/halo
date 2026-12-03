@@ -15,14 +15,17 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
+from halo.kernels.compacted_ce import FUSED_CE_DTYPES, compacted_linear_cross_entropy
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
 
-# Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
+# Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse, and so test monkeypatches of
+# ``LigerForCausalLMLoss`` still take precedence over the big-chunk compacted CUDA fast path.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+_ORIG_LIGER_FOR_CAUSAL_LM_LOSS = LigerForCausalLMLoss
 
 
 @functools.lru_cache(maxsize=1)
@@ -127,8 +130,103 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
+def _is_dtensor(tensor: torch.Tensor | None) -> bool:
+    return tensor is not None and (hasattr(tensor, "_local_tensor") or type(tensor).__name__ == "DTensor")
+
+
+def _prepare_compacted_targets(
+    labels: torch.Tensor | None,
+    shift_labels: torch.Tensor | None,
+    ignore_index: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build flat shifted labels and valid-row compaction indices and targets."""
+    if shift_labels is None:
+        assert labels is not None
+        shifted = F.pad(labels, (0, 1), value=ignore_index)[..., 1:].contiguous()
+    else:
+        shifted = shift_labels.contiguous()
+    shift_labels_1d = shifted.reshape(-1)
+    valid_idx = torch.nonzero(shift_labels_1d != ignore_index, as_tuple=False).squeeze(-1)
+    valid_targets = shift_labels_1d.index_select(0, valid_idx)
+    return shift_labels_1d, valid_idx, valid_targets
+
+
+def _can_use_compacted_ce(model: nn.Module, kwargs: dict) -> bool:
+    """Whether ``_fused_causal_lm_loss`` qualifies for big-chunk compacted linear cross-entropy on CUDA."""
+    if LigerForCausalLMLoss is not _ORIG_LIGER_FOR_CAUSAL_LM_LOSS:
+        return False
+    lm_head = getattr(model, "lm_head", None)
+    if not isinstance(lm_head, nn.Linear) or type(lm_head).forward is not nn.Linear.forward:
+        return False
+    if getattr(lm_head, "bias", None) is not None:
+        return False
+    if getattr(lm_head, "_forward_hooks", None) or getattr(lm_head, "_forward_pre_hooks", None):
+        return False
+    weight = getattr(lm_head, "weight", None)
+    if type(weight) not in (torch.Tensor, nn.Parameter) or not weight.is_cuda or _is_dtensor(weight):
+        return False
+    if weight.dtype not in FUSED_CE_DTYPES:
+        return False
+    if kwargs.get("use_token_scaling", False) or kwargs.get("return_z_loss", False):
+        return False
+    if kwargs.get("return_cross_entropy_activation", False) or kwargs.get("return_predicted_tokens", False):
+        return False
+    if float(kwargs.get("lse_square_scale", 0.0) or 0.0) != 0.0:
+        return False
+    if kwargs.get("ce_weight") is not None or kwargs.get("weight") is not None or kwargs.get("softcap") is not None:
+        return False
+    label_smoothing = float(kwargs.get("label_smoothing", 0.0) or 0.0)
+    return 0.0 <= label_smoothing < 1.0
+
+
+def _compacted_causal_lm_loss(
+    hidden_states: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    labels: torch.Tensor | None,
+    shift_labels: torch.Tensor | None,
+    *,
+    ignore_index: int = LABEL_IGNORE_INDEX,
+    num_items_in_batch: int | float | torch.Tensor | None = None,
+    label_smoothing: float = 0.0,
+    return_token_accuracy: bool = False,
+    compacted: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+    """Run big-chunk compacted linear cross-entropy over non-ignored shifted targets, returning ``None`` on length
+    mismatch so the caller can fall back cleanly."""
+    if compacted is None:
+        shift_labels_1d, valid_idx, valid_targets = _prepare_compacted_targets(labels, shift_labels, ignore_index)
+    else:
+        shift_labels_1d, valid_idx, valid_targets = compacted
+    hidden_flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+    if hidden_flat.shape[0] != shift_labels_1d.shape[0]:
+        return None
+    idx = valid_idx if valid_idx.device == hidden_flat.device else valid_idx.to(hidden_flat.device)
+    targets = (
+        valid_targets
+        if valid_targets.device == hidden_flat.device and valid_targets.dtype == torch.long
+        else valid_targets.to(device=hidden_flat.device, dtype=torch.long)
+    )
+    valid_hidden = hidden_flat if idx.numel() == hidden_flat.shape[0] else hidden_flat.index_select(0, idx)
+    return compacted_linear_cross_entropy(
+        valid_hidden,
+        lm_head_weight,
+        targets,
+        ignore_index=ignore_index,
+        num_items_in_batch=num_items_in_batch,
+        label_smoothing=label_smoothing,
+        return_token_accuracy=return_token_accuracy,
+    )
+
+
 def _fused_causal_lm_loss(
-    model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
+    model: nn.Module,
+    transform,
+    hidden_states: torch.Tensor,
+    labels,
+    shift_labels,
+    kwargs: dict,
+    *,
+    compacted: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them."""
     if getattr(model.lm_head, "bias", None) is not None:
@@ -140,10 +238,29 @@ def _fused_causal_lm_loss(
         )
     # LigerForCausalLMLoss applies the shift, the `num_items_in_batch` normalisation matching ForCausalLMLoss (a mean
     # would normalise per-rank, scaling the loss by world_size), and the token accuracy TRL reads under
-    # use_liger_kernel.
+    # use_liger_kernel. On CUDA, big-chunk compacted linear cross-entropy reproduces the same objective in <= 512 MiB
+    # chunks after compacting out ignored tokens and skips d_weight when lm_head.weight is frozen.
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
+    if (
+        _can_use_compacted_ce(model, kwargs)
+        and fused_hidden_states.is_cuda
+        and fused_hidden_states.dtype in FUSED_CE_DTYPES
+    ):
+        compacted_result = _compacted_causal_lm_loss(
+            fused_hidden_states,
+            model.lm_head.weight,
+            labels,
+            shift_labels,
+            ignore_index=int(kwargs.get("ignore_index", LABEL_IGNORE_INDEX)),
+            num_items_in_batch=kwargs.get("num_items_in_batch"),
+            label_smoothing=float(kwargs.get("label_smoothing", 0.0) or 0.0),
+            return_token_accuracy=bool(kwargs.get("return_token_accuracy", False)),
+            compacted=compacted,
+        )
+        if compacted_result is not None:
+            return compacted_result
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,
@@ -189,6 +306,21 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
 
+        # Compute valid-row compaction indices before the backbone runs so torch.nonzero does not drain a full forward
+        # pipeline on CUDA.
+        compacted = None
+        if (
+            skip_logits
+            and isinstance(logits_to_keep, int)
+            and logits_to_keep == 0
+            and _can_use_compacted_ce(self, kwargs)
+        ):
+            target_src = shift_labels if shift_labels is not None else labels
+            if target_src is not None and target_src.is_cuda:
+                compacted = _prepare_compacted_targets(
+                    labels, shift_labels, int(kwargs.get("ignore_index", LABEL_IGNORE_INDEX))
+                )
+
         cache_name = resolve_cache_name(self.model.forward)
         outputs = self.model(
             input_ids=input_ids,
@@ -205,7 +337,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         logits = loss = token_accuracy = None
         if skip_logits:
             loss, token_accuracy = _fused_causal_lm_loss(
-                self, transform, kept_hidden_states, labels, shift_labels, kwargs
+                self, transform, kept_hidden_states, labels, shift_labels, kwargs, compacted=compacted
             )
         else:
             logits = transform.project(self.lm_head, kept_hidden_states)

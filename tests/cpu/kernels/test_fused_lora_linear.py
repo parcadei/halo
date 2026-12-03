@@ -134,5 +134,74 @@ def test_fused_lora_linear_supported_enforces_strict_guards():
         fused_lora_linear(x, base_w.clone().requires_grad_(True), None, w_a, w_b, 2.0)
 
 
+@pytest.mark.parametrize("adapter_dtype", [torch.bfloat16, torch.float32], ids=["bf16_adapter", "fp32_adapter"])
+def test_fused_lora_linear_dropout_training_matches_reference_fwd_and_bwd(adapter_dtype):
+    """Training dropout matches ``torch.native_dropout`` forward and folds ``dx_base + dx_lora`` accurately."""
+    gen = torch.Generator().manual_seed(_SEED + 71)
+    x0 = torch.randn(2, 9, 32, generator=gen, dtype=torch.bfloat16)
+    base_w = torch.randn(48, 32, generator=gen, dtype=torch.bfloat16)
+    base_b = torch.randn(48, generator=gen, dtype=torch.bfloat16)
+    wa0 = (torch.randn(8, 32, generator=gen) * 0.1).to(adapter_dtype)
+    wb0 = (torch.randn(48, 8, generator=gen) * 0.1).to(adapter_dtype)
+    grad_out = torch.randn(2, 9, 48, generator=gen, dtype=torch.bfloat16)
+    scaling, dropout_p = 2.0, 0.25
+
+    x_f = x0.clone().requires_grad_(True)
+    wa_f = wa0.clone().requires_grad_(True)
+    wb_f = wb0.clone().requires_grad_(True)
+    torch.manual_seed(_SEED + 99)
+    y_f = fused_lora_linear(x_f, base_w, base_b, wa_f, wb_f, scaling, dropout_p=dropout_p, training=True)
+    y_f.backward(grad_out)
+
+    x_r = x0.clone().requires_grad_(True)
+    wa_r = wa0.clone().requires_grad_(True)
+    wb_r = wb0.clone().requires_grad_(True)
+    torch.manual_seed(_SEED + 99)
+    x_drop, _ = torch.native_dropout(x_r.reshape(-1, 32), dropout_p, True)
+    y_r = (
+        F.linear(x_r.reshape(-1, 32), base_w, base_b)
+        + F.linear(F.linear(x_drop, wa_r.to(torch.bfloat16)), wb_r.to(torch.bfloat16)) * scaling
+    ).view_as(y_f)
+    y_r.backward(grad_out)
+
+    torch.testing.assert_close(y_f, y_r, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(x_f.grad, x_r.grad, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(wa_f.grad, wa_r.grad, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(wb_f.grad, wb_r.grad, rtol=2e-2, atol=2e-2)
+
+
+def test_fused_lora_linear_reuses_cast_adapter_weights_and_handles_non_contiguous():
+    """Backward reuses the bf16 cast adapter weights saved from forward and handles non-contiguous tensors."""
+    gen = torch.Generator().manual_seed(_SEED + 109)
+    x_raw = torch.randn(3, 32, 6, generator=gen, dtype=torch.bfloat16).transpose(1, 2)
+    assert not x_raw.is_contiguous()
+    base_w = torch.randn(48, 32, generator=gen, dtype=torch.bfloat16)
+    wa = (torch.randn(8, 32, generator=gen) * 0.1).to(torch.float32).requires_grad_(True)
+    wb = (torch.randn(48, 8, generator=gen) * 0.1).to(torch.float32).requires_grad_(True)
+    x_f = x_raw.clone().requires_grad_(True)
+
+    y_f = fused_lora_linear(x_f, base_w, None, wa, wb, 2.0, dropout_p=0.0, training=True, _validated=True)
+    # Autograd node saves cast bf16 w_a_c and w_b_c rather than raw fp32 adapter weights.
+    saved = y_f.grad_fn.saved_tensors
+    saved_wa, saved_wb = saved[4], saved[5]
+    assert saved_wa.dtype == torch.bfloat16 and saved_wb.dtype == torch.bfloat16
+
+    grad_out = torch.randn(3, 48, 6, generator=gen, dtype=torch.bfloat16).transpose(1, 2)
+    assert not grad_out.is_contiguous()
+    y_f.backward(grad_out)
+
+    x_r = x_raw.clone().requires_grad_(True)
+    wa_r = wa.detach().clone().requires_grad_(True)
+    wb_r = wb.detach().clone().requires_grad_(True)
+    y_r = _reference_bf16_lora(x_r, base_w, None, wa_r, wb_r, 2.0)
+    y_r.backward(grad_out)
+
+    torch.testing.assert_close(y_f, y_r, rtol=2e-2, atol=2e-2)
+    assert wa.grad.dtype == torch.float32 and wb.grad.dtype == torch.float32
+    torch.testing.assert_close(x_f.grad, x_r.grad, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(wa.grad, wa_r.grad, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(wb.grad, wb_r.grad, rtol=2e-2, atol=2e-2)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

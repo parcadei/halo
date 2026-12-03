@@ -17,6 +17,7 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 from transformers.activations import ReLUSquaredActivation
 
+from halo.kernels.compacted_ce import FUSED_CE_DTYPES, warm_compacted_ce_kernels
 from halo.kernels.fused_lora_linear import fused_lora_linear, fused_lora_linear_supported
 from halo.kernels.fused_relu2 import FusedReLUSquaredActivation, warm_fused_relu2_kernels
 from halo.kernels.mamba2_ssd import (
@@ -33,6 +34,7 @@ from halo.kernels.nemotron_gated_norm import (
 )
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.introspection.config_access import config_model_types
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
@@ -259,16 +261,27 @@ def _resolve_fused_lora_layer(
 ) -> tuple[nn.Linear, nn.Linear, nn.Linear, float, float, bool] | None:
     """Return ``(base, lora_a, lora_b, scaling, dropout_p, dropout_training)`` when ``layer`` satisfies the zero-cast
     BF16 LoRA contract (frozen base, single unmerged vanilla adapter, plain tensors, no hooks), else ``None``."""
-    if args or kwargs or layer.disable_adapters or layer.merged or len(layer.active_adapters) != 1:
+    if x.dtype != torch.bfloat16 or args or kwargs or layer.disable_adapters or layer.merged:
         return None
-    adapter = layer.active_adapters[0]
-    if adapter not in layer.lora_A or adapter not in layer.lora_B:
+    if getattr(layer, "fan_in_fan_out", False):
         return None
-    if adapter in getattr(layer, "lora_variant", ()):
+    active = layer.active_adapters
+    if len(active) != 1:
+        return None
+    adapter = active[0]
+    lora_a_map = layer.lora_A
+    lora_b_map = layer.lora_B
+    if adapter not in lora_a_map or adapter not in lora_b_map:
+        return None
+    lora_variant = getattr(layer, "lora_variant", None)
+    if lora_variant and adapter in lora_variant:
+        return None
+    lora_mag = getattr(layer, "lora_magnitude_vector", None)
+    if lora_mag and adapter in lora_mag:
         return None
     base = layer.get_base_layer()
-    lora_a = layer.lora_A[adapter]
-    lora_b = layer.lora_B[adapter]
+    lora_a = lora_a_map[adapter]
+    lora_b = lora_b_map[adapter]
     dropout = layer.lora_dropout[adapter]
     if type(base) is not nn.Linear or type(lora_a) is not nn.Linear or type(lora_b) is not nn.Linear:
         return None
@@ -307,6 +320,7 @@ def _fused_lora_forward(layer: peft_lora_layer.Linear, stock_forward, x: torch.T
             scaling,
             dropout_p=dropout_p,
             training=dropout_training,
+            _validated=True,
         )
     return stock_forward(x, *args, **kwargs)
 
@@ -369,6 +383,86 @@ def _patch_relu_squared_activations() -> None:
         owner.__init__ = __init__
 
 
+def _is_dtensor(tensor: torch.Tensor | None) -> bool:
+    return tensor is not None and (hasattr(tensor, "_local_tensor") or type(tensor).__name__ == "DTensor")
+
+
+def _native_nemotron_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Single-pass C++ ``F.rms_norm`` matching ``NemotronHRMSNorm``'s fp32 weight multiply before cast-back."""
+    weight = self.weight
+    eps = float(getattr(self, "variance_epsilon", getattr(self, "eps", 1e-6)))
+    shape = (hidden_states.shape[-1],)
+    if weight.dtype == hidden_states.dtype:
+        return F.rms_norm(hidden_states, shape, weight, eps)
+    if not weight.requires_grad and hidden_states.dtype in (torch.bfloat16, torch.float16):
+        return F.rms_norm(hidden_states, shape, weight.to(hidden_states.dtype), eps)
+    return F.rms_norm(hidden_states.float(), shape, weight.float(), eps).type_as(hidden_states)
+
+
+def _native_llama_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Single-pass C++ ``F.rms_norm`` for llama-mode ``LigerRMSNorm`` (``offset == 0``)."""
+    weight = self.weight
+    eps = float(getattr(self, "variance_epsilon", getattr(self, "eps", 1e-6)))
+    shape = (hidden_states.shape[-1],)
+    if weight.dtype == hidden_states.dtype:
+        return F.rms_norm(hidden_states, shape, weight, eps)
+    if not weight.requires_grad and hidden_states.dtype in (torch.bfloat16, torch.float16):
+        return F.rms_norm(hidden_states, shape, weight.to(hidden_states.dtype), eps)
+    normed = F.rms_norm(hidden_states, shape, None, eps)
+    return (weight * normed).to(hidden_states.dtype)
+
+
+def _is_rebindable_llama_liger_norm(module: nn.Module) -> bool:
+    if type(module).__name__ != "LigerRMSNorm":
+        return False
+    if (
+        getattr(module, "offset", 0.0) != 0.0
+        or getattr(module, "casting_mode", None) != "llama"
+        or not getattr(module, "elementwise_affine", True)
+    ):
+        return False
+    weight = getattr(module, "weight", None)
+    if type(weight) not in (torch.Tensor, nn.Parameter) or weight.ndim != 1 or _is_dtensor(weight):
+        return False
+    if _has_module_hooks(module):
+        return False
+    return getattr(module, "variance_epsilon", None) is not None or getattr(module, "eps", None) is not None
+
+
+def rebind_nemotron_rms_norms(model: nn.Module) -> int:
+    """Rebind any llama-mode ``LigerRMSNorm`` (``offset == 0``) on a Nemotron-H model to single-pass C++
+    ``F.rms_norm``, leaving ``NemotronHRMSNormGated`` on its grouped Triton kernel."""
+    rebound = 0
+    for module in model.modules():
+        if _is_rebindable_llama_liger_norm(module):
+            module.forward = functools.partial(_native_llama_rms_norm_forward, module)
+            rebound += 1
+    return rebound
+
+
+def _patch_rms_norm() -> None:
+    """Route ``NemotronHRMSNorm`` through single-pass C++ ``F.rms_norm`` so both Liger and non-Liger runs avoid the
+    eager multi-kernel fp32 norm."""
+    norm_cls = nemotron_modeling.NemotronHRMSNorm
+    original_forward = norm_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        weight = getattr(self, "weight", None)
+        if (
+            type(hidden_states) is torch.Tensor
+            and type(weight) in (torch.Tensor, nn.Parameter)
+            and not _is_dtensor(weight)
+            and hidden_states.ndim >= 1
+            and weight.ndim == 1
+            and weight.shape[0] == hidden_states.shape[-1]
+        ):
+            return _native_nemotron_rms_norm_forward(self, hidden_states)
+        return original_forward(self, hidden_states)
+
+    patch_layer_forward(norm_cls, forward)
+
+
 def _patch_gated_rms_norm() -> None:
     norm_cls = nemotron_modeling.NemotronHRMSNormGated
     original_forward = norm_cls.forward
@@ -429,9 +523,35 @@ def _gated_rms_norm_layouts(model: nn.Module) -> set[tuple]:
     return layouts
 
 
+def _is_nemotron_h_model(model: nn.Module) -> bool:
+    return any(mt.startswith("nemotron_h") for mt in config_model_types(getattr(model, "config", None)))
+
+
+def _warm_compacted_ce(model: nn.Module) -> None:
+    """Compile big-chunk compacted CE Triton kernels for the model's output head on CUDA. Rank-local."""
+    getter = getattr(model, "get_output_embeddings", None)
+    head = getter() if callable(getter) else getattr(model, "lm_head", None)
+    weight = getattr(head, "weight", None)
+    if (
+        isinstance(head, nn.Linear)
+        and type(weight) in (torch.Tensor, nn.Parameter)
+        and weight.is_cuda
+        and not _is_dtensor(weight)
+    ):
+        ce_dtypes = {torch.bfloat16} if weight.dtype == torch.float32 else {weight.dtype}
+        if weight.dtype == torch.float32:
+            ce_dtypes.add(torch.float32)
+        for ce_dtype in sorted(ce_dtypes & set(FUSED_CE_DTYPES), key=str):
+            warm_compacted_ce_kernels(weight.device, ce_dtype, vocab_size=int(weight.shape[0]))
+
+
 def warm_mamba2_ssd(model: nn.Module) -> None:
-    """Compile Nemotron-H Mamba-2 SSD kernels (both ``seq_idx=None`` and packed ``seq_idx``), gated RMSNorm kernels,
-    and single-pass ``ReLU^2`` kernels for every CUDA layout on ``model``. Rank-local, zero collectives."""
+    """Rebind llama-mode ``LigerRMSNorm`` to single-pass ``F.rms_norm`` and compile Nemotron-H Mamba-2 SSD kernels
+    (both ``seq_idx=None`` and packed ``seq_idx``), gated RMSNorm kernels, single-pass ``ReLU^2`` kernels, and
+    big-chunk compacted CE kernels for every CUDA layout on ``model``. Rank-local, zero collectives."""
+    is_nemotron = _is_nemotron_h_model(model)
+    if is_nemotron:
+        rebind_nemotron_rms_norms(model)
     if not mamba2_ssd_triton_available():
         return
     if any(isinstance(module, FusedReLUSquaredActivation) for module in model.modules()):
@@ -441,6 +561,8 @@ def warm_mamba2_ssd(model: nn.Module) -> None:
         )
         for device in cuda_devices:
             warm_fused_relu2_kernels(device)
+    if is_nemotron:
+        _warm_compacted_ce(model)
     if not mamba2_ssd_enabled():
         return
     for (
@@ -579,6 +701,7 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(
         nemotron_modeling.NemotronHMLP.__init__, ("self", "config", "intermediate_size", "kwargs"), patch
     )
+    verify_upstream_parameters(nemotron_modeling.NemotronHRMSNorm.forward, ("self", "hidden_states"), patch)
     verify_upstream_parameters(
         nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
     )
@@ -590,13 +713,14 @@ def apply_nemotron_h_patches() -> None:
     _patch_mamba_mixer()
     _patch_attention_lora()
     _patch_relu_squared_activations()
+    _patch_rms_norm()
     _patch_gated_rms_norm()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     register_kernel_warmup(warm_mamba2_ssd)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan (BF16 Triton SSD with per-group fp32 fallback), gated RMSNorm, "
-            "fused ReLU^2, zero-cast BF16 LoRA projections, time-step limit, Radio's lambda1, and PEFT's Mamba "
-            "target check to admit out_proj"
+            "Patched Nemotron-H's Mamba scan (BF16 Triton SSD with per-group fp32 fallback), native F.rms_norm, "
+            "gated RMSNorm, fused ReLU^2, zero-cast BF16 LoRA projections, time-step limit, Radio's lambda1, and "
+            "PEFT's Mamba target check to admit out_proj"
         )

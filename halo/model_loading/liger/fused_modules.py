@@ -84,6 +84,8 @@ def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
         return normed if weight is None else weight * normed
     if weight is not None and weight.dtype != hidden_states.dtype:
+        if not weight.requires_grad and hidden_states.dtype in (torch.bfloat16, torch.float16):
+            return torch.nn.functional.rms_norm(hidden_states, shape, weight.to(hidden_states.dtype), eps)
         return torch.nn.functional.rms_norm(hidden_states.float(), shape, weight.float(), eps).type_as(hidden_states)
     return torch.nn.functional.rms_norm(hidden_states, shape, weight, eps)
 

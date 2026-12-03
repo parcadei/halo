@@ -41,6 +41,7 @@ _MIXER = nemotron_modeling.NemotronHMamba2Mixer
 _ATTN = nemotron_modeling.NemotronHAttention
 _EXPERTS = nemotron_modeling.NemotronHExperts
 _MLP = nemotron_modeling.NemotronHMLP
+_RMS_NORM = nemotron_modeling.NemotronHRMSNorm
 _GATED_NORM = nemotron_modeling.NemotronHRMSNormGated
 _SCALE = radio_modeling.RadioLayerScale
 # The module's attributes as a fresh process holds them; workers collect before any test runs a patch.
@@ -52,6 +53,7 @@ _STOCK_ATTRIBUTES = {
     (_ATTN, "forward"): _ATTN.forward,
     (_EXPERTS, "__init__"): _EXPERTS.__init__,
     (_MLP, "__init__"): _MLP.__init__,
+    (_RMS_NORM, "forward"): _RMS_NORM.forward,
     (_GATED_NORM, "forward"): _GATED_NORM.forward,
     (_SCALE, "__init__"): _SCALE.__init__,
     (peft_tuners_utils, "_check_lora_target_modules_mamba"): peft_tuners_utils._check_lora_target_modules_mamba,
@@ -593,6 +595,7 @@ def test_a_training_step_leaves_the_layer_scale_alone(patched):
         (_ATTN, "forward"),
         (_EXPERTS, "__init__"),
         (_MLP, "__init__"),
+        (_RMS_NORM, "forward"),
         (_GATED_NORM, "forward"),
         (_SCALE, "__init__"),
         (peft_tuners_utils, "_check_lora_target_modules_mamba"),
@@ -604,6 +607,7 @@ def test_a_training_step_leaves_the_layer_scale_alone(patched):
         "attn_forward",
         "experts_init",
         "mlp_init",
+        "rms_norm_forward",
         "gated_norm_forward",
         "layer_scale_init",
         "peft_mamba_check",
@@ -639,6 +643,7 @@ def test_the_patches_apply_once(stock):
         _ATTN.forward,
         _EXPERTS.__init__,
         _MLP.__init__,
+        _RMS_NORM.forward,
         _GATED_NORM.forward,
         _SCALE.__init__,
         peft_tuners_utils._check_lora_target_modules_mamba,
@@ -650,6 +655,7 @@ def test_the_patches_apply_once(stock):
         _ATTN.forward,
         _EXPERTS.__init__,
         _MLP.__init__,
+        _RMS_NORM.forward,
         _GATED_NORM.forward,
         _SCALE.__init__,
         peft_tuners_utils._check_lora_target_modules_mamba,
@@ -841,6 +847,79 @@ def test_the_accessors_tie_nothing_and_change_no_saved_key(tmp_path, monkeypatch
     stock_keys = load_file(tmp_path / "stock" / "model.safetensors")
     assert patched.keys() == stock_keys.keys()
     assert "language_model.lm_head.weight" in patched
+
+
+@pytest.mark.parametrize(
+    ("act_dtype", "weight_dtype", "weight_grad"),
+    [
+        (torch.bfloat16, torch.bfloat16, True),
+        (torch.float32, torch.float32, True),
+        (torch.bfloat16, torch.float32, False),
+        (torch.bfloat16, torch.float32, True),
+    ],
+    ids=["bf16", "fp32", "frozen_fp32_weight", "trainable_fp32_weight"],
+)
+def test_nemotron_rms_norm_matches_upstream_via_native_rms_norm(stock, act_dtype, weight_dtype, weight_grad):
+    """Patched ``NemotronHRMSNorm`` runs single-pass ``F.rms_norm`` matching upstream's fp32 weight multiply."""
+    torch.manual_seed(_SEED)
+    stock_norm = _RMS_NORM(64, eps=1e-5).to(weight_dtype)
+    with torch.no_grad():
+        stock_norm.weight.uniform_(0.3, 2.5)
+    stock_norm.weight.requires_grad_(weight_grad)
+
+    x_ref = (torch.randn(2, 11, 64) * 2.0).to(act_dtype).requires_grad_(True)
+    grad = torch.randn(2, 11, 64).to(act_dtype)
+    y_ref = stock_norm(x_ref)
+    y_ref.backward(grad)
+
+    apply_nemotron_h_patches()
+    patched_norm = _RMS_NORM(64, eps=1e-5).to(weight_dtype)
+    with torch.no_grad():
+        patched_norm.weight.copy_(stock_norm.weight)
+    patched_norm.weight.requires_grad_(weight_grad)
+    x_pat = x_ref.detach().clone().requires_grad_(True)
+    y_pat = patched_norm(x_pat)
+    y_pat.backward(grad)
+
+    assert y_pat.dtype == y_ref.dtype == act_dtype
+    tol = {"rtol": 1e-5, "atol": 1e-5} if act_dtype == torch.float32 else {"rtol": 2e-2, "atol": 2e-2}
+    torch.testing.assert_close(y_pat, y_ref, **tol)
+    torch.testing.assert_close(x_pat.grad, x_ref.grad, **tol)
+    if weight_grad:
+        torch.testing.assert_close(patched_norm.weight.grad, stock_norm.weight.grad, **tol)
+    else:
+        assert patched_norm.weight.grad is None
+
+
+def test_rebind_nemotron_rms_norms_handles_llama_liger_and_preserves_gated():
+    """``rebind_nemotron_rms_norms`` rebinds llama-mode ``LigerRMSNorm`` (offset=0) only and skips centered/gated."""
+
+    class LigerRMSNorm(torch.nn.Module):
+        def __init__(self, dim: int, *, offset: float, casting_mode: str):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(dim, dtype=torch.bfloat16))
+            self.variance_epsilon = 1e-5
+            self.offset = offset
+            self.casting_mode = casting_mode
+            self.elementwise_affine = True
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            raise AssertionError("unrebound LigerRMSNorm forward ran")
+
+    container = torch.nn.Module()
+    container.llama_norm = LigerRMSNorm(32, offset=0.0, casting_mode="llama")
+    container.centered_norm = LigerRMSNorm(32, offset=1.0, casting_mode="gemma")
+    container.gated_norm = _GATED_NORM(32, eps=1e-5, group_size=16)
+
+    rebound = nemotron_h.rebind_nemotron_rms_norms(container)
+    assert rebound == 1
+    assert "forward" not in container.centered_norm.__dict__
+    assert "forward" not in container.gated_norm.__dict__
+
+    x = torch.randn(2, 5, 32, dtype=torch.bfloat16, requires_grad=True)
+    out = container.llama_norm(x)
+    out.sum().backward()
+    assert out.dtype == torch.bfloat16 and x.grad is not None and torch.isfinite(x.grad).all()
 
 
 if __name__ == "__main__":
