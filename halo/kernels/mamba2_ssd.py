@@ -1486,6 +1486,26 @@ if triton is not None and tl is not None:
             tl.store(ddt_bias_partial_ptr + pid_bc * H + h_offs, ddt_bias_part, mask=in_h)
 
 
+_DUMMY_I32_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
+def _get_dummy_i32(device: torch.device) -> torch.Tensor:
+    """Return a reusable 1-element int32 placeholder on ``device`` (avoiding per-layer dummy allocations)."""
+    if device.type == "cuda" and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return torch.empty((1,), device=device, dtype=torch.int32)
+    buf = _DUMMY_I32_CACHE.get(device)
+    if buf is None:
+        buf = torch.zeros((1,), device=device, dtype=torch.int32)
+        _DUMMY_I32_CACHE[device] = buf
+    return buf
+
+
+def _as_contig_fp32_1d(t: torch.Tensor) -> torch.Tensor:
+    if t.dtype == torch.float32 and t.is_contiguous():
+        return t
+    return t.contiguous().float()
+
+
 def _mamba2_ssd_fwd_impl(
     x: torch.Tensor,
     dt: torch.Tensor,
@@ -1502,10 +1522,10 @@ def _mamba2_ssd_fwd_impl(
     """Run forward Stages F1..F4 under autocast-off and return ``(y, saved_state)``."""
     device = x.device
     with torch.autocast(device.type, enabled=False):
-        # Normalize tiny 1-D [H] vectors to fp32 so mixed-precision param casts never trigger JIT compiles.
-        A_f32 = A.contiguous().float()
-        D_f32 = None if D is None else D.contiguous().float()
-        dt_bias_f32 = None if dt_bias is None else dt_bias.contiguous().float()
+        # Normalize tiny 1-D [H] vectors to fp32 without redundant aten::to/copy_ when already contiguous fp32.
+        A_f32 = _as_contig_fp32_1d(A)
+        D_f32 = None if D is None else _as_contig_fp32_1d(D)
+        dt_bias_f32 = None if dt_bias is None else _as_contig_fp32_1d(dt_bias)
 
         batch, length, heads, head_dim = x.shape
         groups, dstate = B.shape[2], B.shape[3]
@@ -1527,7 +1547,7 @@ def _mamba2_ssd_fwd_impl(
             carry_through = torch.empty((batch, nchunks), device=device, dtype=torch.int32)
             seq_b, seq_t = seq_idx_i32.stride(0), seq_idx_i32.stride(1)
         else:
-            dummy_i32 = torch.empty((1,), device=device, dtype=torch.int32)
+            dummy_i32 = _get_dummy_i32(device)
             seq_idx_i32 = dummy_i32
             seg_id = dummy_i32
             carry_in = dummy_i32
@@ -1790,7 +1810,8 @@ def _mamba2_ssd_bwd_impl(
     ) = saved
     device = x.device
     with torch.autocast(device.type, enabled=False):
-        dout = _ensure_last_contig(grad_output.to(x.dtype))
+        dout_typed = grad_output if grad_output.dtype == x.dtype else grad_output.to(x.dtype)
+        dout = _ensure_last_contig(dout_typed)
         batch, length, heads, head_dim = x.shape
         dstate = B_pack.shape[2]
         nchunks = (length + chunk_size - 1) // chunk_size
@@ -1800,7 +1821,7 @@ def _mamba2_ssd_bwd_impl(
 
         has_seq_idx = seg_id is not None
         if not has_seq_idx:
-            dummy_i32 = torch.empty((1,), device=device, dtype=torch.int32)
+            dummy_i32 = _get_dummy_i32(device)
             seg_id_t = dummy_i32
             carry_in_t = dummy_i32
             carry_through_t = dummy_i32
@@ -1981,7 +2002,11 @@ def _mamba2_ssd_bwd_impl(
             num_stages=stages_scan,
         )
         del du_state_raw
-        dD = dD_partial.sum(dim=(0, 1, 3)).to(d_dtype) if has_D and need_dD else None
+        if has_D and need_dD:
+            dD_f32 = dD_partial.sum(dim=(0, 1, 3))
+            dD = dD_f32 if dD_f32.dtype == d_dtype else dD_f32.to(d_dtype)
+        else:
+            dD = None
 
         # Stage B4a: single lower-triangular dM = dout @ x^T -> group-summed dCB_g + cancellation-free ddA partials.
         num_m_tiles_dcb = triton.cdiv(chunk_size, block_m_dcb)
@@ -2137,8 +2162,16 @@ def _mamba2_ssd_bwd_impl(
                 HAS_SEQ_IDX=has_seq_idx,
                 num_warps=2,
             )
-            dA = dA_partial.sum(dim=(0, 1)).to(a_dtype) if need_dA else None
-            ddt_bias = ddt_bias_partial.sum(dim=(0, 1)).to(dt_bias_dtype) if has_dt_bias and need_ddt_bias else None
+            if need_dA:
+                dA_f32 = dA_partial.sum(dim=(0, 1))
+                dA = dA_f32 if dA_f32.dtype == a_dtype else dA_f32.to(a_dtype)
+            else:
+                dA = None
+            if has_dt_bias and need_ddt_bias:
+                ddt_b_f32 = ddt_bias_partial.sum(dim=(0, 1))
+                ddt_bias = ddt_b_f32 if ddt_b_f32.dtype == dt_bias_dtype else ddt_b_f32.to(dt_bias_dtype)
+            else:
+                ddt_bias = None
 
     return (
         dx if need_dx else None,

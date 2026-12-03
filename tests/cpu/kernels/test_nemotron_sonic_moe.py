@@ -1002,3 +1002,246 @@ def test_quack_direct_gemm_act_arbitration_and_fallback(monkeypatch):
     monkeypatch.setattr(sm, "_time_cuda_callable_us", _boom)
     assert sm._arbitrate_fused_epilogue(lambda: None, lambda: None, torch.device("cpu"), label="fc1+relu2") is False
     reset_quack_caps_cache()
+
+
+class _MockPaddedElasticDispatcher(_MockAsyncDeepEPDispatcher):
+    """Elastic DeepEP mock with wire padding (``hidden -> padded_hidden``) verifying zero-copy padded combine inputs."""
+
+    def __init__(self, num_experts: int, hidden: int, padded_hidden: int) -> None:
+        self.hidden = hidden
+        self.padded_hidden = padded_hidden
+        self.pad_calls: list[tuple[int, int]] = []
+        self.combine_shapes: list[tuple[int, int]] = []
+        super().__init__(num_experts)
+        self.backend = self._PaddedBackend(self)
+
+    class _PaddedBuffer(_MockAsyncDeepEPDispatcher._Buffer):
+        def dispatch(
+            self,
+            x,
+            *,
+            topk_idx=None,
+            topk_weights=None,
+            num_experts=None,
+            num_max_tokens_per_rank=None,
+            num_sms=None,
+            num_qps=None,
+            handle=None,
+            previous_event=None,
+            async_finish=False,
+            allocate_on_comm_stream=False,
+        ):
+            assert x.shape[-1] == self._parent.padded_hidden
+            assert torch.count_nonzero(x[:, self._parent.hidden :]).item() == 0
+            return super().dispatch(
+                x,
+                topk_idx=topk_idx,
+                topk_weights=topk_weights,
+                num_experts=num_experts,
+                num_max_tokens_per_rank=num_max_tokens_per_rank,
+                num_sms=num_sms,
+                num_qps=num_qps,
+                handle=handle,
+                previous_event=previous_event,
+                async_finish=async_finish,
+                allocate_on_comm_stream=allocate_on_comm_stream,
+            )
+
+        def combine(
+            self,
+            x,
+            *,
+            handle=None,
+            topk_weights=None,
+            num_qps=None,
+            previous_event=None,
+            async_finish=False,
+            allocate_on_comm_stream=False,
+        ):
+            assert x.shape[-1] == self._parent.padded_hidden
+            assert torch.count_nonzero(x[:, self._parent.hidden :]).item() == 0
+            self._parent.combine_shapes.append(tuple(x.shape))
+            return super().combine(
+                x,
+                handle=handle,
+                topk_weights=topk_weights,
+                num_qps=num_qps,
+                previous_event=previous_event,
+                async_finish=async_finish,
+                allocate_on_comm_stream=allocate_on_comm_stream,
+            )
+
+    class _PaddedBackend(_MockAsyncDeepEPDispatcher._Backend):
+        def __init__(self, parent: _MockPaddedElasticDispatcher) -> None:
+            super().__init__(parent)
+            self.buffer = parent._PaddedBuffer(parent)
+            self._needs_pad = parent.padded_hidden > parent.hidden
+            self._padded_hidden = parent.padded_hidden
+
+        def _pad(self, x: torch.Tensor) -> torch.Tensor:
+            self._d.pad_calls.append(tuple(x.shape))
+            out = x.new_zeros((x.shape[0], self._padded_hidden))
+            out[:, : self._d.hidden].copy_(x)
+            return out
+
+        def _slice(self, x: torch.Tensor) -> torch.Tensor:
+            return x[:, : self._d.hidden]
+
+
+def test_split_sandwich_padded_wire_zero_copy_gather_reduce_and_parity():
+    """With wire-padded ElasticBuffer (``hidden < _padded_hidden``), Split-Sandwich writes ``expert_out`` and
+    ``d_recv_x`` directly into ``[N_recv, _padded_hidden]`` with exact-zero tails and zero ``backend._pad`` calls,
+    while matching eager routed + shared gradients across all 6 inputs."""
+    torch.manual_seed(321)
+    n_tok, hidden, padded_hidden, inter, shared_inter, num_experts, top_k = 17, 32, 48, 40, 48, 5, 3
+    dtype = torch.bfloat16
+
+    x = (torch.randn(n_tok, hidden, dtype=dtype) * 0.25).requires_grad_(True)
+    x_ref = x.detach().clone().requires_grad_(True)
+    w1 = (torch.randn(num_experts, hidden, inter, dtype=dtype) * 0.2).requires_grad_(True)
+    w1_ref = w1.detach().clone().requires_grad_(True)
+    w2 = (torch.randn(num_experts, inter, hidden, dtype=dtype) * 0.2).requires_grad_(True)
+    w2_ref = w2.detach().clone().requires_grad_(True)
+    wsu = (torch.randn(shared_inter, hidden, dtype=dtype) * 0.2).requires_grad_(True)
+    wsu_ref = wsu.detach().clone().requires_grad_(True)
+    wsd = (torch.randn(hidden, shared_inter, dtype=dtype) * 0.2).requires_grad_(True)
+    wsd_ref = wsd.detach().clone().requires_grad_(True)
+
+    choices = torch.tensor([-1, 1, 2, 4], dtype=torch.long)
+    experts = choices[torch.randint(0, len(choices), (n_tok, top_k))]
+    experts[0, :] = -1
+    weights = (torch.rand(n_tok, top_k, dtype=torch.float32) * 0.8 + 0.1).requires_grad_(True)
+    weights_ref = weights.detach().clone().requires_grad_(True)
+    grad_out = torch.randn(n_tok, hidden, dtype=dtype) * 0.3
+
+    disp = _MockPaddedElasticDispatcher(num_experts, hidden, padded_hidden)
+    out = nemotron_split_sandwich_moe_forward(
+        x, experts, weights, w1, w2, wsu, wsd, disp, num_experts, 8, dtype, allow_async=True
+    )
+    out.backward(grad_out)
+
+    routed_ref = _eager_relu2_moe(x_ref, w1_ref, w2_ref, experts, weights_ref, num_experts, dtype)
+    su_ref = F.linear(x_ref, wsu_ref)
+    shared_ref = F.linear(F.relu(su_ref.float()).square().to(dtype), wsd_ref)
+    out_ref = routed_ref + shared_ref
+    out_ref.backward(grad_out)
+
+    # Zero backend._pad calls: dispatch/combine_bwd use single-pass _pad_hidden_zero_tail, while combine/dispatch_bwd
+    # receive already-padded tensors directly from _gather_reduce_rows_padded.
+    assert disp.pad_calls == []
+    assert disp.combine_shapes == [(n_tok, padded_hidden), (n_tok, padded_hidden)]
+    assert torch.allclose(out.float(), out_ref.float(), atol=3.5e-2, rtol=3.5e-2)
+    for got, ref, name in (
+        (x, x_ref, "dx"),
+        (weights, weights_ref, "d_topk_weights"),
+        (w1, w1_ref, "dW1"),
+        (w2, w2_ref, "dW2"),
+        (wsu, wsu_ref, "dW_shared_up"),
+        (wsd, wsd_ref, "dW_shared_down"),
+    ):
+        assert got.grad is not None and torch.allclose(got.grad.float(), ref.grad.float(), atol=3.5e-2, rtol=3.5e-2), (
+            f"{name} parity mismatch"
+        )
+
+
+def test_per_op_quack_mode_routing_and_cu_lpt_staging_pool(monkeypatch):
+    """Per-op ``fc1_mode``/``dx2_mode`` routes cleanly between gather_A, plain 2-WG QuACK, and F.grouped_mm,
+    and ``_CuLptStagingPool.acquire`` reuses completed slots before growing."""
+    import halo.kernels.nemotron_sonic_moe as sm  # noqa: PLC0415
+
+    calls: list[tuple[str, bool, object]] = []
+
+    def fake_try_vm(mat_a, mat_b, offs_i32, *, a_idx_i32=None, cfg_override=None, **_kw):
+        calls.append(("quack_vm", a_idx_i32 is not None, cfg_override))
+        src = mat_a.index_select(0, a_idx_i32.long()) if a_idx_i32 is not None else mat_a
+        return _grouped_mm_varlen_m_eager(src, mat_b, offs_i32)
+
+    monkeypatch.setattr(sm, "quack_try_varlen_m", fake_try_vm)
+
+    tok = torch.randn((8, 16), dtype=torch.bfloat16)
+    w1 = torch.randn((2, 16, 16), dtype=torch.bfloat16)
+    offs = torch.tensor([6, 12], dtype=torch.int32)
+    idx = torch.arange(12, dtype=torch.long) % 8
+    idx_i32 = idx.to(torch.int32)
+    ref = _grouped_mm_varlen_m_eager(tok.index_select(0, idx), w1, offs)
+
+    cfg_g = sm._QuackTileConfig("128x192_pp", 128, 192, 2, 1, True)
+    cfg_p = sm._QuackTileConfig("256x160_coop", 256, 160, 2, 1, False)
+
+    # Mode "gather": calls quack_try_varlen_m WITH a_idx_i32 and cfg_fc1.
+    calls.clear()
+    out_g = sm._sonic_varlen_m_gemm(
+        tok,
+        w1,
+        offs,
+        None,
+        None,
+        QuackCaps(fc1_mode="gather", cfg_fc1=cfg_g),
+        sorted_token_idx=idx,
+        a_idx_i32=idx_i32,
+        op_kind="fc1",
+    )
+    assert calls == [("quack_vm", True, cfg_g)]
+    assert torch.allclose(out_g.float(), ref.float(), atol=1e-3, rtol=1e-3)
+
+    # Mode "plain": gathers tokens first, then calls quack_try_varlen_m WITHOUT a_idx_i32 using cfg_fc1.
+    calls.clear()
+    out_p = sm._sonic_varlen_m_gemm(
+        tok,
+        w1,
+        offs,
+        None,
+        None,
+        QuackCaps(fc1_mode="plain", cfg_fc1=cfg_p),
+        sorted_token_idx=idx,
+        a_idx_i32=idx_i32,
+        op_kind="fc1",
+    )
+    assert calls == [("quack_vm", False, cfg_p)]
+    assert torch.allclose(out_p.float(), ref.float(), atol=1e-3, rtol=1e-3)
+
+    # Mode "grouped_mm": skips quack_try_varlen_m entirely.
+    calls.clear()
+    out_m = sm._sonic_varlen_m_gemm(
+        tok,
+        w1,
+        offs,
+        None,
+        None,
+        QuackCaps(fc1_mode="grouped_mm", cfg_fc1=None),
+        sorted_token_idx=idx,
+        a_idx_i32=idx_i32,
+        op_kind="fc1",
+    )
+    assert calls == []
+    assert torch.allclose(out_m.float(), ref.float(), atol=1e-3, rtol=1e-3)
+
+    # _CuLptStagingPool reuses completed slots before allocating new pinned buffers.
+    class _FakeEvent:
+        def __init__(self) -> None:
+            self.done = True
+
+        def query(self) -> bool:
+            return self.done
+
+        def synchronize(self) -> None:
+            self.done = True
+
+    created: list[object] = []
+
+    class _FakeSlot:
+        def __init__(self, _dev: torch.device) -> None:
+            self.event = _FakeEvent()
+            self.used = False
+            created.append(self)
+
+    monkeypatch.setattr(sm, "_CuLptStagingSlot", _FakeSlot)
+    pool = sm._CuLptStagingPool(torch.device("cpu"))
+    s0 = pool.acquire()
+    s0.used = True
+    s0.event.done = True
+    s1 = pool.acquire()
+    assert s1 is s0 and len(created) == 1, "Completed slot must be reused before growing the staging pool"
+    s0.event.done = False
+    s2 = pool.acquire()
+    assert s2 is not s0 and len(created) == 2
