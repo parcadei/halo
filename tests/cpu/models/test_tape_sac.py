@@ -1528,3 +1528,56 @@ def test_resolve_plan_full_t1_offload_16k_zero_recompute_32k_and_batch_max_h200(
     plan_8k = resolve_tape_sac_plan(cal_8k, num_layers=52, is_ep=False)
     assert plan_8k.counts[3] == 0 and plan_8k.counts[2] == 0
     assert plan_8k.predicted_peak_bytes <= plan_8k.budget_bytes
+
+
+def test_host_offload_budget_respects_cgroup_v2_and_v1_container_limits(tmp_path, monkeypatch):
+    """Host pinned offload budget clamps to Linux cgroup v2/v1 container limits minus the 28 GiB reserve (never
+    trusting bare-metal ``/proc/meminfo`` over a smaller container cap), handles ``max``/sentinel limits, and divides
+    cleanly by ``LOCAL_WORLD_SIZE``."""
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
+    # Simulate bare-metal host with 1 TiB MemAvailable in /proc/meminfo.
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(
+        f"MemTotal:       {1024 * 1024 * 1024} kB\nMemAvailable:   {1024 * 1024 * 1024} kB\n", encoding="utf-8"
+    )
+
+    # 1. cgroup v2: 128 GiB container with 24 GiB currently used -> avail=104 GiB -> (104-28)*0.70 = 53.2 GiB (<60 GiB!).
+    cg_v2 = tmp_path / "cg_v2"
+    cg_v2.mkdir()
+    (cg_v2 / "memory.max").write_text(str(128 * GIB), encoding="utf-8")
+    (cg_v2 / "memory.current").write_text(str(24 * GIB), encoding="utf-8")
+    cap_v2 = tape_sac._default_host_offload_budget_bytes(cgroup_root=str(cg_v2), meminfo_path=str(meminfo))
+    expected_v2 = int((104 * GIB - 28 * GIB) * 0.70)
+    assert cap_v2 == expected_v2
+    assert 50 * GIB <= cap_v2 <= 60 * GIB
+
+    # 2. Tight cgroup v2 (avail 20 GiB <= 28 GiB reserve) -> 0 GiB (never triggers OOMKiller!).
+    (cg_v2 / "memory.current").write_text(str(108 * GIB), encoding="utf-8")
+    assert tape_sac._default_host_offload_budget_bytes(cgroup_root=str(cg_v2), meminfo_path=str(meminfo)) == 0
+
+    # 3. Unconstrained cgroup v2 ('max') on large host -> respects 160 GiB per-rank cap and LOCAL_WORLD_SIZE.
+    (cg_v2 / "memory.max").write_text("max\n", encoding="utf-8")
+    (cg_v2 / "memory.current").write_text(str(20 * GIB), encoding="utf-8")
+    cap_unlim = tape_sac._default_host_offload_budget_bytes(cgroup_root=str(cg_v2), meminfo_path=str(meminfo))
+    assert cap_unlim == tape_sac.MAX_HOST_OFFLOAD_BYTES_PER_RANK
+
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    cap_8rank = tape_sac._default_host_offload_budget_bytes(cgroup_root=str(cg_v2), meminfo_path=str(meminfo))
+    expected_8rank = int((1024 * GIB - 28 * GIB) * 0.70) // 8
+    assert cap_8rank == expected_8rank
+
+    # 4. cgroup v1 fallback: 128 GiB limit with 20 GiB used -> (108-28)*0.70 = 56 GiB.
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
+    cg_v1 = tmp_path / "cg_v1"
+    (cg_v1 / "memory").mkdir(parents=True)
+    (cg_v1 / "memory" / "memory.limit_in_bytes").write_text(str(128 * GIB), encoding="utf-8")
+    (cg_v1 / "memory" / "memory.usage_in_bytes").write_text(str(20 * GIB), encoding="utf-8")
+    cap_v1 = tape_sac._default_host_offload_budget_bytes(cgroup_root=str(cg_v1), meminfo_path=str(meminfo))
+    assert cap_v1 == int((108 * GIB - 28 * GIB) * 0.70)
+
+    # 5. cgroup v1 sentinel (>= 2^60) ignored -> falls back cleanly to MemAvailable.
+    (cg_v1 / "memory" / "memory.limit_in_bytes").write_text(str((1 << 63) - 4096), encoding="utf-8")
+    assert (
+        tape_sac._default_host_offload_budget_bytes(cgroup_root=str(cg_v1), meminfo_path=str(meminfo))
+        == tape_sac.MAX_HOST_OFFLOAD_BYTES_PER_RANK
+    )

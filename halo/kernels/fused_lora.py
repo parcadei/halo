@@ -68,9 +68,14 @@ _DX_FUSED_BK = 32
 _LORA_FUSED_NUM_WARPS = 4
 _LORA_FUSED_MAX_RANK = 128
 
-# Sparse-Complement LoRA (SC-LoRA) bounds: exact identity q*(M*X)@A^T = q*(X@A^T - (M_bar*X)@A^T) in FP32 accum,
-# keeping 100% of dense GEMMs on Hopper cuBLAS WGMMA and visiting only the <=15% dropped complement via Geometric-Skip
-# Philox4x32-7 (zero x_drop_b, zero dx_lora_b, zero saved bitmasks).
+# Coalesced Tensor-Core Register-Mask Fused LoRA (TC-RegMask) bounds: reads X once in coalesced 128-bit tiles,
+# generates 1..4 independent 2D Philox4x32-7 keep predicates directly in registers via one tl.randint4x call (zero
+# tl.reshape/SMEM barriers, zero x_drop_b, zero dx_lora_b, zero saved bitmasks), and accumulates in FP32 Tensor Cores.
+_TC_REGMASK_MIN_DROPOUT_P = 1e-4
+_TC_REGMASK_MAX_DROPOUT_P = 1.0 - 1e-3
+_TC_REGMASK_MAX_RANK = 128
+
+# Sparse-Complement LoRA (SC-LoRA) bounds (opt-in via HALO_LORA_SPARSE_COMPLEMENT=1).
 _SC_MIN_DROPOUT_P = 1e-4
 _SC_MAX_DROPOUT_P = 0.15
 _SC_MAX_RANK = 128
@@ -78,6 +83,8 @@ _SC_MAX_RANK = 128
 _graph_seed_tls = threading.local()
 # Cached per-(dev_idx, dtype, K, R, B) strategy tuple: (use_zero_drop_fwd_da, use_fused_dx).
 _LORA_STRATEGY_CACHE: dict[tuple[int, torch.dtype, int, int, int], tuple[bool, bool]] = {}
+# Cached per-(dev_idx, dtype, R, B) empirical winner from live head-to-head TC-RegMask vs 1-bit+cuBLAS parity+timing gate.
+_TC_REGMASK_DECISION_CACHE: dict[tuple[int, torch.dtype, int, int], bool] = {}
 
 
 @contextlib.contextmanager
@@ -113,10 +120,44 @@ def _lora_zero_drop_env_mode() -> str:
     return os.environ.get("HALO_LORA_ZERO_DROP", "0").strip().lower()
 
 
+def _tc_regmask_lora_env_mode() -> str:
+    """Mode for Coalesced Tensor-Core Register-Mask Fused LoRA (``HALO_LORA_TC_REGMASK``, default ``"1"`` = auto-gated)."""
+    return os.environ.get("HALO_LORA_TC_REGMASK", "1").strip().lower()
+
+
+def tc_regmask_lora_enabled() -> bool:
+    """Whether Coalesced Tensor-Core Register-Mask Fused LoRA is enabled (auto-benchmarked by default)."""
+    return _tc_regmask_lora_env_mode() not in ("0", "false", "off", "no")
+
+
+def _can_use_tc_regmask_lora(
+    x_2d: torch.Tensor,
+    drop_ps: list[float],
+    rank: int,
+    n_branches: int,
+) -> bool:
+    if (
+        not tc_regmask_lora_enabled()
+        or sparse_complement_lora_enabled()
+        or _lora_zero_drop_env_mode() in ("1", "true", "on", "force")
+        or triton is None
+        or not x_2d.is_cuda
+        or x_2d.dtype not in _TENSOR_CORE_DTYPES
+        or torch.are_deterministic_algorithms_enabled()
+        or not 1 <= n_branches <= _MAX_DROPOUT_BRANCHES
+        or not 1 <= rank <= _TC_REGMASK_MAX_RANK
+    ):
+        return False
+    n_rows, in_features = x_2d.shape
+    if n_rows <= 0 or in_features <= 0 or (n_rows * in_features) > _MAX_PHILOX_LANES:
+        return False
+    return all(_TC_REGMASK_MIN_DROPOUT_P <= p <= _TC_REGMASK_MAX_DROPOUT_P for p in drop_ps)
+
+
 def sparse_complement_lora_enabled() -> bool:
-    """Opt-out switch for Sparse-Complement LoRA dropout (``HALO_LORA_SPARSE_COMPLEMENT``, enabled by default)."""
-    raw = os.environ.get("HALO_LORA_SPARSE_COMPLEMENT", "1").strip().lower()
-    return raw not in ("0", "false", "off", "no")
+    """Opt-in switch for Sparse-Complement LoRA dropout (``HALO_LORA_SPARSE_COMPLEMENT``, disabled by default)."""
+    raw = os.environ.get("HALO_LORA_SPARSE_COMPLEMENT", "0").strip().lower()
+    return raw in ("1", "true", "on", "yes")
 
 
 def _can_use_sparse_complement_lora(
@@ -1919,6 +1960,822 @@ if triton is not None:
                 USE_GPU_SEED,
             )
 
+    @triton.jit(
+        do_not_specialize=[
+            "n_rows",
+            "in_features",
+            "seed_salt",
+            "thresh0",
+            "thresh1",
+            "thresh2",
+            "thresh3",
+            "inv_keep0",
+            "inv_keep1",
+            "inv_keep2",
+            "inv_keep3",
+        ]
+    )
+    def _tc_regmask_lora_fwd_kernel(
+        x_ptr,
+        a_ptr,
+        h_out_ptr,
+        gpu_seed_ptr,
+        n_rows,
+        in_features,
+        seed_salt,
+        thresh0,
+        thresh1,
+        thresh2,
+        thresh3,
+        inv_keep0,
+        inv_keep1,
+        inv_keep2,
+        inv_keep3,
+        N_BRANCHES: tl.constexpr,
+        R: tl.constexpr,
+        R_PAD: tl.constexpr,
+        BM: tl.constexpr,
+        BK: tl.constexpr,
+        SPLIT_K: tl.constexpr,
+        USE_GPU_SEED: tl.constexpr,
+    ):
+        """Coalesced Tensor-Core Register-Mask forward: reads each ``[BM, BK]`` tile of ``X`` once, draws 1..4
+        independent 2D keep predicates via one ``tl.randint4x`` in ``X``'s native register layout (zero SMEM reshape,
+        zero ``x_drop_b``, zero saved bitmasks), loads coalesced ``[R_PAD, BK]`` tiles of ``A_b``, and accumulates
+        ``H_b = inv_keep_b * ((M_b * X) @ A_b^T)`` in FP32 Tensor Cores."""
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_sk = tl.program_id(1)
+        pid_sk_i64 = pid_sk.to(tl.int64)
+
+        rows = pid_m * BM + tl.arange(0, BM).to(tl.int64)
+        row_mask = rows < n_rows
+        r_offs = tl.arange(0, R_PAD).to(tl.int64)
+        r_mask = r_offs < R
+        K_i64 = tl.full([], 1, tl.int64) * in_features
+        a_stride_b = R * K_i64
+        h_stride_b = (tl.full([], 1, tl.int64) * n_rows) * R
+        s_eff = _sc_resolve_seed(seed_salt, gpu_seed_ptr, USE_GPU_SEED)
+
+        acc0 = tl.zeros((BM, R_PAD), dtype=tl.float32)
+        acc1 = tl.zeros((BM, R_PAD), dtype=tl.float32)
+        acc2 = tl.zeros((BM, R_PAD), dtype=tl.float32)
+        acc3 = tl.zeros((BM, R_PAD), dtype=tl.float32)
+
+        total_k_tiles = tl.cdiv(in_features, BK)
+        tiles_per_split = tl.cdiv(total_k_tiles, SPLIT_K)
+        tile_start = pid_sk * tiles_per_split
+        tile_end = tl.minimum(tile_start + tiles_per_split, total_k_tiles)
+
+        zero_val = tl.zeros((1, 1), dtype=x_ptr.dtype.element_ty)
+        k_arange = tl.arange(0, BK).to(tl.int64)
+
+        for tile_idx in range(tile_start, tile_end):
+            cols = tile_idx * BK + k_arange
+            col_mask = cols < K_i64
+            x_tile = tl.load(
+                x_ptr + rows[:, None] * K_i64 + cols[None, :],
+                mask=row_mask[:, None] & col_mask[None, :],
+                other=0.0,
+            )
+            elem_offs_i32 = (rows[:, None] * K_i64 + cols[None, :]).to(tl.int32)
+            r0, r1, r2, r3 = tl.randint4x(s_eff, elem_offs_i32, n_rounds=7)
+            keep0 = (r0.to(tl.uint32, bitcast=True) >> 16).to(tl.int32) >= thresh0
+            keep1 = (r1.to(tl.uint32, bitcast=True) >> 16).to(tl.int32) >= thresh1
+            keep2 = (r2.to(tl.uint32, bitcast=True) >> 16).to(tl.int32) >= thresh2
+            keep3 = (r3.to(tl.uint32, bitcast=True) >> 16).to(tl.int32) >= thresh3
+
+            a0 = tl.load(
+                a_ptr + r_offs[:, None] * K_i64 + cols[None, :],
+                mask=r_mask[:, None] & col_mask[None, :],
+                other=0.0,
+            )
+            acc0 = tl.dot(tl.where(keep0, x_tile, zero_val), tl.trans(a0), acc0)
+
+            if N_BRANCHES >= 2:
+                a1 = tl.load(
+                    a_ptr + a_stride_b + r_offs[:, None] * K_i64 + cols[None, :],
+                    mask=r_mask[:, None] & col_mask[None, :],
+                    other=0.0,
+                )
+                acc1 = tl.dot(tl.where(keep1, x_tile, zero_val), tl.trans(a1), acc1)
+
+            if N_BRANCHES >= 3:
+                a2 = tl.load(
+                    a_ptr + 2 * a_stride_b + r_offs[:, None] * K_i64 + cols[None, :],
+                    mask=r_mask[:, None] & col_mask[None, :],
+                    other=0.0,
+                )
+                acc2 = tl.dot(tl.where(keep2, x_tile, zero_val), tl.trans(a2), acc2)
+
+            if N_BRANCHES >= 4:
+                a3 = tl.load(
+                    a_ptr + 3 * a_stride_b + r_offs[:, None] * K_i64 + cols[None, :],
+                    mask=r_mask[:, None] & col_mask[None, :],
+                    other=0.0,
+                )
+                acc3 = tl.dot(tl.where(keep3, x_tile, zero_val), tl.trans(a3), acc3)
+
+        out_base = h_out_ptr + pid_sk_i64 * (N_BRANCHES * h_stride_b)
+        out_offs = rows[:, None] * R + r_offs[None, :]
+        out_mask = row_mask[:, None] & r_mask[None, :]
+        out_ty = h_out_ptr.dtype.element_ty
+
+        tl.store(out_base + out_offs, (acc0 * inv_keep0).to(out_ty), mask=out_mask)
+        if N_BRANCHES >= 2:
+            tl.store(out_base + h_stride_b + out_offs, (acc1 * inv_keep1).to(out_ty), mask=out_mask)
+        if N_BRANCHES >= 3:
+            tl.store(out_base + 2 * h_stride_b + out_offs, (acc2 * inv_keep2).to(out_ty), mask=out_mask)
+        if N_BRANCHES >= 4:
+            tl.store(out_base + 3 * h_stride_b + out_offs, (acc3 * inv_keep3).to(out_ty), mask=out_mask)
+
+    @triton.jit(
+        do_not_specialize=[
+            "n_rows",
+            "in_features",
+            "seed_salt",
+            "thresh0",
+            "thresh1",
+            "thresh2",
+            "thresh3",
+            "eff_scale0",
+            "eff_scale1",
+            "eff_scale2",
+            "eff_scale3",
+        ]
+    )
+    def _tc_regmask_lora_da_kernel(
+        x_ptr,
+        dh_ptr,
+        da_out_ptr,
+        gpu_seed_ptr,
+        n_rows,
+        in_features,
+        seed_salt,
+        thresh0,
+        thresh1,
+        thresh2,
+        thresh3,
+        eff_scale0,
+        eff_scale1,
+        eff_scale2,
+        eff_scale3,
+        N_BRANCHES: tl.constexpr,
+        R: tl.constexpr,
+        R_PAD: tl.constexpr,
+        BM: tl.constexpr,
+        BK: tl.constexpr,
+        SPLIT_M: tl.constexpr,
+        USE_GPU_SEED: tl.constexpr,
+    ):
+        """Coalesced Tensor-Core Register-Mask ``dA``: reads ``X`` once per ``[BM, BK]`` tile, regenerates identical
+        2D keep predicates via one ``tl.randint4x``, accumulates ``dA_b = eff_scale_b * (dH_b^T @ (M_b * X))`` in FP32
+        Tensor Cores, and writes deterministic split-M partial sums in coalesced ``[R, K]`` order."""
+        pid_k = tl.program_id(0).to(tl.int64)
+        pid_sm = tl.program_id(1)
+        pid_sm_i64 = pid_sm.to(tl.int64)
+
+        cols = pid_k * BK + tl.arange(0, BK).to(tl.int64)
+        K_i64 = tl.full([], 1, tl.int64) * in_features
+        col_mask = cols < K_i64
+        r_offs = tl.arange(0, R_PAD).to(tl.int64)
+        r_mask = r_offs < R
+        dh_stride_b = (tl.full([], 1, tl.int64) * n_rows) * R
+        da_stride_b = R * K_i64
+        s_eff = _sc_resolve_seed(seed_salt, gpu_seed_ptr, USE_GPU_SEED)
+        zero_val = tl.zeros((1, 1), dtype=x_ptr.dtype.element_ty)
+
+        acc0 = tl.zeros((BK, R_PAD), dtype=tl.float32)
+        acc1 = tl.zeros((BK, R_PAD), dtype=tl.float32)
+        acc2 = tl.zeros((BK, R_PAD), dtype=tl.float32)
+        acc3 = tl.zeros((BK, R_PAD), dtype=tl.float32)
+
+        total_m_tiles = tl.cdiv(n_rows, BM)
+        tiles_per_split = tl.cdiv(total_m_tiles, SPLIT_M)
+        tile_start = pid_sm * tiles_per_split
+        tile_end = tl.minimum(tile_start + tiles_per_split, total_m_tiles)
+        m_arange = tl.arange(0, BM).to(tl.int64)
+
+        for tile_idx in range(tile_start, tile_end):
+            rows = tile_idx * BM + m_arange
+            row_mask = rows < n_rows
+            x_tile = tl.load(
+                x_ptr + rows[:, None] * K_i64 + cols[None, :],
+                mask=row_mask[:, None] & col_mask[None, :],
+                other=0.0,
+            )
+            elem_offs_i32 = (rows[:, None] * K_i64 + cols[None, :]).to(tl.int32)
+            r0, r1, r2, r3 = tl.randint4x(s_eff, elem_offs_i32, n_rounds=7)
+            keep0 = (r0.to(tl.uint32, bitcast=True) >> 16).to(tl.int32) >= thresh0
+            keep1 = (r1.to(tl.uint32, bitcast=True) >> 16).to(tl.int32) >= thresh1
+            keep2 = (r2.to(tl.uint32, bitcast=True) >> 16).to(tl.int32) >= thresh2
+            keep3 = (r3.to(tl.uint32, bitcast=True) >> 16).to(tl.int32) >= thresh3
+
+            dh0 = tl.load(
+                dh_ptr + rows[:, None] * R + r_offs[None, :],
+                mask=row_mask[:, None] & r_mask[None, :],
+                other=0.0,
+            )
+            acc0 = tl.dot(tl.trans(tl.where(keep0, x_tile, zero_val)), dh0, acc0)
+
+            if N_BRANCHES >= 2:
+                dh1 = tl.load(
+                    dh_ptr + dh_stride_b + rows[:, None] * R + r_offs[None, :],
+                    mask=row_mask[:, None] & r_mask[None, :],
+                    other=0.0,
+                )
+                acc1 = tl.dot(tl.trans(tl.where(keep1, x_tile, zero_val)), dh1, acc1)
+
+            if N_BRANCHES >= 3:
+                dh2 = tl.load(
+                    dh_ptr + 2 * dh_stride_b + rows[:, None] * R + r_offs[None, :],
+                    mask=row_mask[:, None] & r_mask[None, :],
+                    other=0.0,
+                )
+                acc2 = tl.dot(tl.trans(tl.where(keep2, x_tile, zero_val)), dh2, acc2)
+
+            if N_BRANCHES >= 4:
+                dh3 = tl.load(
+                    dh_ptr + 3 * dh_stride_b + rows[:, None] * R + r_offs[None, :],
+                    mask=row_mask[:, None] & r_mask[None, :],
+                    other=0.0,
+                )
+                acc3 = tl.dot(tl.trans(tl.where(keep3, x_tile, zero_val)), dh3, acc3)
+
+        out_base = da_out_ptr + pid_sm_i64 * (N_BRANCHES * da_stride_b)
+        out_offs = r_offs[:, None] * K_i64 + cols[None, :]
+        out_mask = r_mask[:, None] & col_mask[None, :]
+        out_ty = da_out_ptr.dtype.element_ty
+
+        tl.store(out_base + out_offs, tl.trans(acc0 * eff_scale0).to(out_ty), mask=out_mask)
+        if N_BRANCHES >= 2:
+            tl.store(out_base + da_stride_b + out_offs, tl.trans(acc1 * eff_scale1).to(out_ty), mask=out_mask)
+        if N_BRANCHES >= 3:
+            tl.store(out_base + 2 * da_stride_b + out_offs, tl.trans(acc2 * eff_scale2).to(out_ty), mask=out_mask)
+        if N_BRANCHES >= 4:
+            tl.store(out_base + 3 * da_stride_b + out_offs, tl.trans(acc3 * eff_scale3).to(out_ty), mask=out_mask)
+
+    @triton.jit
+    def _tc_regmask_dx_branch_acc(
+        dx_acc,
+        dh_b_ptr,
+        a_b_ptr,
+        keep_mask,
+        rows,
+        row_mask,
+        cols,
+        col_mask,
+        eff_scale,
+        K_i64,
+        R: tl.constexpr,
+        R_PAD: tl.constexpr,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+        BK_R: tl.constexpr,
+    ):
+        """Compute ``tl.dot(dH_b, A_b)`` in FP32 Tensor Cores, apply register predicate ``keep_mask``, and accumulate
+        directly into ``dx_acc`` without materializing ``dX_lora`` in HBM."""
+        o_k = tl.arange(0, BK_R)
+        acc = tl.zeros((BM, BN), dtype=tl.float32)
+        for k0 in tl.static_range(0, R_PAD, BK_R):
+            k_offs = k0 + o_k
+            k_mask = k_offs < R
+            dh_t = tl.load(
+                dh_b_ptr + rows[:, None] * R + k_offs[None, :],
+                mask=row_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+            a_t = tl.load(
+                a_b_ptr + k_offs[:, None] * K_i64 + cols[None, :],
+                mask=k_mask[:, None] & col_mask[None, :],
+                other=0.0,
+            )
+            acc = tl.dot(dh_t, a_t, acc)
+        return dx_acc + tl.where(keep_mask, acc * eff_scale, 0.0)
+
+    @triton.jit(
+        do_not_specialize=[
+            "n_rows",
+            "in_features",
+            "seed_salt",
+            "thresh0",
+            "thresh1",
+            "thresh2",
+            "thresh3",
+            "eff_scale0",
+            "eff_scale1",
+            "eff_scale2",
+            "eff_scale3",
+        ]
+    )
+    def _tc_regmask_lora_dx_kernel(
+        dx_ptr,
+        dh_ptr,
+        a_ptr,
+        gpu_seed_ptr,
+        n_rows,
+        in_features,
+        seed_salt,
+        thresh0,
+        thresh1,
+        thresh2,
+        thresh3,
+        eff_scale0,
+        eff_scale1,
+        eff_scale2,
+        eff_scale3,
+        N_BRANCHES: tl.constexpr,
+        R: tl.constexpr,
+        R_PAD: tl.constexpr,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+        BK_R: tl.constexpr,
+        USE_GPU_SEED: tl.constexpr,
+    ):
+        """Coalesced Tensor-Core Register-Mask ``dX``: reads/writes ``dX`` once in coalesced ``[BM, BN]`` tiles,
+        regenerates identical 1..4 branch predicates via one ``tl.randint4x``, and folds ``sum_b (M_b ? eff_scale_b *
+        (dH_b @ A_b) : 0)`` directly in registers (zero ``dX_lora_b`` HBM traffic, zero saved bitmasks)."""
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_n = tl.program_id(1).to(tl.int64)
+
+        rows = pid_m * BM + tl.arange(0, BM).to(tl.int64)
+        row_mask = rows < n_rows
+        cols = pid_n * BN + tl.arange(0, BN).to(tl.int64)
+        K_i64 = tl.full([], 1, tl.int64) * in_features
+        col_mask = cols < K_i64
+        tile_mask = row_mask[:, None] & col_mask[None, :]
+
+        dh_stride_b = (tl.full([], 1, tl.int64) * n_rows) * R
+        a_stride_b = R * K_i64
+        s_eff = _sc_resolve_seed(seed_salt, gpu_seed_ptr, USE_GPU_SEED)
+
+        elem_offs_i32 = (rows[:, None] * K_i64 + cols[None, :]).to(tl.int32)
+        r0, r1, r2, r3 = tl.randint4x(s_eff, elem_offs_i32, n_rounds=7)
+        keep0 = (r0.to(tl.uint32, bitcast=True) >> 16).to(tl.int32) >= thresh0
+        keep1 = (r1.to(tl.uint32, bitcast=True) >> 16).to(tl.int32) >= thresh1
+        keep2 = (r2.to(tl.uint32, bitcast=True) >> 16).to(tl.int32) >= thresh2
+        keep3 = (r3.to(tl.uint32, bitcast=True) >> 16).to(tl.int32) >= thresh3
+
+        dx_acc = tl.load(dx_ptr + rows[:, None] * K_i64 + cols[None, :], mask=tile_mask, other=0.0).to(tl.float32)
+
+        dx_acc = _tc_regmask_dx_branch_acc(
+            dx_acc,
+            dh_ptr,
+            a_ptr,
+            keep0,
+            rows,
+            row_mask,
+            cols,
+            col_mask,
+            eff_scale0,
+            K_i64,
+            R,
+            R_PAD,
+            BM,
+            BN,
+            BK_R,
+        )
+        if N_BRANCHES >= 2:
+            dx_acc = _tc_regmask_dx_branch_acc(
+                dx_acc,
+                dh_ptr + dh_stride_b,
+                a_ptr + a_stride_b,
+                keep1,
+                rows,
+                row_mask,
+                cols,
+                col_mask,
+                eff_scale1,
+                K_i64,
+                R,
+                R_PAD,
+                BM,
+                BN,
+                BK_R,
+            )
+        if N_BRANCHES >= 3:
+            dx_acc = _tc_regmask_dx_branch_acc(
+                dx_acc,
+                dh_ptr + 2 * dh_stride_b,
+                a_ptr + 2 * a_stride_b,
+                keep2,
+                rows,
+                row_mask,
+                cols,
+                col_mask,
+                eff_scale2,
+                K_i64,
+                R,
+                R_PAD,
+                BM,
+                BN,
+                BK_R,
+            )
+        if N_BRANCHES >= 4:
+            dx_acc = _tc_regmask_dx_branch_acc(
+                dx_acc,
+                dh_ptr + 3 * dh_stride_b,
+                a_ptr + 3 * a_stride_b,
+                keep3,
+                rows,
+                row_mask,
+                cols,
+                col_mask,
+                eff_scale3,
+                K_i64,
+                R,
+                R_PAD,
+                BM,
+                BN,
+                BK_R,
+            )
+
+        tl.store(dx_ptr + rows[:, None] * K_i64 + cols[None, :], dx_acc.to(dx_ptr.dtype.element_ty), mask=tile_mask)
+
+
+def _resolve_tc_regmask_seed(
+    device: torch.device,
+    seed_salt: int | None = None,
+    gpu_seed: torch.Tensor | None = None,
+) -> tuple[int, torch.Tensor | None]:
+    """Resolve one group Philox seed (and optional CUDA-Graph GPU-scalar seed tensor) for TC-RegMask LoRA."""
+    if seed_salt is not None:
+        return int(seed_salt) & 0x7FFFFFFF, gpu_seed
+    if gpu_seed is None:
+        ctx_seed, ctx_salts = _next_graph_seed_and_salts(1, device)
+        if ctx_seed is not None and ctx_salts is not None:
+            return ctx_salts[0], ctx_seed
+        return _sample_philox_seed(device), None
+    return 0x45D9F3B, gpu_seed
+
+
+def _tc_regmask_pad_branch_params(
+    drop_ps: list[float],
+    eff_scales: list[float] | None = None,
+) -> tuple[tuple[int, int, int, int], tuple[float, float, float, float], tuple[float, float, float, float]]:
+    n_b = len(drop_ps)
+    t_list = [_prob_to_u16_thresh(p) for p in drop_ps]
+    ik_list = [1.0 / (1.0 - p) for p in drop_ps]
+    es_list = [1.0] * n_b if eff_scales is None else list(eff_scales)
+    while len(t_list) < 4:
+        t_list.append(1)
+        ik_list.append(1.0)
+        es_list.append(0.0)
+    return (
+        (t_list[0], t_list[1], t_list[2], t_list[3]),
+        (ik_list[0], ik_list[1], ik_list[2], ik_list[3]),
+        (es_list[0], es_list[1], es_list[2], es_list[3]),
+    )
+
+
+def _tc_regmask_split_factor(outer_tiles: int, reduce_tiles: int, target_ctas: int, max_split: int = 8) -> int:
+    if outer_tiles >= target_ctas or reduce_tiles < 8:
+        return 1
+    needed = (target_ctas + outer_tiles - 1) // outer_tiles
+    cap = min(max_split, reduce_tiles // 4)
+    split = 1
+    while split * 2 <= cap and split < needed:
+        split *= 2
+    return split
+
+
+def _triton_tc_regmask_lora_fwd(
+    x_2d: torch.Tensor,
+    a_b: torch.Tensor,
+    drop_ps: list[float],
+    *,
+    seed_salt: int | None = None,
+    gpu_seed: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, int, torch.Tensor | None]:
+    """Coalesced Tensor-Core Register-Mask forward: ``H[b] = (1/(1-p_b)) * ((M_b * X) @ A_b^T)`` with zero
+    ``x_drop_b`` materialization and zero saved bitmask."""
+    n_rows, in_features = x_2d.shape
+    n_branches, rank, _ = a_b.shape
+    r_pad = _pad_rank_tc(rank)
+    bm = 64 if r_pad <= 64 else 32
+    bk = 64
+    num_warps = 4 if n_branches == 1 else 8
+    num_stages = 3 if (n_branches <= 2 and r_pad <= 64) else 2
+
+    salt, active_gpu_seed = _resolve_tc_regmask_seed(x_2d.device, seed_salt, gpu_seed)
+    use_gpu_seed = active_gpu_seed is not None
+    gpu_seed_arg = active_gpu_seed if active_gpu_seed is not None else x_2d
+    (t0, t1, t2, t3), (ik0, ik1, ik2, ik3), _ = _tc_regmask_pad_branch_params(drop_ps)
+
+    m_tiles = triton.cdiv(n_rows, bm)
+    k_tiles = triton.cdiv(in_features, bk)
+    split_k = _tc_regmask_split_factor(m_tiles, k_tiles, target_ctas=128, max_split=8)
+
+    if split_k == 1:
+        h_out = torch.empty((n_branches, n_rows, rank), device=x_2d.device, dtype=x_2d.dtype)
+        h_buf = h_out
+    else:
+        h_buf = torch.empty((split_k, n_branches, n_rows, rank), device=x_2d.device, dtype=torch.float32)
+
+    _tc_regmask_lora_fwd_kernel[(m_tiles, split_k)](
+        x_2d,
+        a_b,
+        h_buf,
+        gpu_seed_arg,
+        n_rows,
+        in_features,
+        salt,
+        t0,
+        t1,
+        t2,
+        t3,
+        ik0,
+        ik1,
+        ik2,
+        ik3,
+        N_BRANCHES=n_branches,
+        R=rank,
+        R_PAD=r_pad,
+        BM=bm,
+        BK=bk,
+        SPLIT_K=split_k,
+        USE_GPU_SEED=use_gpu_seed,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+    if split_k > 1:
+        h_out = h_buf.sum(dim=0).to(x_2d.dtype)
+    return h_out, salt, active_gpu_seed
+
+
+def _triton_tc_regmask_lora_da_bwd(
+    x_2d: torch.Tensor,
+    dh_b: torch.Tensor,
+    drop_ps: list[float],
+    eff_scales: list[float],
+    out_dtype: torch.dtype,
+    *,
+    seed_salt: int,
+    gpu_seed: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Coalesced Tensor-Core Register-Mask ``dA``: ``dA[b] = eff_scale_b * (dH_b^T @ (M_b * X))`` regenerating exact
+    forward masks in registers with zero saved bitmask."""
+    n_rows, in_features = x_2d.shape
+    n_branches, _, rank = dh_b.shape
+    r_pad = _pad_rank_tc(rank)
+    bk = 64 if r_pad <= 64 else 32
+    bm = 64
+    num_warps = 4 if n_branches == 1 else 8
+    num_stages = 3 if (n_branches <= 2 and r_pad <= 64) else 2
+
+    use_gpu_seed = gpu_seed is not None
+    gpu_seed_arg = gpu_seed if gpu_seed is not None else x_2d
+    (t0, t1, t2, t3), _, (es0, es1, es2, es3) = _tc_regmask_pad_branch_params(drop_ps, eff_scales)
+
+    k_tiles = triton.cdiv(in_features, bk)
+    m_tiles = triton.cdiv(n_rows, bm)
+    split_m = _tc_regmask_split_factor(k_tiles, m_tiles, target_ctas=256, max_split=4)
+
+    if split_m == 1:
+        da_out = torch.empty((n_branches, rank, in_features), device=x_2d.device, dtype=out_dtype)
+        da_buf = da_out
+    else:
+        da_buf = torch.empty((split_m, n_branches, rank, in_features), device=x_2d.device, dtype=torch.float32)
+
+    _tc_regmask_lora_da_kernel[(k_tiles, split_m)](
+        x_2d,
+        dh_b,
+        da_buf,
+        gpu_seed_arg,
+        n_rows,
+        in_features,
+        seed_salt,
+        t0,
+        t1,
+        t2,
+        t3,
+        es0,
+        es1,
+        es2,
+        es3,
+        N_BRANCHES=n_branches,
+        R=rank,
+        R_PAD=r_pad,
+        BM=bm,
+        BK=bk,
+        SPLIT_M=split_m,
+        USE_GPU_SEED=use_gpu_seed,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+    if split_m > 1:
+        da_out = da_buf.sum(dim=0).to(out_dtype)
+    return da_out
+
+
+def _triton_tc_regmask_lora_dx_bwd(
+    d_x_2d: torch.Tensor,
+    dh_b: torch.Tensor,
+    a_b: torch.Tensor,
+    drop_ps: list[float],
+    eff_scales: list[float],
+    *,
+    seed_salt: int,
+    gpu_seed: torch.Tensor | None = None,
+) -> None:
+    """Coalesced Tensor-Core Register-Mask ``dX``: ``dX += sum_b (M_b ? eff_scale_b * (dH_b @ A_b) : 0)`` in one
+    coalesced HBM read/write pass over ``dX`` (zero ``dX_lora_b``, zero saved bitmask)."""
+    n_rows, in_features = d_x_2d.shape
+    n_branches, rank, _ = a_b.shape
+    r_pad = _pad_rank_tc(rank)
+    bm = 64
+    bn = 64
+    bk_r = 32 if r_pad >= 32 else 16
+
+    use_gpu_seed = gpu_seed is not None
+    gpu_seed_arg = gpu_seed if gpu_seed is not None else d_x_2d
+    (t0, t1, t2, t3), _, (es0, es1, es2, es3) = _tc_regmask_pad_branch_params(drop_ps, eff_scales)
+
+    grid = (triton.cdiv(n_rows, bm), triton.cdiv(in_features, bn))
+    _tc_regmask_lora_dx_kernel[grid](
+        d_x_2d,
+        dh_b,
+        a_b,
+        gpu_seed_arg,
+        n_rows,
+        in_features,
+        seed_salt,
+        t0,
+        t1,
+        t2,
+        t3,
+        es0,
+        es1,
+        es2,
+        es3,
+        N_BRANCHES=n_branches,
+        R=rank,
+        R_PAD=r_pad,
+        BM=bm,
+        BN=bn,
+        BK_R=bk_r,
+        USE_GPU_SEED=use_gpu_seed,
+        num_warps=4,
+        num_stages=2,
+    )
+
+
+def _tc_regmask_lora_ref(
+    x_2d: torch.Tensor,
+    a_b: torch.Tensor,
+    dh_b: torch.Tensor,
+    dx_init: torch.Tensor,
+    drop_ps: list[float],
+    scalings: list[float],
+    keep_masks: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact pure-PyTorch FP32-accumulated reference matching ``_tc_regmask_lora_{fwd,da,dx}`` algebra."""
+    compute_dtype = x_2d.dtype
+    x_f = x_2d.float()
+    a_f = a_b.float()
+    dh_f = dh_b.float()
+    keep_f = keep_masks.to(torch.float32)
+    n_b = a_b.shape[0]
+    h_list = []
+    da_list = []
+    dx_acc = dx_init.float().clone()
+    for b in range(n_b):
+        inv_keep = 1.0 / (1.0 - drop_ps[b])
+        eff = scalings[b] * inv_keep
+        x_m = x_f * keep_f[b]
+        h_list.append(((x_m @ a_f[b].t()) * inv_keep).to(compute_dtype))
+        da_list.append(((dh_f[b].t() @ x_m) * eff).to(compute_dtype))
+        dx_acc = dx_acc + (dh_f[b] @ a_f[b]) * keep_f[b] * eff
+    return torch.stack(h_list, dim=0), torch.stack(da_list, dim=0), dx_acc.to(compute_dtype)
+
+
+def _select_tc_regmask_lora(
+    device: torch.device,
+    dtype: torch.dtype,
+    rank: int,
+    n_branches: int,
+    *,
+    probe_rows: int = 4096,
+    probe_k: int = 6656,
+) -> bool:
+    """Empirical parity + CUDA-event head-to-head safety gate for Coalesced Tensor-Core Register-Mask LoRA.
+
+    Verifies exact fwd/dA/dX adjoint identities on a deterministic slice and benchmarks full ``(fwd + dA + dX)``
+    wall time against the 1-bit dropout + cuBLAS baseline on ``(probe_rows, probe_k, rank, n_branches)``, selecting
+    TC-RegMask strictly when parity holds AND live GPU latency is strictly lower."""
+    mode = _tc_regmask_lora_env_mode()
+    if mode in ("0", "false", "off", "no"):
+        return False
+    if mode == "force":
+        return True
+    if device.type != "cuda" or triton is None or dtype not in _TENSOR_CORE_DTYPES:
+        return False
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (dev_idx, dtype, int(rank), int(n_branches))
+    cached = _TC_REGMASK_DECISION_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return False
+
+    decision = False
+    try:
+        with torch.no_grad():
+            ps = [0.05] * n_branches
+            scales = [2.0] * n_branches
+            effs = [sc / (1.0 - p) for sc, p in zip(scales, ps, strict=True)]
+
+            # Step A: Exact adjoint + finite parity check on a small deterministic slice.
+            pm, pk = 128, 256
+            px_p = torch.randn((pm, pk), device=device, dtype=dtype)
+            px_p[:, 0] = 0.0
+            pv_p = torch.randn_like(px_p)
+            pa_p = torch.randn((n_branches, rank, pk), device=device, dtype=dtype) * 0.05
+            pdh_p = torch.randn((n_branches, pm, rank), device=device, dtype=dtype) * 0.05
+            pdx0 = torch.randn_like(px_p)
+
+            h_x, _, _ = _triton_tc_regmask_lora_fwd(px_p, pa_p, ps, seed_salt=1337)
+            h_v, _, _ = _triton_tc_regmask_lora_fwd(pv_p, pa_p, ps, seed_salt=1337)
+            da_p = _triton_tc_regmask_lora_da_bwd(px_p, pdh_p, ps, effs, dtype, seed_salt=1337)
+            dx_p = pdx0.clone()
+            _triton_tc_regmask_lora_dx_bwd(dx_p, pdh_p, pa_p, ps, effs, seed_salt=1337)
+
+            parity_ok = bool(torch.isfinite(h_x).all() and torch.isfinite(da_p).all() and torch.isfinite(dx_p).all())
+            if parity_ok:
+                lhs_v = ((dx_p.float() - pdx0.float()) * pv_p.float()).sum()
+                rhs_v = sum(sc * (pdh_p[b].float() * h_v[b].float()).sum() for b, sc in enumerate(scales))
+                parity_ok = bool(torch.allclose(lhs_v, rhs_v, rtol=3e-2, atol=5e-1))
+            if parity_ok:
+                for b in range(n_branches):
+                    lhs_a = (da_p[b].float() * pa_p[b].float()).sum()
+                    rhs_a = scales[b] * (pdh_p[b].float() * h_x[b].float()).sum()
+                    if not bool(torch.allclose(lhs_a, rhs_a, rtol=3e-2, atol=5e-1)):
+                        parity_ok = False
+                        break
+            del px_p, pv_p, pa_p, pdh_p, pdx0, h_x, h_v, da_p, dx_p
+
+            if not parity_ok:
+                logger.warning(
+                    "LoRA TC-RegMask parity check failed for (R=%d, B=%d, dtype=%s); falling back to 1-bit+cuBLAS.",
+                    rank,
+                    n_branches,
+                    dtype,
+                )
+                _TC_REGMASK_DECISION_CACHE[key] = False
+                return False
+
+            # Step B: Head-to-head CUDA-event micro-benchmark on representative Muse shape.
+            free_bytes, _ = torch.cuda.mem_get_info(device)
+            eff_rows = probe_rows if free_bytes >= 4 * 1024**3 else min(probe_rows, 1024)
+            eff_k = probe_k if free_bytes >= 4 * 1024**3 else min(probe_k, 2048)
+
+            bx = torch.empty((eff_rows, eff_k), device=device, dtype=dtype).normal_(std=0.05)
+            ba = torch.empty((n_branches, rank, eff_k), device=device, dtype=dtype).normal_(std=0.05)
+            bdh = torch.empty((n_branches, eff_rows, rank), device=device, dtype=dtype).normal_(std=0.05)
+            bdx = torch.empty((eff_rows, eff_k), device=device, dtype=dtype).normal_(std=0.05)
+            w6_seeds = [17 + i * 31 for i in range(n_branches)]
+
+            def _run_tc(_bx=bx, _ba=ba, _bdh=bdh, _bdx=bdx):
+                _triton_tc_regmask_lora_fwd(_bx, _ba, ps, seed_salt=77)
+                _triton_tc_regmask_lora_da_bwd(_bx, _bdh, ps, effs, dtype, seed_salt=77)
+                _triton_tc_regmask_lora_dx_bwd(_bdx, _bdh, _ba, ps, effs, seed_salt=77)
+
+            def _run_w6(_bx=bx, _ba=ba, _bdh=bdh, _bdx=bdx):
+                xd_b, bm_b = _triton_multi_branch_dropout_fwd(_bx, ps, need_mask=True, seeds=w6_seeds)
+                if n_branches == 1:
+                    _ = torch.mm(xd_b[0], _ba[0].t())
+                    _ = _mm_lora_grad(_bdh[0].t(), xd_b[0], 2.0, dtype, dtype)
+                    dxl = torch.mm(_bdh[0], _ba[0]).unsqueeze(0)
+                else:
+                    _ = torch.bmm(xd_b, _ba.transpose(1, 2))
+                    _ = _bmm_lora_grad(_bdh.transpose(1, 2), xd_b, 2.0, dtype, dtype)
+                    dxl = torch.bmm(_bdh, _ba)
+                assert bm_b is not None
+                _triton_multi_branch_masked_scale_add_1bit(_bdx, dxl, bm_b, effs)
+
+            t_tc = _time_cuda_ms(_run_tc, warmup=3, iters=10)
+            t_w6 = _time_cuda_ms(_run_w6, warmup=3, iters=10)
+            del _run_tc, _run_w6, bx, ba, bdh, bdx
+            decision = t_tc < t_w6
+            if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+                logger.info(
+                    "LoRA TC-RegMask A/B (M=%d,K=%d,R=%d,B=%d,dtype=%s): tc_regmask=%.3fms vs 1bit_cublas=%.3fms "
+                    "(%.2fx) -> %s",
+                    eff_rows,
+                    eff_k,
+                    rank,
+                    n_branches,
+                    dtype,
+                    t_tc,
+                    t_w6,
+                    (t_w6 / t_tc) if t_tc > 0 else 0.0,
+                    "TC-RegMask" if decision else "1bit+cuBLAS",
+                )
+    except Exception as exc:
+        logger.debug("LoRA TC-RegMask probe skipped (%s: %s); using 1bit+cuBLAS.", type(exc).__name__, exc)
+        decision = False
+    _TC_REGMASK_DECISION_CACHE[key] = decision
+    return decision
+
 
 def _mm_fp32_out(lhs: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
     """Compute ``lhs @ rhs`` accumulating and returning FP32 on Hopper cuBLAS WGMMA (or CPU ``mm_fp32``)."""
@@ -2905,7 +3762,12 @@ def _fused_lora_linear_no_grad(
 
         out_2d = F.linear(x_2d, base_w_c, base_b_c)
         if training and dropout_p > 0.0:
-            if _can_use_sparse_complement_lora(x_2d, [dropout_p], a_c.shape[0], 1):
+            if _can_use_tc_regmask_lora(x_2d, [dropout_p], a_c.shape[0], 1) and _select_tc_regmask_lora(
+                x_2d.device, x_2d.dtype, a_c.shape[0], 1
+            ):
+                h_b, _, _ = _triton_tc_regmask_lora_fwd(x_2d, a_c.unsqueeze(0), [dropout_p])
+                h = h_b[0]
+            elif _can_use_sparse_complement_lora(x_2d, [dropout_p], a_c.shape[0], 1):
                 h_b, _, _ = _triton_sc_lora_fwd(x_2d, a_c.t().contiguous(), [dropout_p], rank=a_c.shape[0])
                 h = h_b[0]
             elif _can_use_fused_zero_drop_lora(x_2d, [dropout_p], a_c.shape[0], 1):
@@ -2958,6 +3820,8 @@ class _FusedLoraLinear(torch.autograd.Function):
         ctx.empty = n_rows == 0
         ctx.is_bitmask = False
         ctx.zero_drop_mode = False
+        ctx.tc_regmask_mode = False
+        ctx.tc_seed_salt = 0
         ctx.sc_mode = False
         ctx.sc_seeds = ()
         ctx.use_fused_dx = False
@@ -2985,13 +3849,32 @@ class _FusedLoraLinear(torch.autograd.Function):
             mask_batched: torch.Tensor | None = None
             a_saved = a_c
             region = active_tape_sac_region() if needs_a else None
-            use_sc = use_dropout and _can_use_sparse_complement_lora(x_2d, [dropout_p], a_c.shape[0], 1)
+            use_tc = (
+                use_dropout
+                and _can_use_tc_regmask_lora(x_2d, [dropout_p], a_c.shape[0], 1)
+                and _select_tc_regmask_lora(x_2d.device, x_2d.dtype, a_c.shape[0], 1)
+            )
+            use_sc = use_dropout and not use_tc and _can_use_sparse_complement_lora(x_2d, [dropout_p], a_c.shape[0], 1)
             use_zero_drop = False
             use_fused_dx = False
-            if use_dropout and not use_sc and _can_use_fused_zero_drop_lora(x_2d, [dropout_p], a_c.shape[0], 1):
+            if (
+                use_dropout
+                and not use_tc
+                and not use_sc
+                and _can_use_fused_zero_drop_lora(x_2d, [dropout_p], a_c.shape[0], 1)
+            ):
                 use_zero_drop, use_fused_dx = _select_lora_dropout_strategy(x_2d, a_c.shape[0], 1)
 
-            if use_sc:
+            if use_tc:
+                h_b, tc_salt, tc_gpu_seed = _triton_tc_regmask_lora_fwd(x_2d, a_c.unsqueeze(0), [dropout_p])
+                h = h_b[0]
+                x_saved = x_2d
+                mask_batched = tc_gpu_seed
+                ctx.tc_regmask_mode = True
+                ctx.tc_seed_salt = tc_salt
+                if region is not None and region.dry_run and region.is_registered(x_2d):
+                    region.record_dry_run_saved(x_2d)
+            elif use_sc:
                 a_t_c = a_c.t().contiguous()
                 h_b, sc_seeds, sc_gpu_seed = _triton_sc_lora_fwd(x_2d, a_t_c, [dropout_p], rank=a_c.shape[0])
                 h = h_b[0]
@@ -3053,7 +3936,10 @@ class _FusedLoraLinear(torch.autograd.Function):
         save_h = h if needs_b else None
         save_mask = (
             mask_batched
-            if (mask_batched is not None and (needs_x or ((ctx.zero_drop_mode or ctx.sc_mode) and needs_a)))
+            if (
+                mask_batched is not None
+                and (needs_x or ((ctx.zero_drop_mode or ctx.sc_mode or ctx.tc_regmask_mode) and needs_a))
+            )
             else None
         )
         ctx.save_for_backward(save_x, save_h, save_mask, base_w_c, a_saved, b_c)
@@ -3088,7 +3974,18 @@ class _FusedLoraLinear(torch.autograd.Function):
 
             d_a: torch.Tensor | None = None
             if needs_a:
-                if ctx.sc_mode:
+                if ctx.tc_regmask_mode:
+                    eff_scale = scaling / (1.0 - ctx.dropout_p)
+                    d_a = _triton_tc_regmask_lora_da_bwd(
+                        x_saved,
+                        d_h.unsqueeze(0),
+                        [ctx.dropout_p],
+                        [eff_scale],
+                        ctx.a_dtype,
+                        seed_salt=ctx.tc_seed_salt,
+                        gpu_seed=mask_batched,
+                    )[0]
+                elif ctx.sc_mode:
                     eff_scale = scaling / (1.0 - ctx.dropout_p)
                     d_a = _triton_sc_lora_da_bwd(
                         x_saved,
@@ -3111,7 +4008,18 @@ class _FusedLoraLinear(torch.autograd.Function):
             d_x: torch.Tensor | None = None
             if needs_x:
                 d_x_2d = torch.mm(d_out_2d, base_w_c)
-                if ctx.sc_mode:
+                if ctx.tc_regmask_mode:
+                    eff_scale = scaling / (1.0 - ctx.dropout_p)
+                    _triton_tc_regmask_lora_dx_bwd(
+                        d_x_2d,
+                        d_h.unsqueeze(0),
+                        a_c.unsqueeze(0),
+                        [ctx.dropout_p],
+                        [eff_scale],
+                        seed_salt=ctx.tc_seed_salt,
+                        gpu_seed=mask_batched,
+                    )
+                elif ctx.sc_mode:
                     eff_scale = scaling / (1.0 - ctx.dropout_p)
                     _triton_sc_lora_dx_bwd(
                         d_x_2d,
@@ -3215,6 +4123,16 @@ def _fused_packed_lora_no_grad(
             for grp in _chunk_indices(drop_idx, _MAX_DROPOUT_BRANCHES):
                 drop_ps_list = [lora_meta[j][3] for j in grp]
                 equal_rank = len({a_cs[j].shape[0] for j in grp}) == 1
+                if (
+                    equal_rank
+                    and _can_use_tc_regmask_lora(x_2d, drop_ps_list, a_cs[grp[0]].shape[0], len(grp))
+                    and _select_tc_regmask_lora(x_2d.device, x_2d.dtype, a_cs[grp[0]].shape[0], len(grp))
+                ):
+                    a_b = a_cs[grp[0]].unsqueeze(0) if len(grp) == 1 else torch.stack([a_cs[j] for j in grp], dim=0)
+                    h_b, _, _ = _triton_tc_regmask_lora_fwd(x_2d, a_b, drop_ps_list)
+                    for k, j in enumerate(grp):
+                        h_list[j] = h_b[k]
+                    continue
                 if equal_rank and _can_use_sparse_complement_lora(x_2d, drop_ps_list, a_cs[grp[0]].shape[0], len(grp)):
                     a_t_cat = (
                         a_cs[grp[0]].t().contiguous()
@@ -3302,6 +4220,8 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
         ctx.drop_groups = ()
         ctx.drop_is_bitmask = ()
         ctx.drop_zero_mode = ()
+        ctx.drop_tc_mode = ()
+        ctx.drop_tc_salts = ()
         ctx.drop_sc_mode = ()
         ctx.drop_sc_seeds = ()
         ctx.drop_use_fused_dx = ()
@@ -3358,6 +4278,8 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
             bundled_in_a_group = [False] * n_lora
             drop_is_bitmask: list[bool] = []
             drop_zero_mode: list[bool] = []
+            drop_tc_mode: list[bool] = []
+            drop_tc_salts: list[int] = []
             drop_sc_mode: list[bool] = []
             drop_sc_seeds: list[tuple[int, ...]] = []
             drop_use_fused_dx: list[bool] = []
@@ -3393,6 +4315,38 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                     grp_needs_a = any(needs_a[j] for j in grp)
                     drop_ps_list = [lora_meta[j][3] for j in grp]
                     equal_rank = len({ranks[j] for j in grp}) == 1
+                    use_tc = (
+                        equal_rank
+                        and _can_use_tc_regmask_lora(x_2d, drop_ps_list, ranks[grp[0]], len(grp))
+                        and _select_tc_regmask_lora(x_2d.device, x_2d.dtype, ranks[grp[0]], len(grp))
+                    )
+                    if use_tc:
+                        a_b = (
+                            a_cs[grp[0]].unsqueeze(0) if len(grp) == 1 else torch.stack([a_cs[j] for j in grp], dim=0)
+                        )
+                        h_b, tc_salt, tc_gpu_seed = _triton_tc_regmask_lora_fwd(x_2d, a_b, drop_ps_list)
+                        for k, j in enumerate(grp):
+                            h_list[j] = h_b[k]
+                            if len(grp) >= 2:
+                                bundled_in_a_group[j] = True
+                        saved_a_groups.append(a_b if (needs_x and len(grp) >= 2) else None)
+                        saved_x_drop_groups.append(None)
+                        saved_mask_groups.append(
+                            tc_gpu_seed if (tc_gpu_seed is not None and (needs_x or grp_needs_a)) else None
+                        )
+                        drop_is_bitmask.append(False)
+                        drop_zero_mode.append(False)
+                        drop_tc_mode.append(True)
+                        drop_tc_salts.append(tc_salt)
+                        drop_sc_mode.append(False)
+                        drop_sc_seeds.append(())
+                        drop_use_fused_dx.append(False)
+                        if grp_needs_a:
+                            any_zero_drop_needs_a = True
+                            if region is not None and region.dry_run and region.is_registered(x_2d):
+                                region.record_dry_run_saved(x_2d)
+                        continue
+
                     use_sc = equal_rank and _can_use_sparse_complement_lora(
                         x_2d, drop_ps_list, ranks[grp[0]], len(grp)
                     )
@@ -3415,6 +4369,8 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                         )
                         drop_is_bitmask.append(False)
                         drop_zero_mode.append(False)
+                        drop_tc_mode.append(False)
+                        drop_tc_salts.append(0)
                         drop_sc_mode.append(True)
                         drop_sc_seeds.append(tuple(sc_seeds))
                         drop_use_fused_dx.append(False)
@@ -3444,6 +4400,8 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                         saved_mask_groups.append(mask_b if (mask_b is not None and (needs_x or grp_needs_a)) else None)
                         drop_is_bitmask.append(True)
                         drop_zero_mode.append(True)
+                        drop_tc_mode.append(False)
+                        drop_tc_salts.append(0)
                         drop_sc_mode.append(False)
                         drop_sc_seeds.append(())
                         drop_use_fused_dx.append(use_fused_dx)
@@ -3463,6 +4421,8 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                     x_drop_b, mask_b, is_bitmask = _apply_dropout_group_fwd(x_2d, drop_ps_list, need_mask=need_mask)
                     drop_is_bitmask.append(is_bitmask)
                     drop_zero_mode.append(False)
+                    drop_tc_mode.append(False)
+                    drop_tc_salts.append(0)
                     drop_sc_mode.append(False)
                     drop_sc_seeds.append(())
                     drop_use_fused_dx.append(use_fused_dx and is_bitmask and equal_rank)
@@ -3510,6 +4470,8 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
         ctx.drop_groups = drop_groups
         ctx.drop_is_bitmask = tuple(drop_is_bitmask)
         ctx.drop_zero_mode = tuple(drop_zero_mode)
+        ctx.drop_tc_mode = tuple(drop_tc_mode)
+        ctx.drop_tc_salts = tuple(drop_tc_salts)
         ctx.drop_sc_mode = tuple(drop_sc_mode)
         ctx.drop_sc_seeds = tuple(drop_sc_seeds)
         ctx.drop_use_fused_dx = tuple(drop_use_fused_dx)
@@ -3664,6 +4626,50 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                     if not active_positions:
                         continue
                     dh_b = dh_groups[g_idx]
+                    if ctx.drop_tc_mode[g_idx]:
+                        tc_gpu_seed = mask_groups[g_idx]
+                        tc_salt = ctx.drop_tc_salts[g_idx]
+                        drop_ps_g = [lora_meta[j][3] for j in grp]
+                        assert shared_x is not None
+                        if len(grp) == 1:
+                            j = grp[0]
+                            eff = lora_meta[j][2] / (1.0 - lora_meta[j][3])
+                            d_a_list[j] = _triton_tc_regmask_lora_da_bwd(
+                                shared_x,
+                                d_h_list[j].unsqueeze(0),
+                                drop_ps_g,
+                                [eff],
+                                ctx.a_dtypes[j],
+                                seed_salt=tc_salt,
+                                gpu_seed=tc_gpu_seed,
+                            )[0]
+                        else:
+                            if dh_b is not None:
+                                dh_arg = dh_b
+                            else:
+                                dh_arg = torch.zeros(
+                                    (len(grp), n_rows, ranks[grp[0]]), device=device, dtype=compute_dtype
+                                )
+                                for k in active_positions:
+                                    dh_arg[k].copy_(d_h_list[grp[k]])
+                            effs = [(lora_meta[j][2] / (1.0 - lora_meta[j][3])) if needs_a[j] else 0.0 for j in grp]
+                            same_dt = len({ctx.a_dtypes[grp[k]] for k in active_positions}) == 1
+                            out_dt = ctx.a_dtypes[grp[active_positions[0]]] if same_dt else torch.float32
+                            da_b = _triton_tc_regmask_lora_da_bwd(
+                                shared_x,
+                                dh_arg,
+                                drop_ps_g,
+                                effs,
+                                out_dt,
+                                seed_salt=tc_salt,
+                                gpu_seed=tc_gpu_seed,
+                            )
+                            for k in active_positions:
+                                j = grp[k]
+                                g_da = da_b[k]
+                                d_a_list[j] = g_da if g_da.dtype == ctx.a_dtypes[j] else g_da.to(ctx.a_dtypes[j])
+                        continue
+
                     if ctx.drop_sc_mode[g_idx]:
                         sc_gpu_seed = mask_groups[g_idx]
                         sc_seeds = list(ctx.drop_sc_seeds[g_idx])
@@ -3794,6 +4800,20 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                         dh_b = dh_groups[g_idx]
                         a_b = a_groups[g_idx]
                         eff_scales = [lora_meta[j][2] / (1.0 - lora_meta[j][3]) for j in grp]
+                        if ctx.drop_tc_mode[g_idx]:
+                            dh_arg = d_h_list[grp[0]].unsqueeze(0) if len(grp) == 1 else dh_b
+                            a_arg = a_cs[grp[0]].unsqueeze(0) if len(grp) == 1 else a_b
+                            assert dh_arg is not None and a_arg is not None
+                            _triton_tc_regmask_lora_dx_bwd(
+                                d_x_2d,
+                                dh_arg,
+                                a_arg,
+                                [lora_meta[j][3] for j in grp],
+                                eff_scales,
+                                seed_salt=ctx.drop_tc_salts[g_idx],
+                                gpu_seed=mask_b,
+                            )
+                            continue
                         if ctx.drop_sc_mode[g_idx]:
                             assert a_b is not None
                             dh_cat = d_h_list[grp[0]] if len(grp) == 1 else dh_b
@@ -4092,11 +5112,11 @@ def warm_fused_lora_kernels(
     device: torch.device,
     dtype: torch.dtype,
     *,
-    ranks: tuple[int, ...] = (32, 64),
+    ranks: tuple[int, ...] = (16, 32, 64),
     branch_counts: tuple[int, ...] = (1, 2, 3, 4),
 ) -> None:
-    """Compile the 1-bit dropout, zero-HBM-drop fused LoRA-A/dA/dX, and GPU-seed Triton kernels at load time so
-    step 1 and CUDA Graph capture compile nothing."""
+    """Compile the 1-bit dropout, TC-RegMask fused LoRA, and GPU-seed Triton kernels at load time and run the
+    head-to-head parity + CUDA-event timing safety gate so step 1 and CUDA Graph capture compile nothing."""
     if triton is None or device.type != "cuda" or dtype not in _FUSED_DTYPES:
         return
     # Aligned (numel % 8 == 0) tiny tensor compiles the hot 128-bit vectorized binaries in milliseconds.
@@ -4104,6 +5124,8 @@ def warm_fused_lora_kernels(
     dx_aligned = torch.empty((32, 64), device=device, dtype=dtype)
     gpu_seed = torch.ones((), device=device, dtype=torch.int64)
     warm_zero_drop = _lora_zero_drop_env_mode() not in ("0", "false", "off", "no")
+    warm_tc_regmask = tc_regmask_lora_enabled() and not sparse_complement_lora_enabled() and not warm_zero_drop
+    sorted_ranks = sorted(set(ranks))
     for n_b in sorted(set(branch_counts)):
         if not 1 <= n_b <= _MAX_DROPOUT_BRANCHES:
             continue
@@ -4115,8 +5137,24 @@ def warm_fused_lora_kernels(
         assert bitmask_b is not None
         _triton_apply_bitmask_scale(x_aligned, bitmask_b, tuple(ps))
         _triton_multi_branch_masked_scale_add_1bit(dx_aligned, x_drop_b, bitmask_b, eff_scales)
+        if warm_tc_regmask and dtype in _TENSOR_CORE_DTYPES:
+            for r in sorted_ranks:
+                if not 1 <= r <= _TC_REGMASK_MAX_RANK:
+                    continue
+                a_b = torch.empty((n_b, r, 64), device=device, dtype=dtype)
+                dh_b = torch.empty((n_b, 32, r), device=device, dtype=dtype)
+                _, tc_salt, _ = _triton_tc_regmask_lora_fwd(x_aligned, a_b, ps)
+                _triton_tc_regmask_lora_fwd(x_aligned, a_b, ps, gpu_seed=gpu_seed)
+                _triton_tc_regmask_lora_da_bwd(x_aligned, dh_b, ps, eff_scales, dtype, seed_salt=tc_salt)
+                _triton_tc_regmask_lora_da_bwd(
+                    x_aligned, dh_b, ps, eff_scales, dtype, seed_salt=tc_salt, gpu_seed=gpu_seed
+                )
+                _triton_tc_regmask_lora_dx_bwd(dx_aligned, dh_b, a_b, ps, eff_scales, seed_salt=tc_salt)
+                _triton_tc_regmask_lora_dx_bwd(
+                    dx_aligned, dh_b, a_b, ps, eff_scales, seed_salt=tc_salt, gpu_seed=gpu_seed
+                )
         if sparse_complement_lora_enabled():
-            for r in sorted(set(ranks)):
+            for r in sorted_ranks:
                 if not 1 <= r <= _SC_MAX_RANK:
                     continue
                 a_t_cat = torch.empty((64, n_b * r), device=device, dtype=dtype)
@@ -4132,7 +5170,7 @@ def warm_fused_lora_kernels(
                 _triton_sc_lora_dx_bwd(dx_aligned, dh_cat, a_t_cat, ps, eff_scales, sc_seeds, None, rank=r)
                 _triton_sc_lora_dx_bwd(dx_aligned, dh_cat, a_t_cat, ps, eff_scales, sc_seeds, gpu_seed, rank=r)
         if warm_zero_drop and dtype in _TENSOR_CORE_DTYPES:
-            for r in sorted(set(ranks)):
+            for r in sorted_ranks:
                 if not 1 <= r <= _LORA_FUSED_MAX_RANK:
                     continue
                 a_b = torch.empty((n_b, r, 64), device=device, dtype=dtype)
@@ -4142,6 +5180,18 @@ def warm_fused_lora_kernels(
                 assert bm_f is not None
                 _triton_fused_1bit_lora_da_bwd(x_aligned, dh_b, bm_f, eff_scales, dtype)
                 _triton_fused_1bit_lora_dx_add_group(dx_aligned, dh_b, a_b, bm_f, eff_scales)
+
+    # Run empirical head-to-head parity + CUDA-event benchmark on representative Muse shape (4096, 6656) so
+    # TC-RegMask engages strictly when faster on the active GPU (and pre-warms exact Split-K/Split-M variants).
+    if warm_tc_regmask and dtype in _TENSOR_CORE_DTYPES and not torch.cuda.is_current_stream_capturing():
+        gate_pairs = {(16, 3)}
+        for r in sorted_ranks:
+            if 1 <= r <= _TC_REGMASK_MAX_RANK:
+                for n_b in sorted(set(branch_counts)):
+                    if 1 <= n_b <= _MAX_DROPOUT_BRANCHES:
+                        gate_pairs.add((r, n_b))
+        for r, n_b in sorted(gate_pairs):
+            _select_tc_regmask_lora(device, dtype, r, n_b, probe_rows=4096, probe_k=6656)
 
 
 def _time_cuda_ms(fn, *, warmup: int, iters: int) -> float:

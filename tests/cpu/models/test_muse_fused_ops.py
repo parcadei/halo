@@ -2282,6 +2282,11 @@ def test_sparse_complement_lora_gating_and_env_switches(monkeypatch):
     monkeypatch.delenv("HALO_LORA_ZERO_DROP", raising=False)
 
     x_ok = _FakeCudaTensor()
+    # Sparse-Complement LoRA is opt-in only by default (HALO_LORA_SPARSE_COMPLEMENT=0).
+    assert fl.sparse_complement_lora_enabled() is False
+    assert fl._can_use_sparse_complement_lora(x_ok, [0.05], rank=64, n_branches=1) is False
+
+    monkeypatch.setenv("HALO_LORA_SPARSE_COMPLEMENT", "1")
     assert fl.sparse_complement_lora_enabled() is True
     assert fl._can_use_sparse_complement_lora(x_ok, [0.05, 0.05], rank=64, n_branches=2) is True
     assert fl._can_use_sparse_complement_lora(x_ok, [0.15], rank=128, n_branches=1) is True
@@ -2364,35 +2369,42 @@ def test_sparse_complement_lora_cuda_kernels_match_reference_and_adjoint(monkeyp
         x[:, 0] = 0.0
         a_list = [torch.randn((rank, in_f), device=device, dtype=torch.bfloat16) * 0.05 for _ in range(n_b)]
         dh_list = [torch.randn((n_rows, rank), device=device, dtype=torch.bfloat16) * 0.05 for _ in range(n_b)]
+        a_t_cat = torch.cat(a_list, dim=0).t().contiguous()
+        dh_cat = torch.cat(dh_list, dim=1).contiguous()
         dx_init = torch.randn((n_rows, in_f), device=device, dtype=torch.bfloat16)
         ps = [0.05] * n_b
         scales = [2.0] * n_b
+        effs = [s / (1.0 - p) for s, p in zip(scales, ps, strict=True)]
         seeds = [211 + 41 * i for i in range(n_b)]
 
-        h_list = fl._triton_sc_lora_fwd(x, a_list, ps, seeds=seeds)
-        da_list = fl._triton_sc_lora_da_bwd(x, dh_list, ps, scales, [torch.bfloat16] * n_b, seeds=seeds)
+        h_b, _, _ = fl._triton_sc_lora_fwd(x, a_t_cat, ps, rank=rank, seeds=seeds)
+        da_list = fl._triton_sc_lora_da_bwd(
+            x, dh_cat, ps, effs, seeds, None, rank=rank, target_dtypes=[torch.bfloat16] * n_b
+        )
         dx_got = dx_init.clone()
-        fl._triton_sc_lora_dx_bwd(dx_got, dh_list, a_list, ps, scales, seeds=seeds)
+        fl._triton_sc_lora_dx_bwd(dx_got, dh_cat, a_t_cat, ps, effs, seeds, None, rank=rank)
         dx_lora = dx_got.float() - dx_init.float()
 
         # Adjoint #1: <dX_lora, v> == sum_b s_b * <dH_b, h_b(v)> on an independent direction v (proves exact mask match!).
         v = torch.randn_like(x)
-        hv_list = fl._triton_sc_lora_fwd(v, a_list, ps, seeds=seeds)
+        hv_b, _, _ = fl._triton_sc_lora_fwd(v, a_t_cat, ps, rank=rank, seeds=seeds)
         lhs_v = (dx_lora * v.float()).sum()
-        rhs_v = sum(sc * (dh_list[b].float() * hv_list[b].float()).sum() for b, sc in enumerate(scales))
+        rhs_v = sum(sc * (dh_list[b].float() * hv_b[b].float()).sum() for b, sc in enumerate(scales))
         torch.testing.assert_close(lhs_v, rhs_v, atol=5e-1, rtol=3e-2)
 
         # Adjoint #2: <dA_b, A_b> == s_b * <dH_b, h_b(x)>.
         for b in range(n_b):
-            lhs_a = (da_list[b].float() * a_list[b].float()).sum()
-            rhs_a = scales[b] * (dh_list[b].float() * h_list[b].float()).sum()
+            da_b = da_list[b]
+            assert da_b is not None
+            lhs_a = (da_b.float() * a_list[b].float()).sum()
+            rhs_a = scales[b] * (dh_list[b].float() * h_b[b].float()).sum()
             torch.testing.assert_close(lhs_a, rhs_a, atol=5e-1, rtol=3e-2)
 
         # GPU-scalar seed progression yields distinct dropout outputs without CPU sync.
         gpu_seed = torch.tensor(5, device=device, dtype=torch.int64)
-        h_g1 = fl._triton_sc_lora_fwd(x, a_list, ps, seeds=seeds, gpu_seed=gpu_seed)
+        h_g1, _, _ = fl._triton_sc_lora_fwd(x, a_t_cat, ps, rank=rank, seeds=seeds, gpu_seed=gpu_seed)
         gpu_seed.add_(1)
-        h_g2 = fl._triton_sc_lora_fwd(x, a_list, ps, seeds=seeds, gpu_seed=gpu_seed)
+        h_g2, _, _ = fl._triton_sc_lora_fwd(x, a_t_cat, ps, rank=rank, seeds=seeds, gpu_seed=gpu_seed)
         assert not torch.equal(h_g1[0], h_g2[0])
 
     # End-to-end autograd + warm_fused_lora_kernels smoke with SC-LoRA active.
@@ -2412,6 +2424,284 @@ def test_sparse_complement_lora_cuda_kernels_match_reference_and_adjoint(monkeyp
     for m in mods:
         assert m.lora_A["default"].weight.grad is not None and torch.isfinite(m.lora_A["default"].weight.grad).all()
         assert m.lora_B["default"].weight.grad is not None and torch.isfinite(m.lora_B["default"].weight.grad).all()
+
+
+def test_tc_regmask_lora_gating_reference_gradcheck_and_autogate_cpu(monkeypatch):
+    """Coalesced Tensor-Core Register-Mask LoRA gating, pure-PyTorch reference + float64 gradcheck, split-factor
+    invariants, and empirical parity + CUDA-event auto-selector safety gate behave deterministically on CPU."""
+    fl = fused_lora
+
+    class _FakeCudaTensor:
+        def __init__(self, shape=(64, 256), dtype=torch.bfloat16, is_cuda=True):
+            self.shape = shape
+            self.dtype = dtype
+            self.is_cuda = is_cuda
+
+    # 1. Eligibility & env switch hierarchy.
+    monkeypatch.setattr(fl, "triton", object())
+    monkeypatch.delenv("HALO_LORA_TC_REGMASK", raising=False)
+    monkeypatch.delenv("HALO_LORA_SPARSE_COMPLEMENT", raising=False)
+    monkeypatch.delenv("HALO_LORA_ZERO_DROP", raising=False)
+    x_bf16 = _FakeCudaTensor()
+    assert fl.tc_regmask_lora_enabled() is True
+    assert fl._can_use_tc_regmask_lora(x_bf16, [0.05, 0.05, 0.05], rank=64, n_branches=3) is True
+    assert fl._can_use_tc_regmask_lora(x_bf16, [0.25], rank=16, n_branches=1) is True
+    assert fl._can_use_tc_regmask_lora(x_bf16, [0.0], rank=16, n_branches=1) is False
+    assert fl._can_use_tc_regmask_lora(_FakeCudaTensor(dtype=torch.float32), [0.05], rank=16, n_branches=1) is False
+    assert fl._can_use_tc_regmask_lora(x_bf16, [0.05], rank=129, n_branches=1) is False
+    assert fl._can_use_tc_regmask_lora(x_bf16, [0.05] * 5, rank=16, n_branches=5) is False
+
+    monkeypatch.setenv("HALO_LORA_TC_REGMASK", "0")
+    assert fl.tc_regmask_lora_enabled() is False
+    assert fl._can_use_tc_regmask_lora(x_bf16, [0.05], rank=16, n_branches=1) is False
+
+    monkeypatch.setenv("HALO_LORA_TC_REGMASK", "1")
+    monkeypatch.setenv("HALO_LORA_SPARSE_COMPLEMENT", "1")
+    assert fl._can_use_tc_regmask_lora(x_bf16, [0.05], rank=16, n_branches=1) is False
+    monkeypatch.delenv("HALO_LORA_SPARSE_COMPLEMENT", raising=False)
+
+    monkeypatch.setenv("HALO_LORA_ZERO_DROP", "1")
+    assert fl._can_use_tc_regmask_lora(x_bf16, [0.05], rank=16, n_branches=1) is False
+    monkeypatch.delenv("HALO_LORA_ZERO_DROP", raising=False)
+
+    # 2. Split-K / Split-M factor invariants (powers of 2, bounded, saturates to 1 when outer tiles suffice).
+    assert fl._tc_regmask_split_factor(64, 104, target_ctas=128, max_split=8) == 2
+    assert fl._tc_regmask_split_factor(16, 104, target_ctas=128, max_split=8) == 8
+    assert fl._tc_regmask_split_factor(128, 104, target_ctas=128, max_split=8) == 1
+    assert fl._tc_regmask_split_factor(104, 64, target_ctas=256, max_split=4) == 4
+    assert fl._tc_regmask_split_factor(1, 2, target_ctas=128, max_split=8) == 1
+
+    # 3. Exact reference parity vs direct PyTorch autograd + float64 finite-difference gradcheck.
+    torch.manual_seed(91)
+    for n_b in (1, 2, 3, 4):
+        for p in (0.05, 0.25):
+            for dtype, atol, rtol in ((torch.float32, 1e-4, 1e-4), (torch.bfloat16, 4e-2, 4e-2)):
+                n_rows, in_f, rank = 24, 64, 8
+                x = torch.randn((n_rows, in_f), dtype=dtype)
+                x[:, 0] = 0.0
+                a_b = torch.randn((n_b, rank, in_f), dtype=dtype) * 0.1
+                dh_b = torch.randn((n_b, n_rows, rank), dtype=dtype) * 0.1
+                dx_init = torch.randn((n_rows, in_f), dtype=dtype)
+                keep_masks = torch.rand((n_b, n_rows, in_f)) >= p
+                ps = [p] * n_b
+                scales = [1.5 + 0.2 * b for b in range(n_b)]
+
+                h_got, da_got, dx_got = fl._tc_regmask_lora_ref(x, a_b, dh_b, dx_init, ps, scales, keep_masks)
+                x_r = x.float().detach().clone().requires_grad_(True)
+                a_r = a_b.float().detach().clone().requires_grad_(True)
+                loss = torch.zeros((), dtype=torch.float32)
+                for b in range(n_b):
+                    h_r = ((x_r * keep_masks[b].float()) @ a_r[b].t()) * (1.0 / (1.0 - p))
+                    torch.testing.assert_close(h_got[b].float(), h_r, atol=atol, rtol=rtol)
+                    loss = loss + scales[b] * (h_r * dh_b[b].float()).sum()
+                loss.backward()
+                torch.testing.assert_close(da_got.float(), a_r.grad, atol=atol, rtol=rtol)
+                torch.testing.assert_close(dx_got.float() - dx_init.float(), x_r.grad, atol=atol, rtol=rtol)
+
+    x64 = torch.randn((6, 10), dtype=torch.float64, requires_grad=True)
+    a64 = torch.randn((4, 10), dtype=torch.float64, requires_grad=True)
+    km64 = (torch.rand((6, 10)) >= 0.15).to(torch.float64)
+    assert torch.autograd.gradcheck(
+        lambda xt, at: ((xt * km64) @ at.t()) * (1.0 / 0.85), (x64, a64), eps=1e-6, atol=1e-5, rtol=1e-4
+    )
+
+    # 4. Empirical safety gate: selects True only when parity holds AND tc < w6; rejects on slower timing or bad parity.
+    monkeypatch.setattr(fl, "_TC_REGMASK_DECISION_CACHE", {})
+    fake_cuda = torch.device("cuda", 0)
+    real_empty = torch.empty
+    real_randn = torch.randn
+
+    def _cpu_empty(*size, device=None, **kw):
+        return real_empty(*size, device="cpu" if device == fake_cuda else device, **kw)
+
+    def _cpu_randn(*size, device=None, **kw):
+        return real_randn(*size, device="cpu" if device == fake_cuda else device, **kw)
+
+    monkeypatch.setattr(torch, "empty", _cpu_empty)
+    monkeypatch.setattr(torch, "randn", _cpu_randn)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None: (100 * 1024**3, 140 * 1024**3))
+    capturing = [False]
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
+
+    corrupt_dx = [False]
+
+    def _mock_mask(shape, salt):
+        g = torch.Generator(device="cpu").manual_seed(salt)
+        return torch.rand(shape, generator=g) >= 0.05
+
+    def _mock_tc_fwd(x_2d, a_b, drop_ps, *, seed_salt=None, gpu_seed=None):
+        salt = 1337 if seed_salt is None else seed_salt
+        km = _mock_mask((a_b.shape[0], *x_2d.shape), salt)
+        h_b, _, _ = fl._tc_regmask_lora_ref(
+            x_2d,
+            a_b,
+            torch.zeros((a_b.shape[0], x_2d.shape[0], a_b.shape[1]), dtype=x_2d.dtype),
+            x_2d,
+            drop_ps,
+            [1.0] * a_b.shape[0],
+            km,
+        )
+        return h_b, salt, gpu_seed
+
+    def _mock_tc_da(x_2d, dh_b, drop_ps, eff_scales, out_dtype, *, seed_salt, gpu_seed=None):
+        km = _mock_mask((dh_b.shape[0], *x_2d.shape), seed_salt)
+        scales = [es * (1.0 - p) for es, p in zip(eff_scales, drop_ps, strict=True)]
+        _, da_b, _ = fl._tc_regmask_lora_ref(
+            x_2d,
+            torch.zeros((dh_b.shape[0], dh_b.shape[2], x_2d.shape[1]), dtype=x_2d.dtype),
+            dh_b,
+            x_2d,
+            drop_ps,
+            scales,
+            km,
+        )
+        return da_b.to(out_dtype)
+
+    def _mock_tc_dx(dx, dh_b, a_b, drop_ps, eff_scales, *, seed_salt, gpu_seed=None):
+        km = _mock_mask((a_b.shape[0], *dx.shape), seed_salt)
+        scales = [es * (1.0 - p) for es, p in zip(eff_scales, drop_ps, strict=True)]
+        _, _, dx_new = fl._tc_regmask_lora_ref(dx, a_b, dh_b, dx, drop_ps, scales, km)
+        if corrupt_dx[0]:
+            dx_new = dx_new + 10.0
+        dx.copy_(dx_new)
+
+    monkeypatch.setattr(fl, "_triton_tc_regmask_lora_fwd", _mock_tc_fwd)
+    monkeypatch.setattr(fl, "_triton_tc_regmask_lora_da_bwd", _mock_tc_da)
+    monkeypatch.setattr(fl, "_triton_tc_regmask_lora_dx_bwd", _mock_tc_dx)
+    timings = iter([0.12, 0.34, 0.40, 0.30])
+    monkeypatch.setattr(fl, "_time_cuda_ms", lambda _fn, **_k: next(timings))
+
+    # Case A: parity holds AND tc (0.12ms) < w6 (0.34ms) -> selects True and caches.
+    assert fl._select_tc_regmask_lora(fake_cuda, torch.bfloat16, 16, 3, probe_rows=32, probe_k=64) is True
+    assert fl._select_tc_regmask_lora(fake_cuda, torch.bfloat16, 16, 3, probe_rows=32, probe_k=64) is True
+
+    # Case B: parity holds BUT tc (0.40ms) >= w6 (0.30ms) -> selects False (never regresses!).
+    assert fl._select_tc_regmask_lora(fake_cuda, torch.bfloat16, 64, 1, probe_rows=32, probe_k=64) is False
+
+    # Case C: corrupted parity -> selects False without running timing benchmark!
+    corrupt_dx[0] = True
+    assert fl._select_tc_regmask_lora(fake_cuda, torch.bfloat16, 64, 2, probe_rows=32, probe_k=64) is False
+
+    # Case D: stream capturing -> immediately returns False without benchmarking.
+    corrupt_dx[0] = False
+    capturing[0] = True
+    assert fl._select_tc_regmask_lora(fake_cuda, torch.bfloat16, 32, 2, probe_rows=32, probe_k=64) is False
+
+    # Case E: explicit HALO_LORA_TC_REGMASK=force returns True even without benchmarking.
+    monkeypatch.setenv("HALO_LORA_TC_REGMASK", "force")
+    assert fl._select_tc_regmask_lora(fake_cuda, torch.bfloat16, 32, 2, probe_rows=32, probe_k=64) is True
+
+
+def test_tc_regmask_lora_cuda_kernels_match_reference_adjoint_and_autogate(monkeypatch):
+    """On CUDA, Coalesced Tensor-Core Register-Mask LoRA kernels satisfy exact fwd/dA/dX adjoint identities across
+    aligned and odd shapes (B=1..4, R=16..64), advance masks cleanly under GPU-scalar seeds, pass end-to-end single +
+    packed autograd (including partial ``needs_a`` and ``needs_x=False``), and run ``warm_fused_lora_kernels`` cleanly."""
+    fl = fused_lora
+    if not torch.cuda.is_available() or fl.triton is None:
+        pytest.skip("CUDA + Triton required for TC-RegMask LoRA kernel verification.")
+
+    monkeypatch.setenv("HALO_LORA_TC_REGMASK", "force")
+    monkeypatch.delenv("HALO_LORA_SPARSE_COMPLEMENT", raising=False)
+    monkeypatch.delenv("HALO_LORA_ZERO_DROP", raising=False)
+    monkeypatch.setattr(fl, "_LORA_LINEAR_TYPES", (_MockLoraLinear,))
+    device = torch.device("cuda")
+    torch.manual_seed(93)
+
+    for n_rows, in_f, rank, n_b in (
+        (64, 256, 16, 1),
+        (128, 512, 32, 2),
+        (256, 768, 64, 3),
+        (96, 192, 64, 4),
+        (71, 137, 24, 3),
+    ):
+        x = torch.randn((n_rows, in_f), device=device, dtype=torch.bfloat16)
+        x[:, 0] = 0.0
+        a_b = torch.randn((n_b, rank, in_f), device=device, dtype=torch.bfloat16) * 0.05
+        dh_b = torch.randn((n_b, n_rows, rank), device=device, dtype=torch.bfloat16) * 0.05
+        dx_init = torch.randn((n_rows, in_f), device=device, dtype=torch.bfloat16)
+        ps = [0.05 + 0.03 * b for b in range(n_b)]
+        scales = [1.5 + 0.25 * b for b in range(n_b)]
+        effs = [sc / (1.0 - p) for sc, p in zip(scales, ps, strict=True)]
+
+        h_x, salt, _ = fl._triton_tc_regmask_lora_fwd(x, a_b, ps, seed_salt=404 + n_b)
+        da_b = fl._triton_tc_regmask_lora_da_bwd(x, dh_b, ps, effs, torch.bfloat16, seed_salt=salt)
+        dx_got = dx_init.clone()
+        fl._triton_tc_regmask_lora_dx_bwd(dx_got, dh_b, a_b, ps, effs, seed_salt=salt)
+        dx_lora = dx_got.float() - dx_init.float()
+
+        # Adjoint #1 on fresh direction v: proves Fwd and dX use bit-identical Philox masks!
+        v = torch.randn_like(x)
+        h_v, _, _ = fl._triton_tc_regmask_lora_fwd(v, a_b, ps, seed_salt=salt)
+        lhs_v = (dx_lora * v.float()).sum()
+        rhs_v = sum(sc * (dh_b[b].float() * h_v[b].float()).sum() for b, sc in enumerate(scales))
+        torch.testing.assert_close(lhs_v, rhs_v, atol=5e-1, rtol=3e-2)
+
+        # Adjoint #2: proves Fwd and dA use bit-identical Philox masks!
+        for b in range(n_b):
+            lhs_a = (da_b[b].float() * a_b[b].float()).sum()
+            rhs_a = scales[b] * (dh_b[b].float() * h_x[b].float()).sum()
+            torch.testing.assert_close(lhs_a, rhs_a, atol=5e-1, rtol=3e-2)
+
+        # GPU-scalar seed progression changes masks cleanly while staying bit-exact across fwd/dA/dX for a fixed seed.
+        gpu_seed = torch.tensor(11, device=device, dtype=torch.int64)
+        h_g1, g_salt, _ = fl._triton_tc_regmask_lora_fwd(x, a_b, ps, seed_salt=707, gpu_seed=gpu_seed)
+        da_g1 = fl._triton_tc_regmask_lora_da_bwd(
+            x, dh_b, ps, effs, torch.bfloat16, seed_salt=g_salt, gpu_seed=gpu_seed
+        )
+        torch.testing.assert_close(
+            (da_g1[0].float() * a_b[0].float()).sum(),
+            scales[0] * (dh_b[0].float() * h_g1[0].float()).sum(),
+            atol=5e-1,
+            rtol=3e-2,
+        )
+        gpu_seed.add_(1)
+        h_g2, _, _ = fl._triton_tc_regmask_lora_fwd(x, a_b, ps, seed_salt=707, gpu_seed=gpu_seed)
+        assert not torch.equal(h_g1[0], h_g2[0])
+
+    # End-to-end single + packed autograd (including partial needs_a and needs_x=False).
+    single = _MockLoraLinear(
+        256, 128, rank=16, scaling=2.0, dropout_p=0.05, base_dtype=torch.bfloat16, lora_dtype=torch.bfloat16
+    ).to(device)
+    x_s = torch.randn((1, 64, 256), device=device, dtype=torch.bfloat16, requires_grad=True)
+    y_s = fused_lora_linear(single, x_s)
+    y_s.sum().backward()
+    assert x_s.grad is not None and torch.isfinite(x_s.grad).all()
+    assert (
+        single.lora_A["default"].weight.grad is not None and torch.isfinite(single.lora_A["default"].weight.grad).all()
+    )
+
+    for needs_x in (True, False):
+        owner = nn.Module()
+        mods = tuple(
+            _MockLoraLinear(
+                256, 64, rank=16, scaling=2.0, dropout_p=0.05, base_dtype=torch.bfloat16, lora_dtype=torch.bfloat16
+            ).to(device)
+            for _ in range(3)
+        )
+        mods[1].lora_A["default"].weight.requires_grad_(False)
+        x_in = torch.randn((1, 64, 256), device=device, dtype=torch.bfloat16, requires_grad=needs_x)
+        y_out = try_fused_packed_lora_linear(owner, "_tc_e2e", mods, x_in, return_packed=True)
+        assert y_out is not None
+        y_out.sum().backward()
+        if needs_x:
+            assert x_in.grad is not None and torch.isfinite(x_in.grad).all()
+        assert (
+            mods[0].lora_A["default"].weight.grad is not None
+            and torch.isfinite(mods[0].lora_A["default"].weight.grad).all()
+        )
+        assert mods[1].lora_A["default"].weight.grad is None
+        assert (
+            mods[2].lora_A["default"].weight.grad is not None
+            and torch.isfinite(mods[2].lora_A["default"].weight.grad).all()
+        )
+
+    # Live head-to-head safety gate + warmup smoke (auto mode).
+    monkeypatch.setenv("HALO_LORA_TC_REGMASK", "1")
+    monkeypatch.setattr(fl, "_TC_REGMASK_DECISION_CACHE", {})
+    warm_fused_lora_kernels(device, torch.bfloat16, ranks=(16,), branch_counts=(1, 3))
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    assert (dev_idx, torch.bfloat16, 16, 3) in fl._TC_REGMASK_DECISION_CACHE
 
 
 if __name__ == "__main__":

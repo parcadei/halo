@@ -1436,8 +1436,17 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
         warm_qk_norm_scale_rope_kernels(device, dtype, num_q_heads, num_kv_heads, head_dim, qk_scale, qk_eps)
         warm_rope_and_sigmoid_mul_kernels(device, dtype, num_q_heads, num_kv_heads, head_dim)
         lora_warm_targets.add((device, dtype))
+    lora_ranks_found: set[int] = set()
+    for module in model.modules():
+        lora_a = getattr(module, "lora_A", None)
+        if isinstance(lora_a, nn.ModuleDict):
+            for adapter in lora_a.values():
+                w = getattr(adapter, "weight", None)
+                if isinstance(w, torch.Tensor) and w.ndim == 2 and w.shape[0] > 0:
+                    lora_ranks_found.add(int(w.shape[0]))
+    warm_ranks = tuple(sorted(lora_ranks_found | {16})) if lora_ranks_found else (16, 32, 64)
     for device, dtype in sorted(lora_warm_targets, key=str):
-        warm_fused_lora_kernels(device, dtype, ranks=(32, 64), branch_counts=(1, 2, 3))
+        warm_fused_lora_kernels(device, dtype, ranks=warm_ranks, branch_counts=(1, 2, 3))
     if fused_glu_enabled():
         for device, dtype, width in sorted(mlp_layouts, key=str):
             g = torch.zeros((2, width), device=device, dtype=dtype, requires_grad=True)

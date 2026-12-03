@@ -90,10 +90,13 @@ DEFAULT_EP_ATTN_WORK_FRAC = 0.35
 DEFAULT_TIER1_WORK_FRAC = 0.97
 DEFAULT_TIER1_OFFLOAD_WORK_FRAC = 0.94
 
-# Bounded host pinned offload slab policy: cap per-rank slab to <=45% of MemAvailable / local_world_size and <=160 GiB
-# (leaves >=55% of host RAM untouched so the Linux OOM-killer never triggers while supporting full-T1 16k/32k offload).
-HOST_OFFLOAD_MEM_FRACTION = 0.45
+# Bounded host pinned offload slab policy: compute available host RAM from BOTH Linux cgroup v2/v1 container limits
+# and /proc/meminfo MemAvailable, subtract a 28 GiB OS/PyTorch/Arrow/model-load reserve, cap to 70% / local_world_size
+# and <=160 GiB per rank so container cgroup limits never trigger Linux OOMKiller while still unlocking deep offload.
+HOST_OFFLOAD_RESERVE_BYTES = 28 * 1024**3
+HOST_OFFLOAD_MEM_FRACTION = 0.70
 MAX_HOST_OFFLOAD_BYTES_PER_RANK = 160 * 1024**3
+_CGROUP_UNLIMITED_SENTINEL = 1 << 60
 
 _ENV_VAR = "HALO_TAPE_SAC"
 _OFFLOAD_ENV_VAR = "HALO_TAPE_SAC_OFFLOAD"
@@ -114,30 +117,101 @@ class LayerTier(IntEnum):
     TIER_1_OFFLOAD = 4  # Tier-1 + slack-bounded async PCIe pinned-host offload of large MLP tensor (e.g. gate_up)
 
 
-def _read_proc_mem_available_bytes() -> int:
-    """Read Linux ``/proc/meminfo`` ``MemAvailable`` in bytes (returns 0 on non-Linux hosts)."""
+def _read_int_file(path: str) -> int | None:
     try:
-        with open("/proc/meminfo", encoding="utf-8") as fh:
+        with open(path, encoding="utf-8") as fh:
+            raw = fh.read().strip()
+        if not raw or raw == "max":
+            return None
+        val = int(raw)
+        if val < 0 or val >= _CGROUP_UNLIMITED_SENTINEL:
+            return None
+        return val
+    except (OSError, ValueError):
+        return None
+
+
+def _read_cgroup_available_bytes(
+    cgroup_root: str = "/sys/fs/cgroup",
+    self_cgroup_path: str = "/proc/self/cgroup",
+) -> int | None:
+    """Return remaining container memory headroom from Linux cgroup v2 (walking ancestor slices) or v1, or ``None``."""
+    # cgroup v2: /sys/fs/cgroup/memory.max - memory.current plus every ancestor slice in /proc/self/cgroup.
+    v2_dirs = [cgroup_root]
+    try:
+        with open(self_cgroup_path, encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.strip().split(":", 2)
+                if len(parts) == 3 and parts[0] == "0" and parts[1] == "" and parts[2].startswith("/"):
+                    segs = [seg for seg in parts[2].split("/") if seg]
+                    for depth in range(1, len(segs) + 1):
+                        v2_dirs.append(os.path.join(cgroup_root, *segs[:depth]))
+    except OSError:
+        pass
+
+    best_avail: int | None = None
+    for cg_dir in v2_dirs:
+        limit = _read_int_file(os.path.join(cg_dir, "memory.max"))
+        current = _read_int_file(os.path.join(cg_dir, "memory.current"))
+        if limit is not None and current is not None:
+            avail = max(0, limit - current)
+            best_avail = avail if best_avail is None else min(best_avail, avail)
+
+    if best_avail is not None:
+        return best_avail
+
+    # cgroup v1 fallback: memory/memory.limit_in_bytes - memory/memory.usage_in_bytes.
+    v1_limit = _read_int_file(os.path.join(cgroup_root, "memory", "memory.limit_in_bytes"))
+    v1_usage = _read_int_file(os.path.join(cgroup_root, "memory", "memory.usage_in_bytes"))
+    if v1_limit is not None and v1_usage is not None:
+        return max(0, v1_limit - v1_usage)
+    return None
+
+
+def _read_proc_mem_available_bytes(meminfo_path: str = "/proc/meminfo") -> int:
+    """Read Linux ``/proc/meminfo`` ``MemAvailable`` in bytes, falling back to ``os.sysconf`` when available."""
+    try:
+        with open(meminfo_path, encoding="utf-8") as fh:
             for line in fh:
                 if line.startswith("MemAvailable:"):
                     parts = line.split()
                     if len(parts) >= 2:
                         return int(parts[1]) * 1024
-    except OSError:
-        return 0
+    except (OSError, ValueError):
+        pass
+    try:
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        avphys = int(os.sysconf("SC_AVPHYS_PAGES"))
+        if page_size > 0 and avphys > 0:
+            return page_size * avphys
+    except (AttributeError, OSError, ValueError):
+        pass
     return 0
 
 
-def _default_host_offload_budget_bytes() -> int:
-    """Conservative per-rank pinned host offload budget derived from live ``MemAvailable`` and ``LOCAL_WORLD_SIZE``."""
-    mem_avail = _read_proc_mem_available_bytes()
-    if mem_avail <= 0:
+def _default_host_offload_budget_bytes(
+    *,
+    cgroup_root: str = "/sys/fs/cgroup",
+    meminfo_path: str = "/proc/meminfo",
+) -> int:
+    """Container-safe per-rank pinned host offload budget derived from ``min(cgroup_avail, MemAvailable)`` minus a
+    hard 28 GiB headroom reserve, scaled by 0.70 / ``LOCAL_WORLD_SIZE`` and capped at ``MAX_HOST_OFFLOAD_BYTES_PER_RANK``."""
+    cgroup_avail = _read_cgroup_available_bytes(cgroup_root)
+    if cgroup_avail is not None and cgroup_avail <= 0:
+        return 0
+    mem_avail = _read_proc_mem_available_bytes(meminfo_path)
+    candidates = [v for v in (cgroup_avail, mem_avail if mem_avail > 0 else None) if v is not None]
+    if not candidates:
+        return 0
+    avail_host = min(candidates)
+    usable = max(0, avail_host - HOST_OFFLOAD_RESERVE_BYTES)
+    if usable <= 0:
         return 0
     try:
         local_ws = max(1, int(os.environ.get("LOCAL_WORLD_SIZE", "1")))
     except ValueError:
         local_ws = 1
-    per_rank = int(mem_avail * HOST_OFFLOAD_MEM_FRACTION) // local_ws
+    per_rank = int(usable * HOST_OFFLOAD_MEM_FRACTION) // local_ws
     return max(0, min(per_rank, MAX_HOST_OFFLOAD_BYTES_PER_RANK))
 
 
