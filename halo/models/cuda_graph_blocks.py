@@ -323,6 +323,17 @@ def _capture_single_slot(
     )
 
 
+def _layers_use_fsdp(layers: Sequence[nn.Module]) -> bool:
+    """Return True if any decoder layer or its parameters are FSDP2/DTensor-sharded (graph capture disabled)."""
+    for layer in layers:
+        if hasattr(layer, "unshard"):
+            return True
+        for param in layer.parameters():
+            if hasattr(param, "to_local"):
+                return True
+    return False
+
+
 class StaticBlockGraphRunner:
     """Per-model coordinator for Step-1 observation, Step-2 world-agreed CUDA Graph capture, and safe replay."""
 
@@ -446,6 +457,16 @@ class StaticBlockGraphRunner:
             yield None
             return
 
+        # Structural safety guard: FSDP2 unshard/reshard hooks and DTensor all-gather buffers are incompatible
+        # with CUDA Graph stream capture (risking cudaErrorStreamCaptureInvalidated or duplicated static-weight OOM).
+        if _layers_use_fsdp(layers):
+            self._disabled = True
+            if is_global_main_process() and not self._logged_capture:
+                self._logged_capture = True
+                logger.info("Gemma4 StaticBlockGraphRunner disabled under FSDP2; staying eager.")
+            yield None
+            return
+
         self._step_count += 1
         cur_shape = (batch_size, seq_len)
 
@@ -455,8 +476,11 @@ class StaticBlockGraphRunner:
             yield None
             return
 
-        # Shape drift -> fall back to eager cleanly without recapping mid-run.
+        # 1-way hysteresis latch: any shape drift after capture permanently disables graphs to prevent re-capture
+        # thrashing or stale static-buffer replay.
         if self._captured_shape is not None and cur_shape != self._captured_shape:
+            self.invalidate()
+            self._disabled = True
             yield None
             return
 
@@ -563,7 +587,9 @@ class StaticBlockGraphRunner:
         if slot is not None:
             if slot.key == key:
                 return _StaticSubgraphSlotFn.apply(slot, *user_inputs, *live_params)
-            # Signature drift -> eager fallback without crashing.
+            # Signature drift -> 1-way permanent hysteresis latch back to eager without re-capturing.
+            self.invalidate()
+            self._disabled = True
             return fn(*user_inputs, *live_params)
 
         if not self._capture_allowed or device.type != "cuda":

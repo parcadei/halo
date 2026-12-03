@@ -33,6 +33,7 @@ import logging
 import os
 import re
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -83,7 +84,11 @@ _OFFLOAD_MAX_HOST_BYTES_PER_RANK = 32 * (1024**3)
 _OFFLOAD_HOST_MEM_FRACTION = 0.25
 _OFFLOAD_PCIE_SLACK_FRACTION = 0.85
 _OFFLOAD_MIN_TENSOR_BYTES = 1024 * 1024  # 1 MiB threshold keeps small routing metadata on GPU
+_OFFLOAD_MAX_INFLIGHT_LAYERS = 2  # Cap in-flight D2H record_stream HBM blocks to <= 2 layers (<= ~2.5 GiB)
 _PCIE_PROBE_BYTES = 32 * (1024**2)  # 32 MiB one-shot PCIe BW probe
+_DEFENSIVE_FREE_FLOOR_BYTES = 8 * (1024**3)
+_DEFENSIVE_BASE_DRIFT_BYTES = 1 * (1024**3)
+_DEFENSIVE_MAX_PRE_OPT_RECHECKS = 8
 
 _pcie_bw_cache: dict[int, float] = {}
 _MEMAVAILABLE_RE = re.compile(r"^MemAvailable:\s+(\d+)\s+kB", re.MULTILINE)
@@ -263,6 +268,9 @@ class ActivationOffloadEngine:
         self._layer_entries: dict[int, list[_OffloadEntry]] = {}
         self._prefetched_layers: set[int] = set()
         self._param_storage_ptrs: set[int] = set()
+        self._inflight_d2h_events: deque[Any] = deque()
+        self._max_inflight_d2h: int = _OFFLOAD_MAX_INFLIGHT_LAYERS
+        self._d2h_backpressure_syncs: int = 0
 
     def _ensure_streams(self) -> None:
         if self.device.type != "cuda" or not torch.cuda.is_available():
@@ -281,6 +289,7 @@ class ActivationOffloadEngine:
                 self._pinned_free.setdefault(key, []).append(entry.host_buf)
         self._layer_entries.clear()
         self._prefetched_layers.clear()
+        self._inflight_d2h_events.clear()
         self._step_bytes_in_flight = 0
         ptrs: set[int] = set()
         for p in model.parameters():
@@ -340,12 +349,24 @@ class ActivationOffloadEngine:
             entry.h2d_evt = None
             entry.prefetched = True
 
+    def _enforce_d2h_backpressure(self) -> None:
+        """Bound in-flight D2H transfers to ``_max_inflight_d2h`` (default 2 layers) so CPU never races ahead pinning
+        dozens of ``record_stream(_d2h_stream)`` HBM blocks inside ``CUDACachingAllocator``."""
+        while len(self._inflight_d2h_events) >= self._max_inflight_d2h:
+            oldest_evt = self._inflight_d2h_events.popleft()
+            if oldest_evt is not None:
+                oldest_evt.synchronize()
+                self._d2h_backpressure_syncs += 1
+
     @contextlib.contextmanager
     def layer_context(self, layer_idx: int):
         """Scope ``saved_tensors_hooks`` around a ``TIER_OFFLOAD`` layer's forward pass."""
         if self.host_budget_bytes <= 0:
             yield
             return
+
+        self._enforce_d2h_backpressure()
+        layer_cuda_queued = [False]
 
         def _pack(tensor: torch.Tensor):
             if (
@@ -374,6 +395,7 @@ class ActivationOffloadEngine:
                     host_buf.copy_(tensor, non_blocking=True)
                     d2h_evt = torch.cuda.Event()
                     d2h_evt.record(self._d2h_stream)
+                layer_cuda_queued[0] = True
             else:
                 host_buf.copy_(tensor)
                 d2h_evt = None
@@ -411,7 +433,13 @@ class ActivationOffloadEngine:
             return gpu_t
 
         with torch.autograd.graph.saved_tensors_hooks(_pack, _unpack):
-            yield
+            try:
+                yield
+            finally:
+                if layer_cuda_queued[0] and self._d2h_stream is not None:
+                    layer_evt = torch.cuda.Event()
+                    layer_evt.record(self._d2h_stream)
+                    self._inflight_d2h_events.append(layer_evt)
 
 
 @dataclass(frozen=True)
@@ -691,9 +719,13 @@ class TapeSACController:
         self._sample_layer = self.layers[len(self.layers) // 2]
         self._orig_sample_ckpt = getattr(self._sample_layer, "_gradient_checkpointing_func", None)
 
-        # Defensive GC-off tracking.
+        # Defensive GC-off tracking (world-uniform lockstep re-check after Step-1 optimizer-state allocation).
         self._max_safe_tokens: int = 0
+        self._defensive_forwards_seen: int = 0
+        self._defensive_post_opt_settled: bool = False
+        self._defensive_step1_start_alloc: int = 0
         self._defensive_plans_by_tokens: dict[int, tuple[int, ...]] = {}
+        self._defensive_layer_delta_by_tokens: dict[int, tuple[int, bool, int]] = {}
         self._defensive_probe_l0_mem: int = 0
         self._defensive_probe_l0_time: float = 0.0
         self._defensive_cur_tokens: int = 0
@@ -899,21 +931,120 @@ class TapeSACController:
     def _defensive_gc_off_step_context(self, cur_tokens: int):
         """Zero-overhead defensive monitor for ``gradient_checkpointing=False`` runs.
 
-        On ``4k`` (fits comfortably), runs one Layer-2 probe on Step 1, latches ``_max_safe_tokens``, and becomes a
-        1-comparison no-op on Steps 2+. On ``8k``/``16k``/``32k``/``batch=max``, predicts OOM at Layer 2 and engages
-        ``TIER_OFFLOAD`` + scoped ``TIER_F`` on layers ``2..L-1`` BEFORE Step 1 OOMs!
+        Monitors BOTH Step-1 Layer-2 activation growth AND live pre-step VRAM at the start of every step (catching
+        the +50+ GiB HBM jump right after Step 1's optimizer lazily allocates ``exp_avg``/``exp_avg_sq``):
+          - On ``1k/4k/8k`` (fits comfortably even after optimizer states exist), latches ``_max_safe_tokens`` with
+            its post-optimizer baseline and runs with 0 hooks, 0 collectives, and 0 streams on Steps 3+.
+          - On ``16k``/``32k``/``batch=max``, engages ``TIER_OFFLOAD`` (bounded to 2 in-flight D2H layers) + scoped
+            ``TIER_F`` BEFORE forward OOMs (both mid-Step-1 if Step 1 alone would OOM, and pre-Step-2 immediately
+            after optimizer states materialize!).
         """
         num_layers = len(self.layers)
-        # Fast path: already verified safe for this token count -> ZERO hooks, ZERO collectives, ZERO overhead!
-        if cur_tokens > 0 and cur_tokens <= self._max_safe_tokens:
+        self._defensive_forwards_seen += 1
+
+        # Fast path 1 (world-uniform settled): 0 collectives, 0 mem_get_info, 0 hooks, 0 overhead on Steps 3+!
+        if self._defensive_post_opt_settled and cur_tokens > 0 and cur_tokens <= self._max_safe_tokens:
             yield
             return
 
-        # Fast path: previously calibrated defensive plan for this token count.
+        # Fast path 2 (world-uniform settled cached plan): 0 collectives, applies steady defensive tiers pre-step.
         cached_plan = self._defensive_plans_by_tokens.get(cur_tokens)
-        if cached_plan is not None:
+        if self._defensive_post_opt_settled and cached_plan is not None:
             try:
                 self._apply_tiers(cached_plan, start_idx=0)
+                yield
+            finally:
+                for layer in self.layers:
+                    setattr(layer, TAPE_SAC_TIER_ATTR, TIER_0)
+                    layer.gradient_checkpointing = False
+            return
+
+        step_start_alloc = int(torch.cuda.memory_allocated(self.device))
+        delta_info = self._defensive_layer_delta_by_tokens.get(cur_tokens)
+
+        # Fast path 3 (Lockstep Pre-Step Post-Optimizer Re-evaluation): ALL ranks enter together whenever
+        # Step 1 already measured exact layer_delta and post-optimizer HBM has not yet settled.
+        # Every rank joins _world_max_int64 unconditionally (zero per-rank HBM branching before collective!).
+        if not self._defensive_post_opt_settled and delta_info is not None and delta_info[0] > 0:
+            step_start_res = int(torch.cuda.memory_reserved(self.device))
+            free_cuda_start, total_cuda_start = torch.cuda.mem_get_info(self.device)
+            cached_unused_start = max(0, step_start_res - step_start_alloc)
+            avail_for_acts_start = int(free_cuda_start) + cached_unused_start
+            non_torch_start = max(0, int(total_cuda_start - free_cuda_start) - step_start_res)
+
+            w_delta, w_pcie_ok, w_host_budget = delta_info
+            head_margin = max(_DEFENSIVE_FREE_FLOOR_BYTES, int(total_cuda_start * 0.06))
+            pred_peak = step_start_alloc + num_layers * w_delta + head_margin
+            w_vals = _world_max_int64(
+                [
+                    step_start_alloc,
+                    pred_peak,
+                    non_torch_start,
+                    -int(total_cuda_start),
+                    -avail_for_acts_start,
+                    cur_tokens,
+                ],
+                self.device,
+            )
+            w_start_alloc, w_pred_peak, w_non_torch, neg_min_total, neg_min_avail, w_tokens = w_vals
+            w_total = max(0, -neg_min_total)
+            w_min_avail = max(0, -neg_min_avail)
+            min_headroom = max(MIN_HEADROOM_BYTES, int(w_total * DEFENSIVE_MIN_HEADROOM_FRACTION))
+            safe_cap = max(0, min(int(w_total * DEFENSIVE_GC_OFF_FRACTION), w_total - min_headroom) - w_non_torch)
+            needed_avail = num_layers * w_delta + _DEFENSIVE_FREE_FLOOR_BYTES
+
+            # Settle identically across all ranks once optimizer states materialize or max pre-opt rechecks elapse.
+            if (
+                w_start_alloc > self._defensive_step1_start_alloc + _DEFENSIVE_BASE_DRIFT_BYTES
+                or self._defensive_forwards_seen >= _DEFENSIVE_MAX_PRE_OPT_RECHECKS
+            ):
+                self._defensive_post_opt_settled = True
+
+            if w_pred_peak <= safe_cap and w_min_avail >= needed_avail:
+                self._max_safe_tokens = max(self._max_safe_tokens, w_tokens)
+                yield
+                return
+
+            # Compute effective excess from BOTH safe_cap and live free+cached deficit.
+            avail_deficit = max(0, needed_avail - w_min_avail)
+            effective_pred = max(w_pred_peak, safe_cap + avail_deficit)
+            steady_tiers = solve_defensive_gc_off_tiers(
+                num_layers,
+                start_layer=0,
+                predicted_peak_bytes=effective_pred,
+                safe_cap_bytes=safe_cap,
+                layer_delta_bytes=w_delta,
+                offload_host_budget_bytes=w_host_budget,
+                offload_pcie_ok=w_pcie_ok,
+            )
+            self._defensive_plans_by_tokens[cur_tokens] = steady_tiers
+            if w_tokens != cur_tokens:
+                self._defensive_plans_by_tokens[w_tokens] = steady_tiers
+            min_unsafe = min(cur_tokens, w_tokens) if w_tokens > 0 else cur_tokens
+            if self._max_safe_tokens >= min_unsafe:
+                self._max_safe_tokens = max(0, min_unsafe - 1)
+
+            if is_global_main_process():
+                counts = {t: steady_tiers.count(t) for t in (TIER_0, TIER_OFFLOAD, TIER_1, TIER_2, TIER_F)}
+                logger.info(
+                    "Gemma4 TapeSAC defensive GC-off activated pre-step (tokens=%d, base_alloc=%.2f GiB, "
+                    "avail=%.2f GiB, pred_peak=%.2f GiB, safe=%.2f GiB, delta=%.1f MiB/layer, "
+                    "offload_host=%.1f GiB, pcie_ok=%s, tiers=T0:%d/TOFF:%d/TF:%d)",
+                    w_tokens,
+                    w_start_alloc / (1024**3),
+                    w_min_avail / (1024**3),
+                    effective_pred / (1024**3),
+                    safe_cap / (1024**3),
+                    w_delta / (1024**2),
+                    w_host_budget / (1024**3),
+                    w_pcie_ok,
+                    counts[TIER_0],
+                    counts[TIER_OFFLOAD],
+                    counts[TIER_F],
+                )
+
+            try:
+                self._apply_tiers(steady_tiers, start_idx=0)
                 yield
             finally:
                 for layer in self.layers:
@@ -948,7 +1079,7 @@ class TapeSACController:
             free_cuda, total_cuda = torch.cuda.mem_get_info(self.device)
             cur_res = int(torch.cuda.memory_reserved(self.device))
             non_torch = max(0, int(total_cuda - free_cuda) - cur_res)
-            head_margin = max(6 * (1024**3), int(total_cuda * 0.06))
+            head_margin = max(_DEFENSIVE_FREE_FLOOR_BYTES, int(total_cuda * 0.06))
             pred_peak = mem_now + (num_layers - probe_idx) * delta_per_layer + head_margin
 
             host_budget = int(self._host_budget_bytes)
@@ -965,6 +1096,7 @@ class TapeSACController:
 
             w_vals = _world_max_int64(
                 [
+                    step_start_alloc,
                     pred_peak,
                     delta_per_layer,
                     non_torch,
@@ -975,10 +1107,21 @@ class TapeSACController:
                 ],
                 self.device,
             )
-            w_pred_peak, w_delta, w_non_torch, neg_min_total, w_tokens, neg_min_host, neg_min_pcie = w_vals
+            w_start_alloc, w_pred_peak, w_delta, w_non_torch, neg_min_total, w_tokens, neg_min_host, neg_min_pcie = (
+                w_vals
+            )
             w_total = max(0, -neg_min_total)
             w_host_budget = max(0, -neg_min_host)
             w_pcie_ok = (-neg_min_pcie) > 0
+
+            if self._defensive_step1_start_alloc == 0:
+                self._defensive_step1_start_alloc = w_start_alloc
+
+            # Always record per-layer activation delta so Step 2 can immediately re-check after optimizer allocation.
+            if w_delta > 0:
+                self._defensive_layer_delta_by_tokens[cur_tokens] = (w_delta, w_pcie_ok, w_host_budget)
+                if w_tokens != cur_tokens:
+                    self._defensive_layer_delta_by_tokens[w_tokens] = (w_delta, w_pcie_ok, w_host_budget)
 
             min_headroom = max(MIN_HEADROOM_BYTES, int(w_total * DEFENSIVE_MIN_HEADROOM_FRACTION))
             safe_cap = max(0, min(int(w_total * DEFENSIVE_GC_OFF_FRACTION), w_total - min_headroom) - w_non_torch)

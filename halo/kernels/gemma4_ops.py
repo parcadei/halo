@@ -497,10 +497,13 @@ if triton is not None:
         n_rows,
         dim,
         num_ctas,
+        WRITE_DSCALAR: tl.constexpr,
         DIM_ALIGNED: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
-        """Zero-branch training fast path for post-FFN merge backward with packed ``[3, C, D]`` partial weight grads."""
+        """Zero-branch training fast path for post-FFN merge backward with packed ``[3, C, D]`` partial weight grads.
+        Specializes ``WRITE_DSCALAR`` at compile time so Gemma 4's non-trainable ``layer_scalar`` buffer skips loading
+        ``res_ptr`` entirely while still using the packed 3-way partial reduction."""
         zero64 = tl.full((), 0, tl.int64)
         cta_id = tl.program_id(0)
         cta64 = zero64 + cta_id
@@ -524,12 +527,17 @@ if triton is not None:
             row64 = zero64 + row
             base = row64 * dim64 + offs
 
-            g_out = tl.load(g_out_ptr + base, mask=mask, other=0.0).to(tl.float32)
+            g_out = tl.load(g_out_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             d_pre = g_out * scalar
-            tl.store(d_res_ptr + base, d_pre.to(d_res_ptr.dtype.element_ty), mask=mask)
+            tl.store(
+                d_res_ptr + base,
+                d_pre.to(d_res_ptr.dtype.element_ty),
+                mask=mask,
+                eviction_policy="evict_first",
+            )
 
-            h1 = tl.load(h1_ptr + base, mask=mask, other=0.0).to(tl.float32)
-            h2 = tl.load(h2_ptr + base, mask=mask, other=0.0).to(tl.float32)
+            h1 = tl.load(h1_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            h2 = tl.load(h2_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             r1 = tl.load(rstd1_ptr + row64).to(tl.float32)
             r2 = tl.load(rstd2_ptr + row64).to(tl.float32)
             r_post = tl.load(rstd_post_ptr + row64).to(tl.float32)
@@ -544,10 +552,11 @@ if triton is not None:
             u_post = h_sum * r_post
 
             w_post = tl.load(w_post_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-            res = tl.load(res_ptr + base, mask=mask, other=0.0).to(tl.float32)
-            n_post = (u_post * w_post).to(h1_ptr.dtype.element_ty).to(tl.float32)
-            pre_scale = (res + n_post).to(h1_ptr.dtype.element_ty).to(tl.float32)
-            acc_d_scalar = acc_d_scalar + tl.sum(tl.where(mask, g_out * pre_scale, 0.0), axis=0)
+            if WRITE_DSCALAR:
+                res = tl.load(res_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                n_post = (u_post * w_post).to(h1_ptr.dtype.element_ty).to(tl.float32)
+                pre_scale = (res + n_post).to(h1_ptr.dtype.element_ty).to(tl.float32)
+                acc_d_scalar = acc_d_scalar + tl.sum(tl.where(mask, g_out * pre_scale, 0.0), axis=0)
 
             acc_dw_post = acc_dw_post + d_pre * u_post
 
@@ -559,20 +568,31 @@ if triton is not None:
             g_u1 = d_h_sum * w1
             dot1 = tl.sum(tl.where(mask, g_u1 * u1, 0.0), axis=0) * inv_d
             d_h1 = r1 * (g_u1 - u1 * dot1)
-            tl.store(d_h1_ptr + base, d_h1.to(d_h1_ptr.dtype.element_ty), mask=mask)
+            tl.store(
+                d_h1_ptr + base,
+                d_h1.to(d_h1_ptr.dtype.element_ty),
+                mask=mask,
+                eviction_policy="evict_first",
+            )
 
             acc_dw2 = acc_dw2 + d_h_sum * u2
             g_u2 = d_h_sum * w2
             dot2 = tl.sum(tl.where(mask, g_u2 * u2, 0.0), axis=0) * inv_d
             d_h2 = r2 * (g_u2 - u2 * dot2)
-            tl.store(d_h2_ptr + base, d_h2.to(d_h2_ptr.dtype.element_ty), mask=mask)
+            tl.store(
+                d_h2_ptr + base,
+                d_h2.to(d_h2_ptr.dtype.element_ty),
+                mask=mask,
+                eviction_policy="evict_first",
+            )
 
         plane = (zero64 + num_ctas) * dim64
         p_base = cta64 * dim64 + offs
         tl.store(pdw_all_ptr + p_base, acc_dw1, mask=mask)
         tl.store(pdw_all_ptr + plane + p_base, acc_dw2, mask=mask)
         tl.store(pdw_all_ptr + 2 * plane + p_base, acc_dw_post, mask=mask)
-        tl.store(pd_scalar_ptr + cta64, acc_d_scalar)
+        if WRITE_DSCALAR:
+            tl.store(pd_scalar_ptr + cta64, acc_d_scalar)
 
     @triton.jit(do_not_specialize=["n_rows", "num_ctas", "flags"])
     def _post_ffn_merge_norm_scale_bwd_kernel(
@@ -1769,21 +1789,24 @@ class _PostFfnMergeNormScaleFunction(torch.autograd.Function):
         w_dtypes = ctx.w_dtypes
 
         all_active = (
-            saved_res is not None
-            and needs_res
+            needs_res
             and needs_h1
             and needs_h2
             and needs_w1
             and needs_w2
             and needs_wp
-            and needs_scalar
+            and (not needs_scalar or saved_res is not None)
             and w_dtypes[0] == w_dtypes[1] == w_dtypes[2]
         )
         if all_active:
             pdw_all = torch.empty((3, num_ctas, dim), dtype=torch.float32, device=h1_2d.device)
-            pd_scalar = torch.empty((num_ctas,), dtype=torch.float32, device=h1_2d.device)
+            pd_scalar = (
+                torch.empty((num_ctas,), dtype=torch.float32, device=h1_2d.device)
+                if needs_scalar
+                else _empty_f32(h1_2d.device)
+            )
             _post_ffn_merge_norm_scale_bwd_all_kernel[(num_ctas,)](
-                saved_res,
+                saved_res if saved_res is not None else h1_2d,
                 h1_2d,
                 h2_2d,
                 rstd1,
@@ -1802,12 +1825,13 @@ class _PostFfnMergeNormScaleFunction(torch.autograd.Function):
                 n_rows,
                 dim,
                 num_ctas,
+                WRITE_DSCALAR=needs_scalar,
                 DIM_ALIGNED=dim_aligned,
                 BLOCK_D=block_d,
                 num_warps=_norm_num_warps(block_d),
             )
             dw1, dw2, dw_post = pdw_all.sum(dim=1).to(w_dtypes[0]).unbind(0)
-            d_scalar = pd_scalar.sum().to(w_dtypes[3]).reshape(ctx.scalar_shape)
+            d_scalar = pd_scalar.sum().to(w_dtypes[3]).reshape(ctx.scalar_shape) if needs_scalar else None
             return (
                 d_res_2d.view(orig_shape),
                 d_h1_2d.view(orig_shape),

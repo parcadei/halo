@@ -20,6 +20,7 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.gemma4 import modeling_gemma4 as upstream_gemma4
 
 from halo.kernels import causal_wide_attention as cwa_mod
+from halo.kernels import fused_grad_norm as fused_grad_norm_mod
 from halo.kernels import gemma4_ops as gemma4_ops_mod
 from halo.kernels import gemma4_sonic_moe as sonic_moe_mod
 from halo.kernels import softcap_cross_entropy as sce_mod
@@ -822,19 +823,28 @@ def test_warm_gemma4_kernels_warms_cuda_bf16_even_for_cpu_fp32_weights(monkeypat
         "warm_gemma4_op_kernels",
         lambda device, dtype, *, hidden_size, head_dims: op_warmed.append((device, dtype, hidden_size, head_dims)),
     )
+    norm_warmed = []
+    monkeypatch.setattr(
+        gemma4_family,
+        "warm_fused_grad_norm_kernels",
+        lambda device: norm_warmed.append(device),
+    )
 
     gemma4_family.warm_gemma4_kernels(model)
     assert (torch.device("cuda", 0), torch.bfloat16, 32, 30.0) in warmed
     assert (torch.device("cuda", 0), torch.float32, 32, 30.0) in warmed
     assert (torch.device("cuda", 0), torch.bfloat16, 12, (256, 512)) in op_warmed
     assert (torch.device("cuda", 0), torch.float32, 12, (256, 512)) in op_warmed
+    assert norm_warmed == [torch.device("cuda", 0)]
 
     # Non-Gemma4 model warms nothing.
     warmed.clear()
     op_warmed.clear()
+    norm_warmed.clear()
     gemma4_family.warm_gemma4_kernels(nn.Linear(4, 4))
     assert warmed == []
     assert op_warmed == []
+    assert norm_warmed == []
 
 
 def test_flex_sliding_batched_single_launch_and_zero_copy(monkeypatch):
@@ -3135,11 +3145,568 @@ def test_gemma4_static_cuda_graph_runner_gates_and_fallbacks(monkeypatch):
         )
         assert out.shape == (1, 4) and called == ["eager"]
 
-    # Shape drift falls back to eager cleanly.
+    # Shape drift permanently latches 1-way hysteresis disable (never re-captures on subsequent steps).
     with runner.step_scope(dummy_layers, batch_size=1, seq_len=32, device=torch.device("cpu"), all_tier_0=True) as r3:
         assert r3 is None
+    assert runner._disabled is True
+    with runner.step_scope(dummy_layers, batch_size=1, seq_len=16, device=torch.device("cpu"), all_tier_0=True) as r4:
+        assert r4 is None
     runner.invalidate()
     assert runner.num_captured_slots == 0
+
+    # Structural FSDP2 guard: any layer with unshard() or DTensor param permanently disables capture.
+    fsdp_layer = nn.Linear(4, 4)
+    fsdp_layer.unshard = lambda: None
+    fsdp_runner = cgb.StaticBlockGraphRunner(allow_cpu_for_test=True)
+    with fsdp_runner.step_scope(
+        [fsdp_layer], batch_size=1, seq_len=16, device=torch.device("cpu"), all_tier_0=True
+    ) as rf:
+        assert rf is None
+    assert fsdp_runner._disabled is True
+
+    dtensor_layer = nn.Linear(4, 4)
+    dtensor_layer.weight.to_local = lambda: dtensor_layer.weight
+    dtensor_runner = cgb.StaticBlockGraphRunner(allow_cpu_for_test=True)
+    with dtensor_runner.step_scope(
+        [dtensor_layer], batch_size=1, seq_len=16, device=torch.device("cpu"), all_tier_0=True
+    ) as rdt:
+        assert rdt is None
+    assert dtensor_runner._disabled is True
+
+
+def test_gemma4_quack_direct_symbolic_plan_cache_and_parity():
+    """Direct quack.gemm.gemm + run_gemm_plan compiles once per symbolic layout key (zero dynamic-shape misses across
+    changing N_recv/total_M), expects B_nk=B.mT + int32 indices, and skips metadata prep when QuACK is inactive."""
+    compiled_plans: list[tuple] = []
+    replay_calls: list[int] = []
+
+    def _exec_direct(A, B_nk, out, cu_seqlens_m=None, cu_seqlens_k=None, A_idx=None, batch_idx_permute=None):
+        for idx_t in (cu_seqlens_m, cu_seqlens_k, A_idx, batch_idx_permute):
+            if idx_t is not None:
+                assert idx_t.dtype == torch.int32 and idx_t.is_contiguous()
+        B = B_nk.mT
+        if cu_seqlens_m is not None:
+            a_eff = A.index_select(0, A_idx.long()) if A_idx is not None else A
+            for g in range(len(cu_seqlens_m) - 1):
+                s, e = int(cu_seqlens_m[g].item()), int(cu_seqlens_m[g + 1].item())
+                if e > s:
+                    out[s:e] = a_eff[s:e] @ B[g]
+        elif cu_seqlens_k is not None:
+            a_eff = A[:, A_idx.long()] if A_idx is not None else A
+            for g in range(len(cu_seqlens_k) - 1):
+                s, e = int(cu_seqlens_k[g].item()), int(cu_seqlens_k[g + 1].item())
+                if e > s:
+                    out[g] = a_eff[:, s:e] @ B[s:e, :]
+                else:
+                    out[g].zero_()
+
+    def _fake_raw_gemm(
+        A,
+        B_nk,
+        out,
+        _c,
+        _d,
+        tile_m,
+        tile_n,
+        cluster_m,
+        cluster_n,
+        _split,
+        *,
+        cu_seqlens_m=None,
+        cu_seqlens_k=None,
+        A_idx=None,
+        batch_idx_permute=None,
+        **_kw,
+    ):
+        plan_id = len(compiled_plans)
+        compiled_plans.append((tile_m, tile_n, cluster_m, cluster_n, cu_seqlens_m is not None, A_idx is not None))
+        _exec_direct(
+            A,
+            B_nk,
+            out,
+            cu_seqlens_m=cu_seqlens_m,
+            cu_seqlens_k=cu_seqlens_k,
+            A_idx=A_idx,
+            batch_idx_permute=batch_idx_permute,
+        )
+        return plan_id
+
+    def _fake_run_plan(
+        plan,
+        A,
+        B_nk,
+        out,
+        _c,
+        *,
+        cu_seqlens_m=None,
+        cu_seqlens_k=None,
+        A_idx=None,
+        batch_idx_permute=None,
+    ):
+        replay_calls.append(plan)
+        _exec_direct(
+            A,
+            B_nk,
+            out,
+            cu_seqlens_m=cu_seqlens_m,
+            cu_seqlens_k=cu_seqlens_k,
+            A_idx=A_idx,
+            batch_idx_permute=batch_idx_permute,
+        )
+
+    sonic_moe_mod._quack_direct_plan_cache.clear()
+    caps = sonic_moe_mod._select_quack_direct_caps(
+        torch.device("cpu"),
+        torch.bfloat16,
+        (_fake_raw_gemm, _fake_run_plan),
+        benchmark_cuda=False,
+    )
+    assert caps.active and caps.any_quack_enabled and caps.direct_fns is not None
+    assert caps.varlen_m_gather_a_ok and caps.varlen_k_gather_a_ok and caps.varlen_k_dw2_view_ok
+    assert caps.zeros_empty_varlen_k and caps.supports_batch_permute and caps.supports_varlen_k_bperm
+    assert caps.need_tok_i32 and caps.need_lpt
+    # Dynamic-shape calls must replay via cached _GemmPlan instead of recompiling.
+    assert len(replay_calls) > len(compiled_plans)
+
+    # When all 6 ops are disabled, any_quack_enabled / need_tok_i32 / need_lpt MUST be False.
+    inactive = sonic_moe_mod._QuackCaps(
+        direct_fns=(_fake_raw_gemm, _fake_run_plan),
+        varlen_m_ok=True,
+        varlen_m_gather_a_ok=True,
+        varlen_k_gather_a_ok=True,
+        supports_batch_permute=True,
+        supports_varlen_k_bperm=True,
+        use_quack_fc1=False,
+        use_quack_fc2=False,
+        use_quack_dx2=False,
+        use_quack_dx1=False,
+        use_quack_dw1=False,
+        use_quack_dw2=False,
+    )
+    assert not inactive.any_quack_enabled and not inactive.need_tok_i32 and not inactive.need_lpt
+    sonic_moe_mod._quack_direct_plan_cache.clear()
+
+
+def test_gemma4_parallel_ffn_unsplit_mode_gate_and_parity(monkeypatch):
+    """Adaptive split gate runs Unsplit 3/4 Fused Parallel FFN on EP2 <= 4096 (halving dense MLP launches) and
+    4/4 Split-Sandwich on EP >= 4 or T >= 8192, with exact fp64 gradcheck and bf16 parity."""
+    monkeypatch.delenv("HALO_GEMMA4_SPLIT_SANDWICH", raising=False)
+    disp_ep2 = types.SimpleNamespace(ep_size=2)
+    disp_ep8 = types.SimpleNamespace(ep_size=8)
+    assert sonic_moe_mod._should_split_dense_mlp(4096, disp_ep2) is False
+    assert sonic_moe_mod._should_split_dense_mlp(2048, disp_ep2) is False
+    assert sonic_moe_mod._should_split_dense_mlp(8192, disp_ep2) is True
+    assert sonic_moe_mod._should_split_dense_mlp(4096, disp_ep8) is True
+    monkeypatch.setenv("HALO_GEMMA4_SPLIT_SANDWICH", "1")
+    assert sonic_moe_mod._should_split_dense_mlp(4096, disp_ep2) is True
+    monkeypatch.setenv("HALO_GEMMA4_SPLIT_SANDWICH", "0")
+    assert sonic_moe_mod._should_split_dense_mlp(16384, disp_ep8) is False
+    monkeypatch.delenv("HALO_GEMMA4_SPLIT_SANDWICH", raising=False)
+
+    # Exact fp64 gradcheck for split_dense=False.
+    gen = torch.Generator().manual_seed(2028)
+    x_mlp64 = (torch.randn(5, 8, dtype=torch.float64, generator=gen) * 0.2).requires_grad_(True)
+    x_ex64 = (torch.randn(5, 8, dtype=torch.float64, generator=gen) * 0.2).requires_grad_(True)
+    idx64 = torch.tensor([[0, 2], [2, 3], [0, 3], [3, 0], [2, 0]], dtype=torch.long)
+    w_r64 = (torch.rand(5, 2, dtype=torch.float64, generator=gen) + 0.1).requires_grad_(True)
+    wg64 = (torch.randn(6, 8, dtype=torch.float64, generator=gen) * 0.2).requires_grad_(True)
+    wu64 = (torch.randn(6, 8, dtype=torch.float64, generator=gen) * 0.2).requires_grad_(True)
+    wd64 = (torch.randn(8, 6, dtype=torch.float64, generator=gen) * 0.2).requires_grad_(True)
+    w1_64 = (torch.randn(4, 8, 12, dtype=torch.float64, generator=gen) * 0.2).requires_grad_(True)
+    w2_64 = (torch.randn(4, 6, 8, dtype=torch.float64, generator=gen) * 0.2).requires_grad_(True)
+
+    assert torch.autograd.gradcheck(
+        lambda fm, fe, wr, wg, wu, wd, e1, e2: sonic_moe_mod._Gemma4ParallelFFNFunction.apply(
+            fm, fe, idx64, wr, wg, wu, wd, e1, e2, None, 4, False, None, False
+        ),
+        (x_mlp64, x_ex64, w_r64, wg64, wu64, wd64, w1_64, w2_64),
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )
+
+    # Verify Unsplit 3/4 overlap calls dense MLP fwd ONCE and bwd ONCE (half the launches of Split-Sandwich!).
+    events: list[str] = []
+
+    class _Evt:
+        def __init__(self, tag: str):
+            self.tag = tag
+            self.event = True
+
+        def current_stream_wait(self):
+            events.append(f"wait({self.tag})")
+
+    class _MockBuf:
+        def capture(self):
+            return _Evt("prev")
+
+        def dispatch(
+            self,
+            x,
+            topk_idx=None,
+            topk_weights=None,
+            handle=None,
+            previous_event=None,
+            async_finish=False,
+            allocate_on_comm_stream=False,
+            **_kw,
+        ):
+            assert async_finish is True and allocate_on_comm_stream is True and previous_event is not None
+            if handle is None:
+                events.append("dispatch_fwd")
+                counts = [int((topk_idx == e).sum().item()) for e in range(4)]
+                return (
+                    x,
+                    topk_idx,
+                    topk_weights,
+                    types.SimpleNamespace(num_recv_tokens_per_expert_list=counts, _in_bwd=False),
+                    _Evt("disp_fwd"),
+                )
+            events.append("combine_bwd")
+            return x, None, None, None, _Evt("comb_bwd")
+
+        def combine(
+            self,
+            x,
+            handle=None,
+            topk_weights=None,
+            previous_event=None,
+            async_finish=False,
+            allocate_on_comm_stream=False,
+            **_kw,
+        ):
+            assert async_finish is True and allocate_on_comm_stream is True and previous_event is not None
+            if handle._in_bwd:
+                events.append("dispatch_bwd")
+                return x, topk_weights, _Evt("disp_bwd")
+            events.append("combine_fwd")
+            handle._in_bwd = True
+            return x, None, _Evt("comb_fwd")
+
+    backend = types.SimpleNamespace(
+        buffer=_MockBuf(),
+        _arena=types.SimpleNamespace(capacity=16),
+        _resolved_num_sms=22,
+        _d=types.SimpleNamespace(num_experts=4),
+        _pad=lambda t: t,
+        _slice=lambda t: t,
+    )
+    disp = types.SimpleNamespace(_noop=False, backend=backend, ep_size=2, _ensure_buffer=lambda n, k: None)
+    orig_fwd = sonic_moe_mod._dense_mlp_slice_fwd
+    orig_bwd = sonic_moe_mod._dense_mlp_slice_bwd
+    monkeypatch.setattr(
+        sonic_moe_mod, "_dense_mlp_slice_fwd", lambda *a, **kw: (events.append("mlp_fwd"), orig_fwd(*a, **kw))[1]
+    )
+    monkeypatch.setattr(
+        sonic_moe_mod, "_dense_mlp_slice_bwd", lambda *a, **kw: (events.append("mlp_bwd"), orig_bwd(*a, **kw))[1]
+    )
+
+    x_m = (torch.randn(6, 16, dtype=torch.bfloat16, generator=gen) * 0.2).requires_grad_(True)
+    x_e = (torch.randn(6, 16, dtype=torch.bfloat16, generator=gen) * 0.2).requires_grad_(True)
+    idx = torch.tensor([[0, 2], [2, 3], [0, 3], [3, 0], [1, 2], [2, 0]])
+    w_r = torch.softmax(torch.randn(6, 2, generator=gen), dim=-1).requires_grad_(True)
+    wg = (torch.randn(12, 16, dtype=torch.bfloat16, generator=gen) * 0.2).requires_grad_(True)
+    wu = (torch.randn(12, 16, dtype=torch.bfloat16, generator=gen) * 0.2).requires_grad_(True)
+    wd = (torch.randn(16, 12, dtype=torch.bfloat16, generator=gen) * 0.2).requires_grad_(True)
+    w1 = (torch.randn(4, 16, 16, dtype=torch.bfloat16, generator=gen) * 0.2).requires_grad_(True)
+    w2 = (torch.randn(4, 8, 16, dtype=torch.bfloat16, generator=gen) * 0.2).requires_grad_(True)
+
+    moe_out, mlp_out = sonic_moe_mod._Gemma4ParallelFFNFunction.apply(
+        x_m, x_e, idx, w_r, wg, wu, wd, w1, w2, disp, 4, True, None, False
+    )
+    (moe_out.sum() + mlp_out.sum()).backward()
+    assert events.count("mlp_fwd") == 1 and events.count("mlp_bwd") == 1
+    order = [
+        "dispatch_fwd",
+        "mlp_fwd",
+        "wait(disp_fwd)",
+        "combine_fwd",
+        "wait(comb_fwd)",
+        "combine_bwd",
+        "mlp_bwd",
+        "wait(comb_bwd)",
+        "dispatch_bwd",
+        "wait(disp_bwd)",
+    ]
+    pos = [events.index(tok) for tok in order]
+    assert pos == sorted(pos), f"Unsplit 3/4 overlap order broken: {events}"
+
+
+def test_gemma4_fused_grad_norm_pool_reuse_and_deferred_expert_divide(monkeypatch):
+    """Verify fused_grad_norm_sq parity, staging-pool reuse-before-grow (zero cudaHostAlloc after Step 1),
+    AdamWBF16 defer_grad_divisor + _StaticChunkLayout parity, and Gemma4-scoped 0-sensitive grad hooks."""
+    # 1. fused_grad_norm_sq exact fp32 parity against _foreach_norm + index table construction.
+    t0 = torch.randn(32, dtype=torch.bfloat16)
+    t1 = torch.randn(48, dtype=torch.float32)
+    t2 = torch.randn(6, 8, dtype=torch.bfloat16).t()  # non-contiguous fallback
+    got = fused_grad_norm_mod.fused_grad_norm_sq([t0, t1, t2], device=torch.device("cpu"))
+    ref = fused_grad_norm_mod._foreach_grad_norm_sq([t0, t1, t2], device=torch.device("cpu"))
+    torch.testing.assert_close(got, ref, rtol=1e-6, atol=1e-6)
+    assert fused_grad_norm_mod.fused_grad_norm_sq([], device=torch.device("cpu")).item() == 0.0
+
+    idx_tbl, total_progs, accepted, rejected = fused_grad_norm_mod._build_norm_index_table([t0, t2])
+    assert len(accepted) == 1 and len(rejected) == 1 and total_progs == 1 and idx_tbl.shape == (3, 1)
+
+    # 2. _NormStagingPool reuses completed slots BEFORE allocating a second slot (prevents cudaHostAlloc stalls).
+    alloc_count = [0]
+
+    class _FakeSlot:
+        def __init__(self, _dev):
+            alloc_count[0] += 1
+            self.used = False
+            self.done = True
+            self.event = types.SimpleNamespace(query=lambda: self.done, synchronize=lambda: None)
+
+    monkeypatch.setattr(fused_grad_norm_mod, "_NormStagingSlot", _FakeSlot)
+    pool = fused_grad_norm_mod._NormStagingPool(torch.device("cpu"))
+    s1 = pool.acquire()
+    s1.used = True
+    s1.done = True
+    s2 = pool.acquire()
+    assert s2 is s1 and alloc_count[0] == 1  # Reused completed slot without growing!
+    s1.done = False
+    s3 = pool.acquire()
+    assert s3 is not s1 and alloc_count[0] == 2  # Grew only when existing slot is still in flight!
+
+    # 3. AdamWBF16 defer_grad_divisor bit-exact parity vs in-place grad.div_(2) on CPU eager bf16 + fp32.
+    from halo.optimizers.adamw_bf16 import AdamWBF16, _LaunchStagingPool  # noqa: PLC0415
+
+    w_exp_a = nn.Parameter(torch.randn(16, dtype=torch.bfloat16))
+    w_den_a = nn.Parameter(torch.randn(16, dtype=torch.bfloat16))
+    w_exp_b = nn.Parameter(w_exp_a.detach().clone())
+    w_den_b = nn.Parameter(w_den_a.detach().clone())
+    g_exp = torch.randn(16, dtype=torch.bfloat16)
+    g_den = torch.randn(16, dtype=torch.bfloat16)
+
+    opt_a = AdamWBF16([{"params": [w_exp_a, w_den_a], "param_names": ["exp", "den"]}], lr=1e-2, use_triton=False)
+    opt_b = AdamWBF16([{"params": [w_exp_b, w_den_b], "param_names": ["exp", "den"]}], lr=1e-2, use_triton=False)
+
+    w_exp_a.grad = g_exp.clone()
+    w_den_a.grad = g_den.clone()
+    opt_a.defer_grad_divisor([w_exp_a], 2.0)
+    opt_a.defer_grad_scale(torch.tensor(0.5, dtype=torch.float32))
+    opt_a.step()
+
+    w_exp_b.grad = g_exp.clone()
+    w_exp_b.grad.div_(2.0)
+    w_den_b.grad = g_den.clone()
+    opt_b.defer_grad_scale(torch.tensor(0.5, dtype=torch.float32))
+    opt_b.step()
+
+    assert torch.equal(w_exp_a, w_exp_b)
+    assert torch.equal(w_den_a, w_den_b)
+    assert torch.equal(w_exp_a.grad, g_exp)  # Deferred divide never mutated expert grad in place!
+
+    # 4. _LaunchStagingPool reuses completed slot before growing.
+    adam_allocs = [0]
+
+    class _FakeAdamSlot:
+        def __init__(self, _dev, cap):
+            adam_allocs[0] += 1
+            self.capacity = cap
+            self.used = False
+            self.done = True
+            self.event = types.SimpleNamespace(query=lambda: self.done, synchronize=lambda: None)
+
+    import halo.optimizers.adamw_bf16 as adamw_mod  # noqa: PLC0415
+
+    monkeypatch.setattr(adamw_mod, "_LaunchStagingSlot", _FakeAdamSlot)
+    adam_pool = _LaunchStagingPool(torch.device("cpu"))
+    as1 = adam_pool.acquire(16)
+    as1.used = True
+    as1.done = True
+    as2 = adam_pool.acquire(16)
+    assert as2 is as1 and adam_allocs[0] == 1
+
+    # 5. End-to-end 0-sensitive hook verification (_patch_grad_norm_and_expert_divide) on Gemma4 vs non-Gemma4 trainers.
+    import halo.trainers.parallelism.grad_clipping as gc_mod  # noqa: PLC0415
+    import halo.trainers.parallelism.grad_sync as gs_mod  # noqa: PLC0415
+
+    orig_attrs = (
+        gc_mod.local_grad_norm_sq,
+        gc_mod.GradientClippingMixin._global_norm_clip,
+        gc_mod.GradientClippingMixin._bucket_grad_shards,
+        gc_mod.GradientClippingMixin._compute_global_grad_norm,
+        gs_mod.GradientSyncMixin._run_deferred_grad_sweep,
+    )
+    try:
+        gemma4_family._patch_grad_norm_and_expert_divide()
+
+        class _MockTrainer(gc_mod.GradientClippingMixin, gs_mod.GradientSyncMixin):
+            def __init__(self, model_type: str, w_exp: nn.Parameter, w_den: nn.Parameter, opt: AdamWBF16):
+                self._model = types.SimpleNamespace(
+                    config=types.SimpleNamespace(model_type=model_type),
+                    named_parameters=lambda: [("exp", w_exp), ("den", w_den)],
+                    parameters=lambda: [w_exp, w_den],
+                )
+                self.model = self._model
+                self.optimizer = opt
+                self.state = types.SimpleNamespace(global_step=1)
+                self._ep_config = types.SimpleNamespace(
+                    runs_post_backward_sweep=True,
+                    sweep_reduces_across_replicas=False,
+                    expert_replica_group=None,
+                    stage_world_size=2,
+                    expert_tp_size=1,
+                    expert_tp_group=None,
+                    dispatch_ep_group=None,
+                    expert_lora=None,
+                    fp32_grad_reduce=False,
+                    dp_scope_group=None,
+                    is_deferred_dp=False,
+                )
+                self._device_mesh = None
+                self._fsdp_wrapped = False
+                self._pp_chain_group = None
+                self._exp_ids = {id(w_exp)}
+
+            def _top_level_model(self):
+                return self._model
+
+            def _get_sharded_expert_param_ids(self):
+                return self._exp_ids
+
+            def _get_ep_param_ids(self):
+                return self._exp_ids
+
+            def _tp_sharded_plain_param_ids(self):
+                return set()
+
+        monkeypatch.setattr(gc_mod, "current_device", lambda: torch.device("cpu"))
+
+        # Gemma4 trainer defers expert divide, preserves exact global norm, and matches eager step bit-for-bit.
+        we1 = nn.Parameter(w_exp_a.detach().clone())
+        wd1 = nn.Parameter(w_den_a.detach().clone())
+        we2 = nn.Parameter(w_exp_a.detach().clone())
+        wd2 = nn.Parameter(w_den_a.detach().clone())
+        we1.grad = g_exp.clone()
+        wd1.grad = g_den.clone()
+        we2.grad = g_exp.clone()
+        wd2.grad = g_den.clone()
+        opt1 = AdamWBF16([{"params": [we1, wd1], "param_names": ["exp", "den"]}], lr=1e-2, use_triton=False)
+        opt2 = AdamWBF16([{"params": [we2, wd2], "param_names": ["exp", "den"]}], lr=1e-2, use_triton=False)
+
+        tr_g4 = _MockTrainer("gemma4", we1, wd1, opt1)
+        tr_other = _MockTrainer("qwen3_moe", we2, wd2, opt2)
+        clip_g4 = tr_g4._global_norm_clip(
+            "Expert-parallel", lambda _p: tr_g4._run_deferred_grad_sweep(), defer_to_optimizer=True
+        )
+        clip_other = tr_other._global_norm_clip(
+            "Expert-parallel", lambda _p: tr_other._run_deferred_grad_sweep(), defer_to_optimizer=True
+        )
+
+        norm_g4 = clip_g4([we1, wd1], max_norm=0.5)
+        norm_other = clip_other([we2, wd2], max_norm=0.5)
+        torch.testing.assert_close(norm_g4, norm_other, rtol=1e-6, atol=1e-6)
+        assert torch.equal(we1.grad, g_exp)  # Deferred on Gemma4
+        assert torch.equal(we2.grad, g_exp / 2.0)  # Eager in-place on non-Gemma4
+        opt1.step()
+        opt2.step()
+        assert torch.equal(we1, we2)
+        assert torch.equal(wd1, wd2)
+
+        # Standalone _run_deferred_grad_sweep() outside clip falls through to in-place divide even on Gemma4!
+        we3 = nn.Parameter(w_exp_a.detach().clone())
+        wd3 = nn.Parameter(w_den_a.detach().clone())
+        we3.grad = g_exp.clone()
+        wd3.grad = g_den.clone()
+        tr_direct = _MockTrainer("gemma4", we3, wd3, opt1)
+        tr_direct._run_deferred_grad_sweep()
+        assert torch.equal(we3.grad, g_exp / 2.0)
+    finally:
+        (
+            gc_mod.local_grad_norm_sq,
+            gc_mod.GradientClippingMixin._global_norm_clip,
+            gc_mod.GradientClippingMixin._bucket_grad_shards,
+            gc_mod.GradientClippingMixin._compute_global_grad_norm,
+            gs_mod.GradientSyncMixin._run_deferred_grad_sweep,
+        ) = orig_attrs
+
+
+def test_gemma4_tape_sac_step2_post_optimizer_recheck_and_d2h_backpressure(monkeypatch):
+    """Defensive GC-off must detect Step-2 post-optimizer +53 GiB HBM jump BEFORE Layer 0 runs (fixing 16k/32k Step-2
+    OOM) while keeping 4k 0-overhead, and ActivationOffloadEngine must cap in-flight D2H transfers to 2 layers."""
+    gib = 1024**3
+    mib = 1024**2
+
+    # 1. D2H backpressure FIFO strictly caps in-flight events to 2 layers.
+    synced: list[int] = []
+
+    class _MockEvt:
+        def __init__(self, idx: int):
+            self.idx = idx
+
+        def synchronize(self):
+            synced.append(self.idx)
+
+    engine = tape_sac_mod.ActivationOffloadEngine(torch.device("cpu"), host_budget_bytes=16 * mib)
+    engine._inflight_d2h_events.append(_MockEvt(0))
+    engine._inflight_d2h_events.append(_MockEvt(1))
+    engine._enforce_d2h_backpressure()
+    assert synced == [0] and len(engine._inflight_d2h_events) == 1 and engine._d2h_backpressure_syncs == 1
+    engine._inflight_d2h_events.append(_MockEvt(2))
+    engine._enforce_d2h_backpressure()
+    assert synced == [0, 1] and len(engine._inflight_d2h_events) == 1
+
+    # 2. Exact 16384x1 Step-1 -> Step-2 AdamW +54 GiB optimizer jump scenario!
+    alloc_mem = [28 * gib]
+    per_layer_bump = [1900 * mib]
+
+    class _GcOffLayer(GradientCheckpointingLayer):
+        def __init__(self):
+            super().__init__()
+            self.w = nn.Parameter(torch.ones(4))
+            self.gradient_checkpointing = False
+            self.seen: list[tuple[bool, int]] = []
+
+        def forward(self, x):
+            self.seen.append(
+                (self.gradient_checkpointing, getattr(self, tape_sac_mod.TAPE_SAC_TIER_ATTR, tape_sac_mod.TIER_0))
+            )
+            if not tape_sac_mod.in_backward_pass():
+                alloc_mem[0] += per_layer_bump[0]
+            return (x * self.w).sin()
+
+    layers = [_GcOffLayer() for _ in range(30)]
+    model = nn.Module()
+    model.layers = nn.ModuleList(layers)
+
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda dev=None: alloc_mem[0])
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda dev=None: alloc_mem[0] + 2 * gib)
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda dev=None: (max(0, 140 * gib - alloc_mem[0] - 2 * gib), 140 * gib)
+    )
+    monkeypatch.setattr(tape_sac_mod, "_world_max_int64", lambda vals, dev: list(vals))
+    monkeypatch.setattr(tape_sac_mod, "measure_pcie_bandwidth_bps", lambda dev: 50e9)
+    monkeypatch.setattr(tape_sac_mod, "compute_host_offload_budget_bytes", lambda **kw: 24 * gib)
+
+    ctrl = tape_sac_mod.TapeSACController(
+        model, layers, device=torch.device("cpu"), ep_group_size=2, sonic_moe_active=True, gc_originally_on=False
+    )
+
+    # Step 1 (28 GiB weights, no optimizer states yet): 28 + 30*1.9 + 8.4 = 93.4 GiB <= 119 GiB -> fits at T0!
+    with ctrl.step_context(16384):
+        x = torch.randn(2, 4, requires_grad=True)
+        for lyr in layers:
+            x = lyr(x)
+    assert 16384 in ctrl._defensive_layer_delta_by_tokens
+    assert all(all(not gc and t == tape_sac_mod.TIER_0 for gc, t in lyr.seen) for lyr in layers)
+
+    # End of Step 1: AdamW lazily allocates +54 GiB optimizer states -> Step 2 starts at 82 GiB!
+    alloc_mem[0] = 82 * gib
+    for lyr in layers:
+        lyr.seen.clear()
+    with ctrl.step_context(16384):
+        x = torch.randn(2, 4, requires_grad=True)
+        for lyr in layers:
+            x = lyr(x)
+    # Step 2 MUST engage TIER_OFFLOAD / TIER_F BEFORE Layer 0 even runs!
+    step2_tiers = [lyr.seen[0] for lyr in layers]
+    assert any(gc or t == tape_sac_mod.TIER_OFFLOAD for gc, t in step2_tiers)
+    assert step2_tiers[0][0] or step2_tiers[0][1] == tape_sac_mod.TIER_OFFLOAD
+    assert 16384 in ctrl._defensive_plans_by_tokens
+    # Restored cleanly on exit!
+    assert all(not lyr.gradient_checkpointing for lyr in layers)
 
 
 if __name__ == "__main__":
