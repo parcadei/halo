@@ -18,9 +18,11 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from halo.kernels import gdn_cutedsl_sm90 as cute_gdn
 from halo.kernels import gdn_persistent
 from halo.kernels.gdn_persistent import (
     _GDN_DECAY_CUTOFF_LOG2,
+    PartitionPlan,
     _gdn_affine_bwd_dhu_eager,
     _gdn_affine_fwd_h_eager,
     build_partition_plan,
@@ -715,3 +717,130 @@ def test_persistent_gdn_channel_first_and_contiguous_mixed_qkv_parity():
 
     torch.testing.assert_close(out_cf, out_c, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(m_cf.grad, m_contig.grad, rtol=1e-5, atol=1e-5)
+
+
+def test_cutedsl_sm90_probe_dense_varlen_parity_speed_and_fallback(monkeypatch: pytest.MonkeyPatch):
+    """Verify CuTeDSL SM90 GDN startup gate: dense+varlen 2-call parity accept, BV speed selection, corruption reject,
+    speed regression reject, compile exception fallback, and env disable."""
+    cute_gdn.clear_cutedsl_gdn_cache()
+
+    def _plan_from_meta(part_meta: torch.Tensor, part_ids: torch.Tensor, total_chunks: int) -> PartitionPlan:
+        empty = torch.empty((0,), dtype=torch.int64)
+        n_docs = int(part_meta[:, 0].max().item()) + 1 if part_meta.shape[0] > 0 else 0
+        doc_span = torch.tensor([[i, 1] for i in range(n_docs)], dtype=torch.int64)
+        return PartitionPlan(
+            part_meta=part_meta,
+            doc_part_span=doc_span,
+            fwd_pass1_ids=part_ids,
+            interior_ids=empty,
+            fwd_pass3_ids=empty,
+            bwd_pass1_ids=part_ids,
+            bwd_pass3_ids=empty,
+            multi_doc_ids=empty,
+            chunk_indices=None,
+            total_chunks=total_chunks,
+            has_multi_part=False,
+        )
+
+    def _exact_backend(_bv: int):
+        def _fwd(k, w, u, g, h_out, vn_out, part_meta, part_ids):
+            plan = _plan_from_meta(part_meta, part_ids, int(h_out.shape[0]))
+            h_ref, vn_ref, _, _ = _gdn_affine_fwd_h_eager(k, w, u, g, plan)
+            h_out.copy_(h_ref)
+            vn_out.copy_(vn_ref)
+
+        def _bwd(q, k, w, g, do, dv_local, dh_out, dv_out, part_meta, part_ids, scale):
+            plan = _plan_from_meta(part_meta, part_ids, int(dh_out.shape[0]))
+            dh_ref, dv_ref = _gdn_affine_bwd_dhu_eager(q, k, w, g, do, dv_local, scale, plan, None, None)
+            dh_out.copy_(dh_ref)
+            dv_out.copy_(dv_ref)
+
+        return _fwd, _bwd
+
+    # 1. Exact backend passes dense partial + varlen packed 2-call parity and selects fastest BV (64 over 32).
+    monkeypatch.setenv("HALO_GDN_CUTEDSL", "1")
+    caps_ok = cute_gdn.probe_cutedsl_gdn_capabilities(
+        torch.device("cpu"),
+        torch.bfloat16,
+        num_k=2,
+        num_v=4,
+        k_dim=128,
+        v_dim=128,
+        require_hopper=False,
+        backend_override=_exact_backend,
+        bench_override=lambda bv, _f, _b: (0.75 if bv == 64 else 0.90, 1.40),
+    )
+    assert caps_ok.available is True
+    assert caps_ok.bv == 64
+    assert caps_ok.cutedsl_ms == 0.75 and caps_ok.triton_ms == 1.40
+
+    # 2. Parity mismatch MUST reject cleanly and fall back to Triton.
+    def _bad_parity_backend(bv: int):
+        fwd, bwd = _exact_backend(bv)
+
+        def _corrupt_fwd(k, w, u, g, h_out, vn_out, part_meta, part_ids):
+            fwd(k, w, u, g, h_out, vn_out, part_meta, part_ids)
+            vn_out.add_(0.5)
+
+        return _corrupt_fwd, bwd
+
+    caps_bad = cute_gdn.probe_cutedsl_gdn_capabilities(
+        torch.device("cpu"),
+        torch.bfloat16,
+        num_k=2,
+        num_v=4,
+        k_dim=128,
+        v_dim=128,
+        require_hopper=False,
+        backend_override=_bad_parity_backend,
+        bench_override=lambda _bv, _f, _b: (0.5, 1.5),
+    )
+    assert caps_bad.available is False
+    assert "parity_failed" in caps_bad.reason
+
+    # 3. Speed regression MUST reject cleanly and fall back to Triton.
+    caps_slow = cute_gdn.probe_cutedsl_gdn_capabilities(
+        torch.device("cpu"),
+        torch.bfloat16,
+        num_k=2,
+        num_v=4,
+        k_dim=128,
+        v_dim=128,
+        require_hopper=False,
+        backend_override=_exact_backend,
+        bench_override=lambda _bv, _f, _b: (1.60, 1.40),
+    )
+    assert caps_slow.available is False
+    assert "slower" in caps_slow.reason
+
+    # 4. Compile exception MUST reject cleanly without raising.
+    def _boom_backend(_bv: int):
+        raise RuntimeError("simulated MLIR compile error")
+
+    caps_err = cute_gdn.probe_cutedsl_gdn_capabilities(
+        torch.device("cpu"),
+        torch.bfloat16,
+        num_k=2,
+        num_v=4,
+        k_dim=128,
+        v_dim=128,
+        require_hopper=False,
+        backend_override=_boom_backend,
+    )
+    assert caps_err.available is False
+    assert "compile_failed" in caps_err.reason
+
+    # 5. Env disable skips probe immediately.
+    monkeypatch.setenv("HALO_GDN_CUTEDSL", "0")
+    caps_off = cute_gdn.probe_cutedsl_gdn_capabilities(
+        torch.device("cpu"),
+        torch.bfloat16,
+        num_k=2,
+        num_v=4,
+        k_dim=128,
+        v_dim=128,
+        require_hopper=False,
+        backend_override=_exact_backend,
+    )
+    assert caps_off.available is False
+    assert caps_off.reason == "disabled_by_env"

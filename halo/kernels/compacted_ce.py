@@ -249,6 +249,8 @@ def _resolve_denom(
     num_items_in_batch: int | float | torch.Tensor | None,
     device: torch.device,
     wide: torch.dtype,
+    *,
+    use_valid_when_negative: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Zero-sync ``(inv_denom, safe_valid)`` with device-side zero guards."""
     valid_wide = valid_count.to(wide)
@@ -258,8 +260,12 @@ def _resolve_denom(
         denom_raw = valid_wide
     elif isinstance(num_items_in_batch, torch.Tensor):
         denom_raw = num_items_in_batch.to(device=device, dtype=wide)
+        if use_valid_when_negative:
+            denom_raw = torch.where(denom_raw < 0, valid_wide, denom_raw)
     else:
         denom_raw = torch.tensor(float(num_items_in_batch), device=device, dtype=wide)
+        if use_valid_when_negative:
+            denom_raw = torch.where(denom_raw < 0, valid_wide, denom_raw)
     has_denom = denom_raw > 0
     safe_denom = torch.where(has_denom, denom_raw, torch.ones_like(denom_raw))
     inv_denom = torch.where(has_denom, 1.0 / safe_denom, torch.zeros_like(denom_raw))
@@ -290,6 +296,7 @@ def _run_compacted_ce(
     compute_dtype: torch.dtype,
     need_hidden_grad: bool,
     need_weight_grad: bool,
+    use_valid_when_negative: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     n_rows = hidden.shape[0]
     vocab_size = weight.shape[0]
@@ -314,7 +321,13 @@ def _run_compacted_ce(
 
     valid_mask = (targets != ignore_index) & (targets >= 0) & (targets < vocab_size)
     valid_count = valid_mask.sum()
-    inv_denom, safe_valid = _resolve_denom(valid_count, num_items_in_batch, device, wide)
+    inv_denom, safe_valid = _resolve_denom(
+        valid_count,
+        num_items_in_batch,
+        device,
+        wide,
+        use_valid_when_negative=use_valid_when_negative,
+    )
     has_valid = valid_count > 0
 
     max_chunk = min(n_rows, chunk_size)
@@ -603,6 +616,42 @@ def compacted_linear_cross_entropy(
         grad_enabled,
     )
     return loss, (token_accuracy if return_token_accuracy else None)
+
+
+def run_static_compacted_ce(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    static_denom: torch.Tensor,
+    ignore_index: int = LABEL_IGNORE_INDEX,
+    label_smoothing: float = 0.0,
+    return_token_accuracy: bool = True,
+    chunk_size: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Static-shape, zero-host-sync compacted CE emitting ``(loss, token_accuracy, d_hidden)`` for frozen ``lm_head``.
+
+    Intended for CUDA-Graph capture where ``targets`` stays fixed-shape ``[N]`` (with ``ignore_index`` masked on GPU)
+    and ``static_denom`` is a 0-dim GPU tensor (``< 0`` falls back to device-side ``valid_count``)."""
+    compute_dtype = _resolve_compute_dtype(hidden, weight)
+    resolved_chunk = compacted_ce_chunk_rows(weight.shape[0], compute_dtype) if chunk_size is None else chunk_size
+    with _autocast_off(hidden.device), torch.no_grad():
+        loss, token_accuracy, d_hidden, _ = _run_compacted_ce(
+            hidden,
+            weight,
+            targets,
+            ignore_index=ignore_index,
+            num_items_in_batch=static_denom,
+            label_smoothing=float(label_smoothing),
+            return_token_accuracy=bool(return_token_accuracy),
+            chunk_size=resolved_chunk,
+            compute_dtype=compute_dtype,
+            need_hidden_grad=True,
+            need_weight_grad=False,
+            use_valid_when_negative=True,
+        )
+    assert d_hidden is not None
+    return loss, token_accuracy, d_hidden
 
 
 def warm_compacted_ce_kernels(

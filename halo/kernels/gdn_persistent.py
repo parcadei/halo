@@ -39,6 +39,7 @@ try:
 except Exception:  # pragma: no cover - hosts without fla Triton kernels
     _HAS_FLA_KERNELS = False
 
+from halo.kernels.gdn_cutedsl_sm90 import cutedsl_gdn_enabled, probe_cutedsl_gdn_capabilities
 from halo.models.attention.tensor_memo import TensorMemo
 
 _GDN_BT = 64
@@ -1968,7 +1969,7 @@ if triton is not None:
 # ---------------------------------------------------------------------------
 
 
-def _run_persistent_fwd_h(
+def _run_persistent_fwd_h_triton(
     k: torch.Tensor,
     w: torch.Tensor,
     u: torch.Tensor,
@@ -2115,7 +2116,43 @@ def _run_persistent_fwd_h(
     return h, v_new, part_m, skip_m
 
 
-def _run_persistent_bwd_dhu(
+def _run_persistent_fwd_h(
+    k: torch.Tensor,
+    w: torch.Tensor,
+    u: torch.Tensor,
+    g: torch.Tensor,
+    plan: PartitionPlan,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    if not plan.has_multi_part and k.is_cuda and cutedsl_gdn_enabled():
+        _, _, num_k, k_dim = k.shape
+        num_v, v_dim = u.shape[2], u.shape[3]
+        caps = probe_cutedsl_gdn_capabilities(
+            k.device,
+            k.dtype,
+            num_k=num_k,
+            num_v=num_v,
+            k_dim=k_dim,
+            v_dim=v_dim,
+        )
+        if caps.available and caps.fwd_launcher is not None:
+            h = torch.empty((plan.total_chunks, num_v, k_dim, v_dim), device=k.device, dtype=k.dtype)
+            v_new = torch.empty_like(u)
+            if plan.fwd_pass1_ids.shape[0] > 0:
+                caps.fwd_launcher(
+                    k.contiguous(),
+                    w.contiguous(),
+                    u.contiguous(),
+                    g.contiguous(),
+                    h,
+                    v_new,
+                    plan.part_meta,
+                    plan.fwd_pass1_ids,
+                )
+            return h, v_new, None, None
+    return _run_persistent_fwd_h_triton(k, w, u, g, plan)
+
+
+def _run_persistent_bwd_dhu_triton(
     q: torch.Tensor,
     k: torch.Tensor,
     w: torch.Tensor,
@@ -2256,6 +2293,50 @@ def _run_persistent_bwd_dhu(
         )
 
     return dh, dv_out
+
+
+def _run_persistent_bwd_dhu(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    w: torch.Tensor,
+    g: torch.Tensor,
+    do: torch.Tensor,
+    dv_local: torch.Tensor,
+    scale: float,
+    plan: PartitionPlan,
+    part_m: torch.Tensor | None,
+    skip_m: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if not plan.has_multi_part and k.is_cuda and cutedsl_gdn_enabled():
+        _, _, num_k, k_dim = k.shape
+        num_v, v_dim = do.shape[2], do.shape[3]
+        caps = probe_cutedsl_gdn_capabilities(
+            k.device,
+            k.dtype,
+            num_k=num_k,
+            num_v=num_v,
+            k_dim=k_dim,
+            v_dim=v_dim,
+        )
+        if caps.available and caps.bwd_launcher is not None:
+            dh = torch.empty((plan.total_chunks, num_v, k_dim, v_dim), device=k.device, dtype=k.dtype)
+            dv_out = torch.empty_like(do)
+            if plan.bwd_pass1_ids.shape[0] > 0:
+                caps.bwd_launcher(
+                    q.contiguous(),
+                    k.contiguous(),
+                    w.contiguous(),
+                    g.contiguous(),
+                    do.contiguous(),
+                    dv_local.contiguous(),
+                    dh,
+                    dv_out,
+                    plan.part_meta,
+                    plan.bwd_pass1_ids,
+                    scale,
+                )
+            return dh, dv_out
+    return _run_persistent_bwd_dhu_triton(q, k, w, g, do, dv_local, scale, plan, part_m, skip_m)
 
 
 def _run_kkt_solve_and_wu(
@@ -2848,7 +2929,17 @@ def _warm_one_persistent_gdn_layout(
 ) -> None:
     if triton is None or not _HAS_FLA_KERNELS or device.type != "cuda" or dtype not in _SUPPORTED_DTYPES:
         return
+    num_k = key_dim // head_k_dim
     num_v = value_dim // head_v_dim
+    if cutedsl_gdn_enabled():
+        probe_cutedsl_gdn_capabilities(
+            device,
+            dtype,
+            num_k=num_k,
+            num_v=num_v,
+            k_dim=head_k_dim,
+            v_dim=head_v_dim,
+        )
     # Probe 1: short single-partition dense + varlen (save_h=True & False, plus channel-first layout).
     # Probe 2: explicit multi-partition (max_chunks_per_part=16) so M_p + affine scan stay compiled if ever needed.
     for seq_len, cu_vals, save_h, mc_override, channel_first in (

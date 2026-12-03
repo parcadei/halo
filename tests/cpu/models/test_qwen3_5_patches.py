@@ -1556,5 +1556,131 @@ def test_run_qwen3_5_ep_moe_overlap_uses_split_sandwich_only_outside_recompute_s
     assert calls == ["fallback_routed"]
 
 
+def test_coalesced_ep_allreduce_bucketing_monotonic_order_and_exact_parity(monkeypatch: pytest.MonkeyPatch):
+    """Verify ``install_coalesced_ep_allreduce`` replaces per-param hooks with reverse-layer 4-layer async buckets,
+    preserves strict monotonic collective enqueue order even under out-of-order grad arrival, respects
+    ``should_sync_gradients()=False``, and produces exact ``SUM / divisor`` parity across FP32 & BF16 params."""
+    monkeypatch.setenv("HALO_COALESCED_EP_ALLREDUCE", "1")
+    sync_flag = [True]
+    monkeypatch.setattr(qwen3_5, "should_sync_gradients", lambda: sync_flag[0])
+
+    removed_old: list[int] = []
+
+    class _DummyHandle:
+        def __init__(self, idx: int) -> None:
+            self._idx = idx
+
+        def remove(self) -> None:
+            removed_old.append(self._idx)
+
+    ep_cfg = types.SimpleNamespace(
+        uses_backward_grad_hooks=True,
+        has_grad_sync_peers=True,
+        dp_scope_group="mock_group",
+        stage_world_size=8,
+        fp32_grad_reduce=True,
+    )
+
+    class _MockMoE(nn.Module):
+        def __init__(self, layer_idx: int) -> None:
+            super().__init__()
+            self.ep_config = ep_cfg
+            self.gate = nn.Parameter(torch.randn(4, 8, dtype=torch.float32))
+            self.shared_g = nn.Parameter(torch.randn(4, 8, dtype=torch.bfloat16))
+            self.shared_u = nn.Parameter(torch.randn(4, 8, dtype=torch.bfloat16))
+            self.shared_d = nn.Parameter(torch.randn(8, 4, dtype=torch.bfloat16))
+            self._grad_sync_hooks = [_DummyHandle(layer_idx * 4 + k) for k in range(4)]
+
+        def _dp_averaged_named_params(self):
+            return [
+                ("gate", self.gate),
+                ("shared_g", self.shared_g),
+                ("shared_u", self.shared_u),
+                ("shared_d", self.shared_d),
+            ]
+
+    class _MockLayer(nn.Module):
+        def __init__(self, layer_idx: int) -> None:
+            super().__init__()
+            self.mlp = _MockMoE(layer_idx)
+
+    class _MockBackbone(nn.Module):
+        def __init__(self, n_layers: int = 8) -> None:
+            super().__init__()
+            self.layers = nn.ModuleList([_MockLayer(i) for i in range(n_layers)])
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = x
+            for ly in self.layers:
+                m = ly.mlp
+                h = h + (h @ m.gate.t()) @ m.gate + (h.bfloat16() @ m.shared_g.t()).float() @ m.shared_g.float()
+                h = h + (h.bfloat16() @ m.shared_u.t()).float() @ m.shared_u.float()
+                h = h + (h.bfloat16() @ m.shared_d).float() @ m.shared_d.float().t()
+            return h
+
+    backbone = _MockBackbone(8)
+    ar_calls: list[tuple[int, torch.dtype]] = []
+
+    def _mock_all_reduce(flat_buf: torch.Tensor, op, group, async_op=True):
+        assert group == "mock_group"
+        assert async_op is True
+        ar_calls.append((int(flat_buf.numel()), flat_buf.dtype))
+        # Simulate 8 ranks holding identical gradients -> SUM multiplies by 8; coordinator divides by 8 -> exact identity!
+        flat_buf.mul_(4.0)  # net scale = 4/8 = 0.5x so we verify exact scaling!
+        return types.SimpleNamespace(wait=lambda: None)
+
+    coord = qwen3_5.install_coalesced_ep_allreduce(backbone, layers_per_bucket=4, all_reduce_fn=_mock_all_reduce)
+    assert coord is not None
+    assert len(removed_old) == 32
+    # 8 layers / 4 layers per bucket = 2 chunks × 2 dtypes (bf16 + fp32) = 4 coalesced buckets (down from 32 hooks!).
+    assert len(coord.buckets) == 4
+
+    # 1. Non-sync microstep (should_sync_gradients()=False): ZERO AllReduce calls!
+    sync_flag[0] = False
+    x = torch.randn(2, 8)
+    backbone(x).sum().backward()
+    qwen3_5.flush_coalesced_ep_allreduce(backbone)
+    assert len(ar_calls) == 0
+    ref_grads = [p.grad.clone() for ly in backbone.layers for _, p in ly.mlp._dp_averaged_named_params()]
+    for ly in backbone.layers:
+        for _, p in ly.mlp._dp_averaged_named_params():
+            p.grad = None
+
+    # 2. Sync microstep: all 32 params coalesced into 4 FP32 AllReduce calls with exact 4/8 = 0.5x scaling!
+    sync_flag[0] = True
+    backbone(x).sum().backward()
+    qwen3_5.flush_coalesced_ep_allreduce(backbone)
+    assert len(ar_calls) == 4
+    assert all(dt == torch.float32 for _, dt in ar_calls)
+    for ref_g, (_, p) in zip(
+        ref_grads, [item for ly in backbone.layers for item in ly.mlp._dp_averaged_named_params()], strict=True
+    ):
+        assert p.grad is not None
+        torch.testing.assert_close(p.grad.float(), ref_g.float() * 0.5, rtol=1e-2, atol=1e-2)
+
+    # 3. Verify strict monotonic bucket order even if bucket 1 finishes before bucket 0!
+    ar_order: list[int] = []
+
+    def _tracking_ar(flat_buf: torch.Tensor, op, group, async_op=True):
+        ar_order.append(int(flat_buf.numel()))
+        return types.SimpleNamespace(wait=lambda: None)
+
+    coord._all_reduce_fn = _tracking_ar
+    # Manually fire bucket 1 params first, then bucket 0 params -> bucket 1 MUST wait until bucket 0 launches!
+    b0_params = coord.buckets[0]
+    b1_params = coord.buckets[1]
+    for p in b1_params:
+        p.grad = torch.ones_like(p)
+        coord.on_param_grad(1, p)
+    assert len(ar_order) == 0  # blocked on bucket 0!
+    for p in b0_params:
+        p.grad = torch.ones_like(p)
+        coord.on_param_grad(0, p)
+    # Now BOTH bucket 0 and bucket 1 launched in exact order [b0, b1]!
+    assert len(ar_order) == 2
+    assert ar_order == [sum(p.numel() for p in b0_params), sum(p.numel() for p in b1_params)]
+    coord.flush()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

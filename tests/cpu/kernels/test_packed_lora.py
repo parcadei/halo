@@ -21,6 +21,7 @@ try:
 except ImportError:  # pragma: no cover - CPU-only hosts without Triton
     _SILU_COMBINE = None
 
+from halo.kernels import packed_lora as pl
 from halo.kernels.packed_lora import (
     _can_use_fused_lora_dx_1bit,
     _FusedMultiLinearFunction,
@@ -38,6 +39,7 @@ _INTERPRET_PROBE = f"""
 import os
 os.environ["TRITON_INTERPRET"] = "1"
 import torch
+from halo.kernels import packed_lora as pl
 from halo.kernels.packed_lora import (
     _split_3way_kernel,
     _triton_fused_lora_dx_masked_add_1bit,
@@ -522,6 +524,79 @@ def test_lora_graph_seed_context_and_fused_dx_guards():
 def test_packed_lora_triton_kernels_match_reference_interpreted():
     pytest.importorskip("triton")
     assert probe_findings(_INTERPRET_PROBE, _INTERPRET_MARKER) == []
+
+
+def test_sc_lora_geometric_skip_rate_exact_complement_parity_and_guards(monkeypatch: pytest.MonkeyPatch):
+    """Verify SC-LoRA Row-Walk Philox2x32-7 geometric skip drop rate, GPU-seed determinism & step variation,
+    exact forward + backward (``dA``, ``dX``) sparse-complement algebraic identity, and high-p/rank/env guards."""
+    # 1. Empirical drop rate across 131,072 elements at p=0.05 must sit tightly within 5-sigma CI around 0.05.
+    mask_a = pl.sc_lora_dropped_mask_cpu(256, 512, seed_b=12345, dropout_p=0.05, gpu_seed_val=1)
+    mask_a_same = pl.sc_lora_dropped_mask_cpu(256, 512, seed_b=12345, dropout_p=0.05, gpu_seed_val=1)
+    mask_a_next = pl.sc_lora_dropped_mask_cpu(256, 512, seed_b=12345, dropout_p=0.05, gpu_seed_val=2)
+    assert torch.equal(mask_a, mask_a_same)
+    assert not torch.equal(mask_a, mask_a_next)
+    rate = float(mask_a.float().mean().item())
+    assert 0.045 <= rate <= 0.055, f"Expected drop rate near 0.05, got {rate:.5f}"
+
+    # 2. Exact algebraic forward + backward (dA, dX) parity for 3-branch packed SC-LoRA vs explicit masked dropout.
+    torch.manual_seed(2026)
+    n_rows, in_f, rank, n_branches = 24, 96, 16, 3
+    p = 0.05
+    q = 1.0 / (1.0 - p)
+    scalings = [2.0, 1.5, 0.75]
+    seeds = [101, 202, 303]
+    x = torch.randn((n_rows, in_f), dtype=torch.bfloat16)
+    a_list = [torch.randn((rank, in_f), dtype=torch.bfloat16) * 0.1 for _ in range(n_branches)]
+    dh_list = [torch.randn((n_rows, rank), dtype=torch.bfloat16) * 0.1 for _ in range(n_branches)]
+    a_cat = torch.cat(a_list, dim=0)
+
+    # Forward complement vs explicit masked (X * keep * q) @ A^T.
+    h_sc = pl.sc_lora_forward_complement_reference(x, a_cat, seeds, [p] * n_branches, rank, gpu_seed_val=7)
+    dx_base = torch.randn((n_rows, in_f), dtype=torch.bfloat16)
+    dx_explicit = dx_base.float().clone()
+    dx_sc = dx_base.float().clone()
+    dh_scaled_cat = torch.cat([dh_list[b].float() * (scalings[b] * q) for b in range(n_branches)], dim=1)
+    dx_sc.add_(torch.mm(dh_scaled_cat, a_cat.float()))
+
+    da_t_sc = torch.mm(x.float().t(), torch.cat([d.float() for d in dh_list], dim=1))
+    for b in range(n_branches):
+        dropped = pl.sc_lora_dropped_mask_cpu(n_rows, in_f, seeds[b], p, gpu_seed_val=7)
+        keep = (~dropped).float()
+        x_drop = x.float() * keep * q
+        h_ref = torch.mm(x_drop, a_list[b].float().t()).to(torch.bfloat16)
+        torch.testing.assert_close(h_sc[b].float(), h_ref.float(), rtol=2e-2, atol=2e-2)
+
+        # Backward dA: dense - sparse dropped outer sum.
+        da_ref = torch.mm(dh_list[b].float().t(), x_drop) * scalings[b]
+        x_dropped = torch.where(dropped, x.float(), torch.zeros_like(x.float()))
+        da_t_b = da_t_sc[:, b * rank : (b + 1) * rank] - torch.mm(x_dropped.t(), dh_list[b].float())
+        da_sc = da_t_b.t() * (scalings[b] * q)
+        torch.testing.assert_close(da_sc, da_ref, rtol=1e-4, atol=1e-4)
+
+        # Backward dX: explicit keep-masked add vs dense add minus dropped coordinates (handles collisions!).
+        dx_explicit.add_(torch.mm(dh_list[b].float(), a_list[b].float()) * keep * (scalings[b] * q))
+        dx_b_full = torch.mm(dh_list[b].float() * (scalings[b] * q), a_list[b].float())
+        dx_sc.sub_(torch.where(dropped, dx_b_full, torch.zeros_like(dx_b_full)))
+
+    torch.testing.assert_close(dx_sc, dx_explicit, rtol=1e-4, atol=1e-4)
+
+    # 3. Guard checks: high p (0.50), rank > 128, and HALO_SC_LORA=0 MUST reject SC-LoRA (falling back to 1-bit!).
+    class _FakeCudaTensor:
+        is_cuda = True
+        device = torch.device("cuda", 0)
+        dtype = torch.bfloat16
+        shape = (64, 256)
+
+    fake_x = _FakeCudaTensor()
+    monkeypatch.setattr(pl, "triton", object())
+    monkeypatch.setenv("HALO_SC_LORA", "1")
+    monkeypatch.delenv("HALO_SC_LORA_MAX_P", raising=False)
+    assert pl._can_use_sc_lora(fake_x, [0.05, 0.05, 0.05], 16) is True  # type: ignore[arg-type]
+    assert pl._can_use_sc_lora(fake_x, [0.15], 128) is True  # type: ignore[arg-type]
+    assert pl._can_use_sc_lora(fake_x, [0.50], 16) is False  # type: ignore[arg-type]
+    assert pl._can_use_sc_lora(fake_x, [0.05], 256) is False  # type: ignore[arg-type]
+    monkeypatch.setenv("HALO_SC_LORA", "0")
+    assert pl._can_use_sc_lora(fake_x, [0.05], 16) is False  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

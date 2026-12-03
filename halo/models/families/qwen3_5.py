@@ -5,6 +5,7 @@ zero-extra-VRAM packed frozen-base LoRA linear, and full-SFT fused shared-input 
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 import logging
@@ -16,6 +17,7 @@ from typing import Any
 
 import peft.tuners.lora.layer as peft_lora_layer
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.qwen3.modeling_qwen3 as qwen3_modeling
@@ -37,7 +39,11 @@ from halo.distributed.expert_parallel.moe_layer.layer import _SHARED_OVERLAP_ENA
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPSharedExpertsMoELayerBase
 from halo.env import env_flag
 from halo.hardware import is_hopper_gpu
-from halo.kernels.compacted_ce import compacted_linear_cross_entropy, warm_compacted_ce_kernels
+from halo.kernels.compacted_ce import (
+    compacted_linear_cross_entropy,
+    run_static_compacted_ce,
+    warm_compacted_ce_kernels,
+)
 from halo.kernels.fla_launch import (
     patch_fla_l2norm_nb,
     uses_fla_l2norm_fixed_nb,
@@ -83,7 +89,12 @@ from halo.models.attention.selection import (
 )
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
-from halo.models.cuda_graph_blocks import active_static_graph_runner, get_or_create_static_graph_runner
+from halo.models.cuda_graph_blocks import (
+    active_static_graph_runner,
+    get_or_create_monolithic_graph_runner,
+    get_or_create_static_graph_runner,
+    monolithic_cuda_graph_enabled,
+)
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass, patch_layer_forward
 from halo.models.introspection.config_access import config_model_types, text_config
 from halo.models.tape_sac import (
@@ -98,6 +109,7 @@ from halo.models.tape_sac import (
     register_tape_sac_replay,
 )
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names
+from halo.optimizers.adamw_bf16 import flush_model_pipelined_optimizers, wait_pipelined_expert_module
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -416,6 +428,123 @@ def _build_qwen3_5_moe_cg_forward(orig_forward):
     return forward
 
 
+def _try_run_monolithic_qwen3_step(
+    model: nn.Module,
+    *,
+    input_ids: torch.LongTensor | None,
+    attention_mask: torch.Tensor | None,
+    position_ids: torch.LongTensor | None,
+    cache,
+    inputs_embeds: torch.Tensor | None,
+    labels: torch.LongTensor | None,
+    shift_labels: torch.Tensor | None,
+    use_cache: bool | None,
+    num_items_in_batch,
+    return_token_accuracy: bool,
+    use_token_scaling: bool,
+    ignore_index: int,
+    label_smoothing: float,
+    call_kwargs: dict,
+):
+    """Run an entire single-GPU Qwen3 causal-LM step through 2 monolithic CUDA graphs (``Fwd+CE``, ``Bwd``) when
+    eligible (plain uniform causal batch, ``B*S <= 4096``, frozen embed & lm_head, all Tier-0, zero hooks), or return
+    ``None`` to fall back seamlessly to chained layer graphs / eager."""
+    if not monolithic_cuda_graph_enabled() or not model.training or not torch.is_grad_enabled():
+        return None
+    if input_ids is None or inputs_embeds is not None or cache is not None or bool(use_cache):
+        return None
+    if not input_ids.is_cuda or input_ids.ndim != 2:
+        return None
+    if label_smoothing != 0.0 or use_token_scaling:
+        return None
+    if call_kwargs.get("output_hidden_states", False) or call_kwargs.get("output_attentions", False):
+        return None
+
+    target_src = shift_labels if shift_labels is not None else labels
+    if target_src is None or target_src.numel() != input_ids.numel():
+        return None
+    if shift_labels is None and labels is not None and tuple(labels.shape) != tuple(input_ids.shape):
+        return None
+
+    backbone = getattr(model, "model", None)
+    if not isinstance(backbone, qwen3_modeling.Qwen3Model) or getattr(backbone, "has_sliding_layers", False):
+        return None
+    layers = list(getattr(backbone, "layers", ()))
+    if not layers or not _supports_qwen3_static_graphs(layers):
+        return None
+
+    embed_tokens = getattr(backbone, "embed_tokens", None)
+    rotary_emb = getattr(backbone, "rotary_emb", None)
+    final_norm = getattr(backbone, "norm", None)
+    lm_head = getattr(model, "lm_head", None)
+    if (
+        not isinstance(embed_tokens, nn.Embedding)
+        or embed_tokens.weight.requires_grad
+        or _has_any_hooks(embed_tokens)
+        or not isinstance(lm_head, nn.Linear)
+        or lm_head.bias is not None
+        or lm_head.weight.requires_grad
+        or _has_any_hooks(lm_head)
+        or rotary_emb is None
+        or final_norm is None
+        or _has_any_hooks(rotary_emb)
+        or _has_any_hooks(final_norm)
+    ):
+        return None
+
+    probe_t = embed_tokens.weight.new_empty((1,))
+    for ly in layers:
+        if not _can_use_direct_bshd_fa_for_qwen3(ly.self_attn, probe_t, None, call_kwargs):
+            return None
+
+    bsz, seq_len = int(input_ids.shape[0]), int(input_ids.shape[1])
+    if not _is_plain_uniform_causal_batch(layers, bsz, seq_len, attention_mask, position_ids, call_kwargs):
+        return None
+
+    ctrl = get_or_create_tape_sac_controller(backbone)
+    if ctrl.calibrated:
+        all_t0 = bool(
+            ctrl.plan is not None and len(ctrl.plan.tiers) == len(layers) and all(t == 0 for t in ctrl.plan.tiers)
+        )
+    elif getattr(backbone, "gradient_checkpointing", False) or any(
+        bool(getattr(ly, "gradient_checkpointing", False)) for ly in layers
+    ):
+        all_t0 = False
+    else:
+        all_t0 = True
+
+    runner = get_or_create_monolithic_graph_runner(model)
+    out = runner.try_run_step(
+        layers=layers,
+        embed_tokens=embed_tokens,
+        rotary_emb=rotary_emb,
+        final_norm=final_norm,
+        lm_head=lm_head,
+        input_ids=input_ids,
+        labels=labels,
+        shift_labels=shift_labels,
+        ignore_index=ignore_index,
+        num_items_in_batch=num_items_in_batch,
+        return_token_accuracy=return_token_accuracy,
+        all_tier_0=all_t0,
+        tape_sac_calibrated=bool(ctrl.calibrated),
+        run_full_layer_fn=_run_qwen3_full_layer_dense_fa,
+        run_static_ce_fn=run_static_compacted_ce,
+    )
+    if out is None:
+        return None
+    loss, token_accuracy = out
+    result = CausalLMOutputWithPast(
+        loss=loss,
+        logits=None,
+        hidden_states=None,
+        attentions=None,
+    )
+    if token_accuracy is not None:
+        result["token_accuracy"] = token_accuracy
+    return result
+
+
 def _run_causal_lm_flce(
     self,
     *,
@@ -438,6 +567,27 @@ def _run_causal_lm_flce(
     use_token_scaling = bool(call_kwargs.pop("use_token_scaling", False))
     ignore_index = int(call_kwargs.pop("ignore_index", LABEL_IGNORE_INDEX))
     label_smoothing = float(call_kwargs.pop("label_smoothing", 0.0))
+
+    if not is_moe:
+        monolithic = _try_run_monolithic_qwen3_step(
+            self,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            labels=labels,
+            shift_labels=shift_labels,
+            use_cache=use_cache,
+            num_items_in_batch=num_items_in_batch,
+            return_token_accuracy=return_token_accuracy,
+            use_token_scaling=use_token_scaling,
+            ignore_index=ignore_index,
+            label_smoothing=label_smoothing,
+            call_kwargs=call_kwargs,
+        )
+        if monolithic is not None:
+            return monolithic
 
     target_src = shift_labels if shift_labels is not None else labels
     shift_labels_1d = valid_idx = valid_targets = None
@@ -2314,6 +2464,7 @@ def _run_qwen3_5_routed_dispatch_compute_combine(
     """Run DeepEP dispatch -> SonicMoE exact-adjoint 2-WG QuACK expert compute -> DeepEP combine, preserving
     ``RecomputeScope``, ``_record_expert_load``, ``_capture_routing``, and ``_rank_uniform_dispatch_input``."""
     if not supports_qwen3_5_sonic_moe(moe, flat):
+        wait_pipelined_expert_module(moe)
         return moe._dispatch_compute_combine(flat, experts, weights, input_dtype)
 
     moe._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
@@ -2328,6 +2479,7 @@ def _run_qwen3_5_routed_dispatch_compute_combine(
             flat, experts, weights, owner=moe
         )
 
+    wait_pipelined_expert_module(moe)
     with moe._perf("ep.expert_compute"):
         output = run_qwen3_5_sonic_moe(
             moe, recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
@@ -2343,6 +2495,7 @@ def _run_qwen3_5_ep_moe_overlap(moe: nn.Module, hidden_states: torch.Tensor) -> 
     DeepEP dispatch) with ``dispatch``, runs SonicMoE 2-WG QuACK on all 132 SMs, and overlaps ``shared_expert[n0:]``
     with ``combine`` while guaranteeing strictly rank-uniform default-stream backward order."""
     if not hidden_states.is_cuda or not isinstance(moe, EPSharedExpertsMoELayerBase) or _has_any_hooks(moe):
+        wait_pipelined_expert_module(moe)
         out = moe(hidden_states)
         return out[0] if isinstance(out, tuple) else out
 
@@ -2381,6 +2534,7 @@ def _run_qwen3_5_ep_moe_overlap(moe: nn.Module, hidden_states: torch.Tensor) -> 
         dispatcher = moe.dispatcher
         if not getattr(dispatcher, "_noop", False) and callable(getattr(dispatcher, "_ensure_buffer", None)):
             dispatcher._ensure_buffer(flat_in.shape[0], experts_long.shape[1])
+        fence = functools.partial(wait_pipelined_expert_module, moe) if hasattr(moe, "_halo_pipelined_opt") else None
         out_flat = qwen3_5_split_sandwich_moe_forward(
             flat_in,
             experts_long,
@@ -2396,6 +2550,7 @@ def _run_qwen3_5_ep_moe_overlap(moe: nn.Module, hidden_states: torch.Tensor) -> 
             int(moe.ep_size),
             hidden_states.dtype,
             allow_async=True,
+            pre_expert_weight_fence=fence,
         )
         return out_flat.view(*orig_shape)
 
@@ -2408,6 +2563,7 @@ def _run_qwen3_5_ep_moe_overlap(moe: nn.Module, hidden_states: torch.Tensor) -> 
 
     if not use_dual_stream:
         if not supports_qwen3_5_sonic_moe(moe, hidden_states):
+            wait_pipelined_expert_module(moe)
             out = moe(hidden_states)
             return out[0] if isinstance(out, tuple) else out
         topk_indices, topk_weights = moe._route_hidden_states(flat)
@@ -2494,6 +2650,244 @@ def _run_qwen3_5_ep_moe_overlap(moe: nn.Module, hidden_states: torch.Tensor) -> 
     return routed + moe._shared_expert_output(hidden_states)
 
 
+_DP_COMM_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def _coalesced_ep_allreduce_enabled() -> bool:
+    """Opt-out switch for coalescing per-param EP replicated-param AllReduce hooks into 4-layer async buckets."""
+    return env_flag("HALO_COALESCED_EP_ALLREDUCE", True)
+
+
+def _get_dp_comm_stream(device: torch.device) -> torch.cuda.Stream | None:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return None
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream = _DP_COMM_STREAMS.get(dev_idx)
+    if stream is None:
+        stream = torch.cuda.Stream(device=dev_idx)
+        _DP_COMM_STREAMS[dev_idx] = stream
+    return stream
+
+
+class _CoalescedEPGradAllReduceCoordinator:
+    """Coalesce per-parameter EP replicated-param (router + shared expert) post-accumulate grad hooks into
+    reverse-layer-ordered async ``AllReduce`` buckets on a dedicated ``dp_comm_stream``, preserving exact
+    ``SUM / divisor`` FP32/BF16 semantics and deterministic rank-uniform collective enqueue order."""
+
+    def __init__(
+        self,
+        buckets: list[tuple[nn.Parameter, ...]],
+        *,
+        divisor: int,
+        group: Any,
+        fp32: bool,
+        all_reduce_fn=None,
+    ) -> None:
+        self.buckets = tuple(buckets)
+        self.divisor = int(divisor)
+        self.group = group
+        self.fp32 = bool(fp32)
+        self._all_reduce_fn = dist.all_reduce if all_reduce_fn is None else all_reduce_fn
+        self._ready: list[set[int]] = [set() for _ in self.buckets]
+        self._next_bucket: int = 0
+        self._callback_queued: bool = False
+        self._inflight: list[tuple[list[torch.Tensor], torch.Tensor, torch.Tensor, Any, Any, torch.device]] = []
+        self.launch_count: int = 0
+
+    def _launch_bucket(self, b_idx: int, *, only_present: bool = False) -> None:
+        params = self.buckets[b_idx]
+        grads = [p.grad for p in params if p.grad is not None] if only_present else [p.grad for p in params]
+        grads = [g for g in grads if g is not None]
+        if not grads:
+            return
+        device = grads[0].device
+        comm_stream = _get_dp_comm_stream(device)
+        if comm_stream is not None:
+            current = torch.cuda.current_stream(device)
+            ready_evt = torch.cuda.Event()
+            ready_evt.record(current)
+            comm_stream.wait_event(ready_evt)
+            for g in grads:
+                g.record_stream(comm_stream)
+            with torch.cuda.stream(comm_stream):
+                flat = (
+                    grads[0].reshape(-1)
+                    if (len(grads) == 1 and grads[0].is_contiguous())
+                    else torch.cat([g.reshape(-1) for g in grads])
+                )
+                buf = flat.float() if (self.fp32 and flat.dtype != torch.float32) else flat
+                work = self._all_reduce_fn(buf, op=dist.ReduceOp.SUM, group=self.group, async_op=True)
+            self._inflight.append((grads, flat, buf, work, comm_stream, device))
+        else:
+            flat = (
+                grads[0].reshape(-1)
+                if (len(grads) == 1 and grads[0].is_contiguous())
+                else torch.cat([g.reshape(-1) for g in grads])
+            )
+            buf = flat.float() if (self.fp32 and flat.dtype != torch.float32) else flat
+            work = self._all_reduce_fn(buf, op=dist.ReduceOp.SUM, group=self.group, async_op=True)
+            self._inflight.append((grads, flat, buf, work, None, device))
+        self.launch_count += 1
+
+    def on_param_grad(self, b_idx: int, param: nn.Parameter) -> None:
+        if param.grad is None or not should_sync_gradients():
+            return
+        if not self._callback_queued:
+            self._callback_queued = True
+            with contextlib.suppress(Exception):
+                torch.autograd.Variable._execution_engine.queue_callback(self.flush)
+        self._ready[b_idx].add(id(param))
+        while self._next_bucket < len(self.buckets) and len(self._ready[self._next_bucket]) == len(
+            self.buckets[self._next_bucket]
+        ):
+            self._launch_bucket(self._next_bucket)
+            self._next_bucket += 1
+
+    def flush(self) -> None:
+        # Launch any partially-filled remaining buckets in strict monotonic bucket order so all ranks match.
+        while self._next_bucket < len(self.buckets):
+            if self._ready[self._next_bucket]:
+                self._launch_bucket(self._next_bucket, only_present=True)
+            self._next_bucket += 1
+
+        if self._inflight:
+            for grads, flat, buf, work, comm_stream, device in self._inflight:
+                if work is not None:
+                    work.wait()
+                if comm_stream is not None:
+                    with torch.cuda.stream(comm_stream):
+                        if self.divisor > 1:
+                            buf.div_(self.divisor)
+                        if buf is not flat:
+                            flat.copy_(buf)
+                        if not (len(grads) == 1 and grads[0].is_contiguous()):
+                            off = 0
+                            for g in grads:
+                                n = g.numel()
+                                g.copy_(flat[off : off + n].view_as(g))
+                                off += n
+                        done_evt = torch.cuda.Event()
+                        done_evt.record(comm_stream)
+                    torch.cuda.current_stream(device).wait_event(done_evt)
+                    for g in grads:
+                        g.record_stream(torch.cuda.current_stream(device))
+                else:
+                    if self.divisor > 1:
+                        buf.div_(self.divisor)
+                    if buf is not flat:
+                        flat.copy_(buf)
+                    if not (len(grads) == 1 and grads[0].is_contiguous()):
+                        off = 0
+                        for g in grads:
+                            n = g.numel()
+                            g.copy_(flat[off : off + n].view_as(g))
+                            off += n
+            self._inflight.clear()
+
+        for s in self._ready:
+            s.clear()
+        self._next_bucket = 0
+        self._callback_queued = False
+
+
+def install_coalesced_ep_allreduce(
+    backbone: nn.Module,
+    *,
+    layers_per_bucket: int = 4,
+    all_reduce_fn=None,
+) -> _CoalescedEPGradAllReduceCoordinator | None:
+    """Replace per-parameter EP replicated-param sync hooks on ``backbone`` with reverse-layer-ordered
+    ``layers_per_bucket`` async AllReduce buckets on ``dp_comm_stream``. Idempotent."""
+    existing = getattr(backbone, "_halo_coalesced_ep_ar", None)
+    if existing is not None:
+        return existing
+    if not _coalesced_ep_allreduce_enabled():
+        return None
+    layers = getattr(backbone, "layers", None)
+    if not layers:
+        return None
+
+    ep_moes: list[nn.Module] = []
+    for layer in layers:
+        mlp = getattr(layer, "mlp", None)
+        if mlp is None or not hasattr(mlp, "ep_config") or not hasattr(mlp, "_dp_averaged_named_params"):
+            continue
+        ep_cfg = mlp.ep_config
+        if not (getattr(ep_cfg, "uses_backward_grad_hooks", False) and getattr(ep_cfg, "has_grad_sync_peers", False)):
+            continue
+        if not getattr(mlp, "_grad_sync_hooks", None):
+            continue
+        ep_moes.append(mlp)
+
+    if len(ep_moes) < max(2, layers_per_bucket):
+        return None
+
+    ref_cfg = ep_moes[0].ep_config
+    ref_key = (ref_cfg.dp_scope_group, int(ref_cfg.stage_world_size), bool(ref_cfg.fp32_grad_reduce))
+    for moe in ep_moes[1:]:
+        cfg = moe.ep_config
+        if (cfg.dp_scope_group, int(cfg.stage_world_size), bool(cfg.fp32_grad_reduce)) != ref_key:
+            return None
+
+    # Build deterministic reverse-layer buckets (backward executes L-1 -> 0), sub-grouped by (dtype, device).
+    rev_moes = list(reversed(ep_moes))
+    buckets: list[tuple[nn.Parameter, ...]] = []
+    param_to_moe: dict[int, nn.Module] = {}
+    for start in range(0, len(rev_moes), layers_per_bucket):
+        chunk_moes = rev_moes[start : start + layers_per_bucket]
+        by_key: dict[tuple[torch.dtype, torch.device], list[nn.Parameter]] = {}
+        seen_ids: set[int] = set()
+        for moe in chunk_moes:
+            for _name, p in moe._dp_averaged_named_params():
+                if not p.requires_grad or id(p) in seen_ids:
+                    continue
+                seen_ids.add(id(p))
+                by_key.setdefault((p.dtype, p.device), []).append(p)
+                param_to_moe[id(p)] = moe
+        for _, grp_params in sorted(by_key.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]))):
+            if grp_params:
+                buckets.append(tuple(grp_params))
+
+    if not buckets:
+        return None
+
+    # Remove per-param synchronous hooks and replace with coalesced async bucket hooks.
+    old_count = 0
+    for moe in ep_moes:
+        old_count += len(moe._grad_sync_hooks)
+        for handle in moe._grad_sync_hooks:
+            handle.remove()
+        moe._grad_sync_hooks.clear()
+
+    coord = _CoalescedEPGradAllReduceCoordinator(
+        buckets,
+        divisor=ref_key[1],
+        group=ref_key[0],
+        fp32=ref_key[2],
+        all_reduce_fn=all_reduce_fn,
+    )
+    for b_idx, b_params in enumerate(buckets):
+        for p in b_params:
+            hook_handle = p.register_post_accumulate_grad_hook(functools.partial(coord.on_param_grad, b_idx))
+            param_to_moe[id(p)]._grad_sync_hooks.append(hook_handle)
+
+    backbone._halo_coalesced_ep_ar = coord
+    if is_global_main_process():
+        logger.info(
+            f"Coalesced {old_count} EP replicated-param sync AllReduce hooks into {len(buckets)} "
+            f"async {layers_per_bucket}-layer buckets (divisor={ref_key[1]}, fp32={ref_key[2]})"
+        )
+    return coord
+
+
+def flush_coalesced_ep_allreduce(model: nn.Module) -> None:
+    """Flush any in-flight coalesced EP replicated-param AllReduce coordinator attached under ``model``."""
+    for mod in model.modules():
+        coord = getattr(mod, "_halo_coalesced_ep_ar", None)
+        if coord is not None:
+            coord.flush()
+
+
 def _extract_backbone_hidden(outputs) -> torch.Tensor | None:
     lhs = getattr(outputs, "last_hidden_state", None)
     if isinstance(lhs, torch.Tensor):
@@ -2532,7 +2926,16 @@ def _build_tape_sac_text_model_forward(orig_forward):
             )
 
         if not self.training or not torch.is_grad_enabled() or cache is not None or use_cache:
+            flush_model_pipelined_optimizers(self)
+            for layer in getattr(self, "layers", ()):
+                mlp = getattr(layer, "mlp", None)
+                if mlp is not None:
+                    wait_pipelined_expert_module(mlp)
             return _call_orig()
+
+        if not getattr(self, "_halo_coalesced_ep_ar_checked", False):
+            self._halo_coalesced_ep_ar_checked = True
+            install_coalesced_ep_allreduce(self)
 
         src = inputs_embeds if inputs_embeds is not None else input_ids
         if src is None or src.ndim < 2:
@@ -2892,10 +3295,22 @@ def _patch_grad_norm_and_expert_divide() -> bool:
 
         @functools.wraps(orig_global_norm_clip)
         def _patched_global_norm_clip(self, path: str, sync, *, defer_to_optimizer: bool):
+            def _flush_ar() -> None:
+                top_fn = getattr(self, "_top_level_model", None)
+                top = top_fn() if callable(top_fn) else getattr(self, "model", None)
+                if isinstance(top, nn.Module):
+                    flush_coalesced_ep_allreduce(top)
+
             if not defer_to_optimizer:
-                return orig_global_norm_clip(self, path, sync, defer_to_optimizer=False)
+
+                def _wrapped_sync_plain(params: list) -> None:
+                    _flush_ar()
+                    sync(params)
+
+                return orig_global_norm_clip(self, path, _wrapped_sync_plain, defer_to_optimizer=False)
 
             def _wrapped_sync(params: list) -> None:
+                _flush_ar()
                 can_defer = _defer_expert_divide_enabled() and self._grad_scale_deferring_optimizer(params) is not None
                 self._qwen3_5_defer_expert_divide_active = can_defer
                 try:

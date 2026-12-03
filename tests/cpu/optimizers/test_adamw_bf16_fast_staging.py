@@ -314,3 +314,181 @@ def test_static_chunk_layout_zero_alloc_packed_bytearray_refresh(monkeypatch: py
     assert torch.equal(
         got_packed[hp_off:hp_end].view(torch.float32).view(adamw_bf16._HPARAM_ROWS, len(params)), ref_hp2
     )
+
+
+def test_step_pipelined_expert_adamw_5step_bit_exact_and_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """5-step bit-exact parity of Step-Boundary Layer-Pipelined Expert AdamW against serial AdamWBF16, including
+    per-layer forward waits, ``zero_grad(set_to_none=True/False)``, ``state_dict()`` flush, deferred clip scale +
+    divisor, and dynamic LR schedule."""
+    monkeypatch.setenv("HALO_STEP_PIPE_EXPERT_ADAMW", "1")
+    torch.manual_seed(137)
+
+    class _ToyLayer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate_up_proj = torch.nn.Parameter(torch.randn(8, 16, dtype=torch.float32))
+            self.down_proj = torch.nn.Parameter(torch.randn(8, 16, dtype=torch.float32))
+            self.attn_w = torch.nn.Parameter(torch.randn(16, 16, dtype=torch.bfloat16))
+
+    class _ToyModel(torch.nn.Module):
+        def __init__(self, n_layers: int = 5) -> None:
+            super().__init__()
+            self.embed = torch.nn.Parameter(torch.randn(32, 16, dtype=torch.bfloat16))
+            self.layers = torch.nn.ModuleList([_ToyLayer() for _ in range(n_layers)])
+
+    m_ref = _ToyModel(5)
+    m_pipe = _ToyModel(5)
+    with torch.no_grad():
+        for p_ref, p_pipe in zip(m_ref.parameters(), m_pipe.parameters(), strict=True):
+            p_pipe.copy_(p_ref)
+
+    def _named_groups(model: torch.nn.Module):
+        named = list(model.named_parameters())
+        return [{"params": [p for _, p in named], "param_names": [n for n, _ in named]}]
+
+    opt_ref = adamw_bf16.AdamWBF16(_named_groups(m_ref), lr=1e-3, weight_decay=0.01, betas=(0.9, 0.95))
+    opt_pipe = adamw_bf16.AdamWBF16(_named_groups(m_pipe), lr=1e-3, weight_decay=0.01, betas=(0.9, 0.95))
+    opt_pipe.register_pipelined_expert_layers(
+        [[ly.gate_up_proj, ly.down_proj] for ly in m_pipe.layers],
+        modules=list(m_pipe.layers),
+    )
+
+    lrs = [1e-3, 1.2e-3, 0.9e-3, 0.7e-3, 0.5e-3]
+    for step_idx, lr in enumerate(lrs):
+        for g in opt_ref.param_groups:
+            g["lr"] = lr
+        for g in opt_pipe.param_groups:
+            g["lr"] = lr
+
+        # Assign identical synthetic gradients across both models.
+        for p_ref, p_pipe in zip(m_ref.parameters(), m_pipe.parameters(), strict=True):
+            grad = torch.randn_like(p_ref)
+            p_ref.grad = grad.clone()
+            p_pipe.grad = grad.clone()
+
+        clip = torch.tensor(0.5 if step_idx % 2 == 0 else 1.0, dtype=torch.float32)
+        exp_ref = [p for ly in m_ref.layers for p in (ly.gate_up_proj, ly.down_proj)]
+        exp_pipe = [p for ly in m_pipe.layers for p in (ly.gate_up_proj, ly.down_proj)]
+        opt_ref.defer_grad_divisor(exp_ref, 8.0)
+        opt_pipe.defer_grad_divisor(exp_pipe, 8.0)
+        opt_ref.defer_grad_scale(clip)
+        opt_pipe.defer_grad_scale(clip)
+
+        opt_ref.step()
+        opt_pipe.step()
+
+        # Layer 0 + embed + attn are updated synchronously immediately; stages 1..4 remain pending!
+        assert torch.equal(m_pipe.embed, m_ref.embed)
+        assert torch.equal(m_pipe.layers[0].gate_up_proj, m_ref.layers[0].gate_up_proj)
+        assert torch.equal(m_pipe.layers[0].down_proj, m_ref.layers[0].down_proj)
+        for ly_r, ly_p in zip(m_ref.layers, m_pipe.layers, strict=True):
+            assert torch.equal(ly_p.attn_w, ly_r.attn_w)
+        assert opt_pipe.has_pending_pipelined_steps()
+
+        if step_idx in (0, 2):
+            # zero_grad(set_to_none=True) clears p.grad without losing pending stage grads!
+            opt_ref.zero_grad(set_to_none=True)
+            opt_pipe.zero_grad(set_to_none=True)
+            assert opt_pipe.has_pending_pipelined_steps()
+            assert m_pipe.layers[2].gate_up_proj.grad is None
+            # Simulate next-step forward touching layers 0..4 in order!
+            for idx, ly in enumerate(m_pipe.layers):
+                adamw_bf16.wait_pipelined_expert_module(ly)
+                assert torch.equal(ly.gate_up_proj, m_ref.layers[idx].gate_up_proj)
+                assert torch.equal(ly.down_proj, m_ref.layers[idx].down_proj)
+            assert not opt_pipe.has_pending_pipelined_steps()
+        elif step_idx == 1:
+            # zero_grad(set_to_none=False) MUST flush pending stages before zeroing buffers in-place!
+            opt_ref.zero_grad(set_to_none=False)
+            opt_pipe.zero_grad(set_to_none=False)
+            assert not opt_pipe.has_pending_pipelined_steps()
+            for p_ref, p_pipe in zip(m_ref.parameters(), m_pipe.parameters(), strict=True):
+                assert torch.equal(p_pipe, p_ref)
+        elif step_idx == 3:
+            # state_dict() MUST flush pending stages before serializing!
+            sd_pipe = opt_pipe.state_dict()
+            sd_ref = opt_ref.state_dict()
+            assert not opt_pipe.has_pending_pipelined_steps()
+            assert len(sd_pipe["state"]) == len(sd_ref["state"])
+            opt_ref.zero_grad(set_to_none=True)
+            opt_pipe.zero_grad(set_to_none=True)
+        else:
+            # settle_step(skipped=False) MUST flush all pending stages!
+            opt_pipe.settle_step(False)
+            assert not opt_pipe.has_pending_pipelined_steps()
+
+    # Final 5-step bit-exact check across ALL weights and optimizer moment states!
+    for p_ref, p_pipe in zip(m_ref.parameters(), m_pipe.parameters(), strict=True):
+        assert torch.equal(p_pipe, p_ref)
+        st_r = opt_ref.state[p_ref]
+        st_p = opt_pipe.state[p_pipe]
+        assert st_p["step"] == st_r["step"] == 5
+        assert torch.equal(st_p["exp_avg"], st_r["exp_avg"])
+        assert torch.equal(st_p["exp_avg_sq"], st_r["exp_avg_sq"])
+
+
+def test_adamw_captured_chunk_guard_and_zero_alloc_host_pack() -> None:
+    """Verify ``_CapturedAdamChunk`` pointer/flag guards, pinned host ring cycling, and bit-exact staging copy."""
+    torch.manual_seed(55)
+    hp = (0.9, 0.999, 1e-3 / 0.1, 0.0316, 1e-8, 0.999, 0.1, 0.001)
+    params = [torch.randn(32 + i * 16, dtype=torch.bfloat16) for i in range(4)]
+    grads = [torch.randn_like(p) for p in params]
+    eas = [torch.zeros_like(p) for p in params]
+    easqs = [torch.zeros_like(p) for p in params]
+    updates = [
+        adamw_bf16._FusedUpdate(p, (p, g, ea, easq), hp, 10 + i, adamw_bf16._divisibility((p, g, ea, easq)))
+        for i, (p, g, ea, easq) in enumerate(zip(params, grads, eas, easqs, strict=True))
+    ]
+    idx, hp_t, progs = adamw_bf16._launch_tables(updates)
+    layout = adamw_bf16._StaticChunkLayout(updates, idx, hp_t, progs)
+    idx_bytes, hp_off, hp_end = adamw_bf16._staging_byte_layout(len(updates))
+    scale_t = torch.tensor(0.5, dtype=torch.float32)
+    skip_t = torch.tensor(False, dtype=torch.bool)
+    chunk = adamw_bf16._CapturedAdamChunk(
+        kind="bf16",
+        launch_key=("k",),
+        cache_key=("c", 0),
+        updates=updates,
+        device=torch.device("cpu"),
+        eff_scale=None,
+        skip=None,
+    )
+    assert chunk.matches("bf16", ("k",), ("c", 0), updates, None, None)
+    assert not chunk.matches("fp32", ("k",), ("c", 0), updates, None, None)
+    assert not chunk.matches("bf16", ("k",), ("c", 0), updates, scale_t, None)
+    assert not chunk.matches("bf16", ("k",), ("c", 0), updates, None, skip_t)
+
+    # Refresh with new seeds & hparams on the SAME tensor pointers across >ring-size steps -> bit-exact every step!
+    hp2 = (0.9, 0.999, 2e-3 / 0.19, 0.0447, 1e-8, 0.999, 0.1, 0.001)
+    seen_slots: list[int] = []
+    for step_k in range(adamw_bf16._CAPTURED_PINNED_RING + 2):
+        updates2 = [
+            adamw_bf16._FusedUpdate(
+                p, (p, g, ea, easq), hp2, 90 + step_k * 10 + i, adamw_bf16._divisibility((p, g, ea, easq))
+            )
+            for i, (p, g, ea, easq) in enumerate(zip(params, grads, eas, easqs, strict=True))
+        ]
+        assert chunk.matches("bf16", ("k",), ("c", 0), updates2, None, None)
+        refreshed = layout.try_refresh(updates2)
+        assert refreshed is not None
+        r_idx, r_hp, _, r_packed = refreshed
+        pinned = chunk.stage_to_device(r_idx, r_hp, r_packed, None, None)
+        seen_slots.append(pinned.data_ptr())
+        ref_idx2, ref_hp2, _ = adamw_bf16._launch_tables(updates2)
+        assert torch.equal(
+            chunk.dev_raw[:idx_bytes].view(torch.int64).view(adamw_bf16._INDEX_ROWS, len(updates)), ref_idx2
+        )
+        assert torch.equal(
+            chunk.dev_raw[hp_off:hp_end].view(torch.float32).view(adamw_bf16._HPARAM_ROWS, len(updates)), ref_hp2
+        )
+    # Distinct ring slots used across the first _CAPTURED_PINNED_RING calls, wrapping deterministically after!
+    assert len(set(seen_slots[: adamw_bf16._CAPTURED_PINNED_RING])) == adamw_bf16._CAPTURED_PINNED_RING
+    assert seen_slots[adamw_bf16._CAPTURED_PINNED_RING] == seen_slots[0]
+
+    # Fresh grad allocation changes data_ptr -> guard MUST reject replay!
+    grads_new = [g.clone() for g in grads]
+    updates_bad = [
+        adamw_bf16._FusedUpdate(p, (p, g, ea, easq), hp2, 90 + i, adamw_bf16._divisibility((p, g, ea, easq)))
+        for i, (p, g, ea, easq) in enumerate(zip(params, grads_new, eas, easqs, strict=True))
+    ]
+    assert not chunk.matches("bf16", ("k",), ("c", 0), updates_bad, None, None)

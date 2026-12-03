@@ -293,5 +293,49 @@ def test_compacted_ce_triton_kernel_obeys_static_guardrails():
     assert Path(ce_mod.__file__).name == "compacted_ce.py"
 
 
+def test_run_static_compacted_ce_negative_zero_and_positive_denom_parity():
+    """Verify ``run_static_compacted_ce`` matches ``compacted_linear_cross_entropy`` bit-for-bit across negative
+    (valid-count fallback), zero (exact-zero guard), positive denominator, and all-ignored targets."""
+    torch.manual_seed(19)
+    n_rows, hidden_dim, vocab_size = 16, 12, 40
+    h = torch.randn((n_rows, hidden_dim), dtype=torch.float32)
+    w = torch.randn((vocab_size, hidden_dim), dtype=torch.float32)
+    t = torch.randint(0, vocab_size, (n_rows,), dtype=torch.long)
+    t[0] = -100
+    t[5] = -100
+    t[-1] = -100
+
+    for static_d, ref_d in ((-1.0, None), (0.0, 0), (25.0, 25)):
+        h_ref = h.clone().requires_grad_(True)
+        loss_ref, acc_ref = compacted_linear_cross_entropy(
+            h_ref, w, t, ignore_index=-100, num_items_in_batch=ref_d, return_token_accuracy=True
+        )
+        loss_ref.backward()
+
+        loss_s, acc_s, dh_s = ce_mod.run_static_compacted_ce(
+            h,
+            w,
+            t,
+            static_denom=torch.tensor(static_d, dtype=torch.float32),
+            ignore_index=-100,
+            return_token_accuracy=True,
+        )
+        assert torch.equal(loss_s, loss_ref.detach())
+        assert acc_ref is not None and torch.equal(acc_s, acc_ref.detach())
+        assert h_ref.grad is not None and torch.equal(dh_s, h_ref.grad)
+
+    # All-ignored edge case produces exact finite zeros.
+    t_ign = torch.full((n_rows,), -100, dtype=torch.long)
+    loss_i, acc_i, dh_i = ce_mod.run_static_compacted_ce(
+        h,
+        w,
+        t_ign,
+        static_denom=torch.tensor(-1.0, dtype=torch.float32),
+        ignore_index=-100,
+        return_token_accuracy=True,
+    )
+    assert float(loss_i.item()) == 0.0 and float(acc_i.item()) == 0.0 and bool((dh_i == 0).all())
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

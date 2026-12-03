@@ -44,6 +44,31 @@ def static_cuda_graphs_full_layer_enabled() -> bool:
     return raw not in {"0", "false", "off", "no"}
 
 
+_MONOLITHIC_DEFAULT_MAX_TOKENS = 4096
+_MONOLITHIC_MIN_FREE_VRAM_BYTES = 16 * 1024 * 1024 * 1024
+
+
+def monolithic_cuda_graph_enabled() -> bool:
+    """Opt-out switch for 2-graph monolithic Fwd+CE / Bwd execution on small/medium single-GPU LoRA regimes."""
+    if not (static_cuda_graphs_enabled() and static_cuda_graphs_full_layer_enabled()):
+        return False
+    raw = os.environ.get("HALO_MONOLITHIC_CUDA_GRAPH", "1").strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
+def monolithic_cuda_graph_max_tokens() -> int:
+    """Maximum ``batch_size * seq_len`` eligible for monolithic Fwd+CE / Bwd capture (default 4096)."""
+    raw = os.environ.get("HALO_MONOLITHIC_CUDA_GRAPH_MAX_TOKENS")
+    if raw is not None:
+        try:
+            parsed = int(raw.strip())
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    return _MONOLITHIC_DEFAULT_MAX_TOKENS
+
+
 def _is_dtensor(tensor: torch.Tensor | None) -> bool:
     return tensor is not None and (
         hasattr(tensor, "_local_tensor") or hasattr(tensor, "to_local") or type(tensor).__name__ == "DTensor"
@@ -1039,4 +1064,469 @@ def get_or_create_static_graph_runner(backbone: nn.Module) -> StaticBlockGraphRu
     if not isinstance(runner, StaticBlockGraphRunner):
         runner = StaticBlockGraphRunner()
         backbone._halo_static_graph_runner = runner
+    return runner
+
+
+@dataclass(frozen=True)
+class MonolithicCaptureSignature:
+    """Immutable regime signature for monolithic Fwd+CE / Bwd CUDA Graph capture."""
+
+    num_layers: int
+    batch_size: int
+    seq_len: int
+    input_ids_dtype: torch.dtype
+    ignore_index: int
+    return_token_accuracy: bool
+    autocast_enabled: bool
+    autocast_dtype: torch.dtype | None
+    device: torch.device
+
+
+class _MonolithicGraphState:
+    """Captured monolithic ``Fwd+CE`` + ``Bwd`` CUDA Graph pair and static IO/gradient surfaces."""
+
+    __slots__ = (
+        "fwd_graph",
+        "bwd_graph",
+        "static_input_ids",
+        "static_pos_ids",
+        "static_targets",
+        "static_denom",
+        "static_loss",
+        "static_token_accuracy",
+        "static_grad_loss",
+        "gpu_step_seed",
+        "param_grad_pairs",
+        "return_token_accuracy",
+    )
+
+    def __init__(
+        self,
+        *,
+        fwd_graph,
+        bwd_graph,
+        static_input_ids: torch.Tensor,
+        static_pos_ids: torch.Tensor,
+        static_targets: torch.Tensor,
+        static_denom: torch.Tensor,
+        static_loss: torch.Tensor,
+        static_token_accuracy: torch.Tensor,
+        static_grad_loss: torch.Tensor,
+        gpu_step_seed: torch.Tensor,
+        param_grad_pairs: tuple[tuple[nn.Parameter, torch.Tensor], ...],
+        return_token_accuracy: bool,
+    ) -> None:
+        self.fwd_graph = fwd_graph
+        self.bwd_graph = bwd_graph
+        self.static_input_ids = static_input_ids
+        self.static_pos_ids = static_pos_ids
+        self.static_targets = static_targets
+        self.static_denom = static_denom
+        self.static_loss = static_loss
+        self.static_token_accuracy = static_token_accuracy
+        self.static_grad_loss = static_grad_loss
+        self.gpu_step_seed = gpu_step_seed
+        self.param_grad_pairs = param_grad_pairs
+        self.return_token_accuracy = return_token_accuracy
+
+
+class _MonolithicFwdCEFn(torch.autograd.Function):
+    """Single-node autograd bridge executing monolithic ``Fwd+CE`` (Graph #1) and ``Bwd`` (Graph #2), writing
+    gradients directly into fixed ``param.grad`` buffers so ``AccumulateGrad`` overhead drops to O(1)."""
+
+    @staticmethod
+    def forward(ctx, runner: MonolithicFullIterGraphRunner, state: _MonolithicGraphState, _anchor: torch.Tensor):
+        ctx.runner = runner
+        ctx.state = state
+        state.fwd_graph.replay()
+        loss_out = state.static_loss.clone()
+        acc_out = state.static_token_accuracy.clone()
+        ctx.mark_non_differentiable(acc_out)
+        return loss_out, acc_out
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_loss: torch.Tensor | None, _grad_acc):
+        runner: MonolithicFullIterGraphRunner = ctx.runner
+        state: _MonolithicGraphState = ctx.state
+        try:
+            if grad_loss is None:
+                state.static_grad_loss.fill_(1.0)
+            else:
+                g_src = grad_loss.detach()
+                if g_src.dtype != state.static_grad_loss.dtype:
+                    g_src = g_src.to(dtype=state.static_grad_loss.dtype)
+                if state.static_grad_loss.data_ptr() != g_src.data_ptr():
+                    state.static_grad_loss.copy_(g_src.reshape(()), non_blocking=True)
+
+            pairs = state.param_grad_pairs
+            has_existing = any(p.grad is not None for p, _ in pairs)
+            if not has_existing:
+                state.bwd_graph.replay()
+                for param, g_buf in pairs:
+                    param.grad = g_buf
+            else:
+                # Safe gradient-accumulation / set_to_none=False path: preserve any existing grad before replay
+                # overwrites ``g_buf``, then accumulate in-place.
+                saved_prev: list[torch.Tensor | None] = []
+                for param, g_buf in pairs:
+                    existing = param.grad
+                    if existing is None:
+                        saved_prev.append(None)
+                    elif existing.data_ptr() == g_buf.data_ptr():
+                        saved_prev.append(existing.clone())
+                    else:
+                        saved_prev.append(existing)
+                state.bwd_graph.replay()
+                for (param, g_buf), prev in zip(pairs, saved_prev, strict=True):
+                    if prev is None:
+                        param.grad = g_buf
+                    else:
+                        prev.add_(g_buf)
+                        param.grad = prev
+        finally:
+            runner._mark_replay_complete()
+        return None, None, None
+
+
+def _params_have_grad_hooks(params: Sequence[nn.Parameter]) -> bool:
+    return any(getattr(p, "_backward_hooks", None) or getattr(p, "_post_accumulate_grad_hooks", None) for p in params)
+
+
+class MonolithicFullIterGraphRunner:
+    """Captures an entire single-GPU causal-LM training iteration (``embed -> L full layers -> final_norm ->
+    static compacted CE``) into Graph #1 (``Fwd+CE``) and Graph #2 (``Bwd`` writing directly into fixed
+    ``param.grad`` buffers), leaving only Graph #3 (``AdamWBF16``) to complete the step."""
+
+    def __init__(self, *, allow_cpu_for_test: bool = False) -> None:
+        self._allow_cpu_for_test = allow_cpu_for_test
+        self._disabled: bool = not monolithic_cuda_graph_enabled()
+        self._failed: bool = False
+        self._state: _MonolithicGraphState | None = None
+        self._captured_sig: MonolithicCaptureSignature | None = None
+        self._abandoned_sigs: set[MonolithicCaptureSignature] = set()
+        self._param_guards: tuple[tuple[nn.Parameter, int, bool], ...] = ()
+        self._anchor: torch.Tensor | None = None
+        self._in_flight_replay: bool = False
+        self._seen_uncalibrated_steps: int = 0
+
+    @property
+    def is_captured(self) -> bool:
+        return self._state is not None
+
+    def _mark_replay_complete(self) -> None:
+        self._in_flight_replay = False
+
+    def invalidate(self, *, abandon_current: bool = False) -> None:
+        if abandon_current and self._captured_sig is not None:
+            self._abandoned_sigs.add(self._captured_sig)
+        self._state = None
+        self._captured_sig = None
+        self._param_guards = ()
+        self._anchor = None
+        self._in_flight_replay = False
+
+    def _has_sufficient_vram(self, device: torch.device) -> bool:
+        if self._allow_cpu_for_test or device.type != "cuda":
+            return True
+        try:
+            free_bytes, _ = torch.cuda.mem_get_info(device)
+            return int(free_bytes) >= _MONOLITHIC_MIN_FREE_VRAM_BYTES
+        except Exception:
+            return False
+
+    def _try_capture(
+        self,
+        *,
+        sig: MonolithicCaptureSignature,
+        layers: Sequence[nn.Module],
+        embed_tokens: nn.Module,
+        rotary_emb: nn.Module,
+        final_norm: nn.Module,
+        lm_head: nn.Module,
+        run_full_layer_fn: Callable[[nn.Module, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+        run_static_ce_fn: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    ) -> bool:
+        if not self._has_sufficient_vram(sig.device):
+            self._disabled = True
+            return False
+
+        all_modules = [*layers, embed_tokens, final_norm, lm_head]
+        if not self._allow_cpu_for_test and not _is_single_gpu_plain_model(all_modules):
+            self._disabled = True
+            return False
+
+        trainable_params = _unique_trainable_params([*layers, final_norm])
+        if not trainable_params or _params_have_grad_hooks(trainable_params):
+            self._disabled = True
+            return False
+
+        t0 = time.perf_counter()
+        device = sig.device
+        bsz, seq_len = sig.batch_size, sig.seq_len
+        try:
+            mempool = torch.cuda.graph_pool_handle()
+            fwd_graph = torch.cuda.CUDAGraph()
+            bwd_graph = torch.cuda.CUDAGraph()
+
+            static_input_ids = torch.zeros((bsz, seq_len), device=device, dtype=sig.input_ids_dtype)
+            static_pos_ids = (
+                torch.arange(seq_len, device=device, dtype=torch.long).unsqueeze(0).expand(bsz, seq_len).contiguous()
+            )
+            static_targets = torch.zeros((bsz * seq_len,), device=device, dtype=torch.long)
+            if seq_len > 0:
+                static_targets.view(bsz, seq_len)[:, -1].fill_(sig.ignore_index)
+            static_denom = torch.tensor(-1.0, device=device, dtype=torch.float32)
+            static_grad_loss = torch.ones((), device=device, dtype=torch.float32)
+            gpu_step_seed = torch.ones((), device=device, dtype=torch.int64)
+
+            ac_ctx = (
+                torch.amp.autocast(
+                    device_type="cuda",
+                    enabled=True,
+                    dtype=sig.autocast_dtype if sig.autocast_dtype is not None else torch.bfloat16,
+                    cache_enabled=False,
+                )
+                if sig.autocast_enabled
+                else torch.amp.autocast(device_type="cuda", enabled=False)
+            )
+
+            def _run_fwd_ce():
+                h = embed_tokens(static_input_ids)
+                cos, sin = rotary_emb(h, static_pos_ids)
+                for idx, layer in enumerate(layers):
+                    with lora_graph_seed_context(gpu_step_seed, base_salt=idx * 1009 + 17):
+                        h = run_full_layer_fn(layer, h, cos, sin)
+                h_norm = final_norm(h)
+                loss, tok_acc, d_hidden_2d = run_static_ce_fn(
+                    h_norm.detach().reshape(-1, h_norm.shape[-1]),
+                    lm_head.weight,
+                    static_targets,
+                    static_denom=static_denom,
+                    ignore_index=sig.ignore_index,
+                    label_smoothing=0.0,
+                    return_token_accuracy=sig.return_token_accuracy,
+                )
+                return h_norm, loss, tok_acc, d_hidden_2d.view_as(h_norm)
+
+            torch.cuda.synchronize(device)
+            capture_stream = torch.cuda.Stream(device=device)
+
+            # Warmup on capture_stream so per-stream cuBLAS / Triton / FA handles initialize prior to capture.
+            with torch.cuda.stream(capture_stream), ac_ctx:
+                for _ in range(_DEFAULT_WARMUP_ITERS):
+                    h_w, l_w, a_w, dh_w = _run_fwd_ce()
+                    g_h = (dh_w.float() * static_grad_loss).to(dh_w.dtype)
+                    g_p = torch.autograd.grad(
+                        outputs=(h_w,),
+                        inputs=trainable_params,
+                        grad_outputs=(g_h,),
+                        only_inputs=True,
+                        allow_unused=True,
+                    )
+                    del h_w, l_w, a_w, dh_w, g_h, g_p
+
+            torch.cuda.synchronize(device)
+
+            with ac_ctx:
+                with torch.cuda.graph(fwd_graph, stream=capture_stream, pool=mempool):
+                    h_live, static_loss, static_tok_acc, static_dh = _run_fwd_ce()
+
+                with torch.cuda.graph(bwd_graph, stream=capture_stream, pool=mempool):
+                    grad_h = (static_dh.float() * static_grad_loss).to(static_dh.dtype)
+                    raw_grads = torch.autograd.grad(
+                        outputs=(h_live,),
+                        inputs=trainable_params,
+                        grad_outputs=(grad_h,),
+                        only_inputs=True,
+                        allow_unused=True,
+                    )
+                del h_live
+
+            torch.cuda.synchronize(device)
+
+            pairs: list[tuple[nn.Parameter, torch.Tensor]] = []
+            for p, g in zip(trainable_params, raw_grads, strict=True):
+                if g is not None:
+                    pairs.append((p, g.detach()))
+            if not pairs:
+                self._failed = True
+                return False
+
+            self._state = _MonolithicGraphState(
+                fwd_graph=fwd_graph,
+                bwd_graph=bwd_graph,
+                static_input_ids=static_input_ids,
+                static_pos_ids=static_pos_ids,
+                static_targets=static_targets,
+                static_denom=static_denom,
+                static_loss=static_loss.detach(),
+                static_token_accuracy=static_tok_acc.detach(),
+                static_grad_loss=static_grad_loss,
+                gpu_step_seed=gpu_step_seed,
+                param_grad_pairs=tuple(pairs),
+                return_token_accuracy=sig.return_token_accuracy,
+            )
+            self._captured_sig = sig
+            self._param_guards = _all_layer_param_guards(all_modules)
+            self._anchor = torch.zeros((), device=device, dtype=torch.float32, requires_grad=True)
+            elapsed = time.perf_counter() - t0
+            if is_global_main_process():
+                logger.info(
+                    f"MonolithicFullIterGraphRunner captured 2 monolithic CUDA graphs (Fwd+CE, Bwd -> "
+                    f"{len(pairs)} static grads) for ({bsz}, {seq_len}) across {len(layers)} layers in {elapsed:.2f}s"
+                )
+            return True
+        except Exception as exc:
+            self.invalidate()
+            self._failed = True
+            if is_global_main_process():
+                logger.warning(
+                    f"MonolithicFullIterGraphRunner disabled after capture error ({type(exc).__name__}: {exc}); "
+                    "falling back to chained layer graphs."
+                )
+            return False
+
+    def _replay_state(
+        self,
+        state: _MonolithicGraphState,
+        *,
+        input_ids: torch.Tensor,
+        labels: torch.Tensor | None,
+        shift_labels: torch.Tensor | None,
+        ignore_index: int,
+        num_items_in_batch: int | float | torch.Tensor | None,
+        return_token_accuracy: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        bsz, seq_len = input_ids.shape
+        if state.static_input_ids.data_ptr() != input_ids.data_ptr():
+            state.static_input_ids.copy_(input_ids, non_blocking=True)
+
+        targets_2d = state.static_targets.view(bsz, seq_len)
+        if shift_labels is None:
+            assert labels is not None
+            if seq_len > 1:
+                targets_2d[:, :-1].copy_(labels[:, 1:], non_blocking=True)
+            targets_2d[:, -1].fill_(ignore_index)
+        else:
+            targets_2d.copy_(shift_labels.view(bsz, seq_len), non_blocking=True)
+
+        if num_items_in_batch is None:
+            state.static_denom.fill_(-1.0)
+        elif isinstance(num_items_in_batch, torch.Tensor):
+            state.static_denom.copy_(num_items_in_batch.detach().reshape(()), non_blocking=True)
+        else:
+            state.static_denom.fill_(float(num_items_in_batch))
+
+        state.gpu_step_seed.add_(1)
+        self._in_flight_replay = True
+        assert self._anchor is not None
+        loss, tok_acc = _MonolithicFwdCEFn.apply(self, state, self._anchor)
+        weakref.finalize(loss, self._mark_replay_complete)
+        return loss, (tok_acc if return_token_accuracy else None)
+
+    def try_run_step(
+        self,
+        *,
+        layers: Sequence[nn.Module],
+        embed_tokens: nn.Module,
+        rotary_emb: nn.Module,
+        final_norm: nn.Module,
+        lm_head: nn.Module,
+        input_ids: torch.Tensor,
+        labels: torch.Tensor | None,
+        shift_labels: torch.Tensor | None,
+        ignore_index: int,
+        num_items_in_batch: int | float | torch.Tensor | None,
+        return_token_accuracy: bool,
+        all_tier_0: bool,
+        tape_sac_calibrated: bool,
+        run_full_layer_fn: Callable[[nn.Module, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+        run_static_ce_fn: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+        """Attempt monolithic 2-graph (``Fwd+CE``, ``Bwd``) execution; return ``None`` to fall back seamlessly."""
+        if not all_tier_0:
+            if self._state is not None:
+                self.invalidate(abandon_current=True)
+            return None
+        if self._disabled or self._failed or not layers:
+            return None
+        if not self._allow_cpu_for_test and (input_ids.device.type != "cuda" or not torch.cuda.is_available()):
+            return None
+        if input_ids.ndim != 2:
+            return None
+        bsz, seq_len = int(input_ids.shape[0]), int(input_ids.shape[1])
+        if bsz <= 0 or seq_len <= 0 or (bsz * seq_len) > monolithic_cuda_graph_max_tokens():
+            return None
+
+        device = input_ids.device
+        ac_enabled = bool(torch.is_autocast_enabled("cuda")) if device.type == "cuda" else False
+        ac_dtype = torch.get_autocast_dtype("cuda") if ac_enabled else None
+        sig = MonolithicCaptureSignature(
+            num_layers=len(layers),
+            batch_size=bsz,
+            seq_len=seq_len,
+            input_ids_dtype=input_ids.dtype,
+            ignore_index=int(ignore_index),
+            return_token_accuracy=bool(return_token_accuracy),
+            autocast_enabled=ac_enabled,
+            autocast_dtype=ac_dtype,
+            device=device,
+        )
+
+        if self._state is not None:
+            if self._in_flight_replay:
+                return None
+            if self._captured_sig == sig and _validate_param_guards(self._param_guards):
+                return self._replay_state(
+                    self._state,
+                    input_ids=input_ids,
+                    labels=labels,
+                    shift_labels=shift_labels,
+                    ignore_index=ignore_index,
+                    num_items_in_batch=num_items_in_batch,
+                    return_token_accuracy=return_token_accuracy,
+                )
+            if not _validate_param_guards(self._param_guards):
+                self.invalidate(abandon_current=True)
+            return None
+
+        if sig in self._abandoned_sigs:
+            return None
+
+        # Always let at least 1 real eager step run (for packed base weight caching & lazy handles) before capture.
+        if not tape_sac_calibrated:
+            self._seen_uncalibrated_steps += 1
+            if self._seen_uncalibrated_steps < 2:
+                return None
+
+        if not self._try_capture(
+            sig=sig,
+            layers=layers,
+            embed_tokens=embed_tokens,
+            rotary_emb=rotary_emb,
+            final_norm=final_norm,
+            lm_head=lm_head,
+            run_full_layer_fn=run_full_layer_fn,
+            run_static_ce_fn=run_static_ce_fn,
+        ):
+            return None
+        assert self._state is not None
+        return self._replay_state(
+            self._state,
+            input_ids=input_ids,
+            labels=labels,
+            shift_labels=shift_labels,
+            ignore_index=ignore_index,
+            num_items_in_batch=num_items_in_batch,
+            return_token_accuracy=return_token_accuracy,
+        )
+
+
+def get_or_create_monolithic_graph_runner(model: nn.Module) -> MonolithicFullIterGraphRunner:
+    """Attach and return a persistent :class:`MonolithicFullIterGraphRunner` on a CausalLM ``model``."""
+    runner = getattr(model, "_halo_monolithic_graph_runner", None)
+    if not isinstance(runner, MonolithicFullIterGraphRunner):
+        runner = MonolithicFullIterGraphRunner()
+        model._halo_monolithic_graph_runner = runner
     return runner

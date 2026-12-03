@@ -992,3 +992,267 @@ def test_shared_expert_fused_helpers_exact_parity_and_empty_rows():
     assert s0.shape == (0, 1) and sy0.shape == (0, h_dim)
     assert dse0.shape == (0, h_dim) and dz0.shape == (0, 1)
     assert h0 is not None and h0.shape == (0, m_dim) and du10.shape == (0, m_dim) and du20.shape == (0, m_dim)
+
+
+def test_quack_direct_fns_unlocks_gemm_gated_and_dgated_split_and_interleaved(monkeypatch: pytest.MonkeyPatch):
+    """Verify ``probe_quack_capabilities`` probes and enables ``gemm_gated`` + ``gemm_dgated`` EVEN when direct
+    QuACK kernels exist, supports both split-half & interleaved preact and both ``(preact, postact)`` &
+    ``(postact, preact)`` tuple return orders, and preserves exact adjoint parity."""
+    for interleaved, swap_tuple in ((False, False), (True, True)):
+        sonic._QUACK_CAPS_CACHE.clear()
+        sonic._QUACK_DIRECT_PLAN_CACHE.clear()
+        gated_calls = {"fwd": 0, "bwd": 0}
+
+        def _exec_direct(a, b_nk, d_out, cu_seqlens_m=None, cu_seqlens_k=None, A_idx=None, **_kw):
+            if cu_seqlens_m is not None:
+                ref = sonic._ref_varlen_m_fp32(a, b_nk.mT, cu_seqlens_m, a_idx=A_idx).to(d_out.dtype)
+                d_out.copy_(ref)
+            else:
+                ref = sonic._ref_varlen_k_fp32(a.t(), b_nk.mT, cu_seqlens_k, a_idx=A_idx).to(d_out.dtype)
+                d_out.copy_(ref)
+
+        def _fake_direct_gemm(a, b_nk, d_out, _c, *args, **_kw):
+            del args
+            _exec_direct(a, b_nk, d_out, **_kw)
+            return "mock_plan"
+
+        def _fake_run_plan(_plan, a, b_nk, d_out, _c, *args, **_kw):
+            del args
+            _exec_direct(a, b_nk, d_out, **_kw)
+
+        def _fake_gemm_gated(
+            A,
+            B,
+            C=None,
+            *,
+            activation="swiglu",
+            cu_seqlens_m=None,
+            A_idx=None,
+            concat_layout=None,
+            store_preact=True,
+            **_kw,
+        ):
+            assert activation == "swiglu" and store_preact is True
+            gated_calls["fwd"] += 1
+            pre = sonic._ref_varlen_m_fp32(A, B, cu_seqlens_m, a_idx=A_idx).to(A.dtype)
+            half = pre.shape[-1] // 2
+            g = pre[:, :half].float()
+            u = pre[:, half:].float()
+            act = (F.silu(g) * u).to(A.dtype)
+            pre_out = torch.stack([pre[:, :half], pre[:, half:]], dim=-1).reshape_as(pre) if interleaved else pre
+            return (act, pre_out) if swap_tuple else (pre_out, act)
+
+        def _fake_gemm_dgated(
+            A,
+            B,
+            C=None,
+            *,
+            activation="swiglu",
+            cu_seqlens_m=None,
+            A_idx=None,
+            colvec_scale=None,
+            colvec_reduce=False,
+            concat_layout=None,
+            **_kw,
+        ):
+            assert activation == "swiglu"
+            gated_calls["bwd"] += 1
+            da_tilde = sonic._ref_varlen_m_fp32(A, B, cu_seqlens_m, a_idx=A_idx).to(A.dtype)
+            dh = torch.empty_like(C)
+            a_prime = torch.empty((C.shape[0], C.shape[1] // 2), dtype=A.dtype)
+            ds = sonic._sonic_dswiglu_ds_aprime(
+                C, da_tilde, colvec_scale, dh_out=dh, a_prime_out=a_prime, interleaved_preact=interleaved
+            )
+            return dh, a_prime, ds
+
+        direct_pair = (_fake_direct_gemm, _fake_run_plan)
+        caps = sonic.probe_quack_capabilities(
+            torch.device("cpu"),
+            torch.bfloat16,
+            direct_override=direct_pair,
+            gated_override=(_fake_gemm_gated, _fake_gemm_dgated, None),
+            require_hopper=False,
+        )
+        assert caps.available
+        assert caps.direct_fns == direct_pair
+        assert caps.supports_gemm_gated_swiglu is True
+        assert caps.gemm_gated_interleaved is interleaved
+        assert caps.supports_gemm_dgated_swiglu is True
+        assert gated_calls["fwd"] >= 2 and gated_calls["bwd"] >= 2
+
+        # Verify _call_quack_gemm_gated_fc1 returns (preact [M, 2*mid], act [M, mid]) even under swapped return order!
+        rx_c = torch.randn((8, 128), dtype=torch.bfloat16)
+        w1_c = torch.randn((2, 128, 256), dtype=torch.bfloat16)
+        cu_c = torch.tensor([0, 4, 8], dtype=torch.int32)
+        s_tok_c = torch.arange(8, dtype=torch.long)
+        gu_out, act_out = sonic._call_quack_gemm_gated_fc1(caps, rx_c, w1_c, cu_c, s_tok_c, s_tok_c.to(torch.int32))
+        assert gu_out.shape == (8, 256) and act_out.shape == (8, 128)
+
+        # Verify _sonic_dswiglu_ds_aprime interleaved_preact parity against split-half.
+        torch.manual_seed(91 + int(interleaved))
+        gu_split = torch.randn((32, 64), dtype=torch.bfloat16)
+        gu_inter = torch.stack([gu_split[:, :32], gu_split[:, 32:]], dim=-1).reshape_as(gu_split)
+        da = torch.randn((32, 32), dtype=torch.bfloat16)
+        sw = torch.rand((32,), dtype=torch.float32)
+
+        dh_s = torch.empty_like(gu_split)
+        ap_s = torch.empty((32, 32), dtype=torch.bfloat16)
+        ds_s = sonic._sonic_dswiglu_ds_aprime(
+            gu_split, da, sw, dh_out=dh_s, a_prime_out=ap_s, interleaved_preact=False
+        )
+
+        dh_i = torch.empty_like(gu_split)
+        ap_i = torch.empty((32, 32), dtype=torch.bfloat16)
+        ds_i = sonic._sonic_dswiglu_ds_aprime(gu_inter, da, sw, dh_out=dh_i, a_prime_out=ap_i, interleaved_preact=True)
+        assert torch.equal(dh_i, dh_s)
+        assert torch.equal(ap_i, ap_s)
+        torch.testing.assert_close(ds_i, ds_s, atol=1e-6, rtol=1e-6)
+
+
+def test_expert_bf16_weight_cache_version_reuse_ring_downgrade_and_fence(monkeypatch: pytest.MonkeyPatch):
+    """Verify ``_ExpertBF16WeightCache`` caches by ``_version`` with in-place reuse on optimizer update, downgrades
+    to a small ring at long sequences (``>4096`` tokens), and executes ``pre_expert_weight_fence`` in Split-Sandwich."""
+    monkeypatch.setenv("HALO_BF16_EXPERT_WEIGHT_CACHE", "1")
+    cache = sonic._ExpertBF16WeightCache()
+    w1 = torch.nn.Parameter(torch.randn((4, 32, 64), dtype=torch.float32))
+    w2 = torch.nn.Parameter(torch.randn((4, 32, 64), dtype=torch.float32))
+
+    # First lookup caches BF16 cast; second lookup with unchanged _version hits same tensor object!
+    b1 = cache.get(w1, torch.bfloat16, n_tokens=4096)
+    b1_again = cache.get(w1, torch.bfloat16, n_tokens=4096)
+    assert b1 is b1_again
+    assert torch.equal(b1, w1.to(torch.bfloat16))
+
+    # Optimizer in-place update bumps w1._version -> reuses the exact same BF16 buffer in-place (zero alloc churn!).
+    orig_ptr = b1.data_ptr()
+    with torch.no_grad():
+        w1.add_(0.25)
+    b1_updated = cache.get(w1, torch.bfloat16, n_tokens=4096)
+    assert b1_updated.data_ptr() == orig_ptr
+    assert torch.equal(b1_updated, w1.to(torch.bfloat16))
+
+    # Long-context ring cap: tighten cap to 1 tensor's size -> second tensor evicts first cleanly.
+    one_bytes = w1.numel() * 2
+    monkeypatch.setattr(sonic, "_BF16_WEIGHT_CACHE_RING_BYTES", one_bytes)
+    cache.clear()
+    _ = cache.get(w1, torch.bfloat16, n_tokens=16384)
+    assert len(cache._entries) == 1
+    _ = cache.get(w2, torch.bfloat16, n_tokens=16384)
+    assert (
+        len(cache._entries) == 1
+        and (id(w2), torch.bfloat16) in cache._entries
+        and (id(w1), torch.bfloat16) not in cache._entries
+    )
+
+    # Verify pre_expert_weight_fence runs AFTER shared_expert half-0 and BEFORE routed expert weight lookup.
+    events: list[str] = []
+    orig_get_cached = sonic._get_cached_bf16_weight
+    monkeypatch.setattr(
+        sonic,
+        "_get_cached_bf16_weight",
+        lambda p, dt, **kw: events.append("expert_weight") or orig_get_cached(p, dt, **kw),
+    )
+    orig_shared_half = sonic._shared_gated_swiglu_half_fwd
+    monkeypatch.setattr(
+        sonic,
+        "_shared_gated_swiglu_half_fwd",
+        lambda *a, **kw: events.append("shared_half") or orig_shared_half(*a, **kw),
+    )
+
+    class _MockEvt:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+            self.event = object()
+
+        def current_stream_wait(self) -> None:
+            events.append(f"wait:{self.tag}")
+
+    class _MockBuf:
+        def capture(self):
+            return _MockEvt("prev")
+
+        def dispatch(
+            self,
+            x_in,
+            *,
+            topk_idx=None,
+            topk_weights=None,
+            num_experts=None,
+            num_max_tokens_per_rank=None,
+            num_sms=None,
+            num_qps=None,
+            handle=None,
+            previous_event=None,
+            async_finish=False,
+            allocate_on_comm_stream=False,
+        ):
+            del num_max_tokens_per_rank, num_sms, num_qps, previous_event, async_finish, allocate_on_comm_stream
+            if handle is None:
+                events.append("dispatch_async")
+                counts = [int((topk_idx == e).sum().item()) for e in range(num_experts)]
+                h = types.SimpleNamespace(num_recv_tokens_per_expert_list=counts)
+                return x_in.clone(), topk_idx.clone(), topk_weights.clone(), h, _MockEvt("dispatch")
+            return x_in.clone(), None, None, None, _MockEvt("combine_bwd")
+
+        def combine(
+            self,
+            x_out,
+            *,
+            handle=None,
+            topk_weights=None,
+            num_qps=None,
+            previous_event=None,
+            async_finish=False,
+            allocate_on_comm_stream=False,
+        ):
+            del handle, num_qps, previous_event, async_finish, allocate_on_comm_stream
+            events.append("combine_async")
+            return x_out.clone(), (topk_weights.clone() if topk_weights is not None else None), _MockEvt("combine")
+
+    mock_dispatcher = types.SimpleNamespace(
+        _noop=False,
+        backend=types.SimpleNamespace(
+            buffer=_MockBuf(),
+            _arena=types.SimpleNamespace(capacity=64),
+            _resolved_num_sms=14,
+            _d=types.SimpleNamespace(num_experts=2),
+            _pad=lambda t: t,
+            _slice=lambda t: t,
+        ),
+    )
+
+    torch.manual_seed(17)
+    x = torch.randn((8, 16), dtype=torch.bfloat16)
+    top_idx = torch.zeros((8, 2), dtype=torch.long)
+    top_w = torch.full((8, 2), 0.5, dtype=torch.float32)
+    ew1 = torch.randn((2, 16, 16), dtype=torch.float32)
+    ew2 = torch.randn((2, 8, 16), dtype=torch.float32)
+    sg = torch.randn((8, 16), dtype=torch.bfloat16)
+    su = torch.randn((8, 16), dtype=torch.bfloat16)
+    sd = torch.randn((16, 8), dtype=torch.bfloat16)
+    ssg = torch.randn((1, 16), dtype=torch.bfloat16)
+
+    out = sonic.qwen3_5_split_sandwich_moe_forward(
+        x,
+        top_idx,
+        top_w,
+        ew1,
+        ew2,
+        sg,
+        su,
+        sd,
+        ssg,
+        mock_dispatcher,
+        2,
+        1,
+        torch.bfloat16,
+        allow_async=True,
+        pre_expert_weight_fence=lambda: events.append("fence"),
+    )
+    assert out.shape == (8, 16)
+    assert (
+        events.index("dispatch_async")
+        < events.index("shared_half")
+        < events.index("fence")
+        < events.index("expert_weight")
+    )

@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from halo.kernels.compacted_ce import compacted_linear_cross_entropy, run_static_compacted_ce
 from halo.models import cuda_graph_blocks as cgb
 from halo.models.cuda_graph_blocks import (
     StaticBlockGraphRunner,
@@ -594,3 +595,275 @@ def test_static_graph_runner_hysteresis_latch_and_fsdp_ep_exclusion(
 
     plain[0].ep_size = 8
     assert not _is_single_gpu_plain_model(list(plain))
+
+
+def test_monolithic_full_iter_graph_runner_grad_accum_guards_and_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ``MonolithicFullIterGraphRunner`` + ``_MonolithicFwdCEFn`` exact parity against eager on CPU with mock
+    graph capture: direct static ``param.grad`` assignment on ``grad_accum=1``, safe accumulation on ``grad_accum=2``,
+    ``zero_grad(set_to_none=False)`` safety, ``_in_flight_replay`` guard, and ``>4096`` token cap rejection."""
+    monkeypatch.setenv("HALO_STATIC_CUDA_GRAPHS", "1")
+    monkeypatch.setenv("HALO_STATIC_CUDA_GRAPHS_FULL_LAYER", "1")
+    monkeypatch.setenv("HALO_MONOLITHIC_CUDA_GRAPH", "1")
+    monkeypatch.setenv("HALO_MONOLITHIC_CUDA_GRAPH_MAX_TOKENS", "64")
+
+    torch.manual_seed(314)
+    vocab, hidden, bsz, seq_len = 48, 16, 2, 8
+
+    class _ToyLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(vocab, hidden)
+            self.embed.weight.requires_grad_(False)
+            self.layers = nn.ModuleList([nn.Linear(hidden, hidden, bias=False) for _ in range(2)])
+            self.norm = nn.LayerNorm(hidden, elementwise_affine=False)
+            self.lm_head = nn.Linear(hidden, vocab, bias=False)
+            self.lm_head.weight.requires_grad_(False)
+
+        def rotary(self, h: torch.Tensor, pos_ids: torch.Tensor):
+            return pos_ids.float().unsqueeze(-1), pos_ids.float().unsqueeze(-1)
+
+        def run_layer(self, layer: nn.Module, h: torch.Tensor, _cos: torch.Tensor, _sin: torch.Tensor) -> torch.Tensor:
+            return h + torch.tanh(layer(h))
+
+        def eager_loss(self, input_ids: torch.Tensor, labels: torch.Tensor, num_items=None):
+            h = self.embed(input_ids)
+            cos, sin = self.rotary(h, torch.arange(input_ids.shape[1]).unsqueeze(0).expand_as(input_ids))
+            for ly in self.layers:
+                h = self.run_layer(ly, h, cos, sin)
+            h_n = self.norm(h)
+            shifted = torch.nn.functional.pad(labels, (0, 1), value=-100)[:, 1:].reshape(-1)
+            return compacted_linear_cross_entropy(
+                h_n.reshape(-1, hidden),
+                self.lm_head.weight,
+                shifted,
+                ignore_index=-100,
+                num_items_in_batch=num_items,
+                return_token_accuracy=True,
+            )
+
+    m_eager = _ToyLM()
+    m_mono = _ToyLM()
+    with torch.no_grad():
+        for p1, p2 in zip(m_eager.parameters(), m_mono.parameters(), strict=True):
+            p2.copy_(p1)
+
+    # Install a CPU-runnable mock monolithic state directly exercising _MonolithicFwdCEFn + MonolithicFullIterGraphRunner!
+    runner = cgb.MonolithicFullIterGraphRunner(allow_cpu_for_test=True)
+
+    def _mock_try_capture(
+        *,
+        sig: cgb.MonolithicCaptureSignature,
+        layers,
+        embed_tokens,
+        rotary_emb,
+        final_norm,
+        lm_head,
+        run_full_layer_fn,
+        run_static_ce_fn,
+    ) -> bool:
+        trainable = cgb._unique_trainable_params([*layers, final_norm])
+        static_ids = torch.zeros((sig.batch_size, sig.seq_len), dtype=sig.input_ids_dtype)
+        static_pos = (
+            torch.arange(sig.seq_len, dtype=torch.long).unsqueeze(0).expand(sig.batch_size, sig.seq_len).contiguous()
+        )
+        static_targets = torch.full((sig.batch_size * sig.seq_len,), sig.ignore_index, dtype=torch.long)
+        static_denom = torch.tensor(-1.0, dtype=torch.float32)
+        static_loss = torch.zeros((), dtype=torch.float32)
+        static_acc = torch.zeros((), dtype=torch.float32)
+        static_grad_loss = torch.ones((), dtype=torch.float32)
+        gpu_step_seed = torch.ones((), dtype=torch.int64)
+        grad_bufs = [torch.zeros_like(p) for p in trainable]
+        holder: dict[str, torch.Tensor | None] = {"h_live": None, "d_hidden": None}
+
+        class _FwdGraph:
+            def replay(self) -> None:
+                with torch.enable_grad():
+                    h = embed_tokens(static_ids)
+                    cos, sin = rotary_emb(h, static_pos)
+                    for ly in layers:
+                        h = run_full_layer_fn(ly, h, cos, sin)
+                    h_n = final_norm(h)
+                loss_v, acc_v, dh_2d = run_static_ce_fn(
+                    h_n.detach().reshape(-1, h_n.shape[-1]),
+                    lm_head.weight,
+                    static_targets,
+                    static_denom=static_denom,
+                    ignore_index=sig.ignore_index,
+                    label_smoothing=0.0,
+                    return_token_accuracy=sig.return_token_accuracy,
+                )
+                static_loss.copy_(loss_v)
+                static_acc.copy_(acc_v)
+                holder["h_live"] = h_n
+                holder["d_hidden"] = dh_2d.view_as(h_n)
+
+        class _BwdGraph:
+            def replay(self) -> None:
+                h_n = holder["h_live"]
+                dh = holder["d_hidden"]
+                assert h_n is not None and dh is not None
+                g_h = (dh.float() * static_grad_loss).to(dh.dtype)
+                grads = torch.autograd.grad((h_n,), trainable, grad_outputs=(g_h,), only_inputs=True)
+                for buf, g in zip(grad_bufs, grads, strict=True):
+                    buf.copy_(g)
+                holder["h_live"] = None
+                holder["d_hidden"] = None
+
+        runner._state = cgb._MonolithicGraphState(
+            fwd_graph=_FwdGraph(),
+            bwd_graph=_BwdGraph(),
+            static_input_ids=static_ids,
+            static_pos_ids=static_pos,
+            static_targets=static_targets,
+            static_denom=static_denom,
+            static_loss=static_loss,
+            static_token_accuracy=static_acc,
+            static_grad_loss=static_grad_loss,
+            gpu_step_seed=gpu_step_seed,
+            param_grad_pairs=tuple(zip(trainable, grad_bufs, strict=True)),
+            return_token_accuracy=sig.return_token_accuracy,
+        )
+        runner._captured_sig = sig
+        runner._param_guards = cgb._all_layer_param_guards([*layers, embed_tokens, final_norm, lm_head])
+        runner._anchor = torch.zeros((), dtype=torch.float32, requires_grad=True)
+        return True
+
+    monkeypatch.setattr(runner, "_try_capture", _mock_try_capture)
+
+    # 1. Token count > max_tokens (64) MUST return None cleanly (e.g. 16K stays on chained graphs!).
+    big_ids = torch.randint(0, vocab, (2, 40))
+    big_lbl = big_ids.clone()
+    assert (
+        runner.try_run_step(
+            layers=list(m_mono.layers),
+            embed_tokens=m_mono.embed,
+            rotary_emb=m_mono.rotary,
+            final_norm=m_mono.norm,
+            lm_head=m_mono.lm_head,
+            input_ids=big_ids,
+            labels=big_lbl,
+            shift_labels=None,
+            ignore_index=-100,
+            num_items_in_batch=None,
+            return_token_accuracy=True,
+            all_tier_0=True,
+            tape_sac_calibrated=True,
+            run_full_layer_fn=m_mono.run_layer,
+            run_static_ce_fn=run_static_compacted_ce,
+        )
+        is None
+    )
+
+    # 2. grad_accum == 1: captures on calibrated step, matches eager loss/acc/grads, AND assigns static grad ptrs!
+    ids1 = torch.randint(0, vocab, (bsz, seq_len))
+    lbl1 = ids1.clone()
+    lbl1[0, 3] = -100
+    l_e1, a_e1 = m_eager.eager_loss(ids1, lbl1)
+    l_e1.backward()
+
+    out1 = runner.try_run_step(
+        layers=list(m_mono.layers),
+        embed_tokens=m_mono.embed,
+        rotary_emb=m_mono.rotary,
+        final_norm=m_mono.norm,
+        lm_head=m_mono.lm_head,
+        input_ids=ids1,
+        labels=lbl1,
+        shift_labels=None,
+        ignore_index=-100,
+        num_items_in_batch=None,
+        return_token_accuracy=True,
+        all_tier_0=True,
+        tape_sac_calibrated=True,
+        run_full_layer_fn=m_mono.run_layer,
+        run_static_ce_fn=run_static_compacted_ce,
+    )
+    assert out1 is not None and runner.is_captured
+    l_m1, a_m1 = out1
+    assert runner._in_flight_replay is True
+    # Overlapping forward while first backward has not run MUST fall back to None cleanly!
+    assert (
+        runner.try_run_step(
+            layers=list(m_mono.layers),
+            embed_tokens=m_mono.embed,
+            rotary_emb=m_mono.rotary,
+            final_norm=m_mono.norm,
+            lm_head=m_mono.lm_head,
+            input_ids=ids1,
+            labels=lbl1,
+            shift_labels=None,
+            ignore_index=-100,
+            num_items_in_batch=None,
+            return_token_accuracy=True,
+            all_tier_0=True,
+            tape_sac_calibrated=True,
+            run_full_layer_fn=m_mono.run_layer,
+            run_static_ce_fn=run_static_compacted_ce,
+        )
+        is None
+    )
+    l_m1.backward()
+    assert runner._in_flight_replay is False
+    torch.testing.assert_close(l_m1, l_e1)
+    assert a_m1 is not None and a_e1 is not None
+    torch.testing.assert_close(a_m1, a_e1)
+    assert runner._state is not None
+    for (p_m, g_buf), p_e in zip(runner._state.param_grad_pairs, m_eager.layers, strict=True):
+        assert p_m.grad is not None and p_m.grad.data_ptr() == g_buf.data_ptr()
+        torch.testing.assert_close(p_m.grad, p_e.weight.grad)
+
+    # 3. grad_accum == 2: second microstep without zero_grad accumulates exact g1 + g2 without corrupting g_buf!
+    ids2 = torch.randint(0, vocab, (bsz, seq_len))
+    lbl2 = ids2.clone()
+    l_e2, _ = m_eager.eager_loss(ids2, lbl2, num_items=20)
+    (l_e2 * 0.5).backward()
+
+    out2 = runner.try_run_step(
+        layers=list(m_mono.layers),
+        embed_tokens=m_mono.embed,
+        rotary_emb=m_mono.rotary,
+        final_norm=m_mono.norm,
+        lm_head=m_mono.lm_head,
+        input_ids=ids2,
+        labels=lbl2,
+        shift_labels=None,
+        ignore_index=-100,
+        num_items_in_batch=20,
+        return_token_accuracy=True,
+        all_tier_0=True,
+        tape_sac_calibrated=True,
+        run_full_layer_fn=m_mono.run_layer,
+        run_static_ce_fn=run_static_compacted_ce,
+    )
+    assert out2 is not None
+    (out2[0] * 0.5).backward()
+    for ly_m, ly_e in zip(m_mono.layers, m_eager.layers, strict=True):
+        torch.testing.assert_close(ly_m.weight.grad, ly_e.weight.grad)
+
+    # 4. zero_grad(set_to_none=False) safety: in-place zeroing of p.grad still produces exact fresh step grads!
+    for ly_m, ly_e in zip(m_mono.layers, m_eager.layers, strict=True):
+        ly_m.weight.grad.zero_()
+        ly_e.weight.grad.zero_()
+    l_e3, _ = m_eager.eager_loss(ids2, lbl2)
+    l_e3.backward()
+    out3 = runner.try_run_step(
+        layers=list(m_mono.layers),
+        embed_tokens=m_mono.embed,
+        rotary_emb=m_mono.rotary,
+        final_norm=m_mono.norm,
+        lm_head=m_mono.lm_head,
+        input_ids=ids2,
+        labels=lbl2,
+        shift_labels=None,
+        ignore_index=-100,
+        num_items_in_batch=None,
+        return_token_accuracy=True,
+        all_tier_0=True,
+        tape_sac_calibrated=True,
+        run_full_layer_fn=m_mono.run_layer,
+        run_static_ce_fn=run_static_compacted_ce,
+    )
+    assert out3 is not None
+    out3[0].backward()
+    for ly_m, ly_e in zip(m_mono.layers, m_eager.layers, strict=True):
+        torch.testing.assert_close(ly_m.weight.grad, ly_e.weight.grad)
