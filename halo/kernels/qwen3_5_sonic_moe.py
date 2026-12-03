@@ -182,6 +182,9 @@ class QuackCapabilities:
     supports_varlen_k_a_idx: bool = False
     supports_dw2_mmajor: bool = False
     zeros_empty_varlen_k: bool = False
+    supports_varlen_k_fp32_out: bool = False
+    supports_dw2_mmajor_fp32_out: bool = False
+    zeros_empty_varlen_k_fp32: bool = False
     supports_gemm_gated_swiglu: bool = False
     default_varlen_m_cfg: object | None = None
     default_varlen_k_cfg: object | None = None
@@ -189,7 +192,7 @@ class QuackCapabilities:
 
 _DISABLED_CAPS = QuackCapabilities()
 _QUACK_CAPS_CACHE: dict[tuple[int, torch.dtype], QuackCapabilities] = {}
-_QUACK_BEST_CFG_CACHE: dict[tuple[int, torch.dtype, str, int, int, bool], object] = {}
+_QUACK_BEST_CFG_CACHE: dict[tuple[int, torch.dtype, str, int, int, bool, torch.dtype], object] = {}
 # Symbolic-layout plan cache bypassing QuACK's shape-keyed _gemm_plan_cache (which misses on dynamic DeepEP N_recv).
 # Keyed strictly on layout metadata + _QuackTileConfig, never dynamic row counts.
 _QUACK_DIRECT_PLAN_CACHE: dict[tuple, object] = {}
@@ -468,11 +471,13 @@ def _probe_varlen_k_config(
     *,
     use_a_idx: bool,
     direct_fns: tuple[Callable, Callable] | None = None,
+    out_dtype: torch.dtype | None = None,
 ) -> tuple[bool, bool]:
     """3-call distinct-buffer + dynamic-shape + empty-expert ``torch.full(..., 99.0)`` probe for ``varlen_k``.
     Returns ``(ok, zeros_empty_experts)``."""
     num_experts = 4
     ka_dim, wire_ka, kb_dim = 128, 144, 128
+    eff_out_dtype = dtype if out_dtype is None else out_dtype
     cases = (
         (40, (32, 0, 48, 16)),
         (40, (32, 0, 48, 16)),
@@ -501,8 +506,10 @@ def _probe_varlen_k_config(
                 if use_a_idx
                 else None
             )
-            out = torch.full((num_experts, ka_dim, kb_dim), 99.0, device=device, dtype=dtype)
+            out = torch.full((num_experts, ka_dim, kb_dim), 99.0, device=device, dtype=eff_out_dtype)
             res = _call_quack_varlen_k(gemm_fn, a.t(), b, out, cu, a_idx=a_idx, config=config, direct_fns=direct_fns)
+            if res.dtype != eff_out_dtype:
+                return False, False
             ref = _ref_varlen_k_fp32(a, b, cu, a_idx=a_idx)
             # Check non-empty experts (0, 2, 3) first.
             for e in (0, 2, 3):
@@ -527,12 +534,14 @@ def _probe_varlen_k_dw2_mmajor(
     *,
     use_a_idx: bool,
     direct_fns: tuple[Callable, Callable] | None = None,
+    out_dtype: torch.dtype | None = None,
 ) -> tuple[bool, bool]:
     """3-call distinct-buffer + dynamic-shape + empty-expert ``99.0`` sentinel probe verifying ``varlen_k`` writes
     directly into an m-major output view ``dw2.transpose(-2, -1)`` (eliminating the ``dW2`` transpose copy).
     Uses rectangular ``ka_dim != kb_dim`` to catch swapped-stride bugs. Returns ``(ok, zeros_empty_experts)``."""
     num_experts = 4
     ka_dim, wire_ka, kb_dim = 128, 144, 64
+    eff_out_dtype = dtype if out_dtype is None else out_dtype
     cases = (
         (40, (32, 0, 48, 16)),
         (40, (32, 0, 48, 16)),
@@ -561,12 +570,12 @@ def _probe_varlen_k_dw2_mmajor(
                 if use_a_idx
                 else None
             )
-            dw2 = torch.full((num_experts, kb_dim, ka_dim), 99.0, device=device, dtype=dtype)
+            dw2 = torch.full((num_experts, kb_dim, ka_dim), 99.0, device=device, dtype=eff_out_dtype)
             out_view = dw2.transpose(-2, -1)
             res = _call_quack_varlen_k(
                 gemm_fn, a.t(), b, out_view, cu, a_idx=a_idx, config=config, direct_fns=direct_fns
             )
-            if res.data_ptr() != dw2.data_ptr():
+            if res.data_ptr() != dw2.data_ptr() or res.dtype != eff_out_dtype:
                 return False, False
             ref = _ref_varlen_k_fp32(a, b, cu, a_idx=a_idx)
             for e in (0, 2, 3):
@@ -722,6 +731,34 @@ def probe_quack_capabilities(
                 if ok_mm:
                     supports_dw2_mmajor = True
                     zeros_empty_k = zeros_empty_k and z_empty_mm
+            supports_k_fp32 = False
+            supports_dw2_mmajor_fp32 = False
+            zeros_empty_k_fp32 = False
+            ok_k32, z_k32 = _probe_varlen_k_config(
+                None,
+                best_k_cfg,
+                device,
+                dtype,
+                use_a_idx=supports_k_a_idx,
+                direct_fns=direct_fns,
+                out_dtype=torch.float32,
+            )
+            if ok_k32:
+                supports_k_fp32 = True
+                zeros_empty_k_fp32 = z_k32
+                if supports_dw2_mmajor:
+                    ok_mm32, z_mm32 = _probe_varlen_k_dw2_mmajor(
+                        None,
+                        best_k_cfg,
+                        device,
+                        dtype,
+                        use_a_idx=True,
+                        direct_fns=direct_fns,
+                        out_dtype=torch.float32,
+                    )
+                    if ok_mm32:
+                        supports_dw2_mmajor_fp32 = True
+                        zeros_empty_k_fp32 = zeros_empty_k_fp32 and z_mm32
             caps = QuackCapabilities(
                 available=True,
                 direct_fns=direct_fns,
@@ -733,6 +770,9 @@ def probe_quack_capabilities(
                 supports_varlen_k_a_idx=supports_k_a_idx,
                 supports_dw2_mmajor=supports_dw2_mmajor,
                 zeros_empty_varlen_k=zeros_empty_k,
+                supports_varlen_k_fp32_out=supports_k_fp32,
+                supports_dw2_mmajor_fp32_out=supports_dw2_mmajor_fp32,
+                zeros_empty_varlen_k_fp32=zeros_empty_k_fp32,
                 supports_gemm_gated_swiglu=False,
                 default_varlen_m_cfg=best_m_cfg,
                 default_varlen_k_cfg=best_k_cfg,
@@ -744,6 +784,7 @@ def probe_quack_capabilities(
                         f"Qwen3.5 SonicMoE verified direct SM90 2-WG QuACK plan replay ({dtype}): "
                         f"varlen_m={best_m_cfg.name} (a_idx={supports_m_a_idx}, lpt={supports_m_lpt}), "
                         f"varlen_k={best_k_cfg.name} (a_idx={supports_k_a_idx}, dw2_mmajor={supports_dw2_mmajor}, "
+                        f"fp32_out={supports_k_fp32}, dw2_mmajor_fp32={supports_dw2_mmajor_fp32}, "
                         f"zeros_empty={zeros_empty_k})"
                     )
             return caps
@@ -856,15 +897,17 @@ def _select_best_preset(
     device: torch.device,
     dtype: torch.dtype,
     mmajor_out: bool = False,
+    out_dtype: torch.dtype | None = None,
 ) -> object:
-    """Micro-benchmark the pruned SM90 2-WG presets ONCE per ``(device, dtype, op_kind, dim_1, dim_2, mmajor_out)``
+    """Micro-benchmark the pruned SM90 2-WG presets ONCE per ``(device, dtype, op_kind, dim_1, dim_2, mmajor_out, out_dtype)``
     (~10 ms) instead of running QuACK's 60+ config online autotuner."""
     dev_idx = (
         device.index if device.index is not None else (torch.cuda.current_device() if device.type == "cuda" else -1)
     )
     is_varlen_k = op_kind == "varlen_k"
     use_mmajor = bool(mmajor_out and is_varlen_k)
-    key = (int(dev_idx), dtype, op_kind, int(dim_1), int(dim_2), use_mmajor)
+    eff_out_dtype = dtype if (out_dtype is None or not is_varlen_k) else out_dtype
+    key = (int(dev_idx), dtype, op_kind, int(dim_1), int(dim_2), use_mmajor, eff_out_dtype)
     cached = _QUACK_BEST_CFG_CACHE.get(key)
     if cached is not None:
         return cached
@@ -878,6 +921,7 @@ def _select_best_preset(
         _QUACK_BEST_CFG_CACHE[key] = fallback_cfg
         return fallback_cfg
 
+    req_zeros_empty = caps.zeros_empty_varlen_k_fp32 if eff_out_dtype == torch.float32 else caps.zeros_empty_varlen_k
     valid_cfgs: list[object] = []
     if caps.direct_fns is not None:
         tile_candidates = _VARLEN_K_TILE_CONFIGS if is_varlen_k else _VARLEN_M_TILE_CONFIGS
@@ -885,9 +929,15 @@ def _select_best_preset(
             if is_varlen_k:
                 probe_fn = _probe_varlen_k_dw2_mmajor if use_mmajor else _probe_varlen_k_config
                 ok, z_empty = probe_fn(
-                    None, cfg, device, dtype, use_a_idx=caps.supports_varlen_k_a_idx, direct_fns=caps.direct_fns
+                    None,
+                    cfg,
+                    device,
+                    dtype,
+                    use_a_idx=caps.supports_varlen_k_a_idx,
+                    direct_fns=caps.direct_fns,
+                    out_dtype=eff_out_dtype,
                 )
-                if ok and (z_empty or not caps.zeros_empty_varlen_k):
+                if ok and (z_empty or not req_zeros_empty):
                     valid_cfgs.append(cfg)
             else:
                 if _probe_varlen_m_config(
@@ -908,8 +958,15 @@ def _select_best_preset(
                 continue
             if is_varlen_k:
                 probe_fn = _probe_varlen_k_dw2_mmajor if use_mmajor else _probe_varlen_k_config
-                ok, z_empty = probe_fn(caps.gemm_fn, cfg, device, dtype, use_a_idx=caps.supports_varlen_k_a_idx)
-                if ok and (z_empty or not caps.zeros_empty_varlen_k):
+                ok, z_empty = probe_fn(
+                    caps.gemm_fn,
+                    cfg,
+                    device,
+                    dtype,
+                    use_a_idx=caps.supports_varlen_k_a_idx,
+                    out_dtype=eff_out_dtype,
+                )
+                if ok and (z_empty or not req_zeros_empty):
                     valid_cfgs.append(cfg)
             else:
                 if _probe_varlen_m_config(caps.gemm_fn, cfg, device, dtype, use_a_idx=caps.supports_varlen_m_a_idx):
@@ -936,9 +993,9 @@ def _select_best_preset(
                 a_mat = torch.zeros((total_rows, dim_1), device=device, dtype=dtype)
                 b_mat = torch.zeros((total_rows, dim_2), device=device, dtype=dtype)
                 out = (
-                    torch.empty((e_bench, dim_2, dim_1), device=device, dtype=dtype).transpose(-2, -1)
+                    torch.empty((e_bench, dim_2, dim_1), device=device, dtype=eff_out_dtype).transpose(-2, -1)
                     if use_mmajor
-                    else torch.empty((e_bench, dim_1, dim_2), device=device, dtype=dtype)
+                    else torch.empty((e_bench, dim_1, dim_2), device=device, dtype=eff_out_dtype)
                 )
                 use_idx = a_idx if caps.supports_varlen_k_a_idx else None
                 for cfg in valid_cfgs:
@@ -1148,6 +1205,111 @@ if triton is not None:
         zeros = tl.zeros((BLOCK_E,), dtype=dw_ptr.dtype.element_ty)
         tl.store(dw_ptr + e * slice_elems + offs, zeros, mask=mask)
 
+    @triton.jit(do_not_specialize=["n_rows"])
+    def _shared_sigmoid_gate_fwd_kernel(
+        se_ptr,
+        sg_logits_ptr,
+        s_out_ptr,
+        sy_out_ptr,
+        n_rows,
+        hidden_dim,
+        stride_se,
+        stride_sy,
+        BLOCK_H: tl.constexpr,
+    ):
+        """Fused ``s = sigmoid(sg_logits); sy = (se * s).to(bf16)`` in one streaming HBM pass."""
+        row = tl.program_id(0).to(tl.int64)
+        if row >= n_rows:
+            return
+        sg = tl.load(sg_logits_ptr + row).to(tl.float32)
+        s = 1.0 / (1.0 + tl.exp(-sg))
+        tl.store(s_out_ptr + row, s)
+        se_row = se_ptr + row * stride_se
+        sy_row = sy_out_ptr + row * stride_sy
+        for c0 in range(0, hidden_dim, BLOCK_H):
+            cols = c0 + tl.arange(0, BLOCK_H)
+            mask = cols < hidden_dim
+            se_v = tl.load(se_row + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            tl.store(sy_row + cols, (se_v * s).to(sy_out_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit(do_not_specialize=["n_rows"])
+    def _shared_sigmoid_gate_bwd_kernel(
+        do_ptr,
+        se_ptr,
+        s_ptr,
+        d_se_out_ptr,
+        dz_s_out_ptr,
+        n_rows,
+        hidden_dim,
+        stride_do,
+        stride_se,
+        stride_dse,
+        BLOCK_H: tl.constexpr,
+    ):
+        """Fused ``d_se = (do * s).to(bf16)`` and ``dz_s = (sum(do * se) * s * (1 - s)).to(bf16)`` in one pass."""
+        row = tl.program_id(0).to(tl.int64)
+        if row >= n_rows:
+            return
+        s = tl.load(s_ptr + row).to(tl.float32)
+        do_row = do_ptr + row * stride_do
+        se_row = se_ptr + row * stride_se
+        dse_row = d_se_out_ptr + row * stride_dse
+        ds_vec = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for c0 in range(0, hidden_dim, BLOCK_H):
+            cols = c0 + tl.arange(0, BLOCK_H)
+            mask = cols < hidden_dim
+            do_v = tl.load(do_row + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            se_v = tl.load(se_row + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            tl.store(dse_row + cols, (do_v * s).to(d_se_out_ptr.dtype.element_ty), mask=mask)
+            ds_vec += do_v * se_v
+        dz_s = tl.sum(ds_vec, axis=0) * s * (1.0 - s)
+        tl.store(dz_s_out_ptr + row, dz_s.to(dz_s_out_ptr.dtype.element_ty))
+
+    @triton.jit(do_not_specialize=["n_rows"])
+    def _shared_swiglu_bwd_h_kernel(
+        u1_ptr,
+        u2_ptr,
+        dh_ptr,
+        h_out_ptr,
+        du1_out_ptr,
+        du2_out_ptr,
+        n_rows,
+        mid_dim,
+        stride_u1,
+        stride_u2,
+        stride_dh,
+        stride_h,
+        stride_du1,
+        stride_du2,
+        WRITE_H: tl.constexpr,
+        BLOCK_W: tl.constexpr,
+        ROWS: tl.constexpr,
+    ):
+        """Fused single-pass SwiGLU backward emitting ``du1``, ``du2``, and optional recomputed ``h = silu(u1) * u2``."""
+        row0 = tl.program_id(0).to(tl.int64) * ROWS
+        cols = tl.program_id(1) * BLOCK_W + tl.arange(0, BLOCK_W)
+        col_mask = cols < mid_dim
+        for r in tl.static_range(ROWS):
+            row = row0 + r
+            mask = col_mask & (row < n_rows)
+            u1 = tl.load(u1_ptr + row * stride_u1 + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            u2 = tl.load(u2_ptr + row * stride_u2 + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            dh = tl.load(dh_ptr + row * stride_dh + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            sig1 = tl.sigmoid(u1)
+            silu1 = u1 * sig1
+            if WRITE_H:
+                tl.store(h_out_ptr + row * stride_h + cols, (silu1 * u2).to(h_out_ptr.dtype.element_ty), mask=mask)
+            du2 = dh * silu1
+            du1 = dh * u2 * sig1 * (1.0 + u1 * (1.0 - sig1))
+            tl.store(du1_out_ptr + row * stride_du1 + cols, du1.to(du1_out_ptr.dtype.element_ty), mask=mask)
+            tl.store(du2_out_ptr + row * stride_du2 + cols, du2.to(du2_out_ptr.dtype.element_ty), mask=mask)
+
 
 def _zero_empty_expert_slices(dw: torch.Tensor, cu_seqlens: torch.Tensor) -> None:
     """Zero only empty expert slices of ``dw [E, ...]`` without touching populated experts or syncing CPU."""
@@ -1329,6 +1491,11 @@ def _compute_sonic_dw2(
     device = do.device
     if has_quack:
         use_mmajor = caps.supports_varlen_k_a_idx and caps.supports_dw2_mmajor
+        use_fp32_out = w2_dtype == torch.float32 and (
+            caps.supports_dw2_mmajor_fp32_out if use_mmajor else caps.supports_varlen_k_fp32_out
+        )
+        out_dt = torch.float32 if use_fp32_out else compute_dtype
+        zeros_empty = caps.zeros_empty_varlen_k_fp32 if use_fp32_out else caps.zeros_empty_varlen_k
         cfg_dw2 = _select_best_preset(
             caps,
             op_kind="varlen_k",
@@ -1338,13 +1505,14 @@ def _compute_sonic_dw2(
             device=device,
             dtype=compute_dtype,
             mmajor_out=use_mmajor,
+            out_dtype=out_dt,
         )
         if caps.supports_varlen_k_a_idx:
             if a_idx_i32 is None:
                 a_idx_i32 = sorted_token_idx.to(torch.int32)
             if use_mmajor:
-                # Direct m-major TMA epilogue into contiguous [E, M, H]: zero transpose copy!
-                dw2_c = torch.empty((num_experts, mid_dim, hidden_dim), device=device, dtype=compute_dtype)
+                # Direct m-major TMA epilogue into contiguous [E, M, H]: zero transpose copy (and zero fp32 cast when probed)!
+                dw2_c = torch.empty((num_experts, mid_dim, hidden_dim), device=device, dtype=out_dt)
                 _call_quack_varlen_k(
                     caps.gemm_fn,
                     do.t(),
@@ -1355,12 +1523,12 @@ def _compute_sonic_dw2(
                     config=cfg_dw2,
                     direct_fns=caps.direct_fns,
                 )
-                if not caps.zeros_empty_varlen_k:
+                if not zeros_empty:
                     _zero_empty_expert_slices(dw2_c, cu_m)
                 grad_w2 = dw2_c if dw2_c.dtype == w2_dtype else dw2_c.to(w2_dtype)
                 return grad_w2, a_idx_i32
             # Fallback when m-major output is unsupported: fuse transpose + cast into one contiguous copy if dtypes differ.
-            dw2_t = torch.empty((num_experts, hidden_dim, mid_dim), device=device, dtype=compute_dtype)
+            dw2_t = torch.empty((num_experts, hidden_dim, mid_dim), device=device, dtype=out_dt)
             _call_quack_varlen_k(
                 caps.gemm_fn,
                 do.t(),
@@ -1371,14 +1539,14 @@ def _compute_sonic_dw2(
                 config=cfg_dw2,
                 direct_fns=caps.direct_fns,
             )
-            if not caps.zeros_empty_varlen_k:
+            if not zeros_empty:
                 _zero_empty_expert_slices(dw2_t, cu_m)
             dw2_v = dw2_t.transpose(-2, -1)
-            if w2_dtype != compute_dtype:
+            if w2_dtype != out_dt:
                 return dw2_v.to(dtype=w2_dtype, memory_format=torch.contiguous_format), a_idx_i32
             return dw2_v.contiguous(), a_idx_i32
 
-        dw2_c = torch.empty((num_experts, mid_dim, hidden_dim), device=device, dtype=compute_dtype)
+        dw2_c = torch.empty((num_experts, mid_dim, hidden_dim), device=device, dtype=out_dt)
         do_sorted = do.index_select(0, sorted_token_idx)
         _call_quack_varlen_k(
             caps.gemm_fn,
@@ -1390,7 +1558,7 @@ def _compute_sonic_dw2(
             config=cfg_dw2,
             direct_fns=caps.direct_fns,
         )
-        if not caps.zeros_empty_varlen_k:
+        if not zeros_empty:
             _zero_empty_expert_slices(dw2_c, cu_m)
         return (dw2_c if dw2_c.dtype == w2_dtype else dw2_c.to(w2_dtype)), a_idx_i32
 
@@ -1418,6 +1586,9 @@ def _compute_sonic_dw1(
     """Compute ``dW1 = (recv_x[tok])^T @ dh`` -> contiguous ``[E, H, 2M]`` in ``w1_dtype``."""
     device = rx.device
     if has_quack:
+        use_fp32_out = w1_dtype == torch.float32 and caps.supports_varlen_k_fp32_out
+        out_dt = torch.float32 if use_fp32_out else compute_dtype
+        zeros_empty = caps.zeros_empty_varlen_k_fp32 if use_fp32_out else caps.zeros_empty_varlen_k
         cfg_dw1 = _select_best_preset(
             caps,
             op_kind="varlen_k",
@@ -1426,8 +1597,9 @@ def _compute_sonic_dw1(
             dim_2=2 * mid_dim,
             device=device,
             dtype=compute_dtype,
+            out_dtype=out_dt,
         )
-        dw1_c = torch.empty((num_experts, hidden_dim, 2 * mid_dim), device=device, dtype=compute_dtype)
+        dw1_c = torch.empty((num_experts, hidden_dim, 2 * mid_dim), device=device, dtype=out_dt)
         if caps.supports_varlen_k_a_idx:
             if a_idx_i32 is None:
                 a_idx_i32 = sorted_token_idx.to(torch.int32)
@@ -1453,7 +1625,7 @@ def _compute_sonic_dw1(
                 config=cfg_dw1,
                 direct_fns=caps.direct_fns,
             )
-        if not caps.zeros_empty_varlen_k:
+        if not zeros_empty:
             _zero_empty_expert_slices(dw1_c, cu_m)
     else:
         dw1_c = _grouped_mm_varlen_k_fallback(rx, dh, offs_i32, a_idx_long=sorted_token_idx)
@@ -1494,7 +1666,7 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
         ctx.n_recv = n_recv
 
         if n_recv == 0 or n_sorted == 0:
-            ctx.save_for_backward(None, None, None, None, None, None, None, gate_up_proj, down_proj)
+            ctx.save_for_backward(None, None, None, None, None, None, None, None, None, gate_up_proj, down_proj)
             return torch.zeros((n_recv, hidden_dim), device=device, dtype=compute_dtype)
 
         with torch.amp.autocast(device_type=device.type, enabled=False):
@@ -1503,11 +1675,15 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
                 rx = rx.contiguous()
             w1 = gate_up_proj if gate_up_proj.dtype == compute_dtype else gate_up_proj.to(compute_dtype)
             w2 = down_proj if down_proj.dtype == compute_dtype else down_proj.to(compute_dtype)
-            offs_i32 = offs.to(torch.int32)
+            offs_i32 = offs if offs.dtype == torch.int32 else offs.to(torch.int32)
             cu_m = F.pad(offs_i32, (1, 0))
             caps = probe_quack_capabilities(device, compute_dtype)
             has_quack = caps.available and (caps.direct_fns is not None or caps.gemm_fn is not None)
-            a_idx_i32 = sorted_token_idx.to(torch.int32) if (has_quack and caps.supports_varlen_m_a_idx) else None
+            a_idx_i32 = (
+                sorted_token_idx.to(torch.int32)
+                if (has_quack and (caps.supports_varlen_m_a_idx or caps.supports_varlen_k_a_idx))
+                else None
+            )
             lpt_perm = (
                 torch.argsort(cu_m[1:] - cu_m[:-1], descending=True).to(torch.int32)
                 if (has_quack and caps.supports_varlen_m_lpt and num_experts > 1)
@@ -1532,14 +1708,14 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
                         "tuned": False,
                         "config": cfg_fc1,
                     }
-                    if a_idx_i32 is not None:
+                    if caps.supports_varlen_m_a_idx and a_idx_i32 is not None:
                         kwargs_gated["A_idx"] = a_idx_i32
                         gate_up, act = caps.gemm_gated_fn(rx, w1, **kwargs_gated)[:2]
                     else:
                         gate_up, act = caps.gemm_gated_fn(rx.index_select(0, sorted_token_idx), w1, **kwargs_gated)[:2]
                 else:
                     gate_up = torch.empty((n_sorted, 2 * mid_dim), device=device, dtype=compute_dtype)
-                    if a_idx_i32 is not None:
+                    if caps.supports_varlen_m_a_idx and a_idx_i32 is not None:
                         _call_quack_varlen_m(
                             caps.gemm_fn,
                             rx,
@@ -1600,6 +1776,8 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
             sorted_weights,
             sorted_token_idx,
             offs_i32,
+            cu_m,
+            a_idx_i32,
             inv_map,
             lpt_perm,
             gate_up_proj,
@@ -1615,6 +1793,8 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
             sorted_weights,
             sorted_token_idx,
             offs_i32,
+            cu_m,
+            a_idx_i32,
             inv_map,
             lpt_perm,
             gate_up_proj,
@@ -1650,7 +1830,8 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
 
             w1 = gate_up_proj if gate_up_proj.dtype == compute_dtype else gate_up_proj.to(compute_dtype)
             w2 = down_proj if down_proj.dtype == compute_dtype else down_proj.to(compute_dtype)
-            cu_m = F.pad(offs_i32, (1, 0))
+            if cu_m is None:
+                cu_m = F.pad(offs_i32, (1, 0))
             caps = probe_quack_capabilities(device, compute_dtype)
             has_quack = caps.available and (caps.direct_fns is not None or caps.gemm_fn is not None)
 
@@ -1667,7 +1848,8 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
                     dtype=compute_dtype,
                 )
                 if caps.supports_varlen_m_a_idx:
-                    a_idx_i32 = sorted_token_idx.to(torch.int32)
+                    if a_idx_i32 is None:
+                        a_idx_i32 = sorted_token_idx.to(torch.int32)
                     _call_quack_varlen_m(
                         caps.gemm_fn,
                         do,
@@ -1680,7 +1862,6 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
                         batch_idx_permute=lpt_perm,
                     )
                 else:
-                    a_idx_i32 = None
                     _call_quack_varlen_m(
                         caps.gemm_fn,
                         do.index_select(0, sorted_token_idx),
@@ -1693,7 +1874,6 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
                         batch_idx_permute=lpt_perm,
                     )
             else:
-                a_idx_i32 = None
                 _grouped_mm_varlen_m_fallback(
                     do, w2.transpose(-2, -1), offs_i32, a_idx_long=sorted_token_idx, out_buf=da_tilde
                 )
@@ -2168,6 +2348,139 @@ def _mm_grad_accum(
     return part
 
 
+def _shared_sigmoid_gate_fwd(
+    se: torch.Tensor,
+    sg_logits: torch.Tensor,
+    compute_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-pass ``s = sigmoid(sg_logits)`` (FP32) and ``sy = (se * s).to(compute_dtype)``."""
+    n_rows, hidden_dim = se.shape
+    if n_rows == 0:
+        return (
+            se.new_empty((0, 1), dtype=torch.float32),
+            se.new_empty((0, hidden_dim), dtype=compute_dtype),
+        )
+    if triton is not None and se.is_cuda:
+        se_c = se if se.stride(-1) == 1 else se.contiguous()
+        sg_c = sg_logits if sg_logits.is_contiguous() else sg_logits.contiguous()
+        s = torch.empty((n_rows, 1), device=se.device, dtype=torch.float32)
+        sy = torch.empty((n_rows, hidden_dim), device=se.device, dtype=compute_dtype)
+        block_h = 1024 if hidden_dim >= 512 else triton.next_power_of_2(max(hidden_dim, 64))
+        _shared_sigmoid_gate_fwd_kernel[(n_rows,)](
+            se_c,
+            sg_c,
+            s,
+            sy,
+            n_rows,
+            hidden_dim,
+            se_c.stride(0),
+            sy.stride(0),
+            BLOCK_H=block_h,
+            num_warps=4,
+        )
+        return s, sy
+    s = torch.sigmoid(sg_logits.float())
+    sy = (se.float() * s).to(compute_dtype)
+    return s, sy
+
+
+def _shared_sigmoid_gate_bwd(
+    do_half: torch.Tensor,
+    se: torch.Tensor,
+    s: torch.Tensor,
+    compute_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-pass ``d_se = (do * s).to(compute_dtype)`` and ``dz_s = (sum(do * se) * s * (1 - s)).to(compute_dtype)``."""
+    n_rows, hidden_dim = do_half.shape
+    if n_rows == 0:
+        return (
+            do_half.new_empty((0, hidden_dim), dtype=compute_dtype),
+            do_half.new_empty((0, 1), dtype=compute_dtype),
+        )
+    if triton is not None and do_half.is_cuda:
+        do_c = do_half if do_half.stride(-1) == 1 else do_half.contiguous()
+        se_c = se if se.stride(-1) == 1 else se.contiguous()
+        s_c = s if s.is_contiguous() else s.contiguous()
+        d_se = torch.empty((n_rows, hidden_dim), device=do_half.device, dtype=compute_dtype)
+        dz_s = torch.empty((n_rows, 1), device=do_half.device, dtype=compute_dtype)
+        block_h = 1024 if hidden_dim >= 512 else triton.next_power_of_2(max(hidden_dim, 64))
+        _shared_sigmoid_gate_bwd_kernel[(n_rows,)](
+            do_c,
+            se_c,
+            s_c,
+            d_se,
+            dz_s,
+            n_rows,
+            hidden_dim,
+            do_c.stride(0),
+            se_c.stride(0),
+            d_se.stride(0),
+            BLOCK_H=block_h,
+            num_warps=4,
+        )
+        return d_se, dz_s
+    d_out_f = do_half.float()
+    d_se = (d_out_f * s).to(compute_dtype)
+    d_s = (d_out_f * se.float()).sum(dim=-1, keepdim=True)
+    dz_s = (d_s * s * (1.0 - s)).to(compute_dtype)
+    return d_se, dz_s
+
+
+def _shared_swiglu_bwd_h(
+    u1: torch.Tensor,
+    u2: torch.Tensor,
+    dh: torch.Tensor,
+    *,
+    need_h: bool,
+    compute_dtype: torch.dtype,
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """Single-pass SwiGLU backward emitting ``(h if need_h else None, du1, du2)`` with zero FP32 HBM temporaries."""
+    n_rows, mid_dim = u1.shape
+    if n_rows == 0:
+        empty = u1.new_empty((0, mid_dim), dtype=compute_dtype)
+        return (empty if need_h else None), empty, empty
+    if triton is not None and u1.is_cuda:
+        u1_c = u1 if u1.stride(-1) == 1 else u1.contiguous()
+        u2_c = u2 if u2.stride(-1) == 1 else u2.contiguous()
+        dh_c = dh if dh.stride(-1) == 1 else dh.contiguous()
+        du1 = torch.empty((n_rows, mid_dim), device=u1.device, dtype=compute_dtype)
+        du2 = torch.empty((n_rows, mid_dim), device=u1.device, dtype=compute_dtype)
+        h_out = torch.empty((n_rows, mid_dim), device=u1.device, dtype=compute_dtype) if need_h else du1
+        block_w = 512 if mid_dim <= 512 else 1024
+        rows = 4 if mid_dim <= 512 else 2
+        grid = (triton.cdiv(n_rows, rows), triton.cdiv(mid_dim, block_w))
+        _shared_swiglu_bwd_h_kernel[grid](
+            u1_c,
+            u2_c,
+            dh_c,
+            h_out,
+            du1,
+            du2,
+            n_rows,
+            mid_dim,
+            u1_c.stride(0),
+            u2_c.stride(0),
+            dh_c.stride(0),
+            h_out.stride(0),
+            du1.stride(0),
+            du2.stride(0),
+            WRITE_H=need_h,
+            BLOCK_W=block_w,
+            ROWS=rows,
+            num_warps=4,
+        )
+        return (h_out if need_h else None), du1, du2
+    u1_f = u1.float()
+    u2_f = u2.float()
+    dh_f = dh.float()
+    sig1 = torch.sigmoid(u1_f)
+    silu1 = u1_f * sig1
+    h_out = (silu1 * u2_f).to(compute_dtype) if need_h else None
+    du2 = (dh_f * silu1).to(compute_dtype)
+    du1 = (dh_f * u2_f * sig1 * (1.0 + u1_f * (1.0 - sig1))).to(compute_dtype)
+    return h_out, du1, du2
+
+
 def _shared_gated_swiglu_half_fwd(
     x_half: torch.Tensor,
     g_c: torch.Tensor,
@@ -2188,8 +2501,8 @@ def _shared_gated_swiglu_half_fwd(
     u2 = torch.mm(x_half, u_c.t())
     h = _SILU_COMBINE(u1, u2)
     se = torch.mm(h, d_c.t())
-    s = torch.sigmoid(torch.mm(x_half, sg_c.t()).float())
-    sy = (se.float() * s).to(compute_dtype)
+    sg_logits = torch.mm(x_half, sg_c.t())
+    s, sy = _shared_sigmoid_gate_fwd(se, sg_logits, compute_dtype)
     return u1, u2, se, s, sy
 
 
@@ -2251,24 +2564,13 @@ def _shared_gated_swiglu_half_bwd(
         )
         return dx_half, dg, du, dd, dsg
 
-    d_out_f = do_half.float()
-    d_se = (d_out_f * s).to(compute_dtype)
-    d_s = (d_out_f * se.float()).sum(dim=-1, keepdim=True)
-    dz_s = (d_s * s * (1.0 - s)).to(compute_dtype)
-
-    u1_f = u1.float()
-    u2_f = u2.float()
-    sig1 = torch.sigmoid(u1_f)
-    silu1 = u1_f * sig1
+    d_se, dz_s = _shared_sigmoid_gate_bwd(do_half, se, s, compute_dtype)
+    dh = torch.mm(d_se, d_c)
+    h, du1, du2 = _shared_swiglu_bwd_h(u1, u2, dh, need_h=need_dd, compute_dtype=compute_dtype)
 
     if need_dd:
-        h = (silu1 * u2_f).to(compute_dtype)
+        assert h is not None
         dd_acc = _mm_grad_accum(d_se.t(), h, down_dtype, compute_dtype, dd_acc)
-
-    dh = torch.mm(d_se, d_c).float()
-    du2 = (dh * silu1).to(compute_dtype)
-    du1 = (dh * u2_f * sig1 * (1.0 + u1_f * (1.0 - sig1))).to(compute_dtype)
-
     if need_dg:
         dg_acc = _mm_grad_accum(du1.t(), x_half, gate_dtype, compute_dtype, dg_acc)
     if need_du:
@@ -2320,12 +2622,6 @@ class _Qwen3_5SplitSandwichMoEFunction(torch.autograd.Function):
     ) -> torch.Tensor:
         x_flat = hidden_flat if hidden_flat.is_contiguous() else hidden_flat.contiguous()
         x_c = x_flat if x_flat.dtype == compute_dtype else x_flat.to(compute_dtype)
-        w1_c = gate_up_proj if gate_up_proj.dtype == compute_dtype else gate_up_proj.to(compute_dtype)
-        w2_c = down_proj if down_proj.dtype == compute_dtype else down_proj.to(compute_dtype)
-        g_c = shared_gate_w if shared_gate_w.dtype == compute_dtype else shared_gate_w.to(compute_dtype)
-        u_c = shared_up_w if shared_up_w.dtype == compute_dtype else shared_up_w.to(compute_dtype)
-        d_c = shared_down_w if shared_down_w.dtype == compute_dtype else shared_down_w.to(compute_dtype)
-        sg_c = shared_sgate_w if shared_sgate_w.dtype == compute_dtype else shared_sgate_w.to(compute_dtype)
 
         device = x_c.device
         n_tok, hidden_dim = x_c.shape
@@ -2353,11 +2649,17 @@ class _Qwen3_5SplitSandwichMoEFunction(torch.autograd.Function):
         ctx.t0 = t0
 
         with torch.amp.autocast(device_type=device.type, enabled=False):
-            # Window 1: DeepEP dispatch_async (comm_stream) || shared_expert[:t0] (default_stream).
+            # Window 1: Launch DeepEP dispatch_async IMMEDIATELY (comm_stream) || cast FP32 weights + shared[:t0] (default_stream).
             recv_x, recv_idx, recv_w, handle, recv_counts, disp_evt, _keep_d = _deepep_dispatch_async(
                 dispatcher, x_c, topk_indices, topk_weights, allow_async=allow_async
             )
+            g_c = shared_gate_w if shared_gate_w.dtype == compute_dtype else shared_gate_w.to(compute_dtype)
+            u_c = shared_up_w if shared_up_w.dtype == compute_dtype else shared_up_w.to(compute_dtype)
+            d_c = shared_down_w if shared_down_w.dtype == compute_dtype else shared_down_w.to(compute_dtype)
+            sg_c = shared_sgate_w if shared_sgate_w.dtype == compute_dtype else shared_sgate_w.to(compute_dtype)
             u1_0, u2_0, se_0, s_0, sy0 = _shared_gated_swiglu_half_fwd(x0, g_c, u_c, d_c, sg_c, compute_dtype)
+            w1_c = gate_up_proj if gate_up_proj.dtype == compute_dtype else gate_up_proj.to(compute_dtype)
+            w2_c = down_proj if down_proj.dtype == compute_dtype else down_proj.to(compute_dtype)
             _wait_deepep_event(disp_evt)
             _record_on_current_stream(recv_x, recv_idx, recv_w)
             del _keep_d
@@ -2389,7 +2691,7 @@ class _Qwen3_5SplitSandwichMoEFunction(torch.autograd.Function):
                     recv_idx, recv_w, num_local_experts, counts
                 )
 
-            offs_i32 = offs_raw.to(torch.int32)
+            offs_i32 = offs_raw if offs_raw.dtype == torch.int32 else offs_raw.to(torch.int32)
             n_recv = int(recv_x.shape[0])
             n_sorted = int(sorted_token_idx.shape[0])
             is_empty = n_recv == 0 or n_sorted == 0
@@ -2405,6 +2707,8 @@ class _Qwen3_5SplitSandwichMoEFunction(torch.autograd.Function):
                 rx = recv_x if recv_x.dtype == compute_dtype else recv_x.to(compute_dtype)
                 sw_det = sorted_weights_graph.detach()
                 gate_up = rx.new_empty((0, 2 * mid_dim))
+                cu_m = None
+                a_idx_i32 = None
                 lpt_perm = None
                 routed_local = torch.zeros((n_recv, hidden_dim), device=device, dtype=compute_dtype)
             else:
@@ -2415,7 +2719,11 @@ class _Qwen3_5SplitSandwichMoEFunction(torch.autograd.Function):
                 cu_m = F.pad(offs_i32, (1, 0))
                 caps = probe_quack_capabilities(device, compute_dtype)
                 has_quack = caps.available and (caps.direct_fns is not None or caps.gemm_fn is not None)
-                a_idx_i32 = sorted_token_idx.to(torch.int32) if (has_quack and caps.supports_varlen_m_a_idx) else None
+                a_idx_i32 = (
+                    sorted_token_idx.to(torch.int32)
+                    if (has_quack and (caps.supports_varlen_m_a_idx or caps.supports_varlen_k_a_idx))
+                    else None
+                )
                 lpt_perm = (
                     torch.argsort(cu_m[1:] - cu_m[:-1], descending=True).to(torch.int32)
                     if (has_quack and caps.supports_varlen_m_lpt and num_experts > 1)
@@ -2440,7 +2748,7 @@ class _Qwen3_5SplitSandwichMoEFunction(torch.autograd.Function):
                             "tuned": False,
                             "config": cfg_fc1,
                         }
-                        if a_idx_i32 is not None:
+                        if caps.supports_varlen_m_a_idx and a_idx_i32 is not None:
                             kwargs_gated["A_idx"] = a_idx_i32
                             gate_up, act = caps.gemm_gated_fn(rx, w1_c, **kwargs_gated)[:2]
                         else:
@@ -2449,7 +2757,7 @@ class _Qwen3_5SplitSandwichMoEFunction(torch.autograd.Function):
                             )[:2]
                     else:
                         gate_up = torch.empty((n_sorted, 2 * mid_dim), device=device, dtype=compute_dtype)
-                        if a_idx_i32 is not None:
+                        if caps.supports_varlen_m_a_idx and a_idx_i32 is not None:
                             _call_quack_varlen_m(
                                 caps.gemm_fn,
                                 rx,
@@ -2505,6 +2813,7 @@ class _Qwen3_5SplitSandwichMoEFunction(torch.autograd.Function):
 
                 routed_local = gather_reduce_rows(expert_out, inv_map, sw_det.to(compute_dtype))
                 del expert_out
+            del w1_c, w2_c
 
             # Window 2: DeepEP combine_async (comm_stream) || shared_expert[t0:] (default_stream).
             combined_x, comb_evt, _keep_c = _deepep_combine_async(
@@ -2529,14 +2838,16 @@ class _Qwen3_5SplitSandwichMoEFunction(torch.autograd.Function):
             sw_det,
             sorted_token_idx,
             offs_i32,
+            cu_m,
+            a_idx_i32,
             inv_map,
             lpt_perm,
             gate_up_proj,
             down_proj,
-            shared_gate_w,
-            shared_up_w,
-            shared_down_w,
-            shared_sgate_w,
+            g_c,
+            u_c,
+            d_c,
+            sg_c,
             u1_0,
             u2_0,
             se_0,
@@ -2567,14 +2878,16 @@ class _Qwen3_5SplitSandwichMoEFunction(torch.autograd.Function):
             sw_det,
             sorted_token_idx,
             offs_i32,
+            cu_m,
+            a_idx_i32,
             inv_map,
             lpt_perm,
             gate_up_proj,
             down_proj,
-            shared_gate_w,
-            shared_up_w,
-            shared_down_w,
-            shared_sgate_w,
+            g_c,
+            u_c,
+            d_c,
+            sg_c,
             u1_0,
             u2_0,
             se_0,
@@ -2606,17 +2919,10 @@ class _Qwen3_5SplitSandwichMoEFunction(torch.autograd.Function):
             if any(s == 0 for s in do_c.stride()) or not do_c.is_contiguous():
                 do_c = do_c.contiguous()
 
-            w1_c = gate_up_proj if gate_up_proj.dtype == compute_dtype else gate_up_proj.to(compute_dtype)
-            w2_c = down_proj if down_proj.dtype == compute_dtype else down_proj.to(compute_dtype)
-            g_c = shared_gate_w if shared_gate_w.dtype == compute_dtype else shared_gate_w.to(compute_dtype)
-            u_c = shared_up_w if shared_up_w.dtype == compute_dtype else shared_up_w.to(compute_dtype)
-            d_c = shared_down_w if shared_down_w.dtype == compute_dtype else shared_down_w.to(compute_dtype)
-            sg_c = shared_sgate_w if shared_sgate_w.dtype == compute_dtype else shared_sgate_w.to(compute_dtype)
-
             x0, x1 = x_c[:t0], x_c[t0:]
             do0, do1 = do_c[:t0], do_c[t0:]
 
-            # Window 3: DeepEP combine_bwd_async (comm_stream) || shared_expert_bwd[t0:] (default_stream).
+            # Window 3: Launch DeepEP combine_bwd_async IMMEDIATELY (comm_stream) || shared_bwd[t0:] + w1/w2 casts (default_stream).
             d_expert_out, cb_evt, _keep_cb = _deepep_combine_bwd_async(
                 dispatcher, do_c, handle, allow_async=allow_async
             )
@@ -2642,6 +2948,14 @@ class _Qwen3_5SplitSandwichMoEFunction(torch.autograd.Function):
                 need_dd=need_dd,
                 need_dsg=need_dsg,
             )
+            w1_c = (
+                None
+                if ctx.empty
+                else (gate_up_proj if gate_up_proj.dtype == compute_dtype else gate_up_proj.to(compute_dtype))
+            )
+            w2_c = (
+                None if ctx.empty else (down_proj if down_proj.dtype == compute_dtype else down_proj.to(compute_dtype))
+            )
             _wait_deepep_event(cb_evt)
             _record_on_current_stream(d_expert_out)
             del _keep_cb
@@ -2653,11 +2967,10 @@ class _Qwen3_5SplitSandwichMoEFunction(torch.autograd.Function):
                 do_exp = d_expert_out
                 dh = None
                 a_prime = None
-                cu_m = None
-                a_idx_i32 = None
                 caps = _DISABLED_CAPS
                 has_quack = False
             else:
+                assert w1_c is not None and w2_c is not None
                 do_exp = d_expert_out if d_expert_out.dtype == compute_dtype else d_expert_out.to(compute_dtype)
                 if (
                     any(s == 0 for s in do_exp.stride())
@@ -2666,7 +2979,8 @@ class _Qwen3_5SplitSandwichMoEFunction(torch.autograd.Function):
                 ):
                     do_exp = do_exp.contiguous()
 
-                cu_m = F.pad(offs_i32, (1, 0))
+                if cu_m is None:
+                    cu_m = F.pad(offs_i32, (1, 0))
                 caps = probe_quack_capabilities(device, compute_dtype)
                 has_quack = caps.available and (caps.direct_fns is not None or caps.gemm_fn is not None)
 
@@ -2682,7 +2996,8 @@ class _Qwen3_5SplitSandwichMoEFunction(torch.autograd.Function):
                         dtype=compute_dtype,
                     )
                     if caps.supports_varlen_m_a_idx:
-                        a_idx_i32 = sorted_token_idx.to(torch.int32)
+                        if a_idx_i32 is None:
+                            a_idx_i32 = sorted_token_idx.to(torch.int32)
                         _call_quack_varlen_m(
                             caps.gemm_fn,
                             do_exp,
@@ -2695,7 +3010,6 @@ class _Qwen3_5SplitSandwichMoEFunction(torch.autograd.Function):
                             batch_idx_permute=lpt_perm,
                         )
                     else:
-                        a_idx_i32 = None
                         _call_quack_varlen_m(
                             caps.gemm_fn,
                             do_exp.index_select(0, sorted_token_idx),
@@ -2708,7 +3022,6 @@ class _Qwen3_5SplitSandwichMoEFunction(torch.autograd.Function):
                             batch_idx_permute=lpt_perm,
                         )
                 else:
-                    a_idx_i32 = None
                     _grouped_mm_varlen_m_fallback(
                         do_exp, w2_c.transpose(-2, -1), offs_i32, a_idx_long=sorted_token_idx, out_buf=da_tilde
                     )
@@ -2751,6 +3064,7 @@ class _Qwen3_5SplitSandwichMoEFunction(torch.autograd.Function):
                     ds_grad = ds if ds.dtype == sorted_weights_graph.dtype else ds.to(sorted_weights_graph.dtype)
                     with torch.enable_grad():
                         (d_recv_w,) = torch.autograd.grad(sorted_weights_graph, (recv_w_leaf,), ds_grad)
+            del w1_c, w2_c
 
             # Window 4: DeepEP dispatch_bwd_async (comm_stream) || deferred dW2 + dW1 + shared_bwd[:t0] (default_stream)!
             dx_routed, d_topk_weights, db_evt, _keep_db = _deepep_dispatch_bwd_async(
@@ -3026,6 +3340,18 @@ def warm_qwen3_5_sonic_moe_kernels(model: nn.Module) -> None:
                 device=device,
                 dtype=compute_dt,
             )
+            dw2_mmajor = bool(caps.supports_varlen_k_a_idx and caps.supports_dw2_mmajor)
+            dw2_out_dt = (
+                torch.float32
+                if (
+                    param_dt == torch.float32
+                    and (caps.supports_dw2_mmajor_fp32_out if dw2_mmajor else caps.supports_varlen_k_fp32_out)
+                )
+                else compute_dt
+            )
+            dw1_out_dt = (
+                torch.float32 if (param_dt == torch.float32 and caps.supports_varlen_k_fp32_out) else compute_dt
+            )
             _select_best_preset(
                 caps,
                 op_kind="varlen_k",
@@ -3034,7 +3360,8 @@ def warm_qwen3_5_sonic_moe_kernels(model: nn.Module) -> None:
                 dim_2=mid_dim if caps.supports_varlen_k_a_idx else hidden_dim,
                 device=device,
                 dtype=compute_dt,
-                mmajor_out=bool(caps.supports_varlen_k_a_idx and caps.supports_dw2_mmajor),
+                mmajor_out=dw2_mmajor,
+                out_dtype=dw2_out_dt,
             )
             _select_best_preset(
                 caps,
@@ -3044,6 +3371,7 @@ def warm_qwen3_5_sonic_moe_kernels(model: nn.Module) -> None:
                 dim_2=2 * mid_dim,
                 device=device,
                 dtype=compute_dt,
+                out_dtype=dw1_out_dt,
             )
 
         with torch.inference_mode(False), torch.enable_grad():
@@ -3058,3 +3386,11 @@ def warm_qwen3_5_sonic_moe_kernels(model: nn.Module) -> None:
             s_tok, s_w, _, offs, inv_map = sort_routing_by_expert(experts, weights, num_e, None)
             out = _Qwen3_5SonicMoEFunction.apply(rx, w1_t, w2_t, s_w, s_tok, offs, inv_map, compute_dt)
             torch.autograd.grad(out.sum(), (rx, w1_t, w2_t, weights), allow_unused=True)
+            # Warm fused shared-expert Triton kernels (sigmoid gate fwd/bwd + SwiGLU bwd with/without h recompute).
+            se_p = torch.zeros((4, hidden_dim), device=device, dtype=compute_dt)
+            sg_p = torch.zeros((4, 1), device=device, dtype=compute_dt)
+            s_p, _ = _shared_sigmoid_gate_fwd(se_p, sg_p, compute_dt)
+            _shared_sigmoid_gate_bwd(se_p, se_p, s_p, compute_dt)
+            u_p = torch.zeros((4, mid_dim), device=device, dtype=compute_dt)
+            _shared_swiglu_bwd_h(u_p, u_p, u_p, need_h=True, compute_dtype=compute_dt)
+            _shared_swiglu_bwd_h(u_p, u_p, u_p, need_h=False, compute_dtype=compute_dt)

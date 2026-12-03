@@ -7,7 +7,9 @@ impossible and register pressure stays spill-free."""
 
 from __future__ import annotations
 
+import functools
 import math
+import os
 import weakref
 from dataclasses import dataclass
 
@@ -40,15 +42,16 @@ except Exception:  # pragma: no cover - hosts without fla Triton kernels
 from halo.models.attention.tensor_memo import TensorMemo
 
 _GDN_BT = 64
-_GDN_BM = 16
+_GDN_BM = 32
 _GDN_BV = 32
-_GDN_RECOMP_BV = 16
+_GDN_RECOMP_BV = 32
 _GDN_SCAN_BV = 16
 _GDN_BWD_BV = 16
 _GDN_BK_M = 32
 _GDN_L2_EPS = 1e-6
 _GDN_RCP_LN2 = 1.0 / math.log(2.0)
 _GDN_DEFAULT_MAX_CHUNKS_PER_PART = 16
+_GDN_SINGLE_PASS_MAX_CHUNKS = 1 << 20
 _GDN_MAX_PARTS_PER_DOC = 8
 # Base-2 cumulative decay cutoff: 2^-36 < 1.5e-11 (equivalent to exp(-25) in natural log).
 # Since ||I - beta_t k_t k_t^T||_2 <= 1 for ||k_t||_2 = 1 and beta_t in (0, 1), ||M_p||_2 <= 2^(gamma_acc).
@@ -184,6 +187,50 @@ def build_partition_plan(
     )
 
 
+@functools.lru_cache(maxsize=16)
+def _cuda_sm_count(device_index: int) -> int:
+    try:
+        return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+    except Exception:
+        return 0
+
+
+def choose_gdn_max_chunks_per_part(
+    *,
+    batch_size: int,
+    is_varlen: bool,
+    num_v_heads: int | None,
+    head_v_dim: int | None,
+    device: torch.device,
+    max_chunks_per_part: int | None = None,
+) -> int:
+    """Choose intra-document CP partition chunk threshold: keep 1-pass recurrence whenever single-pass CTAs already
+    saturate >=75% of GPU SMs (avoiding redundant Pass-1/M_p/scan/Pass-3 work), and enable multi-part affine CP
+    whenever a small head/batch grid would otherwise under-occupy SMs."""
+    if max_chunks_per_part is not None:
+        return max(1, int(max_chunks_per_part))
+    env_override = os.environ.get("HALO_GDN_MAX_CHUNKS_PER_PART")
+    if env_override:
+        try:
+            parsed = int(env_override.strip())
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    if num_v_heads is None or head_v_dim is None or device.type != "cuda":
+        return _GDN_DEFAULT_MAX_CHUNKS_PER_PART
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    sm_count = _cuda_sm_count(int(dev_idx))
+    if sm_count <= 0:
+        return _GDN_DEFAULT_MAX_CHUNKS_PER_PART
+    nv_fwd = (int(head_v_dim) + _GDN_BV - 1) // _GDN_BV
+    ctas_per_doc = int(num_v_heads) * nv_fwd
+    min_ctas = ctas_per_doc if is_varlen else max(1, int(batch_size)) * ctas_per_doc
+    if min_ctas * 4 >= sm_count * 3:
+        return _GDN_SINGLE_PASS_MAX_CHUNKS
+    return _GDN_DEFAULT_MAX_CHUNKS_PER_PART
+
+
 _varlen_plan_memo = TensorMemo(
     lambda cu: build_partition_plan(
         batch_size=1,
@@ -194,8 +241,30 @@ _varlen_plan_memo = TensorMemo(
         device=cu.device,
     )
 )
-_dense_plan_cache: dict[tuple[int, int, str, int | None], PartitionPlan] = {}
-_cpu_cu_plan_cache: dict[tuple[int, int, str, int | None], tuple[weakref.ref, PartitionPlan]] = {}
+_varlen_plan_memos: dict[int, TensorMemo] = {_GDN_DEFAULT_MAX_CHUNKS_PER_PART: _varlen_plan_memo}
+_dense_plan_cache: dict[tuple[int, int, str, int | None, int], PartitionPlan] = {}
+_cpu_cu_plan_cache: dict[tuple[int, int, str, int | None, int], tuple[weakref.ref, PartitionPlan]] = {}
+
+
+def _get_varlen_plan_memo(max_chunks_per_part: int) -> TensorMemo:
+    memo = _varlen_plan_memos.get(max_chunks_per_part)
+    if memo is None:
+        if len(_varlen_plan_memos) > 16:
+            _varlen_plan_memos.clear()
+            _varlen_plan_memos[_GDN_DEFAULT_MAX_CHUNKS_PER_PART] = _varlen_plan_memo
+        memo = TensorMemo(
+            lambda cu, mc=max_chunks_per_part: build_partition_plan(
+                batch_size=1,
+                seq_len=0,
+                cu_seqlens=cu,
+                cu_seqlens_cpu=None,
+                chunk_indices=None,
+                device=cu.device,
+                max_chunks_per_part=mc,
+            )
+        )
+        _varlen_plan_memos[max_chunks_per_part] = memo
+    return memo
 
 
 def get_partition_plan(
@@ -206,10 +275,21 @@ def get_partition_plan(
     cu_seqlens_cpu: torch.Tensor | None,
     chunk_indices: torch.Tensor | None,
     device: torch.device,
+    num_v_heads: int | None = None,
+    head_v_dim: int | None = None,
+    max_chunks_per_part: int | None = None,
 ) -> PartitionPlan:
     """Memoized partition plan: zero D2H syncs on dense batches and at most one build per step on packed ``cu_seqlens``."""
+    eff_max_chunks = choose_gdn_max_chunks_per_part(
+        batch_size=batch_size,
+        is_varlen=cu_seqlens is not None,
+        num_v_heads=num_v_heads,
+        head_v_dim=head_v_dim,
+        device=device,
+        max_chunks_per_part=max_chunks_per_part,
+    )
     if cu_seqlens is None:
-        key = (batch_size, seq_len, device.type, device.index)
+        key = (batch_size, seq_len, device.type, device.index, eff_max_chunks)
         plan = _dense_plan_cache.get(key)
         if plan is None:
             if len(_dense_plan_cache) > 64:
@@ -221,11 +301,12 @@ def get_partition_plan(
                 cu_seqlens_cpu=None,
                 chunk_indices=None,
                 device=device,
+                max_chunks_per_part=eff_max_chunks,
             )
             _dense_plan_cache[key] = plan
         return plan
     if cu_seqlens_cpu is not None:
-        cpu_key = (id(cu_seqlens_cpu), int(cu_seqlens_cpu._version), device.type, device.index)
+        cpu_key = (id(cu_seqlens_cpu), int(cu_seqlens_cpu._version), device.type, device.index, eff_max_chunks)
         cached = _cpu_cu_plan_cache.get(cpu_key)
         if cached is not None and cached[0]() is cu_seqlens_cpu:
             plan = cached[1]
@@ -240,10 +321,11 @@ def get_partition_plan(
             cu_seqlens_cpu=cu_seqlens_cpu,
             chunk_indices=chunk_indices,
             device=device,
+            max_chunks_per_part=eff_max_chunks,
         )
         _cpu_cu_plan_cache[cpu_key] = (weakref.ref(cu_seqlens_cpu), plan)
         return plan
-    return _varlen_plan_memo(cu_seqlens)
+    return _get_varlen_plan_memo(eff_max_chunks)(cu_seqlens)
 
 
 def supports_persistent_gdn(
@@ -603,6 +685,7 @@ if triton is not None:
         BK: tl.constexpr,
         BV: tl.constexpr,
         BLOCK_R: tl.constexpr,
+        IS_CONTIGUOUS_D: tl.constexpr = False,
     ):
         """Fused 3D strided QKV split (zero-copy for B>=1) + Q/K FP32 L2-norm (eps=1e-6) + contiguous V copy."""
         pid_r = tl.program_id(0).to(tl.int64)
@@ -619,11 +702,20 @@ if triton is not None:
             m_k = o_k < K
             m_rk = m_r[:, None] & m_k[None, :]
             col_off = pid_h * K + o_k
-            x = tl.load(
-                mixed_ptr + row_off[:, None] + col_off[None, :] * stride_m_d,
-                mask=m_rk,
-                other=0.0,
-            ).to(tl.float32)
+            if IS_CONTIGUOUS_D:
+                x = tl.load(
+                    mixed_ptr + row_off[:, None] + col_off[None, :],
+                    mask=m_rk,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+            else:
+                x = tl.load(
+                    mixed_ptr + row_off[:, None] + col_off[None, :] * stride_m_d,
+                    mask=m_rk,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
             rstd = tl.rsqrt(tl.sum(x * x, axis=1) + 1e-6)
             y = x * rstd[:, None]
             tl.store(
@@ -638,11 +730,20 @@ if triton is not None:
             m_k = o_k < K
             m_rk = m_r[:, None] & m_k[None, :]
             col_off = key_dim + ih * K + o_k
-            x = tl.load(
-                mixed_ptr + row_off[:, None] + col_off[None, :] * stride_m_d,
-                mask=m_rk,
-                other=0.0,
-            ).to(tl.float32)
+            if IS_CONTIGUOUS_D:
+                x = tl.load(
+                    mixed_ptr + row_off[:, None] + col_off[None, :],
+                    mask=m_rk,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+            else:
+                x = tl.load(
+                    mixed_ptr + row_off[:, None] + col_off[None, :] * stride_m_d,
+                    mask=m_rk,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
             rstd = tl.rsqrt(tl.sum(x * x, axis=1) + 1e-6)
             y = x * rstd[:, None]
             tl.store(
@@ -657,11 +758,20 @@ if triton is not None:
             m_v = o_v < V
             m_rv = m_r[:, None] & m_v[None, :]
             col_off = 2 * key_dim + ihv * V + o_v
-            val = tl.load(
-                mixed_ptr + row_off[:, None] + col_off[None, :] * stride_m_d,
-                mask=m_rv,
-                other=0.0,
-            )
+            if IS_CONTIGUOUS_D:
+                val = tl.load(
+                    mixed_ptr + row_off[:, None] + col_off[None, :],
+                    mask=m_rv,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+            else:
+                val = tl.load(
+                    mixed_ptr + row_off[:, None] + col_off[None, :] * stride_m_d,
+                    mask=m_rv,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
             tl.store(
                 v_ptr + (o_r[:, None] * HV + ihv) * V + o_v[None, :],
                 val.to(v_ptr.dtype.element_ty),
@@ -746,7 +856,7 @@ if triton is not None:
         n_rb = BT // BM
         pid0 = tl.program_id(0).to(tl.int64)
         i_t = pid0 // n_rb
-        r_blk = pid0 % n_rb
+        r_blk = (pid0 % n_rb).to(tl.int32)
         i_bh = tl.program_id(1).to(tl.int64)
         i_b = i_bh // HV
         i_h = i_bh % HV
@@ -766,88 +876,97 @@ if triton is not None:
             bos = i_b * T
             doc_len = T
 
-        o_col = tl.arange(0, BT).to(tl.int64)
-        o_t_full = i_c * BT + o_col
-        m_full = o_t_full < doc_len
-        o_r = i_c * BT + r_blk * BM + tl.arange(0, BM).to(tl.int64)
-        m_r = o_r < doc_len
+        bos_c = bos + i_c * BT
+        bos_c_hk = bos_c * H + i_hk
+        bos_c_hv = bos_c * HV + i_h
+        rem_c = tl.minimum(doc_len - i_c * BT, BT).to(tl.int32)
+        o_col = tl.arange(0, BT)
+        m_full = o_col < rem_c
+        o_r = r_blk * BM + tl.arange(0, BM)
+        m_r = o_r < rem_c
 
-        b_beta = tl.load(beta_ptr + (bos + o_t_full) * HV + i_h, mask=m_full, other=0.0).to(tl.float32)
-        b_g = tl.load(g_ptr + (bos + o_t_full) * HV + i_h, mask=m_full, other=0.0).to(tl.float32)
+        b_beta = tl.load(beta_ptr + bos_c_hv + o_col * HV, mask=m_full, other=0.0).to(tl.float32)
+        b_g = tl.load(g_ptr + bos_c_hv + o_col * HV, mask=m_full, other=0.0).to(tl.float32)
         b_bg = b_beta * tl.exp2(b_g)
 
         # Fold beta*exp2(g) and beta onto the small [BM, BT] A-tile (A @ diag(s) @ X == (A * s[None, :]) @ X)
         # so K and V stay in compact input dtype without large FP32 intermediates (SM90 0-spill).
-        a_base = a_mat_ptr + (bos * HV + i_h) * BT
+        a_c = a_mat_ptr + bos_c_hv * BT
         b_A_f = tl.load(
-            a_base + o_r[:, None] * (HV * BT) + o_col[None, :],
+            a_c + o_r[:, None] * (HV * BT) + o_col[None, :],
             mask=m_r[:, None] & m_full[None, :],
             other=0.0,
+            eviction_policy="evict_first",
         ).to(tl.float32)
         b_A_bg = (b_A_f * b_bg[None, :]).to(k_ptr.dtype.element_ty)
         b_A_beta = (b_A_f * b_beta[None, :]).to(v_ptr.dtype.element_ty)
 
         o_k0 = tl.arange(0, 64)
         m_k0 = o_k0 < K
-        k_base = k_ptr + (bos * H + i_hk) * K
-        w_base = w_ptr + (bos * HV + i_h) * K
+        k_c = k_ptr + bos_c_hk * K
+        w_c = w_ptr + bos_c_hv * K
 
         b_k0 = tl.load(
-            k_base + o_t_full[:, None] * (H * K) + o_k0[None, :],
+            k_c + o_col[:, None] * (H * K) + o_k0[None, :],
             mask=m_full[:, None] & m_k0[None, :],
             other=0.0,
         )
-        b_w0 = tl.dot(b_A_bg, b_k0, allow_tf32=False).to(w_ptr.dtype.element_ty)
+        b_w0_f = tl.dot(b_A_bg, b_k0, allow_tf32=False)
         tl.store(
-            w_base + o_r[:, None] * (HV * K) + o_k0[None, :],
-            b_w0,
+            w_c + o_r[:, None] * (HV * K) + o_k0[None, :],
+            b_w0_f.to(w_ptr.dtype.element_ty),
             mask=m_r[:, None] & m_k0[None, :],
         )
+        neg_w0 = (-b_w0_f).to(w_ptr.dtype.element_ty)
 
         if K > 64:
             o_k1 = 64 + o_k0
             m_k1 = o_k1 < K
             b_k1 = tl.load(
-                k_base + o_t_full[:, None] * (H * K) + o_k1[None, :],
+                k_c + o_col[:, None] * (H * K) + o_k1[None, :],
                 mask=m_full[:, None] & m_k1[None, :],
                 other=0.0,
             )
-            b_w1 = tl.dot(b_A_bg, b_k1, allow_tf32=False).to(w_ptr.dtype.element_ty)
+            b_w1_f = tl.dot(b_A_bg, b_k1, allow_tf32=False)
             tl.store(
-                w_base + o_r[:, None] * (HV * K) + o_k1[None, :],
-                b_w1,
+                w_c + o_r[:, None] * (HV * K) + o_k1[None, :],
+                b_w1_f.to(w_ptr.dtype.element_ty),
                 mask=m_r[:, None] & m_k1[None, :],
             )
+            neg_w1 = (-b_w1_f).to(w_ptr.dtype.element_ty)
 
-        v_base = v_ptr + (bos * HV + i_h) * V
-        vn_base = v_new_ptr + (bos * HV + i_h) * V
+        v_c = v_ptr + bos_c_hv * V
+        vn_c = v_new_ptr + bos_c_hv * V
         h_base = h_ptr + (i_tg * HV + i_h) * K * V
 
         for iv in range(tl.cdiv(V, BV)):
             o_v = iv * BV + tl.arange(0, BV)
             m_v = o_v < V
             b_v = tl.load(
-                v_base + o_t_full[:, None] * (HV * V) + o_v[None, :],
+                v_c + o_col[:, None] * (HV * V) + o_v[None, :],
                 mask=m_full[:, None] & m_v[None, :],
                 other=0.0,
             )
-            b_u = tl.dot(b_A_beta, b_v, allow_tf32=False)
+            b_vn = tl.dot(b_A_beta, b_v, allow_tf32=False)
             b_h0 = tl.load(
                 h_base + o_k0[:, None] * V + o_v[None, :],
                 mask=m_k0[:, None] & m_v[None, :],
                 other=0.0,
+                eviction_policy="evict_first",
             ).to(w_ptr.dtype.element_ty)
-            b_wh = tl.dot(b_w0, b_h0, allow_tf32=False)
+            b_vn = tl.dot(neg_w0, b_h0, b_vn, allow_tf32=False)
             if K > 64:
+                o_k1 = 64 + o_k0
+                m_k1 = o_k1 < K
                 b_h1 = tl.load(
                     h_base + o_k1[:, None] * V + o_v[None, :],
                     mask=m_k1[:, None] & m_v[None, :],
                     other=0.0,
+                    eviction_policy="evict_first",
                 ).to(w_ptr.dtype.element_ty)
-                b_wh = tl.dot(b_w1, b_h1, b_wh, allow_tf32=False)
-            b_vn = b_u - b_wh
+                b_vn = tl.dot(neg_w1, b_h1, b_vn, allow_tf32=False)
             tl.store(
-                vn_base + o_r[:, None] * (HV * V) + o_v[None, :],
+                vn_c + o_r[:, None] * (HV * V) + o_v[None, :],
                 b_vn.to(v_new_ptr.dtype.element_ty),
                 mask=m_r[:, None] & m_v[None, :],
             )
@@ -1446,9 +1565,7 @@ if triton is not None:
         m_v = o_v < V
         o_k0 = tl.arange(0, 64)
         m_k0 = o_k0 < K
-        o_k1 = 64 + o_k0
-        m_k1 = o_k1 < K
-        o_half = tl.arange(0, 32)
+        o_lo = tl.arange(0, 32)
 
         b_dht0 = tl.zeros([BV, 64], dtype=tl.float32)
         if K > 64:
@@ -1460,17 +1577,11 @@ if triton is not None:
                 tl.load(init_base + o_k0[:, None] * V + o_v[None, :], mask=m_k0[:, None] & m_v[None, :], other=0.0)
             ).to(tl.float32)
             if K > 64:
+                o_k1 = 64 + o_k0
+                m_k1 = o_k1 < K
                 b_dht1 = tl.trans(
                     tl.load(init_base + o_k1[:, None] * V + o_v[None, :], mask=m_k1[:, None] & m_v[None, :], other=0.0)
                 ).to(tl.float32)
-
-        q_base = q_ptr + (bos * H + i_hk) * K
-        k_base = k_ptr + (bos * H + i_hk) * K
-        w_base = w_ptr + (bos * HV + i_h) * K
-        do_base = do_ptr + (bos * HV + i_h) * V
-        dvl_base = dv_local_ptr + (bos * HV + i_h) * V
-        dvo_base = dv_out_ptr + (bos * HV + i_h) * V
-        g_base = g_ptr + bos * HV + i_h
 
         n_chunks = c_end - c_start
         for step in range(n_chunks):
@@ -1479,126 +1590,151 @@ if triton is not None:
                 dh_c = dh_ptr + ((boh_doc + c_idx) * HV + i_h) * K * V
                 tl.store(
                     dh_c + o_k0[:, None] * V + o_v[None, :],
-                    tl.trans(b_dht0).to(dh_ptr.dtype.element_ty),
+                    tl.trans(b_dht0.to(dh_ptr.dtype.element_ty)),
                     mask=m_k0[:, None] & m_v[None, :],
                 )
                 if K > 64:
+                    o_k1 = 64 + o_k0
+                    m_k1 = o_k1 < K
                     tl.store(
                         dh_c + o_k1[:, None] * V + o_v[None, :],
-                        tl.trans(b_dht1).to(dh_ptr.dtype.element_ty),
+                        tl.trans(b_dht1.to(dh_ptr.dtype.element_ty)),
                         mask=m_k1[:, None] & m_v[None, :],
                     )
 
-            last_idx = tl.minimum((c_idx + 1) * BT, doc_len) - 1
-            b_g_last = tl.load(g_base + last_idx * HV).to(tl.float32)
+            # Chunk-local int32 addressing eliminates 7 hoisted 64-bit base pointers and int64 2D address vectors,
+            # shaving >40 registers so ptxas -v compiles with 0 B local spills on SM90.
+            bos_c = bos + c_idx * BT
+            bos_c_hk = bos_c * H + i_hk
+            bos_c_hv = bos_c * HV + i_h
+            rem_c = tl.minimum(doc_len - c_idx * BT, BT).to(tl.int32)
+            g_c = g_ptr + bos_c_hv
+            b_g_last = tl.load(g_c + (rem_c - 1) * HV).to(tl.float32)
 
-            # Stage 1a: serialize lo-half dv completely before hi-half so FP32 tiles never coexist across halves.
-            t_lo = c_idx * BT + o_half.to(tl.int64)
-            m_lo = t_lo < doc_len
+            # Stage 1a: lo-half dv.
+            m_lo = o_lo < rem_c
+            k_c = k_ptr + bos_c_hk * K
             k_lo0 = tl.load(
-                k_base + t_lo[:, None] * (H * K) + o_k0[None, :], mask=m_lo[:, None] & m_k0[None, :], other=0.0
+                k_c + o_lo[:, None] * (H * K) + o_k0[None, :], mask=m_lo[:, None] & m_k0[None, :], other=0.0
             )
-            dv_lo = tl.dot(k_lo0, tl.trans(b_dht0).to(k_ptr.dtype.element_ty))
+            dv_lo = tl.dot(k_lo0, tl.trans(b_dht0.to(k_ptr.dtype.element_ty)))
             if K > 64:
+                o_k1 = 64 + o_k0
+                m_k1 = o_k1 < K
                 k_lo1 = tl.load(
-                    k_base + t_lo[:, None] * (H * K) + o_k1[None, :], mask=m_lo[:, None] & m_k1[None, :], other=0.0
+                    k_c + o_lo[:, None] * (H * K) + o_k1[None, :], mask=m_lo[:, None] & m_k1[None, :], other=0.0
                 )
-                dv_lo = tl.dot(k_lo1, tl.trans(b_dht1).to(k_ptr.dtype.element_ty), dv_lo)
+                dv_lo = tl.dot(k_lo1, tl.trans(b_dht1.to(k_ptr.dtype.element_ty)), dv_lo)
+            dvl_c = dv_local_ptr + bos_c_hv * V
             dvl_lo = tl.load(
-                dvl_base + t_lo[:, None] * (HV * V) + o_v[None, :], mask=m_lo[:, None] & m_v[None, :], other=0.0
+                dvl_c + o_lo[:, None] * (HV * V) + o_v[None, :], mask=m_lo[:, None] & m_v[None, :], other=0.0
             ).to(tl.float32)
-            b_g_lo = tl.load(g_base + t_lo * HV, mask=m_lo, other=0.0).to(tl.float32)
+            b_g_lo = tl.load(g_c + o_lo * HV, mask=m_lo, other=0.0).to(tl.float32)
             dv_lo = dv_lo * tl.where(m_lo, tl.exp2(b_g_last - b_g_lo), 0.0)[:, None] + dvl_lo
             if do_write:
+                dvo_c = dv_out_ptr + bos_c_hv * V
                 tl.store(
-                    dvo_base + t_lo[:, None] * (HV * V) + o_v[None, :],
+                    dvo_c + o_lo[:, None] * (HV * V) + o_v[None, :],
                     dv_lo.to(dv_out_ptr.dtype.element_ty),
                     mask=m_lo[:, None] & m_v[None, :],
                 )
             neg_dv_lo_t = tl.trans((-dv_lo).to(w_ptr.dtype.element_ty))
 
-            # Stage 1b: hi-half dv (reusing t_hi/m_hi immediately in Stage 2a below).
-            t_hi = c_idx * BT + 32 + o_half.to(tl.int64)
-            m_hi = t_hi < doc_len
+            # Stage 1b: hi-half dv.
+            o_hi = 32 + o_lo
+            m_hi = o_hi < rem_c
             k_hi0 = tl.load(
-                k_base + t_hi[:, None] * (H * K) + o_k0[None, :], mask=m_hi[:, None] & m_k0[None, :], other=0.0
+                k_c + o_hi[:, None] * (H * K) + o_k0[None, :], mask=m_hi[:, None] & m_k0[None, :], other=0.0
             )
-            dv_hi = tl.dot(k_hi0, tl.trans(b_dht0).to(k_ptr.dtype.element_ty))
+            dv_hi = tl.dot(k_hi0, tl.trans(b_dht0.to(k_ptr.dtype.element_ty)))
             if K > 64:
+                o_k1 = 64 + o_k0
+                m_k1 = o_k1 < K
                 k_hi1 = tl.load(
-                    k_base + t_hi[:, None] * (H * K) + o_k1[None, :], mask=m_hi[:, None] & m_k1[None, :], other=0.0
+                    k_c + o_hi[:, None] * (H * K) + o_k1[None, :], mask=m_hi[:, None] & m_k1[None, :], other=0.0
                 )
-                dv_hi = tl.dot(k_hi1, tl.trans(b_dht1).to(k_ptr.dtype.element_ty), dv_hi)
+                dv_hi = tl.dot(k_hi1, tl.trans(b_dht1.to(k_ptr.dtype.element_ty)), dv_hi)
             dvl_hi = tl.load(
-                dvl_base + t_hi[:, None] * (HV * V) + o_v[None, :], mask=m_hi[:, None] & m_v[None, :], other=0.0
+                dvl_c + o_hi[:, None] * (HV * V) + o_v[None, :], mask=m_hi[:, None] & m_v[None, :], other=0.0
             ).to(tl.float32)
-            b_g_hi = tl.load(g_base + t_hi * HV, mask=m_hi, other=0.0).to(tl.float32)
+            b_g_hi = tl.load(g_c + o_hi * HV, mask=m_hi, other=0.0).to(tl.float32)
             dv_hi = dv_hi * tl.where(m_hi, tl.exp2(b_g_last - b_g_hi), 0.0)[:, None] + dvl_hi
             if do_write:
+                dvo_c = dv_out_ptr + bos_c_hv * V
                 tl.store(
-                    dvo_base + t_hi[:, None] * (HV * V) + o_v[None, :],
+                    dvo_c + o_hi[:, None] * (HV * V) + o_v[None, :],
                     dv_hi.to(dv_out_ptr.dtype.element_ty),
                     mask=m_hi[:, None] & m_v[None, :],
                 )
             neg_dv_hi_t = tl.trans((-dv_hi).to(w_ptr.dtype.element_ty))
 
-            # Stage 2a: decay state, consume neg_dv_hi_t immediately, then scale [32, BV] do_hi (4x smaller than q_hi!)
-            # so q_hi0/q_hi1 never upcast to FP32 (eliminates the 232 B SM90 register spill!).
+            # Stage 2a: decay state and consume BOTH neg_dv_hi_t and neg_dv_lo_t BEFORE loading do/q so neither
+            # neg_dv tile overlaps with do_hi/q_hi or do_lo/q_lo live ranges.
             decay = tl.exp2(b_g_last)
             b_dht0 *= decay
+            if K > 64:
+                b_dht1 *= decay
+            w_c = w_ptr + bos_c_hv * K
             w_hi0 = tl.load(
-                w_base + t_hi[:, None] * (HV * K) + o_k0[None, :], mask=m_hi[:, None] & m_k0[None, :], other=0.0
+                w_c + o_hi[:, None] * (HV * K) + o_k0[None, :], mask=m_hi[:, None] & m_k0[None, :], other=0.0
             )
             b_dht0 = tl.dot(neg_dv_hi_t, w_hi0, b_dht0)
             if K > 64:
-                b_dht1 *= decay
+                o_k1 = 64 + o_k0
+                m_k1 = o_k1 < K
                 w_hi1 = tl.load(
-                    w_base + t_hi[:, None] * (HV * K) + o_k1[None, :], mask=m_hi[:, None] & m_k1[None, :], other=0.0
+                    w_c + o_hi[:, None] * (HV * K) + o_k1[None, :], mask=m_hi[:, None] & m_k1[None, :], other=0.0
                 )
                 b_dht1 = tl.dot(neg_dv_hi_t, w_hi1, b_dht1)
 
-            b_g_hi_s = tl.load(g_base + t_hi * HV, mask=m_hi, other=0.0).to(tl.float32)
-            g_hi_s = tl.where(m_hi, tl.exp2(b_g_hi_s), 0.0) * scale
-            do_hi = tl.load(
-                do_base + t_hi[:, None] * (HV * V) + o_v[None, :], mask=m_hi[:, None] & m_v[None, :], other=0.0
-            ).to(tl.float32)
-            do_hi_s_t = tl.trans((do_hi * g_hi_s[:, None]).to(q_ptr.dtype.element_ty))
-            q_hi0 = tl.load(
-                q_base + t_hi[:, None] * (H * K) + o_k0[None, :], mask=m_hi[:, None] & m_k0[None, :], other=0.0
-            )
-            b_dht0 = tl.dot(do_hi_s_t, q_hi0, b_dht0)
-            if K > 64:
-                q_hi1 = tl.load(
-                    q_base + t_hi[:, None] * (H * K) + o_k1[None, :], mask=m_hi[:, None] & m_k1[None, :], other=0.0
-                )
-                b_dht1 = tl.dot(do_hi_s_t, q_hi1, b_dht1)
-
-            # Stage 2b: consume neg_dv_lo_t and scaled [32, BV] do_lo with native-dtype q_lo0/q_lo1.
-            t_lo = c_idx * BT + o_half.to(tl.int64)
-            m_lo = t_lo < doc_len
             w_lo0 = tl.load(
-                w_base + t_lo[:, None] * (HV * K) + o_k0[None, :], mask=m_lo[:, None] & m_k0[None, :], other=0.0
+                w_c + o_lo[:, None] * (HV * K) + o_k0[None, :], mask=m_lo[:, None] & m_k0[None, :], other=0.0
             )
             b_dht0 = tl.dot(neg_dv_lo_t, w_lo0, b_dht0)
             if K > 64:
+                o_k1 = 64 + o_k0
+                m_k1 = o_k1 < K
                 w_lo1 = tl.load(
-                    w_base + t_lo[:, None] * (HV * K) + o_k1[None, :], mask=m_lo[:, None] & m_k1[None, :], other=0.0
+                    w_c + o_lo[:, None] * (HV * K) + o_k1[None, :], mask=m_lo[:, None] & m_k1[None, :], other=0.0
                 )
                 b_dht1 = tl.dot(neg_dv_lo_t, w_lo1, b_dht1)
 
-            b_g_lo = tl.load(g_base + t_lo * HV, mask=m_lo, other=0.0).to(tl.float32)
-            g_lo_s = tl.where(m_lo, tl.exp2(b_g_lo), 0.0) * scale
+            # Stage 2b: scaled [32, BV] do_hi @ native-dtype q_hi, then do_lo @ q_lo.
+            do_c = do_ptr + bos_c_hv * V
+            q_c = q_ptr + bos_c_hk * K
+            b_g_hi_s = tl.load(g_c + o_hi * HV, mask=m_hi, other=0.0).to(tl.float32)
+            g_hi_s = tl.where(m_hi, tl.exp2(b_g_hi_s), 0.0) * scale
+            do_hi = tl.load(
+                do_c + o_hi[:, None] * (HV * V) + o_v[None, :], mask=m_hi[:, None] & m_v[None, :], other=0.0
+            ).to(tl.float32)
+            do_hi_s_t = tl.trans((do_hi * g_hi_s[:, None]).to(q_ptr.dtype.element_ty))
+            q_hi0 = tl.load(
+                q_c + o_hi[:, None] * (H * K) + o_k0[None, :], mask=m_hi[:, None] & m_k0[None, :], other=0.0
+            )
+            b_dht0 = tl.dot(do_hi_s_t, q_hi0, b_dht0)
+            if K > 64:
+                o_k1 = 64 + o_k0
+                m_k1 = o_k1 < K
+                q_hi1 = tl.load(
+                    q_c + o_hi[:, None] * (H * K) + o_k1[None, :], mask=m_hi[:, None] & m_k1[None, :], other=0.0
+                )
+                b_dht1 = tl.dot(do_hi_s_t, q_hi1, b_dht1)
+
+            b_g_lo_s = tl.load(g_c + o_lo * HV, mask=m_lo, other=0.0).to(tl.float32)
+            g_lo_s = tl.where(m_lo, tl.exp2(b_g_lo_s), 0.0) * scale
             do_lo = tl.load(
-                do_base + t_lo[:, None] * (HV * V) + o_v[None, :], mask=m_lo[:, None] & m_v[None, :], other=0.0
+                do_c + o_lo[:, None] * (HV * V) + o_v[None, :], mask=m_lo[:, None] & m_v[None, :], other=0.0
             ).to(tl.float32)
             do_lo_s_t = tl.trans((do_lo * g_lo_s[:, None]).to(q_ptr.dtype.element_ty))
             q_lo0 = tl.load(
-                q_base + t_lo[:, None] * (H * K) + o_k0[None, :], mask=m_lo[:, None] & m_k0[None, :], other=0.0
+                q_c + o_lo[:, None] * (H * K) + o_k0[None, :], mask=m_lo[:, None] & m_k0[None, :], other=0.0
             )
             b_dht0 = tl.dot(do_lo_s_t, q_lo0, b_dht0)
             if K > 64:
+                o_k1 = 64 + o_k0
+                m_k1 = o_k1 < K
                 q_lo1 = tl.load(
-                    q_base + t_lo[:, None] * (H * K) + o_k1[None, :], mask=m_lo[:, None] & m_k1[None, :], other=0.0
+                    q_c + o_lo[:, None] * (H * K) + o_k1[None, :], mask=m_lo[:, None] & m_k1[None, :], other=0.0
                 )
                 b_dht1 = tl.dot(do_lo_s_t, q_lo1, b_dht1)
 
@@ -1606,13 +1742,15 @@ if triton is not None:
             fd_base = final_d_ptr + (p_global * HV + i_h) * K * V
             tl.store(
                 fd_base + o_k0[:, None] * V + o_v[None, :],
-                tl.trans(b_dht0).to(final_d_ptr.dtype.element_ty),
+                tl.trans(b_dht0.to(final_d_ptr.dtype.element_ty)),
                 mask=m_k0[:, None] & m_v[None, :],
             )
             if K > 64:
+                o_k1 = 64 + o_k0
+                m_k1 = o_k1 < K
                 tl.store(
                     fd_base + o_k1[:, None] * V + o_v[None, :],
-                    tl.trans(b_dht1).to(final_d_ptr.dtype.element_ty),
+                    tl.trans(b_dht1.to(final_d_ptr.dtype.element_ty)),
                     mask=m_k1[:, None] & m_v[None, :],
                 )
 
@@ -1640,8 +1778,9 @@ if triton is not None:
         BK: tl.constexpr,
         BV: tl.constexpr,
         BLOCK_R: tl.constexpr,
+        IS_CONTIGUOUS_D: tl.constexpr = False,
     ):
-        """Fused ``dk2.sum(group) + dk`` + ``l2norm_bwd(q)`` + ``l2norm_bwd(k)`` + 3D channel-first QKV merge."""
+        """Fused ``dk2.sum(group) + dk`` + ``l2norm_bwd(q)`` + ``l2norm_bwd(k)`` + 3D QKV merge matching input layout."""
         pid_r = tl.program_id(0).to(tl.int64)
         pid_h = tl.program_id(1).to(tl.int64)
         o_r = pid_r * BLOCK_R + tl.arange(0, BLOCK_R).to(tl.int64)
@@ -1655,54 +1794,99 @@ if triton is not None:
             o_k = tl.arange(0, BK)
             m_k = o_k < K
             m_rk = m_r[:, None] & m_k[None, :]
-            y = tl.load(q_norm_ptr + (o_r[:, None] * H + pid_h) * K + o_k[None, :], mask=m_rk, other=0.0).to(
-                tl.float32
-            )
+            y = tl.load(
+                q_norm_ptr + (o_r[:, None] * H + pid_h) * K + o_k[None, :],
+                mask=m_rk,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
             rstd = tl.load(q_rstd_ptr + o_r * H + pid_h, mask=m_r, other=0.0).to(tl.float32)
-            dy = tl.load(dq_ptr + (o_r[:, None] * H + pid_h) * K + o_k[None, :], mask=m_rk, other=0.0).to(tl.float32)
+            dy = tl.load(
+                dq_ptr + (o_r[:, None] * H + pid_h) * K + o_k[None, :],
+                mask=m_rk,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
             dot = tl.sum(dy * y, axis=1)
             dx = (dy - dot[:, None] * y) * rstd[:, None]
             col_off = pid_h * K + o_k
-            tl.store(
-                d_mixed_ptr + row_off[:, None] + col_off[None, :] * stride_m_d,
-                dx.to(d_mixed_ptr.dtype.element_ty),
-                mask=m_rk,
-            )
+            if IS_CONTIGUOUS_D:
+                tl.store(
+                    d_mixed_ptr + row_off[:, None] + col_off[None, :],
+                    dx.to(d_mixed_ptr.dtype.element_ty),
+                    mask=m_rk,
+                )
+            else:
+                tl.store(
+                    d_mixed_ptr + row_off[:, None] + col_off[None, :] * stride_m_d,
+                    dx.to(d_mixed_ptr.dtype.element_ty),
+                    mask=m_rk,
+                )
         elif pid_h < 2 * H:
             ih = pid_h - H
             o_k = tl.arange(0, BK)
             m_k = o_k < K
             m_rk = m_r[:, None] & m_k[None, :]
-            y = tl.load(k_norm_ptr + (o_r[:, None] * H + ih) * K + o_k[None, :], mask=m_rk, other=0.0).to(tl.float32)
+            y = tl.load(
+                k_norm_ptr + (o_r[:, None] * H + ih) * K + o_k[None, :],
+                mask=m_rk,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
             rstd = tl.load(k_rstd_ptr + o_r * H + ih, mask=m_r, other=0.0).to(tl.float32)
-            dy = tl.load(dk_ptr + (o_r[:, None] * H + ih) * K + o_k[None, :], mask=m_rk, other=0.0).to(tl.float32)
+            dy = tl.load(
+                dk_ptr + (o_r[:, None] * H + ih) * K + o_k[None, :],
+                mask=m_rk,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
             for g_i in range(GROUP):
                 ihv = ih * GROUP + g_i
                 dy += tl.load(
                     dk2_hv_ptr + (o_r[:, None] * HV + ihv) * K + o_k[None, :],
                     mask=m_rk,
                     other=0.0,
+                    eviction_policy="evict_first",
                 ).to(tl.float32)
             dot = tl.sum(dy * y, axis=1)
             dx = (dy - dot[:, None] * y) * rstd[:, None]
             col_off = key_dim + ih * K + o_k
-            tl.store(
-                d_mixed_ptr + row_off[:, None] + col_off[None, :] * stride_m_d,
-                dx.to(d_mixed_ptr.dtype.element_ty),
-                mask=m_rk,
-            )
+            if IS_CONTIGUOUS_D:
+                tl.store(
+                    d_mixed_ptr + row_off[:, None] + col_off[None, :],
+                    dx.to(d_mixed_ptr.dtype.element_ty),
+                    mask=m_rk,
+                )
+            else:
+                tl.store(
+                    d_mixed_ptr + row_off[:, None] + col_off[None, :] * stride_m_d,
+                    dx.to(d_mixed_ptr.dtype.element_ty),
+                    mask=m_rk,
+                )
         else:
             ihv = pid_h - 2 * H
             o_v = tl.arange(0, BV)
             m_v = o_v < V
             m_rv = m_r[:, None] & m_v[None, :]
-            val = tl.load(dv_ptr + (o_r[:, None] * HV + ihv) * V + o_v[None, :], mask=m_rv, other=0.0)
-            col_off = 2 * key_dim + ihv * V + o_v
-            tl.store(
-                d_mixed_ptr + row_off[:, None] + col_off[None, :] * stride_m_d,
-                val.to(d_mixed_ptr.dtype.element_ty),
+            val = tl.load(
+                dv_ptr + (o_r[:, None] * HV + ihv) * V + o_v[None, :],
                 mask=m_rv,
+                other=0.0,
+                eviction_policy="evict_first",
             )
+            col_off = 2 * key_dim + ihv * V + o_v
+            if IS_CONTIGUOUS_D:
+                tl.store(
+                    d_mixed_ptr + row_off[:, None] + col_off[None, :],
+                    val.to(d_mixed_ptr.dtype.element_ty),
+                    mask=m_rv,
+                )
+            else:
+                tl.store(
+                    d_mixed_ptr + row_off[:, None] + col_off[None, :] * stride_m_d,
+                    val.to(d_mixed_ptr.dtype.element_ty),
+                    mask=m_rv,
+                )
 
     @triton.jit(do_not_specialize=["T"])
     def _gdn_bwd_gate_cumsum_beta_kernel(
@@ -2148,6 +2332,7 @@ class _PersistentGatedDeltaRuleFunction(torch.autograd.Function):
         save_h: bool,
         offload_pool=None,
         offload_layer_idx: int = -1,
+        max_chunks_per_part: int | None = None,
     ) -> torch.Tensor:
         bsz, seq_len, _ = mixed_qkv.shape
         num_k = key_dim // head_k_dim
@@ -2155,6 +2340,8 @@ class _PersistentGatedDeltaRuleFunction(torch.autograd.Function):
         n_rows = bsz * seq_len
         device = mixed_qkv.device
         dtype = mixed_qkv.dtype
+        mixed_contig_d = mixed_qkv.stride(2) == 1
+        mixed_channel_first = bool(seq_len > 1 and mixed_qkv.stride(1) == 1 and mixed_qkv.stride(2) > 1)
 
         with torch.amp.autocast(device_type="cuda", enabled=False):
             # 1. Fused QKV split + Q/K L2-norm + contiguous V copy directly from 3D strided conv1d transpose (zero-copy).
@@ -2166,7 +2353,8 @@ class _PersistentGatedDeltaRuleFunction(torch.autograd.Function):
 
             bk = triton.next_power_of_2(head_k_dim)
             bv = triton.next_power_of_2(head_v_dim)
-            _gdn_split_l2norm_qkv_kernel[(triton.cdiv(n_rows, 8), 2 * num_k + num_v)](
+            fwd_block_r = 16 if mixed_contig_d else 32
+            _gdn_split_l2norm_qkv_kernel[(triton.cdiv(n_rows, fwd_block_r), 2 * num_k + num_v)](
                 mixed_qkv,
                 q,
                 k,
@@ -2184,7 +2372,8 @@ class _PersistentGatedDeltaRuleFunction(torch.autograd.Function):
                 V=head_v_dim,
                 BK=bk,
                 BV=bv,
-                BLOCK_R=8,
+                BLOCK_R=fwd_block_r,
+                IS_CONTIGUOUS_D=mixed_contig_d,
                 num_warps=4,
             )
 
@@ -2196,17 +2385,21 @@ class _PersistentGatedDeltaRuleFunction(torch.autograd.Function):
                 cu_seqlens_cpu=cu_seqlens_cpu,
                 chunk_indices=chunk_indices,
                 device=device,
+                num_v_heads=num_v,
+                head_v_dim=head_v_dim,
+                max_chunks_per_part=max_chunks_per_part,
             )
             ci = plan.chunk_indices
             is_varlen = cu_seqlens is not None
             nt_grid = plan.total_chunks if is_varlen else triton.cdiv(seq_len, _GDN_BT)
 
-            a_c = a.contiguous()
-            b_c = b.contiguous()
-            a_log_c = a_log.contiguous()
-            dt_bias_c = dt_bias.contiguous()
-            g = torch.zeros((bsz, seq_len, num_v), device=device, dtype=torch.float32)
-            beta = torch.zeros((bsz, seq_len, num_v), device=device, dtype=torch.float32)
+            a_c = a if a.is_contiguous() else a.contiguous()
+            b_c = b if b.is_contiguous() else b.contiguous()
+            a_log_c = a_log if a_log.is_contiguous() else a_log.contiguous()
+            dt_bias_c = dt_bias if dt_bias.is_contiguous() else dt_bias.contiguous()
+            alloc_fn = torch.zeros if is_varlen else torch.empty
+            g = alloc_fn((bsz, seq_len, num_v), device=device, dtype=torch.float32)
+            beta = alloc_fn((bsz, seq_len, num_v), device=device, dtype=torch.float32)
 
             cu_arg = cu_seqlens if is_varlen else a_c
             ci_arg = ci if is_varlen else a_c
@@ -2255,6 +2448,7 @@ class _PersistentGatedDeltaRuleFunction(torch.autograd.Function):
         ctx.save_h = bool(save_h)
         ctx.mixed_shape = mixed_qkv.shape
         ctx.mixed_dtype = dtype
+        ctx.mixed_channel_first = mixed_channel_first
         ctx.a_dtype = a.dtype
         ctx.b_dtype = b.dtype
         ctx.a_log_dtype = a_log.dtype
@@ -2285,7 +2479,7 @@ class _PersistentGatedDeltaRuleFunction(torch.autograd.Function):
             part_m,
             skip_m,
         )
-        return o.to(dtype)
+        return o if o.dtype == dtype else o.to(dtype)
 
     @staticmethod
     def backward(ctx, do: torch.Tensor):
@@ -2318,7 +2512,7 @@ class _PersistentGatedDeltaRuleFunction(torch.autograd.Function):
         nt_grid = plan.total_chunks if is_varlen else triton.cdiv(seq_len, _GDN_BT)
 
         with torch.amp.autocast(device_type="cuda", enabled=False):
-            do_c = do.contiguous()
+            do_c = do if do.is_contiguous() else do.contiguous()
 
             release_offload_slot = None
             if saved_h is None and ctx.offload_handle is not None and ctx.offload_pool is not None:
@@ -2481,11 +2675,17 @@ class _PersistentGatedDeltaRuleFunction(torch.autograd.Function):
                 BV=bv_wy,
             )
 
-            # 5. Fused tail kernel A: dk + sum(dk2_hv) + l2norm_bwd(q, k) + QKV merge into channel-first-contiguous
-            # d_mixed (so d_mixed.transpose(1, 2) feeds causal_conv1d backward with zero extra transpose copy).
+            # 5. Fused tail kernel A: dk + sum(dk2_hv) + l2norm_bwd(q, k) + QKV merge matching mixed_qkv's exact
+            # memory layout (contiguous [B, T, D] for channel-last causal_conv1d -> coalesced stores AND zero
+            # transpose copy inside causal_conv1d backward; transposed [B, D, T] only if mixed_qkv was channel-first).
             total_d = ctx.mixed_shape[-1]
-            d_mixed = torch.empty((bsz, total_d, seq_len), device=device, dtype=ctx.mixed_dtype).transpose(1, 2)
-            _gdn_bwd_l2norm_merge_qkv_kernel[(triton.cdiv(n_rows, 8), 2 * num_k + num_v)](
+            if ctx.mixed_channel_first:
+                d_mixed = torch.empty((bsz, total_d, seq_len), device=device, dtype=ctx.mixed_dtype).transpose(1, 2)
+            else:
+                d_mixed = torch.empty((bsz, seq_len, total_d), device=device, dtype=ctx.mixed_dtype)
+            d_mixed_contig_d = d_mixed.stride(2) == 1
+            bwd_block_r = 16 if d_mixed_contig_d else 32
+            _gdn_bwd_l2norm_merge_qkv_kernel[(triton.cdiv(n_rows, bwd_block_r), 2 * num_k + num_v)](
                 q,
                 q_rstd,
                 dq,
@@ -2507,13 +2707,15 @@ class _PersistentGatedDeltaRuleFunction(torch.autograd.Function):
                 V=head_v_dim,
                 BK=triton.next_power_of_2(head_k_dim),
                 BV=triton.next_power_of_2(head_v_dim),
-                BLOCK_R=8,
+                BLOCK_R=bwd_block_r,
+                IS_CONTIGUOUS_D=d_mixed_contig_d,
                 num_warps=4,
             )
 
             # 6. Fused tail kernel B: rev_cumsum(dg1 + dg2) + gdn_gate_bwd + beta_sigmoid_bwd.
-            da = torch.zeros_like(a_c, dtype=ctx.a_dtype)
-            db = torch.zeros_like(b_c, dtype=ctx.b_dtype)
+            alloc_bwd = torch.zeros_like if is_varlen else torch.empty_like
+            da = alloc_bwd(a_c, dtype=ctx.a_dtype)
+            db = alloc_bwd(b_c, dtype=ctx.b_dtype)
             n_part_rows = plan.total_chunks if is_varlen else bsz * nt_grid
             d_alog_part = torch.empty((n_part_rows, num_v), device=device, dtype=torch.float32)
             d_dt_part = torch.empty((n_part_rows, num_v), device=device, dtype=torch.float32)
@@ -2539,8 +2741,10 @@ class _PersistentGatedDeltaRuleFunction(torch.autograd.Function):
                 IS_VARLEN=is_varlen,
                 num_warps=2,
             )
-            d_alog = d_alog_part.sum(dim=0).to(ctx.a_log_dtype)
-            d_dt = d_dt_part.sum(dim=0).to(ctx.dt_bias_dtype)
+            d_alog_s = d_alog_part.sum(dim=0)
+            d_dt_s = d_dt_part.sum(dim=0)
+            d_alog = d_alog_s if d_alog_s.dtype == ctx.a_log_dtype else d_alog_s.to(ctx.a_log_dtype)
+            d_dt = d_dt_s if d_dt_s.dtype == ctx.dt_bias_dtype else d_dt_s.to(ctx.dt_bias_dtype)
 
         return (
             d_mixed,
@@ -2548,6 +2752,7 @@ class _PersistentGatedDeltaRuleFunction(torch.autograd.Function):
             db,
             d_alog,
             d_dt,
+            None,
             None,
             None,
             None,
@@ -2580,6 +2785,7 @@ def persistent_gated_delta_rule(
     save_h: bool = True,
     offload_pool: object | None = None,
     offload_layer_idx: int = -1,
+    max_chunks_per_part: int | None = None,
 ) -> torch.Tensor:
     """Run the fused persistent GatedDeltaNet op (or exact eager reference off CUDA)."""
     eff_scale = head_k_dim**-0.5 if scale is None else float(scale)
@@ -2611,6 +2817,7 @@ def persistent_gated_delta_rule(
             bool(save_h),
             offload_pool,
             int(offload_layer_idx),
+            max_chunks_per_part,
         )
     return persistent_gdn_eager_reference(
         mixed_qkv,
@@ -2642,17 +2849,27 @@ def _warm_one_persistent_gdn_layout(
     if triton is None or not _HAS_FLA_KERNELS or device.type != "cuda" or dtype not in _SUPPORTED_DTYPES:
         return
     num_v = value_dim // head_v_dim
-    # Probe 1: short single-partition varlen + dense (save_h=True & False).
-    # Probe 2: 2048-token multi-partition (P=2, interior=0) and 2560-token (P=3, interior=1) to compile M_p + scan.
-    for seq_len, cu_vals, save_h in (
-        (128, None, True),
-        (128, [0, 64, 128], True),
-        (128, [0, 64, 128], False),
-        (2048, [0, 2048], True),
-        (2560, [0, 2560], False),
+    # Probe 1: short single-partition dense + varlen (save_h=True & False, plus channel-first layout).
+    # Probe 2: explicit multi-partition (max_chunks_per_part=16) so M_p + affine scan stay compiled if ever needed.
+    for seq_len, cu_vals, save_h, mc_override, channel_first in (
+        (128, None, True, None, False),
+        (128, None, True, None, True),
+        (128, [0, 64, 128], True, None, False),
+        (128, [0, 64, 128], False, None, False),
+        (2048, [0, 2048], True, _GDN_DEFAULT_MAX_CHUNKS_PER_PART, False),
+        (2560, [0, 2560], False, _GDN_DEFAULT_MAX_CHUNKS_PER_PART, False),
     ):
         with torch.enable_grad():
-            mixed = torch.zeros((1, seq_len, 2 * key_dim + value_dim), device=device, dtype=dtype, requires_grad=True)
+            total_d = 2 * key_dim + value_dim
+            if channel_first:
+                mixed = (
+                    torch.zeros((1, total_d, seq_len), device=device, dtype=dtype)
+                    .transpose(1, 2)
+                    .detach()
+                    .requires_grad_(True)
+                )
+            else:
+                mixed = torch.zeros((1, seq_len, total_d), device=device, dtype=dtype, requires_grad=True)
             a = torch.zeros((1, seq_len, num_v), device=device, dtype=dtype, requires_grad=True)
             b = torch.zeros((1, seq_len, num_v), device=device, dtype=dtype, requires_grad=True)
             a_log = torch.zeros((num_v,), device=device, dtype=gate_dtype, requires_grad=True)
@@ -2672,6 +2889,7 @@ def _warm_one_persistent_gdn_layout(
                 cu_seqlens=cu,
                 chunk_indices=ci,
                 save_h=save_h,
+                max_chunks_per_part=mc_override,
             )
             out.sum().backward()
 

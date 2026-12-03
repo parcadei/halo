@@ -469,6 +469,59 @@ def test_sm90_sonic_moe_triton_kernels_ptx_zero_spills() -> None:
             {"dw_ptr": "*bf16", "cu_seqlens_ptr": "*i32", "slice_elems": "i32"},
             {"BLOCK_E": 1024},
         ),
+        (
+            "shared_sigmoid_gate_fwd",
+            sonic._shared_sigmoid_gate_fwd_kernel,
+            {
+                "se_ptr": "*bf16",
+                "sg_logits_ptr": "*bf16",
+                "s_out_ptr": "*fp32",
+                "sy_out_ptr": "*bf16",
+                "n_rows": "i32",
+                "hidden_dim": "i32",
+                "stride_se": "i32",
+                "stride_sy": "i32",
+            },
+            {"BLOCK_H": 1024},
+        ),
+        (
+            "shared_sigmoid_gate_bwd",
+            sonic._shared_sigmoid_gate_bwd_kernel,
+            {
+                "do_ptr": "*bf16",
+                "se_ptr": "*bf16",
+                "s_ptr": "*fp32",
+                "d_se_out_ptr": "*bf16",
+                "dz_s_out_ptr": "*bf16",
+                "n_rows": "i32",
+                "hidden_dim": "i32",
+                "stride_do": "i32",
+                "stride_se": "i32",
+                "stride_dse": "i32",
+            },
+            {"BLOCK_H": 1024},
+        ),
+        (
+            "shared_swiglu_bwd_h",
+            sonic._shared_swiglu_bwd_h_kernel,
+            {
+                "u1_ptr": "*bf16",
+                "u2_ptr": "*bf16",
+                "dh_ptr": "*bf16",
+                "h_out_ptr": "*bf16",
+                "du1_out_ptr": "*bf16",
+                "du2_out_ptr": "*bf16",
+                "n_rows": "i32",
+                "mid_dim": "i32",
+                "stride_u1": "i32",
+                "stride_u2": "i32",
+                "stride_dh": "i32",
+                "stride_h": "i32",
+                "stride_du1": "i32",
+                "stride_du2": "i32",
+            },
+            {"WRITE_H": True, "BLOCK_W": 512, "ROWS": 4},
+        ),
     ]
 
     ptxas = None
@@ -793,3 +846,149 @@ def test_qwen3_5_split_sandwich_moe_autograd_parity_and_async_deepep(
     assert (w1_e.grad == 0).all() and (w2_e.grad == 0).all()
     assert (tw_e.grad == 0).all()
     assert torch.isfinite(x_e.grad).all() and torch.isfinite(sg_e.grad).all()
+
+
+@pytest.mark.parametrize("allow_fp32_out", [True, False])
+def test_quack_varlen_k_fp32_out_probe_and_fallback(allow_fp32_out):
+    """Direct QuACK capability probe detects FP32 varlen_k output (both standard and m-major dW2) when supported
+    and falls back cleanly to BF16+cast when unsupported."""
+    sonic._reset_quack_caches()
+    seen_out_dtypes: list[tuple[str, torch.dtype]] = []
+
+    def _run_plan(plan, a, b_nk, out, c, *, cu_seqlens_m=None, cu_seqlens_k=None, A_idx=None, batch_idx_permute=None):
+        del c, batch_idx_permute
+        if cu_seqlens_m is not None:
+            b = b_nk.mT
+            ref = sonic._ref_varlen_m_fp32(a, b, cu_seqlens_m, a_idx=A_idx)
+            out.copy_(ref.to(out.dtype))
+            seen_out_dtypes.append(("varlen_m", out.dtype))
+            return out
+        assert cu_seqlens_k is not None
+        if out.dtype == torch.float32 and not allow_fp32_out:
+            raise RuntimeError("fp32 epilogue unsupported")
+        ref = sonic._ref_varlen_k_fp32(a.t(), b_nk.mT, cu_seqlens_k, a_idx=A_idx)
+        out.copy_(ref.to(out.dtype))
+        seen_out_dtypes.append(("varlen_k", out.dtype))
+        return out
+
+    def _raw_gemm(
+        a, b_nk, out, c, *args, cu_seqlens_m=None, cu_seqlens_k=None, A_idx=None, batch_idx_permute=None, **kw
+    ):
+        del args, kw
+        plan = ("mock_plan", a.dtype, out.dtype)
+        _run_plan(
+            plan,
+            a,
+            b_nk,
+            out,
+            c,
+            cu_seqlens_m=cu_seqlens_m,
+            cu_seqlens_k=cu_seqlens_k,
+            A_idx=A_idx,
+            batch_idx_permute=batch_idx_permute,
+        )
+        return plan
+
+    caps = sonic.probe_quack_capabilities(
+        torch.device("cpu"),
+        torch.bfloat16,
+        direct_override=(_raw_gemm, _run_plan),
+        require_hopper=False,
+    )
+    assert caps.available
+    assert caps.supports_varlen_k_a_idx and caps.supports_dw2_mmajor
+    assert caps.supports_varlen_k_fp32_out is allow_fp32_out
+    assert caps.supports_dw2_mmajor_fp32_out is allow_fp32_out
+
+    # Verify _compute_sonic_dw1 and _compute_sonic_dw2 emit exact FP32 gradients in both modes.
+    torch.manual_seed(123)
+    num_e, n_recv, h_dim, m_dim = 4, 24, 32, 16
+    cu = torch.tensor([0, 8, 8, 20, 28], dtype=torch.int32)
+    offs = cu[1:]
+    rx = torch.randn((n_recv, h_dim), dtype=torch.bfloat16)
+    do = torch.randn((n_recv, h_dim), dtype=torch.bfloat16)
+    dh = torch.randn((28, 2 * m_dim), dtype=torch.bfloat16)
+    a_prime = torch.randn((28, m_dim), dtype=torch.bfloat16)
+    s_tok = torch.randint(0, n_recv, (28,), dtype=torch.long)
+    a_idx = s_tok.to(torch.int32)
+
+    seen_out_dtypes.clear()
+    dw2, _ = sonic._compute_sonic_dw2(
+        do,
+        a_prime,
+        cu,
+        offs,
+        s_tok,
+        a_idx,
+        num_experts=num_e,
+        hidden_dim=h_dim,
+        mid_dim=m_dim,
+        compute_dtype=torch.bfloat16,
+        w2_dtype=torch.float32,
+        caps=caps,
+        has_quack=True,
+    )
+    dw1, _ = sonic._compute_sonic_dw1(
+        rx,
+        dh,
+        cu,
+        offs,
+        s_tok,
+        a_idx,
+        num_experts=num_e,
+        hidden_dim=h_dim,
+        mid_dim=m_dim,
+        compute_dtype=torch.bfloat16,
+        w1_dtype=torch.float32,
+        caps=caps,
+        has_quack=True,
+    )
+    expected_kernel_dt = torch.float32 if allow_fp32_out else torch.bfloat16
+    assert seen_out_dtypes == [("varlen_k", expected_kernel_dt), ("varlen_k", expected_kernel_dt)]
+    assert dw1.dtype == torch.float32 and dw2.dtype == torch.float32
+    ref_dw2 = sonic._ref_varlen_k_fp32(do, a_prime, cu, a_idx=a_idx).transpose(-2, -1)
+    ref_dw1 = sonic._ref_varlen_k_fp32(rx, dh, cu, a_idx=a_idx)
+    torch.testing.assert_close(dw2, ref_dw2, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(dw1, ref_dw1, atol=5e-2, rtol=5e-2)
+    assert (dw1[1] == 0).all() and (dw2[1] == 0).all()
+
+
+def test_shared_expert_fused_helpers_exact_parity_and_empty_rows():
+    """Verify exact numerical parity of ``_shared_sigmoid_gate_fwd``, ``_shared_sigmoid_gate_bwd``, and
+    ``_shared_swiglu_bwd_h`` (with and without ``h`` recompute, plus 0-row edge case)."""
+    torch.manual_seed(77)
+    n_rows, h_dim, m_dim = 19, 64, 48
+    se = torch.randn((n_rows, h_dim), dtype=torch.bfloat16)
+    sg_logits = torch.randn((n_rows, 1), dtype=torch.bfloat16)
+    do_half = torch.randn((n_rows, h_dim), dtype=torch.bfloat16)
+    u1 = torch.randn((n_rows, m_dim), dtype=torch.bfloat16)
+    u2 = torch.randn((n_rows, m_dim), dtype=torch.bfloat16)
+    dh = torch.randn((n_rows, m_dim), dtype=torch.bfloat16)
+
+    s, sy = sonic._shared_sigmoid_gate_fwd(se, sg_logits, torch.bfloat16)
+    s_ref = torch.sigmoid(sg_logits.float())
+    sy_ref = (se.float() * s_ref).to(torch.bfloat16)
+    assert torch.equal(s, s_ref) and torch.equal(sy, sy_ref)
+
+    d_se, dz_s = sonic._shared_sigmoid_gate_bwd(do_half, se, s, torch.bfloat16)
+    d_se_ref = (do_half.float() * s_ref).to(torch.bfloat16)
+    dz_s_ref = ((do_half.float() * se.float()).sum(dim=-1, keepdim=True) * s_ref * (1.0 - s_ref)).to(torch.bfloat16)
+    assert torch.equal(d_se, d_se_ref) and torch.equal(dz_s, dz_s_ref)
+
+    h, du1, du2 = sonic._shared_swiglu_bwd_h(u1, u2, dh, need_h=True, compute_dtype=torch.bfloat16)
+    h_none, du1_n, du2_n = sonic._shared_swiglu_bwd_h(u1, u2, dh, need_h=False, compute_dtype=torch.bfloat16)
+    assert h_none is None and h is not None
+    sig1 = torch.sigmoid(u1.float())
+    silu1 = u1.float() * sig1
+    assert torch.equal(h, (silu1 * u2.float()).to(torch.bfloat16))
+    assert torch.equal(du2, (dh.float() * silu1).to(torch.bfloat16))
+    assert torch.equal(du1, (dh.float() * u2.float() * sig1 * (1.0 + u1.float() * (1.0 - sig1))).to(torch.bfloat16))
+    assert torch.equal(du1_n, du1) and torch.equal(du2_n, du2)
+
+    # Empty n_rows=0 edge case.
+    s0, sy0 = sonic._shared_sigmoid_gate_fwd(se[:0], sg_logits[:0], torch.bfloat16)
+    dse0, dz0 = sonic._shared_sigmoid_gate_bwd(do_half[:0], se[:0], s0, torch.bfloat16)
+    h0, du10, du20 = sonic._shared_swiglu_bwd_h(u1[:0], u2[:0], dh[:0], need_h=True, compute_dtype=torch.bfloat16)
+    assert s0.shape == (0, 1) and sy0.shape == (0, h_dim)
+    assert dse0.shape == (0, h_dim) and dz0.shape == (0, 1)
+    assert h0 is not None and h0.shape == (0, m_dim) and du10.shape == (0, m_dim) and du20.shape == (0, m_dim)

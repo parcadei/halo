@@ -330,7 +330,16 @@ def test_sm90_persistent_gdn_kernels_ptx_zero_wgmma_and_zero_local_spills():
                 "chunk_indices_ptr": "*i64",
                 "T": "i32",
             },
-            {"H": 16, "HV": 32, "K": 128, "V": 128, "BT": 64, "BM": 16, "BV": 16, "IS_VARLEN": True},
+            {
+                "H": 16,
+                "HV": 32,
+                "K": 128,
+                "V": 128,
+                "BT": 64,
+                "BM": gdn_persistent._GDN_BM,
+                "BV": gdn_persistent._GDN_RECOMP_BV,
+                "IS_VARLEN": True,
+            },
         ),
         (
             "fwd_h_partition",
@@ -600,3 +609,109 @@ def test_bwd_dhu_serialized_halves_and_scaled_do_matches_eager_reference_at_k128
 
     torch.testing.assert_close(dh_got, dh_ref, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(dv_got, dv_ref, rtol=2e-2, atol=2e-2)
+
+
+def test_choose_gdn_max_chunks_per_part_saturation_and_env_override(monkeypatch):
+    # Mock a 132-SM Hopper GPU (H200).
+    monkeypatch.setattr(gdn_persistent, "_cuda_sm_count", lambda _idx: 132)
+    fake_cuda = torch.device("cuda", 0)
+    monkeypatch.delenv("HALO_GDN_MAX_CHUNKS_PER_PART", raising=False)
+
+    # Qwen3.5-35B (HV=32, V=128 -> BV=32 -> 128 fwd CTAs >= 75% of 132 SMs): 1-pass single partition!
+    mc_sat = gdn_persistent.choose_gdn_max_chunks_per_part(
+        batch_size=1,
+        is_varlen=False,
+        num_v_heads=32,
+        head_v_dim=128,
+        device=fake_cuda,
+    )
+    assert mc_sat == gdn_persistent._GDN_SINGLE_PASS_MAX_CHUNKS
+    plan_4k_1p = build_partition_plan(
+        batch_size=1,
+        seq_len=4096,
+        cu_seqlens=None,
+        cu_seqlens_cpu=None,
+        chunk_indices=None,
+        device=torch.device("cpu"),
+        max_chunks_per_part=mc_sat,
+    )
+    assert not plan_4k_1p.has_multi_part
+    assert plan_4k_1p.part_meta.shape == (1, 7)
+    assert plan_4k_1p.fwd_pass1_ids.tolist() == [0]
+    assert plan_4k_1p.fwd_pass3_ids.numel() == 0
+    assert plan_4k_1p.bwd_pass1_ids.tolist() == [0]
+    assert plan_4k_1p.bwd_pass3_ids.numel() == 0
+
+    # Small head count (HV=8, V=128 -> 32 fwd CTAs < 75% of 132 SMs): multi-part affine CP stays active!
+    mc_small = gdn_persistent.choose_gdn_max_chunks_per_part(
+        batch_size=1,
+        is_varlen=False,
+        num_v_heads=8,
+        head_v_dim=128,
+        device=fake_cuda,
+    )
+    assert mc_small == gdn_persistent._GDN_DEFAULT_MAX_CHUNKS_PER_PART
+
+    # Explicit override and env override both take precedence cleanly.
+    assert (
+        gdn_persistent.choose_gdn_max_chunks_per_part(
+            batch_size=1, is_varlen=False, num_v_heads=32, head_v_dim=128, device=fake_cuda, max_chunks_per_part=16
+        )
+        == 16
+    )
+    monkeypatch.setenv("HALO_GDN_MAX_CHUNKS_PER_PART", "24")
+    assert (
+        gdn_persistent.choose_gdn_max_chunks_per_part(
+            batch_size=1, is_varlen=False, num_v_heads=32, head_v_dim=128, device=fake_cuda
+        )
+        == 24
+    )
+
+
+def test_persistent_gdn_channel_first_and_contiguous_mixed_qkv_parity():
+    """Contiguous [B, T, D] and channel-first-transposed [B, D, T].transpose(1, 2) inputs must produce identical
+    outputs and gradients."""
+    torch.manual_seed(91)
+    bsz, seq_len, num_k, num_v, hk, hv = 2, 96, 2, 4, 16, 16
+    key_dim, val_dim = num_k * hk, num_v * hv
+    total_d = 2 * key_dim + val_dim
+
+    mixed_base = torch.randn(bsz, seq_len, total_d) * 0.3
+    a0 = torch.randn(bsz, seq_len, num_v) * 0.3
+    b0 = torch.randn(bsz, seq_len, num_v) * 0.3
+    alog0 = torch.randn(num_v) * 0.2 - 1.0
+    dt0 = torch.randn(num_v) * 0.2
+    dout = torch.randn(bsz, seq_len, num_v, hv) * 0.3
+
+    m_contig = mixed_base.clone().requires_grad_(True)
+    out_c = persistent_gated_delta_rule(
+        m_contig,
+        a0.clone().requires_grad_(True),
+        b0.clone().requires_grad_(True),
+        alog0.clone().requires_grad_(True),
+        dt0.clone().requires_grad_(True),
+        key_dim=key_dim,
+        value_dim=val_dim,
+        head_k_dim=hk,
+        head_v_dim=hv,
+    )
+    (out_c * dout).sum().backward()
+
+    m_cf_storage = mixed_base.transpose(1, 2).contiguous()
+    m_cf = m_cf_storage.transpose(1, 2).detach().requires_grad_(True)
+    assert m_cf.stride(1) == 1 and m_cf.stride(2) == seq_len
+    out_cf = persistent_gated_delta_rule(
+        m_cf,
+        a0.clone().requires_grad_(True),
+        b0.clone().requires_grad_(True),
+        alog0.clone().requires_grad_(True),
+        dt0.clone().requires_grad_(True),
+        key_dim=key_dim,
+        value_dim=val_dim,
+        head_k_dim=hk,
+        head_v_dim=hv,
+    )
+    (out_cf * dout).sum().backward()
+
+    torch.testing.assert_close(out_cf, out_c, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(m_cf.grad, m_contig.grad, rtol=1e-5, atol=1e-5)

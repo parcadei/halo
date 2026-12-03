@@ -5,6 +5,7 @@ invisible to ATen and the low-precision weight cache keys on the counter."""
 import functools
 import logging
 import math
+import struct
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from typing import Any, NamedTuple
@@ -13,6 +14,7 @@ import torch
 import triton
 import triton.language as tl
 from torch import Tensor
+from torch.distributed.tensor import DTensor
 
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
@@ -74,11 +76,24 @@ _ADAM_MAX_REGISTERS = 32
 _DIVISIBILITY = tl.constexpr(16)
 _DIVISIBILITY_VAL = 16
 _DIVISIBILITY_FLAGS = ("NUMEL_DIVISIBLE", "P_ALIGNED", "GRAD_ALIGNED", "EA_ALIGNED", "EASQ_ALIGNED")
+_PER_PROGRAM = SR_BLOCK_SIZE * _BLOCKS_PER_PROGRAM
 _PLAIN_TENSOR_TYPES = (torch.Tensor, torch.nn.Parameter)
+_FP32_FUSED_GRAD_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
+_PACK_F32 = struct.Struct("=f").pack
 # Reusable per-device ring of pinned+device staging buffers eliminating per-step cudaHostAlloc/cudaFreeHost stalls.
 _STAGING_POOL_SLOTS = 32
 _STAGING_ALIGN_BYTES = 16
 _inv_divisor_scalars: dict[tuple[torch.device, float], Tensor] = {}
+
+
+def _fast_to_local(tensor: Tensor) -> Tensor:
+    """Fast local-shard unwrap avoiding ``isinstance(..., DTensor)`` ABC overhead on plain tensors and exact DTensors."""
+    tp = type(tensor)
+    if tp in _PLAIN_TENSOR_TYPES:
+        return tensor
+    if tp is DTensor:
+        return tensor._local_tensor
+    return to_local(tensor)
 
 
 def _inv_divisor_scalar(device: torch.device, divisor: float) -> Tensor:
@@ -160,7 +175,11 @@ def _cached_sr_param_index(name: str) -> int:
 
 
 def _stage_launch_tables(
-    device: torch.device, index: Tensor, hparams: Tensor
+    device: torch.device,
+    index: Tensor,
+    hparams: Tensor,
+    *,
+    packed: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, _LaunchStagingSlot | None]:
     """Transfer launch tables via reusable pinned+device buffers on CUDA (zero per-step ``cudaHostAlloc`` stalls),
     falling back to ``pin_memory().to(...)`` off CUDA for host tests."""
@@ -177,8 +196,11 @@ def _stage_launch_tables(
     k = index.shape[1]
     slot = pool.acquire(k)
     idx_bytes, hp_off, hp_end = _staging_byte_layout(k)
-    slot.pinned_raw[:idx_bytes].view(torch.int64).view(_INDEX_ROWS, k).copy_(index)
-    slot.pinned_raw[hp_off:hp_end].view(torch.float32).view(_HPARAM_ROWS, k).copy_(hparams)
+    if packed is not None and packed.dtype == torch.uint8 and packed.numel() == hp_end:
+        slot.pinned_raw[:hp_end].copy_(packed)
+    else:
+        slot.pinned_raw[:idx_bytes].view(torch.int64).view(_INDEX_ROWS, k).copy_(index)
+        slot.pinned_raw[hp_off:hp_end].view(torch.float32).view(_HPARAM_ROWS, k).copy_(hparams)
     slot.dev_raw[:hp_end].copy_(slot.pinned_raw[:hp_end], non_blocking=True)
     dev_index = slot.dev_raw[:idx_bytes].view(torch.int64).view(_INDEX_ROWS, k)
     dev_hparams = slot.dev_raw[hp_off:hp_end].view(torch.float32).view(_HPARAM_ROWS, k)
@@ -605,14 +627,21 @@ def _tensors_per_launch(device: torch.device) -> int:
 
 
 class _StaticChunkLayout:
-    """Cached static host index/hparam layout for one multi-tensor chunk across steady-state steps.
+    """Cached static host packed index/hparam layout for one multi-tensor chunk across steady-state steps.
 
     Weights (``p``) and optimizer moments (``exp_avg``, ``exp_avg_sq``) retain fixed addresses and sizes across steps,
-    so steady-state steps refresh only per-step ``grad`` element offsets, Philox seeds, and scalar hparams in place
-    before the single packed pinned H2D upload.
+    so steady-state steps pack only per-step ``grad`` element offsets, Philox seeds, and scalar hparams directly into
+    a single zero-copy ``bytearray``-backed packed buffer via ``struct.pack_into`` (zero per-step ``torch.tensor``
+    allocations and one single host->pinned copy before async H2D DMA).
     """
 
     __slots__ = (
+        "_buf",
+        "_grad_byte_off",
+        "_hp_byte_off",
+        "_hp_row_bytes",
+        "_pack_row_i64",
+        "_seed_byte_off",
         "ea_ptrs",
         "easq_ptrs",
         "grad_elem_size",
@@ -622,6 +651,7 @@ class _StaticChunkLayout:
         "num_programs",
         "numels",
         "p_ptrs",
+        "packed",
         "param_ids",
     )
 
@@ -632,19 +662,36 @@ class _StaticChunkLayout:
         hparams: Tensor,
         num_programs: int,
     ) -> None:
+        n_tensors = len(updates)
+        idx_bytes, hp_off, hp_end = _staging_byte_layout(n_tensors)
+        buf = bytearray(hp_end)
+        packed = torch.frombuffer(buf, dtype=torch.uint8)
+        idx_view = packed[:idx_bytes].view(torch.int64).view(_INDEX_ROWS, n_tensors)
+        hp_view = packed[hp_off:hp_end].view(torch.float32).view(_HPARAM_ROWS, n_tensors)
+        idx_view.copy_(index)
+        hp_view.copy_(hparams)
+
+        self._buf = buf
+        self._pack_row_i64 = struct.Struct(f"={n_tensors}q").pack_into
+        self._seed_byte_off = _ROW_SEED.value * n_tensors * 8
+        self._grad_byte_off = _ROW_GRAD.value * n_tensors * 8
+        self._hp_byte_off = hp_off
+        self._hp_row_bytes = n_tensors * 4
+        self.packed = packed
+        self.index = idx_view
+        self.hparams = hp_view
+
         self.param_ids = tuple(id(u.param) for u in updates)
         self.p_ptrs = tuple(u.tensors[0].data_ptr() for u in updates)
         self.ea_ptrs = tuple(u.tensors[2].data_ptr() for u in updates)
         self.easq_ptrs = tuple(u.tensors[3].data_ptr() for u in updates)
         self.numels = tuple(u.tensors[0].numel() for u in updates)
         self.grad_elem_size = updates[0].tensors[1].element_size()
-        self.index = index
-        self.hparams = hparams
         self.num_programs = num_programs
         hp0 = updates[0].hparams
         self.last_hp0 = hp0 if all(u.hparams is hp0 for u in updates) else None
 
-    def try_refresh(self, updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int] | None:
+    def try_refresh(self, updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int, Tensor] | None:
         n_tensors = len(updates)
         if n_tensors != len(self.param_ids):
             return None
@@ -677,20 +724,51 @@ class _StaticChunkLayout:
             grad_offs[i] = dg // sg
             seeds[i] = u.seed
 
-        idx_tbl = self.index
-        idx_tbl[_ROW_SEED.value] = torch.tensor(seeds, dtype=torch.int64)
-        idx_tbl[_ROW_GRAD.value] = torch.tensor(grad_offs, dtype=torch.int64)
+        buf = self._buf
+        pack_row = self._pack_row_i64
+        pack_row(buf, self._seed_byte_off, *seeds)
+        pack_row(buf, self._grad_byte_off, *grad_offs)
         hp0 = updates[0].hparams
         if all(u.hparams is hp0 for u in updates):
             if self.last_hp0 != hp0:
-                self.hparams.copy_(torch.tensor(hp0, dtype=torch.float32).unsqueeze(1).expand(_HPARAM_ROWS, n_tensors))
+                h_off = self._hp_byte_off
+                row_bytes = self._hp_row_bytes
+                pack_f32 = _PACK_F32
+                for r, val in enumerate(hp0):
+                    b = h_off + r * row_bytes
+                    buf[b : b + row_bytes] = pack_f32(val) * n_tensors
                 self.last_hp0 = hp0
         else:
             self.hparams.copy_(
                 torch.tensor(list(zip(*(u.hparams for u in updates), strict=True)), dtype=torch.float32)
             )
             self.last_hp0 = None
-        return idx_tbl, self.hparams, self.num_programs
+        return self.index, self.hparams, self.num_programs, self.packed
+
+
+def _resolve_chunk_tables_packed(
+    updates: Sequence[_FusedUpdate],
+    layout_cache: dict[tuple, _StaticChunkLayout] | None,
+    cache_key: tuple | None,
+    device: torch.device,
+) -> tuple[Tensor, Tensor, int, Tensor | None]:
+    if layout_cache is not None and cache_key is not None:
+        cached = layout_cache.get(cache_key)
+        if cached is not None:
+            refreshed = cached.try_refresh(updates)
+            if refreshed is not None:
+                index, hparams, num_programs, packed = refreshed
+                if device.type != "cuda":
+                    return index.clone(), hparams.clone(), num_programs, None
+                return index, hparams, num_programs, packed
+        index, hparams, num_programs = _launch_tables(updates)
+        layout = _StaticChunkLayout(updates, index, hparams, num_programs)
+        layout_cache[cache_key] = layout
+        if device.type != "cuda":
+            return layout.index.clone(), layout.hparams.clone(), num_programs, None
+        return layout.index, layout.hparams, num_programs, layout.packed
+    index, hparams, num_programs = _launch_tables(updates)
+    return index, hparams, num_programs, None
 
 
 def _resolve_chunk_tables(
@@ -699,21 +777,8 @@ def _resolve_chunk_tables(
     cache_key: tuple | None,
     device: torch.device,
 ) -> tuple[Tensor, Tensor, int]:
-    if layout_cache is not None and cache_key is not None:
-        cached = layout_cache.get(cache_key)
-        if cached is not None:
-            refreshed = cached.try_refresh(updates)
-            if refreshed is not None:
-                index, hparams, num_programs = refreshed
-                if device.type != "cuda":
-                    return index.clone(), hparams.clone(), num_programs
-                return index, hparams, num_programs
-        index, hparams, num_programs = _launch_tables(updates)
-        layout_cache[cache_key] = _StaticChunkLayout(updates, index, hparams, num_programs)
-        if device.type != "cuda":
-            return index.clone(), hparams.clone(), num_programs
-        return index, hparams, num_programs
-    return _launch_tables(updates)
+    index, hparams, num_programs, _ = _resolve_chunk_tables_packed(updates, layout_cache, cache_key, device)
+    return index, hparams, num_programs
 
 
 def _fused_adam_bf16_step(
@@ -726,8 +791,8 @@ def _fused_adam_bf16_step(
 ) -> None:
     """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
     device = updates[0].tensors[0].device
-    index, hparams, num_programs = _resolve_chunk_tables(updates, layout_cache, cache_key, device)
-    dev_index, dev_hparams, slot = _stage_launch_tables(device, index, hparams)
+    index, hparams, num_programs, packed = _resolve_chunk_tables_packed(updates, layout_cache, cache_key, device)
+    dev_index, dev_hparams, slot = _stage_launch_tables(device, index, hparams, packed=packed)
     try:
         _launch_fused(updates, dev_index, dev_hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
     finally:
@@ -744,8 +809,8 @@ def _fused_adam_fp32_step(
 ) -> None:
     """Step non-empty fp32 ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one launch."""
     device = updates[0].tensors[0].device
-    index, hparams, num_programs = _resolve_chunk_tables(updates, layout_cache, cache_key, device)
-    dev_index, dev_hparams, slot = _stage_launch_tables(device, index, hparams)
+    index, hparams, num_programs, packed = _resolve_chunk_tables_packed(updates, layout_cache, cache_key, device)
+    dev_index, dev_hparams, slot = _stage_launch_tables(device, index, hparams, packed=packed)
     try:
         _launch_fused_fp32(
             updates, dev_index, dev_hparams, num_programs, grad_scale, skip, _tensors_per_launch(device)
@@ -828,6 +893,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._grad_scale: Tensor | None = None
         self._grad_divisors: dict[int, float] = {}
         self._static_chunk_layouts: dict[tuple, _StaticChunkLayout] = {}
+        # Per-param steady-state metadata cache keyed by id(p); validated every step against tensor identity,
+        # local-shard identity, storage data_ptr, and numel (auto-refreshes on load_state_dict or FSDP reshard).
+        self._param_fast_meta: dict[int, tuple] = {}
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -878,8 +946,11 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         pending_fp32: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         chunk_ordinals: dict[tuple, int] = defaultdict(int)
         layout_cache = self._static_chunk_layouts
+        fast_meta = self._param_fast_meta
         fused_params = []
         plain_types = _PLAIN_TENSOR_TYPES
+        dtensor_type = DTensor
+        fp32_grad_dtypes = _FP32_FUSED_GRAD_DTYPES
         div_val = _DIVISIBILITY_VAL
         launch_caps: dict[torch.device, int] = {}
         param_index_fn = _cached_sr_param_index
@@ -914,129 +985,197 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 if grad is None:
                     continue
 
-                grad_divisor = grad_divisors.get(id(p), 1.0) if has_divisors else 1.0
+                pid = id(p)
+                grad_divisor = grad_divisors.get(pid, 1.0) if has_divisors else 1.0
 
                 if use_triton and p.is_cuda:
-                    if p.dtype == torch.bfloat16:
-                        fused_params.append(p)
-                        local_p = p if type(p) in plain_types else to_local(p)
-                        n = local_p.numel()
-                        if not n:
-                            continue
-                        hp_bf16 = bf16_hp_cache.get(step_num)
-                        if hp_bf16 is None:
-                            hp_bf16 = (
-                                beta1_g,
-                                beta2_g,
-                                lr_g / (1.0 - beta1_g**step_num),
-                                math.sqrt(1.0 - beta2_g**step_num),
-                                eps_g,
-                                wd_factor_g,
-                                one_minus_beta1,
-                                one_minus_beta2,
-                            )
-                            bf16_hp_cache[step_num] = hp_bf16
-                            step_mix_cache[step_num] = splitmix_fn(_SR_KEY ^ step_num)
-                        seed = splitmix_fn(step_mix_cache[step_num] ^ param_index_fn(name)) & seed_mask
-                        local_g = grad if type(grad) in plain_types else to_local(grad)
+                    p_dtype = p.dtype
+                    if p_dtype == torch.bfloat16 or p_dtype == torch.float32:
                         ea = state["exp_avg"]
                         easq = state["exp_avg_sq"]
-                        local_ea = ea if type(ea) in plain_types else to_local(ea)
-                        local_easq = easq if type(easq) in plain_types else to_local(easq)
-                        div = (
-                            n % div_val == 0,
-                            local_p.data_ptr() % div_val == 0,
-                            local_g.data_ptr() % div_val == 0,
-                            local_ea.data_ptr() % div_val == 0,
-                            local_easq.data_ptr() % div_val == 0,
-                        )
-                        dev = local_p.device
-                        key = (
-                            (dev, local_p.dtype),
-                            (local_g.device, local_g.dtype),
-                            (local_ea.device, local_ea.dtype),
-                            (local_easq.device, local_easq.dtype),
-                            div,
-                        )
-                        launch_key = (key, grad_divisor)
-                        launch = pending[launch_key]
-                        launch.append(_FusedUpdate(p, (local_p, local_g, local_ea, local_easq), hp_bf16, seed, div))
-                        cap = launch_caps.get(dev)
-                        if cap is None:
-                            cap = _tensors_per_launch(dev)
-                            launch_caps[dev] = cap
-                        if len(launch) == cap:
-                            ord_key = ("bf16", launch_key)
-                            ord_idx = chunk_ordinals[ord_key]
-                            chunk_ordinals[ord_key] = ord_idx + 1
-                            _fused_adam_bf16_step(
-                                launch,
-                                resolve_scale(dev, grad_divisor),
-                                skip,
-                                layout_cache=layout_cache,
-                                cache_key=(ord_key, ord_idx),
+                        meta = fast_meta.get(pid)
+                        if (
+                            meta is not None
+                            and meta[0] is p
+                            and meta[1] is ea
+                            and meta[2] is easq
+                            and meta[18] == name
+                            and meta[23] == (p_dtype == torch.bfloat16)
+                        ):
+                            lp = p._local_tensor if meta[19] else (p if type(p) in plain_types else to_local(p))
+                            lea = ea._local_tensor if meta[20] else (ea if type(ea) in plain_types else to_local(ea))
+                            leasq = (
+                                easq._local_tensor
+                                if meta[21]
+                                else (easq if type(easq) in plain_types else to_local(easq))
                             )
-                            launch.clear()
-                        continue
-                    if _can_fuse_fp32(p, state):
-                        fused_params.append(p)
-                        local_p = p if type(p) in plain_types else to_local(p)
-                        n = local_p.numel()
-                        if not n:
+                            if (
+                                lp is not meta[3]
+                                or lea is not meta[4]
+                                or leasq is not meta[5]
+                                or lp.data_ptr() != meta[6]
+                                or lea.data_ptr() != meta[7]
+                                or leasq.data_ptr() != meta[8]
+                                or lp.numel() != meta[9]
+                            ):
+                                meta = None
+                        else:
+                            meta = None
+
+                        if meta is None:
+                            lp = _fast_to_local(p)
+                            lea = _fast_to_local(ea)
+                            leasq = _fast_to_local(easq)
+                            n = lp.numel()
+                            p_ptr = lp.data_ptr()
+                            ea_ptr = lea.data_ptr()
+                            easq_ptr = leasq.data_ptr()
+                            dev = lp.device
+                            p_is_bf16 = p_dtype == torch.bfloat16
+                            fp32_static_ok = (
+                                not p_is_bf16
+                                and lea.dtype == torch.float32
+                                and leasq.dtype == torch.float32
+                                and lp.is_contiguous()
+                                and lea.is_contiguous()
+                                and leasq.is_contiguous()
+                                and lea.numel() == n
+                                and leasq.numel() == n
+                                and lea.device == dev
+                                and leasq.device == dev
+                            )
+                            meta = (
+                                p,
+                                ea,
+                                easq,
+                                lp,
+                                lea,
+                                leasq,
+                                p_ptr,
+                                ea_ptr,
+                                easq_ptr,
+                                n,
+                                n % div_val == 0,
+                                p_ptr % div_val == 0,
+                                ea_ptr % div_val == 0,
+                                easq_ptr % div_val == 0,
+                                dev,
+                                (dev, lp.dtype),
+                                (lea.device, lea.dtype),
+                                (leasq.device, leasq.dtype),
+                                name,
+                                type(p) is dtensor_type,
+                                type(ea) is dtensor_type,
+                                type(easq) is dtensor_type,
+                                param_index_fn(name) if p_is_bf16 else 0,
+                                p_is_bf16,
+                                fp32_static_ok,
+                            )
+                            fast_meta[pid] = meta
+
+                        local_p = meta[3]
+                        local_ea = meta[4]
+                        local_easq = meta[5]
+                        n = meta[9]
+                        dev = meta[14]
+                        tp_g = type(grad)
+                        if tp_g in plain_types:
+                            local_g = grad
+                        elif tp_g is dtensor_type:
+                            local_g = grad._local_tensor
+                        else:
+                            local_g = to_local(grad)
+
+                        if meta[23]:
+                            fused_params.append(p)
+                            if not n:
+                                continue
+                            hp_bf16 = bf16_hp_cache.get(step_num)
+                            if hp_bf16 is None:
+                                hp_bf16 = (
+                                    beta1_g,
+                                    beta2_g,
+                                    lr_g / (1.0 - beta1_g**step_num),
+                                    math.sqrt(1.0 - beta2_g**step_num),
+                                    eps_g,
+                                    wd_factor_g,
+                                    one_minus_beta1,
+                                    one_minus_beta2,
+                                )
+                                bf16_hp_cache[step_num] = hp_bf16
+                                step_mix_cache[step_num] = splitmix_fn(_SR_KEY ^ step_num)
+                            seed = splitmix_fn(step_mix_cache[step_num] ^ meta[22]) & seed_mask
+                            div = (meta[10], meta[11], local_g.data_ptr() % div_val == 0, meta[12], meta[13])
+                            key = (meta[15], (local_g.device, local_g.dtype), meta[16], meta[17], div)
+                            launch_key = (key, grad_divisor)
+                            launch = pending[launch_key]
+                            launch.append(
+                                _FusedUpdate(p, (local_p, local_g, local_ea, local_easq), hp_bf16, seed, div)
+                            )
+                            cap = launch_caps.get(dev)
+                            if cap is None:
+                                cap = _tensors_per_launch(dev)
+                                launch_caps[dev] = cap
+                            if len(launch) == cap:
+                                ord_key = ("bf16", launch_key)
+                                ord_idx = chunk_ordinals[ord_key]
+                                chunk_ordinals[ord_key] = ord_idx + 1
+                                _fused_adam_bf16_step(
+                                    launch,
+                                    resolve_scale(dev, grad_divisor),
+                                    skip,
+                                    layout_cache=layout_cache,
+                                    cache_key=(ord_key, ord_idx),
+                                )
+                                launch.clear()
                             continue
-                        hp_fp32 = fp32_hp_cache.get(step_num)
-                        if hp_fp32 is None:
-                            hp_fp32 = (
-                                beta1_g,
-                                beta2_g,
-                                lr_g / (1.0 - beta1_g**step_num),
-                                1.0 / math.sqrt(1.0 - beta2_g**step_num),
-                                eps_g,
-                                wd_factor_g,
-                                one_minus_beta1,
-                                one_minus_beta2,
-                            )
-                            fp32_hp_cache[step_num] = hp_fp32
-                        local_g = grad if type(grad) in plain_types else to_local(grad)
-                        ea = state["exp_avg"]
-                        easq = state["exp_avg_sq"]
-                        local_ea = ea if type(ea) in plain_types else to_local(ea)
-                        local_easq = easq if type(easq) in plain_types else to_local(easq)
-                        div = (
-                            n % div_val == 0,
-                            local_p.data_ptr() % div_val == 0,
-                            local_g.data_ptr() % div_val == 0,
-                            local_ea.data_ptr() % div_val == 0,
-                            local_easq.data_ptr() % div_val == 0,
-                        )
-                        dev = local_p.device
-                        key = (
-                            (dev, local_p.dtype),
-                            (local_g.device, local_g.dtype),
-                            (local_ea.device, local_ea.dtype),
-                            (local_easq.device, local_easq.dtype),
-                            div,
-                        )
-                        launch_key = (key, grad_divisor)
-                        launch = pending_fp32[launch_key]
-                        launch.append(_FusedUpdate(p, (local_p, local_g, local_ea, local_easq), hp_fp32, 0, div))
-                        cap = launch_caps.get(dev)
-                        if cap is None:
-                            cap = _tensors_per_launch(dev)
-                            launch_caps[dev] = cap
-                        if len(launch) == cap:
-                            ord_key = ("fp32", launch_key)
-                            ord_idx = chunk_ordinals[ord_key]
-                            chunk_ordinals[ord_key] = ord_idx + 1
-                            _fused_adam_fp32_step(
-                                launch,
-                                resolve_scale(dev, grad_divisor),
-                                skip,
-                                layout_cache=layout_cache,
-                                cache_key=(ord_key, ord_idx),
-                            )
-                            launch.clear()
-                        continue
+
+                        if (
+                            meta[24]
+                            and local_g.dtype in fp32_grad_dtypes
+                            and not (local_g.ndim == 0 and local_g.dtype != torch.float32)
+                            and local_g.is_contiguous()
+                            and local_g.numel() == n
+                            and local_g.device == dev
+                        ):
+                            fused_params.append(p)
+                            if not n:
+                                continue
+                            hp_fp32 = fp32_hp_cache.get(step_num)
+                            if hp_fp32 is None:
+                                hp_fp32 = (
+                                    beta1_g,
+                                    beta2_g,
+                                    lr_g / (1.0 - beta1_g**step_num),
+                                    1.0 / math.sqrt(1.0 - beta2_g**step_num),
+                                    eps_g,
+                                    wd_factor_g,
+                                    one_minus_beta1,
+                                    one_minus_beta2,
+                                )
+                                fp32_hp_cache[step_num] = hp_fp32
+                            div = (meta[10], meta[11], local_g.data_ptr() % div_val == 0, meta[12], meta[13])
+                            key = (meta[15], (local_g.device, local_g.dtype), meta[16], meta[17], div)
+                            launch_key = (key, grad_divisor)
+                            launch = pending_fp32[launch_key]
+                            launch.append(_FusedUpdate(p, (local_p, local_g, local_ea, local_easq), hp_fp32, 0, div))
+                            cap = launch_caps.get(dev)
+                            if cap is None:
+                                cap = _tensors_per_launch(dev)
+                                launch_caps[dev] = cap
+                            if len(launch) == cap:
+                                ord_key = ("fp32", launch_key)
+                                ord_idx = chunk_ordinals[ord_key]
+                                chunk_ordinals[ord_key] = ord_idx + 1
+                                _fused_adam_fp32_step(
+                                    launch,
+                                    resolve_scale(dev, grad_divisor),
+                                    skip,
+                                    layout_cache=layout_cache,
+                                    cache_key=(ord_key, ord_idx),
+                                )
+                                launch.clear()
+                            continue
 
                 step_size = lr_g / (1.0 - beta1_g**step_num)
                 bc2_sqrt = math.sqrt(1.0 - beta2_g**step_num)

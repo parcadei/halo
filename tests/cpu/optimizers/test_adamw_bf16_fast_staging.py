@@ -258,3 +258,59 @@ def test_static_chunk_layout_refreshes_and_invalidates_matching_fresh_launch_tab
     ref_idx3, ref_hp3, ref_progs3 = adamw_bf16._launch_tables(u3)
     assert cache[("k", 0)] is not cached_obj
     assert progs3 == ref_progs3 and torch.equal(idx3, ref_idx3) and torch.equal(hp_t3, ref_hp3)
+
+
+def test_static_chunk_layout_zero_alloc_packed_bytearray_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Steady-state uniform-hparam ``try_refresh`` must pack seeds, grad offsets, and hparams directly into the
+    16-byte-aligned bytearray buffer with ZERO ``torch.tensor`` allocations."""
+    torch.manual_seed(41)
+    hp1 = (0.9, 0.999, 1e-3 / 0.1, 0.0316, 1e-8, 0.999, 0.1, 0.001)
+    hp2 = (0.9, 0.999, 1e-3 / 0.19, 0.0447, 1e-8, 0.999, 0.1, 0.001)
+    params = [torch.randn(32 + i * 16, dtype=torch.bfloat16) for i in range(5)]
+    eas = [torch.zeros_like(p) for p in params]
+    easqs = [torch.zeros_like(p) for p in params]
+
+    def _make_updates(grads, hp, seed_base):
+        out = []
+        for i, (p, g, ea, easq) in enumerate(zip(params, grads, eas, easqs, strict=True)):
+            tensors = (p, g, ea, easq)
+            out.append(adamw_bf16._FusedUpdate(p, tensors, hp, seed_base + i, adamw_bf16._divisibility(tensors)))
+        return out
+
+    u1 = _make_updates([torch.randn_like(p) for p in params], hp1, 100)
+    idx1, hp_t1, progs1 = adamw_bf16._launch_tables(u1)
+    layout = adamw_bf16._StaticChunkLayout(u1, idx1, hp_t1, progs1)
+
+    idx_bytes, hp_off, hp_end = adamw_bf16._staging_byte_layout(len(params))
+    assert layout.packed.dtype == torch.uint8 and layout.packed.numel() == hp_end
+    assert torch.equal(layout.packed[:idx_bytes].view(torch.int64).view(adamw_bf16._INDEX_ROWS, len(params)), idx1)
+    assert torch.equal(
+        layout.packed[hp_off:hp_end].view(torch.float32).view(adamw_bf16._HPARAM_ROWS, len(params)), hp_t1
+    )
+
+    # Count torch.tensor allocations during steady-state refresh (must be 0!).
+    alloc_calls = 0
+    orig_tensor = torch.tensor
+
+    def _counting_tensor(*args, **kwargs):
+        nonlocal alloc_calls
+        alloc_calls += 1
+        return orig_tensor(*args, **kwargs)
+
+    u2 = _make_updates([torch.randn_like(p) for p in params], hp2, 200)
+    monkeypatch.setattr(torch, "tensor", _counting_tensor)
+    refreshed = layout.try_refresh(u2)
+    monkeypatch.setattr(torch, "tensor", orig_tensor)
+
+    assert alloc_calls == 0
+    assert refreshed is not None
+    got_idx, got_hp, got_progs, got_packed = refreshed
+    ref_idx2, ref_hp2, ref_progs2 = adamw_bf16._launch_tables(u2)
+    assert got_progs == ref_progs2
+    assert got_packed is layout.packed
+    assert torch.equal(got_idx, ref_idx2)
+    assert torch.equal(got_hp, ref_hp2)
+    assert torch.equal(got_packed[:idx_bytes].view(torch.int64).view(adamw_bf16._INDEX_ROWS, len(params)), ref_idx2)
+    assert torch.equal(
+        got_packed[hp_off:hp_end].view(torch.float32).view(adamw_bf16._HPARAM_ROWS, len(params)), ref_hp2
+    )
