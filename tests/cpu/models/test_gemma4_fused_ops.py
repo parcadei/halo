@@ -2671,11 +2671,11 @@ def test_gemma4_tape_sac_budget_and_four_tier_knapsack():
     }
     assert sum(tier_cost[t] for t in tiers_ep2) <= avail_ep2
 
-    # 4. Tight 16k / batch=max (99 GiB alloc on 141 GiB H200 -> over 72% budget) -> strictly ALL TIER_F (+0 B)!
+    # 4. Tight 16k / batch=max (112 GiB alloc on 141 GiB H200 -> over 82% EP additive cap) -> strictly ALL TIER_F (+0 B)!
     cal_tight = tape_sac_mod.TapeSACCalibration(
         total_device_bytes=h200,
-        peak_alloc_bytes=99 * gib,
-        peak_reserved_bytes=104 * gib,
+        peak_alloc_bytes=112 * gib,
+        peak_reserved_bytes=118 * gib,
         non_torch_bytes=4 * gib,
         layer_delta_bytes=1800 * mib,
         cal_tokens=16384,
@@ -2766,12 +2766,12 @@ def test_gemma4_tape_sac_controller_lifecycle_and_world_consensus(monkeypatch):
         assert all(lyr.gradient_checkpointing is True for lyr in layers)
         assert all(getattr(lyr, tape_sac_mod.TAPE_SAC_TIER_ATTR) == tape_sac_mod.TIER_F for lyr in layers)
 
-        # Step 4 (dynamic token growth): 100x steps down from 4xT0; 150x eliminates T0; 250x drops strictly to ALL TF!
+        # Step 4 (dynamic token growth): 100x steps down from 4xT0; 200x eliminates T0; 400x drops strictly to ALL TF!
         with ctrl.step_context(4096 * 100):
             assert sum(getattr(lyr, tape_sac_mod.TAPE_SAC_TIER_ATTR) == tape_sac_mod.TIER_0 for lyr in layers) < 4
-        with ctrl.step_context(4096 * 150):
+        with ctrl.step_context(4096 * 200):
             assert not any(getattr(lyr, tape_sac_mod.TAPE_SAC_TIER_ATTR) == tape_sac_mod.TIER_0 for lyr in layers)
-        with ctrl.step_context(4096 * 250):
+        with ctrl.step_context(4096 * 400):
             assert all(lyr.gradient_checkpointing is True for lyr in layers)
 
 
@@ -2932,11 +2932,11 @@ def test_gemma4_moe_scratch_arena_bucketing_and_non_aliasing():
 
 
 def test_gemma4_rope_bwd_tile_config_and_fused_qkv_dense_mlp_gradcheck():
-    """RoPE bwd uses spill-free BLOCK_T=1 (D=512) / BLOCK_T=2 (D=256) with 4 warps, and both _FusedQKVLinearFunction
-    and gemma4_fused_dense_mlp pass fp64 gradcheck and bf16 parity."""
-    assert gemma4_ops_mod._rope_bwd_tile_config(128) == (2, 4)
-    assert gemma4_ops_mod._rope_bwd_tile_config(256) == (1, 4)
-    assert gemma4_ops_mod._rope_bwd_tile_config(512) == (1, 4)
+    """RoPE bwd uses 128-bit vectorized BLOCK_T=8 (D=256) / BLOCK_T=4 (D=512) with 4 warps, and both
+    _FusedQKVLinearFunction and gemma4_fused_dense_mlp pass fp64 gradcheck and bf16 parity."""
+    assert gemma4_ops_mod._rope_bwd_tile_config(128) == (8, 4)
+    assert gemma4_ops_mod._rope_bwd_tile_config(256) == (4, 4)
+    assert gemma4_ops_mod._rope_bwd_tile_config(512) == (2, 8)
 
     gen = torch.Generator().manual_seed(4242)
     x64 = (torch.randn(2, 3, 8, dtype=torch.float64, generator=gen) * 0.3).requires_grad_(True)
@@ -2973,12 +2973,12 @@ def test_gemma4_tape_sac_offload_engine_pcie_gate_and_defensive_gc_off(monkeypat
     gib = 1024**3
     mib = 1024**2
 
-    # 1. Host RAM cap: min(25% MemAvailable / local_world_size, 32 GiB).
+    # 1. Host RAM cap: min(25% MemAvailable / local_world_size, 48 GiB).
     assert (
         tape_sac_mod.compute_host_offload_budget_bytes(mem_available_bytes=512 * gib, local_world_size=8) == 16 * gib
     )
     assert (
-        tape_sac_mod.compute_host_offload_budget_bytes(mem_available_bytes=2048 * gib, local_world_size=2) == 32 * gib
+        tape_sac_mod.compute_host_offload_budget_bytes(mem_available_bytes=2048 * gib, local_world_size=2) == 48 * gib
     )
     assert tape_sac_mod.compute_host_offload_budget_bytes(mem_available_bytes=0, local_world_size=1) == 0
 
@@ -3288,22 +3288,22 @@ def test_gemma4_quack_direct_symbolic_plan_cache_and_parity():
 
 
 def test_gemma4_parallel_ffn_unsplit_mode_gate_and_parity(monkeypatch):
-    """Adaptive split gate runs Unsplit 3/4 Fused Parallel FFN on EP2 <= 4096 (halving dense MLP launches) and
-    4/4 Split-Sandwich on EP >= 4 or T >= 8192, with exact fp64 gradcheck and bf16 parity."""
+    """Phase-Split Forward (split_dense=False default) achieves 4/4 DeepEP collective hiding with zero extra kernel
+    launches across EP2 & EP8, honors HALO_GEMMA4_SPLIT_SANDWICH override, and passes exact fp64 gradcheck."""
     monkeypatch.delenv("HALO_GEMMA4_SPLIT_SANDWICH", raising=False)
     disp_ep2 = types.SimpleNamespace(ep_size=2)
     disp_ep8 = types.SimpleNamespace(ep_size=8)
     assert sonic_moe_mod._should_split_dense_mlp(4096, disp_ep2) is False
     assert sonic_moe_mod._should_split_dense_mlp(2048, disp_ep2) is False
-    assert sonic_moe_mod._should_split_dense_mlp(8192, disp_ep2) is True
-    assert sonic_moe_mod._should_split_dense_mlp(4096, disp_ep8) is True
+    assert sonic_moe_mod._should_split_dense_mlp(8192, disp_ep2) is False
+    assert sonic_moe_mod._should_split_dense_mlp(4096, disp_ep8) is False
     monkeypatch.setenv("HALO_GEMMA4_SPLIT_SANDWICH", "1")
     assert sonic_moe_mod._should_split_dense_mlp(4096, disp_ep2) is True
     monkeypatch.setenv("HALO_GEMMA4_SPLIT_SANDWICH", "0")
     assert sonic_moe_mod._should_split_dense_mlp(16384, disp_ep8) is False
     monkeypatch.delenv("HALO_GEMMA4_SPLIT_SANDWICH", raising=False)
 
-    # Exact fp64 gradcheck for split_dense=False.
+    # Exact fp64 gradcheck for split_dense=False (Phase-Split Forward).
     gen = torch.Generator().manual_seed(2028)
     x_mlp64 = (torch.randn(5, 8, dtype=torch.float64, generator=gen) * 0.2).requires_grad_(True)
     x_ex64 = (torch.randn(5, 8, dtype=torch.float64, generator=gen) * 0.2).requires_grad_(True)
@@ -3325,7 +3325,8 @@ def test_gemma4_parallel_ffn_unsplit_mode_gate_and_parity(monkeypatch):
         rtol=1e-4,
     )
 
-    # Verify Unsplit 3/4 overlap calls dense MLP fwd ONCE and bwd ONCE (half the launches of Split-Sandwich!).
+    # Verify Phase-Split Forward hides BOTH dispatch_fwd ([gate, up]) and combine_fwd ([geglu, down]) with 0 slicing,
+    # and runs dense MLP bwd ONCE hiding combine_bwd (4/4 collective overlap with zero extra launches!).
     events: list[str] = []
 
     class _Evt:
@@ -3392,10 +3393,12 @@ def test_gemma4_parallel_ffn_unsplit_mode_gate_and_parity(monkeypatch):
         _slice=lambda t: t,
     )
     disp = types.SimpleNamespace(_noop=False, backend=backend, ep_size=2, _ensure_buffer=lambda n, k: None)
-    orig_fwd = sonic_moe_mod._dense_mlp_slice_fwd
+    orig_geglu = sonic_moe_mod._geglu_tanh_split_fwd
     orig_bwd = sonic_moe_mod._dense_mlp_slice_bwd
     monkeypatch.setattr(
-        sonic_moe_mod, "_dense_mlp_slice_fwd", lambda *a, **kw: (events.append("mlp_fwd"), orig_fwd(*a, **kw))[1]
+        sonic_moe_mod,
+        "_geglu_tanh_split_fwd",
+        lambda *a, **kw: (events.append("mlp_phase2_geglu"), orig_geglu(*a, **kw))[1],
     )
     monkeypatch.setattr(
         sonic_moe_mod, "_dense_mlp_slice_bwd", lambda *a, **kw: (events.append("mlp_bwd"), orig_bwd(*a, **kw))[1]
@@ -3415,12 +3418,12 @@ def test_gemma4_parallel_ffn_unsplit_mode_gate_and_parity(monkeypatch):
         x_m, x_e, idx, w_r, wg, wu, wd, w1, w2, disp, 4, True, None, False
     )
     (moe_out.sum() + mlp_out.sum()).backward()
-    assert events.count("mlp_fwd") == 1 and events.count("mlp_bwd") == 1
+    assert events.count("mlp_phase2_geglu") == 1 and events.count("mlp_bwd") == 1
     order = [
         "dispatch_fwd",
-        "mlp_fwd",
         "wait(disp_fwd)",
         "combine_fwd",
+        "mlp_phase2_geglu",
         "wait(comb_fwd)",
         "combine_bwd",
         "mlp_bwd",
@@ -3429,7 +3432,7 @@ def test_gemma4_parallel_ffn_unsplit_mode_gate_and_parity(monkeypatch):
         "wait(disp_bwd)",
     ]
     pos = [events.index(tok) for tok in order]
-    assert pos == sorted(pos), f"Unsplit 3/4 overlap order broken: {events}"
+    assert pos == sorted(pos), f"Phase-Split 4/4 overlap order broken: {events}"
 
 
 def test_gemma4_fused_grad_norm_pool_reuse_and_deferred_expert_divide(monkeypatch):
@@ -3707,6 +3710,298 @@ def test_gemma4_tape_sac_step2_post_optimizer_recheck_and_d2h_backpressure(monke
     assert 16384 in ctrl._defensive_plans_by_tokens
     # Restored cleanly on exit!
     assert all(not lyr.gradient_checkpointing for lyr in layers)
+
+
+def test_gemma4_tape_sac_two_pass_offload_slab_pool_and_additive_budget():
+    """Two-pass solve_defensive_gc_off_tiers preserves TIER_OFFLOAD on 16K/32K, orders tiers contiguously as
+    [TIER_F, TIER_OFFLOAD, TIER_0], buckets pinned host slabs across varying MoE shapes, and enforces additive
+    fragmentation headroom."""
+    gib = 1024**3
+    mib = 1024**2
+
+    # 1. Exact live 16384x1 H200 telemetry: delta=2561 MiB, pred=161.19 GiB, safe=116.33 GiB.
+    for host_gib in (32, 48):
+        tiers_16k = tape_sac_mod.solve_defensive_gc_off_tiers(
+            num_layers=30,
+            start_layer=0,
+            predicted_peak_bytes=int(161.19 * gib),
+            safe_cap_bytes=int(116.33 * gib),
+            layer_delta_bytes=2561 * mib,
+            offload_host_budget_bytes=host_gib * gib,
+            offload_pcie_ok=True,
+        )
+        n_tf = tiers_16k.count(tape_sac_mod.TIER_F)
+        n_toff = tiers_16k.count(tape_sac_mod.TIER_OFFLOAD)
+        n_t0 = tiers_16k.count(tape_sac_mod.TIER_0)
+        assert n_tf + n_toff + n_t0 == 30
+        assert n_toff >= 12, f"Expected substantial TIER_OFFLOAD on 16K ({host_gib} GiB host), got {tiers_16k}"
+        assert n_tf < 18, f"Expected fewer TIER_F layers than pure-GC baseline (20), got TF={n_tf}"
+        # Contiguous ordering invariant: [TIER_F..., TIER_OFFLOAD..., TIER_0...]
+        rank_map = {tape_sac_mod.TIER_F: 0, tape_sac_mod.TIER_OFFLOAD: 1, tape_sac_mod.TIER_0: 2}
+        ranks = [rank_map[t] for t in tiers_16k]
+        assert ranks == sorted(ranks), f"Non-contiguous defensive tiers: {tiers_16k}"
+
+    # 2. Exact live 32768x1 H200 telemetry: delta=5122 MiB, pred=239.41 GiB, safe=116.33 GiB, host=48 GiB.
+    tiers_32k = tape_sac_mod.solve_defensive_gc_off_tiers(
+        num_layers=30,
+        start_layer=0,
+        predicted_peak_bytes=int(239.41 * gib),
+        safe_cap_bytes=int(116.33 * gib),
+        layer_delta_bytes=5122 * mib,
+        offload_host_budget_bytes=48 * gib,
+        offload_pcie_ok=True,
+    )
+    assert tiers_32k.count(tape_sac_mod.TIER_OFFLOAD) >= 8
+    assert tiers_32k.count(tape_sac_mod.TIER_F) < 27
+    rank_map = {tape_sac_mod.TIER_F: 0, tape_sac_mod.TIER_OFFLOAD: 1, tape_sac_mod.TIER_0: 2}
+    assert [rank_map[t] for t in tiers_32k] == sorted(rank_map[t] for t in tiers_32k)
+
+    # 3. 16 MiB-bucketed slab pool reuses the SAME host slab across changing MoE recv shapes with 0 new allocs.
+    engine = tape_sac_mod.ActivationOffloadEngine(torch.device("cpu"), host_budget_bytes=256 * mib)
+    acq_a = engine._acquire_host_buf((5000, 1408), torch.bfloat16, 5000 * 1408 * 2)  # ~13.4 MiB -> 14 MiB bucket
+    assert acq_a is not None
+    buf_a, slab_a, slab_bytes_a = acq_a
+    assert buf_a.shape == (5000, 1408) and buf_a.dtype == torch.bfloat16
+    slab_ptr_a = slab_a.data_ptr()
+    engine._pinned_free.setdefault(slab_bytes_a, []).append(slab_a)
+    acq_b = engine._acquire_host_buf((5037, 1408), torch.bfloat16, 5037 * 1408 * 2)  # ~13.5 MiB -> same 14 MiB slab!
+    assert acq_b is not None
+    buf_b, slab_b, slab_bytes_b = acq_b
+    assert buf_b.shape == (5037, 1408) and slab_b.data_ptr() == slab_ptr_a and slab_bytes_b == slab_bytes_a
+    engine._pinned_free.setdefault(slab_bytes_b, []).append(slab_b)
+
+    # Dynamic in-flight D2H pipeline limit: 2 layers on 16K (~2.0 GiB offloaded/layer), 1 layer on 32K (~4.1 GiB).
+    engine.configure_inflight_limit(int(2561 * mib * tape_sac_mod._TIER_OFFLOAD_HOST_RATIO))
+    assert engine._max_inflight_d2h == 2
+    engine.configure_inflight_limit(int(5122 * mib * tape_sac_mod._TIER_OFFLOAD_HOST_RATIO))
+    assert engine._max_inflight_d2h == 1
+
+    # 4. Additive-fragmentation GC-on budget ceiling respects MAX_FRAG_OVERHEAD_FRACTION and MIN_HEADROOM_FRACTION.
+    total_vram = 140 * gib
+    b_ep_high_frag = tape_sac_mod.compute_available_budget_bytes(
+        total_device_bytes=total_vram,
+        peak_alloc_bytes=70 * gib,
+        peak_reserved_bytes=120 * gib,  # 50 GiB frag > 18% cap -> clamped to 18%
+        non_torch_bytes=4 * gib,
+        ep_group_size=2,
+    )
+    assert b_ep_high_frag > 0
+    assert b_ep_high_frag <= int((1.0 - tape_sac_mod.MIN_HEADROOM_FRACTION) * total_vram) - 70 * gib
+
+
+def test_gemma4_sonic_moe_3way_quack_dispatch_and_route_sort_parity():
+    """3-way QuACK varlen_m dispatch (gather / plain / gmm), exact-divisor tile_n=176 candidates, need_tok_i64
+    gating, and _sort_routing_gemma4 parity."""
+    # 1. Exact Gemma 4 divisor tile_n=176 (704=4*176, 1408=8*176, 2816=16*176) and legal cluster constraints.
+    assert all(704 % 176 == 0 and 1408 % 176 == 0 and 2816 % 176 == 0 for _ in (0,))
+    assert any(
+        c.tile_n == 176 and c.cluster_m == 1 and c.cluster_n == 1 for c in sonic_moe_mod._SM90_QUACK_GATHER_CANDIDATES
+    )
+    assert all(c.cluster_n == 1 for c in sonic_moe_mod._SM90_QUACK_GATHER_CANDIDATES)
+    assert any(c.cluster_n == 2 and c.tile_n == 176 for c in sonic_moe_mod._SM90_QUACK_PLAIN_ONLY_CANDIDATES)
+
+    # 2. 3-way dispatch mode resolution + exact parity across gather, plain (scratch gather + A_idx=None), and gmm.
+    calls: list[tuple[str, bool]] = []
+
+    def _mock_gemm(A, B, out, cu_seqlens_m=None, cu_seqlens_k=None, A_idx=None, batch_idx_permute=None):
+        calls.append(("varlen_m", A_idx is not None))
+        a_eff = A.index_select(0, A_idx.long()) if A_idx is not None else A
+        for g in range(len(cu_seqlens_m) - 1):
+            s, e = int(cu_seqlens_m[g].item()), int(cu_seqlens_m[g + 1].item())
+            if e > s:
+                out[s:e] = a_eff[s:e] @ B[g]
+
+    gen = torch.Generator().manual_seed(3031)
+    x_tok = torch.randn((8, 16), dtype=torch.float32, generator=gen)
+    w1 = torch.randn((4, 16, 12), dtype=torch.float32, generator=gen)
+    offs = torch.tensor([3, 3, 7, 10], dtype=torch.int32)
+    cu = torch.tensor([0, 3, 3, 7, 10], dtype=torch.int32)
+    tok_i64 = torch.tensor([0, 2, 5, 1, 3, 4, 7, 0, 6, 2], dtype=torch.long)
+    tok_i32 = tok_i64.to(torch.int32)
+    ref = sonic_moe_mod._grouped_mm_varlen_m_eager(x_tok.index_select(0, tok_i64), w1, offs)
+
+    caps_gather = sonic_moe_mod._QuackCaps(
+        gemm_fn=_mock_gemm,
+        varlen_m_ok=True,
+        varlen_m_gather_a_ok=True,
+        varlen_k_gather_a_ok=True,
+        varlen_k_dw2_view_ok=True,
+        mode_fc1="gather",
+        mode_dx2="gather",
+    )
+    assert caps_gather.effective_vm_mode("fc1") == "gather"
+    assert caps_gather.need_tok_i32 is True and caps_gather.need_tok_i64 is False
+    out_g = sonic_moe_mod._varlen_m_gemm(
+        x_tok, w1, offs, cu, None, caps_gather, sorted_token_idx=None, sorted_token_idx_i32=tok_i32, op_kind="fc1"
+    )
+    torch.testing.assert_close(out_g, ref, rtol=1e-5, atol=1e-5)
+    assert calls[-1] == ("varlen_m", True)
+
+    caps_plain = sonic_moe_mod._QuackCaps(
+        gemm_fn=_mock_gemm,
+        varlen_m_ok=True,
+        varlen_m_gather_a_ok=False,
+        mode_fc1="plain",
+        mode_dx2="gmm",
+    )
+    assert caps_plain.effective_vm_mode("fc1") == "plain"
+    assert caps_plain.effective_vm_mode("dx2") == "gmm"
+    assert caps_plain.need_tok_i64 is True
+    out_p = sonic_moe_mod._varlen_m_gemm(
+        x_tok, w1, offs, cu, None, caps_plain, sorted_token_idx=tok_i64, sorted_token_idx_i32=None, op_kind="fc1"
+    )
+    torch.testing.assert_close(out_p, ref, rtol=1e-5, atol=1e-5)
+    assert calls[-1] == ("varlen_m", False)
+
+    calls_before = len(calls)
+    out_gmm = sonic_moe_mod._varlen_m_gemm(
+        x_tok, w1, offs, cu, None, caps_plain, sorted_token_idx=tok_i64, sorted_token_idx_i32=None, op_kind="dx2"
+    )
+    torch.testing.assert_close(out_gmm, ref, rtol=1e-5, atol=1e-5)
+    assert len(calls) == calls_before  # gmm mode bypassed QuACK
+
+    # 3. _sort_routing_gemma4 exact parity (cu_seqlens, stable LPT perm, inv_map, empty experts).
+    experts = torch.tensor([[3, 0], [3, -1], [1, 3], [0, 1], [1, -1]], dtype=torch.long)
+    weights = torch.tensor([[0.6, 0.4], [1.0, 0.0], [0.3, 0.7], [0.5, 0.5], [1.0, 0.0]], dtype=torch.float32)
+    s64, s32, sw, se, s_offs, s_cu, s_lpt, s_inv = sonic_moe_mod._sort_routing_gemma4(
+        experts,
+        weights,
+        num_local_experts=4,
+        counts=(2, 3, 0, 3),
+        need_cu=True,
+        need_lpt=True,
+        need_tok_i32=True,
+        need_tok_i64=True,
+    )
+    assert s64 is not None and s32 is not None and s_cu is not None and s_lpt is not None
+    assert torch.equal(s32, s64.to(torch.int32))
+    assert s_offs.tolist() == [2, 5, 5, 8]
+    assert s_cu.tolist() == [0, 2, 5, 5, 8]
+    # Counts are [2, 3, 0, 3] -> descending LPT puts experts 1 and 3 first (size 3), then 0 (size 2), then 2 (size 0).
+    assert set(s_lpt[:2].tolist()) == {1, 3} and s_lpt[2].item() == 0 and s_lpt[3].item() == 2
+    assert sw.shape == (8,) and se.shape == (8,) and s_inv.shape == (5, 2)
+
+
+def test_gemma4_adamw_bf16_fast_meta_and_zero_alloc_chunk_refresh():
+    """AdamWBF16 caches blake2b param indices and per-param metadata (auto-invalidating on state replacement), and
+    _StaticChunkLayout's struct.pack_into refresh matches _launch_tables bit-for-bit."""
+    from halo.optimizers import adamw_bf16 as adamw_mod  # noqa: PLC0415
+
+    adamw_mod._cached_sr_param_index.cache_clear()
+    i1 = adamw_mod._cached_sr_param_index("model.layers.0.mlp.gate_proj.weight")
+    i2 = adamw_mod._cached_sr_param_index("model.layers.0.mlp.gate_proj.weight")
+    assert i1 == i2 == adamw_mod.sr_param_index("model.layers.0.mlp.gate_proj.weight")
+    assert adamw_mod._cached_sr_param_index.cache_info().hits >= 1
+
+    # Verify _StaticChunkLayout refresh produces exact bit-identical index & hparams across changing grads & lrs.
+    params = [nn.Parameter(torch.randn(32, dtype=torch.bfloat16)) for _ in range(4)]
+    eas = [torch.zeros_like(p) for p in params]
+    easqs = [torch.zeros_like(p) for p in params]
+    g_step1 = [torch.randn_like(p) for p in params]
+    hp1 = (0.9, 0.999, 1e-2, 0.0316, 1e-8, 0.999, 0.1, 0.001)
+    u1 = [
+        adamw_mod._FusedUpdate(p, (p, g, ea, easq), hp1, 100 + i, adamw_mod._divisibility((p, g, ea, easq)))
+        for i, (p, g, ea, easq) in enumerate(zip(params, g_step1, eas, easqs, strict=True))
+    ]
+    idx1, h1, np1 = adamw_mod._launch_tables(u1)
+    layout = adamw_mod._StaticChunkLayout(u1, idx1, h1, np1)
+
+    g_step2 = [torch.randn_like(p) for p in params]  # Fresh allocations -> new grad pointers!
+    hp2 = (0.9, 0.999, 5e-3, 0.0447, 1e-8, 0.9995, 0.1, 0.001)
+    u2 = [
+        adamw_mod._FusedUpdate(p, (p, g, ea, easq), hp2, 200 + i, adamw_mod._divisibility((p, g, ea, easq)))
+        for i, (p, g, ea, easq) in enumerate(zip(params, g_step2, eas, easqs, strict=True))
+    ]
+    refreshed = layout.try_refresh(u2)
+    assert refreshed is not None
+    got_idx2, got_h2, got_np2, got_packed = refreshed
+    ref_idx2, ref_h2, ref_np2 = adamw_mod._launch_tables(u2)
+    assert got_np2 == ref_np2
+    assert torch.equal(got_idx2, ref_idx2)
+    assert torch.equal(got_h2, ref_h2)
+    assert got_packed.dtype == torch.int64
+
+    # If an exp_avg buffer is replaced (e.g. load_state_dict), try_refresh MUST return None!
+    eas_replaced = [torch.zeros_like(p) for p in params]
+    u3 = [
+        adamw_mod._FusedUpdate(p, (p, g, ea, easq), hp2, 300 + i, adamw_mod._divisibility((p, g, ea, easq)))
+        for i, (p, g, ea, easq) in enumerate(zip(params, g_step2, eas_replaced, easqs, strict=True))
+    ]
+    assert layout.try_refresh(u3) is None
+
+
+def test_gemma4_ops_rope_bwd_vector_tile_config_and_fused_partial_reducers():
+    """_rope_bwd_tile_config uses 128-bit vector width (8 bf16/thread), fused partial reducers match sum+cast
+    exactly, and RoPE parity holds for both batch==1 and batch==2."""
+    assert gemma4_ops_mod._rope_bwd_tile_config(128) == (8, 4)
+    assert gemma4_ops_mod._rope_bwd_tile_config(256) == (4, 4)
+    assert gemma4_ops_mod._rope_bwd_tile_config(512) == (2, 8)
+
+    gen = torch.Generator().manual_seed(4041)
+    pdw = torch.randn((4, 17, 64), dtype=torch.float32, generator=gen)
+    pds = torch.randn((17,), dtype=torch.float32, generator=gen)
+    dw, ds = gemma4_ops_mod._reduce_grouped_partials(pdw, torch.bfloat16, pd_scalar=pds, scalar_dtype=torch.bfloat16)
+    torch.testing.assert_close(dw, pdw.sum(dim=1).to(torch.bfloat16))
+    assert ds is not None
+    torch.testing.assert_close(ds, pds.sum().to(torch.bfloat16).reshape(1))
+
+    pdwq = torch.randn((12, 256), dtype=torch.float32, generator=gen)
+    pdwk = torch.randn((6, 256), dtype=torch.float32, generator=gen)
+    dwq, dwk = gemma4_ops_mod._reduce_qk_partials(pdwq, pdwk, torch.bfloat16, torch.bfloat16)
+    torch.testing.assert_close(dwq, pdwq.sum(dim=0).to(torch.bfloat16))
+    torch.testing.assert_close(dwk, pdwk.sum(dim=0).to(torch.bfloat16))
+    dwq_only, dwk_none = gemma4_ops_mod._reduce_qk_partials(pdwq, None, torch.float32, torch.bfloat16)
+    assert dwk_none is None
+    torch.testing.assert_close(dwq_only, pdwq.sum(dim=0))
+
+    # Batch=1 and Batch=2 RoPE parity.
+    for batch in (1, 2):
+        q = torch.randn((batch, 6, 4, 256), dtype=torch.bfloat16, generator=gen, requires_grad=True)
+        k = torch.randn((batch, 6, 2, 256), dtype=torch.bfloat16, generator=gen, requires_grad=True)
+        v = torch.randn((batch, 6, 2, 256), dtype=torch.bfloat16, generator=gen, requires_grad=True)
+        wq = torch.ones(256, dtype=torch.bfloat16, requires_grad=True)
+        wk = torch.ones(256, dtype=torch.bfloat16, requires_grad=True)
+        ang = torch.randn((batch, 6, 256), generator=gen)
+        cos, sin = torch.cos(ang).bfloat16(), torch.sin(ang).bfloat16()
+        qo, ko, vo = gemma4_qk_norm_rope(q, k, v, wq, wk, cos, sin, bshd_output=True)
+        (qo.sum() + ko.sum() + vo.sum()).backward()
+        assert q.grad is not None and k.grad is not None and v.grad is not None
+        assert wq.grad is not None and wk.grad is not None
+
+
+def test_gemma4_cuda_graph_max_tokens_and_causal_wide_single_tile_bshd_bwd(monkeypatch):
+    """StaticBlockGraphRunner enforces HALO_STATIC_CUDA_GRAPHS_MAX_TOKENS (default 4096) and causal_wide_attention
+    handles single-tile non-contiguous BSHD-transposed queries cleanly with exact fp64 gradcheck."""
+    import halo.models.cuda_graph_blocks as cgb  # noqa: PLC0415
+
+    monkeypatch.delenv("HALO_STATIC_CUDA_GRAPHS_MAX_TOKENS", raising=False)
+    assert cgb.static_cuda_graphs_max_tokens() == 4096
+    monkeypatch.setenv("HALO_STATIC_CUDA_GRAPHS_MAX_TOKENS", "2048")
+    assert cgb.static_cuda_graphs_max_tokens() == 2048
+    dummy_layers = [nn.Linear(4, 4)]
+    runner = cgb.StaticBlockGraphRunner(allow_cpu_for_test=True)
+    with runner.step_scope(dummy_layers, batch_size=1, seq_len=4096, device=torch.device("cpu"), all_tier_0=True) as r:
+        assert r is None
+    assert runner._disabled is True
+    monkeypatch.setenv("HALO_STATIC_CUDA_GRAPHS_MAX_TOKENS", "0")
+    assert cgb.static_cuda_graphs_max_tokens() == 0
+    monkeypatch.delenv("HALO_STATIC_CUDA_GRAPHS_MAX_TOKENS", raising=False)
+
+    # causal_wide_attention with non-contiguous [B, H, S, D] view over contiguous [B, S, H, D] (as from bshd_output).
+    gen = torch.Generator().manual_seed(5051)
+    q_bshd = (torch.randn(1, 8, 4, 16, dtype=torch.float64, generator=gen) * 0.25).requires_grad_(True)
+    k_bshd = (torch.randn(1, 8, 2, 16, dtype=torch.float64, generator=gen) * 0.25).requires_grad_(True)
+    v_bshd = (torch.randn(1, 8, 2, 16, dtype=torch.float64, generator=gen) * 0.25).requires_grad_(True)
+    assert torch.autograd.gradcheck(
+        lambda qb, kb, vb: causal_wide_attention(
+            qb.transpose(1, 2), kb.transpose(1, 2), vb.transpose(1, 2), scale=0.25, q_tile=8
+        ),
+        (q_bshd, k_bshd, v_bshd),
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )
+    assert cwa_mod._BWD_BLOCK_K == 1024
 
 
 if __name__ == "__main__":

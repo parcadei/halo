@@ -62,11 +62,13 @@ def _rope_tile_config(block_half_d: int) -> tuple[int, int]:
 
 
 def _rope_bwd_tile_config(block_half_d: int) -> tuple[int, int]:
-    """``(block_t, num_warps)`` for ``_qk_norm_rope_bwd_kernel`` keeping all FP32 grad accumulators inside Hopper's
-    64 KiB per-CTA register file (eliminates local-memory spills on ``D=512`` global layers at 4 CTAs/SM)."""
+    """``(block_t, num_warps)`` for ``_qk_norm_rope_bwd_kernel`` matching forward's 128-bit vector width (8 bf16/thread)
+    while tightened ``cos``/``sin`` live ranges keep Hopper register pressure inside 64 KiB/CTA (0 spills)."""
     if block_half_d <= 128:
-        return 2, 4
-    return 1, 4
+        return 8, 4
+    if block_half_d <= 256:
+        return 4, 4
+    return 2, 8
 
 
 @functools.lru_cache(maxsize=16)
@@ -173,14 +175,14 @@ if triton is not None:
         base = row * dim64 + offs
         inv_d = 1.0 / dim
 
-        attn = tl.load(attn_ptr + base, mask=mask, other=0.0).to(tl.float32)
-        res = tl.load(res_ptr + base, mask=mask, other=0.0).to(tl.float32)
+        attn = tl.load(attn_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        res = tl.load(res_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         w_post = tl.load(w_post_ptr + offs, mask=mask, other=0.0).to(tl.float32)
 
         rstd_attn = tl.rsqrt(tl.sum(attn * attn, axis=0) * inv_d + eps_post_attn)
         post_attn = (attn * rstd_attn * w_post).to(res_mid_ptr.dtype.element_ty)
         res_mid_q = (res + post_attn.to(tl.float32)).to(res_mid_ptr.dtype.element_ty)
-        tl.store(res_mid_ptr + base, res_mid_q, mask=mask)
+        tl.store(res_mid_ptr + base, res_mid_q, mask=mask, eviction_policy="evict_first")
 
         mid_f = res_mid_q.to(tl.float32)
         rstd_mid = tl.rsqrt(tl.sum(mid_f * mid_f, axis=0) * inv_d + eps_mid)
@@ -188,17 +190,17 @@ if triton is not None:
 
         w_ffn1 = tl.load(w_ffn1_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         ffn1 = (u_mid * w_ffn1).to(ffn1_ptr.dtype.element_ty)
-        tl.store(ffn1_ptr + base, ffn1, mask=mask)
+        tl.store(ffn1_ptr + base, ffn1, mask=mask, eviction_policy="evict_first")
 
         w_ffn2 = tl.load(w_ffn2_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         ffn2 = (u_mid * w_ffn2).to(ffn2_ptr.dtype.element_ty)
-        tl.store(ffn2_ptr + base, ffn2, mask=mask)
+        tl.store(ffn2_ptr + base, ffn2, mask=mask, eviction_policy="evict_first")
 
         # Round router.norm(res_mid) in-register before applying router.scale * scalar_root_size.
         w_router = tl.load(w_router_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         u_mid_q = u_mid.to(router_ptr.dtype.element_ty).to(tl.float32)
         router_in = (u_mid_q * w_router * scalar_root_size).to(router_ptr.dtype.element_ty)
-        tl.store(router_ptr + base, router_in, mask=mask)
+        tl.store(router_ptr + base, router_in, mask=mask, eviction_policy="evict_first")
 
         if SAVE_RSTD:
             tl.store(rstd_attn_ptr + row, rstd_attn)
@@ -251,33 +253,35 @@ if triton is not None:
             row64 = zero64 + row
             base = row64 * dim64 + offs
 
-            res_mid_f = tl.load(res_mid_ptr + base, mask=mask, other=0.0).to(tl.float32)
+            res_mid_f = tl.load(res_mid_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             r_mid = tl.load(rstd_mid_ptr + row64).to(tl.float32)
             u_mid = res_mid_f * r_mid
 
-            gf1 = tl.load(g_ffn1_ptr + base, mask=mask, other=0.0).to(tl.float32)
+            gf1 = tl.load(g_ffn1_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             w_ffn1 = tl.load(w_ffn1_ptr + offs, mask=mask, other=0.0).to(tl.float32)
             g_u = gf1 * w_ffn1
             acc_dw_ffn1 = acc_dw_ffn1 + gf1 * u_mid
 
-            gf2 = tl.load(g_ffn2_ptr + base, mask=mask, other=0.0).to(tl.float32)
+            gf2 = tl.load(g_ffn2_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             w_ffn2 = tl.load(w_ffn2_ptr + offs, mask=mask, other=0.0).to(tl.float32)
             g_u = g_u + gf2 * w_ffn2
             acc_dw_ffn2 = acc_dw_ffn2 + gf2 * u_mid
 
-            gr = tl.load(g_router_ptr + base, mask=mask, other=0.0).to(tl.float32)
+            gr = tl.load(g_router_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             w_router = tl.load(w_router_ptr + offs, mask=mask, other=0.0).to(tl.float32)
             g_u = g_u + gr * (w_router * scalar_root_size)
             u_mid_q = u_mid.to(res_mid_ptr.dtype.element_ty).to(tl.float32)
             acc_dw_router = acc_dw_router + gr * (u_mid_q * scalar_root_size)
 
             dot_mid = tl.sum(tl.where(mask, g_u * u_mid, 0.0), axis=0) * inv_d
-            d_res_mid = r_mid * (g_u - u_mid * dot_mid) + tl.load(g_res_mid_ptr + base, mask=mask, other=0.0).to(
-                tl.float32
+            d_res_mid = r_mid * (g_u - u_mid * dot_mid) + tl.load(
+                g_res_mid_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
+            tl.store(
+                d_res_ptr + base, d_res_mid.to(d_res_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first"
             )
-            tl.store(d_res_ptr + base, d_res_mid.to(d_res_ptr.dtype.element_ty), mask=mask)
 
-            attn_f = tl.load(attn_ptr + base, mask=mask, other=0.0).to(tl.float32)
+            attn_f = tl.load(attn_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             r_attn = tl.load(rstd_attn_ptr + row64).to(tl.float32)
             u_attn = attn_f * r_attn
             acc_dw_post = acc_dw_post + d_res_mid * u_attn
@@ -286,7 +290,9 @@ if triton is not None:
             g_u_attn = d_res_mid * w_post
             dot_attn = tl.sum(tl.where(mask, g_u_attn * u_attn, 0.0), axis=0) * inv_d
             d_attn = r_attn * (g_u_attn - u_attn * dot_attn)
-            tl.store(d_attn_ptr + base, d_attn.to(d_attn_ptr.dtype.element_ty), mask=mask)
+            tl.store(
+                d_attn_ptr + base, d_attn.to(d_attn_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first"
+            )
 
         plane = (zero64 + num_ctas) * dim64
         p_base = cta64 * dim64 + offs
@@ -448,8 +454,8 @@ if triton is not None:
         base = row * dim64 + offs
         inv_d = 1.0 / dim
 
-        h1 = tl.load(h1_ptr + base, mask=mask, other=0.0).to(tl.float32)
-        h2 = tl.load(h2_ptr + base, mask=mask, other=0.0).to(tl.float32)
+        h1 = tl.load(h1_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        h2 = tl.load(h2_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         w1 = tl.load(w1_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         w2 = tl.load(w2_ptr + offs, mask=mask, other=0.0).to(tl.float32)
 
@@ -465,11 +471,11 @@ if triton is not None:
         rstd_post = tl.rsqrt(tl.sum(h_sum * h_sum, axis=0) * inv_d + eps_post)
         n_post = (h_sum * rstd_post * w_post).to(out_ptr.dtype.element_ty)
 
-        res = tl.load(res_ptr + base, mask=mask, other=0.0).to(tl.float32)
+        res = tl.load(res_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         pre_scale = (res + n_post.to(tl.float32)).to(out_ptr.dtype.element_ty)
         scalar = tl.load(scalar_ptr).to(tl.float32)
         out = (pre_scale.to(tl.float32) * scalar).to(out_ptr.dtype.element_ty)
-        tl.store(out_ptr + base, out, mask=mask)
+        tl.store(out_ptr + base, out, mask=mask, eviction_policy="evict_first")
 
         if SAVE_RSTD:
             tl.store(rstd1_ptr + row, rstd1)
@@ -755,6 +761,7 @@ if triton is not None:
         HAS_KV: tl.constexpr,
         K_EQ_V: tl.constexpr,
         BSHD_OUTPUT: tl.constexpr,
+        BATCH_ONE: tl.constexpr,
         D_ALIGNED: tl.constexpr,
         HALF_D_ALIGNED: tl.constexpr,
         COS_SIN_ALIGNED: tl.constexpr,
@@ -795,8 +802,12 @@ if triton is not None:
             cos_s_s = zero64 + cos_s_stride
             sin_b_s = zero64 + sin_b_stride
             sin_s_s = zero64 + sin_s_stride
-        b = t64 // seq64
-        s = t64 % seq64
+        if BATCH_ONE:
+            b = tl.zeros((BLOCK_T,), dtype=tl.int64)
+            s = t64
+        else:
+            b = t64 // seq64
+            s = t64 % seq64
         offs = tl.arange(0, BLOCK_HALF_D)
         d_mask = offs < half_d
         if EXACT_HALF_D:  # noqa: SIM108 - Triton constexpr branch pruning
@@ -996,6 +1007,7 @@ if triton is not None:
         flags,
         HAS_KV: tl.constexpr,
         K_EQ_V: tl.constexpr,
+        BATCH_ONE: tl.constexpr,
         D_ALIGNED: tl.constexpr,
         HALF_D_ALIGNED: tl.constexpr,
         COS_SIN_ALIGNED: tl.constexpr,
@@ -1082,34 +1094,56 @@ if triton is not None:
                     mask_2d = t_mask[:, None]
                 else:
                     mask_2d = t_mask[:, None] & d_mask[None, :]
-                b = t_offs // seq64
-                s = t_offs % seq64
                 in_base = (t_offs * hq64 + h) * d64
                 if has_dq_out:
-                    out_base = b * dq_bs + h * dq_hs + s * dq_ss
-                    dy1 = tl.load(dq_out_ptr + out_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(
-                        tl.float32
-                    )
-                    dy2 = tl.load(
-                        dq_out_ptr + out_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0
+                    if BATCH_ONE:
+                        out_base = h * dq_hs + t_offs * dq_ss
+                        cos_base = t_offs * cos_s_s
+                        sin_base = t_offs * sin_s_s
+                    else:
+                        b = t_offs // seq64
+                        s = t_offs % seq64
+                        out_base = b * dq_bs + h * dq_hs + s * dq_ss
+                        cos_base = b * cos_b_s + s * cos_s_s
+                        sin_base = b * sin_b_s + s * sin_s_s
+                    dy1 = tl.load(
+                        dq_out_ptr + out_base[:, None] + offs[None, :],
+                        mask=mask_2d,
+                        other=0.0,
+                        eviction_policy="evict_first",
                     ).to(tl.float32)
-                    cos_base = b * cos_b_s + s * cos_s_s
-                    sin_base = b * sin_b_s + s * sin_s_s
+                    dy2 = tl.load(
+                        dq_out_ptr + out_base[:, None] + half_d64 + offs[None, :],
+                        mask=mask_2d,
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
+                    # Tighten cos/sin live ranges so c1, s1, s2, c2 never overlap in Hopper's register file.
                     c1 = tl.load(cos_ptr + cos_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
-                    c2 = tl.load(cos_ptr + cos_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0).to(
-                        tl.float32
-                    )
+                    dn1 = dy1 * c1
                     s1 = tl.load(sin_ptr + sin_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+                    dn2 = -dy1 * s1
                     s2 = tl.load(sin_ptr + sin_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0).to(
                         tl.float32
                     )
-                    dn1 = dy1 * c1 + dy2 * s2
-                    dn2 = dy2 * c2 - dy1 * s1
-
-                    x1 = tl.load(q_in_ptr + in_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
-                    x2 = tl.load(q_in_ptr + in_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0).to(
+                    dn1 = dn1 + dy2 * s2
+                    c2 = tl.load(cos_ptr + cos_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0).to(
                         tl.float32
                     )
+                    dn2 = dn2 + dy2 * c2
+
+                    x1 = tl.load(
+                        q_in_ptr + in_base[:, None] + offs[None, :],
+                        mask=mask_2d,
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
+                    x2 = tl.load(
+                        q_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
+                        mask=mask_2d,
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
                     r = tl.load(rstd_q_ptr + (t_offs * hq64 + h), mask=t_mask, other=0.0).to(tl.float32)
                     u1 = x1 * r[:, None]
                     u2 = x2 * r[:, None]
@@ -1126,16 +1160,28 @@ if triton is not None:
                             dq_in_ptr + in_base[:, None] + offs[None, :],
                             dx1.to(dq_in_ptr.dtype.element_ty),
                             mask=mask_2d,
+                            eviction_policy="evict_first",
                         )
                         tl.store(
                             dq_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
                             dx2.to(dq_in_ptr.dtype.element_ty),
                             mask=mask_2d,
+                            eviction_policy="evict_first",
                         )
                 elif write_dq:
                     zeros = tl.zeros((BLOCK_T, BLOCK_HALF_D), dtype=dq_in_ptr.dtype.element_ty)
-                    tl.store(dq_in_ptr + in_base[:, None] + offs[None, :], zeros, mask=mask_2d)
-                    tl.store(dq_in_ptr + in_base[:, None] + half_d64 + offs[None, :], zeros, mask=mask_2d)
+                    tl.store(
+                        dq_in_ptr + in_base[:, None] + offs[None, :],
+                        zeros,
+                        mask=mask_2d,
+                        eviction_policy="evict_first",
+                    )
+                    tl.store(
+                        dq_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
+                        zeros,
+                        mask=mask_2d,
+                        eviction_policy="evict_first",
+                    )
             if write_dwq:
                 p_base = (cta_t64 * hq64 + h) * d64
                 tl.store(pdwq_ptr + p_base + offs, acc_dw1, mask=d_mask)
@@ -1154,14 +1200,23 @@ if triton is not None:
                         mask_2d = t_mask[:, None]
                     else:
                         mask_2d = t_mask[:, None] & d_mask[None, :]
-                    b = t_offs // seq64
-                    s = t_offs % seq64
+                    if not BATCH_ONE:
+                        b = t_offs // seq64
+                        s = t_offs % seq64
                     in_base = (t_offs * hkv64 + h) * d64
 
-                    x1 = tl.load(k_in_ptr + in_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
-                    x2 = tl.load(k_in_ptr + in_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0).to(
-                        tl.float32
-                    )
+                    x1 = tl.load(
+                        k_in_ptr + in_base[:, None] + offs[None, :],
+                        mask=mask_2d,
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
+                    x2 = tl.load(
+                        k_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
+                        mask=mask_2d,
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
                     r = tl.load(rstd_k_ptr + (t_offs * hkv64 + h), mask=t_mask, other=0.0).to(tl.float32)
                     u1 = x1 * r[:, None]
                     u2 = x2 * r[:, None]
@@ -1169,29 +1224,42 @@ if triton is not None:
                     gu1 = tl.zeros((BLOCK_T, BLOCK_HALF_D), dtype=tl.float32)
                     gu2 = tl.zeros((BLOCK_T, BLOCK_HALF_D), dtype=tl.float32)
                     if has_dk_out:
-                        k_out_base = b * dk_bs + h * dk_hs + s * dk_ss
-                        dy1 = tl.load(dk_out_ptr + k_out_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(
-                            tl.float32
-                        )
-                        dy2 = tl.load(
-                            dk_out_ptr + k_out_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0
+                        if BATCH_ONE:
+                            k_out_base = h * dk_hs + t_offs * dk_ss
+                            cos_base = t_offs * cos_s_s
+                            sin_base = t_offs * sin_s_s
+                        else:
+                            k_out_base = b * dk_bs + h * dk_hs + s * dk_ss
+                            cos_base = b * cos_b_s + s * cos_s_s
+                            sin_base = b * sin_b_s + s * sin_s_s
+                        dy1 = tl.load(
+                            dk_out_ptr + k_out_base[:, None] + offs[None, :],
+                            mask=mask_2d,
+                            other=0.0,
+                            eviction_policy="evict_first",
                         ).to(tl.float32)
-                        cos_base = b * cos_b_s + s * cos_s_s
-                        sin_base = b * sin_b_s + s * sin_s_s
+                        dy2 = tl.load(
+                            dk_out_ptr + k_out_base[:, None] + half_d64 + offs[None, :],
+                            mask=mask_2d,
+                            other=0.0,
+                            eviction_policy="evict_first",
+                        ).to(tl.float32)
                         c1 = tl.load(cos_ptr + cos_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(
                             tl.float32
                         )
-                        c2 = tl.load(
-                            cos_ptr + cos_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0
-                        ).to(tl.float32)
+                        dn1 = dy1 * c1
                         s1 = tl.load(sin_ptr + sin_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(
                             tl.float32
                         )
+                        dn2 = -dy1 * s1
                         s2 = tl.load(
                             sin_ptr + sin_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0
                         ).to(tl.float32)
-                        dn1 = dy1 * c1 + dy2 * s2
-                        dn2 = dy2 * c2 - dy1 * s1
+                        dn1 = dn1 + dy2 * s2
+                        c2 = tl.load(
+                            cos_ptr + cos_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0
+                        ).to(tl.float32)
+                        dn2 = dn2 + dy2 * c2
                         if write_dwk:
                             acc_dw1 = acc_dw1 + tl.sum(dn1 * u1, axis=0)
                             acc_dw2 = acc_dw2 + tl.sum(dn2 * u2, axis=0)
@@ -1199,12 +1267,21 @@ if triton is not None:
                         gu2 = gu2 + dn2 * w2[None, :]
                     if K_EQ_V:  # noqa: SIM102 - Triton constexpr branch pruning
                         if has_dv_out:
-                            v_out_base = b * dv_bs + h * dv_hs + s * dv_ss
+                            if BATCH_ONE:  # noqa: SIM108 - Triton constexpr branch pruning
+                                v_out_base = h * dv_hs + t_offs * dv_ss
+                            else:
+                                v_out_base = b * dv_bs + h * dv_hs + s * dv_ss
                             dv1 = tl.load(
-                                dv_out_ptr + v_out_base[:, None] + offs[None, :], mask=mask_2d, other=0.0
+                                dv_out_ptr + v_out_base[:, None] + offs[None, :],
+                                mask=mask_2d,
+                                other=0.0,
+                                eviction_policy="evict_first",
                             ).to(tl.float32)
                             dv2 = tl.load(
-                                dv_out_ptr + v_out_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0
+                                dv_out_ptr + v_out_base[:, None] + half_d64 + offs[None, :],
+                                mask=mask_2d,
+                                other=0.0,
+                                eviction_policy="evict_first",
                             ).to(tl.float32)
                             gu1 = gu1 + dv1
                             gu2 = gu2 + dv2
@@ -1216,11 +1293,13 @@ if triton is not None:
                             dk_in_ptr + in_base[:, None] + offs[None, :],
                             dx1.to(dk_in_ptr.dtype.element_ty),
                             mask=mask_2d,
+                            eviction_policy="evict_first",
                         )
                         tl.store(
                             dk_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
                             dx2.to(dk_in_ptr.dtype.element_ty),
                             mask=mask_2d,
+                            eviction_policy="evict_first",
                         )
                 if write_dwk:
                     p_base = (cta_t64 * hkv64 + h) * d64
@@ -1235,23 +1314,38 @@ if triton is not None:
                         mask_2d = t_mask[:, None]
                     else:
                         mask_2d = t_mask[:, None] & d_mask[None, :]
-                    b = t_offs // seq64
-                    s = t_offs % seq64
                     in_base = (t_offs * hkv64 + h) * d64
                     if write_dv:
                         if has_dv_out:
-                            v_out_base = b * dv_bs + h * dv_hs + s * dv_ss
+                            if BATCH_ONE:
+                                v_out_base = h * dv_hs + t_offs * dv_ss
+                            else:
+                                b = t_offs // seq64
+                                s = t_offs % seq64
+                                v_out_base = b * dv_bs + h * dv_hs + s * dv_ss
                             dv1 = tl.load(
-                                dv_out_ptr + v_out_base[:, None] + offs[None, :], mask=mask_2d, other=0.0
+                                dv_out_ptr + v_out_base[:, None] + offs[None, :],
+                                mask=mask_2d,
+                                other=0.0,
+                                eviction_policy="evict_first",
                             ).to(tl.float32)
                             dv2 = tl.load(
-                                dv_out_ptr + v_out_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0
+                                dv_out_ptr + v_out_base[:, None] + half_d64 + offs[None, :],
+                                mask=mask_2d,
+                                other=0.0,
+                                eviction_policy="evict_first",
                             ).to(tl.float32)
-                            x1 = tl.load(v_in_ptr + in_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(
-                                tl.float32
-                            )
+                            x1 = tl.load(
+                                v_in_ptr + in_base[:, None] + offs[None, :],
+                                mask=mask_2d,
+                                other=0.0,
+                                eviction_policy="evict_first",
+                            ).to(tl.float32)
                             x2 = tl.load(
-                                v_in_ptr + in_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0
+                                v_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
+                                mask=mask_2d,
+                                other=0.0,
+                                eviction_policy="evict_first",
                             ).to(tl.float32)
                             r = tl.load(rstd_v_ptr + (t_offs * hkv64 + h), mask=t_mask, other=0.0).to(tl.float32)
                             u1 = x1 * r[:, None]
@@ -1263,16 +1357,28 @@ if triton is not None:
                                 dv_in_ptr + in_base[:, None] + offs[None, :],
                                 dx1.to(dv_in_ptr.dtype.element_ty),
                                 mask=mask_2d,
+                                eviction_policy="evict_first",
                             )
                             tl.store(
                                 dv_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
                                 dx2.to(dv_in_ptr.dtype.element_ty),
                                 mask=mask_2d,
+                                eviction_policy="evict_first",
                             )
                         else:
                             zeros = tl.zeros((BLOCK_T, BLOCK_HALF_D), dtype=dv_in_ptr.dtype.element_ty)
-                            tl.store(dv_in_ptr + in_base[:, None] + offs[None, :], zeros, mask=mask_2d)
-                            tl.store(dv_in_ptr + in_base[:, None] + half_d64 + offs[None, :], zeros, mask=mask_2d)
+                            tl.store(
+                                dv_in_ptr + in_base[:, None] + offs[None, :],
+                                zeros,
+                                mask=mask_2d,
+                                eviction_policy="evict_first",
+                            )
+                            tl.store(
+                                dv_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
+                                zeros,
+                                mask=mask_2d,
+                                eviction_policy="evict_first",
+                            )
 
     @triton.jit(do_not_specialize=["n_rows"])
     def _router_softmax_scale_fwd_kernel(
@@ -1372,6 +1478,227 @@ if triton is not None:
 
         if WRITE_DSCALE:
             tl.store(pd_scale_ptr + cta64 * e64 + e_offs, acc_dscale, mask=e_mask)
+
+    @triton.jit
+    def _reduce_plane_col_block(
+        pdw_ptr,
+        out_ptr,
+        pid,
+        num_rows,
+        dim,
+        n_col_blocks,
+        BLOCK_R: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        zero64 = tl.full((), 0, tl.int64)
+        g = zero64 + (pid // n_col_blocks)
+        cb = pid % n_col_blocks
+        cols = cb * BLOCK_D + tl.arange(0, BLOCK_D)
+        c_mask = cols < dim
+        dim64 = zero64 + dim
+        rows64 = zero64 + num_rows
+        plane_base = g * rows64 * dim64
+        acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        r_lane = tl.arange(0, BLOCK_R)
+        for r0 in range(0, num_rows, BLOCK_R):
+            r = r0 + r_lane
+            r_mask = r < num_rows
+            ptrs = pdw_ptr + plane_base + r.to(tl.int64)[:, None] * dim64 + cols[None, :]
+            tile = tl.load(ptrs, mask=r_mask[:, None] & c_mask[None, :], other=0.0, eviction_policy="evict_first")
+            acc = acc + tl.sum(tile, axis=0)
+        tl.store(out_ptr + g * dim64 + cols, acc.to(out_ptr.dtype.element_ty), mask=c_mask)
+
+    @triton.jit(do_not_specialize=["num_rows", "dim", "n_groups", "n_col_blocks"])
+    def _reduce_grouped_partials_kernel(
+        pdw_ptr,
+        out_ptr,
+        pd_scalar_ptr,
+        d_scalar_ptr,
+        num_rows,
+        dim,
+        n_groups,
+        n_col_blocks,
+        HAS_SCALAR: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Fused fp32 partial-gradient sum + cast to weight dtype (and optional scalar reduction in the same launch).
+        Eliminates separate ``aten::sum``, fp32 temp allocation, and ``aten::to`` cast dispatches."""
+        pid = tl.program_id(0)
+        total_vec = n_groups * n_col_blocks
+        if HAS_SCALAR:
+            if pid == total_vec:
+                r_lane = tl.arange(0, BLOCK_R)
+                acc_s = tl.zeros((BLOCK_R,), dtype=tl.float32)
+                for r0 in range(0, num_rows, BLOCK_R):
+                    r = r0 + r_lane
+                    vals = tl.load(pd_scalar_ptr + r, mask=r < num_rows, other=0.0, eviction_policy="evict_first")
+                    acc_s = acc_s + vals
+                tl.store(d_scalar_ptr, tl.sum(acc_s, axis=0).to(d_scalar_ptr.dtype.element_ty))
+            else:
+                _reduce_plane_col_block(pdw_ptr, out_ptr, pid, num_rows, dim, n_col_blocks, BLOCK_R, BLOCK_D)
+        else:
+            _reduce_plane_col_block(pdw_ptr, out_ptr, pid, num_rows, dim, n_col_blocks, BLOCK_R, BLOCK_D)
+
+    @triton.jit(do_not_specialize=["rows_q", "rows_k", "dim", "n_col_blocks"])
+    def _reduce_qk_partials_kernel(
+        pdwq_ptr,
+        pdwk_ptr,
+        dwq_ptr,
+        dwk_ptr,
+        rows_q,
+        rows_k,
+        dim,
+        n_col_blocks,
+        HAS_Q: tl.constexpr,
+        HAS_K: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Fused single-launch fp32 partial-sum + weight-dtype cast for BOTH ``dwq`` and ``dwk``."""
+        zero64 = tl.full((), 0, tl.int64)
+        pid = tl.program_id(0)
+        dim64 = zero64 + dim
+        r_lane = tl.arange(0, BLOCK_R)
+        if HAS_Q and HAS_K:
+            if pid < n_col_blocks:
+                cols = pid * BLOCK_D + tl.arange(0, BLOCK_D)
+                c_mask = cols < dim
+                acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+                for r0 in range(0, rows_q, BLOCK_R):
+                    r = r0 + r_lane
+                    r_mask = r < rows_q
+                    tile = tl.load(
+                        pdwq_ptr + r.to(tl.int64)[:, None] * dim64 + cols[None, :],
+                        mask=r_mask[:, None] & c_mask[None, :],
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    )
+                    acc = acc + tl.sum(tile, axis=0)
+                tl.store(dwq_ptr + cols, acc.to(dwq_ptr.dtype.element_ty), mask=c_mask)
+            else:
+                cols = (pid - n_col_blocks) * BLOCK_D + tl.arange(0, BLOCK_D)
+                c_mask = cols < dim
+                acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+                for r0 in range(0, rows_k, BLOCK_R):
+                    r = r0 + r_lane
+                    r_mask = r < rows_k
+                    tile = tl.load(
+                        pdwk_ptr + r.to(tl.int64)[:, None] * dim64 + cols[None, :],
+                        mask=r_mask[:, None] & c_mask[None, :],
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    )
+                    acc = acc + tl.sum(tile, axis=0)
+                tl.store(dwk_ptr + cols, acc.to(dwk_ptr.dtype.element_ty), mask=c_mask)
+        elif HAS_Q:
+            cols = pid * BLOCK_D + tl.arange(0, BLOCK_D)
+            c_mask = cols < dim
+            acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+            for r0 in range(0, rows_q, BLOCK_R):
+                r = r0 + r_lane
+                r_mask = r < rows_q
+                tile = tl.load(
+                    pdwq_ptr + r.to(tl.int64)[:, None] * dim64 + cols[None, :],
+                    mask=r_mask[:, None] & c_mask[None, :],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+                acc = acc + tl.sum(tile, axis=0)
+            tl.store(dwq_ptr + cols, acc.to(dwq_ptr.dtype.element_ty), mask=c_mask)
+        elif HAS_K:
+            cols = pid * BLOCK_D + tl.arange(0, BLOCK_D)
+            c_mask = cols < dim
+            acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+            for r0 in range(0, rows_k, BLOCK_R):
+                r = r0 + r_lane
+                r_mask = r < rows_k
+                tile = tl.load(
+                    pdwk_ptr + r.to(tl.int64)[:, None] * dim64 + cols[None, :],
+                    mask=r_mask[:, None] & c_mask[None, :],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+                acc = acc + tl.sum(tile, axis=0)
+            tl.store(dwk_ptr + cols, acc.to(dwk_ptr.dtype.element_ty), mask=c_mask)
+
+
+def _reduce_grouped_partials(
+    pdw_all: torch.Tensor,
+    out_dtype: torch.dtype,
+    *,
+    pd_scalar: torch.Tensor | None = None,
+    scalar_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Sum ``pdw_all [G, R, D]`` fp32 partials along dim 1 directly into ``[G, D]`` ``out_dtype`` (plus optional
+    ``pd_scalar [R]`` -> ``[1]`` ``scalar_dtype``) in one Triton launch."""
+    n_groups, num_rows, dim = pdw_all.shape
+    has_scalar = pd_scalar is not None and scalar_dtype is not None
+    if triton is not None and pdw_all.is_cuda:
+        out = torch.empty((n_groups, dim), dtype=out_dtype, device=pdw_all.device)
+        d_scalar = torch.empty((1,), dtype=scalar_dtype, device=pdw_all.device) if has_scalar else None
+        block_d = 128 if dim <= 128 else 256
+        n_col_blocks = triton.cdiv(dim, block_d)
+        grid = (n_groups * n_col_blocks + (1 if has_scalar else 0),)
+        _reduce_grouped_partials_kernel[grid](
+            pdw_all,
+            out,
+            pd_scalar if has_scalar else pdw_all,
+            d_scalar if d_scalar is not None else out,
+            num_rows,
+            dim,
+            n_groups,
+            n_col_blocks,
+            HAS_SCALAR=has_scalar,
+            BLOCK_R=64,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+        return out, d_scalar
+    out = pdw_all.sum(dim=1).to(out_dtype)
+    d_scalar = pd_scalar.sum().to(scalar_dtype).reshape(1) if has_scalar else None
+    return out, d_scalar
+
+
+def _reduce_qk_partials(
+    pdwq: torch.Tensor | None,
+    pdwk: torch.Tensor | None,
+    wq_dtype: torch.dtype,
+    wk_dtype: torch.dtype,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Sum ``pdwq [Rq, D]`` and/or ``pdwk [Rk, D]`` directly into weight dtypes in one Triton launch."""
+    has_q = pdwq is not None
+    has_k = pdwk is not None
+    if not (has_q or has_k):
+        return None, None
+    ref = pdwq if has_q else pdwk
+    assert ref is not None
+    if triton is not None and ref.is_cuda:
+        dim = ref.shape[1]
+        dwq = torch.empty((dim,), dtype=wq_dtype, device=ref.device) if has_q else None
+        dwk = torch.empty((dim,), dtype=wk_dtype, device=ref.device) if has_k else None
+        block_d = 128 if dim <= 256 else 256
+        n_col_blocks = triton.cdiv(dim, block_d)
+        grid = (n_col_blocks * (int(has_q) + int(has_k)),)
+        _reduce_qk_partials_kernel[grid](
+            pdwq if has_q else ref,
+            pdwk if has_k else ref,
+            dwq if dwq is not None else ref,
+            dwk if dwk is not None else ref,
+            pdwq.shape[0] if has_q else 0,
+            pdwk.shape[0] if has_k else 0,
+            dim,
+            n_col_blocks,
+            HAS_Q=has_q,
+            HAS_K=has_k,
+            BLOCK_R=64,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+        return dwq, dwk
+    dwq = None if pdwq is None else pdwq.sum(dim=0).to(wq_dtype)
+    dwk = None if pdwk is None else pdwk.sum(dim=0).to(wk_dtype)
+    return dwq, dwk
 
 
 def _rms_norm_eager(x: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.Tensor:
@@ -1541,7 +1868,8 @@ class _PostAttnForkNormFunction(torch.autograd.Function):
                 BLOCK_D=block_d,
                 num_warps=_norm_num_warps(block_d),
             )
-            dw_post, dw_ffn1, dw_ffn2, dw_router = pdw_all.sum(dim=1).to(w_dtypes[0]).unbind(0)
+            dw_all, _ = _reduce_grouped_partials(pdw_all, w_dtypes[0])
+            dw_post, dw_ffn1, dw_ffn2, dw_router = dw_all.unbind(0)
             return (
                 d_res_2d.view(orig_shape),
                 d_attn_2d.view(orig_shape),
@@ -1830,8 +2158,14 @@ class _PostFfnMergeNormScaleFunction(torch.autograd.Function):
                 BLOCK_D=block_d,
                 num_warps=_norm_num_warps(block_d),
             )
-            dw1, dw2, dw_post = pdw_all.sum(dim=1).to(w_dtypes[0]).unbind(0)
-            d_scalar = pd_scalar.sum().to(w_dtypes[3]).reshape(ctx.scalar_shape) if needs_scalar else None
+            dw_all, d_scalar_1d = _reduce_grouped_partials(
+                pdw_all,
+                w_dtypes[0],
+                pd_scalar=pd_scalar if needs_scalar else None,
+                scalar_dtype=w_dtypes[3] if needs_scalar else None,
+            )
+            dw1, dw2, dw_post = dw_all.unbind(0)
+            d_scalar = d_scalar_1d.reshape(ctx.scalar_shape) if d_scalar_1d is not None else None
             return (
                 d_res_2d.view(orig_shape),
                 d_h1_2d.view(orig_shape),
@@ -2063,6 +2397,7 @@ class _QKNormRopeFunction(torch.autograd.Function):
                 HAS_KV=has_kv,
                 K_EQ_V=k_eq_v,
                 BSHD_OUTPUT=bshd_output,
+                BATCH_ONE=(batch == 1),
                 D_ALIGNED=(head_dim % 16 == 0),
                 HALF_D_ALIGNED=(half_d % 16 == 0),
                 COS_SIN_ALIGNED=(
@@ -2232,6 +2567,7 @@ class _QKNormRopeFunction(torch.autograd.Function):
             flags,
             HAS_KV=has_kv,
             K_EQ_V=k_eq_v,
+            BATCH_ONE=(batch == 1),
             D_ALIGNED=(head_dim % 16 == 0),
             HALF_D_ALIGNED=(half_d % 16 == 0),
             COS_SIN_ALIGNED=(
@@ -2254,8 +2590,7 @@ class _QKNormRopeFunction(torch.autograd.Function):
             num_warps=num_warps,
         )
 
-        dwq = None if pdwq is None else pdwq.sum(dim=0).to(wq_dtype)
-        dwk = None if pdwk is None else pdwk.sum(dim=0).to(wk_dtype)
+        dwq, dwk = _reduce_qk_partials(pdwq, pdwk, wq_dtype, wk_dtype)
         return dq_in, dk_in, dv_in, dwq, dwk, None, None, None, None, None, None, None
 
 
@@ -2408,7 +2743,11 @@ class _RouterTopkSoftmaxScaleFunction(torch.autograd.Function):
             BLOCK_K=block_k,
             num_warps=4,
         )
-        d_scale = None if pd_scale is None else pd_scale.sum(dim=0).to(scale_dtype)
+        if pd_scale is None:
+            d_scale = None
+        else:
+            d_scale_2d, _ = _reduce_grouped_partials(pd_scale.unsqueeze(0), scale_dtype)
+            d_scale = d_scale_2d.squeeze(0)
         return d_scores, d_scale, None
 
 
@@ -2483,30 +2822,31 @@ def warm_gemma4_op_kernels(
     for head_dim in sorted(set(head_dims)):
         if not (0 < head_dim <= _MAX_HEAD_DIM and head_dim % 2 == 0):
             continue
-        cos = torch.ones((1, 4, head_dim), device=device, dtype=dtype)
-        sin = torch.zeros((1, 4, head_dim), device=device, dtype=dtype)
         wq = torch.ones((head_dim,), device=device, dtype=dtype, requires_grad=True)
         wk = torch.ones((head_dim,), device=device, dtype=dtype, requires_grad=True)
-        for k_eq_v in (False, True):
-            for bshd_output in (False, True):
-                q = torch.zeros((1, 4, 4, head_dim), device=device, dtype=dtype, requires_grad=True)
-                k = torch.zeros((1, 4, 2, head_dim), device=device, dtype=dtype, requires_grad=True)
-                v = (
-                    None
-                    if k_eq_v
-                    else torch.zeros((1, 4, 2, head_dim), device=device, dtype=dtype, requires_grad=True)
-                )
-                qo, ko, vo = gemma4_qk_norm_rope(q, k, v, wq, wk, cos, sin, k_eq_v=k_eq_v, bshd_output=bshd_output)
-                (qo.sum() + ko.sum() + vo.sum()).backward()
-                with torch.no_grad():
-                    gemma4_qk_norm_rope(
-                        q.detach(),
-                        k.detach(),
-                        None if v is None else v.detach(),
-                        wq.detach(),
-                        wk.detach(),
-                        cos,
-                        sin,
-                        k_eq_v=k_eq_v,
-                        bshd_output=bshd_output,
+        for warm_batch in (1, 2):
+            cos = torch.ones((warm_batch, 4, head_dim), device=device, dtype=dtype)
+            sin = torch.zeros((warm_batch, 4, head_dim), device=device, dtype=dtype)
+            for k_eq_v in (False, True):
+                for bshd_output in (False, True):
+                    q = torch.zeros((warm_batch, 4, 4, head_dim), device=device, dtype=dtype, requires_grad=True)
+                    k = torch.zeros((warm_batch, 4, 2, head_dim), device=device, dtype=dtype, requires_grad=True)
+                    v = (
+                        None
+                        if k_eq_v
+                        else torch.zeros((warm_batch, 4, 2, head_dim), device=device, dtype=dtype, requires_grad=True)
                     )
+                    qo, ko, vo = gemma4_qk_norm_rope(q, k, v, wq, wk, cos, sin, k_eq_v=k_eq_v, bshd_output=bshd_output)
+                    (qo.sum() + ko.sum() + vo.sum()).backward()
+                    with torch.no_grad():
+                        gemma4_qk_norm_rope(
+                            q.detach(),
+                            k.detach(),
+                            None if v is None else v.detach(),
+                            wq.detach(),
+                            wk.detach(),
+                            cos,
+                            sin,
+                            k_eq_v=k_eq_v,
+                            bshd_output=bshd_output,
+                        )

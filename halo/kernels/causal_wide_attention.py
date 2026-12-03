@@ -25,7 +25,7 @@ CAUSAL_WIDE_DTYPES = (torch.bfloat16, torch.float32)
 _SCORE_TILE_BUDGET_BYTES = 256 * 2**20
 _MAX_Q_TILE = 1024
 _FWD_BLOCK_K = 1024
-_BWD_BLOCK_K = 512
+_BWD_BLOCK_K = 1024
 
 # Split-D FlashAttention constants for D=512 global layers (4 quarters x 128).
 # Below 65536 tokens, cuBLAS WGMMA tiled attention (_CausalWideAttention) keeps peak score memory <= 256 MiB and
@@ -710,7 +710,12 @@ if triton is not None:
                 tl.store(probs_ptr + row_base + cols, zeros, mask=in_row)
             else:
                 in_valid = cols < valid_keys
-                s = tl.load(scores_ptr + row_base + cols, mask=in_valid, other=0.0).to(tl.float32) * scale_log2
+                s = (
+                    tl.load(scores_ptr + row_base + cols, mask=in_valid, other=0.0, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
+                    * scale_log2
+                )
                 p = tl.where(in_valid, tl.exp2(tl.where(in_valid, s - lse_log2, -float("inf"))), 0.0)
                 tl.store(probs_ptr + row_base + cols, p.to(probs_ptr.dtype.element_ty), mask=in_row)
 
@@ -760,13 +765,13 @@ if triton is not None:
             return
 
         in_valid = in_row & (cols <= q_idx)
-        scores = tl.load(scores_ptr + offsets, mask=in_valid, other=0.0).to(tl.float32)
+        scores = tl.load(scores_ptr + offsets, mask=in_valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
         lse_log2 = tl.load(lse_ptr + bh_q * seq64 + q_idx).to(tl.float32)
         probs = tl.where(in_valid, tl.exp2(tl.where(in_valid, scores * scale_log2 - lse_log2, -float("inf"))), 0.0)
         if WRITE_PROBS:
             tl.store(probs_ptr + offsets, probs.to(probs_ptr.dtype.element_ty), mask=in_row)
         if WRITE_DSCORES:
-            d_p = tl.load(d_p_ptr + offsets, mask=in_valid, other=0.0).to(tl.float32)
+            d_p = tl.load(d_p_ptr + offsets, mask=in_valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
             delta = tl.load(delta_ptr + bh_q * seq64 + q_idx).to(tl.float32)
             d_scores = tl.where(in_valid, probs * (d_p - delta) * scale, 0.0)
             tl.store(d_scores_ptr + offsets, d_scores.to(d_scores_ptr.dtype.element_ty), mask=in_row)
@@ -1005,7 +1010,7 @@ def _causal_softmax_bwd_tile(
             WRITE_DSCORES=writes_d_scores,
             K_ALIGNED=(k_end % 16 == 0),
             BLOCK_K=_BWD_BLOCK_K,
-            num_warps=4,
+            num_warps=8,
         )
         return probs, d_scores
 
@@ -1138,7 +1143,9 @@ class _CausalWideAttention(torch.autograd.Function):
         needs_q, needs_k, needs_v = ctx.needs_input_grad[:3]
         needs_scores_grad = needs_q or needs_k
 
-        d_query = torch.empty_like(query) if needs_q else None
+        d_query = (
+            torch.empty((batch, heads, seq_len, dim), dtype=query.dtype, device=query.device) if needs_q else None
+        )
         d_k_flat = torch.zeros((bk, seq_len, dim), dtype=wide, device=k_flat.device) if needs_k else None
         d_v_flat = torch.zeros((bk, seq_len, v_dim), dtype=wide, device=v_flat.device) if needs_v else None
 
@@ -1192,7 +1199,12 @@ class _CausalWideAttention(torch.autograd.Function):
                 )
                 if d_query is not None:
                     if direct_bf16_dq:
-                        d_query[:, :, q_start:q_end, :] = torch.bmm(d_scores, k_slice).view(batch, heads, q_len, dim)
+                        if q_start == 0 and q_end == seq_len:
+                            torch.bmm(d_scores, k_slice, out=d_query.view(bk, group * q_len, dim))
+                        else:
+                            d_query[:, :, q_start:q_end, :] = torch.bmm(d_scores, k_slice).view(
+                                batch, heads, q_len, dim
+                            )
                     else:
                         d_query[:, :, q_start:q_end, :] = (
                             bmm_fp32(d_scores, k_slice).to(query.dtype).view(batch, heads, q_len, dim)

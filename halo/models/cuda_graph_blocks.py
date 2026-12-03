@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import threading
 import time
 import weakref
@@ -44,6 +45,7 @@ _RUNNER_ATTR = "_halo_gemma4_static_graph_runner"
 _VRAM_HEADROOM_FLOOR_BYTES = 12 * (1024**3)
 _WEIGHT_MULTIPLIER = 2.5
 _DEFAULT_WARMUP_ITERS = 2
+_DEFAULT_MAX_TOKENS = 4096
 
 _tls = threading.local()
 
@@ -51,6 +53,17 @@ _tls = threading.local()
 def static_cuda_graphs_enabled() -> bool:
     """Opt-out switch for Gemma 4 static subgraph CUDA Graphs (enabled by default)."""
     return env_flag("HALO_STATIC_CUDA_GRAPHS", True)
+
+
+def static_cuda_graphs_max_tokens() -> int:
+    """Maximum ``batch * seq_len`` allowed for CUDA Graph capture (default 4096; ``0`` disables the cap)."""
+    raw = os.environ.get("HALO_STATIC_CUDA_GRAPHS_MAX_TOKENS")
+    if raw is None or not raw.strip():
+        return _DEFAULT_MAX_TOKENS
+    try:
+        return max(0, int(raw.strip()))
+    except ValueError:
+        return _DEFAULT_MAX_TOKENS
 
 
 @dataclass(frozen=True)
@@ -457,6 +470,19 @@ class StaticBlockGraphRunner:
             yield None
             return
 
+        max_tokens = static_cuda_graphs_max_tokens()
+        if max_tokens > 0 and batch_size * seq_len > max_tokens:
+            self._disabled = True
+            if is_global_main_process() and not self._logged_capture:
+                self._logged_capture = True
+                logger.info(
+                    "Gemma4 StaticBlockGraphRunner skipped (tokens=%d > max_tokens=%d); staying eager.",
+                    batch_size * seq_len,
+                    max_tokens,
+                )
+            yield None
+            return
+
         # Structural safety guard: FSDP2 unshard/reshard hooks and DTensor all-gather buffers are incompatible
         # with CUDA Graph stream capture (risking cudaErrorStreamCaptureInvalidated or duplicated static-weight OOM).
         if _layers_use_fsdp(layers):
@@ -489,17 +515,24 @@ class StaticBlockGraphRunner:
             local_ok = cur_shape == self._observed_shape
             if local_ok and device.type == "cuda" and torch.cuda.is_available():
                 free_vram, _ = torch.cuda.mem_get_info(device)
+                cached_unused = max(
+                    0,
+                    int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device)),
+                )
+                avail_vram = int(free_vram) + cached_unused
                 static_w_bytes, est_act_bytes = self._estimate_static_bytes(layers, batch_size, seq_len)
                 local_ok = vram_allows_static_cuda_graphs(
-                    free_vram_bytes=int(free_vram),
+                    free_vram_bytes=avail_vram,
                     static_weight_bytes=static_w_bytes,
                     est_activation_pool_bytes=est_act_bytes,
                 )
                 if not local_ok and is_global_main_process():
                     logger.info(
-                        "Gemma4 StaticBlockGraphRunner skipped (free=%.2f GiB, static_w=%.2f GiB, est_act=%.2f GiB); "
-                        "staying eager.",
+                        "Gemma4 StaticBlockGraphRunner skipped (avail=%.2f GiB [free=%.2f, cached=%.2f], "
+                        "static_w=%.2f GiB, est_act=%.2f GiB); staying eager.",
+                        avail_vram / (1024**3),
                         free_vram / (1024**3),
+                        cached_unused / (1024**3),
                         static_w_bytes / (1024**3),
                         est_act_bytes / (1024**3),
                     )
@@ -642,5 +675,6 @@ __all__ = [
     "active_static_graph_runner",
     "get_or_create_static_graph_runner",
     "static_cuda_graphs_enabled",
+    "static_cuda_graphs_max_tokens",
     "vram_allows_static_cuda_graphs",
 ]

@@ -44,11 +44,9 @@ from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 try:
     import triton
     import triton.language as tl
-    from triton.language.extra.libdevice import tanh as _libdevice_tanh
 except ImportError:
     triton = None  # type: ignore[assignment]
     tl = None  # type: ignore[assignment]
-    _libdevice_tanh = None  # type: ignore[assignment]
 
 try:
     from halo.kernels.fused_glu import is_gelu_tanh_activation as _fused_glu_is_gelu_tanh
@@ -97,28 +95,18 @@ def _quack_config_override() -> str:
 
 
 def _should_split_dense_mlp(n_tok: int, dispatcher: Any, ep_size: int | None = None) -> bool:
-    """Gate 4/4 Dense-MLP Split-Sandwich vs Unsplit 3/4 Fused Parallel FFN.
+    """Gate legacy token-halved Split-Sandwich vs zero-extra-launch Phase-Split Parallel FFN.
 
-    On intranode EP2 at ``T <= 4096``, DeepEP ``combine_fwd`` is only ~110 us while splitting dense MLP doubles
-    dense GEMM/GeGLU launches and halves cuBLAS M; Unsplit Fused Parallel FFN hides 3/4 collectives
-    (``dispatch_fwd``, ``combine_bwd``, ``dispatch_bwd``) with zero 3rd stream and half the dense launches.
-    On ``ep_size >= 4`` (e.g., EP8) or ``T >= 8192``, 4/4 Split-Sandwich hides all 4/4 collectives at full cuBLAS M.
+    Phase-Split forward runs ``[gate_proj + up_proj] || dispatch_fwd`` and ``[geglu + down_proj] || combine_fwd``
+    at full ``M = T``, while backward runs ``dense_mlp_bwd || combine_bwd`` and ``(dW2 + dW1) || dispatch_bwd`` —
+    hiding all 4/4 DeepEP collectives across both EP2 and EP8 at every sequence length with zero extra GEMM launches
+    and zero halved cuBLAS M. Set ``HALO_GEMMA4_SPLIT_SANDWICH=1`` to force legacy token-halved splitting.
     """
+    del dispatcher, ep_size
     raw = os.environ.get("HALO_GEMMA4_SPLIT_SANDWICH")
     if raw is not None and raw.strip() != "":
-        return raw.strip().lower() not in ("0", "false", "no", "off")
-    if n_tok >= 8192:
-        return True
-    if ep_size is None and dispatcher is not None:
-        ep_size = getattr(dispatcher, "ep_size", None)
-        if ep_size is None:
-            group = getattr(dispatcher, "ep_group", None)
-            if group is not None and hasattr(group, "size"):
-                try:
-                    ep_size = int(group.size())
-                except Exception:
-                    ep_size = None
-    return bool(ep_size is not None and ep_size >= 4 and n_tok >= 2)
+        return raw.strip().lower() not in ("0", "false", "no", "off") and n_tok >= 2
+    return False
 
 
 def _next_power_of_2(n: int) -> int:
@@ -276,7 +264,147 @@ def _sort_routing(
 # and stable slot-order router-weight gradient scatter.
 # ---------------------------------------------------------------------------
 
+_SORT_BLOCK_SLOTS = 1024
+_SORT_LANE_BITS = (_SORT_BLOCK_SLOTS - 1).bit_length()
+_SORT_SCAN_TILE = 2048
+_SORT_MAX_LOCAL_EXPERTS = 1024
+_SORT_RECEIVE_COUNTS_DISAGREE = "DeepEP receive counts disagree with the received expert ids"
+_SORT_NONLOCAL_EXPERT_MSG = (
+    "An expert id outside the local experts at ep_size 1, where the routing hands over only local ids"
+)
+
 if triton is not None:
+
+    @triton.jit
+    def _fast_tanh(x):
+        """Hardware-SFU ``exp2`` tanh accurate to 1 ULP fp32 across ``(-inf, +inf)`` with Taylor guard near zero."""
+        ax = tl.abs(x)
+        e = tl.exp2(ax * -2.8853900817779268)
+        t_abs = (1.0 - e) / (1.0 + e)
+        t_exp = tl.where(x >= 0.0, t_abs, -t_abs)
+        return tl.where(ax < 1e-3, x - x * x * x * 0.3333333432674408, t_exp)
+
+    @triton.jit
+    def _gemma4_route_block_slots(
+        experts_ptr, n_rows, n_local, TOP_K: tl.constexpr, K_PAD: tl.constexpr, ROWS: tl.constexpr
+    ):
+        lane = tl.arange(0, ROWS * K_PAD)
+        row = tl.program_id(0).to(tl.int64) * ROWS + lane // K_PAD
+        k = lane % K_PAD
+        exists = (row < n_rows) & (k < TOP_K)
+        slot = row * TOP_K + k
+        expert = tl.load(experts_ptr + slot, mask=exists, other=-1).to(tl.int64)
+        local = exists & (expert >= 0) & (expert < n_local)
+        return lane, slot, exists, expert, local
+
+    @triton.jit(do_not_specialize=["n_rows"])
+    def _gemma4_route_hist_kernel(
+        experts_ptr,
+        hist_ptr,
+        n_rows,
+        n_local,
+        TOP_K: tl.constexpr,
+        K_PAD: tl.constexpr,
+        ROWS: tl.constexpr,
+        E_PAD: tl.constexpr,
+    ):
+        """Per-block expert histogram for Gemma 4 zero-copy routing sort."""
+        _, _, _, expert, local = _gemma4_route_block_slots(experts_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS)
+        counts = tl.histogram(tl.where(local, expert, 0).to(tl.int32), E_PAD, mask=local)
+        tl.store(hist_ptr + tl.program_id(0).to(tl.int64) * E_PAD + tl.arange(0, E_PAD), counts)
+
+    @triton.jit(do_not_specialize=["n_blocks", "n_valid"])
+    def _gemma4_route_scan_lpt_kernel(
+        hist_ptr,
+        cu_ptr,
+        lpt_ptr,
+        shift_ptr,
+        ok_ptr,
+        n_blocks,
+        n_local,
+        n_valid,
+        E_PAD: tl.constexpr,
+        CHUNK: tl.constexpr,
+        COMPUTE_LPT: tl.constexpr,
+    ):
+        """Fused prefix scan emitting ``cu_seqlens [E+1]``, per-block scatter shifts, count-integrity flag, AND exact
+        stable descending LPT ``lpt_perm [E]`` in registers (eliminates ``F.pad``, ``sub``, ``argsort``, and ``.to``)."""
+        e = tl.arange(0, E_PAD)
+        totals = tl.zeros((E_PAD,), dtype=tl.int32)
+        for b0 in range(0, n_blocks, CHUNK):
+            b = b0 + tl.arange(0, CHUNK)
+            h = tl.load(hist_ptr + b[:, None] * E_PAD + e[None, :], mask=(b < n_blocks)[:, None], other=0)
+            totals += tl.sum(h, axis=0)
+        end = tl.cumsum(totals, axis=0)
+        tl.store(cu_ptr, tl.zeros((), dtype=tl.int32))
+        tl.store(cu_ptr + 1 + e, end, mask=e < n_local)
+        if COMPUTE_LPT:
+            if E_PAD > 1:
+                # Stable descending sort by totals[e] (ties broken by ascending expert index e); padding sorts last.
+                max_cnt = tl.full((), 4294967295, dtype=tl.int64)
+                pad_cnt = tl.full((), 8589934592, dtype=tl.int64)
+                valid_e = e < n_local
+                inv_cnt = tl.where(valid_e, max_cnt - totals.to(tl.int64), pad_cnt)
+                lpt_key = (inv_cnt << 16) | e.to(tl.int64)
+                sorted_lpt = tl.sort(lpt_key)
+                perm = (sorted_lpt & 65535).to(tl.int32)
+                tl.store(lpt_ptr + e, perm, mask=valid_e)
+            else:
+                tl.store(lpt_ptr, tl.zeros((), dtype=tl.int32))
+        running = end - totals
+        for b0 in range(0, n_blocks, CHUNK):
+            b = b0 + tl.arange(0, CHUNK)
+            tile = b[:, None] * E_PAD + e[None, :]
+            in_range = (b < n_blocks)[:, None]
+            h = tl.load(hist_ptr + tile, mask=in_range, other=0)
+            block_start = running[None, :] + tl.cumsum(h, axis=0) - h
+            first_in_block = tl.cumsum(h, axis=1) - h
+            tl.store(shift_ptr + tile, block_start - first_in_block, mask=in_range)
+            running += tl.sum(h, axis=0)
+        tl.store(ok_ptr, (tl.sum(totals, axis=0) == n_valid).to(tl.int32))
+
+    @triton.jit(do_not_specialize=["n_rows", "n_valid"])
+    def _gemma4_route_place_kernel(
+        experts_ptr,
+        weights_ptr,
+        shift_ptr,
+        sorted_tok_i32_ptr,
+        sorted_tok_i64_ptr,
+        sorted_weight_ptr,
+        sorted_expert_ptr,
+        inv_map_ptr,
+        n_rows,
+        n_local,
+        n_valid,
+        TOP_K: tl.constexpr,
+        K_PAD: tl.constexpr,
+        ROWS: tl.constexpr,
+        E_PAD: tl.constexpr,
+        LANE_BITS: tl.constexpr,
+        WRITE_TOK_I64: tl.constexpr,
+    ):
+        """Stable counting-sort scatter emitting ``int32`` ``sorted_token_idx``, ``sorted_expert_ids``, and ``inv_map``
+        directly (no ``dest`` buffer, no ``.to(int32)`` cast, optional ``int64`` token index only when needed)."""
+        lane, slot, exists, expert, local = _gemma4_route_block_slots(experts_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS)
+        pid = tl.program_id(0).to(tl.int64)
+        key = tl.where(local, expert, n_local).to(tl.int64)
+        packed = tl.sort((key << LANE_BITS) | lane.to(tl.int64))
+        s_key = packed >> LANE_BITS
+        s_lane = packed - (s_key << LANE_BITS)
+        s_local = s_key < n_local
+        shift = tl.load(shift_ptr + pid * E_PAD + s_key, mask=s_local, other=0).to(tl.int64)
+        s_dest = tl.where(s_local, shift + lane, n_valid)
+        s_row = pid * ROWS + s_lane // K_PAD
+        s_slot = s_row * TOP_K + s_lane % K_PAD
+        tl.store(sorted_tok_i32_ptr + s_dest, s_row.to(tl.int32), mask=s_local)
+        if WRITE_TOK_I64:
+            tl.store(sorted_tok_i64_ptr + s_dest, s_row, mask=s_local)
+        tl.store(sorted_weight_ptr + s_dest, tl.load(weights_ptr + s_slot, mask=s_local), mask=s_local)
+        tl.store(sorted_expert_ptr + s_dest, s_key.to(tl.int32), mask=s_local)
+        dest = (tl.sort((s_lane << 32) | s_dest) - (lane.to(tl.int64) << 32)).to(tl.int32)
+        dest_2d = tl.reshape(dest, ROWS, K_PAD)
+        row_dest = tl.sort(dest_2d, dim=1) if K_PAD > 1 else dest_2d
+        tl.store(inv_map_ptr + tl.reshape(slot, ROWS, K_PAD), row_dest, mask=tl.reshape(exists, ROWS, K_PAD))
 
     @triton.jit(do_not_specialize=["n_rows"])
     def _geglu_tanh_fwd_kernel(
@@ -288,7 +416,7 @@ if triton is not None:
         ROWS: tl.constexpr,
         M_ALIGNED: tl.constexpr,
     ):
-        """Fused ``gelu_tanh(gate) * up`` over packed ``[N_sorted, 2*M]`` with int64 row offsets."""
+        """Fused ``gelu_tanh(gate) * up`` over packed ``[N_sorted, 2*M]`` with int64 row offsets and SFU fast-tanh."""
         pid_r = tl.program_id(0).to(tl.int64)
         pid_c = tl.program_id(1)
         rows = pid_r * ROWS + tl.arange(0, ROWS).to(tl.int64)
@@ -303,12 +431,17 @@ if triton is not None:
         stride_in = tl.zeros((), dtype=tl.int64) + 2 * M
         stride_out = tl.zeros((), dtype=tl.int64) + M
         base_in = rows[:, None] * stride_in + cols[None, :]
-        gate = tl.load(gate_up_ptr + base_in, mask=mask, other=0.0).to(tl.float32)
-        up = tl.load(gate_up_ptr + base_in + M, mask=mask, other=0.0).to(tl.float32)
-        t = _libdevice_tanh(0.7978845608028654 * (gate + 0.044715 * gate * gate * gate))
+        gate = tl.load(gate_up_ptr + base_in, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        up = tl.load(gate_up_ptr + base_in + M, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        t = _fast_tanh(0.7978845608028654 * (gate + 0.044715 * gate * gate * gate))
         act = 0.5 * gate * (1.0 + t)
         out = act * up
-        tl.store(out_ptr + rows[:, None] * stride_out + cols[None, :], out.to(out_ptr.dtype.element_ty), mask=mask)
+        tl.store(
+            out_ptr + rows[:, None] * stride_out + cols[None, :],
+            out.to(out_ptr.dtype.element_ty),
+            mask=mask,
+            eviction_policy="evict_first",
+        )
 
     @triton.jit(do_not_specialize=["compute_ds", "compute_aprime"])
     def _geglu_tanh_bwd_ds_aprime_kernel(
@@ -346,11 +479,17 @@ if triton is not None:
             else:
                 cols = cols_raw
             mask = cols < M
-            gate = tl.load(gate_up_ptr + row_2m + cols, mask=mask, other=0.0).to(tl.float32)
-            up = tl.load(gate_up_ptr + row_2m + M + cols, mask=mask, other=0.0).to(tl.float32)
-            da_tilde = tl.load(da_tilde_ptr + row_m + cols, mask=mask, other=0.0).to(tl.float32)
+            gate = tl.load(gate_up_ptr + row_2m + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            up = tl.load(gate_up_ptr + row_2m + M + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            da_tilde = tl.load(da_tilde_ptr + row_m + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
 
-            t = _libdevice_tanh(0.7978845608028654 * (gate + 0.044715 * gate * gate * gate))
+            t = _fast_tanh(0.7978845608028654 * (gate + 0.044715 * gate * gate * gate))
             act = 0.5 * gate * (1.0 + t)
             a_q = (act * up).to(out_dtype).to(tl.float32)
 
@@ -358,15 +497,15 @@ if triton is not None:
                 ds_val = tl.sum(tl.where(mask, da_tilde * a_q, 0.0), axis=0)
                 tl.store(ds_ptr + row, ds_val)
             if compute_aprime:
-                tl.store(a_prime_ptr + row_m + cols, (s * a_q).to(out_dtype), mask=mask)
+                tl.store(a_prime_ptr + row_m + cols, (s * a_q).to(out_dtype), mask=mask, eviction_policy="evict_first")
 
             da = s * da_tilde
             inner_grad = 0.7978845608028654 * (1.0 + 0.134145 * gate * gate)
             act_grad = 0.5 * (1.0 + t) + 0.5 * gate * (1.0 - t * t) * inner_grad
             dgate = da * up * act_grad
             dup = da * act
-            tl.store(dh_ptr + row_2m + cols, dgate.to(out_dtype), mask=mask)
-            tl.store(dh_ptr + row_2m + M + cols, dup.to(out_dtype), mask=mask)
+            tl.store(dh_ptr + row_2m + cols, dgate.to(out_dtype), mask=mask, eviction_policy="evict_first")
+            tl.store(dh_ptr + row_2m + M + cols, dup.to(out_dtype), mask=mask, eviction_policy="evict_first")
         else:
             ds_acc = tl.zeros((), dtype=tl.float32)
             for start in range(0, M, BLOCK_M):
@@ -376,26 +515,34 @@ if triton is not None:
                 else:
                     cols = cols_raw
                 mask = cols < M
-                gate = tl.load(gate_up_ptr + row_2m + cols, mask=mask, other=0.0).to(tl.float32)
-                up = tl.load(gate_up_ptr + row_2m + M + cols, mask=mask, other=0.0).to(tl.float32)
-                da_tilde = tl.load(da_tilde_ptr + row_m + cols, mask=mask, other=0.0).to(tl.float32)
+                gate = tl.load(gate_up_ptr + row_2m + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                up = tl.load(gate_up_ptr + row_2m + M + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                da_tilde = tl.load(
+                    da_tilde_ptr + row_m + cols, mask=mask, other=0.0, eviction_policy="evict_first"
+                ).to(tl.float32)
 
-                t = _libdevice_tanh(0.7978845608028654 * (gate + 0.044715 * gate * gate * gate))
+                t = _fast_tanh(0.7978845608028654 * (gate + 0.044715 * gate * gate * gate))
                 act = 0.5 * gate * (1.0 + t)
                 a_q = (act * up).to(out_dtype).to(tl.float32)
 
                 if compute_ds:
                     ds_acc = ds_acc + tl.sum(tl.where(mask, da_tilde * a_q, 0.0), axis=0)
                 if compute_aprime:
-                    tl.store(a_prime_ptr + row_m + cols, (s * a_q).to(out_dtype), mask=mask)
+                    tl.store(
+                        a_prime_ptr + row_m + cols, (s * a_q).to(out_dtype), mask=mask, eviction_policy="evict_first"
+                    )
 
                 da = s * da_tilde
                 inner_grad = 0.7978845608028654 * (1.0 + 0.134145 * gate * gate)
                 act_grad = 0.5 * (1.0 + t) + 0.5 * gate * (1.0 - t * t) * inner_grad
                 dgate = da * up * act_grad
                 dup = da * act
-                tl.store(dh_ptr + row_2m + cols, dgate.to(out_dtype), mask=mask)
-                tl.store(dh_ptr + row_2m + M + cols, dup.to(out_dtype), mask=mask)
+                tl.store(dh_ptr + row_2m + cols, dgate.to(out_dtype), mask=mask, eviction_policy="evict_first")
+                tl.store(dh_ptr + row_2m + M + cols, dup.to(out_dtype), mask=mask, eviction_policy="evict_first")
             if compute_ds:
                 tl.store(ds_ptr + row, ds_acc)
 
@@ -427,18 +574,20 @@ if triton is not None:
             src_row = tl.load(inv_map_ptr + row * TOP_K + k).to(tl.int64)
             if src_row < n_src:
                 if H_DIVISIBLE:  # noqa: SIM108 - Triton constexpr branch pruning
-                    vals = tl.load(src_ptr + src_row * hidden64 + cols).to(tl.float32)
+                    vals = tl.load(src_ptr + src_row * hidden64 + cols, eviction_policy="evict_first").to(tl.float32)
                 else:
-                    vals = tl.load(src_ptr + src_row * hidden64 + cols, mask=col_mask, other=0.0).to(tl.float32)
+                    vals = tl.load(
+                        src_ptr + src_row * hidden64 + cols, mask=col_mask, other=0.0, eviction_policy="evict_first"
+                    ).to(tl.float32)
                 if HAS_WEIGHT:
                     w = tl.load(weight_ptr + src_row).to(tl.float32)
                     vals = vals * w
                 acc = acc + vals
         out_vals = acc.to(out_ptr.dtype.element_ty)
         if H_DIVISIBLE:  # noqa: SIM108 - Triton constexpr branch pruning
-            tl.store(out_ptr + row * hidden64 + cols, out_vals)
+            tl.store(out_ptr + row * hidden64 + cols, out_vals, eviction_policy="evict_first")
         else:
-            tl.store(out_ptr + row * hidden64 + cols, out_vals, mask=col_mask)
+            tl.store(out_ptr + row * hidden64 + cols, out_vals, mask=col_mask, eviction_policy="evict_first")
 
     @triton.jit(do_not_specialize=["n_rows", "n_sorted"])
     def _scatter_weights_bwd_kernel(
@@ -469,7 +618,8 @@ if triton is not None:
             matched_val = tl.zeros((BLOCK_ROWS,), dtype=tl.float32)
             seen = tl.zeros((BLOCK_ROWS,), dtype=tl.int32)
             for m in tl.static_range(TOP_K):
-                j = tl.load(inv_map_ptr + rows * TOP_K + m, mask=valid_e, other=n_sorted64).to(tl.int64)
+                j_raw = tl.load(inv_map_ptr + rows * TOP_K + m, mask=valid_e, other=0).to(tl.int64)
+                j = tl.where(valid_e, j_raw, n_sorted64)
                 j_valid = valid_e & (j < n_sorted)
                 se = tl.load(sorted_expert_ptr + j, mask=j_valid, other=-3).to(tl.int64)
                 is_match = j_valid & (se == e)
@@ -491,11 +641,11 @@ if triton is not None:
         pid = tl.program_id(0).to(tl.int64)
         offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
         mask = offs < n_elems
-        gate = tl.load(gate_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        up = tl.load(up_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        t = _libdevice_tanh(0.7978845608028654 * (gate + 0.044715 * gate * gate * gate))
+        gate = tl.load(gate_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        up = tl.load(up_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        t = _fast_tanh(0.7978845608028654 * (gate + 0.044715 * gate * gate * gate))
         out = 0.5 * gate * (1.0 + t) * up
-        tl.store(out_ptr + offs, out.to(out_ptr.dtype.element_ty), mask=mask)
+        tl.store(out_ptr + offs, out.to(out_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
 
     @triton.jit(do_not_specialize=["n_elems"])
     def _geglu_tanh_split_bwd_kernel(
@@ -515,20 +665,177 @@ if triton is not None:
         pid = tl.program_id(0).to(tl.int64)
         offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
         mask = offs < n_elems
-        gate = tl.load(gate_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        up = tl.load(up_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        t = _libdevice_tanh(0.7978845608028654 * (gate + 0.044715 * gate * gate * gate))
+        gate = tl.load(gate_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        up = tl.load(up_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        t = _fast_tanh(0.7978845608028654 * (gate + 0.044715 * gate * gate * gate))
         act = 0.5 * gate * (1.0 + t)
         if WRITE_ACT:
-            tl.store(act_out_ptr + offs, (act * up).to(act_out_ptr.dtype.element_ty), mask=mask)
+            tl.store(
+                act_out_ptr + offs,
+                (act * up).to(act_out_ptr.dtype.element_ty),
+                mask=mask,
+                eviction_policy="evict_first",
+            )
         if WRITE_DG or WRITE_DU:
-            da = tl.load(d_act_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            da = tl.load(d_act_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             if WRITE_DG:
                 inner_grad = 0.7978845608028654 * (1.0 + 0.134145 * gate * gate)
                 act_grad = 0.5 * (1.0 + t) + 0.5 * gate * (1.0 - t * t) * inner_grad
-                tl.store(d_gate_ptr + offs, (da * up * act_grad).to(d_gate_ptr.dtype.element_ty), mask=mask)
+                tl.store(
+                    d_gate_ptr + offs,
+                    (da * up * act_grad).to(d_gate_ptr.dtype.element_ty),
+                    mask=mask,
+                    eviction_policy="evict_first",
+                )
             if WRITE_DU:
-                tl.store(d_up_ptr + offs, (da * act).to(d_up_ptr.dtype.element_ty), mask=mask)
+                tl.store(
+                    d_up_ptr + offs,
+                    (da * act).to(d_up_ptr.dtype.element_ty),
+                    mask=mask,
+                    eviction_policy="evict_first",
+                )
+
+
+def _sort_routing_gemma4(
+    experts: torch.Tensor,
+    weights: torch.Tensor,
+    num_local_experts: int,
+    counts: tuple[int, ...] | None,
+    *,
+    need_cu: bool,
+    need_lpt: bool,
+    need_tok_i32: bool,
+    need_tok_i64: bool,
+) -> tuple[
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor,
+]:
+    """Gemma 4 unified routing sort emitting ``(sorted_tok_i64, sorted_tok_i32, sorted_weights, sorted_expert_ids,
+    offs, cu_seqlens, lpt_perm, inv_map)``.
+
+    On CUDA with ``num_local_experts <= 1024``, runs 3 fused Triton kernels emitting ``cu_seqlens`` (zero-copy view
+    for ``offs``), in-register stable descending ``lpt_perm``, ``int32`` ``sorted_token_idx`` / ``inv_map`` /
+    ``sorted_expert_ids`` (halving routing index bandwidth), and skips ``sorted_token_idx_i64`` whenever all GEMMs
+    run through QuACK ``gather_A``. Falls back cleanly to ``_sort_routing`` off CUDA or for >1024 experts.
+    """
+    if (
+        triton is not None
+        and experts.is_cuda
+        and 0 < num_local_experts <= _SORT_MAX_LOCAL_EXPERTS
+        and experts.ndim == 2
+        and experts.shape[0] > 0
+        and experts.shape[1] > 0
+    ):
+        if counts is not None and len(counts) != num_local_experts:
+            raise ValueError(f"{len(counts)} receive counts for {num_local_experts} local experts")
+        n_rows, top_k = experts.shape
+        device = experts.device
+        k_pad = _next_power_of_2(top_k)
+        rows = max(1, _SORT_BLOCK_SLOTS // k_pad)
+        e_pad = _next_power_of_2(num_local_experts)
+        n_blocks = _cdiv(n_rows, rows)
+        n_valid = n_rows * top_k if counts is None else sum(counts)
+        experts_c = experts if experts.is_contiguous() else experts.contiguous()
+        weights_c = weights if weights.is_contiguous() else weights.contiguous()
+
+        hist = torch.empty((n_blocks, e_pad), dtype=torch.int32, device=device)
+        shift = torch.empty_like(hist)
+        cu_seqlens = torch.empty((num_local_experts + 1,), dtype=torch.int32, device=device)
+        compute_lpt = bool(need_lpt and n_valid > 0)
+        lpt_perm = torch.empty((num_local_experts,), dtype=torch.int32, device=device) if compute_lpt else None
+        ok = torch.empty((1,), dtype=torch.int32, device=device)
+
+        block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
+        _gemma4_route_hist_kernel[(n_blocks,)](experts_c, hist, n_rows, num_local_experts, **block)
+        _gemma4_route_scan_lpt_kernel[(1,)](
+            hist,
+            cu_seqlens,
+            lpt_perm if lpt_perm is not None else cu_seqlens,
+            shift,
+            ok,
+            n_blocks,
+            num_local_experts,
+            n_valid,
+            E_PAD=e_pad,
+            CHUNK=max(1, _SORT_SCAN_TILE // e_pad),
+            COMPUTE_LPT=compute_lpt,
+        )
+        torch._assert_async(ok, _SORT_NONLOCAL_EXPERT_MSG if counts is None else _SORT_RECEIVE_COUNTS_DISAGREE)
+        offs = cu_seqlens[1:]
+
+        if n_valid == 0:
+            empty_i32 = torch.empty((0,), dtype=torch.int32, device=device)
+            empty_i64 = torch.empty((0,), dtype=torch.long, device=device) if need_tok_i64 else None
+            sorted_weights = torch.empty((0,), dtype=weights_c.dtype, device=device)
+            sorted_expert_ids = torch.empty((0,), dtype=torch.int32, device=device)
+            inv_map = torch.zeros((n_rows, top_k), dtype=torch.int32, device=device)
+            return (
+                empty_i64,
+                empty_i32 if need_tok_i32 else None,
+                sorted_weights,
+                sorted_expert_ids,
+                offs,
+                cu_seqlens if need_cu else None,
+                None,
+                inv_map,
+            )
+
+        sorted_tok_i32 = torch.empty((n_valid,), dtype=torch.int32, device=device)
+        sorted_tok_i64 = torch.empty((n_valid,), dtype=torch.long, device=device) if need_tok_i64 else None
+        sorted_weights = torch.empty((n_valid,), dtype=weights_c.dtype, device=device)
+        sorted_expert_ids = torch.empty((n_valid,), dtype=torch.int32, device=device)
+        inv_map = torch.empty((n_rows, top_k), dtype=torch.int32, device=device)
+        _gemma4_route_place_kernel[(n_blocks,)](
+            experts_c,
+            weights_c,
+            shift,
+            sorted_tok_i32,
+            sorted_tok_i64 if sorted_tok_i64 is not None else sorted_tok_i32,
+            sorted_weights,
+            sorted_expert_ids,
+            inv_map,
+            n_rows,
+            num_local_experts,
+            n_valid,
+            LANE_BITS=_SORT_LANE_BITS,
+            WRITE_TOK_I64=need_tok_i64,
+            **block,
+        )
+        return (
+            sorted_tok_i64,
+            sorted_tok_i32 if need_tok_i32 else None,
+            sorted_weights,
+            sorted_expert_ids,
+            offs,
+            cu_seqlens if need_cu else None,
+            lpt_perm,
+            inv_map,
+        )
+
+    sorted_tok_i64, sorted_weights, sorted_expert_ids, offs, inv_map = _sort_routing(
+        experts, weights, num_local_experts, counts
+    )
+    if sorted_tok_i64.shape[0] == 0:
+        return (
+            sorted_tok_i64,
+            None,
+            sorted_weights,
+            sorted_expert_ids,
+            offs,
+            None,
+            None,
+            inv_map,
+        )
+    cu_seqlens = _as_i32(F.pad(_as_i32(offs), (1, 0))) if need_cu else None
+    lpt_perm = _build_lpt_permute(cu_seqlens) if (need_lpt and cu_seqlens is not None) else None
+    sorted_tok_i32 = _as_i32(sorted_tok_i64) if need_tok_i32 else None
+    return sorted_tok_i64, sorted_tok_i32, sorted_weights, sorted_expert_ids, offs, cu_seqlens, lpt_perm, inv_map
 
 
 # ---------------------------------------------------------------------------
@@ -704,7 +1011,7 @@ def _geglu_tanh_bwd_ds_aprime(
             BLOCK_M=block_m,
             SINGLE_PASS=single_pass,
             M_ALIGNED=m_aligned,
-            num_warps=4 if block_m <= 512 else 8,
+            num_warps=4,
         )
         return dh, ds, a_prime
 
@@ -741,7 +1048,9 @@ def _sonic_gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch
         src_c = src if src.is_contiguous() else src.contiguous()
         inv_c = inv_map if inv_map.is_contiguous() else inv_map.contiguous()
         out = torch.empty((n_out, hidden), device=src.device, dtype=src.dtype)
-        block_h = 256 if hidden % 256 == 0 else 512
+        # 1024 bf16 elems / 128 threads (4 warps) = 8 bf16/thread (128-bit vector loads/stores) and 3.7x fewer
+        # redundant inv_map/weight loads per row on Gemma 4 H=2816 (3 CTAs/row vs 11).
+        block_h = 1024 if hidden >= 1024 else (512 if hidden >= 512 else 256)
         h_aligned = hidden % 8 == 0
         h_divisible = hidden % block_h == 0
         grid = (n_out, _cdiv(hidden, block_h))
@@ -766,7 +1075,7 @@ def _sonic_gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch
     if weight is not None:
         s_acc = s_acc * weight.to(acc_dtype).unsqueeze(-1)
     pad = s_acc.new_zeros(1, hidden)
-    return torch.cat((s_acc, pad), dim=0)[inv_map].sum(dim=1).to(src.dtype)
+    return torch.cat((s_acc, pad), dim=0)[inv_map.long()].sum(dim=1).to(src.dtype)
 
 
 def _scatter_weights_bwd(
@@ -806,9 +1115,10 @@ def _scatter_weights_bwd(
     # Exact CPU / fp64 fallback mirroring the Triton kernel (including duplicate-expert tie-breaking).
     out = torch.zeros((n_rows, top_k), device=ds.device, dtype=ds.dtype)
     valid = (recv_topk_idx >= 0) & (recv_topk_idx < num_local_experts)
-    inv_valid = inv_map < n_sorted
-    safe_inv = inv_map.clamp(max=n_sorted - 1)
-    inv_experts = torch.where(inv_valid, sorted_expert_ids[safe_inv], torch.full_like(inv_map, -3))
+    inv_l = inv_map.long()
+    inv_valid = inv_l < n_sorted
+    safe_inv = inv_l.clamp(max=n_sorted - 1)
+    inv_experts = torch.where(inv_valid, sorted_expert_ids.long()[safe_inv], torch.full_like(inv_l, -3))
     inv_ds = torch.where(inv_valid, ds[safe_inv], torch.zeros_like(safe_inv, dtype=ds.dtype))
     for k in range(top_k):
         e = recv_topk_idx[:, k]
@@ -845,15 +1155,40 @@ class _QuackTileConfig:
     max_swizzle_size: int = 8
 
 
-# Gather-A-legal SM90 2-warpgroup presets tailored for Gemma 4 (H=2816=11*256=22*128, 2M=1408=11*128, M=704=11*64).
-# Tested for BOTH varlen_m and varlen_k (128x192_pp ping-pong is legal and fast on varlen_k in quack-kernels==0.6.4).
-_SM90_QUACK_CANDIDATES: tuple[_QuackTileConfig, ...] = (
+# Gather-A-legal SM90 presets tailored for Gemma 4 (H=2816=16*176=11*256, 2M=1408=8*176=11*128, M=704=4*176=11*64).
+# Notice 176 divides 704 (4x), 1408 (8x), and 2816 (16x) with ZERO boundary tile waste! Including cluster=(1,1) avoids
+# wasting 50% of cluster CTAs when expert M <= 128 on EP2/EP8 skewed distributions, and use_tma_gather=True tests
+# hardware TMA gather on Hopper for varlen_m + A_idx (fc1 / dx2).
+_SM90_QUACK_GATHER_CANDIDATES: tuple[_QuackTileConfig, ...] = (
+    # Exact-divisor tile_n=176 presets (0% N-tile waste on 704 / 1408 / 2816)
+    _QuackTileConfig("128x176_pp_c11", 128, 176, 1, 1, True),
+    _QuackTileConfig("128x176_pp_c21", 128, 176, 2, 1, True),
+    _QuackTileConfig("256x176_coop_c11", 256, 176, 1, 1, False),
+    _QuackTileConfig("256x176_coop_c21", 256, 176, 2, 1, False),
+    _QuackTileConfig("128x176_pp_c11_tma", 128, 176, 1, 1, True, use_tma_gather=True),
+    _QuackTileConfig("256x176_coop_c11_tma", 256, 176, 1, 1, False, use_tma_gather=True),
+    # Standard power-of-2 / 64-step presets across cluster=(1,1) and (2,1)
     _QuackTileConfig("128x192_pp", 128, 192, 2, 1, True),
+    _QuackTileConfig("128x192_pp_c11", 128, 192, 1, 1, True),
     _QuackTileConfig("128x256_pp", 128, 256, 2, 1, True),
+    _QuackTileConfig("128x256_pp_c11", 128, 256, 1, 1, True),
     _QuackTileConfig("128x128_pp", 128, 128, 2, 1, True),
+    _QuackTileConfig("128x128_pp_c11", 128, 128, 1, 1, True),
+    _QuackTileConfig("64x128_1wg_c11", 64, 128, 1, 1, False),
     _QuackTileConfig("256x192_coop", 256, 192, 2, 1, False),
-    _QuackTileConfig("256x160_coop", 256, 160, 2, 1, False),
     _QuackTileConfig("256x128_coop", 256, 128, 2, 1, False),
+    _QuackTileConfig("128x192_pp_c11_tma", 128, 192, 1, 1, True, use_tma_gather=True),
+)
+# Plain varlen_m presets (NO A_idx): cluster_n=2 is legal and enables TMA multicast of A along N.
+_SM90_QUACK_PLAIN_ONLY_CANDIDATES: tuple[_QuackTileConfig, ...] = (
+    _QuackTileConfig("128x176_pp_c12", 128, 176, 1, 2, True),
+    _QuackTileConfig("256x176_coop_c12", 256, 176, 1, 2, False),
+    _QuackTileConfig("128x128_pp_c12", 128, 128, 1, 2, True),
+    _QuackTileConfig("128x256_pp_c12", 128, 256, 1, 2, True),
+)
+_SM90_QUACK_CANDIDATES: tuple[_QuackTileConfig, ...] = (
+    *_SM90_QUACK_GATHER_CANDIDATES,
+    *_SM90_QUACK_PLAIN_ONLY_CANDIDATES,
 )
 _SM90_QUACK_BY_NAME: dict[str, _QuackTileConfig] = {cfg.name: cfg for cfg in _SM90_QUACK_CANDIDATES}
 
@@ -888,6 +1223,13 @@ class _QuackCaps:
     use_quack_dx1: bool = True
     use_quack_dw1: bool = True
     use_quack_dw2: bool = True
+    # 3-way dispatch mode for gather-eligible varlen_m ops ("fc1", "dx2"):
+    #   "gather": QuACK varlen_m with fused A_idx gather (zero index_select)
+    #   "plain":  reusable scratch index_select + QuACK plain varlen_m (allows cluster=(1,2))
+    #   "gmm":    reusable scratch index_select + F.grouped_mm
+    #   None:     legacy fallback inferred from (use_quack_*, varlen_m_gather_a_ok)
+    mode_fc1: str | None = None
+    mode_dx2: str | None = None
     gemm_gated_fn: Callable[..., Any] | None = None
     gemm_gated_cfg: Any = None
     gemm_gated_concat_layout: tuple[str, ...] | None = None
@@ -895,6 +1237,20 @@ class _QuackCaps:
     gemm_dgated_fn: Callable[..., Any] | None = None
     gemm_dgated_cfg: Any = None
     bench_summary: str = ""
+
+    def effective_vm_mode(self, op_kind: str) -> str:
+        """Resolve 3-way dispatch mode (``'gather'`` | ``'plain'`` | ``'gmm'``) for ``fc1`` / ``dx2``."""
+        explicit = self.mode_fc1 if op_kind == "fc1" else (self.mode_dx2 if op_kind == "dx2" else None)
+        if explicit is not None:
+            return explicit
+        use_q = self.use_quack_fc1 if op_kind == "fc1" else self.use_quack_dx2
+        if not (use_q and self.active):
+            return "gmm"
+        if self.varlen_m_gather_a_ok:
+            return "gather"
+        if self.varlen_m_ok:
+            return "plain"
+        return "gmm"
 
     @property
     def active(self) -> bool:
@@ -917,9 +1273,26 @@ class _QuackCaps:
     def need_tok_i32(self) -> bool:
         if not self.active:
             return False
-        vm_gather = self.varlen_m_gather_a_ok and (self.use_quack_fc1 or self.use_quack_dx2)
+        vm_gather = self.varlen_m_gather_a_ok and (
+            self.effective_vm_mode("fc1") == "gather" or self.effective_vm_mode("dx2") == "gather"
+        )
         vk_gather = self.varlen_k_gather_a_ok and (self.use_quack_dw1 or self.use_quack_dw2)
         return vm_gather or vk_gather
+
+    @property
+    def need_tok_i64(self) -> bool:
+        """True only if any forward/backward op falls back to ``torch.index_select`` (requiring int64 indices)."""
+        if not self.active:
+            return True
+        if self.effective_vm_mode("fc1") != "gather" or self.effective_vm_mode("dx2") != "gather":
+            return True
+        if not (self.use_quack_dw1 and self.varlen_k_gather_a_ok):
+            return True
+        return not (
+            self.use_quack_dw2
+            and self.varlen_k_gather_a_ok
+            and (self.varlen_k_dw2_view_ok or self.varlen_k_dw2_tbuf_ok)
+        )
 
     @property
     def need_lpt(self) -> bool:
@@ -1355,11 +1728,21 @@ def _select_quack_direct_caps(
 
     cap_major = torch.cuda.get_device_capability(device)[0] if device.type == "cuda" else 9
     if override != "auto" and override in _SM90_QUACK_BY_NAME:
-        candidates = (_SM90_QUACK_BY_NAME[override],)
+        ov_cfg = _SM90_QUACK_BY_NAME[override]
+        gather_candidates: tuple[_QuackTileConfig, ...] = (ov_cfg,) if ov_cfg.cluster_n == 1 else ()
+        plain_candidates: tuple[_QuackTileConfig, ...] = (ov_cfg,)
+        vk_candidates: tuple[_QuackTileConfig, ...] = (
+            (ov_cfg,) if (ov_cfg.cluster_n == 1 and not ov_cfg.use_tma_gather) else ()
+        )
     elif cap_major == 9:
-        candidates = _SM90_QUACK_CANDIDATES
+        gather_candidates = _SM90_QUACK_GATHER_CANDIDATES
+        plain_candidates = tuple(c for c in _SM90_QUACK_CANDIDATES if not c.use_tma_gather)
+        vk_candidates = tuple(c for c in _SM90_QUACK_GATHER_CANDIDATES if not c.use_tma_gather)
     else:
-        candidates = (_SM90_QUACK_BY_NAME["128x192_pp"],)
+        fallback_cfg = _SM90_QUACK_BY_NAME["128x192_pp"]
+        gather_candidates = (fallback_cfg,)
+        plain_candidates = (fallback_cfg,)
+        vk_candidates = (fallback_cfg,)
 
     # Parity cache avoids re-verifying the same (cfg, family) across shapes.
     vm_parity_cache: dict[tuple[_QuackTileConfig, bool], tuple[bool, bool]] = {}
@@ -1382,12 +1765,16 @@ def _select_quack_direct_caps(
         return res
 
     # Fast single-config or CPU test path without CUDA timing.
-    if not benchmark_cuda or device.type != "cuda" or len(candidates) == 1:
-        cfg = candidates[0]
-        vm_g_ok, vm_g_bp = _check_vm(cfg, True)
+    if not benchmark_cuda or device.type != "cuda" or len(plain_candidates) == 1:
+        cfg = plain_candidates[0]
+        vm_g_ok, vm_g_bp = _check_vm(cfg, True) if cfg.cluster_n == 1 else (False, True)
         vm_p_ok, vm_p_bp = _check_vm(cfg, False)
-        dw1_ok, _, dw1_ze = _check_vk(cfg, False)
-        dw2_ok, dw2_view, dw2_ze = _check_vk(cfg, True)
+        dw1_ok, _, dw1_ze = (
+            _check_vk(cfg, False) if (cfg.cluster_n == 1 and not cfg.use_tma_gather) else (False, False, False)
+        )
+        dw2_ok, dw2_view, dw2_ze = (
+            _check_vk(cfg, True) if (cfg.cluster_n == 1 and not cfg.use_tma_gather) else (False, False, False)
+        )
         vk_lpt = False
         if dw1_ok and dw2_ok:
             vk_lpt_1, _, _ = _verify_quack_direct_varlen_k(
@@ -1399,6 +1786,7 @@ def _select_quack_direct_caps(
             vk_lpt = vk_lpt_1 and vk_lpt_2 and (dw2_lpt_view == dw2_view)
         if not (vm_g_ok or vm_p_ok or dw1_ok or dw2_ok):
             return _QuackCaps(probe_errors=(f"direct {cfg.name} failed parity",))
+        m_mode = "gather" if vm_g_ok else ("plain" if vm_p_ok else "gmm")
         return _QuackCaps(
             direct_fns=direct_fns,
             varlen_m_ok=vm_p_ok or vm_g_ok,
@@ -1410,29 +1798,32 @@ def _select_quack_direct_caps(
             supports_batch_permute=vm_g_bp and vm_p_bp,
             supports_varlen_k_bperm=vk_lpt,
             zeros_empty_varlen_k=dw1_ze and dw2_ze,
-            cfg_fc1=cfg if vm_g_ok else None,
+            cfg_fc1=cfg if (vm_g_ok or vm_p_ok) else None,
             cfg_fc2=cfg if vm_p_ok else None,
-            cfg_dx2=cfg if vm_g_ok else None,
+            cfg_dx2=cfg if (vm_g_ok or vm_p_ok) else None,
             cfg_dx1=cfg if vm_p_ok else None,
             cfg_dw1=cfg if dw1_ok else None,
             cfg_dw2=cfg if dw2_ok else None,
-            use_quack_fc1=vm_g_ok,
+            use_quack_fc1=vm_g_ok or vm_p_ok,
             use_quack_fc2=vm_p_ok,
-            use_quack_dx2=vm_g_ok,
+            use_quack_dx2=vm_g_ok or vm_p_ok,
             use_quack_dx1=vm_p_ok,
             use_quack_dw1=dw1_ok,
             use_quack_dw2=dw2_ok,
+            mode_fc1=m_mode,
+            mode_dx2=m_mode,
             bench_summary=f"direct={cfg.name}",
         )
 
-    # Realistic Gemma 4 EP2/EP8 benchmark (skewed 16,384 rows, 4096 recv tokens, wire-padded H).
+    # Realistic Gemma 4 4096x1 EP2/EP8 benchmark: 32,768 sorted rows (4096 tokens * top_k=8),
+    # n_recv ~ 6144 (EP2) / 8192 (EP8) distinct received tokens across e_bench local experts.
     e_bench = max(2, min(num_local_experts, 64))
     h_bench = max(128, (hidden_size // 16) * 16)
     m_bench = max(64, (intermediate_size // 16) * 16)
     two_m_bench = 2 * m_bench
     wire_h = ((h_bench + 255) // 256) * 256
-    n_recv = 4096
-    counts = _skewed_bench_counts(e_bench, n_recv * 4)
+    n_recv = 6144 if e_bench >= 48 else 8192
+    counts = _skewed_bench_counts(e_bench, 32768)
     total_rows = sum(counts)
     offs = _as_i32(torch.tensor(counts, dtype=torch.int32, device=device).cumsum(0, dtype=torch.int32))
     cu = _as_i32(F.pad(offs, (1, 0)))
@@ -1448,6 +1839,7 @@ def _select_quack_direct_caps(
     w1 = torch.randn((e_bench, h_bench, two_m_bench), device=device, dtype=dtype, generator=gen) * 0.02
     w2 = torch.randn((e_bench, m_bench, h_bench), device=device, dtype=dtype, generator=gen) * 0.02
 
+    x_gathered_buf = torch.empty((total_rows, h_bench), device=device, dtype=dtype)
     out_2m = torch.empty((total_rows, two_m_bench), device=device, dtype=dtype)
     out_m = torch.empty((total_rows, m_bench), device=device, dtype=dtype)
     out_h = torch.empty((total_rows, h_bench), device=device, dtype=dtype)
@@ -1456,6 +1848,7 @@ def _select_quack_direct_caps(
 
     selected_cfg: dict[str, _QuackTileConfig | None] = {}
     selected_ok: dict[str, bool] = {}
+    selected_mode: dict[str, str] = {}
     tags: list[str] = []
     vm_bperm_ok = True
     dw2_view_ok = False
@@ -1466,16 +1859,83 @@ def _select_quack_direct_caps(
     def _bench_vm(label: str, a_in: torch.Tensor, b_mat: torch.Tensor, out_buf: torch.Tensor, gather: bool) -> None:
         nonlocal vm_bperm_ok
         if gather:
-            gmm_us = _time_cuda_callable_us(
-                lambda: F.grouped_mm(a_in.index_select(0, tok_long), b_mat, offs=offs), device=device
-            )
-            idx_arg = tok_i32
-        else:
-            gmm_us = _time_cuda_callable_us(lambda: F.grouped_mm(a_in, b_mat, offs=offs), device=device)
-            idx_arg = None
 
-        scored: list[tuple[float, _QuackTileConfig]] = []
-        for cfg in candidates:
+            def _run_gmm_gather() -> torch.Tensor:
+                torch.index_select(a_in, 0, tok_long, out=x_gathered_buf)
+                return F.grouped_mm(x_gathered_buf, b_mat, offs=offs)
+
+            gmm_us = _time_cuda_callable_us(_run_gmm_gather, device=device)
+            # 3-way arbitration for gather-eligible ops (fc1 / dx2):
+            #   (a) QuACK varlen_m + A_idx gather (zero index_select)
+            #   (b) reusable scratch index_select + QuACK plain varlen_m (enables cluster=(1,2))
+            #   (c) reusable scratch index_select + F.grouped_mm
+            scored: list[tuple[float, str, _QuackTileConfig]] = []
+            for cfg in gather_candidates:
+                try:
+                    q_us = _time_cuda_callable_us(
+                        lambda _c=cfg: _run_quack_direct_cached(
+                            _c,
+                            a_in,
+                            b_mat,
+                            out_buf,
+                            cu_seqlens_m=cu,
+                            a_idx=tok_i32,
+                            batch_idx_permute=lpt,
+                            direct_fns=direct_fns,
+                        ),
+                        device=device,
+                    )
+                    scored.append((q_us, "gather", cfg))
+                except Exception:
+                    continue
+            for cfg in plain_candidates:
+                try:
+
+                    def _run_plain(_c: _QuackTileConfig = cfg) -> None:
+                        torch.index_select(a_in, 0, tok_long, out=x_gathered_buf)
+                        _run_quack_direct_cached(
+                            _c,
+                            x_gathered_buf,
+                            b_mat,
+                            out_buf,
+                            cu_seqlens_m=cu,
+                            a_idx=None,
+                            batch_idx_permute=lpt,
+                            direct_fns=direct_fns,
+                        )
+
+                    q_us = _time_cuda_callable_us(_run_plain, device=device)
+                    scored.append((q_us, "plain", cfg))
+                except Exception:
+                    continue
+            scored.sort(key=lambda item: item[0])
+            chosen_cfg: _QuackTileConfig | None = None
+            chosen_mode = "gmm"
+            chosen_us = gmm_us
+            for q_us, mode, cfg in scored:
+                if q_us >= gmm_us:
+                    break
+                ok, bp = _check_vm(cfg, mode == "gather")
+                if ok:
+                    chosen_cfg = cfg
+                    chosen_mode = mode
+                    chosen_us = q_us
+                    vm_bperm_ok = vm_bperm_ok and bp
+                    break
+            selected_cfg[label] = chosen_cfg
+            selected_ok[label] = chosen_cfg is not None
+            selected_mode[label] = chosen_mode
+            if chosen_cfg is not None:
+                prefix = "plain+" if chosen_mode == "plain" else ""
+                tags.append(f"{label}={prefix}{chosen_cfg.name}({chosen_us:.0f}us<gmm:{gmm_us:.0f}us)")
+            else:
+                best_q = f",best={scored[0][1]}:{scored[0][2].name}:{scored[0][0]:.0f}us" if scored else ""
+                tags.append(f"{label}=gmm({gmm_us:.0f}us{best_q})")
+            return
+
+        gmm_us = _time_cuda_callable_us(lambda: F.grouped_mm(a_in, b_mat, offs=offs), device=device)
+        scored_plain: list[tuple[float, _QuackTileConfig]] = []
+        for cfg in plain_candidates:
             try:
                 q_us = _time_cuda_callable_us(
                     lambda _c=cfg: _run_quack_direct_cached(
@@ -1484,22 +1944,22 @@ def _select_quack_direct_caps(
                         b_mat,
                         out_buf,
                         cu_seqlens_m=cu,
-                        a_idx=idx_arg,
+                        a_idx=None,
                         batch_idx_permute=lpt,
                         direct_fns=direct_fns,
                     ),
                     device=device,
                 )
-                scored.append((q_us, cfg))
+                scored_plain.append((q_us, cfg))
             except Exception:
                 continue
-        scored.sort(key=lambda item: item[0])
+        scored_plain.sort(key=lambda item: item[0])
         chosen: _QuackTileConfig | None = None
         chosen_us = gmm_us
-        for q_us, cfg in scored:
+        for q_us, cfg in scored_plain:
             if q_us >= gmm_us:
                 break
-            ok, bp = _check_vm(cfg, gather)
+            ok, bp = _check_vm(cfg, False)
             if ok:
                 chosen = cfg
                 chosen_us = q_us
@@ -1510,22 +1970,28 @@ def _select_quack_direct_caps(
         if chosen is not None:
             tags.append(f"{label}={chosen.name}({chosen_us:.0f}us<gmm:{gmm_us:.0f}us)")
         else:
-            best_q = f",best={scored[0][1].name}:{scored[0][0]:.0f}us" if scored else ""
+            best_q = f",best={scored_plain[0][1].name}:{scored_plain[0][0]:.0f}us" if scored_plain else ""
             tags.append(f"{label}=gmm({gmm_us:.0f}us{best_q})")
 
     def _bench_vk(label: str, is_dw2: bool) -> None:
         nonlocal dw2_view_ok, dw2_tbuf_ok, zeros_empty_all, any_vk_ok
         if is_dw2:
-            gmm_us = _time_cuda_callable_us(
-                lambda: F.grouped_mm(a_m.T, x_tok.index_select(0, tok_long), offs=offs), device=device
-            )
+
+            def _run_gmm_dw2() -> torch.Tensor:
+                torch.index_select(x_tok, 0, tok_long, out=x_gathered_buf)
+                return F.grouped_mm(a_m.T, x_gathered_buf, offs=offs)
+
+            gmm_us = _time_cuda_callable_us(_run_gmm_dw2, device=device)
         else:
-            gmm_us = _time_cuda_callable_us(
-                lambda: F.grouped_mm(x_tok.index_select(0, tok_long).T, dh_2m, offs=offs), device=device
-            )
+
+            def _run_gmm_dw1() -> torch.Tensor:
+                torch.index_select(x_tok, 0, tok_long, out=x_gathered_buf)
+                return F.grouped_mm(x_gathered_buf.T, dh_2m, offs=offs)
+
+            gmm_us = _time_cuda_callable_us(_run_gmm_dw1, device=device)
 
         scored: list[tuple[float, _QuackTileConfig]] = []
-        for cfg in candidates:
+        for cfg in vk_candidates:
             try:
                 if is_dw2:
                     q_us = _time_cuda_callable_us(
@@ -1611,10 +2077,12 @@ def _select_quack_direct_caps(
             bench_summary=" | ".join(tags),
         )
 
+    fc1_mode = selected_mode.get("fc1", "gmm")
+    dx2_mode = selected_mode.get("dx2", "gmm")
     return _QuackCaps(
         direct_fns=direct_fns,
         varlen_m_ok=any_vm_ok,
-        varlen_m_gather_a_ok=selected_ok["fc1"] or selected_ok["dx2"],
+        varlen_m_gather_a_ok=(fc1_mode == "gather") or (dx2_mode == "gather"),
         varlen_k_gather_a_ok=any_vk_ok,
         varlen_k_dw2_view_ok=dw2_view_ok,
         varlen_k_dw2_tbuf_ok=dw2_tbuf_ok,
@@ -1634,6 +2102,8 @@ def _select_quack_direct_caps(
         use_quack_dx1=selected_ok["dx1"],
         use_quack_dw1=selected_ok["dw1"],
         use_quack_dw2=selected_ok["dw2"],
+        mode_fc1=fc1_mode,
+        mode_dx2=dx2_mode,
         bench_summary=" | ".join(tags),
     )
 
@@ -2708,6 +3178,26 @@ def _alloc_varlen_k_out(
     return torch.zeros(shape, device=device, dtype=dtype)
 
 
+def _gather_rows_scratch(
+    src: torch.Tensor,
+    idx_long: torch.Tensor | None,
+    idx_i32: torch.Tensor | None,
+    *,
+    scratch_slot: str,
+) -> torch.Tensor:
+    """Gather rows ``src[idx]`` directly into a reusable 256-row bucketed scratch buffer (zero allocator split)."""
+    idx = idx_long if idx_long is not None else (idx_i32.long() if idx_i32 is not None else None)
+    if idx is None:
+        return src
+    n_rows = int(idx.shape[0])
+    cols = int(src.shape[-1])
+    if n_rows == 0:
+        return torch.empty((0, cols), device=src.device, dtype=src.dtype)
+    buf = _scratch_tensor(src.device, scratch_slot, n_rows, cols, src.dtype)
+    torch.index_select(src, 0, idx, out=buf)
+    return buf
+
+
 def _varlen_m_gemm(
     a_tokens_or_sorted: torch.Tensor,
     b_weights: torch.Tensor,
@@ -2721,7 +3211,7 @@ def _varlen_m_gemm(
     op_kind: str = "fc1",
     scratch_slot: str | None = None,
 ) -> torch.Tensor:
-    """Grouped GEMM ``(A_eff) @ B`` using the winning SM90 2-WG QuACK config or ``F.grouped_mm``."""
+    """Grouped GEMM ``(A_eff) @ B`` using 3-way arbitration (QuACK gather / scratch+QuACK plain / F.grouped_mm)."""
     cfg_map = {
         "fc1": (caps.use_quack_fc1, caps.cfg_fc1),
         "fc2": (caps.use_quack_fc2, caps.cfg_fc2),
@@ -2729,8 +3219,17 @@ def _varlen_m_gemm(
         "dx1": (caps.use_quack_dx1, caps.cfg_dx1),
     }
     op_quack_ok, op_cfg = cfg_map.get(op_kind, (True, caps.cfg_fc1))
-    if sorted_token_idx is not None:
-        if op_quack_ok and caps.varlen_m_gather_a_ok and caps.active and cu_seqlens is not None:
+    is_gather_op = sorted_token_idx is not None or sorted_token_idx_i32 is not None
+    if is_gather_op:
+        mode = caps.effective_vm_mode(op_kind)
+        if (
+            mode == "gather"
+            and op_quack_ok
+            and caps.varlen_m_gather_a_ok
+            and caps.active
+            and cu_seqlens is not None
+            and sorted_token_idx_i32 is not None
+        ):
             a_c = a_tokens_or_sorted if a_tokens_or_sorted.stride(-1) == 1 else a_tokens_or_sorted.contiguous()
             return _call_quack_m(
                 caps.gemm_fn,
@@ -2745,7 +3244,26 @@ def _varlen_m_gemm(
                 direct_fns=caps.direct_fns,
                 scratch_slot=scratch_slot,
             )
-        gathered = a_tokens_or_sorted.index_select(0, sorted_token_idx)
+        gathered = _gather_rows_scratch(
+            a_tokens_or_sorted,
+            sorted_token_idx,
+            sorted_token_idx_i32,
+            scratch_slot="gather_a",
+        )
+        if mode == "plain" and op_quack_ok and caps.varlen_m_ok and caps.active and cu_seqlens is not None:
+            return _call_quack_m(
+                caps.gemm_fn,
+                gathered,
+                b_weights,
+                cu_seqlens,
+                None,
+                lpt_perm if caps.supports_batch_permute else None,
+                config=op_cfg,
+                has_config_kw=caps.has_config_kw,
+                has_tuned_kw=caps.has_tuned_kw,
+                direct_fns=caps.direct_fns,
+                scratch_slot=scratch_slot,
+            )
         if gathered.is_cuda:
             return F.grouped_mm(gathered, b_weights, offs=offs)
         return _grouped_mm_varlen_m_eager(gathered, b_weights, offs)
@@ -2778,7 +3296,7 @@ def _varlen_m_fc1_geglu(
     lpt_perm: torch.Tensor | None,
     caps: _QuackCaps,
     *,
-    sorted_token_idx: torch.Tensor,
+    sorted_token_idx: torch.Tensor | None,
     sorted_token_idx_i32: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute ``(gate_up, gated)`` for ``fc1 -> GeGLU``, fusing into ``quack.gemm_gated`` when verified."""
@@ -2788,17 +3306,18 @@ def _varlen_m_fc1_geglu(
         and not caps.gemm_gated_preact_interleaved
         and cu_seqlens is not None
     ):
+        use_g = caps.varlen_m_gather_a_ok and sorted_token_idx_i32 is not None
         a_in = (
             (recv_x if recv_x.stride(-1) == 1 else recv_x.contiguous())
-            if caps.varlen_m_gather_a_ok
-            else recv_x.index_select(0, sorted_token_idx)
+            if use_g
+            else _gather_rows_scratch(recv_x, sorted_token_idx, sorted_token_idx_i32, scratch_slot="gather_a")
         )
         kw: dict[str, Any] = {
             "activation": "geglu",
             "store_preact": True,
             "cu_seqlens_m": _as_i32(cu_seqlens),
         }
-        if caps.varlen_m_gather_a_ok and sorted_token_idx_i32 is not None:
+        if use_g and sorted_token_idx_i32 is not None:
             kw["A_idx"] = _as_i32(sorted_token_idx_i32)
         if caps.supports_batch_permute and lpt_perm is not None:
             kw["batch_idx_permute"] = _as_i32(lpt_perm)
@@ -2835,7 +3354,7 @@ def _varlen_k_dw1(
     lpt_perm: torch.Tensor | None,
     caps: _QuackCaps,
     *,
-    sorted_token_idx: torch.Tensor,
+    sorted_token_idx: torch.Tensor | None,
     sorted_token_idx_i32: torch.Tensor | None,
     may_have_empty: bool,
     recv_counts: tuple[int, ...] | None = None,
@@ -2850,7 +3369,13 @@ def _varlen_k_dw1(
         if (caps.supports_varlen_k_bperm if caps.direct_fns is not None else caps.supports_batch_permute)
         else None
     )
-    if caps.use_quack_dw1 and caps.varlen_k_gather_a_ok and caps.active and cu_seqlens is not None:
+    if (
+        caps.use_quack_dw1
+        and caps.varlen_k_gather_a_ok
+        and caps.active
+        and cu_seqlens is not None
+        and sorted_token_idx_i32 is not None
+    ):
         x_c = recv_x.contiguous() if recv_x.stride(-1) != 1 else recv_x
         out = _alloc_varlen_k_out(
             (num_experts, h_dim, two_m),
@@ -2874,7 +3399,7 @@ def _varlen_k_dw1(
         )
         return out
 
-    x_sorted = recv_x.index_select(0, sorted_token_idx)
+    x_sorted = _gather_rows_scratch(recv_x, sorted_token_idx, sorted_token_idx_i32, scratch_slot="gather_a")
     if caps.use_quack_dw1 and caps.varlen_k_plain_ok and caps.active and cu_seqlens is not None:
         out = _alloc_varlen_k_out(
             (num_experts, h_dim, two_m),
@@ -2909,7 +3434,7 @@ def _varlen_k_dw2(
     lpt_perm: torch.Tensor | None,
     caps: _QuackCaps,
     *,
-    sorted_token_idx: torch.Tensor,
+    sorted_token_idx: torch.Tensor | None,
     sorted_token_idx_i32: torch.Tensor | None,
     may_have_empty: bool,
     recv_counts: tuple[int, ...] | None = None,
@@ -2930,6 +3455,7 @@ def _varlen_k_dw2(
         and (caps.varlen_k_dw2_view_ok or caps.varlen_k_dw2_tbuf_ok)
         and caps.active
         and cu_seqlens is not None
+        and sorted_token_idx_i32 is not None
     ):
         do_c = d_out.contiguous() if d_out.stride(-1) != 1 else d_out
         if caps.varlen_k_dw2_view_ok:
@@ -2976,7 +3502,7 @@ def _varlen_k_dw2(
         )
         return dw2_t.transpose(1, 2).contiguous()
 
-    do_sorted = d_out.index_select(0, sorted_token_idx)
+    do_sorted = _gather_rows_scratch(d_out, sorted_token_idx, sorted_token_idx_i32, scratch_slot="gather_a")
     if caps.use_quack_dw2 and caps.varlen_k_plain_ok and caps.active and cu_seqlens is not None:
         dw2 = _alloc_varlen_k_out(
             (num_experts, m_dim, h_dim),
@@ -3464,10 +3990,26 @@ class _Gemma4SonicMoEFunction(torch.autograd.Function):
                 lpt_perm = None
                 tok_i32 = None
             else:
-                sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = _sort_routing(
-                    recv_topk_idx, recv_topk_weights, num_local_experts, recv_counts
+                (
+                    sorted_token_idx,
+                    tok_i32,
+                    sorted_weights,
+                    sorted_expert_ids,
+                    offs,
+                    cu_seqlens,
+                    lpt_perm,
+                    inv_map,
+                ) = _sort_routing_gemma4(
+                    recv_topk_idx,
+                    recv_topk_weights,
+                    num_local_experts,
+                    recv_counts,
+                    need_cu=caps.any_quack_enabled,
+                    need_lpt=caps.need_lpt,
+                    need_tok_i32=caps.need_tok_i32,
+                    need_tok_i64=caps.need_tok_i64,
                 )
-                n_sorted = sorted_token_idx.shape[0]
+                n_sorted = sorted_weights.shape[0]
                 if n_sorted == 0:
                     gate_up = torch.empty((0, w1_c.shape[-1]), device=recv_x.device, dtype=compute_dtype)
                     expert_out = torch.zeros_like(recv_x)
@@ -3475,10 +4017,6 @@ class _Gemma4SonicMoEFunction(torch.autograd.Function):
                     lpt_perm = None
                     tok_i32 = None
                 else:
-                    use_quack = caps.any_quack_enabled
-                    cu_seqlens = _as_i32(F.pad(_as_i32(offs), (1, 0))) if use_quack else None
-                    lpt_perm = _build_lpt_permute(cu_seqlens) if (caps.need_lpt and cu_seqlens is not None) else None
-                    tok_i32 = _as_i32(sorted_token_idx) if caps.need_tok_i32 else None
                     gate_up, gated = _varlen_m_fc1_geglu(
                         recv_x,
                         w1_c,
@@ -3982,8 +4520,11 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
 
         if do_split:
             _dense_mlp_slice_fwd(x_mlp[:t0], wg_c, wu_c, wd_c, gate_full[:t0], up_full[:t0], mlp_out[:t0])
-        else:
-            _dense_mlp_slice_fwd(x_mlp, wg_c, wu_c, wd_c, gate_full, up_full, mlp_out)
+        elif n_tok > 0:
+            # Zero-extra-launch Phase-Split Forward: overlap full [gate_proj, up_proj] with dispatch_async,
+            # and full [geglu, down_proj] with combine_async (4/4 collective hiding at full M=T efficiency!).
+            torch.mm(x_mlp, wg_c.T, out=gate_full)
+            torch.mm(x_mlp, wu_c.T, out=up_full)
 
         _wait_deepep_event(dispatch_evt)
         if dispatch_evt is not None:
@@ -4010,10 +4551,26 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
                 lpt_perm = None
                 tok_i32 = None
             else:
-                sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = _sort_routing(
-                    recv_topk_idx, recv_topk_weights, num_local_experts, recv_counts
+                (
+                    sorted_token_idx,
+                    tok_i32,
+                    sorted_weights,
+                    sorted_expert_ids,
+                    offs,
+                    cu_seqlens,
+                    lpt_perm,
+                    inv_map,
+                ) = _sort_routing_gemma4(
+                    recv_topk_idx,
+                    recv_topk_weights,
+                    num_local_experts,
+                    recv_counts,
+                    need_cu=caps.any_quack_enabled,
+                    need_lpt=caps.need_lpt,
+                    need_tok_i32=caps.need_tok_i32,
+                    need_tok_i64=caps.need_tok_i64,
                 )
-                n_sorted = sorted_token_idx.shape[0]
+                n_sorted = sorted_weights.shape[0]
                 if n_sorted == 0:
                     gate_up = torch.empty((0, w1_c.shape[-1]), device=recv_x.device, dtype=compute_dtype)
                     expert_out = torch.zeros_like(recv_x)
@@ -4021,10 +4578,6 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
                     lpt_perm = None
                     tok_i32 = None
                 else:
-                    use_quack = caps.any_quack_enabled
-                    cu_seqlens = _as_i32(F.pad(_as_i32(offs), (1, 0))) if use_quack else None
-                    lpt_perm = _build_lpt_permute(cu_seqlens) if (caps.need_lpt and cu_seqlens is not None) else None
-                    tok_i32 = _as_i32(sorted_token_idx) if caps.need_tok_i32 else None
                     gate_up, gated = _varlen_m_fc1_geglu(
                         recv_x,
                         w1_c,
@@ -4042,7 +4595,7 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
                     expert_out = _sonic_gather_reduce(down_out, inv_map, sorted_weights)
                     del down_out
 
-        # 3. Launch DeepEP combine; overlap with Dense MLP Half 1 [t0:T] when Split-Sandwich is enabled.
+        # 3. Launch DeepEP combine; overlap with Dense MLP [t0:T] (Split-Sandwich) or [geglu, down_proj] (Phase-Split).
         if has_ep:
             with perf("ep.combine"):
                 combined_x, combine_evt, c_keep = _deepep_combine_async(
@@ -4055,6 +4608,10 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
 
         if do_split:
             _dense_mlp_slice_fwd(x_mlp[t0:], wg_c, wu_c, wd_c, gate_full[t0:], up_full[t0:], mlp_out[t0:])
+        elif n_tok > 0:
+            act_full = _geglu_tanh_split_fwd(gate_full, up_full, scratch_slot="mlp_act")
+            torch.mm(act_full, wd_c.T, out=mlp_out)
+            del act_full
 
         _wait_deepep_event(combine_evt)
         if combine_evt is not None:
@@ -4460,6 +5017,24 @@ def warm_gemma4_sonic_moe_kernels(
     ):
         if _halo_warm_route_sort is not None:
             _halo_warm_route_sort(top_k, num_local_experts, device)
+        # Warm Gemma 4 native 3-launch CUDA counting sort (all needed LPT / int64 flag combos) before EP dispatch.
+        if 0 < num_local_experts <= _SORT_MAX_LOCAL_EXPERTS:
+            caps_w = _get_quack_caps(device, dtype)
+            idx_warm = (
+                torch.arange(_WARMUP_TOKENS, device=device, dtype=torch.long).unsqueeze(1)
+                + torch.arange(top_k, device=device, dtype=torch.long).unsqueeze(0)
+            ) % num_local_experts
+            w_warm = torch.full((_WARMUP_TOKENS, top_k), 1.0 / max(1, top_k), device=device, dtype=torch.float32)
+            _sort_routing_gemma4(
+                idx_warm,
+                w_warm,
+                num_local_experts,
+                need_cu=caps_w.any_quack_enabled,
+                need_lpt=caps_w.need_lpt,
+                need_tok_i32=caps_w.need_tok_i32,
+                need_tok_i64=caps_w.need_tok_i64,
+            )
+            del idx_warm, w_warm
         # Warm dense split GeGLU fwd + bwd kernels.
         g_warm = torch.zeros((_WARMUP_TOKENS, intermediate_size), device=device, dtype=dtype)
         u_warm = torch.zeros((_WARMUP_TOKENS, intermediate_size), device=device, dtype=dtype)

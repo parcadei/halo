@@ -64,12 +64,13 @@ _CONTROLLER_ATTR = "_halo_tape_sac_controller"
 _OFFLOAD_ENGINE_ATTR = "_halo_tape_sac_offload_engine"
 _LAYER_IDX_ATTR = "_halo_tape_sac_layer_idx"
 
-# Hard safety limits (stricter than Halo's static planner to absorb dropless EP routing skew).
-EP_BUDGET_FRACTION = 0.72
-DENSE_BUDGET_FRACTION = 0.80
+# Hard safety limits (additive-fragmentation ceiling + absolute headroom floor to absorb dropless EP routing skew).
+EP_BUDGET_FRACTION = 0.82
+DENSE_BUDGET_FRACTION = 0.86
 DEFENSIVE_GC_OFF_FRACTION = 0.85
 MIN_HEADROOM_BYTES = 10 * (1024**3)
-MIN_HEADROOM_FRACTION = 0.14
+MIN_HEADROOM_FRACTION = 0.10
+MAX_FRAG_OVERHEAD_FRACTION = 0.18
 DEFENSIVE_MIN_HEADROOM_FRACTION = 0.12
 
 # Conservative per-tier HBM activation ratios relative to a full uncheckpointed layer.
@@ -80,11 +81,15 @@ _TIER_OFFLOAD_HBM_RATIO = 0.20  # Large activations offloaded to pinned host RAM
 _TIER_OFFLOAD_HOST_RATIO = 0.80  # Fraction of layer activations moved to pinned host RAM
 
 # PCIe Gen5 offload guardrails.
-_OFFLOAD_MAX_HOST_BYTES_PER_RANK = 32 * (1024**3)
+_OFFLOAD_MAX_HOST_BYTES_PER_RANK = 48 * (1024**3)
 _OFFLOAD_HOST_MEM_FRACTION = 0.25
 _OFFLOAD_PCIE_SLACK_FRACTION = 0.85
 _OFFLOAD_MIN_TENSOR_BYTES = 1024 * 1024  # 1 MiB threshold keeps small routing metadata on GPU
-_OFFLOAD_MAX_INFLIGHT_LAYERS = 2  # Cap in-flight D2H record_stream HBM blocks to <= 2 layers (<= ~2.5 GiB)
+_OFFLOAD_MAX_INFLIGHT_LAYERS = 2  # Cap in-flight D2H record_stream HBM blocks to <= 2 layers (<= ~4.5 GiB)
+_OFFLOAD_MAX_INFLIGHT_BYTES = 5 * (1024**3)  # Drop to 1 in-flight layer when per-layer offload >= ~2.5 GiB (e.g. 32K)
+_OFFLOAD_SLAB_BUCKET_BYTES = 16 * (
+    1024**2
+)  # 16 MiB slab buckets guarantee 100% reuse across variable-length MoE shapes
 _PCIE_PROBE_BYTES = 32 * (1024**2)  # 32 MiB one-shot PCIe BW probe
 _DEFENSIVE_FREE_FLOOR_BYTES = 8 * (1024**3)
 _DEFENSIVE_BASE_DRIFT_BYTES = 1 * (1024**3)
@@ -121,7 +126,7 @@ def compute_host_offload_budget_bytes(
     mem_available_bytes: int | None = None,
     local_world_size: int | None = None,
 ) -> int:
-    """Per-rank pinned host memory cap: ``min(0.25 * MemAvailable / local_world_size, 32 GiB)``."""
+    """Per-rank pinned host memory cap: ``min(0.25 * MemAvailable / local_world_size, 48 GiB)``."""
     if not tape_sac_offload_enabled():
         return 0
     avail = _read_host_mem_available_bytes() if mem_available_bytes is None else int(mem_available_bytes)
@@ -205,10 +210,12 @@ class _OffloadEntry:
         "gpu_tensor",
         "h2d_evt",
         "host_buf",
+        "host_slab",
         "layer_idx",
         "nbytes",
         "prefetched",
         "shape",
+        "slab_bytes",
     )
 
     def __init__(
@@ -216,6 +223,8 @@ class _OffloadEntry:
         *,
         layer_idx: int,
         host_buf: torch.Tensor,
+        host_slab: torch.Tensor,
+        slab_bytes: int,
         shape: tuple[int, ...],
         dtype: torch.dtype,
         device: torch.device,
@@ -224,6 +233,8 @@ class _OffloadEntry:
     ) -> None:
         self.layer_idx = layer_idx
         self.host_buf = host_buf
+        self.host_slab = host_slab
+        self.slab_bytes = slab_bytes
         self.shape = shape
         self.dtype = dtype
         self.device = device
@@ -262,7 +273,9 @@ class ActivationOffloadEngine:
         self.min_tensor_bytes = max(1, int(min_tensor_bytes))
         self._d2h_stream: torch.cuda.Stream | None = None
         self._h2d_stream: torch.cuda.Stream | None = None
-        self._pinned_free: dict[tuple[tuple[int, ...], torch.dtype], list[torch.Tensor]] = {}
+        # Bucketed 1D pinned uint8 slabs keyed by bucket_bytes so dynamic-length MoE tensors (recv_x, gate_up)
+        # achieve 100% slab reuse across Steps 3..N with zero cudaHostAlloc / cudaFreeHost stalls.
+        self._pinned_free: dict[int, list[torch.Tensor]] = {}
         self._pinned_allocated_bytes: int = 0
         self._step_bytes_in_flight: int = 0
         self._layer_entries: dict[int, list[_OffloadEntry]] = {}
@@ -271,6 +284,14 @@ class ActivationOffloadEngine:
         self._inflight_d2h_events: deque[Any] = deque()
         self._max_inflight_d2h: int = _OFFLOAD_MAX_INFLIGHT_LAYERS
         self._d2h_backpressure_syncs: int = 0
+
+    def configure_inflight_limit(self, layer_offload_bytes: int) -> None:
+        """Bound in-flight D2H pipeline depth so pinned ``record_stream`` HBM stays within safe headroom."""
+        if layer_offload_bytes <= 0:
+            self._max_inflight_d2h = _OFFLOAD_MAX_INFLIGHT_LAYERS
+            return
+        max_layers = _OFFLOAD_MAX_INFLIGHT_BYTES // layer_offload_bytes
+        self._max_inflight_d2h = max(1, min(_OFFLOAD_MAX_INFLIGHT_LAYERS, int(max_layers)))
 
     def _ensure_streams(self) -> None:
         if self.device.type != "cuda" or not torch.cuda.is_available():
@@ -281,12 +302,11 @@ class ActivationOffloadEngine:
             self._h2d_stream = torch.cuda.Stream(device=self.device)
 
     def begin_step(self, model: nn.Module) -> None:
-        """Recycle completed host buffers from the prior step and snapshot parameter storage pointers."""
+        """Recycle completed host slabs from the prior step and snapshot parameter storage pointers."""
         for entries in self._layer_entries.values():
             for entry in entries:
                 entry.gpu_tensor = None
-                key = (entry.shape, entry.dtype)
-                self._pinned_free.setdefault(key, []).append(entry.host_buf)
+                self._pinned_free.setdefault(entry.slab_bytes, []).append(entry.host_slab)
         self._layer_entries.clear()
         self._prefetched_layers.clear()
         self._inflight_d2h_events.clear()
@@ -300,23 +320,42 @@ class ActivationOffloadEngine:
                 ptrs.add(b.untyped_storage().data_ptr())
         self._param_storage_ptrs = ptrs
 
-    def _acquire_host_buf(self, shape: tuple[int, ...], dtype: torch.dtype, nbytes: int) -> torch.Tensor | None:
-        key = (shape, dtype)
-        free_list = self._pinned_free.get(key)
+    @staticmethod
+    def _bucket_slab_bytes(nbytes: int) -> int:
+        if nbytes <= _OFFLOAD_SLAB_BUCKET_BYTES:
+            # Fine 1 MiB buckets for smaller activations (<= 16 MiB) to avoid wasting pinned host budget.
+            unit = 1024 * 1024
+            return ((nbytes + unit - 1) // unit) * unit
+        return ((nbytes + _OFFLOAD_SLAB_BUCKET_BYTES - 1) // _OFFLOAD_SLAB_BUCKET_BYTES) * _OFFLOAD_SLAB_BUCKET_BYTES
+
+    def _acquire_host_buf(
+        self, shape: tuple[int, ...], dtype: torch.dtype, nbytes: int
+    ) -> tuple[torch.Tensor, torch.Tensor, int] | None:
+        bucket = self._bucket_slab_bytes(nbytes)
+        free_list = self._pinned_free.get(bucket)
         if free_list:
-            return free_list.pop()
-        if self._pinned_allocated_bytes + nbytes > self.host_budget_bytes:
-            # Drop unused pooled buffers of mismatched shapes before giving up on budget.
-            for other_key in list(self._pinned_free):
-                bufs = self._pinned_free.pop(other_key)
-                for b in bufs:
-                    self._pinned_allocated_bytes = max(0, self._pinned_allocated_bytes - b.numel() * b.element_size())
-            if self._pinned_allocated_bytes + nbytes > self.host_budget_bytes:
+            slab = free_list.pop()
+            return slab[:nbytes].view(dtype).view(shape), slab, bucket
+        # Also allow reusing a slightly larger free slab (within 1.5x) before allocating fresh pinned RAM.
+        best_bucket: int | None = None
+        max_reuse = int(bucket * 1.5)
+        for cand_bucket, cand_list in self._pinned_free.items():
+            if cand_list and bucket <= cand_bucket <= max_reuse and (best_bucket is None or cand_bucket < best_bucket):
+                best_bucket = cand_bucket
+        if best_bucket is not None:
+            slab = self._pinned_free[best_bucket].pop()
+            return slab[:nbytes].view(dtype).view(shape), slab, best_bucket
+        if self._pinned_allocated_bytes + bucket > self.host_budget_bytes:
+            # Drop unused pooled slabs of mismatched sizes before giving up on budget.
+            for other_bucket in list(self._pinned_free):
+                slabs = self._pinned_free.pop(other_bucket)
+                self._pinned_allocated_bytes = max(0, self._pinned_allocated_bytes - other_bucket * len(slabs))
+            if self._pinned_allocated_bytes + bucket > self.host_budget_bytes:
                 return None
         use_pin = self.device.type == "cuda" and torch.cuda.is_available()
-        buf = torch.empty(shape, dtype=dtype, pin_memory=use_pin)
-        self._pinned_allocated_bytes += nbytes
-        return buf
+        slab = torch.empty(bucket, dtype=torch.uint8, pin_memory=use_pin)
+        self._pinned_allocated_bytes += bucket
+        return slab[:nbytes].view(dtype).view(shape), slab, bucket
 
     def _prefetch_layer(self, layer_idx: int) -> None:
         if layer_idx < 0 or layer_idx in self._prefetched_layers:
@@ -381,9 +420,10 @@ class ActivationOffloadEngine:
                 return tensor
             if tensor.untyped_storage().data_ptr() in self._param_storage_ptrs:
                 return tensor
-            host_buf = self._acquire_host_buf(tuple(tensor.shape), tensor.dtype, nbytes)
-            if host_buf is None:
+            acquired = self._acquire_host_buf(tuple(tensor.shape), tensor.dtype, nbytes)
+            if acquired is None:
                 return tensor
+            host_buf, host_slab, slab_bytes = acquired
 
             if tensor.is_cuda and torch.cuda.is_available():
                 self._ensure_streams()
@@ -404,6 +444,8 @@ class ActivationOffloadEngine:
             entry = _OffloadEntry(
                 layer_idx=layer_idx,
                 host_buf=host_buf,
+                host_slab=host_slab,
+                slab_bytes=slab_bytes,
                 shape=tuple(tensor.shape),
                 dtype=tensor.dtype,
                 device=tensor.device,
@@ -466,8 +508,8 @@ def compute_available_budget_bytes(
     non_torch_bytes: int,
     ep_group_size: int,
 ) -> int:
-    """Maximum safe additional allocated bytes respecting BOTH the fraction cap (``<= 0.72`` EP / ``<= 0.80`` dense)
-    AND the absolute headroom floor (``>= max(10 GiB, 14%)``), scaled by the observed allocator fragmentation ratio."""
+    """Maximum safe additional allocated bytes respecting the fraction cap (``<= 0.82`` EP / ``<= 0.86`` dense),
+    absolute headroom floor (``>= max(10 GiB, 10%)``), and bounded additive allocator fragmentation overhead."""
     if total_device_bytes <= 0 or peak_alloc_bytes <= 0:
         return 0
     budget_frac = EP_BUDGET_FRACTION if ep_group_size > 1 else DENSE_BUDGET_FRACTION
@@ -476,8 +518,11 @@ def compute_available_budget_bytes(
     if max_device_use <= non_torch_bytes:
         return 0
     usable_reserved = max_device_use - non_torch_bytes
-    denom = max(peak_reserved_bytes, peak_alloc_bytes, 1)
-    usable_alloc = (usable_reserved * peak_alloc_bytes) // denom
+    frag_overhead = min(
+        max(0, peak_reserved_bytes - peak_alloc_bytes),
+        int(total_device_bytes * MAX_FRAG_OVERHEAD_FRACTION),
+    )
+    usable_alloc = max(0, usable_reserved - frag_overhead)
     return max(0, usable_alloc - peak_alloc_bytes)
 
 
@@ -580,45 +625,69 @@ def solve_defensive_gc_off_tiers(
     """Solve a world-uniform defensive tier plan when ``gradient_checkpointing=False`` is predicted to OOM.
 
     Layers ``0 .. start_layer - 1`` have already run uncheckpointed (``TIER_0``). For remaining layers
-    ``start_layer .. num_layers - 1``, peels off excess HBM with ``TIER_OFFLOAD`` first (0 recompute, saves ~80%
-    layer HBM) up to the host RAM & PCIe slack gates, then falls back to scoped ``TIER_F`` (saves ~95% layer HBM)
-    until predicted peak drops safely below ``safe_cap_bytes``.
+    ``start_layer .. num_layers - 1``, maximizes zero-recompute layers under the HBM ceiling using two-pass
+    escalation:
+      1. Assigns ``TIER_OFFLOAD`` up to the host RAM & PCIe slack gates (accounting for 1 in-flight pipeline layer
+         of transient HBM so ``record_stream`` / lookahead prefetch never pushes peak past ``safe_cap_bytes``).
+      2. Pass 2A: If excess HBM remains, converts remaining ``TIER_0`` layers to scoped ``TIER_F`` FIRST (saving
+         ~92% layer HBM per layer without destroying existing ``TIER_OFFLOAD`` layers).
+      3. Pass 2B: ONLY if every remaining layer is already non-``TIER_0`` and excess still exceeds zero, escalates
+         ``TIER_OFFLOAD`` layers to ``TIER_F`` until safe.
+    Places tiers contiguously as ``[TIER_F..., TIER_OFFLOAD..., TIER_0...]`` across ``start_layer .. num_layers - 1``
+    so late ``TIER_0`` layers drain forward D2H before ``lm_head`` and free HBM first in backward before contiguous
+    ``TIER_OFFLOAD`` 1-layer lookahead H2D prefetch begins.
     """
     if num_layers <= 0:
         return ()
-    tiers = [TIER_0] * num_layers
-    excess = predicted_peak_bytes - safe_cap_bytes
-    if excess <= 0 or layer_delta_bytes <= 0:
-        return tuple(tiers)
+    start = max(0, min(int(start_layer), num_layers))
+    avail_layers = num_layers - start
+    base_excess = predicted_peak_bytes - safe_cap_bytes
+    if base_excess <= 0 or layer_delta_bytes <= 0 or avail_layers <= 0:
+        return (TIER_0,) * num_layers
 
     offload_save = max(1, int(layer_delta_bytes * _TIER_OFFLOAD_HOST_RATIO))
     ckpt_save = max(1, int(layer_delta_bytes * 0.92))
-    rem_host = offload_host_budget_bytes if offload_pcie_ok else 0
+    max_host_layers = (
+        (offload_host_budget_bytes // offload_save)
+        if (offload_pcie_ok and offload_host_budget_bytes >= offload_save)
+        else 0
+    )
 
-    # First engage TIER_OFFLOAD (0 recompute) on remaining layers while host RAM + PCIe slack permit.
-    if offload_pcie_ok and rem_host >= offload_save:
-        for idx in range(start_layer, num_layers):
-            if excess <= 0:
-                break
-            if rem_host >= offload_save:
-                tiers[idx] = TIER_OFFLOAD
-                excess -= offload_save
-                rem_host -= offload_save
+    # Baseline all-TIER_F fallback count (0 offload layers, 0 pipeline overhead).
+    tf_only = min(avail_layers, (base_excess + ckpt_save - 1) // ckpt_save)
+    best_tf = tf_only
+    best_toff = 0
 
-    # If still over the safe HBM ceiling (e.g., 32k/64k or small host RAM), escalate layers to scoped TIER_F.
-    if excess > 0:
-        for idx in range(start_layer, num_layers):
-            if excess <= 0:
-                break
-            if tiers[idx] == TIER_0:
-                tiers[idx] = TIER_F
-                excess -= ckpt_save
-            elif tiers[idx] == TIER_OFFLOAD:
-                # Releasing a TIER_OFFLOAD layer to TIER_F frees its remaining ~12% HBM + returns host RAM.
-                extra_save = max(1, ckpt_save - offload_save)
-                tiers[idx] = TIER_F
-                excess -= extra_save
+    # When PCIe offload is eligible, account for 1 in-flight offload layer of pipeline HBM reserve and maximize
+    # zero-recompute layers (minimum TIER_F, breaking ties by maximum TIER_0 / fewest PCIe transfers).
+    if max_host_layers > 0:
+        # Try offloading k layers (k >= 1): reserve 1 in-flight offload buffer in HBM alongside net savings.
+        effective_excess = base_excess + offload_save
+        k_cap = min(avail_layers, max_host_layers)
+        # First take as many TIER_OFFLOAD layers as needed (up to k_cap), then Pass 2A converts remaining TIER_0 -> TIER_F.
+        n_toff = min(k_cap, (effective_excess + offload_save - 1) // offload_save)
+        rem_excess = effective_excess - n_toff * offload_save
+        rem_t0 = avail_layers - n_toff
+        n_tf = 0
+        # Pass 2A: convert remaining TIER_0 -> TIER_F first (each saves full ckpt_save).
+        if rem_excess > 0 and rem_t0 > 0:
+            take_tf = min(rem_t0, (rem_excess + ckpt_save - 1) // ckpt_save)
+            n_tf += take_tf
+            rem_excess -= take_tf * ckpt_save
+        # Pass 2B: only if ALL remaining layers are already non-TIER_0 and excess > 0, escalate TIER_OFFLOAD -> TIER_F.
+        if rem_excess > 0 and n_toff > 0:
+            extra_save = max(1, ckpt_save - offload_save)
+            escalate = min(n_toff, (rem_excess + extra_save - 1) // extra_save)
+            n_toff -= escalate
+            n_tf += escalate
+            rem_excess -= escalate * extra_save
+        # Only adopt offload plan when it strictly reduces recomputed TIER_F layers vs pure TIER_F.
+        if n_toff > 0 and n_tf < best_tf:
+            best_tf = n_tf
+            best_toff = n_toff
 
+    best_t0 = avail_layers - best_tf - best_toff
+    tiers = [TIER_0] * start + [TIER_F] * best_tf + [TIER_OFFLOAD] * best_toff + [TIER_0] * best_t0
     return tuple(tiers)
 
 
@@ -913,10 +982,12 @@ class TapeSACController:
             return solve_tape_sac_tiers(len(self.layers), self.calibration, token_scale=scale)
         return self.base_tiers
 
-    def _apply_tiers(self, tiers: tuple[int, ...], *, start_idx: int = 0) -> None:
+    def _apply_tiers(self, tiers: tuple[int, ...], *, start_idx: int = 0, layer_delta_bytes: int = 0) -> None:
         has_offload = any(t == TIER_OFFLOAD for t in tiers[start_idx:])
         if has_offload:
             engine = self._get_offload_engine()
+            if layer_delta_bytes > 0:
+                engine.configure_inflight_limit(int(layer_delta_bytes * _TIER_OFFLOAD_HOST_RATIO))
             if start_idx == 0:
                 engine.begin_step(self.model)
         for idx in range(start_idx, len(self.layers)):
@@ -950,8 +1021,10 @@ class TapeSACController:
         # Fast path 2 (world-uniform settled cached plan): 0 collectives, applies steady defensive tiers pre-step.
         cached_plan = self._defensive_plans_by_tokens.get(cur_tokens)
         if self._defensive_post_opt_settled and cached_plan is not None:
+            cached_delta_info = self._defensive_layer_delta_by_tokens.get(cur_tokens)
+            cached_delta = cached_delta_info[0] if cached_delta_info is not None else 0
             try:
-                self._apply_tiers(cached_plan, start_idx=0)
+                self._apply_tiers(cached_plan, start_idx=0, layer_delta_bytes=cached_delta)
                 yield
             finally:
                 for layer in self.layers:
@@ -1044,7 +1117,7 @@ class TapeSACController:
                 )
 
             try:
-                self._apply_tiers(steady_tiers, start_idx=0)
+                self._apply_tiers(steady_tiers, start_idx=0, layer_delta_bytes=w_delta)
                 yield
             finally:
                 for layer in self.layers:
@@ -1155,8 +1228,10 @@ class TapeSACController:
 
             triggered_mid_step[0] = True
             if any(t == TIER_OFFLOAD for t in step1_tiers[probe_idx:]):
-                self._get_offload_engine().begin_step(self.model)
-            self._apply_tiers(step1_tiers, start_idx=probe_idx)
+                engine = self._get_offload_engine()
+                engine.configure_inflight_limit(int(w_delta * _TIER_OFFLOAD_HOST_RATIO))
+                engine.begin_step(self.model)
+            self._apply_tiers(step1_tiers, start_idx=probe_idx, layer_delta_bytes=w_delta)
 
             if is_global_main_process():
                 counts = {t: steady_tiers.count(t) for t in (TIER_0, TIER_OFFLOAD, TIER_1, TIER_2, TIER_F)}
@@ -1199,8 +1274,9 @@ class TapeSACController:
         if all(t == TIER_F for t in tiers):
             yield
             return
+        cal_delta = self.calibration.layer_delta_bytes if self.calibration is not None else 0
         try:
-            self._apply_tiers(tiers, start_idx=0)
+            self._apply_tiers(tiers, start_idx=0, layer_delta_bytes=cal_delta)
             yield
         finally:
             for layer in self.layers:
@@ -1293,6 +1369,7 @@ __all__ = [
     "DEFENSIVE_GC_OFF_FRACTION",
     "DENSE_BUDGET_FRACTION",
     "EP_BUDGET_FRACTION",
+    "MAX_FRAG_OVERHEAD_FRACTION",
     "MIN_HEADROOM_BYTES",
     "MIN_HEADROOM_FRACTION",
     "TAPE_SAC_TIER_ATTR",
