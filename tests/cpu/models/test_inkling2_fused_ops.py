@@ -5348,9 +5348,11 @@ def test_wave6b_static_graph_runner_per_call_eager_passthrough_and_limits(monkey
             is False
         )
 
-    # 3. HALO_STATIC_CUDA_GRAPHS_MAX_SEQ default (8192) skips seq_len=16384 cleanly.
+    # 3. HALO_STATIC_CUDA_GRAPHS_MAX_TOKENS default (4096) skips seq_len=16384 cleanly, and explicit MAX_SEQ works.
+    monkeypatch.delenv("HALO_STATIC_CUDA_GRAPHS_MAX_TOKENS", raising=False)
     monkeypatch.delenv("HALO_STATIC_CUDA_GRAPHS_MAX_SEQ", raising=False)
-    assert cuda_graph_blocks._max_capture_seq_len() == 8192
+    assert cuda_graph_blocks._max_capture_tokens() == 4096
+    assert cuda_graph_blocks._max_capture_seq_len() == 0
     runner_seq = cuda_graph_blocks.Inkling2StaticGraphRunner(allow_cpu_for_test=False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     with runner_seq.step_scope(
@@ -5363,6 +5365,148 @@ def test_wave6b_static_graph_runner_per_call_eager_passthrough_and_limits(monkey
     ) as skipped:
         assert skipped is None
     assert runner_seq.is_captured is False
+
+
+def test_wave6c_static_graph_runner_token_cap_and_vram_headroom(monkeypatch):
+    """Static CUDA Graph runner cleanly skips capture when ``batch_size * seq_len > 4096`` (``8192x1``, ``4096x2``)
+    or when live free VRAM is below ``est_pool_bytes + 20 GiB`` (e.g. 80 GB GPUs or overridden 8k), while still
+    allowing capture at ``1024x1`` and ``4096x1`` on H200-class VRAM."""
+    monkeypatch.delenv("HALO_STATIC_CUDA_GRAPHS", raising=False)
+    monkeypatch.delenv("HALO_STATIC_CUDA_GRAPHS_MAX_TOKENS", raising=False)
+    monkeypatch.delenv("HALO_STATIC_CUDA_GRAPHS_MAX_SEQ", raising=False)
+    monkeypatch.delenv("HALO_STATIC_CUDA_GRAPHS_MIN_FREE_GB", raising=False)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch, "is_autocast_enabled", lambda *_a, **_kw: False)
+    monkeypatch.setattr(cuda_graph_blocks, "_check_single_gpu_plain_model", lambda _layers: (True, ""))
+    layers = [nn.Linear(4, 4, bias=False)]
+    cuda_dev = torch.device("cuda:0")
+
+    # 1. Default token cap (4096) skips 8192x1 AND 4096x2, while allowing 1024x1 and 4096x1 to enter observation.
+    for bsz, seq in ((1, 8192), (2, 4096), (1, 16384)):
+        r_skip = cuda_graph_blocks.Inkling2StaticGraphRunner(allow_cpu_for_test=False)
+        with r_skip.step_scope(
+            layers,
+            batch_size=bsz,
+            seq_len=seq,
+            device=cuda_dev,
+            all_uncheckpointed=True,
+            build_call_pieces=lambda *_: None,
+        ) as active:
+            assert active is None, f"expected token cap to skip {bsz}x{seq}"
+        assert r_skip.is_captured is False
+
+    for bsz, seq in ((1, 1024), (1, 4096)):
+        r_ok = cuda_graph_blocks.Inkling2StaticGraphRunner(allow_cpu_for_test=False)
+        with r_ok.step_scope(
+            layers,
+            batch_size=bsz,
+            seq_len=seq,
+            device=cuda_dev,
+            all_uncheckpointed=True,
+            build_call_pieces=lambda *_: None,
+        ) as active:
+            assert active is r_ok and r_ok.is_observing, f"expected {bsz}x{seq} to observe for capture"
+
+    # Explicit HALO_STATIC_CUDA_GRAPHS_MAX_SEQ still tightens the per-sequence cap when set.
+    monkeypatch.setenv("HALO_STATIC_CUDA_GRAPHS_MAX_SEQ", "2048")
+    r_maxseq = cuda_graph_blocks.Inkling2StaticGraphRunner(allow_cpu_for_test=False)
+    with r_maxseq.step_scope(
+        layers,
+        batch_size=1,
+        seq_len=4096,
+        device=cuda_dev,
+        all_uncheckpointed=True,
+        build_call_pieces=lambda *_: None,
+    ) as active:
+        assert active is None
+    monkeypatch.delenv("HALO_STATIC_CUDA_GRAPHS_MAX_SEQ", raising=False)
+
+    # 2. Pre-capture VRAM headroom guard inside _try_capture (before allocating mempool).
+    def _make_mini_sig(bsz: int, seq: int, n_calls: int = 48, hidden: int = 2304):
+        calls = tuple(
+            cuda_graph_blocks.CallObservation(
+                call_idx=i,
+                layer_id=id(layers[0]),
+                is_full=(i % 4 == 3),
+                is_loop=(6 <= i < 42),
+                x_shape=(bsz, seq, hidden),
+                x_dtype=torch.bfloat16,
+                x_requires_grad=True,
+                bs_shape=(bsz, seq, 2, hidden),
+                bs_dtype=torch.float32,
+                bs_requires_grad=True,
+                bs_group=i // 4,
+                has_messages=(i >= 18 and i < 42),
+                msg_shape=(bsz, seq, 4, hidden) if (18 <= i < 42) else (),
+                msg_dtype=torch.bfloat16,
+                msg_requires_grad=(18 <= i < 42),
+                gate_shape=(bsz, seq, hidden),
+                gate_dtype=torch.bfloat16,
+                gate_requires_grad=True,
+                attn_out_shape=(bsz, seq, hidden),
+                attn_out_dtype=torch.bfloat16,
+                attn_out_requires_grad=True,
+                residual_shape=(bsz, seq, hidden),
+                residual_dtype=torch.float32,
+                residual_requires_grad=True,
+                mlp_out_shape=(bsz, seq, hidden),
+                mlp_out_dtype=torch.bfloat16,
+                mlp_out_requires_grad=True,
+                pos_shape=(1, seq),
+                pos_dtype=torch.long,
+                device=cuda_dev,
+            )
+            for i in range(n_calls)
+        )
+        return cuda_graph_blocks.Inkling2CaptureSignature(
+            num_calls=n_calls,
+            batch_size=bsz,
+            seq_len=seq,
+            pos_shape=(1, seq),
+            pos_dtype=torch.long,
+            autocast_enabled=False,
+            autocast_dtype=None,
+            device=cuda_dev,
+            calls=calls,
+        )
+
+    gib = 1 << 30
+    sig_1k = _make_mini_sig(1, 1024)
+    sig_4k = _make_mini_sig(1, 4096)
+    sig_8k = _make_mini_sig(1, 8192)
+    est_4k = cuda_graph_blocks._estimate_capture_pool_bytes(sig_4k)
+    est_8k = cuda_graph_blocks._estimate_capture_pool_bytes(sig_8k)
+    assert 40 * gib <= est_4k <= 45 * gib
+    assert est_8k == 2 * est_4k
+
+    capture_calls = [0]
+
+    def _boom_capture(**_kw):
+        capture_calls[0] += 1
+        raise AssertionError("_capture_slots_two_phase must not run when VRAM headroom is insufficient")
+
+    monkeypatch.setattr(cuda_graph_blocks, "_capture_slots_two_phase", _boom_capture)
+
+    # 80 GB GPU with ~29 GiB free after weights: 4096x1 requires ~62.2 GiB -> cleanly skipped before mempool alloc.
+    free_vram = [29 * gib]
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev: (free_vram[0], 80 * gib))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev: 50 * gib)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _dev: 50 * gib)
+
+    r_low = cuda_graph_blocks.Inkling2StaticGraphRunner(allow_cpu_for_test=False)
+    assert r_low._try_capture(layers, sig_4k, lambda *_: None) is False
+    assert capture_calls[0] == 0
+    assert r_low.is_captured is False
+
+    # H200 (~90 GiB free after 49.3 GiB weights): 8192x1 (~104.4 GiB required) STILL cleanly blocked if token cap=0,
+    # while 1024x1 (~30.5 GiB required) and 4096x1 (~62.2 GiB required) pass headroom!
+    free_vram[0] = 90 * gib
+    assert r_low._try_capture(layers, sig_8k, lambda *_: None) is False
+    assert capture_calls[0] == 0
+    assert r_low._has_capture_headroom(cuda_dev, sig_1k) is True
+    assert r_low._has_capture_headroom(cuda_dev, sig_4k) is True
+    assert r_low._has_capture_headroom(cuda_dev, sig_8k) is False
 
 
 def test_wave6b_quack_sm90_zero_search_table(monkeypatch):

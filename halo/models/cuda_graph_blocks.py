@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
 import os
 import threading
 import time
@@ -37,8 +38,12 @@ from halo.runtime.ranks import is_global_main_process
 logger = logging.getLogger(__name__)
 
 _DEFAULT_WARMUP_ITERS = 2
-_DEFAULT_MIN_FREE_GB = 12.0
-_DEFAULT_MAX_SEQ_LEN = 8192
+# Reserve >=20 GiB above the estimated capture pool for eager Seam 1/2 activations (attention + MoE) and allocator
+# headroom. Measured on Hopper H200 (139.8 GiB): Inkling-2-Mini 48-call capture pool is 40.52 GiB at 4096 tokens
+# (~10.13 MiB/tok, ~48x sum(x_nbytes)) and 80.95 GiB at 8192 tokens (~10.12 MiB/tok).
+_DEFAULT_MIN_FREE_GB = 20.0
+_DEFAULT_MAX_TOKENS = 4096
+_EST_POOL_PER_X_BYTES_MULT = 50
 _POS_I32_CACHE_ATTR = "_inkling2_pos_i32_cache"
 _GRAPH_FORCE_POS_ATTR = "_halo_graph_force_pos"
 _tls = threading.local()
@@ -60,15 +65,41 @@ def _min_free_capture_bytes() -> int:
     return int(_DEFAULT_MIN_FREE_GB * (1 << 30))
 
 
+def _max_capture_tokens() -> int:
+    """Maximum ``batch_size * seq_len`` tokens eligible for static piecewise CUDA Graph capture (default 4096;
+    0 disables the token cap)."""
+    raw = os.environ.get("HALO_STATIC_CUDA_GRAPHS_MAX_TOKENS", "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    return _DEFAULT_MAX_TOKENS
+
+
 def _max_capture_seq_len() -> int:
-    """Maximum sequence length eligible for static piecewise CUDA Graph capture (default 8192; 0 disables cap)."""
+    """Optional explicit per-sequence cap (``HALO_STATIC_CUDA_GRAPHS_MAX_SEQ``; default 0 defers to
+    ``HALO_STATIC_CUDA_GRAPHS_MAX_TOKENS``)."""
     raw = os.environ.get("HALO_STATIC_CUDA_GRAPHS_MAX_SEQ", "").strip()
     if raw:
         try:
             return max(0, int(raw))
         except ValueError:
             pass
-    return _DEFAULT_MAX_SEQ_LEN
+    return 0
+
+
+def _estimate_capture_pool_bytes(sig: Inkling2CaptureSignature) -> int:
+    """Estimate CUDA Graph mempool + static boundary buffer VRAM needed to capture ``sig``.
+
+    Measured on Inkling-2-Mini (48 calls, H=2304, bf16): ``40.52 GiB`` at ``4096x1`` and ``80.95 GiB`` at ``8192x1``
+    (~48x ``sum(x_nbytes)`` for the mempool plus ~1x for static boundary buffers). Using ``50 * sum(x_nbytes)`` tracks
+    observed usage within ~4% across sequence lengths while adapting to any hidden size, dtype, and call count.
+    """
+    x_bytes = 0
+    for obs in sig.calls:
+        x_bytes += math.prod(obs.x_shape) * obs.x_dtype.itemsize
+    return _EST_POOL_PER_X_BYTES_MULT * x_bytes
 
 
 def _is_dtensor(tensor: torch.Tensor | None) -> bool:
@@ -694,18 +725,29 @@ class Inkling2StaticGraphRunner:
             eager_calls=tuple(sorted(eager_map)),
         )
 
-    def _has_capture_headroom(self, device: torch.device) -> bool:
-        if device.type != "cuda":
-            return self._allow_cpu_for_test
+    def _capture_headroom_status(
+        self,
+        device: torch.device,
+        sig: Inkling2CaptureSignature | None = None,
+    ) -> tuple[bool, int, int, int]:
+        """Return ``(has_headroom, avail_bytes, est_pool_bytes, required_bytes)`` before allocating a capture pool."""
+        est_pool = _estimate_capture_pool_bytes(sig) if sig is not None else 0
         min_free = _min_free_capture_bytes()
-        if min_free <= 0:
-            return True
+        required = est_pool + min_free
+        if device.type != "cuda":
+            return self._allow_cpu_for_test, 0, est_pool, required
+        if required <= 0:
+            return True, 0, est_pool, required
         try:
             free_mem, _total_mem = torch.cuda.mem_get_info(device)
             cached_free = max(0, int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device)))
-            return (int(free_mem) + cached_free) >= min_free
+            avail = int(free_mem) + cached_free
+            return avail >= required, avail, est_pool, required
         except Exception:
-            return False
+            return False, 0, est_pool, required
+
+    def _has_capture_headroom(self, device: torch.device, sig: Inkling2CaptureSignature | None = None) -> bool:
+        return self._capture_headroom_status(device, sig)[0]
 
     def _try_capture(
         self,
@@ -724,11 +766,14 @@ class Inkling2StaticGraphRunner:
             | None,
         ],
     ) -> bool:
-        if not self._has_capture_headroom(sig.device):
+        has_headroom, avail_bytes, est_pool_bytes, required_bytes = self._capture_headroom_status(sig.device, sig)
+        if not has_headroom:
             if is_global_main_process():
                 logger.info(
-                    "Inkling2StaticGraphRunner skipped capture: available VRAM below safety floor "
-                    f"({_min_free_capture_bytes() / (1 << 30):.1f} GiB); running eager."
+                    "Inkling2StaticGraphRunner skipped capture: available VRAM "
+                    f"{avail_bytes / (1 << 30):.2f} GiB < required {required_bytes / (1 << 30):.2f} GiB "
+                    f"(est_pool={est_pool_bytes / (1 << 30):.2f} GiB + "
+                    f"reserve={_min_free_capture_bytes() / (1 << 30):.1f} GiB); running eager."
                 )
             return False
 
@@ -1006,6 +1051,16 @@ class Inkling2StaticGraphRunner:
             return
 
         if cur_sig_key in self._abandoned_sigs:
+            yield None
+            return
+
+        total_tokens = batch_size * seq_len
+        max_tokens = _max_capture_tokens()
+        if max_tokens > 0 and total_tokens > max_tokens and not self._allow_cpu_for_test:
+            self._log_skip_once(
+                f"tokens={total_tokens} ({batch_size}x{seq_len}) exceeds HALO_STATIC_CUDA_GRAPHS_MAX_TOKENS={max_tokens}"
+            )
+            self._abandoned_sigs.add(cur_sig_key)
             yield None
             return
 
