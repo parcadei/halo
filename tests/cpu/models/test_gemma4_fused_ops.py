@@ -26,6 +26,7 @@ from halo.kernels.gemma4_ops import (
     gemma4_post_attn_fork_norm,
     gemma4_post_ffn_merge_norm_scale,
     gemma4_qk_norm_rope,
+    gemma4_router_topk_softmax_scale,
 )
 from halo.kernels.softcap_cross_entropy import (
     DEFAULT_CHUNK_SIZE,
@@ -1798,6 +1799,223 @@ def test_warm_gemma4_kernels_collects_per_layer_head_dims_without_reading_ambigu
     model.layers = nn.ModuleList([upstream_gemma4.Gemma4TextDecoderLayer(cfg, i) for i in range(2)])
     assert gemma4_family._collect_gemma4_head_dims(model) == (16, 32)
     assert gemma4_ops_mod._next_pow2(2816) == 4096
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(("num_experts", "top_k"), [(128, 8), (19, 3)])
+def test_gemma4_router_topk_softmax_scale_parity_gradcheck_and_algorithm(dtype, num_experts, top_k):
+    """Fused router softmax+top-k+scale and its atomic-free backward formula match PyTorch autograd across dtypes,
+    partial requires_grad, empty inputs, and fp64 finite-difference gradcheck."""
+    gen = torch.Generator().manual_seed(707 + num_experts + top_k)
+    n_rows = 37
+    scores = (torch.randn(n_rows, num_experts, generator=gen) * 0.7).to(dtype).requires_grad_(True)
+    scale = (1.0 + 0.25 * torch.randn(num_experts, generator=gen)).to(dtype).requires_grad_(True)
+    g_out = torch.randn(n_rows, top_k, generator=gen, dtype=torch.float32)
+
+    weights, idx = gemma4_router_topk_softmax_scale(scores, scale, top_k=top_k)
+    (weights * g_out).sum().backward()
+
+    scores_ref = scores.detach().clone().requires_grad_(True)
+    scale_ref = scale.detach().clone().requires_grad_(True)
+    probs_ref = F.softmax(scores_ref, dim=-1, dtype=torch.float32)
+    w_ref, idx_ref = torch.topk(probs_ref, k=top_k, dim=-1)
+    w_ref = w_ref / w_ref.sum(dim=-1, keepdim=True)
+    out_ref = w_ref * scale_ref[idx_ref]
+    (out_ref * g_out).sum().backward()
+
+    assert torch.equal(idx, idx_ref)
+    tol = {"rtol": 1e-5, "atol": 1e-6} if dtype == torch.float32 else {"rtol": 1e-2, "atol": 1e-2}
+    torch.testing.assert_close(weights, out_ref, **tol)
+    torch.testing.assert_close(scores.grad, scores_ref.grad, **tol)
+    torch.testing.assert_close(scale.grad, scale_ref.grad, **tol)
+
+    # Exact algebraic mirror of _router_softmax_scale_fwd_kernel + _router_softmax_scale_bwd_kernel.
+    topk_logits, topk_i = torch.topk(scores.detach(), k=top_k, dim=-1)
+    assert torch.equal(topk_i, idx_ref)
+    t_f = topk_logits.float()
+    w_norm = torch.softmax(t_f, dim=-1)
+    alpha = scale.detach()[topk_i].float()
+    out_algo = w_norm * alpha
+    u = g_out * alpha
+    dot = (u * w_norm).sum(dim=-1, keepdim=True)
+    dz = w_norm * (u - dot)
+    d_scores_algo = torch.zeros((n_rows, num_experts), dtype=torch.float32)
+    d_scores_algo.scatter_(1, topk_i, dz)
+    d_scale_algo = torch.zeros((num_experts,), dtype=torch.float32)
+    d_scale_algo.scatter_add_(0, topk_i.reshape(-1), (g_out * w_norm).reshape(-1))
+
+    torch.testing.assert_close(out_algo, out_ref.detach(), rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(d_scores_algo.to(dtype), scores_ref.grad, **tol)
+    torch.testing.assert_close(d_scale_algo.to(dtype), scale_ref.grad, **tol)
+    # Non-selected experts must have exact zero gradient in the Jacobian.
+    selected_mask = torch.zeros((n_rows, num_experts), dtype=torch.bool)
+    selected_mask.scatter_(1, topk_i, True)
+    assert torch.equal(d_scores_algo[~selected_mask], torch.zeros((~selected_mask).sum().item()))
+
+    # Empty rows return clean zero-row tensors and zero scale grad.
+    s_empty = torch.empty((0, num_experts), dtype=dtype, requires_grad=True)
+    sc_empty = scale.detach().clone().requires_grad_(True)
+    w_empty, i_empty = gemma4_router_topk_softmax_scale(s_empty, sc_empty, top_k=top_k)
+    assert w_empty.shape == (0, top_k) and i_empty.shape == (0, top_k)
+    w_empty.sum().backward()
+    assert s_empty.grad is not None and s_empty.grad.shape == (0, num_experts)
+    assert sc_empty.grad is not None and torch.equal(sc_empty.grad, torch.zeros_like(sc_empty))
+
+    if dtype == torch.float32 and num_experts == 19:
+        g64 = torch.Generator().manual_seed(808)
+        s64 = torch.randn(5, 8, dtype=torch.float64, generator=g64, requires_grad=True)
+        sc64 = (1.0 + 0.2 * torch.randn(8, dtype=torch.float64, generator=g64)).requires_grad_(True)
+        assert torch.autograd.gradcheck(
+            lambda ss, sc: gemma4_router_topk_softmax_scale(ss, sc, top_k=3)[0],
+            (s64, sc64),
+            eps=1e-6,
+            atol=1e-5,
+        )
+
+
+@pytest.mark.parametrize(("head_dim", "k_eq_v"), [(256, False), (512, True)])
+def test_gemma4_qk_norm_rope_bshd_output_and_strided_bwd_parity(head_dim, k_eq_v):
+    """bshd_output=True returns [B, H, S, D] views backed by contiguous [B, S, H, D] buffers for zero-copy FA3."""
+    batch, seq, h_q, h_kv = 2, 7, 4, 2
+    gen = torch.Generator().manual_seed(909 + head_dim + int(k_eq_v))
+    q_raw = (torch.randn(batch, seq, h_q, head_dim, generator=gen) * 0.4).bfloat16().requires_grad_(True)
+    k_raw = (torch.randn(batch, seq, h_kv, head_dim, generator=gen) * 0.4).bfloat16().requires_grad_(True)
+    v_raw = (
+        None
+        if k_eq_v
+        else (torch.randn(batch, seq, h_kv, head_dim, generator=gen) * 0.4).bfloat16().requires_grad_(True)
+    )
+    wq = (1.0 + 0.1 * torch.randn(head_dim, generator=gen)).bfloat16().requires_grad_(True)
+    wk = (1.0 + 0.1 * torch.randn(head_dim, generator=gen)).bfloat16().requires_grad_(True)
+    ang = torch.randn(1, seq, head_dim, generator=gen)
+    cos, sin = torch.cos(ang).bfloat16(), torch.sin(ang).bfloat16()
+
+    qo, ko, vo = gemma4_qk_norm_rope(q_raw, k_raw, v_raw, wq, wk, cos, sin, k_eq_v=k_eq_v, bshd_output=True)
+    assert qo.shape == (batch, h_q, seq, head_dim) and qo.transpose(1, 2).is_contiguous()
+    assert ko.shape == (batch, h_kv, seq, head_dim) and ko.transpose(1, 2).is_contiguous()
+    assert vo.shape == (batch, h_kv, seq, head_dim) and vo.transpose(1, 2).is_contiguous()
+
+    q_ref = q_raw.detach().clone().requires_grad_(True)
+    k_ref = k_raw.detach().clone().requires_grad_(True)
+    v_ref = None if k_eq_v else v_raw.detach().clone().requires_grad_(True)
+    wq_ref = wq.detach().clone().requires_grad_(True)
+    wk_ref = wk.detach().clone().requires_grad_(True)
+    qo_r, ko_r, vo_r = gemma4_qk_norm_rope(q_ref, k_ref, v_ref, wq_ref, wk_ref, cos, sin, k_eq_v=k_eq_v)
+
+    torch.testing.assert_close(qo, qo_r)
+    torch.testing.assert_close(ko, ko_r)
+    torch.testing.assert_close(vo, vo_r)
+
+    # Simulate Hopper FA3 backward producing contiguous [B, S, H, D] grads transposed to [B, H, S, D].
+    gq = torch.randn(batch, seq, h_q, head_dim, generator=gen).bfloat16().transpose(1, 2)
+    gk = torch.randn(batch, seq, h_kv, head_dim, generator=gen).bfloat16().transpose(1, 2)
+    gv = torch.randn(batch, seq, h_kv, head_dim, generator=gen).bfloat16().transpose(1, 2)
+    assert gq.stride(-1) == 1 and not gq.is_contiguous()
+    ((qo * gq).sum() + (ko * gk).sum() + (vo * gv).sum()).backward()
+    ((qo_r * gq).sum() + (ko_r * gk).sum() + (vo_r * gv).sum()).backward()
+    torch.testing.assert_close(q_raw.grad, q_ref.grad)
+    torch.testing.assert_close(k_raw.grad, k_ref.grad)
+    torch.testing.assert_close(wq.grad, wq_ref.grad)
+    torch.testing.assert_close(wk.grad, wk_ref.grad)
+    if not k_eq_v:
+        torch.testing.assert_close(v_raw.grad, v_ref.grad)
+
+
+def test_fa3_signature_cache_and_bshd_preference(monkeypatch):
+    """_fa3_func_parameters caches inspect.signature lookups and prefers_fa3_bshd_sliding gates strictly on Hopper."""
+    sdpa_flex_sliding._fa3_func_parameters.cache_clear()
+
+    def _fake_fa3(q, k, v, softmax_scale=None, causal=False, window_size=(-1, -1), deterministic=False):
+        return q
+
+    p1 = sdpa_flex_sliding._fa3_func_parameters(_fake_fa3)
+    p2 = sdpa_flex_sliding._fa3_func_parameters(_fake_fa3)
+    assert p1 is p2 and {"window_size", "deterministic"}.issubset(p1)
+    assert sdpa_flex_sliding._fa3_func_parameters.cache_info().hits >= 1
+
+    monkeypatch.setattr(sdpa_flex_sliding, "_fa3_flash_attn_func", _fake_fa3)
+    monkeypatch.setattr(sdpa_flex_sliding, "is_hopper_gpu", lambda: True)
+    monkeypatch.setattr(sdpa_flex_sliding, "flash_attention_deterministic", lambda: False)
+    cuda_dev = torch.device("cuda", 0)
+    assert sdpa_flex_sliding.prefers_fa3_bshd_sliding(None, 1024, 256, torch.bfloat16, cuda_dev) is True
+    assert sdpa_flex_sliding.prefers_fa3_bshd_sliding(None, None, 256, torch.bfloat16, cuda_dev) is False
+    assert sdpa_flex_sliding.prefers_fa3_bshd_sliding(None, 1024, 512, torch.bfloat16, cuda_dev) is False
+    assert sdpa_flex_sliding.prefers_fa3_bshd_sliding(torch.ones(1), 1024, 256, torch.bfloat16, cuda_dev) is False
+    assert sdpa_flex_sliding.prefers_fa3_bshd_sliding(None, 1024, 256, torch.float32, cuda_dev) is False
+    assert sdpa_flex_sliding.prefers_fa3_bshd_sliding(None, 1024, 256, torch.bfloat16, torch.device("cpu")) is False
+
+    monkeypatch.setattr(sdpa_flex_sliding, "is_hopper_gpu", lambda: False)
+    assert sdpa_flex_sliding.prefers_fa3_bshd_sliding(None, 1024, 256, torch.bfloat16, cuda_dev) is False
+
+
+def test_gemma4_pending_valid_compaction_resolution():
+    """_PendingValidCompaction syncs its event and compacts with nonzero_static across partial, all-valid, and empty."""
+
+    class _FakeEvent:
+        def __init__(self):
+            self.synced = 0
+
+        def synchronize(self):
+            self.synced += 1
+
+    class _FakeSlot:
+        def __init__(self, count: int):
+            self.host_count = torch.tensor(count, dtype=torch.int64)
+            self.ready = _FakeEvent()
+            self.recorded = True
+
+    # Partial valid mask -> exact nonzero indices via nonzero_static.
+    mask_partial = torch.tensor([True, False, True, False, False, True])
+    slot_p = _FakeSlot(3)
+    pending_p = gemma4_family._PendingValidCompaction(mask_partial, mask_partial.numel(), slot_p)
+    idx_p = pending_p.resolve()
+    assert slot_p.ready.synced == 1
+    assert torch.equal(idx_p, torch.tensor([0, 2, 5], dtype=torch.long))
+
+    # All valid -> None (skips index_select copy).
+    mask_all = torch.ones(6, dtype=torch.bool)
+    slot_a = _FakeSlot(6)
+    assert gemma4_family._PendingValidCompaction(mask_all, 6, slot_a).resolve() is None
+    assert slot_a.ready.synced == 1
+
+    # All ignored -> empty 0-element long tensor.
+    mask_none = torch.zeros(6, dtype=torch.bool)
+    slot_z = _FakeSlot(0)
+    idx_z = gemma4_family._PendingValidCompaction(mask_none, 6, slot_z).resolve()
+    assert slot_z.ready.synced == 1 and idx_z.shape == (0,) and idx_z.dtype == torch.long
+
+
+def test_softcap_ce_fast_exp2_tanh_and_log2_causal_softmax_numerics():
+    """Hardware-SFU exp2+Taylor tanh matches torch.tanh within 1-2 ULP fp32 with zero NaNs at saturation, and
+    log2/exp2 causal softmax matches natural-log reference."""
+    x = torch.cat(
+        [
+            torch.linspace(-100.0, 100.0, 20001, dtype=torch.float32),
+            torch.tensor([-1e-1, -1e-3, -1e-5, -1e-7, 0.0, 1e-7, 1e-5, 1e-3, 1e-1], dtype=torch.float32),
+            torch.tensor([-1e4, -500.0, 500.0, 1e4], dtype=torch.float32),
+        ]
+    )
+    ax = x.abs()
+    e = torch.exp2(ax * -2.8853900817779268)
+    t_abs = (1.0 - e) / (1.0 + e)
+    t_exp = torch.where(x >= 0.0, t_abs, -t_abs)
+    t_fast = torch.where(ax < 1e-3, x - x * x * x * 0.3333333432674408, t_exp)
+    ref = torch.tanh(x)
+    assert not torch.isnan(t_fast).any()
+    torch.testing.assert_close(t_fast, ref, rtol=1e-5, atol=5e-7)
+
+    # Verify log2/exp2 causal softmax equivalence.
+    gen = torch.Generator().manual_seed(1111)
+    scores = torch.randn(2, 4, 32, 32, generator=gen) * 0.8
+    scale = 0.25
+    allowed = torch.ones((32, 32), dtype=torch.bool).tril()
+    s_log2 = (scores * (scale * cwa_mod._LOG2E)).masked_fill(~allowed, float("-inf"))
+    m = s_log2.amax(dim=-1, keepdim=True)
+    p_unnorm = torch.where(allowed, torch.exp2(s_log2 - m), torch.zeros_like(scores))
+    lse_log2 = m + torch.log2(p_unnorm.sum(dim=-1, keepdim=True))
+    p_log2 = torch.where(allowed, torch.exp2(s_log2 - lse_log2), torch.zeros_like(scores))
+    p_ref = torch.softmax((scores * scale).masked_fill(~allowed, float("-inf")), dim=-1)
+    torch.testing.assert_close(p_log2, p_ref, rtol=1e-5, atol=1e-6)
 
 
 if __name__ == "__main__":

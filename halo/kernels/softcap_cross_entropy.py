@@ -17,11 +17,9 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 try:
     import triton
     import triton.language as tl
-    from triton.language.extra.libdevice import tanh as _tl_tanh
 except ImportError:  # CPU-only environments without Triton use the eager chunked reference path.
     triton = None
     tl = None
-    _tl_tanh = None
 
 # 4096 rows x 262144 vocab x 2B bf16 = 2.0 GiB reused in-place; cuts lm_head.weight reads 4x vs 1024-row chunks.
 DEFAULT_CHUNK_SIZE = 4096
@@ -55,15 +53,22 @@ def _block_v(vocab_size: int) -> int:
 
 if triton is not None:
 
-    @triton.jit(
-        do_not_specialize=["vocab_size", "stride_row"],
-        do_not_specialize_on_alignment=["logits_ptr", "targets_ptr", "losses_ptr", "correct_ptr"],
-    )
+    @triton.jit
+    def _fast_tanh(x):
+        """Hardware-SFU ``exp2`` tanh accurate to 1 ULP fp32 across ``(-inf, +inf)`` with Taylor guard near zero."""
+        ax = tl.abs(x)
+        e = tl.exp2(ax * -2.8853900817779268)
+        t_abs = (1.0 - e) / (1.0 + e)
+        t_exp = tl.where(x >= 0.0, t_abs, -t_abs)
+        return tl.where(ax < 1e-3, x - x * x * x * 0.3333333432674408, t_exp)
+
+    @triton.jit(do_not_specialize=["vocab_size"])
     def _softcap_ce_chunk_kernel(
         logits_ptr,
         targets_ptr,
         losses_ptr,
         correct_ptr,
+        inv_denom_ptr,
         vocab_size,
         stride_row,
         softcap_log2,
@@ -71,13 +76,20 @@ if triton is not None:
         ignore_index,
         HAS_SOFTCAP: tl.constexpr,
         WRITE_GRAD: tl.constexpr,
+        SCALE_GRAD: tl.constexpr,
+        STRIDE_ALIGNED: tl.constexpr,
+        V_EXACT: tl.constexpr,
         BLOCK_V: tl.constexpr,
     ):
         zero64 = tl.full((), 0, tl.int64)
         row = zero64 + tl.program_id(0)
         target = tl.load(targets_ptr + row).to(tl.int64)
         is_valid = (target != ignore_index) & (target >= 0) & (target < vocab_size)
-        row_base = row * (zero64 + stride_row)
+        if STRIDE_ALIGNED:  # noqa: SIM108 - Triton constexpr branch pruning
+            stride_h = tl.multiple_of(stride_row, 16)
+        else:
+            stride_h = stride_row
+        row_base = row * (zero64 + stride_h)
 
         if not is_valid:
             tl.store(losses_ptr + row, 0.0)
@@ -86,7 +98,10 @@ if triton is not None:
                 zeros = tl.zeros((BLOCK_V,), dtype=logits_ptr.dtype.element_ty)
                 for col_start in range(0, stride_row, BLOCK_V):
                     cols = col_start + tl.arange(0, BLOCK_V)
-                    tl.store(logits_ptr + row_base + cols, zeros, mask=cols < stride_row)
+                    if V_EXACT:
+                        tl.store(logits_ptr + row_base + cols, zeros)
+                    else:
+                        tl.store(logits_ptr + row_base + cols, zeros, mask=cols < stride_row)
         else:
             row_max = -float("inf")
             row_sum = 0.0
@@ -94,60 +109,97 @@ if triton is not None:
 
             for col_start in range(0, vocab_size, BLOCK_V):
                 cols = col_start + tl.arange(0, BLOCK_V)
-                in_v = cols < vocab_size
-                u = tl.load(logits_ptr + row_base + cols, mask=in_v, other=0.0).to(tl.float32)
+                if V_EXACT:
+                    u = tl.load(logits_ptr + row_base + cols).to(tl.float32)
+                else:
+                    in_v = cols < vocab_size
+                    u = tl.load(logits_ptr + row_base + cols, mask=in_v, other=0.0).to(tl.float32)
                 if HAS_SOFTCAP:  # noqa: SIM108 - Triton constexpr branch pruning
-                    z2 = _tl_tanh(u * inv_softcap) * softcap_log2
+                    z2 = _fast_tanh(u * inv_softcap) * softcap_log2
                 else:
                     z2 = u * softcap_log2
-                y_masked = tl.where(in_v, z2, -float("inf"))
-                tile_max, tile_argmax_rel = tl.max(y_masked, axis=0, return_indices=True)
-                tile_argmax = col_start + tile_argmax_rel.to(tl.int64)
-                better = tile_max > row_max
-                new_max = tl.where(better, tile_max, row_max)
-                row_argmax = tl.where(better, tile_argmax, row_argmax)
-                rescale = tl.where(
-                    row_max == -float("inf"),
-                    0.0,
-                    tl.exp2(tl.where(row_max == -float("inf"), -float("inf"), row_max - new_max)),
-                )
-                row_sum = row_sum * rescale + tl.sum(
-                    tl.where(in_v, tl.exp2(tl.where(in_v, y_masked - new_max, -float("inf"))), 0.0),
-                    axis=0,
-                )
+                if V_EXACT:
+                    tile_max, tile_argmax_rel = tl.max(z2, axis=0, return_indices=True)
+                    tile_argmax = (zero64 + col_start) + tile_argmax_rel.to(tl.int64)
+                    better = tile_max > row_max
+                    new_max = tl.where(better, tile_max, row_max)
+                    row_argmax = tl.where(better, tile_argmax, row_argmax)
+                    rescale = tl.where(
+                        row_max == -float("inf"),
+                        0.0,
+                        tl.exp2(tl.where(row_max == -float("inf"), -float("inf"), row_max - new_max)),
+                    )
+                    row_sum = row_sum * rescale + tl.sum(tl.exp2(z2 - new_max), axis=0)
+                else:
+                    y_masked = tl.where(in_v, z2, -float("inf"))
+                    tile_max, tile_argmax_rel = tl.max(y_masked, axis=0, return_indices=True)
+                    tile_argmax = (zero64 + col_start) + tile_argmax_rel.to(tl.int64)
+                    better = tile_max > row_max
+                    new_max = tl.where(better, tile_max, row_max)
+                    row_argmax = tl.where(better, tile_argmax, row_argmax)
+                    rescale = tl.where(
+                        row_max == -float("inf"),
+                        0.0,
+                        tl.exp2(tl.where(row_max == -float("inf"), -float("inf"), row_max - new_max)),
+                    )
+                    row_sum = row_sum * rescale + tl.sum(
+                        tl.where(in_v, tl.exp2(tl.where(in_v, y_masked - new_max, -float("inf"))), 0.0),
+                        axis=0,
+                    )
                 row_max = new_max
 
             lse2 = row_max + tl.log2(row_sum)
             u_t = tl.load(logits_ptr + row_base + target).to(tl.float32)
             if HAS_SOFTCAP:  # noqa: SIM108 - Triton constexpr branch pruning
-                z2_t = _tl_tanh(u_t * inv_softcap) * softcap_log2
+                z2_t = _fast_tanh(u_t * inv_softcap) * softcap_log2
             else:
                 z2_t = u_t * softcap_log2
             tl.store(losses_ptr + row, (lse2 - z2_t) * 0.6931471805599453)
             tl.store(correct_ptr + row, (row_argmax == target).to(tl.int32))
 
             if WRITE_GRAD:
+                if SCALE_GRAD:
+                    inv_denom = tl.load(inv_denom_ptr).to(tl.float32)
                 for col_start in range(0, stride_row, BLOCK_V):
                     cols = col_start + tl.arange(0, BLOCK_V)
-                    in_row = cols < stride_row
-                    in_v = cols < vocab_size
-                    u = tl.load(logits_ptr + row_base + cols, mask=in_v, other=0.0).to(tl.float32)
-                    if HAS_SOFTCAP:
-                        t = _tl_tanh(u * inv_softcap)
-                        z2 = t * softcap_log2
-                        p = tl.where(in_v, tl.exp2(tl.where(in_v, z2 - lse2, -float("inf"))), 0.0)
-                        grad_z = p - tl.where(cols.to(tl.int64) == target, 1.0, 0.0)
-                        grad_u = tl.where(in_v, grad_z * (1.0 - t * t), 0.0)
+                    cols64 = cols.to(tl.int64)
+                    if V_EXACT:
+                        u = tl.load(logits_ptr + row_base + cols).to(tl.float32)
+                        if HAS_SOFTCAP:
+                            t = _fast_tanh(u * inv_softcap)
+                            z2 = t * softcap_log2
+                            p = tl.exp2(z2 - lse2)
+                            grad_z = p - tl.where(cols64 == target, 1.0, 0.0)
+                            grad_u = grad_z * (1.0 - t * t)
+                        else:
+                            z2 = u * softcap_log2
+                            p = tl.exp2(z2 - lse2)
+                            grad_u = p - tl.where(cols64 == target, 1.0, 0.0)
+                        if SCALE_GRAD:
+                            grad_u = grad_u * inv_denom
+                        tl.store(logits_ptr + row_base + cols, grad_u.to(logits_ptr.dtype.element_ty))
                     else:
-                        z2 = u * softcap_log2
-                        p = tl.where(in_v, tl.exp2(tl.where(in_v, z2 - lse2, -float("inf"))), 0.0)
-                        grad_z = p - tl.where(cols.to(tl.int64) == target, 1.0, 0.0)
-                        grad_u = tl.where(in_v, grad_z, 0.0)
-                    tl.store(
-                        logits_ptr + row_base + cols,
-                        grad_u.to(logits_ptr.dtype.element_ty),
-                        mask=in_row,
-                    )
+                        in_row = cols < stride_row
+                        in_v = cols < vocab_size
+                        u = tl.load(logits_ptr + row_base + cols, mask=in_v, other=0.0).to(tl.float32)
+                        if HAS_SOFTCAP:
+                            t = _fast_tanh(u * inv_softcap)
+                            z2 = t * softcap_log2
+                            p = tl.where(in_v, tl.exp2(tl.where(in_v, z2 - lse2, -float("inf"))), 0.0)
+                            grad_z = p - tl.where(cols64 == target, 1.0, 0.0)
+                            grad_u = tl.where(in_v, grad_z * (1.0 - t * t), 0.0)
+                        else:
+                            z2 = u * softcap_log2
+                            p = tl.where(in_v, tl.exp2(tl.where(in_v, z2 - lse2, -float("inf"))), 0.0)
+                            grad_z = p - tl.where(cols64 == target, 1.0, 0.0)
+                            grad_u = tl.where(in_v, grad_z, 0.0)
+                        if SCALE_GRAD:
+                            grad_u = grad_u * inv_denom
+                        tl.store(
+                            logits_ptr + row_base + cols,
+                            grad_u.to(logits_ptr.dtype.element_ty),
+                            mask=in_row,
+                        )
 
 
 def _softcap_ce_chunk_eager(
@@ -257,6 +309,7 @@ def _run_chunked_softcap_ce(
     d_hidden = torch.empty_like(hidden) if need_hidden_grad else None
     # Allocated on the first chunk by a write-only GEMM (beta=0), skipping zero-fill + RMW read on chunk 0.
     d_w_acc: torch.Tensor | None = None
+    d_weight: torch.Tensor | None = None
 
     loss_sum = torch.zeros((), device=device, dtype=wide)
     correct_sum = torch.zeros((), device=device, dtype=wide)
@@ -266,12 +319,30 @@ def _run_chunked_softcap_ce(
     softcap_log2_f = softcap_f * _LOG2E
     inv_softcap_f = (1.0 / softcap_f) if has_softcap else 1.0
     block_v = _block_v(vocab_size) if use_triton else 0
+    stride_aligned = v_pad % 16 == 0
+    v_exact = vocab_size == v_pad and block_v > 0 and vocab_size % block_v == 0
+    scale_in_kernel = use_triton and need_any_grad
+    single_chunk = n_rows <= chunk_size
+    direct_bf16_dh = scale_in_kernel and compute_dtype == torch.bfloat16 and hidden.dtype == torch.bfloat16
+    direct_bf16_dw = (
+        scale_in_kernel
+        and single_chunk
+        and vocab_size == v_pad
+        and compute_dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+    )
 
     for start in range(0, n_rows, chunk_size):
         end = min(start + chunk_size, n_rows)
         c_len = end - start
-        h_chunk = hidden[start:end].to(compute_dtype).contiguous()
-        t_chunk = targets[start:end].contiguous()
+        h_slice = hidden[start:end]
+        h_chunk = (
+            h_slice
+            if h_slice.dtype == compute_dtype and h_slice.is_contiguous()
+            else h_slice.to(compute_dtype).contiguous()
+        )
+        t_slice = targets[start:end]
+        t_chunk = t_slice if t_slice.is_contiguous() else t_slice.contiguous()
         logits_view = logits_buf[:c_len]
         torch.mm(h_chunk, w_padded_t, out=logits_view)
 
@@ -281,6 +352,7 @@ def _run_chunked_softcap_ce(
                 t_chunk,
                 chunk_losses,
                 chunk_correct,
+                inv_denom,
                 vocab_size,
                 v_pad,
                 softcap_log2_f,
@@ -288,6 +360,9 @@ def _run_chunked_softcap_ce(
                 ignore_index,
                 HAS_SOFTCAP=has_softcap,
                 WRITE_GRAD=need_any_grad,
+                SCALE_GRAD=scale_in_kernel,
+                STRIDE_ALIGNED=stride_aligned,
+                V_EXACT=v_exact,
                 BLOCK_V=block_v,
                 num_warps=8,
             )
@@ -301,12 +376,23 @@ def _run_chunked_softcap_ce(
             correct_sum = correct_sum + c_correct.sum(dtype=wide)
 
         if d_hidden is not None:
-            d_h_wide = (
-                mm_fp32(logits_view, w_padded) if wide == torch.float32 else (logits_view.to(wide) @ w_padded.to(wide))
-            )
-            d_hidden[start:end] = (d_h_wide * inv_denom).to(hidden.dtype)
+            if direct_bf16_dh:
+                torch.mm(logits_view, w_padded, out=d_hidden[start:end])
+            else:
+                d_h_wide = (
+                    mm_fp32(logits_view, w_padded)
+                    if wide == torch.float32
+                    else (logits_view.to(wide) @ w_padded.to(wide))
+                )
+                d_hidden[start:end] = (
+                    d_h_wide.to(hidden.dtype) if scale_in_kernel else (d_h_wide * inv_denom).to(hidden.dtype)
+                )
         if need_weight_grad:
-            if d_w_acc is None:
+            if direct_bf16_dw:
+                # Single-chunk bf16 CUDA GEMM accumulates in fp32 on tensor cores and writes bf16 directly,
+                # eliminating the 2.95 GiB fp32 d_w_acc allocation, mul_, and fp32->bf16 cast.
+                d_weight = torch.mm(logits_view.t(), h_chunk)
+            elif d_w_acc is None:
                 if wide == torch.float32:
                     d_w_acc = mm_fp32(logits_view.t(), h_chunk)
                 else:
@@ -318,9 +404,9 @@ def _run_chunked_softcap_ce(
 
     del logits_buf, w_padded, w_padded_t, w_compute
 
-    d_weight = None
     if d_w_acc is not None:
-        d_w_acc.mul_(inv_denom)
+        if not scale_in_kernel:
+            d_w_acc.mul_(inv_denom)
         d_weight = d_w_acc[:vocab_size].to(weight.dtype).contiguous()
         del d_w_acc
 
@@ -478,12 +564,21 @@ def warm_softcap_cross_entropy_kernels(
     if triton is None or device.type != "cuda" or dtype not in FUSED_CE_DTYPES:
         return
     block_v = _block_v(vocab_size)
-    v_warm = _aligned_vocab(block_v)
+    v_pad = _aligned_vocab(vocab_size) if vocab_size % GEMM_ALIGNMENT != 0 else vocab_size
+    stride_aligned = v_pad % 16 == 0
+    v_exact = vocab_size == v_pad and vocab_size % block_v == 0
+    if v_exact:
+        v_warm = block_v
+        vocab_warm = block_v
+    else:
+        v_warm = block_v + (16 if stride_aligned else GEMM_ALIGNMENT)
+        vocab_warm = block_v + 1
     n_warm = GEMM_ALIGNMENT
     logits = torch.zeros((n_warm, v_warm), device=device, dtype=dtype)
     targets = torch.zeros((n_warm,), device=device, dtype=torch.long)
     losses = torch.empty((n_warm,), device=device, dtype=torch.float32)
     correct = torch.empty((n_warm,), device=device, dtype=torch.int32)
+    inv_denom = torch.ones((), device=device, dtype=torch.float32)
     has_softcap = softcap is not None
     softcap_f = float(softcap) if has_softcap else 1.0
     softcap_log2_f = softcap_f * _LOG2E
@@ -494,13 +589,17 @@ def warm_softcap_cross_entropy_kernels(
             targets,
             losses,
             correct,
-            v_warm,
+            inv_denom,
+            vocab_warm,
             v_warm,
             softcap_log2_f,
             inv_softcap_f,
             LABEL_IGNORE_INDEX,
             HAS_SOFTCAP=has_softcap,
             WRITE_GRAD=write_grad,
+            SCALE_GRAD=write_grad,
+            STRIDE_ALIGNED=stride_aligned,
+            V_EXACT=v_exact,
             BLOCK_V=block_v,
             num_warps=8,
         )

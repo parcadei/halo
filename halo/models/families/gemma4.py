@@ -8,7 +8,6 @@ import logging
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.kernels.gemma4_ops import (
@@ -16,6 +15,7 @@ from halo.kernels.gemma4_ops import (
     gemma4_post_attn_fork_norm,
     gemma4_post_ffn_merge_norm_scale,
     gemma4_qk_norm_rope,
+    gemma4_router_topk_softmax_scale,
     warm_gemma4_op_kernels,
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
@@ -24,6 +24,7 @@ from halo.kernels.softcap_cross_entropy import (
     fused_softcap_linear_cross_entropy,
     warm_softcap_cross_entropy_kernels,
 )
+from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING, prefers_fa3_bshd_sliding
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import get_config_field, model_type_matches
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -48,6 +49,67 @@ _DEFAULT_HEAD_DIMS = (256, 512)
 
 # Per-device side CUDA stream for overlapping dense Gemma4TextMLP with DeepEP routed experts.
 _mlp_side_streams: dict[int, torch.cuda.Stream] = {}
+
+
+class _ValidCountSlot:
+    """One pinned 8-byte int64 staging slot + completion event for zero-stall async valid-token readback."""
+
+    __slots__ = ("host_count", "ready", "recorded")
+
+    def __init__(self) -> None:
+        self.host_count = torch.empty((), dtype=torch.int64, pin_memory=True)
+        self.ready = torch.cuda.Event()
+        self.recorded = False
+
+
+class _ValidCountRing:
+    """Per-device ring of 4 pinned scalar slots so pre-backbone D2H count copies never stall the step boundary."""
+
+    _SLOTS = 4
+
+    def __init__(self) -> None:
+        self._slots = [_ValidCountSlot() for _ in range(self._SLOTS)]
+        self._next = 0
+
+    def acquire(self) -> _ValidCountSlot:
+        slot = self._slots[self._next]
+        self._next = (self._next + 1) % self._SLOTS
+        return slot
+
+
+_valid_count_rings: dict[int, _ValidCountRing] = {}
+
+
+def _valid_count_ring_for(device: torch.device) -> _ValidCountRing:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    ring = _valid_count_rings.get(idx)
+    if ring is None:
+        ring = _ValidCountRing()
+        _valid_count_rings[idx] = ring
+    return ring
+
+
+class _PendingValidCompaction:
+    """Deferred valid-token compaction: queues an 8-byte async D2H count before ``self.model(...)`` and resolves it
+    afterward via ``torch.nonzero_static`` with zero pre-backbone ``cudaStreamSynchronize`` stall."""
+
+    __slots__ = ("valid_mask", "total_rows", "slot")
+
+    def __init__(self, valid_mask: torch.Tensor, total_rows: int, slot: _ValidCountSlot) -> None:
+        self.valid_mask = valid_mask
+        self.total_rows = total_rows
+        self.slot = slot
+
+    def resolve(self) -> torch.Tensor | None:
+        if self.slot.recorded:
+            self.slot.ready.synchronize()
+        num_valid = int(self.slot.host_count.item())
+        if num_valid >= self.total_rows:
+            return None
+        if num_valid <= 0:
+            return torch.empty((0,), dtype=torch.long, device=self.valid_mask.device)
+        return torch.nonzero_static(self.valid_mask, size=num_valid).squeeze(-1)
+
 
 _CONDITIONAL_GEN_FORWARD_PARAMS = (
     "self",
@@ -272,12 +334,25 @@ def _uses_fused_softcap_ce(
     )
 
 
-def _prepare_valid_token_indices(labels: torch.Tensor, vocab_size: int) -> torch.Tensor | None:
-    """Pre-backbone compaction indices for valid shifted labels; ``None`` when all rows are valid or ineligible."""
+def _prepare_valid_token_indices(
+    labels: torch.Tensor, vocab_size: int
+) -> torch.Tensor | _PendingValidCompaction | None:
+    """Pre-backbone compaction handle for valid shifted labels; ``None`` when all rows are valid or ineligible.
+    On CUDA, queues an 8-byte async D2H valid count before the backbone (never blocking on the previous step's
+    optimizer kernel) and resolves via ``torch.nonzero_static`` after the backbone completes."""
     if torch.compiler.is_compiling() or labels.device.type == "meta" or labels.ndim != 2 or labels.shape[1] <= 1:
         return None
     shift_labels = labels[:, 1:].reshape(-1)
     valid_mask = (shift_labels != LABEL_IGNORE_INDEX) & (shift_labels >= 0) & (shift_labels < vocab_size)
+    if labels.is_cuda and torch.cuda.is_available() and hasattr(torch, "nonzero_static"):
+        slot = _valid_count_ring_for(labels.device).acquire()
+        if slot.recorded:
+            slot.ready.synchronize()
+        valid_count = valid_mask.sum(dtype=torch.int64)
+        slot.host_count.copy_(valid_count, non_blocking=True)
+        slot.ready.record(torch.cuda.current_stream(labels.device))
+        slot.recorded = True
+        return _PendingValidCompaction(valid_mask, shift_labels.numel(), slot)
     valid_idx = torch.nonzero(valid_mask, as_tuple=True)[0]
     if valid_idx.numel() == shift_labels.numel():
         return None
@@ -291,7 +366,7 @@ def _score_hidden_or_fallback(
     num_items_in_batch,
     loss_kwargs: dict,
     *,
-    valid_idx: torch.Tensor | None = None,
+    valid_idx: torch.Tensor | _PendingValidCompaction | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Return ``(loss, logits, token_accuracy)`` from fused chunked CE or an in-frame unfused fallback if the
     backbone returned unexpected sequence length or dtype."""
@@ -299,8 +374,13 @@ def _score_hidden_or_fallback(
     if hidden_states.shape[:2] == labels.shape[:2] and hidden_states.dtype in FUSED_CE_DTYPES:
         shift_hidden = hidden_states[:, :-1, :].reshape(-1, hidden_states.shape[-1])
         shift_labels = labels[:, 1:].reshape(-1)
-        if valid_idx is not None:
-            idx = valid_idx.to(device=shift_hidden.device) if valid_idx.device != shift_hidden.device else valid_idx
+        resolved_idx = valid_idx.resolve() if isinstance(valid_idx, _PendingValidCompaction) else valid_idx
+        if resolved_idx is not None:
+            idx = (
+                resolved_idx.to(device=shift_hidden.device)
+                if resolved_idx.device != shift_hidden.device
+                else resolved_idx
+            )
             shift_hidden = shift_hidden.index_select(0, idx)
             shift_labels = shift_labels.index_select(0, idx)
         loss, token_accuracy = fused_softcap_linear_cross_entropy(
@@ -565,10 +645,11 @@ def _patch_decoder_layer(cls: type) -> bool:
             if use_fused_fork and router_in is not None and ffn2_in is not None:
                 router_flat = router_in.view(-1, router_in.shape[-1])
                 expert_scores = self.router.proj(router_flat)
-                router_probs = F.softmax(expert_scores, dim=-1, dtype=torch.float32)
-                top_k_weights, top_k_index = torch.topk(router_probs, k=self.router.config.top_k_experts, dim=-1)
-                top_k_weights = top_k_weights / top_k_weights.sum(dim=-1, keepdim=True)
-                top_k_weights = top_k_weights * self.router.per_expert_scale[top_k_index]
+                top_k_weights, top_k_index = gemma4_router_topk_softmax_scale(
+                    expert_scores,
+                    self.router.per_expert_scale,
+                    top_k=self.router.config.top_k_experts,
+                )
                 experts_in = ffn2_in.view(-1, ffn2_in.shape[-1])
             else:
                 flat = res_mid.reshape(-1, res_mid.shape[-1])
@@ -672,6 +753,17 @@ def _patch_text_attention(cls: type) -> bool:
         hidden_shape = (*input_shape, -1, self.head_dim)
         cos, sin = position_embeddings
         q_raw = self.q_proj(hidden_states).view(hidden_shape)
+        use_bshd = (
+            cache is None
+            and getattr(self.config, "_attn_implementation", None) == SDPA_FLEX_SLIDING
+            and prefers_fa3_bshd_sliding(
+                attention_mask,
+                self.sliding_window,
+                self.head_dim,
+                q_raw.dtype,
+                q_raw.device,
+            )
+        )
 
         if self.is_kv_shared_layer:
             query_states, _, _ = gemma4_qk_norm_rope(
@@ -684,6 +776,7 @@ def _patch_text_attention(cls: type) -> bool:
                 sin,
                 k_eq_v=False,
                 eps_q=self.q_norm.eps,
+                bshd_output=use_bshd,
             )
             key_states, value_states = shared_kv_states[self.layer_type]
         else:
@@ -702,6 +795,7 @@ def _patch_text_attention(cls: type) -> bool:
                 eps_q=self.q_norm.eps,
                 eps_k=self.k_norm.eps,
                 eps_v=self.v_norm.eps,
+                bshd_output=use_bshd,
             )
             if cache is not None:
                 key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)

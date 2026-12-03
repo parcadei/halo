@@ -537,11 +537,35 @@ def _tiled_causal_wide_serves(
     )
 
 
+@functools.lru_cache(maxsize=16)
 def _fa3_func_parameters(fn) -> frozenset[str]:
     try:
         return frozenset(inspect.signature(fn).parameters)
     except (TypeError, ValueError):
         return frozenset()
+
+
+def prefers_fa3_bshd_sliding(
+    attention_mask: torch.Tensor | None,
+    sliding_window: int | None,
+    head_dim: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> bool:
+    """True when an unmasked causal sliding-window call on Hopper will dispatch directly into FA3 (BSHD layout)."""
+    if (
+        _fa3_flash_attn_func is None
+        or device.type != "cuda"
+        or dtype not in _FA2_DTYPES
+        or attention_mask is not None
+        or not sliding_window
+        or sliding_window <= 0
+        or head_dim > FLASH_MAX_HEAD_DIM
+        or not is_hopper_gpu()
+    ):
+        return False
+    params = _fa3_func_parameters(_fa3_flash_attn_func)
+    return "window_size" in params and (not flash_attention_deterministic() or "deterministic" in params)
 
 
 def _fa3_sliding_serves(

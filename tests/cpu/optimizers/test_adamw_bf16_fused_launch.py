@@ -778,5 +778,52 @@ def test_fused_fp32_kernel_matches_reference_interpreted():
     assert probe_findings(_FP32_PROBE, _FP32_MARKER) == []
 
 
+def test_staging_pool_reuses_bounded_slots_and_syncs_pending_events(monkeypatch):
+    """_LaunchStagingPool caps pinned+device allocations at _STAGING_POOL_SLOTS and synchronizes busy slots on wrap."""
+    created_slots = []
+
+    class _FakeEvent:
+        def __init__(self):
+            self.ready = False
+            self.synced = 0
+
+        def query(self):
+            return self.ready
+
+        def synchronize(self):
+            self.synced += 1
+            self.ready = True
+
+        def record(self, stream):
+            self.ready = False
+
+    class _FakeSlot:
+        def __init__(self, device, capacity):
+            self.capacity = capacity
+            self.pinned_index = torch.empty(adamw_bf16._INDEX_ROWS * capacity, dtype=torch.int64)
+            self.pinned_hparams = torch.empty(adamw_bf16._HPARAM_ROWS * capacity, dtype=torch.float32)
+            self.dev_index = torch.empty(adamw_bf16._INDEX_ROWS * capacity, dtype=torch.int64)
+            self.dev_hparams = torch.empty(adamw_bf16._HPARAM_ROWS * capacity, dtype=torch.float32)
+            self.event = _FakeEvent()
+            self.used = False
+            created_slots.append(self)
+
+    monkeypatch.setattr(adamw_bf16, "_LaunchStagingSlot", _FakeSlot)
+    pool = adamw_bf16._LaunchStagingPool(torch.device("cpu"))
+    ring_size = adamw_bf16._STAGING_POOL_SLOTS
+    acquired = []
+    for _ in range(ring_size):
+        slot = pool.acquire(16)
+        slot.used = True
+        acquired.append(slot)
+    assert len(created_slots) == ring_size
+
+    # Wrapping back to slot 0 while its event is still busy triggers synchronize without allocating a new slot.
+    reused = pool.acquire(16)
+    assert reused is acquired[0]
+    assert reused.event.synced == 1
+    assert len(created_slots) == ring_size
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

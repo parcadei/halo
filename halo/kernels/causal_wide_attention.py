@@ -42,6 +42,12 @@ def _autocast_off(device: torch.device):
     return contextlib.nullcontext()
 
 
+def _next_pow2(n: int) -> int:
+    if n <= 1:
+        return 1
+    return 1 << (n - 1).bit_length()
+
+
 def select_q_tile(batch: int, heads: int, seq_len: int, q_tile: int | None = None) -> int:
     """Adaptive query tile size keeping the peak fp32 score tile within ``_SCORE_TILE_BUDGET_BYTES``."""
     if seq_len <= 0:
@@ -220,19 +226,20 @@ if triton is not None:
         tl.store(o_row_ptrs + (256 + d_lane)[None, :], (o2 * inv_l[:, None]).to(out_ty), mask=q_mask[:, None])
         tl.store(o_row_ptrs + (384 + d_lane)[None, :], (o3 * inv_l[:, None]).to(out_ty), mask=q_mask[:, None])
 
-    @triton.jit(
-        do_not_specialize=["batch", "seq_len", "num_q_heads"],
-        do_not_specialize_on_alignment=["o_ptr", "do_ptr", "delta_ptr"],
-    )
-    def _bwd_preprocess_delta_d512_kernel(
+    @triton.jit(do_not_specialize=["batch", "seq_len", "num_q_heads"])
+    def _bwd_preprocess_delta_kernel(
         o_ptr,
         do_ptr,
         delta_ptr,
         batch,
         seq_len,
         num_q_heads,
+        dim,
+        D_ALIGNED: tl.constexpr,
+        EXACT_D: tl.constexpr,
+        BLOCK_D: tl.constexpr,
     ):
-        """Compute ``delta[b, h_q, s] = sum_d(dO[b, s, h_q, d] * O[b, s, h_q, d])`` without fp32 [B, S, H, 512]."""
+        """Compute ``delta[b, h_q, s] = sum_d(dO[b, s, h_q, d] * O[b, s, h_q, d])`` without fp32 [B, S, H, D]."""
         zero64 = tl.full((), 0, tl.int64)
         row = zero64 + tl.program_id(0)
         hq64 = zero64 + num_q_heads
@@ -245,10 +252,20 @@ if triton is not None:
         b = t // seq64
         s = t % seq64
 
-        offs = tl.arange(0, 512)
-        base = row * 512 + offs
-        o_val = tl.load(o_ptr + base).to(tl.float32)
-        do_val = tl.load(do_ptr + base).to(tl.float32)
+        if D_ALIGNED:  # noqa: SIM108 - Triton constexpr branch pruning
+            d_h = tl.multiple_of(dim, 16)
+        else:
+            d_h = dim
+        d64 = zero64 + d_h
+        offs = tl.arange(0, BLOCK_D)
+        base = row * d64 + offs
+        if EXACT_D:
+            o_val = tl.load(o_ptr + base).to(tl.float32)
+            do_val = tl.load(do_ptr + base).to(tl.float32)
+        else:
+            d_mask = offs < dim
+            o_val = tl.load(o_ptr + base, mask=d_mask, other=0.0).to(tl.float32)
+            do_val = tl.load(do_ptr + base, mask=d_mask, other=0.0).to(tl.float32)
         delta = tl.sum(o_val * do_val, axis=0)
         tl.store(delta_ptr + (b * hq64 + h_q) * seq64 + s, delta)
 
@@ -634,10 +651,7 @@ if triton is not None:
         tl.store(dq_row_ptrs + (256 + d_lane)[None, :], dq2.to(dq_ty), mask=q_mask[:, None])
         tl.store(dq_row_ptrs + (384 + d_lane)[None, :], dq3.to(dq_ty), mask=q_mask[:, None])
 
-    @triton.jit(
-        do_not_specialize=["q_len", "q_start", "k_end", "seq_len"],
-        do_not_specialize_on_alignment=["scores_ptr", "probs_ptr", "lse_ptr"],
-    )
+    @triton.jit(do_not_specialize=["q_len", "q_start", "k_end", "seq_len"])
     def _causal_softmax_fwd_kernel(
         scores_ptr,
         probs_ptr,
@@ -646,54 +660,61 @@ if triton is not None:
         q_start,
         k_end,
         seq_len,
-        scale,
+        scale_log2,
+        K_ALIGNED: tl.constexpr,
         BLOCK_K: tl.constexpr,
     ):
-        row = tl.program_id(0).to(tl.int64)
-        bh_q = row // q_len
-        local_q = row % q_len
-        q_idx = q_start + local_q
+        zero64 = tl.full((), 0, tl.int64)
+        row = zero64 + tl.program_id(0)
+        q_len64 = zero64 + q_len
+        seq64 = zero64 + seq_len
+        if K_ALIGNED:  # noqa: SIM108 - Triton constexpr branch pruning
+            k_end_h = tl.multiple_of(k_end, 16)
+        else:
+            k_end_h = k_end
+        k_end64 = zero64 + k_end_h
+        bh_q = row // q_len64
+        local_q = row % q_len64
+        q_idx = (zero64 + q_start) + local_q
         valid_keys = q_idx + 1
-        row_base = row * k_end
+        row_base = row * k_end64
 
         max_val = -float("inf")
         sum_exp = 0.0
         for k_off in range(0, valid_keys, BLOCK_K):
             cols = k_off + tl.arange(0, BLOCK_K)
             in_valid = cols < valid_keys
-            s = tl.load(scores_ptr + row_base + cols, mask=in_valid, other=0.0).to(tl.float32) * scale
+            s = tl.load(scores_ptr + row_base + cols, mask=in_valid, other=0.0).to(tl.float32) * scale_log2
             s_masked = tl.where(in_valid, s, -float("inf"))
             block_max = tl.max(s_masked, axis=0)
             new_max = tl.maximum(max_val, block_max)
-            rescale = tl.where(max_val == -float("inf"), 0.0, tl.exp(max_val - new_max))
+            rescale = tl.where(
+                max_val == -float("inf"),
+                0.0,
+                tl.exp2(tl.where(max_val == -float("inf"), -float("inf"), max_val - new_max)),
+            )
             sum_exp = sum_exp * rescale + tl.sum(
-                tl.where(in_valid, tl.exp(tl.where(in_valid, s_masked - new_max, -float("inf"))), 0.0),
+                tl.where(in_valid, tl.exp2(tl.where(in_valid, s_masked - new_max, -float("inf"))), 0.0),
                 axis=0,
             )
             max_val = new_max
 
-        lse = max_val + tl.log(sum_exp)
-        tl.store(lse_ptr + bh_q * seq_len + q_idx, lse)
+        lse_log2 = max_val + tl.log2(sum_exp)
+        tl.store(lse_ptr + bh_q * seq64 + q_idx, lse_log2)
 
+        zeros = tl.zeros((BLOCK_K,), dtype=probs_ptr.dtype.element_ty)
         for k_off in range(0, k_end, BLOCK_K):
             cols = k_off + tl.arange(0, BLOCK_K)
             in_row = cols < k_end
-            in_valid = cols < valid_keys
-            s = tl.load(scores_ptr + row_base + cols, mask=in_valid, other=0.0).to(tl.float32) * scale
-            p = tl.where(in_valid, tl.exp(tl.where(in_valid, s - lse, -float("inf"))), 0.0)
-            tl.store(probs_ptr + row_base + cols, p.to(probs_ptr.dtype.element_ty), mask=in_row)
+            if (zero64 + k_off) >= valid_keys:
+                tl.store(probs_ptr + row_base + cols, zeros, mask=in_row)
+            else:
+                in_valid = cols < valid_keys
+                s = tl.load(scores_ptr + row_base + cols, mask=in_valid, other=0.0).to(tl.float32) * scale_log2
+                p = tl.where(in_valid, tl.exp2(tl.where(in_valid, s - lse_log2, -float("inf"))), 0.0)
+                tl.store(probs_ptr + row_base + cols, p.to(probs_ptr.dtype.element_ty), mask=in_row)
 
-    @triton.jit(
-        do_not_specialize=["q_len", "q_start", "k_end", "seq_len"],
-        do_not_specialize_on_alignment=[
-            "scores_ptr",
-            "lse_ptr",
-            "d_p_ptr",
-            "delta_ptr",
-            "probs_ptr",
-            "d_scores_ptr",
-        ],
-    )
+    @triton.jit(do_not_specialize=["q_len", "q_start", "k_end", "seq_len"])
     def _causal_softmax_bwd_kernel(
         scores_ptr,
         lse_ptr,
@@ -705,26 +726,48 @@ if triton is not None:
         q_start,
         k_end,
         seq_len,
+        scale_log2,
         scale,
+        WRITE_PROBS: tl.constexpr,
+        WRITE_DSCORES: tl.constexpr,
+        K_ALIGNED: tl.constexpr,
         BLOCK_K: tl.constexpr,
     ):
-        row = tl.program_id(0).to(tl.int64)
-        cols = tl.program_id(1).to(tl.int64) * BLOCK_K + tl.arange(0, BLOCK_K)
+        zero64 = tl.full((), 0, tl.int64)
+        row = zero64 + tl.program_id(0)
+        col_start = (zero64 + tl.program_id(1)) * BLOCK_K
+        cols = col_start + tl.arange(0, BLOCK_K)
         in_row = cols < k_end
-        bh_q = row // q_len
-        local_q = row % q_len
-        q_idx = q_start + local_q
-        in_valid = in_row & (cols <= q_idx)
-        offsets = row * k_end + cols
+        q_len64 = zero64 + q_len
+        seq64 = zero64 + seq_len
+        if K_ALIGNED:  # noqa: SIM108 - Triton constexpr branch pruning
+            k_end_h = tl.multiple_of(k_end, 16)
+        else:
+            k_end_h = k_end
+        k_end64 = zero64 + k_end_h
+        bh_q = row // q_len64
+        local_q = row % q_len64
+        q_idx = (zero64 + q_start) + local_q
+        offsets = row * k_end64 + cols
 
+        if col_start > q_idx:
+            if WRITE_PROBS:
+                zeros_p = tl.zeros((BLOCK_K,), dtype=probs_ptr.dtype.element_ty)
+                tl.store(probs_ptr + offsets, zeros_p, mask=in_row)
+            if WRITE_DSCORES:
+                zeros_ds = tl.zeros((BLOCK_K,), dtype=d_scores_ptr.dtype.element_ty)
+                tl.store(d_scores_ptr + offsets, zeros_ds, mask=in_row)
+            return
+
+        in_valid = in_row & (cols <= q_idx)
         scores = tl.load(scores_ptr + offsets, mask=in_valid, other=0.0).to(tl.float32)
-        lse = tl.load(lse_ptr + bh_q * seq_len + q_idx).to(tl.float32)
-        probs = tl.where(in_valid, tl.exp(tl.where(in_valid, scores * scale - lse, -float("inf"))), 0.0)
-        if probs_ptr is not None:
+        lse_log2 = tl.load(lse_ptr + bh_q * seq64 + q_idx).to(tl.float32)
+        probs = tl.where(in_valid, tl.exp2(tl.where(in_valid, scores * scale_log2 - lse_log2, -float("inf"))), 0.0)
+        if WRITE_PROBS:
             tl.store(probs_ptr + offsets, probs.to(probs_ptr.dtype.element_ty), mask=in_row)
-        if d_scores_ptr is not None:
+        if WRITE_DSCORES:
             d_p = tl.load(d_p_ptr + offsets, mask=in_valid, other=0.0).to(tl.float32)
-            delta = tl.load(delta_ptr + bh_q * seq_len + q_idx).to(tl.float32)
+            delta = tl.load(delta_ptr + bh_q * seq64 + q_idx).to(tl.float32)
             d_scores = tl.where(in_valid, probs * (d_p - delta) * scale, 0.0)
             tl.store(d_scores_ptr + offsets, d_scores.to(d_scores_ptr.dtype.element_ty), mask=in_row)
 
@@ -795,13 +838,17 @@ class _SplitD512FlashAttention(torch.autograd.Function):
             do_c = grad_out.to(out.dtype).contiguous()
             delta = torch.empty((batch, heads, seq_len), dtype=torch.float32, device=q_c.device)
             if needs_q or needs_k:
-                _bwd_preprocess_delta_d512_kernel[(batch * seq_len * heads,)](
+                _bwd_preprocess_delta_kernel[(batch * seq_len * heads,)](
                     out,
                     do_c,
                     delta,
                     batch,
                     seq_len,
                     heads,
+                    _SPLIT_D,
+                    D_ALIGNED=True,
+                    EXACT_D=True,
+                    BLOCK_D=_SPLIT_D,
                     num_warps=4,
                 )
 
@@ -893,7 +940,8 @@ def _causal_softmax_fwd_tile(
             q_start,
             k_end,
             seq_len,
-            scale,
+            float(scale) * _LOG2E,
+            K_ALIGNED=(k_end % 16 == 0),
             BLOCK_K=_FWD_BLOCK_K,
             num_warps=8,
         )
@@ -943,16 +991,21 @@ def _causal_softmax_bwd_tile(
         _causal_softmax_bwd_kernel[grid](
             scores,
             lse,
-            d_p,
-            delta,
-            probs,
-            d_scores,
+            d_p if d_p is not None else scores,
+            delta if delta is not None else lse,
+            probs if probs is not None else scores,
+            d_scores if d_scores is not None else scores,
             q_len,
             q_start,
             k_end,
             seq_len,
-            scale,
+            float(scale) * _LOG2E,
+            float(scale),
+            WRITE_PROBS=writes_probs,
+            WRITE_DSCORES=writes_d_scores,
+            K_ALIGNED=(k_end % 16 == 0),
             BLOCK_K=_BWD_BLOCK_K,
+            num_warps=4,
         )
         return probs, d_scores
 
@@ -1048,7 +1101,8 @@ class _CausalWideAttention(torch.autograd.Function):
             for q_start in range(0, seq_len, tile_size):
                 q_end = min(q_start + tile_size, seq_len)
                 q_len = q_end - q_start
-                q_tile_3d = query[:, :, q_start:q_end, :].contiguous().view(bk, group * q_len, dim)
+                q_slice = query if (q_start == 0 and q_end == seq_len) else query[:, :, q_start:q_end, :]
+                q_tile_3d = (q_slice if q_slice.is_contiguous() else q_slice.contiguous()).view(bk, group * q_len, dim)
                 out_tile = _forward_tile(
                     q_tile_3d,
                     k_flat[:, :q_end, :],
@@ -1089,16 +1143,34 @@ class _CausalWideAttention(torch.autograd.Function):
         d_v_flat = torch.zeros((bk, seq_len, v_dim), dtype=wide, device=v_flat.device) if needs_v else None
 
         with _autocast_off(query.device):
-            grad_out = grad_out.to(out.dtype)
-            delta = (
-                (grad_out.to(wide) * out.to(wide)).sum(dim=-1).transpose(1, 2).contiguous()
-                if needs_scores_grad
-                else None
-            )
+            grad_out = grad_out if grad_out.dtype == out.dtype else grad_out.to(out.dtype)
+            if not needs_scores_grad:
+                delta = None
+            elif ctx.use_triton and v_dim <= 1024:
+                do_c = grad_out if grad_out.is_contiguous() else grad_out.contiguous()
+                delta = torch.empty((batch, heads, seq_len), dtype=torch.float32, device=query.device)
+                block_d = _next_pow2(v_dim)
+                _bwd_preprocess_delta_kernel[(batch * seq_len * heads,)](
+                    out,
+                    do_c,
+                    delta,
+                    batch,
+                    seq_len,
+                    heads,
+                    v_dim,
+                    D_ALIGNED=(v_dim % 16 == 0),
+                    EXACT_D=(v_dim == block_d),
+                    BLOCK_D=block_d,
+                    num_warps=4 if block_d <= 512 else 8,
+                )
+            else:
+                delta = (grad_out.to(wide) * out.to(wide)).sum(dim=-1).transpose(1, 2).contiguous()
+            direct_bf16_dq = query.is_cuda and query.dtype == torch.bfloat16
             for q_start in range(0, seq_len, ctx.tile_size):
                 q_end = min(q_start + ctx.tile_size, seq_len)
                 q_len = q_end - q_start
-                q_tile_3d = query[:, :, q_start:q_end, :].contiguous().view(bk, group * q_len, dim)
+                q_slice = query if (q_start == 0 and q_end == seq_len) else query[:, :, q_start:q_end, :]
+                q_tile_3d = (q_slice if q_slice.is_contiguous() else q_slice.contiguous()).view(bk, group * q_len, dim)
                 dout_tile_3d = grad_out[:, q_start:q_end].transpose(1, 2).contiguous().view(bk, group * q_len, v_dim)
                 k_slice = k_flat[:, :q_end, :]
                 v_slice = v_flat[:, :q_end, :]
@@ -1119,9 +1191,12 @@ class _CausalWideAttention(torch.autograd.Function):
                     ctx.use_triton,
                 )
                 if d_query is not None:
-                    d_query[:, :, q_start:q_end, :] = (
-                        bmm_fp32(d_scores, k_slice).to(query.dtype).view(batch, heads, q_len, dim)
-                    )
+                    if direct_bf16_dq:
+                        d_query[:, :, q_start:q_end, :] = torch.bmm(d_scores, k_slice).view(batch, heads, q_len, dim)
+                    else:
+                        d_query[:, :, q_start:q_end, :] = (
+                            bmm_fp32(d_scores, k_slice).to(query.dtype).view(batch, heads, q_len, dim)
+                        )
                 if d_k_flat is not None:
                     bmm_fp32(d_scores.transpose(1, 2), q_tile_3d, out=d_k_flat[:, :q_end, :])
                 if d_v_flat is not None:
@@ -1174,11 +1249,11 @@ def causal_wide_attention(
 
 
 def warm_causal_wide_attention_kernels(device: torch.device, dtype: torch.dtype) -> None:
-    """Compile tiled wide-head causal softmax kernels so no wide attention layer compiles mid-step."""
+    """Compile tiled wide-head causal softmax and delta kernels so no wide attention layer compiles mid-step."""
     if triton is None or device.type != "cuda" or dtype not in CAUSAL_WIDE_DTYPES:
         return
-    # Warm tiled fallback softmax kernels.
-    side = GEMM_ALIGNMENT
+    # Warm K_ALIGNED=True (side=16) tiled softmax kernels matching all 16-aligned sequence/tile sizes.
+    side = max(16, GEMM_ALIGNMENT)
     scores = torch.zeros((1, side, side), device=device, dtype=torch.float32)
     lse = torch.zeros((1, 1, side), device=device, dtype=torch.float32)
     d_p = torch.zeros_like(scores)
@@ -1187,3 +1262,19 @@ def warm_causal_wide_attention_kernels(device: torch.device, dtype: torch.dtype)
     _causal_softmax_bwd_tile(scores, lse, d_p, delta, side, 0, side, side, 1.0, True, dtype, True)
     _causal_softmax_bwd_tile(scores, lse, d_p, delta, side, 0, side, side, 1.0, False, dtype, True)
     _causal_softmax_bwd_tile(scores, lse, None, None, side, 0, side, side, 1.0, True, dtype, True)
+    # Warm D=512 delta preprocess kernel used in _CausalWideAttention.backward.
+    out_w = torch.zeros((1, 4, 1, _SPLIT_D), device=device, dtype=dtype)
+    delta_w = torch.empty((1, 1, 4), device=device, dtype=torch.float32)
+    _bwd_preprocess_delta_kernel[(4,)](
+        out_w,
+        out_w,
+        delta_w,
+        1,
+        4,
+        1,
+        _SPLIT_D,
+        D_ALIGNED=True,
+        EXACT_D=True,
+        BLOCK_D=_SPLIT_D,
+        num_warps=4,
+    )
