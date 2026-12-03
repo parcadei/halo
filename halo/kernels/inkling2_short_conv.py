@@ -116,6 +116,232 @@ def eager_dynamic_short_convolution(
     return out.to(input_dtype)
 
 
+SHORT_CONV_NORM_NONE = 0
+SHORT_CONV_NORM_L2_CLIP = 1
+SHORT_CONV_NORM_RMSNORM = 2
+
+
+def eager_short_convolution_norm(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    head_dim: int,
+    norm_mode: int,
+    norm_param: float,
+    conv_mask: torch.Tensor | None = None,
+    position_ids: torch.Tensor | None = None,
+    transpose_bhsd: bool = False,
+) -> torch.Tensor:
+    """Exact fp32/fp64 reference for ``ShortConvolution`` fused with per-head ``L2Clip`` (``norm_mode=1``) or
+    unweighted ``RMSNorm`` (``norm_mode=2``), returning ``[B, S, H_kv, D]`` or ``[B, H_kv, S, D]``."""
+    conv = eager_short_convolution(hidden_states, weight, conv_mask=conv_mask, position_ids=position_ids)
+    b_size, seq_len, hidden = conv.shape
+    num_heads = hidden // head_dim
+    compute_dtype = torch.promote_types(hidden_states.dtype, torch.float32)
+    x_h = conv.view(b_size, seq_len, num_heads, head_dim).to(compute_dtype)
+    if norm_mode == SHORT_CONV_NORM_L2_CLIP:
+        norm = torch.linalg.vector_norm(x_h, dim=-1, keepdim=True)
+        scale = (norm_param / (norm + 1e-6)).clamp(max=1.0)
+        out = (x_h * scale).to(hidden_states.dtype)
+    elif norm_mode == SHORT_CONV_NORM_RMSNORM:
+        rstd = torch.rsqrt(x_h.pow(2).mean(dim=-1, keepdim=True) + norm_param)
+        out = (x_h * rstd).to(hidden_states.dtype)
+    else:
+        out = conv.view(b_size, seq_len, num_heads, head_dim)
+    return out.transpose(1, 2).contiguous() if transpose_bhsd else out
+
+
+if triton is not None:
+
+    @triton.jit(
+        do_not_specialize=["S", "so_b", "so_h", "so_s", "sp_b"],
+    )
+    def _short_conv_norm_fwd_kernel(
+        x_ptr,
+        w_ptr,
+        mask_ptr,
+        pos_ptr,
+        out_ptr,
+        stat_ptr,
+        S,
+        H,
+        sx_b,
+        sx_s,
+        so_b,
+        so_h,
+        so_s,
+        sp_b,
+        inv_scale,
+        norm_param,
+        NUM_HEADS: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        K: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        NORM_MODE: tl.constexpr,
+        HAS_MASK: tl.constexpr,
+        HAS_POS: tl.constexpr,
+    ):
+        """Fused causal depthwise ``ShortConvolution`` + per-head ``L2Clip``/``RMSNorm`` per ``(b, s_tile, head)``."""
+        bh = tl.program_id(0)
+        b = (bh // NUM_HEADS).to(tl.int64)
+        h = (bh % NUM_HEADS).to(tl.int64)
+        s0 = tl.program_id(1) * BLOCK_S
+        s_offs = s0 + tl.arange(0, BLOCK_S)
+        d_offs = tl.arange(0, BLOCK_D)
+        s_mask = s_offs < S
+        d_mask = d_offs < HEAD_DIM
+        sd_mask = s_mask[:, None] & d_mask[None, :]
+        h_cols = h * HEAD_DIM + d_offs
+
+        x_base = b * sx_b
+        row_base = b * S
+        pos_base = b * sp_b
+
+        residual = tl.load(
+            x_ptr + x_base + s_offs[:, None].to(tl.int64) * sx_s + h_cols[None, :], mask=sd_mask, other=0.0
+        ).to(tl.float32)
+        if HAS_POS:
+            pos_t = tl.load(pos_ptr + pos_base + s_offs.to(tl.int64), mask=s_mask, other=0)
+
+        acc = residual
+        for lag in tl.static_range(K):
+            w_lag = tl.load(w_ptr + h_cols.to(tl.int64) * K + (K - 1 - lag), mask=d_mask, other=0.0).to(tl.float32)
+            src_s = s_offs - lag
+            tap_ok = s_mask & (src_s >= 0)
+            if HAS_POS and lag > 0:
+                tap_ok = tap_ok & (pos_t >= lag)
+            if HAS_MASK:
+                m_src = tl.load(mask_ptr + row_base + src_s.to(tl.int64), mask=tap_ok, other=0) != 0
+                tap_ok = tap_ok & m_src
+            if lag == 0:
+                x_src = tl.where(tap_ok[:, None], residual, 0.0)
+            else:
+                x_src = tl.load(
+                    x_ptr + x_base + src_s[:, None].to(tl.int64) * sx_s + h_cols[None, :],
+                    mask=tap_ok[:, None] & d_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+            acc += x_src * w_lag[None, :]
+
+        c = acc * inv_scale
+        if NORM_MODE == 1:
+            norm = tl.sqrt(tl.sum(c * c, axis=1))
+            tl.store(stat_ptr + (b * S + s_offs.to(tl.int64)) * NUM_HEADS + h, norm, mask=s_mask)
+            scale = tl.minimum(norm_param / (norm + 1e-6), 1.0)
+            out = c * scale[:, None]
+        elif NORM_MODE == 2:
+            rstd = tl.rsqrt(tl.sum(c * c, axis=1) / HEAD_DIM + norm_param)
+            tl.store(stat_ptr + (b * S + s_offs.to(tl.int64)) * NUM_HEADS + h, rstd, mask=s_mask)
+            out = c * rstd[:, None]
+        else:
+            out = c
+
+        out_ptrs = out_ptr + b * so_b + h * so_h + s_offs[:, None].to(tl.int64) * so_s + d_offs[None, :]
+        tl.store(out_ptrs, out.to(out_ptr.dtype.element_ty), mask=sd_mask)
+
+    @triton.jit(
+        do_not_specialize=["S", "sdy_b", "sdy_h", "sdy_s", "sp_b"],
+    )
+    def _short_conv_norm_bwd_dconv_kernel(
+        x_ptr,
+        w_ptr,
+        dy_ptr,
+        stat_ptr,
+        mask_ptr,
+        pos_ptr,
+        dconv_ptr,
+        S,
+        H,
+        sx_b,
+        sx_s,
+        sdy_b,
+        sdy_h,
+        sdy_s,
+        sp_b,
+        inv_scale,
+        norm_param,
+        NUM_HEADS: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        K: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        NORM_MODE: tl.constexpr,
+        HAS_MASK: tl.constexpr,
+        HAS_POS: tl.constexpr,
+    ):
+        """Recomputes ``conv`` in registers and emits ``d_conv`` after exact ``L2Clip`` or ``RMSNorm`` backward."""
+        bh = tl.program_id(0)
+        b = (bh // NUM_HEADS).to(tl.int64)
+        h = (bh % NUM_HEADS).to(tl.int64)
+        s0 = tl.program_id(1) * BLOCK_S
+        s_offs = s0 + tl.arange(0, BLOCK_S)
+        d_offs = tl.arange(0, BLOCK_D)
+        s_mask = s_offs < S
+        d_mask = d_offs < HEAD_DIM
+        sd_mask = s_mask[:, None] & d_mask[None, :]
+        h_cols = h * HEAD_DIM + d_offs
+
+        x_base = b * sx_b
+        row_base = b * S
+        pos_base = b * sp_b
+
+        residual = tl.load(
+            x_ptr + x_base + s_offs[:, None].to(tl.int64) * sx_s + h_cols[None, :], mask=sd_mask, other=0.0
+        ).to(tl.float32)
+        if HAS_POS:
+            pos_t = tl.load(pos_ptr + pos_base + s_offs.to(tl.int64), mask=s_mask, other=0)
+
+        acc = residual
+        for lag in tl.static_range(K):
+            w_lag = tl.load(w_ptr + h_cols.to(tl.int64) * K + (K - 1 - lag), mask=d_mask, other=0.0).to(tl.float32)
+            src_s = s_offs - lag
+            tap_ok = s_mask & (src_s >= 0)
+            if HAS_POS and lag > 0:
+                tap_ok = tap_ok & (pos_t >= lag)
+            if HAS_MASK:
+                m_src = tl.load(mask_ptr + row_base + src_s.to(tl.int64), mask=tap_ok, other=0) != 0
+                tap_ok = tap_ok & m_src
+            if lag == 0:
+                x_src = tl.where(tap_ok[:, None], residual, 0.0)
+            else:
+                x_src = tl.load(
+                    x_ptr + x_base + src_s[:, None].to(tl.int64) * sx_s + h_cols[None, :],
+                    mask=tap_ok[:, None] & d_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+            acc += x_src * w_lag[None, :]
+
+        c = acc * inv_scale
+        dy = tl.load(
+            dy_ptr + b * sdy_b + h * sdy_h + s_offs[:, None].to(tl.int64) * sdy_s + d_offs[None, :],
+            mask=sd_mask,
+            other=0.0,
+        ).to(tl.float32)
+        stat = tl.load(stat_ptr + (b * S + s_offs.to(tl.int64)) * NUM_HEADS + h, mask=s_mask, other=1.0)
+
+        if NORM_MODE == 1:
+            denom = stat + 1e-6
+            raw = norm_param / denom
+            clipped = raw < 1.0
+            dot = tl.sum(dy * c, axis=1)
+            safe_r = tl.where(stat > 0.0, stat, 1.0)
+            d_clipped = (dy - c * (dot / (safe_r * denom))[:, None]) * raw[:, None]
+            dconv = tl.where(clipped[:, None], d_clipped, dy)
+        elif NORM_MODE == 2:
+            dot = tl.sum(dy * c, axis=1)
+            coeff = (stat * stat * stat) * (dot / HEAD_DIM)
+            dconv = dy * stat[:, None] - c * coeff[:, None]
+        else:
+            dconv = dy
+
+        tl.store(
+            dconv_ptr + (b * S + s_offs[:, None].to(tl.int64)) * H + h_cols[None, :],
+            dconv.to(dconv_ptr.dtype.element_ty),
+            mask=sd_mask,
+        )
+
+
 if triton is not None:
 
     @triton.jit(
@@ -879,6 +1105,244 @@ class _Inkling2DynamicShortConv(torch.autograd.Function):
         return dx, dws, dwd, None, None, None
 
 
+class _Inkling2ShortConvNorm(torch.autograd.Function):
+    """Fused ``ShortConvolution`` + parameter-free per-head ``L2Clip`` or unweighted ``RMSNorm`` saving only the
+    ``[B, S, H_kv]`` norm stat (eliminates intermediate ``[B, S, H]`` HBM round-trips and 160 launches/step)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        weight: torch.Tensor,
+        mask_i8: torch.Tensor | None,
+        pos_i32: torch.Tensor | None,
+        sp_b: int,
+        head_dim: int,
+        norm_mode: int,
+        norm_param: float,
+        transpose_bhsd: bool,
+    ) -> torch.Tensor:
+        x = hidden_states if hidden_states.stride(-1) == 1 else hidden_states.contiguous()
+        sx_b, sx_s = x.stride(0), x.stride(1)
+        w = weight if weight.is_contiguous() else weight.contiguous()
+        b_size, seq_len, hidden = x.shape
+        num_heads = hidden // head_dim
+        kernel_size = w.shape[-1]
+        inv_scale = 1.0 / math.sqrt(kernel_size + 1)
+
+        out_shape = (
+            (b_size, num_heads, seq_len, head_dim) if transpose_bhsd else (b_size, seq_len, num_heads, head_dim)
+        )
+        out = torch.empty(out_shape, device=x.device, dtype=x.dtype)
+        stat = torch.empty((b_size, seq_len, num_heads), device=x.device, dtype=torch.float32)
+
+        if b_size > 0 and seq_len > 0 and hidden > 0:
+            has_mask = mask_i8 is not None
+            has_pos = pos_i32 is not None
+            block_d = max(16, triton.next_power_of_2(head_dim))
+            so_b = out.stride(0)
+            so_h = out.stride(1) if transpose_bhsd else out.stride(2)
+            so_s = out.stride(2) if transpose_bhsd else out.stride(1)
+            grid = (b_size * num_heads, triton.cdiv(seq_len, _DYN_BLOCK_S))
+            _short_conv_norm_fwd_kernel[grid](
+                x,
+                w,
+                mask_i8 if mask_i8 is not None else x,
+                pos_i32 if pos_i32 is not None else x,
+                out,
+                stat,
+                seq_len,
+                hidden,
+                sx_b,
+                sx_s,
+                so_b,
+                so_h,
+                so_s,
+                sp_b,
+                inv_scale,
+                float(norm_param),
+                NUM_HEADS=num_heads,
+                HEAD_DIM=head_dim,
+                K=kernel_size,
+                BLOCK_S=_DYN_BLOCK_S,
+                BLOCK_D=block_d,
+                NORM_MODE=norm_mode,
+                HAS_MASK=has_mask,
+                HAS_POS=has_pos,
+                num_warps=4,
+            )
+
+        ctx.save_for_backward(hidden_states, w, stat, mask_i8, pos_i32)
+        ctx.sp_b = sp_b
+        ctx.head_dim = head_dim
+        ctx.norm_mode = norm_mode
+        ctx.norm_param = float(norm_param)
+        ctx.inv_scale = inv_scale
+        ctx.w_dtype = weight.dtype
+        ctx.transpose_bhsd = transpose_bhsd
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        needs_x, needs_w = ctx.needs_input_grad[:2]
+        if not (needs_x or needs_w):
+            return None, None, None, None, None, None, None, None, None
+        hidden_states, w, stat, mask_i8, pos_i32 = ctx.saved_tensors
+        x = hidden_states if hidden_states.stride(-1) == 1 else hidden_states.contiguous()
+        sx_b, sx_s = x.stride(0), x.stride(1)
+        b_size, seq_len, hidden = x.shape
+        num_heads = hidden // ctx.head_dim
+        kernel_size = w.shape[-1]
+
+        dy = grad_out if grad_out.stride(-1) == 1 else grad_out.contiguous()
+        sdy_b = dy.stride(0)
+        sdy_h = dy.stride(1) if ctx.transpose_bhsd else dy.stride(2)
+        sdy_s = dy.stride(2) if ctx.transpose_bhsd else dy.stride(1)
+        dx = torch.empty((b_size, seq_len, hidden), device=x.device, dtype=x.dtype) if needs_x else None
+        dw = None
+        if b_size == 0 or seq_len == 0 or hidden == 0:
+            if needs_w:
+                dw = torch.zeros_like(w, dtype=ctx.w_dtype)
+            return dx, dw, None, None, None, None, None, None, None
+
+        has_mask = mask_i8 is not None
+        has_pos = pos_i32 is not None
+        block_d = max(16, triton.next_power_of_2(ctx.head_dim))
+        dconv = torch.empty((b_size, seq_len, hidden), device=x.device, dtype=x.dtype)
+        _short_conv_norm_bwd_dconv_kernel[(b_size * num_heads, triton.cdiv(seq_len, _DYN_BLOCK_S))](
+            x,
+            w,
+            dy,
+            stat,
+            mask_i8 if mask_i8 is not None else x,
+            pos_i32 if pos_i32 is not None else x,
+            dconv,
+            seq_len,
+            hidden,
+            sx_b,
+            sx_s,
+            sdy_b,
+            sdy_h,
+            sdy_s,
+            ctx.sp_b,
+            ctx.inv_scale,
+            ctx.norm_param,
+            NUM_HEADS=num_heads,
+            HEAD_DIM=ctx.head_dim,
+            K=kernel_size,
+            BLOCK_S=_DYN_BLOCK_S,
+            BLOCK_D=block_d,
+            NORM_MODE=ctx.norm_mode,
+            HAS_MASK=has_mask,
+            HAS_POS=has_pos,
+            num_warps=4,
+        )
+
+        if needs_x and dx is not None:
+            grid = (b_size, triton.cdiv(seq_len, _SHORT_BLOCK_S), triton.cdiv(hidden, _SHORT_BLOCK_H))
+            _short_conv_bwd_dx_kernel[grid](
+                dconv,
+                w,
+                mask_i8 if mask_i8 is not None else dconv,
+                pos_i32 if pos_i32 is not None else dconv,
+                dx,
+                seq_len,
+                hidden,
+                dconv.stride(0),
+                dconv.stride(1),
+                dx.stride(0),
+                dx.stride(1),
+                ctx.sp_b,
+                ctx.inv_scale,
+                K=kernel_size,
+                BLOCK_S=_SHORT_BLOCK_S,
+                BLOCK_H=_SHORT_BLOCK_H,
+                HAS_MASK=has_mask,
+                HAS_POS=has_pos,
+                num_warps=4,
+            )
+
+        if needs_w:
+            n_total = b_size * seq_len
+            num_tiles = min(max(1, triton.cdiv(n_total, _DW_MIN_ROWS_PER_TILE)), _DW_MAX_TILES)
+            rows_per_tile = triton.cdiv(n_total, num_tiles)
+            dw_partial = torch.empty((num_tiles, hidden, kernel_size), device=x.device, dtype=torch.float32)
+            _short_conv_bwd_dw_partial_kernel[(num_tiles, triton.cdiv(hidden, _SHORT_BLOCK_H))](
+                x,
+                dconv,
+                mask_i8 if mask_i8 is not None else x,
+                pos_i32 if pos_i32 is not None else x,
+                dw_partial,
+                n_total,
+                seq_len,
+                hidden,
+                rows_per_tile,
+                sx_b,
+                sx_s,
+                dconv.stride(0),
+                dconv.stride(1),
+                ctx.sp_b,
+                ctx.inv_scale,
+                K=kernel_size,
+                BLOCK_H=_SHORT_BLOCK_H,
+                HAS_MASK=has_mask,
+                HAS_POS=has_pos,
+                STATIC_LAYOUT=False,
+                num_warps=4,
+            )
+            dw = dw_partial.sum(dim=0).to(ctx.w_dtype)
+
+        return dx, dw, None, None, None, None, None, None, None
+
+
+def inkling2_short_convolution_norm(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    head_dim: int,
+    norm_mode: int,
+    norm_param: float,
+    conv_mask: torch.Tensor | None = None,
+    position_ids: torch.Tensor | None = None,
+    transpose_bhsd: bool = False,
+) -> torch.Tensor:
+    """Fused ``ShortConvolution`` + per-head ``L2Clip``/``RMSNorm`` returning ``[B, S, H_kv, D]`` or ``[B, H_kv, S, D]``."""
+    kernel_size = weight.shape[-1]
+    if (
+        triton is not None
+        and hidden_states.is_cuda
+        and weight.is_cuda
+        and hidden_states.device == weight.device
+        and hidden_states.ndim == 3
+        and weight.ndim == 2
+        and weight.shape[0] == hidden_states.shape[-1]
+        and head_dim > 0
+        and hidden_states.shape[-1] % head_dim == 0
+        and head_dim <= MAX_FUSED_DYNAMIC_HEAD_DIM
+        and norm_mode in (SHORT_CONV_NORM_L2_CLIP, SHORT_CONV_NORM_RMSNORM)
+        and hidden_states.dtype in FUSED_SHORT_CONV_DTYPES
+        and weight.dtype in FUSED_SHORT_CONV_DTYPES
+        and 1 <= kernel_size <= MAX_FUSED_CONV_KERNEL
+    ):
+        mask_i8, pos_i32, sp_b = _prepare_mask_and_pos(
+            conv_mask, position_ids, hidden_states.shape[0], hidden_states.device
+        )
+        return _Inkling2ShortConvNorm.apply(
+            hidden_states, weight, mask_i8, pos_i32, sp_b, head_dim, norm_mode, float(norm_param), transpose_bhsd
+        )
+    return eager_short_convolution_norm(
+        hidden_states,
+        weight,
+        head_dim=head_dim,
+        norm_mode=norm_mode,
+        norm_param=norm_param,
+        conv_mask=conv_mask,
+        position_ids=position_ids,
+        transpose_bhsd=transpose_bhsd,
+    )
+
+
 def inkling2_short_convolution(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -978,6 +1442,25 @@ def warm_inkling2_short_conv_kernels(
             out = inkling2_short_convolution(x, w, conv_mask=mask, position_ids=pos)
             targets = [x, w] if weight_requires_grad else [x]
             torch.autograd.grad(out.sum(), targets)
+
+            if head_dim is not None and head_dim <= MAX_FUSED_DYNAMIC_HEAD_DIM:
+                xn = torch.zeros((1, seq, head_dim), device=device, dtype=dtype, requires_grad=True)
+                wn = torch.zeros(
+                    (head_dim, kernel_size), device=device, dtype=weight_dtype, requires_grad=weight_requires_grad
+                )
+                for mode, param in ((SHORT_CONV_NORM_L2_CLIP, 1.0), (SHORT_CONV_NORM_RMSNORM, 1e-6)):
+                    on = inkling2_short_convolution_norm(
+                        xn,
+                        wn,
+                        head_dim=head_dim,
+                        norm_mode=mode,
+                        norm_param=param,
+                        conv_mask=mask,
+                        position_ids=pos,
+                        transpose_bhsd=True,
+                    )
+                    n_targets = [xn, wn] if weight_requires_grad else [xn]
+                    torch.autograd.grad(on.sum(), n_targets)
 
             if num_heads is not None and head_dim is not None and head_dim <= MAX_FUSED_DYNAMIC_HEAD_DIM:
                 xd = torch.zeros((1, seq, num_heads * head_dim), device=device, dtype=dtype, requires_grad=True)

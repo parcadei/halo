@@ -1130,7 +1130,7 @@ if triton is not None:
         tl.store(out_ptr + (g * n_i64 + row) * h_i64 + offs, out.to(out_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit(
-        do_not_specialize=["n_rows", "write_dh", "write_dm", "write_dfg", "write_dw"],
+        do_not_specialize=["n_rows"],
     )
     def _qkv_mix_rmsnorm_bwd_kernel(
         h_ptr,
@@ -1151,16 +1151,15 @@ if triton is not None:
         sm_g,
         sdy_g,
         sdy_t,
-        write_dh,
-        write_dm,
-        write_dfg,
-        write_dw,
+        WRITE_DH: tl.constexpr,
+        WRITE_DM: tl.constexpr,
+        WRITE_DFG: tl.constexpr,
+        WRITE_DW: tl.constexpr,
         SHARED_H: tl.constexpr,
         MULTI_W: tl.constexpr,
         BLOCK_H: tl.constexpr,
     ):
-        """Backward of 3-way message-gate mix + RMSNorm writing fp32 ``dh_mix`` (register-summed across Q/K/V when
-        ``SHARED_H``), fp32 ``dm_mix``, contiguous ``dfg [3, n_rows, 2*H]``, and optional ``dw_row``."""
+        """Single-pass backward of 3-way message-gate mix + RMSNorm for ``H <= 1024`` (zero register spilling)."""
         row = tl.program_id(0).to(tl.int64)
         n_i64 = tl.cast(n_rows, tl.int64)
         h_i64 = tl.cast(H, tl.int64)
@@ -1186,22 +1185,22 @@ if triton is not None:
                 mixed = (1.0 - f) * h + mg * m
                 rstd = tl.load(rstd_out_ptr + g * n_i64 + row)
                 dy = tl.load(dy_ptr + g * sdy_g + row * sdy_t + offs, mask=mask, other=0.0).to(tl.float32)
-                if write_dw != 0:
+                if WRITE_DW:
                     dw_term = dy * (mixed * rstd)
                     if MULTI_W:
                         tl.store(dw_row_ptr + (g * n_i64 + row) * h_i64 + offs, dw_term, mask=mask)
                     else:
                         dw_acc += dw_term
-                if (write_dh != 0) | (write_dm != 0) | (write_dfg != 0):
+                if WRITE_DH or WRITE_DM or WRITE_DFG:
                     w = tl.load(w_ptr + g * h_i64 + offs, mask=mask, other=0.0).to(tl.float32) if MULTI_W else w_shared
                     gw = dy * w
                     coeff = (rstd * rstd * rstd) * (tl.sum(gw * mixed, axis=0) / H)
                     d_mixed = gw * rstd - coeff * mixed
-                    if write_dh != 0:
+                    if WRITE_DH:
                         dh_acc += d_mixed * (1.0 - f)
-                    if write_dm != 0:
+                    if WRITE_DM:
                         tl.store(dm_mix_ptr + (row * 3 + g) * h_i64 + offs, d_mixed * mg, mask=mask)
-                    if write_dfg != 0:
+                    if WRITE_DFG:
                         tl.store(
                             dfg_ptr + fg_base + offs,
                             (-d_mixed * h * (1.0 - f * f)).to(dfg_ptr.dtype.element_ty),
@@ -1212,9 +1211,9 @@ if triton is not None:
                             (d_mixed * m * (1.0 - mg * mg)).to(dfg_ptr.dtype.element_ty),
                             mask=mask,
                         )
-            if write_dh != 0:
+            if WRITE_DH:
                 tl.store(dh_mix_ptr + row * h_i64 + offs, dh_acc, mask=mask)
-            if (not MULTI_W) and (write_dw != 0):
+            if (not MULTI_W) and WRITE_DW:
                 tl.store(dw_row_ptr + row * h_i64 + offs, dw_acc, mask=mask)
         else:
             g = tl.program_id(1).to(tl.int64)
@@ -1226,19 +1225,19 @@ if triton is not None:
             mixed = (1.0 - f) * h + mg * m
             rstd = tl.load(rstd_out_ptr + g * n_i64 + row)
             dy = tl.load(dy_ptr + g * sdy_g + row * sdy_t + offs, mask=mask, other=0.0).to(tl.float32)
-            if write_dw != 0:
+            if WRITE_DW:
                 tl.store(dw_row_ptr + (g * n_i64 + row) * h_i64 + offs, dy * (mixed * rstd), mask=mask)
-            if (write_dh != 0) | (write_dm != 0) | (write_dfg != 0):
+            if WRITE_DH or WRITE_DM or WRITE_DFG:
                 w_base = g * h_i64 if MULTI_W else 0
                 w = tl.load(w_ptr + w_base + offs, mask=mask, other=0.0).to(tl.float32)
                 gw = dy * w
                 coeff = (rstd * rstd * rstd) * (tl.sum(gw * mixed, axis=0) / H)
                 d_mixed = gw * rstd - coeff * mixed
-                if write_dh != 0:
+                if WRITE_DH:
                     tl.store(dh_mix_ptr + (g * n_i64 + row) * h_i64 + offs, d_mixed * (1.0 - f), mask=mask)
-                if write_dm != 0:
+                if WRITE_DM:
                     tl.store(dm_mix_ptr + (row * 3 + g) * h_i64 + offs, d_mixed * mg, mask=mask)
-                if write_dfg != 0:
+                if WRITE_DFG:
                     tl.store(
                         dfg_ptr + fg_base + offs,
                         (-d_mixed * h * (1.0 - f * f)).to(dfg_ptr.dtype.element_ty),
@@ -1251,7 +1250,97 @@ if triton is not None:
                     )
 
     @triton.jit(
-        do_not_specialize=["n_rows", "write_dh", "write_dm"],
+        do_not_specialize=["n_rows"],
+    )
+    def _qkv_mix_rmsnorm_bwd_tiled_kernel(
+        h_ptr,
+        m_ptr,
+        fg_ptr,
+        w_ptr,
+        dy_ptr,
+        rstd_out_ptr,
+        dh_mix_3d_ptr,
+        dm_mix_ptr,
+        dfg_ptr,
+        dw_row_ptr,
+        n_rows,
+        H,
+        sh_g,
+        sh_t,
+        sm_t,
+        sm_g,
+        sdy_g,
+        sdy_t,
+        WRITE_DH: tl.constexpr,
+        WRITE_DM: tl.constexpr,
+        WRITE_DFG: tl.constexpr,
+        WRITE_DW: tl.constexpr,
+        SHARED_H: tl.constexpr,
+        MULTI_W: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        """Zero-spill tiled 3-way mix + RMSNorm backward over ``grid=(n_rows, 3)`` for ``H > 1024``: keeps live
+        register footprint under 16 KiB/CTA (512-wide slabs, 4 warps) and hoists the reduction out of the H loop."""
+        row = tl.program_id(0).to(tl.int64)
+        g = tl.program_id(1).to(tl.int64)
+        n_i64 = tl.cast(n_rows, tl.int64)
+        h_i64 = tl.cast(H, tl.int64)
+        fg_st = h_i64 * 2
+        fg_sg = n_i64 * fg_st
+        fg_base = g * fg_sg + row * fg_st
+        h_base = row * sh_t if SHARED_H else (g * sh_g + row * sh_t)
+        m_base = row * sm_t + g * sm_g
+        dy_base = g * sdy_g + row * sdy_t
+        w_base = g * h_i64 if MULTI_W else 0
+        rstd = tl.load(rstd_out_ptr + g * n_i64 + row)
+
+        dot_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for h0 in range(0, H, BLOCK_H):
+            offs = h0 + tl.arange(0, BLOCK_H)
+            mask = offs < H
+            h = tl.load(h_ptr + h_base + offs, mask=mask, other=0.0).to(tl.float32)
+            m = tl.load(m_ptr + m_base + offs, mask=mask, other=0.0).to(tl.float32)
+            f = _tl_tanh(tl.load(fg_ptr + fg_base + offs, mask=mask, other=0.0).to(tl.float32))
+            mg = _tl_tanh(tl.load(fg_ptr + fg_base + h_i64 + offs, mask=mask, other=0.0).to(tl.float32))
+            mixed = (1.0 - f) * h + mg * m
+            dy = tl.load(dy_ptr + dy_base + offs, mask=mask, other=0.0).to(tl.float32)
+            if WRITE_DW:
+                tl.store(dw_row_ptr + (g * n_i64 + row) * h_i64 + offs, dy * (mixed * rstd), mask=mask)
+            if WRITE_DH or WRITE_DM or WRITE_DFG:
+                w = tl.load(w_ptr + w_base + offs, mask=mask, other=0.0).to(tl.float32)
+                dot_acc += dy * w * mixed
+
+        if WRITE_DH or WRITE_DM or WRITE_DFG:
+            coeff = (rstd * rstd * rstd) * (tl.sum(dot_acc, axis=0) / H)
+            for h0 in range(0, H, BLOCK_H):
+                offs = h0 + tl.arange(0, BLOCK_H)
+                mask = offs < H
+                h = tl.load(h_ptr + h_base + offs, mask=mask, other=0.0).to(tl.float32)
+                m = tl.load(m_ptr + m_base + offs, mask=mask, other=0.0).to(tl.float32)
+                f = _tl_tanh(tl.load(fg_ptr + fg_base + offs, mask=mask, other=0.0).to(tl.float32))
+                mg = _tl_tanh(tl.load(fg_ptr + fg_base + h_i64 + offs, mask=mask, other=0.0).to(tl.float32))
+                mixed = (1.0 - f) * h + mg * m
+                dy = tl.load(dy_ptr + dy_base + offs, mask=mask, other=0.0).to(tl.float32)
+                w = tl.load(w_ptr + w_base + offs, mask=mask, other=0.0).to(tl.float32)
+                d_mixed = (dy * w) * rstd - coeff * mixed
+                if WRITE_DH:
+                    tl.store(dh_mix_3d_ptr + (g * n_i64 + row) * h_i64 + offs, d_mixed * (1.0 - f), mask=mask)
+                if WRITE_DM:
+                    tl.store(dm_mix_ptr + (row * 3 + g) * h_i64 + offs, d_mixed * mg, mask=mask)
+                if WRITE_DFG:
+                    tl.store(
+                        dfg_ptr + fg_base + offs,
+                        (-d_mixed * h * (1.0 - f * f)).to(dfg_ptr.dtype.element_ty),
+                        mask=mask,
+                    )
+                    tl.store(
+                        dfg_ptr + fg_base + h_i64 + offs,
+                        (d_mixed * m * (1.0 - mg * mg)).to(dfg_ptr.dtype.element_ty),
+                        mask=mask,
+                    )
+
+    @triton.jit(
+        do_not_specialize=["n_rows"],
     )
     def _qkv_dual_rmsnorm_concat_bwd_add_kernel(
         h_ptr,
@@ -1269,14 +1358,14 @@ if triton is not None:
         sh_t,
         sm_t,
         sm_g,
-        write_dh,
-        write_dm,
+        WRITE_DH: tl.constexpr,
+        WRITE_DM: tl.constexpr,
         SHARED_H: tl.constexpr,
+        DH_MIX_3D: tl.constexpr,
         BLOCK_H: tl.constexpr,
     ):
         """Fused 3-way dual-RMSNorm backward + fp32 accumulation onto ``(dh_mix, dm_mix)`` + cast to input dtypes.
-        When ``SHARED_H``, exploits linearity of the RMSNorm Jacobian to sum ``gh_0 + gh_1 + gh_2`` before one single
-        dot-product reduction."""
+        When ``SHARED_H`` and ``DH_MIX_3D``, reduces ``dh_mix_3d[0..2]`` in registers alongside ``gh_0 + gh_1 + gh_2``."""
         row = tl.program_id(0).to(tl.int64)
         n_i64 = tl.cast(n_rows, tl.int64)
         h_i64 = tl.cast(H, tl.int64)
@@ -1286,7 +1375,7 @@ if triton is not None:
         mask = offs < H
 
         if SHARED_H:
-            if write_dh != 0:
+            if WRITE_DH:
                 xh = tl.load(h_ptr + row * sh_t + offs, mask=mask, other=0.0).to(tl.float32)
                 rstd_h = tl.load(rstd_h_ptr + row)
                 gh = tl.zeros((BLOCK_H,), dtype=tl.float32)
@@ -1294,9 +1383,14 @@ if triton is not None:
                     gh += tl.load(dcat_ptr + g * cat_sg + row * cat_st + offs, mask=mask, other=0.0).to(tl.float32)
                 coeff_h = (rstd_h * rstd_h * rstd_h) * (tl.sum(gh * xh, axis=0) / H)
                 dxh = gh * rstd_h - coeff_h * xh
-                dh_mix = tl.load(dh_mix_ptr + row * h_i64 + offs, mask=mask, other=0.0)
+                if DH_MIX_3D:
+                    dh_mix = tl.zeros((BLOCK_H,), dtype=tl.float32)
+                    for g in tl.static_range(3):
+                        dh_mix += tl.load(dh_mix_ptr + (g * n_i64 + row) * h_i64 + offs, mask=mask, other=0.0)
+                else:
+                    dh_mix = tl.load(dh_mix_ptr + row * h_i64 + offs, mask=mask, other=0.0)
                 tl.store(dh_out_ptr + row * h_i64 + offs, (dh_mix + dxh).to(dh_out_ptr.dtype.element_ty), mask=mask)
-            if write_dm != 0:
+            if WRITE_DM:
                 for g in tl.static_range(3):
                     xm = tl.load(m_ptr + row * sm_t + g * sm_g + offs, mask=mask, other=0.0).to(tl.float32)
                     gm = tl.load(dcat_ptr + g * cat_sg + row * cat_st + h_i64 + offs, mask=mask, other=0.0).to(
@@ -1314,7 +1408,7 @@ if triton is not None:
         else:
             g = tl.program_id(1).to(tl.int64)
             cat_base = g * cat_sg + row * cat_st
-            if write_dh != 0:
+            if WRITE_DH:
                 xh = tl.load(h_ptr + g * sh_g + row * sh_t + offs, mask=mask, other=0.0).to(tl.float32)
                 gh = tl.load(dcat_ptr + cat_base + offs, mask=mask, other=0.0).to(tl.float32)
                 rstd_h = tl.load(rstd_h_ptr + g * n_i64 + row)
@@ -1326,7 +1420,7 @@ if triton is not None:
                     (dh_mix + dxh).to(dh_out_ptr.dtype.element_ty),
                     mask=mask,
                 )
-            if write_dm != 0:
+            if WRITE_DM:
                 xm = tl.load(m_ptr + row * sm_t + g * sm_g + offs, mask=mask, other=0.0).to(tl.float32)
                 gm = tl.load(dcat_ptr + cat_base + h_i64 + offs, mask=mask, other=0.0).to(tl.float32)
                 rstd_m = tl.load(rstd_m_ptr + g * n_i64 + row)
@@ -1338,6 +1432,138 @@ if triton is not None:
                     (dm_mix + dxm).to(dm_out_ptr.dtype.element_ty),
                     mask=mask,
                 )
+
+    @triton.jit(
+        do_not_specialize=["n_rows"],
+    )
+    def _qkv_dual_rmsnorm_concat_bwd_add_tiled_kernel(
+        h_ptr,
+        m_ptr,
+        dcat_ptr,
+        rstd_h_ptr,
+        rstd_m_ptr,
+        dh_mix_3d_ptr,
+        dm_mix_ptr,
+        dh_out_ptr,
+        dm_out_ptr,
+        n_rows,
+        H,
+        sh_g,
+        sh_t,
+        sm_t,
+        sm_g,
+        WRITE_DH: tl.constexpr,
+        WRITE_DM: tl.constexpr,
+        SHARED_H: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        """Zero-spill tiled 3-way dual-RMSNorm backward + fp32 sum for ``H > 1024`` (512-wide slabs, 4 warps)."""
+        row = tl.program_id(0).to(tl.int64)
+        n_i64 = tl.cast(n_rows, tl.int64)
+        h_i64 = tl.cast(H, tl.int64)
+        cat_st = h_i64 * 2
+        cat_sg = n_i64 * cat_st
+
+        if SHARED_H:
+            if WRITE_DH:
+                rstd_h = tl.load(rstd_h_ptr + row)
+                dot_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+                for h0 in range(0, H, BLOCK_H):
+                    offs = h0 + tl.arange(0, BLOCK_H)
+                    mask = offs < H
+                    xh = tl.load(h_ptr + row * sh_t + offs, mask=mask, other=0.0).to(tl.float32)
+                    gh = tl.zeros((BLOCK_H,), dtype=tl.float32)
+                    for g in tl.static_range(3):
+                        gh += tl.load(dcat_ptr + g * cat_sg + row * cat_st + offs, mask=mask, other=0.0).to(tl.float32)
+                    dot_acc += gh * xh
+                coeff_h = (rstd_h * rstd_h * rstd_h) * (tl.sum(dot_acc, axis=0) / H)
+                for h0 in range(0, H, BLOCK_H):
+                    offs = h0 + tl.arange(0, BLOCK_H)
+                    mask = offs < H
+                    xh = tl.load(h_ptr + row * sh_t + offs, mask=mask, other=0.0).to(tl.float32)
+                    gh = tl.zeros((BLOCK_H,), dtype=tl.float32)
+                    dh_mix = tl.zeros((BLOCK_H,), dtype=tl.float32)
+                    for g in tl.static_range(3):
+                        gh += tl.load(dcat_ptr + g * cat_sg + row * cat_st + offs, mask=mask, other=0.0).to(tl.float32)
+                        dh_mix += tl.load(dh_mix_3d_ptr + (g * n_i64 + row) * h_i64 + offs, mask=mask, other=0.0)
+                    dxh = gh * rstd_h - coeff_h * xh
+                    tl.store(
+                        dh_out_ptr + row * h_i64 + offs, (dh_mix + dxh).to(dh_out_ptr.dtype.element_ty), mask=mask
+                    )
+            if WRITE_DM:
+                for g in tl.static_range(3):
+                    rstd_m = tl.load(rstd_m_ptr + g * n_i64 + row)
+                    dot_m = tl.zeros((BLOCK_H,), dtype=tl.float32)
+                    for h0 in range(0, H, BLOCK_H):
+                        offs = h0 + tl.arange(0, BLOCK_H)
+                        mask = offs < H
+                        xm = tl.load(m_ptr + row * sm_t + g * sm_g + offs, mask=mask, other=0.0).to(tl.float32)
+                        gm = tl.load(dcat_ptr + g * cat_sg + row * cat_st + h_i64 + offs, mask=mask, other=0.0).to(
+                            tl.float32
+                        )
+                        dot_m += gm * xm
+                    coeff_m = (rstd_m * rstd_m * rstd_m) * (tl.sum(dot_m, axis=0) / H)
+                    for h0 in range(0, H, BLOCK_H):
+                        offs = h0 + tl.arange(0, BLOCK_H)
+                        mask = offs < H
+                        xm = tl.load(m_ptr + row * sm_t + g * sm_g + offs, mask=mask, other=0.0).to(tl.float32)
+                        gm = tl.load(dcat_ptr + g * cat_sg + row * cat_st + h_i64 + offs, mask=mask, other=0.0).to(
+                            tl.float32
+                        )
+                        dxm = gm * rstd_m - coeff_m * xm
+                        dm_mix = tl.load(dm_mix_ptr + (row * 3 + g) * h_i64 + offs, mask=mask, other=0.0)
+                        tl.store(
+                            dm_out_ptr + (row * 3 + g) * h_i64 + offs,
+                            (dm_mix + dxm).to(dm_out_ptr.dtype.element_ty),
+                            mask=mask,
+                        )
+        else:
+            g = tl.program_id(1).to(tl.int64)
+            cat_base = g * cat_sg + row * cat_st
+            if WRITE_DH:
+                rstd_h = tl.load(rstd_h_ptr + g * n_i64 + row)
+                dot_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+                for h0 in range(0, H, BLOCK_H):
+                    offs = h0 + tl.arange(0, BLOCK_H)
+                    mask = offs < H
+                    xh = tl.load(h_ptr + g * sh_g + row * sh_t + offs, mask=mask, other=0.0).to(tl.float32)
+                    gh = tl.load(dcat_ptr + cat_base + offs, mask=mask, other=0.0).to(tl.float32)
+                    dot_acc += gh * xh
+                coeff_h = (rstd_h * rstd_h * rstd_h) * (tl.sum(dot_acc, axis=0) / H)
+                for h0 in range(0, H, BLOCK_H):
+                    offs = h0 + tl.arange(0, BLOCK_H)
+                    mask = offs < H
+                    xh = tl.load(h_ptr + g * sh_g + row * sh_t + offs, mask=mask, other=0.0).to(tl.float32)
+                    gh = tl.load(dcat_ptr + cat_base + offs, mask=mask, other=0.0).to(tl.float32)
+                    dxh = gh * rstd_h - coeff_h * xh
+                    dh_mix = tl.load(dh_mix_3d_ptr + (g * n_i64 + row) * h_i64 + offs, mask=mask, other=0.0)
+                    tl.store(
+                        dh_out_ptr + (g * n_i64 + row) * h_i64 + offs,
+                        (dh_mix + dxh).to(dh_out_ptr.dtype.element_ty),
+                        mask=mask,
+                    )
+            if WRITE_DM:
+                rstd_m = tl.load(rstd_m_ptr + g * n_i64 + row)
+                dot_m = tl.zeros((BLOCK_H,), dtype=tl.float32)
+                for h0 in range(0, H, BLOCK_H):
+                    offs = h0 + tl.arange(0, BLOCK_H)
+                    mask = offs < H
+                    xm = tl.load(m_ptr + row * sm_t + g * sm_g + offs, mask=mask, other=0.0).to(tl.float32)
+                    gm = tl.load(dcat_ptr + cat_base + h_i64 + offs, mask=mask, other=0.0).to(tl.float32)
+                    dot_m += gm * xm
+                coeff_m = (rstd_m * rstd_m * rstd_m) * (tl.sum(dot_m, axis=0) / H)
+                for h0 in range(0, H, BLOCK_H):
+                    offs = h0 + tl.arange(0, BLOCK_H)
+                    mask = offs < H
+                    xm = tl.load(m_ptr + row * sm_t + g * sm_g + offs, mask=mask, other=0.0).to(tl.float32)
+                    gm = tl.load(dcat_ptr + cat_base + h_i64 + offs, mask=mask, other=0.0).to(tl.float32)
+                    dxm = gm * rstd_m - coeff_m * xm
+                    dm_mix = tl.load(dm_mix_ptr + (row * 3 + g) * h_i64 + offs, mask=mask, other=0.0)
+                    tl.store(
+                        dm_out_ptr + (row * 3 + g) * h_i64 + offs,
+                        (dm_mix + dxm).to(dm_out_ptr.dtype.element_ty),
+                        mask=mask,
+                    )
 
 
 class _Inkling2L2ClipFn(torch.autograd.Function):
@@ -2235,52 +2461,86 @@ class _Inkling2BatchedQKVMessageGateFn(torch.autograd.Function):
             dw = torch.zeros(w.shape, device=device, dtype=ctx.w_dtype) if needs_w else None
             return dh, dm, dw, None, None, None, None, None, None
 
-        block_h = max(16, triton.next_power_of_2(hidden))
-        num_warps = 8 if block_h >= 1024 else 4
-
+        use_tiled = hidden > 1024
         need_gate_bwd = bool(needs_h or needs_m)
         dh_mix = (
-            torch.empty((n_rows, hidden) if shared_h else (3, n_rows, hidden), device=device, dtype=torch.float32)
+            torch.empty(
+                (3, n_rows, hidden) if (use_tiled or not shared_h) else (n_rows, hidden),
+                device=device,
+                dtype=torch.float32,
+            )
             if needs_h
             else None
         )
         dm_mix = torch.empty((n_rows, 3, hidden), device=device, dtype=torch.float32) if needs_m else None
         dfg = torch.empty((3, n_rows, 2 * hidden), device=device, dtype=up_dtype) if need_gate_bwd else None
         if needs_w:
-            dw_shape = (3, n_rows, hidden) if (multi_w or not shared_h) else (n_rows, hidden)
+            dw_shape = (3, n_rows, hidden) if (use_tiled or multi_w or not shared_h) else (n_rows, hidden)
             dw_rows = torch.empty(dw_shape, device=device, dtype=torch.float32)
         else:
             dw_rows = None
 
-        grid = (n_rows,) if shared_h else (n_rows, 3)
-        _qkv_mix_rmsnorm_bwd_kernel[grid](
-            h_view,
-            m3d,
-            fg_logits,
-            w,
-            dy3d,
-            rstd_out,
-            dh_mix if dh_mix is not None else rstd_out,
-            dm_mix if dm_mix is not None else rstd_out,
-            dfg if dfg is not None else fg_logits,
-            dw_rows if dw_rows is not None else rstd_out,
-            n_rows,
-            hidden,
-            sh_g,
-            sh_t,
-            sm_t,
-            sm_g,
-            sdy_g,
-            sdy_t,
-            int(needs_h),
-            int(needs_m),
-            int(need_gate_bwd),
-            int(needs_w),
-            SHARED_H=shared_h,
-            MULTI_W=multi_w,
-            BLOCK_H=block_h,
-            num_warps=num_warps,
-        )
+        if use_tiled:
+            _qkv_mix_rmsnorm_bwd_tiled_kernel[(n_rows, 3)](
+                h_view,
+                m3d,
+                fg_logits,
+                w,
+                dy3d,
+                rstd_out,
+                dh_mix if dh_mix is not None else rstd_out,
+                dm_mix if dm_mix is not None else rstd_out,
+                dfg if dfg is not None else fg_logits,
+                dw_rows if dw_rows is not None else rstd_out,
+                n_rows,
+                hidden,
+                sh_g,
+                sh_t,
+                sm_t,
+                sm_g,
+                sdy_g,
+                sdy_t,
+                WRITE_DH=needs_h,
+                WRITE_DM=needs_m,
+                WRITE_DFG=need_gate_bwd,
+                WRITE_DW=needs_w,
+                SHARED_H=shared_h,
+                MULTI_W=multi_w,
+                BLOCK_H=_NORM_BLOCK_H,
+                num_warps=4,
+            )
+        else:
+            block_h = max(16, triton.next_power_of_2(hidden))
+            num_warps = 4
+            grid = (n_rows,) if shared_h else (n_rows, 3)
+            _qkv_mix_rmsnorm_bwd_kernel[grid](
+                h_view,
+                m3d,
+                fg_logits,
+                w,
+                dy3d,
+                rstd_out,
+                dh_mix if dh_mix is not None else rstd_out,
+                dm_mix if dm_mix is not None else rstd_out,
+                dfg if dfg is not None else fg_logits,
+                dw_rows if dw_rows is not None else rstd_out,
+                n_rows,
+                hidden,
+                sh_g,
+                sh_t,
+                sm_t,
+                sm_g,
+                sdy_g,
+                sdy_t,
+                WRITE_DH=needs_h,
+                WRITE_DM=needs_m,
+                WRITE_DFG=need_gate_bwd,
+                WRITE_DW=needs_w,
+                SHARED_H=shared_h,
+                MULTI_W=multi_w,
+                BLOCK_H=block_h,
+                num_warps=num_warps,
+            )
 
         dh_out = None
         dm_out = None
@@ -2300,28 +2560,55 @@ class _Inkling2BatchedQKVMessageGateFn(torch.autograd.Function):
                 else None
             )
             dm_buf = torch.empty((n_rows, 3, hidden), device=device, dtype=messages_qkv.dtype) if needs_m else None
-            _qkv_dual_rmsnorm_concat_bwd_add_kernel[grid](
-                h_view,
-                m3d,
-                d_gate_cat,
-                rstd_h,
-                rstd_m,
-                dh_mix if dh_mix is not None else rstd_out,
-                dm_mix if dm_mix is not None else rstd_out,
-                dh_buf if dh_buf is not None else h_view,
-                dm_buf if dm_buf is not None else m3d,
-                n_rows,
-                hidden,
-                sh_g,
-                sh_t,
-                sm_t,
-                sm_g,
-                int(needs_h),
-                int(needs_m),
-                SHARED_H=shared_h,
-                BLOCK_H=block_h,
-                num_warps=num_warps,
-            )
+            grid_bwd_add = (n_rows,) if shared_h else (n_rows, 3)
+            if use_tiled:
+                _qkv_dual_rmsnorm_concat_bwd_add_tiled_kernel[grid_bwd_add](
+                    h_view,
+                    m3d,
+                    d_gate_cat,
+                    rstd_h,
+                    rstd_m,
+                    dh_mix if dh_mix is not None else rstd_out,
+                    dm_mix if dm_mix is not None else rstd_out,
+                    dh_buf if dh_buf is not None else h_view,
+                    dm_buf if dm_buf is not None else m3d,
+                    n_rows,
+                    hidden,
+                    sh_g,
+                    sh_t,
+                    sm_t,
+                    sm_g,
+                    WRITE_DH=needs_h,
+                    WRITE_DM=needs_m,
+                    SHARED_H=shared_h,
+                    BLOCK_H=_NORM_BLOCK_H,
+                    num_warps=4,
+                )
+            else:
+                block_h = max(16, triton.next_power_of_2(hidden))
+                _qkv_dual_rmsnorm_concat_bwd_add_kernel[grid_bwd_add](
+                    h_view,
+                    m3d,
+                    d_gate_cat,
+                    rstd_h,
+                    rstd_m,
+                    dh_mix if dh_mix is not None else rstd_out,
+                    dm_mix if dm_mix is not None else rstd_out,
+                    dh_buf if dh_buf is not None else h_view,
+                    dm_buf if dm_buf is not None else m3d,
+                    n_rows,
+                    hidden,
+                    sh_g,
+                    sh_t,
+                    sm_t,
+                    sm_g,
+                    WRITE_DH=needs_h,
+                    WRITE_DM=needs_m,
+                    SHARED_H=shared_h,
+                    DH_MIX_3D=False,
+                    BLOCK_H=block_h,
+                    num_warps=4,
+                )
             if dh_buf is not None:
                 dh_out = dh_buf.view(hidden_states.shape)
             if dm_buf is not None:
@@ -2331,7 +2618,7 @@ class _Inkling2BatchedQKVMessageGateFn(torch.autograd.Function):
         if needs_w and dw_rows is not None:
             if multi_w:
                 dw = dw_rows.sum(dim=1).to(ctx.w_dtype)
-            elif not shared_h:
+            elif use_tiled or not shared_h:
                 dw = dw_rows.sum(dim=(0, 1)).to(ctx.w_dtype)
             else:
                 dw = dw_rows.sum(dim=0).to(ctx.w_dtype)

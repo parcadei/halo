@@ -885,9 +885,10 @@ def try_fused_packed_frozen_linear(
             a_weights, b_weights = fast_ab
             widths = cache.out_widths[:n_used]
             packed_w = cache.packed_w[: sum(widths)]
+            capturing = x.is_cuda and torch.cuda.is_current_stream_capturing()
             cached_lora = (
                 _get_cached_lora_compute_weights(cache, x.dtype, plan.lora_slots, plan.scalings, a_weights, b_weights)
-                if plan.lora_slots
+                if (plan.lora_slots and not capturing)
                 else None
             )
             return _FusedPackedFrozenLinearGroup.apply(
@@ -970,9 +971,10 @@ def try_fused_packed_frozen_linear(
     )
     setattr(owner, plan_attr, new_plan)
 
+    capturing = x.is_cuda and torch.cuda.is_current_stream_capturing()
     cached_lora = (
         _get_cached_lora_compute_weights(cache_obj, x.dtype, lora_slots_t, scalings_t, a_weights_t, b_weights_t)
-        if lora_slots_t
+        if (lora_slots_t and not capturing)
         else None
     )
     return _FusedPackedFrozenLinearGroup.apply(

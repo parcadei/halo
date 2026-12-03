@@ -10,6 +10,7 @@ import logging
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
+from dataclasses import fields as dataclass_fields
 from typing import Any
 
 import torch
@@ -26,6 +27,7 @@ GROUPED_MM_STRIDE_ALIGNMENT_BYTES = 16
 GROUPED_MM_SMALL_TILE_DIM = 128
 
 QUACK_GROUPED_MM_ENV = "HALO_QUACK_GROUPED_MM"
+QUACK_TUNED_ENV = "HALO_QUACK_TUNED"
 _QUACK_DTYPES = (torch.bfloat16, torch.float16)
 _QUACK_PROBE_ATOL = 5e-2
 _QUACK_OFFS_META_ATTR = "_halo_quack_offs_meta"
@@ -45,6 +47,9 @@ class QuackGroupedCaps:
     varlen_k_gather_a_ok: bool
     supports_batch_permute: bool
     zeros_empty_varlen_k: bool
+    supports_config: bool = False
+    fn_params: tuple[str, ...] = ()
+    device_major: int = 9
 
 
 _DISABLED_QUACK_CAPS = QuackGroupedCaps(
@@ -58,15 +63,25 @@ _DISABLED_QUACK_CAPS = QuackGroupedCaps(
     varlen_k_gather_a_ok=False,
     supports_batch_permute=False,
     zeros_empty_varlen_k=False,
+    supports_config=False,
+    fn_params=(),
+    device_major=0,
 )
 
 _quack_caps_cache: dict[tuple[int, torch.dtype], QuackGroupedCaps] = {}
 _quack_logged: set[tuple[int, torch.dtype]] = set()
+_quack_cfg_cache: dict[tuple[Any, ...], tuple[tuple[str, Any], ...]] = {}
+_quack_cfg_logged: set[tuple[Any, ...]] = set()
 
 
 def quack_grouped_mm_enabled() -> bool:
     """Whether SM90+ QuACK persistent grouped GEMM dispatch is enabled via ``HALO_QUACK_GROUPED_MM``."""
     return os.environ.get(QUACK_GROUPED_MM_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _quack_tuned_enabled() -> bool:
+    """Whether QuACK online autotuner (``gemm_tuned``) is explicitly opted in via ``HALO_QUACK_TUNED=1``."""
+    return os.environ.get(QUACK_TUNED_ENV, "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _ensure_offs_i32(offs: torch.Tensor) -> torch.Tensor:
@@ -136,6 +151,220 @@ def _ref_varlen_k(
             torch.mm(src[start:end].t(), b[start:end], out=out[e])
         start = end
     return out
+
+
+def _load_quack_gemm_config_cls() -> type | None:
+    for mod_name in ("quack.gemm_config", "quack.gemm_interface"):
+        try:
+            mod = __import__(mod_name, fromlist=["GemmConfig"])
+        except Exception:
+            continue
+        cls = getattr(mod, "GemmConfig", None)
+        if cls is not None:
+            return cls
+    return None
+
+
+def _build_quack_preset_kwargs(
+    fn_param_names: tuple[str, ...],
+    tile_m: int,
+    tile_n: int,
+    cluster_m: int,
+    cluster_n: int,
+    pingpong: bool,
+    *,
+    device_major: int = 9,
+    gemm_config_cls: type | None = None,
+) -> tuple[tuple[str, Any], ...] | None:
+    """Build ABI-safe QuACK SM90+ 2-warpgroup config kwargs via ``GemmConfig`` field introspection or direct tile
+    kwargs, returning ``None`` if the callable exposes neither."""
+    param_set = set(fn_param_names)
+    if "config" in param_set:
+        cfg_cls = gemm_config_cls if gemm_config_cls is not None else _load_quack_gemm_config_cls()
+        if cfg_cls is None:
+            return None
+        try:
+            field_names = {f.name for f in dataclass_fields(cfg_cls)}
+        except TypeError:
+            try:
+                field_names = set(inspect.signature(cfg_cls).parameters)
+            except (TypeError, ValueError):
+                return None
+        kw: dict[str, Any] = {}
+        for canonical, alt, val in (
+            ("tile_m", "tile_M", tile_m),
+            ("tile_n", "tile_N", tile_n),
+            ("cluster_m", "cluster_M", cluster_m),
+            ("cluster_n", "cluster_N", cluster_n),
+            ("pingpong", "pingpong", pingpong),
+        ):
+            if canonical in field_names:
+                kw[canonical] = val
+            elif alt in field_names:
+                kw[alt] = val
+        if "device_capacity" in field_names:
+            kw["device_capacity"] = device_major
+        if not kw:
+            return None
+        try:
+            return (("config", cfg_cls(**kw)),)
+        except Exception:
+            return None
+
+    direct_kw: dict[str, Any] = {}
+    for canonical, alt, val in (
+        ("tile_M", "tile_m", tile_m),
+        ("tile_N", "tile_n", tile_n),
+        ("cluster_M", "cluster_m", cluster_m),
+        ("cluster_N", "cluster_n", cluster_n),
+        ("pingpong", "pingpong", pingpong),
+    ):
+        if canonical in param_set:
+            direct_kw[canonical] = val
+        elif alt in param_set:
+            direct_kw[alt] = val
+    return tuple(direct_kw.items()) if direct_kw else None
+
+
+def _m_avg_bucket(total_m: int, num_experts: int) -> int:
+    avg = total_m // max(num_experts, 1)
+    if avg <= 96:
+        return 64
+    if avg <= 384:
+        return 256
+    return 1024
+
+
+def _quack_presets_for_op(op_kind: str, m_bucket: int) -> tuple[tuple[int, int, int, int, bool], ...]:
+    if op_kind == "k":
+        return (
+            (256, 128, 2, 1, False),
+            (128, 256, 2, 1, False),
+            (128, 192, 2, 1, False),
+            (128, 128, 2, 1, False),
+        )
+    if m_bucket <= 64:
+        return (
+            (128, 192, 2, 1, True),
+            (128, 128, 1, 2, True),
+            (64, 128, 1, 2, False),
+            (128, 128, 1, 1, False),
+        )
+    return (
+        (128, 192, 2, 1, True),
+        (128, 256, 2, 1, True),
+        (128, 128, 2, 1, True),
+        (256, 128, 2, 1, False),
+    )
+
+
+def _select_quack_config_kwargs(
+    caps: QuackGroupedCaps,
+    *,
+    op_kind: str,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    out_buf: torch.Tensor,
+    offs_i32: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    a_idx_i32: torch.Tensor | None,
+    lpt_perm: torch.Tensor | None,
+) -> tuple[tuple[str, Any], ...]:
+    """Micro-select the fastest parity-verified SM90+ 2-warpgroup preset (~20-40 ms once per shape bucket vs ~165 s
+    for ``quack.gemm_tuned``); returns ``()`` when unsupported or capturing a CUDA graph."""
+    if not caps.supports_config or caps.gemm_fn is None or not a.is_cuda:
+        return ()
+    dev_idx = a.device.index if a.device.index is not None else torch.cuda.current_device()
+    num_experts = int(offs_i32.shape[0])
+    if op_kind == "m":
+        total_m = int(a_idx_i32.shape[0] if a_idx_i32 is not None else a.shape[0])
+        k_dim, n_dim = int(b.shape[1]), int(b.shape[2])
+        b_n_major = b.stride(1) == 1
+    else:
+        total_m = int(b.shape[0])
+        k_dim, n_dim = int(a.shape[0]), int(b.shape[1])
+        b_n_major = False
+    m_bucket = _m_avg_bucket(total_m, num_experts)
+    key = (dev_idx, a.dtype, op_kind, m_bucket, k_dim, n_dim, b_n_major, a_idx_i32 is not None)
+    cached = _quack_cfg_cache.get(key)
+    if cached is not None:
+        return cached
+    if torch.cuda.is_current_stream_capturing():
+        return ()
+
+    presets = _quack_presets_for_op(op_kind, m_bucket)
+    candidates: list[tuple[str, tuple[tuple[str, Any], ...]]] = [("default", ())]
+    for tm, tn, cm, cn, pp in presets:
+        built = _build_quack_preset_kwargs(caps.fn_params, tm, tn, cm, cn, pp, device_major=caps.device_major)
+        if built is not None:
+            candidates.append((f"({tm},{tn},{cm}x{cn},pp={int(pp)})", built))
+    if len(candidates) <= 1:
+        _quack_cfg_cache[key] = ()
+        return ()
+
+    perm_arg = lpt_perm if caps.supports_batch_permute else None
+    best_label = "default"
+    best_kw: tuple[tuple[str, Any], ...] = ()
+    best_ms = float("inf")
+
+    with torch.no_grad(), torch.amp.autocast("cuda", enabled=False):
+        ref = _ref_varlen_m(a, b, offs_i32, a_idx_i32) if op_kind == "m" else _ref_varlen_k(a, b, offs_i32, a_idx_i32)
+        t0 = torch.cuda.Event(enable_timing=True)
+        t1 = torch.cuda.Event(enable_timing=True)
+        for label, cfg_kw in candidates:
+            merged_extra = caps.extra_kwargs + cfg_kw
+            try:
+                if op_kind == "k" and not caps.zeros_empty_varlen_k:
+                    out_buf.zero_()
+                got = _invoke_quack(
+                    caps.gemm_fn,
+                    a,
+                    b,
+                    out_buf,
+                    out_as_kw=caps.out_as_kw,
+                    extra_kwargs=merged_extra,
+                    cu_seqlens_m=cu_seqlens if op_kind == "m" else None,
+                    cu_seqlens_k=cu_seqlens if op_kind == "k" else None,
+                    a_idx_i32=a_idx_i32,
+                    batch_idx_permute=perm_arg,
+                )
+                if not torch.isfinite(got).all():
+                    continue
+                if float((got.float() - ref.float()).abs().max().item()) > _QUACK_PROBE_ATOL:
+                    continue
+                torch.cuda.synchronize(a.device)
+                t0.record()
+                for _ in range(3):
+                    _invoke_quack(
+                        caps.gemm_fn,
+                        a,
+                        b,
+                        out_buf,
+                        out_as_kw=caps.out_as_kw,
+                        extra_kwargs=merged_extra,
+                        cu_seqlens_m=cu_seqlens if op_kind == "m" else None,
+                        cu_seqlens_k=cu_seqlens if op_kind == "k" else None,
+                        a_idx_i32=a_idx_i32,
+                        batch_idx_permute=perm_arg,
+                    )
+                t1.record()
+                torch.cuda.synchronize(a.device)
+                ms = t0.elapsed_time(t1) / 3.0
+                if ms < best_ms:
+                    best_ms = ms
+                    best_label = label
+                    best_kw = cfg_kw
+            except Exception:
+                continue
+
+    _quack_cfg_cache[key] = best_kw
+    if key not in _quack_cfg_logged:
+        _quack_cfg_logged.add(key)
+        logger.info(
+            f"QuACK SM90+ preset selected for varlen_{op_kind} (K={k_dim}, N={n_dim}, m_bkt={m_bucket}, "
+            f"b_nmaj={b_n_major}, gather_a={a_idx_i32 is not None}): {best_label} ({best_ms:.3f} ms)"
+        )
+    return best_kw
 
 
 def _invoke_quack(
@@ -373,6 +602,14 @@ def _probe_quack_candidate(
                 f"QuACK grouped GEMM probe ({name}) fell back on ({device}, {dtype}): {'; '.join(last_err[:3])}"
             )
         return _DISABLED_QUACK_CAPS
+    fn_param_names = tuple(params)
+    supports_config = ("config" in params or "tile_M" in params or "tile_m" in params) and dict(extra_kwargs).get(
+        "tuned", False
+    ) is False
+    major = 9
+    if device.type == "cuda":
+        with contextlib.suppress(Exception):
+            major = int(torch.cuda.get_device_capability(device)[0])
     return QuackGroupedCaps(
         name=name,
         gemm_fn=gemm_fn,
@@ -384,6 +621,9 @@ def _probe_quack_candidate(
         varlen_k_gather_a_ok=varlen_k_gather_a_ok,
         supports_batch_permute=supports_bperm,
         zeros_empty_varlen_k=zeros_empty_varlen_k,
+        supports_config=supports_config,
+        fn_params=fn_param_names,
+        device_major=major,
     )
 
 
@@ -392,21 +632,26 @@ def _load_quack_candidates() -> list[tuple[str, Callable[..., Any], tuple[tuple[
         import quack.gemm_interface as qi  # noqa: PLC0415 - optional SM90+ kernel dependency
     except Exception:
         return []
+    use_online_tuned = _quack_tuned_enabled()
     candidates: list[tuple[str, Callable[..., Any], tuple[tuple[str, Any], ...]]] = []
     gemm_tuned = getattr(qi, "gemm_tuned", None)
-    if callable(gemm_tuned):
-        candidates.append(("quack.gemm_tuned", gemm_tuned, ()))
     gemm_plain = getattr(qi, "gemm", None)
+    if use_online_tuned and callable(gemm_tuned):
+        candidates.append(("quack.gemm_tuned", gemm_tuned, ()))
     if callable(gemm_plain):
         try:
             params = inspect.signature(gemm_plain).parameters
         except (TypeError, ValueError):
             params = {}
         if "tuned" in params:
-            candidates.append(("quack.gemm(tuned=True)", gemm_plain, (("tuned", True),)))
+            # Prefer tuned=False + our 4-preset SM90 2-WG ping-pong selector (~40 ms vs ~165 s cold autotune tax).
             candidates.append(("quack.gemm(tuned=False)", gemm_plain, (("tuned", False),)))
+            if use_online_tuned:
+                candidates.append(("quack.gemm(tuned=True)", gemm_plain, (("tuned", True),)))
         else:
             candidates.append(("quack.gemm", gemm_plain, ()))
+    if not use_online_tuned and not candidates and callable(gemm_tuned):
+        candidates.append(("quack.gemm_tuned", gemm_tuned, ()))
     return candidates
 
 
@@ -503,13 +748,24 @@ def grouped_mm_varlen_m(
                 else mat_a.contiguous()
             )
             out = torch.empty((total_m, mat_b.shape[-1]), device=mat_a.device, dtype=mat_a.dtype)
+            cfg_kw = _select_quack_config_kwargs(
+                caps,
+                op_kind="m",
+                a=a_c,
+                b=mat_b,
+                out_buf=out,
+                offs_i32=offs_i32,
+                cu_seqlens=cu_seqlens,
+                a_idx_i32=a_idx_i32,
+                lpt_perm=lpt_perm,
+            )
             return _invoke_quack(
                 caps.gemm_fn,  # type: ignore[arg-type]
                 a_c,
                 mat_b,
                 out,
                 out_as_kw=caps.out_as_kw,
-                extra_kwargs=caps.extra_kwargs,
+                extra_kwargs=caps.extra_kwargs + cfg_kw,
                 cu_seqlens_m=cu_seqlens,
                 a_idx_i32=a_idx_i32,
                 batch_idx_permute=lpt_perm if caps.supports_batch_permute else None,
@@ -575,13 +831,26 @@ def grouped_mm_varlen_k(
                 if caps.zeros_empty_varlen_k
                 else torch.zeros((num_experts, k_dim, n_dim), device=mat_a_t.device, dtype=mat_a_t.dtype)
             )
+            cfg_kw = _select_quack_config_kwargs(
+                caps,
+                op_kind="k",
+                a=a_t_c,
+                b=b_c,
+                out_buf=out,
+                offs_i32=offs_i32,
+                cu_seqlens=cu_seqlens,
+                a_idx_i32=a_idx_i32,
+                lpt_perm=lpt_perm,
+            )
+            if not caps.zeros_empty_varlen_k and cfg_kw:
+                out.zero_()
             return _invoke_quack(
                 caps.gemm_fn,  # type: ignore[arg-type]
                 a_t_c,
                 b_c,
                 out,
                 out_as_kw=caps.out_as_kw,
-                extra_kwargs=caps.extra_kwargs,
+                extra_kwargs=caps.extra_kwargs + cfg_kw,
                 cu_seqlens_k=cu_seqlens,
                 a_idx_i32=a_idx_i32,
                 batch_idx_permute=lpt_perm if caps.supports_batch_permute else None,

@@ -138,9 +138,9 @@ def _normalize_strided_layout(
 
 
 def _tiled_tile_config_for_m(m_pad: int) -> tuple[int, int]:
-    """Return ``(BLOCK_H, num_warps)`` keeping per-thread fp32 register footprint at 16 floats per ``[M_PAD, BLOCK_H]``
-    accumulator tile (zero spills across ``M_PAD in {8, 16}``) while cutting ``H`` loop iterations in half."""
-    return (512, 8) if m_pad <= 8 else (256, 8)
+    """Return ``(BLOCK_H, num_warps)`` keeping per-thread fp32 register footprint under 16 KiB/CTA (zero spills on
+    Hopper across ``M_PAD in {8, 16}``) with 4-warp fast warp-shuffle reductions."""
+    return (128, 4) if m_pad <= 8 else (64, 4)
 
 
 def _tiled_block_h_for_m(m_pad: int) -> int:

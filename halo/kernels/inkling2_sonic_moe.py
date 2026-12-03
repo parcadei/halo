@@ -59,12 +59,36 @@ _FWD_ROWS = 8
 _BWD_BLOCK_M = 512
 
 _RECOMPUTE_EPHEMERAL_OBSERVER: Callable[[int], None] | None = None
+_OFFLOAD_BYTES_OBSERVER: Callable[[int], None] | None = None
+_OFFLOAD_SESSION_GETTER: Callable[[], Any] | None = None
+_DEQUANT_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def _get_dequant_stream(device: torch.device) -> torch.cuda.Stream:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream = _DEQUANT_STREAMS.get(idx)
+    if stream is None:
+        stream = torch.cuda.Stream(device=device)
+        _DEQUANT_STREAMS[idx] = stream
+    return stream
 
 
 def set_sonic_recompute_ephemeral_observer(observer: Callable[[int], None] | None) -> None:
     """Register an observer notified when recompute attaches an ephemeral dequantized bank cache."""
     global _RECOMPUTE_EPHEMERAL_OBSERVER
     _RECOMPUTE_EPHEMERAL_OBSERVER = observer
+
+
+def set_sonic_offload_bytes_observer(observer: Callable[[int], None] | None) -> None:
+    """Register an observer notified of ``gate_up.nbytes`` during TapeSAC calibration."""
+    global _OFFLOAD_BYTES_OBSERVER
+    _OFFLOAD_BYTES_OBSERVER = observer
+
+
+def set_sonic_offload_session_getter(getter: Callable[[], Any] | None) -> None:
+    """Register a thread-local getter returning the active ``TIER_OFFLOAD`` session, if any."""
+    global _OFFLOAD_SESSION_GETTER
+    _OFFLOAD_SESSION_GETTER = getter
 
 
 def inkling2_sonic_moe_enabled() -> bool:
@@ -369,6 +393,8 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
                 w2_param,
                 recompute_tag,
             )
+            ctx.gate_up_offload = None
+            ctx.compute_dtype = compute_dtype
             ctx.w1_bank = w1_bank
             ctx.w2_bank = w2_bank
             ctx.gate_cap = gate_cap
@@ -383,6 +409,8 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
 
         sw_compute = sorted_weights if sorted_weights.dtype == compute_dtype else sorted_weights.to(compute_dtype)
 
+        w2_prefetched: torch.Tensor | None = None
+        w2_evt: torch.cuda.Event | None = None
         if w1_bank is not None:
             w1 = _dequant_bank_matmul(w1_bank, offs, compute_dtype)
             if (
@@ -394,6 +422,24 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
                 recompute_tag._recompute_w1 = w1
                 if _RECOMPUTE_EPHEMERAL_OBSERVER is not None:
                     _RECOMPUTE_EPHEMERAL_OBSERVER(w1.nbytes)
+            # Double-buffered async side-stream prefetch of w2_bank overlapped with fc1 + SwiGLU (EP4 Inkling-2-Small).
+            if (
+                w2_bank is not None
+                and tokens.is_cuda
+                and not torch.cuda.is_current_stream_capturing()
+                and _has_bank_recompute_headroom is not None
+                and _has_bank_recompute_headroom(tokens.device, w1.nbytes // 2, 0)
+            ):
+                cur_stream = torch.cuda.current_stream(tokens.device)
+                deq_stream = _get_dequant_stream(tokens.device)
+                offs_evt = torch.cuda.Event()
+                offs_evt.record(cur_stream)
+                deq_stream.wait_event(offs_evt)
+                with torch.cuda.stream(deq_stream):
+                    w2_prefetched = _dequant_bank_matmul(w2_bank, offs, compute_dtype)
+                offs.record_stream(deq_stream)
+                w2_evt = torch.cuda.Event()
+                w2_evt.record(deq_stream)
         else:
             assert w1_param is not None
             w1 = w1_param if w1_param.dtype == compute_dtype else w1_param.to(compute_dtype)
@@ -403,10 +449,39 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
         )
         del w1
 
+        if _OFFLOAD_BYTES_OBSERVER is not None:
+            _OFFLOAD_BYTES_OBSERVER(gate_up.nbytes)
+
         gated = _softcapped_swiglu_packed_fwd(gate_up, gate_cap, up_cap)
 
+        gate_up_offload = None
+        if (
+            _OFFLOAD_SESSION_GETTER is not None
+            and not in_recompute
+            and torch.is_grad_enabled()
+            and (
+                tokens.requires_grad
+                or sorted_weights.requires_grad
+                or (w1_param is not None and w1_param.requires_grad)
+                or (w2_param is not None and w2_param.requires_grad)
+            )
+            and (not tokens.is_cuda or not torch.cuda.is_current_stream_capturing())
+        ):
+            off_session = _OFFLOAD_SESSION_GETTER()
+            if off_session is not None:
+                gate_up_offload = off_session.enqueue_d2h(gate_up)
+                if gate_up_offload is not None:
+                    gate_up = None
+
         if w2_bank is not None:
-            w2 = _dequant_bank_matmul(w2_bank, offs, compute_dtype)
+            if w2_prefetched is not None and w2_evt is not None:
+                cur_stream = torch.cuda.current_stream(tokens.device)
+                cur_stream.wait_event(w2_evt)
+                w2_prefetched.record_stream(cur_stream)
+                w2 = w2_prefetched
+                w2_prefetched = None
+            else:
+                w2 = _dequant_bank_matmul(w2_bank, offs, compute_dtype)
             if (
                 in_recompute
                 and tokens.is_cuda
@@ -440,6 +515,8 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
             w2_param,
             recompute_tag,
         )
+        ctx.gate_up_offload = gate_up_offload
+        ctx.compute_dtype = compute_dtype
         ctx.w1_bank = w1_bank
         ctx.w2_bank = w2_bank
         ctx.gate_cap = gate_cap
@@ -456,6 +533,8 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
         needs_x, needs_sw, needs_w1, needs_w2 = ctx.needs_input_grad[:4]
+        offload_handle = getattr(ctx, "gate_up_offload", None)
+        ctx.gate_up_offload = None
         (
             tokens,
             gate_up,
@@ -491,12 +570,19 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
             gw2 = torch.zeros_like(w2_param) if (needs_w2 and w2_param is not None) else None
             return gx, gsw, gw1, gw2, None, None, None, None, None, None, None, None, None, None
 
-        compute_dtype = gate_up.dtype
+        compute_dtype = ctx.compute_dtype
         do = grad_out.contiguous() if any(s == 0 for s in grad_out.stride()) or grad_out.stride(-1) != 1 else grad_out
         if do.dtype != compute_dtype:
             do = do.to(compute_dtype)
 
+        # Kick off H2D for this slot (if not already prefetched) and 1-layer-ahead prefetch for slot-1
+        # so PCIe H2D overlaps completely with fc2_dX and the surrounding layer backward.
+        if offload_handle is not None:
+            offload_handle.prepare_backward()
+
         # 1. Unscaled fc2_dX: dA_tilde[i] = dO[tok(i)] @ W2[e(i)]^T (zero grad_expert buffer).
+        w1_prefetched: torch.Tensor | None = None
+        w1_evt: torch.cuda.Event | None = None
         if ctx.w2_bank is not None:
             if cached_w2 is not None and cached_w2.dtype == compute_dtype:
                 w2 = cached_w2
@@ -506,6 +592,27 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
         else:
             assert w2_param is not None
             w2 = w2_param if w2_param.dtype == compute_dtype else w2_param.to(compute_dtype)
+
+        # Prefetch w1_bank on the side stream overlapped with fc2_dX + fused dSwiGLU/dS when uncached.
+        if (
+            needs_x
+            and ctx.w1_bank is not None
+            and cached_w1 is None
+            and do.is_cuda
+            and not torch.cuda.is_current_stream_capturing()
+            and _has_bank_recompute_headroom is not None
+            and _has_bank_recompute_headroom(do.device, w2.nbytes * 2, 0)
+        ):
+            cur_stream = torch.cuda.current_stream(do.device)
+            deq_stream = _get_dequant_stream(do.device)
+            offs_evt = torch.cuda.Event()
+            offs_evt.record(cur_stream)
+            deq_stream.wait_event(offs_evt)
+            with torch.cuda.stream(deq_stream):
+                w1_prefetched = _dequant_bank_matmul(ctx.w1_bank, offs, compute_dtype)
+            offs.record_stream(deq_stream)
+            w1_evt = torch.cuda.Event()
+            w1_evt.record(deq_stream)
 
         da_tilde = grouped_mm_varlen_m(
             do,
@@ -518,6 +625,8 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
         del w2
 
         # 2. Fused dSoftcappedSwiGLU + exact adjoint dS (+ optional a_prime for trainable dW2).
+        if offload_handle is not None:
+            gate_up = offload_handle.wait_for_gpu()
         d_gate_up, d_sw_fp32, a_prime = _dswiglu_ds_bwd(
             gate_up,
             da_tilde,
@@ -528,6 +637,9 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
             write_ds=bool(needs_sw),
             write_aprime=bool(needs_w2),
         )
+        if offload_handle is not None:
+            offload_handle.release_staging()
+            gate_up = None
         del da_tilde
 
         # 3. Optional trainable dW2 = (s * A)^T @ dO[tok(i)] = (dO[tok(i)]^T @ (s * A))^T.
@@ -550,7 +662,13 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
         grad_tokens = None
         if needs_x and d_gate_up is not None:
             if ctx.w1_bank is not None:
-                if cached_w1 is not None and cached_w1.dtype == compute_dtype:
+                if w1_prefetched is not None and w1_evt is not None:
+                    cur_stream = torch.cuda.current_stream(do.device)
+                    cur_stream.wait_event(w1_evt)
+                    w1_prefetched.record_stream(cur_stream)
+                    w1 = w1_prefetched
+                    w1_prefetched = None
+                elif cached_w1 is not None and cached_w1.dtype == compute_dtype:
                     w1 = cached_w1
                 else:
                     w1 = _dequant_bank_matmul(ctx.w1_bank, offs, compute_dtype)

@@ -8,6 +8,7 @@ import dataclasses
 import functools
 import inspect
 import math
+from collections.abc import Callable
 
 import torch
 import torch.nn as nn
@@ -43,6 +44,8 @@ from halo.kernels.inkling2_relative_attn import (
     MAX_REL_EXTENT,
     REL_BIAS_DIM,
     RelativePositionBiasFactors,
+    inkling2_relative_attention,
+    is_supported_relative_attn_call,
     supports_inkling2_relative_attn,
 )
 from halo.kernels.inkling2_residual import (
@@ -55,8 +58,12 @@ from halo.kernels.inkling2_residual import (
 from halo.kernels.inkling2_short_conv import (
     FUSED_SHORT_CONV_DTYPES,
     MAX_FUSED_CONV_KERNEL,
+    MAX_FUSED_DYNAMIC_HEAD_DIM,
+    SHORT_CONV_NORM_L2_CLIP,
+    SHORT_CONV_NORM_RMSNORM,
     inkling2_dynamic_short_convolution,
     inkling2_short_convolution,
+    inkling2_short_convolution_norm,
     supports_inkling2_short_conv,
     warm_inkling2_short_conv_kernels,
 )
@@ -81,7 +88,13 @@ from halo.kernels.softcap_cross_entropy import (
     warm_softcap_ce_kernels,
 )
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.cuda_graph_blocks import (
+    CallObservation,
+    active_inkling2_graph_runner,
+    get_or_create_inkling2_graph_runner,
+    unique_trainable_params,
+)
+from halo.models.gradient_checkpointing import in_backward_pass, patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
@@ -769,7 +782,8 @@ def fused_lora_linear(module: nn.Module, x: torch.Tensor) -> torch.Tensor | None
     if extracted is None:
         return None
     base_w, lora_a_w, lora_b_w, scaling = extracted
-    cached_ab = _cached_single_lora_compute(module, base_w.dtype, lora_a_w, lora_b_w, scaling)
+    capturing = x.is_cuda and torch.cuda.is_current_stream_capturing()
+    cached_ab = None if capturing else _cached_single_lora_compute(module, base_w.dtype, lora_a_w, lora_b_w, scaling)
     return _FusedLoraLinear.apply(x, base_w, lora_a_w, lora_b_w, scaling, cached_ab)
 
 
@@ -819,6 +833,63 @@ def _can_run_packed_attention(
     return True
 
 
+def _try_fused_sconv_norm(
+    proj: nn.Module,
+    raw_states: torch.Tensor,
+    conv_mask: torch.Tensor | None,
+    extra_kwargs: dict,
+) -> torch.Tensor | None:
+    """Fuse ``proj.sconv`` (static ``ShortConvolution``) + ``proj.norm`` (parameter-free ``L2Clip`` or
+    ``UnweightedRMSNorm``) + ``[B, H_kv, S, D]`` layout directly in one Triton pass; returns ``None`` if ineligible."""
+    if (
+        extra_kwargs.get("seq_idx") is not None
+        or not supports_inkling2_short_conv()
+        or not raw_states.is_cuda
+        or raw_states.ndim != 3
+        or raw_states.dtype not in FUSED_SHORT_CONV_DTYPES
+    ):
+        return None
+    sconv = proj.sconv
+    norm = proj.norm
+    if (
+        not isinstance(sconv, _SHORT_CONV_CLASSES)
+        or _has_hooks(sconv)
+        or "forward" in sconv.__dict__
+        or _has_hooks(sconv.conv1d)
+        or sconv.conv1d.bias is not None
+        or not sconv.conv1d.weight.is_cuda
+        or sconv.conv1d.weight.device != raw_states.device
+        or sconv.conv1d.weight.dtype not in FUSED_SHORT_CONV_DTYPES
+        or hasattr(sconv.conv1d.weight, "to_local")
+        or not (1 <= sconv.conv_kernel_size <= MAX_FUSED_CONV_KERNEL)
+        or _has_hooks(norm)
+        or "forward" in norm.__dict__
+    ):
+        return None
+    head_dim = int(proj.head_dim)
+    if head_dim <= 0 or head_dim > MAX_FUSED_DYNAMIC_HEAD_DIM or raw_states.shape[-1] % head_dim != 0:
+        return None
+    if isinstance(norm, _L2_CLIP_CLASSES):
+        norm_mode = SHORT_CONV_NORM_L2_CLIP
+        norm_param = float(norm.threshold)
+    elif isinstance(norm, _UNWEIGHTED_RMS_NORM_CLASSES):
+        norm_mode = SHORT_CONV_NORM_RMSNORM
+        norm_param = float(norm.eps)
+    else:
+        return None
+    _taps, pos = _resolve_sconv_pos_ids(sconv, raw_states)
+    return inkling2_short_convolution_norm(
+        raw_states,
+        sconv.conv1d.weight.squeeze(1),
+        head_dim=head_dim,
+        norm_mode=norm_mode,
+        norm_param=norm_param,
+        conv_mask=conv_mask,
+        position_ids=pos,
+        transpose_bhsd=True,
+    )
+
+
 def _project_kv_packed(
     proj: nn.Module,
     kv_in: torch.Tensor,
@@ -827,8 +898,8 @@ def _project_kv_packed(
     cache_offset: int,
     extra_kwargs: dict,
 ) -> torch.Tensor:
-    """Run ``KeyValueProjection`` uncached, packing ``(linear, sconv.weight_proj)`` into one 0-VRAM GEMM when
-    ``sconv`` is a ``DynamicShortConvolution`` with eligible frozen base weights."""
+    """Run ``KeyValueProjection`` uncached, packing ``(linear, sconv.weight_proj)`` on dynamic short-conv layers and
+    fusing ``sconv + norm + transpose`` on static short-conv sliding layers."""
     sconv = proj.sconv
     if (
         isinstance(sconv, _DYNAMIC_SHORT_CONV_CLASSES)
@@ -847,6 +918,13 @@ def _project_kv_packed(
             finally:
                 sconv._precomputed_dynamic_weights = None
             return proj.norm(kv_conv.view(*kv_in.shape[:-1], -1, proj.head_dim)).transpose(1, 2)
+    elif isinstance(sconv, _SHORT_CONV_CLASSES) and not _has_hooks(proj.linear):
+        kv_raw = proj.linear(kv_in)
+        fused_kv = _try_fused_sconv_norm(proj, kv_raw, conv_mask, extra_kwargs)
+        if fused_kv is not None:
+            return fused_kv
+        kv_conv = sconv(kv_raw, kv_in, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs)
+        return proj.norm(kv_conv.view(*kv_in.shape[:-1], -1, proj.head_dim)).transpose(1, 2)
     return proj(kv_in, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs)
 
 
@@ -901,14 +979,18 @@ def _run_packed_attention_forward(
     query_states = self.q_proj.norm(q_raw.view(*input_shape, -1, self.q_proj.head_dim), position_ids).transpose(1, 2)
 
     if k_raw is not None and v_raw is not None:
-        k_conv = self.k_proj.sconv(
-            k_raw, key_in, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
-        )
-        key_states = self.k_proj.norm(k_conv.view(*input_shape, -1, self.k_proj.head_dim)).transpose(1, 2)
-        v_conv = self.v_proj.sconv(
-            v_raw, val_in, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
-        )
-        value_states = self.v_proj.norm(v_conv.view(*input_shape, -1, self.v_proj.head_dim)).transpose(1, 2)
+        key_states = _try_fused_sconv_norm(self.k_proj, k_raw, conv_mask, extra_kwargs)
+        if key_states is None:
+            k_conv = self.k_proj.sconv(
+                k_raw, key_in, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
+            )
+            key_states = self.k_proj.norm(k_conv.view(*input_shape, -1, self.k_proj.head_dim)).transpose(1, 2)
+        value_states = _try_fused_sconv_norm(self.v_proj, v_raw, conv_mask, extra_kwargs)
+        if value_states is None:
+            v_conv = self.v_proj.sconv(
+                v_raw, val_in, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
+            )
+            value_states = self.v_proj.norm(v_conv.view(*input_shape, -1, self.v_proj.head_dim)).transpose(1, 2)
     else:
         key_states = _project_kv_packed(self.k_proj, key_in, "_packed_kv_cache", conv_mask, cache_offset, extra_kwargs)
         value_states = _project_kv_packed(
@@ -1613,7 +1695,27 @@ def _text_model_tape_sac_forward(upstream):
         if not isinstance(probe, torch.Tensor):
             return upstream(self, *args, **kwargs)
         ctx = get_or_create_tape_sac_controller(self).begin_forward(self, probe, cache=cache)
+        layers = getattr(self, "layers", None)
         if ctx is None:
+            all_uncheckpointed = bool(layers) and all(
+                not getattr(layer, "gradient_checkpointing", False) for layer in layers
+            )
+            if all_uncheckpointed and probe.ndim >= 2:
+                runner = get_or_create_inkling2_graph_runner(self)
+                with runner.step_scope(
+                    layers,
+                    batch_size=int(probe.shape[0]),
+                    seq_len=int(probe.shape[1]),
+                    device=probe.device,
+                    all_uncheckpointed=True,
+                    build_call_pieces=_build_inkling2_call_pieces,
+                ) as active_runner:
+                    out = upstream(self, *args, **kwargs)
+                    if active_runner is not None and active_runner.is_replaying:
+                        last_h = getattr(out, "last_hidden_state", out[0] if isinstance(out, tuple) and out else None)
+                        if isinstance(last_h, torch.Tensor):
+                            active_runner.track_step_output(last_h)
+                    return out
             return upstream(self, *args, **kwargs)
         # Prevent DynamicCache allocation when TapeSAC temporarily disables layer.gradient_checkpointing.
         if use_cache_idx >= 0 and len(args) > use_cache_idx:
@@ -1621,6 +1723,22 @@ def _text_model_tape_sac_forward(upstream):
         else:
             kwargs = {**kwargs, "use_cache": False}
         with ctx:
+            if ctx.all_uncheckpointed and layers and probe.ndim >= 2:
+                runner = get_or_create_inkling2_graph_runner(self)
+                with runner.step_scope(
+                    layers,
+                    batch_size=int(probe.shape[0]),
+                    seq_len=int(probe.shape[1]),
+                    device=probe.device,
+                    all_uncheckpointed=True,
+                    build_call_pieces=_build_inkling2_call_pieces,
+                ) as active_runner:
+                    out = upstream(self, *args, **kwargs)
+                    if active_runner is not None and active_runner.is_replaying:
+                        last_h = getattr(out, "last_hidden_state", out[0] if isinstance(out, tuple) and out else None)
+                        if isinstance(last_h, torch.Tensor):
+                            active_runner.track_step_output(last_h)
+                    return out
             return upstream(self, *args, **kwargs)
 
     forward._halo_tape_sac_wrapped = True
@@ -1643,6 +1761,459 @@ def _install_tape_sac_layer_call(layer_cls: type) -> None:
     layer_cls.__call__ = _tape_sac_call
 
 
+def _can_use_piecewise_decoder_layer(
+    self: nn.Module,
+    attention_mask: torch.Tensor | None,
+    relative_distance: torch.Tensor | None,
+    conv_mask: torch.Tensor | None,
+    cache,
+    cache_offset: int,
+    extra_kwargs: dict,
+) -> bool:
+    """Whether this decoder-layer invocation can execute through the 3-piece static CUDA Graph decomposition
+    (Piece A pre-attention -> eager relative attention -> Piece B post-attention/pre-MLP -> eager MLP -> Piece C
+    post-MLP)."""
+    if (
+        cache is not None
+        or cache_offset != 0
+        or attention_mask is not None
+        or conv_mask is not None
+        or relative_distance is None
+        or relative_distance.shape[-2] != relative_distance.shape[-1]
+        or "position_ids" not in extra_kwargs
+        or extra_kwargs.get("seq_idx") is not None
+        or not supports_inkling2_relative_attn()
+    ):
+        return False
+    attn = self.self_attn
+    if (
+        not _can_run_packed_attention(attn, relative_distance, None, extra_kwargs)
+        or _has_hooks(attn)
+        or _has_hooks(self.post_attention_convolution)
+        or _has_hooks(self.post_mlp_convolution)
+        or attn.config._attn_implementation != INKLING2_RELATIVE_FLEX
+        or (attn.training and attn.attention_dropout)
+    ):
+        return False
+    rpb = attn.relative_position_bias
+    return (
+        getattr(rpb, "emits_compact_logits", False)
+        and rpb.proj.is_cuda
+        and rpb.proj.dtype in FUSED_REL_ATTN_DTYPES
+        and not hasattr(rpb.proj, "to_local")
+        and rpb.proj.shape == (REL_BIAS_DIM, rpb.rel_extent)
+        and 1 <= rpb.rel_extent <= MAX_REL_EXTENT
+    )
+
+
+def _layer_pre_attn_piece(
+    self: nn.Module,
+    hidden_states: torch.Tensor,
+    block_states: torch.Tensor,
+    messages: torch.Tensor | None,
+    position_ids: torch.Tensor,
+    *,
+    is_full: bool,
+    is_loop: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Piece A: AttnRes + QKV MessageGate + InputRMSNorm + packed QKVR/KV LoRA + L2Clip + ShortConv+Norm."""
+    dtype = hidden_states.dtype
+    hidden_size = hidden_states.shape[-1]
+    attn = self.self_attn
+    is_sliding = not is_full
+
+    prev_k_pos = getattr(attn.k_proj.sconv, "document_positions", None)
+    prev_v_pos = getattr(attn.v_proj.sconv, "document_positions", None)
+    attn.k_proj.sconv.document_positions = position_ids
+    attn.v_proj.sconv.document_positions = position_ids
+    shared_gates = (
+        (self.q_message_gate, self.k_message_gate, self.v_message_gate)
+        if isinstance(self, inkling2_loop_modeling.Inkling2LoopSlidingLoopDecoderLayer)
+        else ()
+    )
+    prev_shared = tuple(getattr(g, "_shared_hidden_norm", None) for g in shared_gates)
+    if shared_gates:
+        shared_cache: dict[tuple[float, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
+        for g in shared_gates:
+            g._shared_hidden_norm = shared_cache
+
+    try:
+        if is_sliding:
+            in_ln = self.input_layernorm
+            in_eps = _rms_eps(in_ln)
+            if is_loop and messages is not None:
+                if self.attention_input is not None:
+                    attn_h = inkling2_attention_residual(
+                        block_states,
+                        hidden_states,
+                        self.attention_input.query.view(1, hidden_size),
+                        float(self.attention_input.norm.eps),
+                    ).squeeze(-2)
+                else:
+                    attn_h = hidden_states
+                batched_qkv = _try_run_batched_qkv_message_gate(
+                    self, attn_h, messages, in_ln.weight, in_eps, dtype, shared_h=True
+                )
+                if batched_qkv is not None:
+                    q_in, k_in, v_in = batched_qkv
+                else:
+                    query_message, key_message, value_message = messages[..., :3, :].unbind(-2)
+                    fused_norm_spec = (in_ln.weight, in_eps, dtype)
+                    self.q_message_gate._fused_out_norm = fused_norm_spec
+                    self.k_message_gate._fused_out_norm = fused_norm_spec
+                    self.v_message_gate._fused_out_norm = fused_norm_spec
+                    try:
+                        q_in = self.q_message_gate(attn_h, query_message)
+                        k_in = self.k_message_gate(attn_h, key_message)
+                        v_in = self.v_message_gate(attn_h, value_message)
+                    finally:
+                        self.q_message_gate._fused_out_norm = None
+                        self.k_message_gate._fused_out_norm = None
+                        self.v_message_gate._fused_out_norm = None
+            else:
+                if self.attention_input is not None:
+                    q_in = inkling2_attention_residual(
+                        block_states,
+                        hidden_states,
+                        self.attention_input.query.view(1, hidden_size),
+                        float(self.attention_input.norm.eps),
+                        norm_weights=in_ln.weight.unsqueeze(0),
+                        norm_eps=in_eps,
+                        out_dtype=dtype,
+                    ).squeeze(-2)
+                else:
+                    q_in = inkling2_rmsnorm_cast(hidden_states, in_ln.weight, in_eps, dtype)
+                k_in = v_in = q_in
+        else:
+            q_ln, k_ln, v_ln = self.q_input_layernorm, self.k_input_layernorm, self.v_input_layernorm
+            q_eps, k_eps, v_eps = _rms_eps(q_ln), _rms_eps(k_ln), _rms_eps(v_ln)
+            if is_loop and messages is not None:
+                if self.attention_input is not None:
+                    qkv_h = inkling2_attention_residual(
+                        block_states,
+                        hidden_states,
+                        self.attention_input.query.view(3, hidden_size),
+                        float(self.attention_input.norm.eps),
+                        q_first=True,
+                    )
+                else:
+                    qkv_h = None
+                batched_qkv = None
+                if q_eps == k_eps == v_eps and q_ln.weight.dtype == k_ln.weight.dtype == v_ln.weight.dtype:
+                    stacked_ln = _stacked_qkv_norm_weights(self, q_ln, k_ln, v_ln)
+                    batched_qkv = _try_run_batched_qkv_message_gate(
+                        self,
+                        qkv_h if qkv_h is not None else hidden_states,
+                        messages,
+                        stacked_ln,
+                        q_eps,
+                        dtype,
+                        shared_h=(qkv_h is None),
+                    )
+                if batched_qkv is not None:
+                    q_in, k_in, v_in = batched_qkv
+                else:
+                    query_message, key_message, value_message = messages[..., :3, :].unbind(-2)
+                    if qkv_h is not None:
+                        q_h, k_h, v_h = qkv_h.unbind(0)
+                    else:
+                        q_h = k_h = v_h = hidden_states
+                    self.q_message_gate._fused_out_norm = (q_ln.weight, q_eps, dtype)
+                    self.k_message_gate._fused_out_norm = (k_ln.weight, k_eps, dtype)
+                    self.v_message_gate._fused_out_norm = (v_ln.weight, v_eps, dtype)
+                    try:
+                        q_in = self.q_message_gate(q_h, query_message)
+                        k_in = self.k_message_gate(k_h, key_message)
+                        v_in = self.v_message_gate(v_h, value_message)
+                    finally:
+                        self.q_message_gate._fused_out_norm = None
+                        self.k_message_gate._fused_out_norm = None
+                        self.v_message_gate._fused_out_norm = None
+            else:
+                if self.attention_input is not None:
+                    if q_eps == k_eps == v_eps and q_ln.weight.dtype == k_ln.weight.dtype == v_ln.weight.dtype:
+                        q_in, k_in, v_in = inkling2_attention_residual(
+                            block_states,
+                            hidden_states,
+                            self.attention_input.query.view(3, hidden_size),
+                            float(self.attention_input.norm.eps),
+                            norm_weights=_stacked_qkv_norm_weights(self, q_ln, k_ln, v_ln),
+                            norm_eps=q_eps,
+                            out_dtype=dtype,
+                            q_first=True,
+                        ).unbind(0)
+                    else:
+                        q_h, k_h, v_h = inkling2_attention_residual(
+                            block_states,
+                            hidden_states,
+                            self.attention_input.query.view(3, hidden_size),
+                            float(self.attention_input.norm.eps),
+                            q_first=True,
+                        ).unbind(0)
+                        q_in = inkling2_rmsnorm_cast(q_h, q_ln.weight, q_eps, dtype)
+                        k_in = inkling2_rmsnorm_cast(k_h, k_ln.weight, k_eps, dtype)
+                        v_in = inkling2_rmsnorm_cast(v_h, v_ln.weight, v_eps, dtype)
+                else:
+                    q_in = inkling2_rmsnorm_cast(hidden_states, q_ln.weight, q_eps, dtype)
+                    k_in = inkling2_rmsnorm_cast(hidden_states, k_ln.weight, k_eps, dtype)
+                    v_in = inkling2_rmsnorm_cast(hidden_states, v_ln.weight, v_eps, dtype)
+
+        share_kv = (k_in is q_in) and (v_in is q_in)
+        q_prefix: tuple[nn.Module, ...] = (
+            attn.o_proj.gate_proj,
+            attn.q_proj.linear,
+            attn.relative_position_bias.linear,
+            attn.sink_proj,
+        )
+        if is_sliding:
+            pack_all = (*q_prefix, attn.k_proj.linear, attn.v_proj.linear)
+            active = pack_all if share_kv else q_prefix
+            packed = try_fused_packed_frozen_linear(attn, "_packed_attn_q_cache", q_in, active, pack_modules=pack_all)
+        else:
+            packed = try_fused_packed_frozen_linear(attn, "_packed_attn_q_cache", q_in, q_prefix)
+        if packed is None:
+            return None
+
+        if is_sliding and share_kv:
+            gate_raw, q_raw, r_raw, sink_raw, k_raw, v_raw = packed
+        else:
+            gate_raw, q_raw, r_raw, sink_raw = packed
+            k_raw = v_raw = None
+
+        input_shape = q_in.shape[:-1]
+        pos_kwargs = {"position_ids": position_ids}
+        query_states = attn.q_proj.norm(q_raw.view(*input_shape, -1, attn.q_proj.head_dim), position_ids).transpose(
+            1, 2
+        )
+        if k_raw is not None and v_raw is not None:
+            key_states = _try_fused_sconv_norm(attn.k_proj, k_raw, None, pos_kwargs)
+            if key_states is None:
+                k_conv = attn.k_proj.sconv(k_raw, k_in, cache=None, conv_mask=None, cache_offset=0, **pos_kwargs)
+                key_states = attn.k_proj.norm(k_conv.view(*input_shape, -1, attn.k_proj.head_dim)).transpose(1, 2)
+            value_states = _try_fused_sconv_norm(attn.v_proj, v_raw, None, pos_kwargs)
+            if value_states is None:
+                v_conv = attn.v_proj.sconv(v_raw, v_in, cache=None, conv_mask=None, cache_offset=0, **pos_kwargs)
+                value_states = attn.v_proj.norm(v_conv.view(*input_shape, -1, attn.v_proj.head_dim)).transpose(1, 2)
+        else:
+            key_states = _project_kv_packed(attn.k_proj, k_in, "_packed_kv_cache", None, 0, pos_kwargs)
+            value_states = _project_kv_packed(attn.v_proj, v_in, "_packed_kv_cache", None, 0, pos_kwargs)
+
+        rpb = attn.relative_position_bias
+        r_states = rpb.norm(r_raw.view(*input_shape, rpb.num_heads, -1), position_ids)
+        sinks = sink_raw.transpose(1, 2).unsqueeze(-1)
+        return gate_raw, query_states, key_states, value_states, r_states, sinks
+    finally:
+        attn.k_proj.sconv.document_positions = prev_k_pos
+        attn.v_proj.sconv.document_positions = prev_v_pos
+        for g, prev in zip(shared_gates, prev_shared, strict=True):
+            g._shared_hidden_norm = prev
+
+
+def _layer_post_attn_piece(
+    self: nn.Module,
+    hidden_states: torch.Tensor,
+    block_states: torch.Tensor,
+    messages: torch.Tensor | None,
+    gate_raw: torch.Tensor,
+    attn_output: torch.Tensor,
+    position_ids: torch.Tensor,
+    *,
+    is_loop: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Piece B: SigmoidMul + O-LoRA + post-attn ShortConv + block-boundary/add_cast + MLP AttnRes + MLP MessageGate."""
+    dtype = hidden_states.dtype
+    hidden_size = hidden_states.shape[-1]
+    input_shape = hidden_states.shape[:-1]
+    prev_pos = getattr(self.post_attention_convolution, "document_positions", None)
+    self.post_attention_convolution.document_positions = position_ids
+    try:
+        attn_flat = attn_output.reshape(*input_shape, -1).contiguous()
+        if (
+            supports_inkling2_norms_gates()
+            and attn_flat.is_cuda
+            and gate_raw.is_cuda
+            and attn_flat.device == gate_raw.device
+            and attn_flat.dtype in FUSED_NORM_GATE_DTYPES
+            and gate_raw.dtype in FUSED_NORM_GATE_DTYPES
+            and gate_raw.shape == attn_flat.shape
+        ):
+            gated = inkling2_sigmoid_mul(attn_flat, gate_raw)
+        else:
+            gated = (attn_flat.float() * torch.sigmoid(gate_raw.float())).to(attn_flat.dtype)
+        o_out = self.self_attn.o_proj.linear(gated)
+        if is_loop:
+            post_conv = self.post_attention_convolution(
+                o_out, cache=None, conv_mask=None, cache_offset=0, position_ids=position_ids
+            )
+        else:
+            post_conv = self.post_attention_convolution(o_out, cache=None, conv_mask=None, position_ids=position_ids)
+
+        if self.is_block_boundary:
+            residual = post_conv
+            hidden_for_mlp = post_conv
+            bs_mlp = torch.cat([block_states, hidden_states.unsqueeze(-2)], dim=-2)
+        else:
+            residual = hidden_for_mlp = inkling2_add_cast(hidden_states, post_conv, torch.float32)
+            bs_mlp = block_states
+
+        post_ln = self.post_attention_layernorm
+        post_eps = _rms_eps(post_ln)
+        if is_loop and messages is not None:
+            mlp_h = inkling2_attention_residual(
+                bs_mlp,
+                hidden_for_mlp,
+                self.mlp_input.query.view(1, hidden_size),
+                float(self.mlp_input.norm.eps),
+            ).squeeze(-2)
+            self.mlp_message_gate._fused_out_norm = (post_ln.weight, post_eps, dtype)
+            try:
+                mlp_in = self.mlp_message_gate(mlp_h, messages[..., 3, :])
+            finally:
+                self.mlp_message_gate._fused_out_norm = None
+        else:
+            mlp_in = inkling2_attention_residual(
+                bs_mlp,
+                hidden_for_mlp,
+                self.mlp_input.query.view(1, hidden_size),
+                float(self.mlp_input.norm.eps),
+                norm_weights=post_ln.weight.unsqueeze(0),
+                norm_eps=post_eps,
+                out_dtype=dtype,
+            ).squeeze(-2)
+        return mlp_in, residual
+    finally:
+        self.post_attention_convolution.document_positions = prev_pos
+
+
+def _layer_post_mlp_piece(
+    self: nn.Module,
+    residual: torch.Tensor,
+    mlp_out: torch.Tensor,
+    position_ids: torch.Tensor,
+    *,
+    out_dtype: torch.dtype,
+    is_loop: bool,
+) -> torch.Tensor:
+    """Piece C: post-MLP ShortConv + mixed-dtype residual add."""
+    prev_pos = getattr(self.post_mlp_convolution, "document_positions", None)
+    self.post_mlp_convolution.document_positions = position_ids
+    try:
+        if is_loop:
+            post_mlp = self.post_mlp_convolution(
+                mlp_out, cache=None, conv_mask=None, cache_offset=0, position_ids=position_ids
+            )
+        else:
+            post_mlp = self.post_mlp_convolution(mlp_out, cache=None, conv_mask=None, position_ids=position_ids)
+        return inkling2_add_cast(residual, post_mlp, out_dtype)
+    finally:
+        self.post_mlp_convolution.document_positions = prev_pos
+
+
+def _build_inkling2_call_pieces(
+    layer: nn.Module,
+    obs: CallObservation,
+) -> (
+    tuple[
+        Callable[..., tuple[torch.Tensor, ...]],
+        tuple[nn.Parameter, ...],
+        Callable[..., tuple[torch.Tensor, torch.Tensor]],
+        tuple[nn.Parameter, ...],
+        Callable[..., torch.Tensor],
+        tuple[nn.Parameter, ...],
+    ]
+    | None
+):
+    """Build captured piece callables and verify 100% trainable-parameter coverage for one Inkling 2 invocation."""
+    attn = layer.self_attn
+    rpb = attn.relative_position_bias
+
+    mods_a: list[nn.Module | None] = [
+        layer.attention_input,
+        attn.o_proj.gate_proj,
+        attn.q_proj,
+        attn.k_proj,
+        attn.v_proj,
+        attn.sink_proj,
+        rpb.linear,
+        rpb.norm,
+    ]
+    if obs.is_full:
+        mods_a.extend([layer.q_input_layernorm, layer.k_input_layernorm, layer.v_input_layernorm])
+    else:
+        mods_a.append(layer.input_layernorm)
+    if obs.is_loop and obs.has_messages:
+        mods_a.extend([layer.q_message_gate, layer.k_message_gate, layer.v_message_gate])
+
+    mods_b: list[nn.Module | None] = [
+        attn.o_proj.linear,
+        layer.post_attention_convolution,
+        layer.mlp_input,
+        layer.post_attention_layernorm,
+    ]
+    if obs.is_loop and obs.has_messages:
+        mods_b.append(layer.mlp_message_gate)
+
+    mods_c: list[nn.Module | None] = [layer.post_mlp_convolution]
+
+    params_a = unique_trainable_params(mods_a)
+    params_b = unique_trainable_params(mods_b)
+    params_c = unique_trainable_params(mods_c)
+
+    # Verify every trainable parameter on this layer belongs to Pieces A/B/C or Eager Seams 1/2 (fail-closed).
+    covered_ids = {id(p) for p in (*params_a, *params_b, *params_c)}
+    covered_ids.add(id(rpb.proj))
+    if hasattr(layer, "mlp"):
+        for p in layer.mlp.parameters():
+            covered_ids.add(id(p))
+    if obs.is_loop and not obs.has_messages:
+        for mg_name in ("q_message_gate", "k_message_gate", "v_message_gate", "mlp_message_gate"):
+            mg = getattr(layer, mg_name, None)
+            if mg is not None:
+                for p in mg.parameters():
+                    covered_ids.add(id(p))
+    for p in layer.parameters():
+        if p.requires_grad and id(p) not in covered_ids:
+            return None
+
+    is_full = obs.is_full
+    is_loop = obs.is_loop
+    out_dtype = obs.x_dtype
+
+    if obs.has_messages:
+
+        def fn_a(h: torch.Tensor, bs: torch.Tensor, msg: torch.Tensor, pos: torch.Tensor):
+            res = _layer_pre_attn_piece(layer, h, bs, msg, pos, is_full=is_full, is_loop=is_loop)
+            if res is None:
+                raise RuntimeError("Packed pre-attention piece became ineligible during CUDA graph capture.")
+            return res
+
+        def fn_b(
+            h: torch.Tensor,
+            bs: torch.Tensor,
+            msg: torch.Tensor,
+            gate: torch.Tensor,
+            attn_out: torch.Tensor,
+            pos: torch.Tensor,
+        ):
+            return _layer_post_attn_piece(layer, h, bs, msg, gate, attn_out, pos, is_loop=is_loop)
+
+    else:
+
+        def fn_a(h: torch.Tensor, bs: torch.Tensor, pos: torch.Tensor):
+            res = _layer_pre_attn_piece(layer, h, bs, None, pos, is_full=is_full, is_loop=is_loop)
+            if res is None:
+                raise RuntimeError("Packed pre-attention piece became ineligible during CUDA graph capture.")
+            return res
+
+        def fn_b(h: torch.Tensor, bs: torch.Tensor, gate: torch.Tensor, attn_out: torch.Tensor, pos: torch.Tensor):
+            return _layer_post_attn_piece(layer, h, bs, None, gate, attn_out, pos, is_loop=is_loop)
+
+    def fn_c(res: torch.Tensor, mlp_out: torch.Tensor, pos: torch.Tensor):
+        return _layer_post_mlp_piece(layer, res, mlp_out, pos, out_dtype=out_dtype, is_loop=is_loop)
+
+    return fn_a, params_a, fn_b, params_b, fn_c, params_c
+
+
 def _run_fused_decoder_layer(
     self: nn.Module,
     hidden_states: torch.Tensor,
@@ -1660,8 +2231,103 @@ def _run_fused_decoder_layer(
 ) -> torch.Tensor:
     """Uncached CUDA fast path for Inkling 2 decoder layers: fuses AttnRes + Gemma-mode RMSNorm + cast directly to the
     run dtype (and MessageGate mix + RMSNorm + cast on looped passes), passes one shared bf16 ``q_in`` on pass-1
-    sliding loop layers so ``_batched_attention_lora_forward`` batches all 4 ``q/k/v/r`` LoRA_A GEMMs, and fuses the
-    mixed-dtype post-attention and post-MLP residual additions."""
+    sliding loop layers so ``_batched_attention_lora_forward`` batches all 4 ``q/k/v/r`` LoRA_A GEMMs, fuses the
+    mixed-dtype post-attention and post-MLP residual additions, and dispatches through piecewise static CUDA Graphs
+    when active."""
+    runner = active_inkling2_graph_runner()
+    if runner is not None and not in_backward_pass():
+        call_idx = runner.next_call_idx()
+        if _can_use_piecewise_decoder_layer(
+            self, attention_mask, relative_distance, conv_mask, cache, cache_offset, kwargs
+        ):
+            position_ids = kwargs["position_ids"]
+            attn = self.self_attn
+            rpb = attn.relative_position_bias
+            if runner.is_replaying and runner.can_replay_call(
+                call_idx,
+                self,
+                is_full=is_full,
+                is_loop=is_loop,
+                hidden_states=hidden_states,
+                block_states=block_states,
+                messages=messages,
+                position_ids=position_ids,
+            ):
+                gate_raw, q_s, k_s, v_s, r_s, sinks = runner.replay_piece_a(
+                    call_idx, hidden_states, block_states, messages, position_ids
+                )
+                attn_out = inkling2_relative_attention(
+                    q_s,
+                    k_s,
+                    v_s,
+                    r_s,
+                    rpb.proj,
+                    sinks,
+                    attn.scaling,
+                    position_ids=position_ids,
+                    attention_mask=None,
+                    sliding_window=attn.sliding_window,
+                )
+                if runner.can_replay_piece_b(call_idx, gate_raw, attn_out):
+                    mlp_in, residual = runner.replay_piece_b(
+                        call_idx, hidden_states, block_states, messages, gate_raw, attn_out, position_ids
+                    )
+                else:
+                    mlp_in, residual = _layer_post_attn_piece(
+                        self, hidden_states, block_states, messages, gate_raw, attn_out, position_ids, is_loop=is_loop
+                    )
+                mlp_out = _run_layer_mlp(self, mlp_in)
+                if runner.can_replay_piece_c(call_idx, residual, mlp_out):
+                    return runner.replay_piece_c(call_idx, residual, mlp_out, position_ids)
+                return _layer_post_mlp_piece(
+                    self, residual, mlp_out, position_ids, out_dtype=hidden_states.dtype, is_loop=is_loop
+                )
+            if runner.is_observing:
+                pre = _layer_pre_attn_piece(
+                    self, hidden_states, block_states, messages, position_ids, is_full=is_full, is_loop=is_loop
+                )
+                if pre is not None and is_supported_relative_attn_call(
+                    pre[1], pre[2], pre[3], pre[4], rpb.proj, pre[5]
+                ):
+                    gate_raw, q_s, k_s, v_s, r_s, sinks = pre
+                    attn_out = inkling2_relative_attention(
+                        q_s,
+                        k_s,
+                        v_s,
+                        r_s,
+                        rpb.proj,
+                        sinks,
+                        attn.scaling,
+                        position_ids=position_ids,
+                        attention_mask=None,
+                        sliding_window=attn.sliding_window,
+                    )
+                    mlp_in, residual = _layer_post_attn_piece(
+                        self, hidden_states, block_states, messages, gate_raw, attn_out, position_ids, is_loop=is_loop
+                    )
+                    mlp_out = _run_layer_mlp(self, mlp_in)
+                    next_hidden = _layer_post_mlp_piece(
+                        self, residual, mlp_out, position_ids, out_dtype=hidden_states.dtype, is_loop=is_loop
+                    )
+                    runner.record_call_observation(
+                        call_idx,
+                        self,
+                        is_full=is_full,
+                        is_loop=is_loop,
+                        hidden_states=hidden_states,
+                        block_states=block_states,
+                        messages=messages,
+                        gate_raw=gate_raw,
+                        attn_out=attn_out,
+                        residual=residual,
+                        mlp_out=mlp_out,
+                        position_ids=position_ids,
+                    )
+                    return next_hidden
+                runner.abort_observation()
+        else:
+            runner.abort_observation()
+
     dtype = hidden_states.dtype
     block_residual = hidden_states
     hidden_size = hidden_states.shape[-1]
@@ -2104,13 +2770,29 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
     return taps
 
 
+def _resolve_sconv_pos_ids(
+    convolution: nn.Module,
+    hidden_states: torch.Tensor,
+) -> tuple[tuple[tuple[int, torch.Tensor], ...], torch.Tensor | None]:
+    """Return ``(crossing_taps, pos_ids_for_triton)``, bypassing host-syncing ``crossing_taps`` when ``document_positions``
+    is a CUDA-graph static buffer marked ``_halo_graph_force_pos`` so the captured kernel handles restarts on GPU."""
+    positions = getattr(convolution, "document_positions", None)
+    if positions is not None and getattr(positions, "_halo_graph_force_pos", False):
+        return (), positions
+    taps = _layer_crossing_taps(convolution, hidden_states)
+    return taps, (positions if taps else None)
+
+
 def _short_convolution_forward(upstream):
     """Fused single-pass Triton causal short convolution on uncached CUDA bf16/fp16/fp32 (with inline packed
     ``position_ids`` isolation); falls back to upstream or crossing-tap subtraction off CUDA or with a cache."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
-        taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
+        if cache is not None:
+            taps, pos = (), None
+        else:
+            taps, pos = _resolve_sconv_pos_ids(self, hidden_states)
         if (
             cache is None
             and kwargs.get("seq_idx") is None
@@ -2127,7 +2809,6 @@ def _short_convolution_forward(upstream):
             and 1 <= self.conv_kernel_size <= MAX_FUSED_CONV_KERNEL
         ):
             weight = self.conv1d.weight.squeeze(1)
-            pos = self.document_positions if taps else None
             return inkling2_short_convolution(hidden_states, weight, conv_mask=conv_mask, position_ids=pos)
         if not taps:
             return upstream(
@@ -2166,7 +2847,10 @@ def _dynamic_short_convolution_forward(upstream):
         if precomputed is not None and precomputed[0] is dynamic_input:
             self._precomputed_dynamic_weights = None
             precomputed_w = precomputed[1]
-        taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
+        if cache is not None:
+            taps, pos = (), None
+        else:
+            taps, pos = _resolve_sconv_pos_ids(self, hidden_states)
         if (
             cache is None
             and kwargs.get("seq_idx") is None
@@ -2183,7 +2867,6 @@ def _dynamic_short_convolution_forward(upstream):
         ):
             dynamic_weights = precomputed_w if precomputed_w is not None else self.weight_proj(dynamic_input)
             if dynamic_weights.is_cuda and dynamic_weights.dtype in FUSED_SHORT_CONV_DTYPES:
-                pos = self.document_positions if taps else None
                 return inkling2_dynamic_short_convolution(
                     hidden_states, self.static_weight, dynamic_weights, conv_mask=conv_mask, position_ids=pos
                 )
@@ -2289,6 +2972,14 @@ _DYNAMIC_SHORT_CONV_CLASSES = (
     inkling2_modeling.Inkling2DynamicShortConvolution,
     inkling2_loop_modeling.Inkling2LoopDynamicShortConvolution,
 )
+_L2_CLIP_CLASSES = (
+    inkling2_modeling.Inkling2L2Clip,
+    inkling2_loop_modeling.Inkling2LoopL2Clip,
+)
+_UNWEIGHTED_RMS_NORM_CLASSES = (
+    inkling2_modeling.Inkling2UnweightedRMSNorm,
+    inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm,
+)
 _L2_CLIP_SCALED_CLASSES = (
     inkling2_modeling.Inkling2ScaledL2Clip,
     inkling2_modeling.Inkling2LogScaledL2Clip,
@@ -2345,6 +3036,20 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
                 norm_weight_grad_by_device[device] = True
         elif isinstance(module, _SWIGLU_CLASSES):
             has_swiglu = True
+        elif isinstance(module, _ATTENTION_CLASSES):
+            for kv_proj in (getattr(module, "k_proj", None), getattr(module, "v_proj", None)):
+                sconv = getattr(kv_proj, "sconv", None)
+                if isinstance(sconv, _SHORT_CONV_CLASSES) and sconv.conv1d.weight.is_cuda:
+                    conv_specs.add(
+                        (
+                            sconv.conv1d.weight.device,
+                            sconv.conv1d.weight.dtype,
+                            int(sconv.conv_kernel_size),
+                            None,
+                            int(kv_proj.head_dim),
+                            bool(sconv.conv1d.weight.requires_grad),
+                        )
+                    )
         elif isinstance(module, _SHORT_CONV_CLASSES) and module.conv1d.weight.is_cuda:
             device = module.conv1d.weight.device
             conv_specs.add(

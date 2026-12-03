@@ -43,13 +43,26 @@ _BOUNDS_CACHE_ATTR = "_inkling2_relative_attn_bounds"
 _DISTANT_PLAN_CACHE_ATTR = "_inkling2_relative_attn_distant_plan"
 _VALID_K_CACHE_ATTR = "_inkling2_relative_attn_valid_k"
 _DISTANT_FA_ENV = "HALO_INKLING2_DISTANT_FA"
+_REL_ATTN_ALIGNED_BIAS_ENV = "HALO_INKLING2_REL_ATTN_ALIGNED_BIAS"
 _FA_DETERMINISTIC_ENV = "FLASH_ATTENTION_DETERMINISTIC"
 _SM_CAP_BY_DEVICE: dict[int, tuple[int, int]] = {}
 _TOTAL_MEM_BY_DEVICE: dict[int, int] = {}
 _DISTANT_FLASH_BACKEND_CACHE: dict[tuple[int, torch.dtype], _DistantFlashBackend | None] = {}
 _DISTANT_FLASH_LOGGED: set[tuple[int, torch.dtype]] = set()
+_REL_ATTN_PROFILE_CACHE: dict[tuple[int, torch.dtype, int], _RelAttnProfile] = {}
+_REL_ATTN_PROFILE_LOGGED: set[tuple[int, torch.dtype, int]] = set()
 # Optional callback registered by TapeSAC to subtract ephemeral recompute bias cache bytes during calibration.
 _RECOMPUTE_EPHEMERAL_OBSERVER: Callable[[int], None] | None = None
+
+
+@dataclass(frozen=True)
+class _RelAttnProfile:
+    """Empirically selected SM90+ relative-attention tile configs and bias layout for ``(device, dtype, head_dim)``."""
+
+    fwd_cfg: tuple[int, int, int, int]
+    dq_cfg: tuple[int, int, int, int]
+    dk_cfg: tuple[int, int, int, int]
+    use_aligned_bias: bool = False
 
 
 def set_recompute_ephemeral_observer(observer: Callable[[int], None] | None) -> None:
@@ -259,6 +272,23 @@ def _make_fa4_backend() -> _DistantFlashBackend | None:
     return _DistantFlashBackend("flash_attention_4", _fwd, _bwd)
 
 
+def _op_param_names(fn: Callable[..., object]) -> set[str]:
+    """Extract real parameter names across PyTorch ``CustomOpDef``, ``OpOverloadPacket``, ``OpOverload``, and plain
+    Python callables (where ``inspect.signature`` on a custom op only sees ``*args, **kwargs``)."""
+    for cand in (
+        getattr(fn, "_schema", None),
+        getattr(getattr(fn, "_opoverload", None), "_schema", None),
+        getattr(getattr(fn, "default", None), "_schema", None),
+    ):
+        args = getattr(cand, "arguments", None)
+        if args is not None:
+            return {a.name for a in args}
+    try:
+        return set(inspect.signature(fn).parameters)
+    except (TypeError, ValueError):
+        return set()
+
+
 def _make_fa3_backend() -> _DistantFlashBackend | None:
     mod = None
     for module_name in ("flash_attn_interface", "flash_attn_3.flash_attn_interface", "flash_attn_3"):
@@ -275,8 +305,10 @@ def _make_fa3_backend() -> _DistantFlashBackend | None:
         return None
     fwd = mod._flash_attn_forward
     bwd = mod._flash_attn_backward
-    bwd_params = inspect.signature(bwd).parameters
-    causal_kw = "is_causal" if "is_causal" in bwd_params else "causal"
+    fwd_params = _op_param_names(fwd)
+    bwd_params = _op_param_names(bwd)
+    fwd_causal_kw = "is_causal" if ("is_causal" in fwd_params and "causal" not in fwd_params) else "causal"
+    bwd_causal_kw = "is_causal" if ("is_causal" in bwd_params or "causal" not in bwd_params) else "causal"
     has_det = "deterministic" in bwd_params
 
     def _fwd(q, k, v, *, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, softmax_scale):
@@ -289,7 +321,7 @@ def _make_fa3_backend() -> _DistantFlashBackend | None:
             max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seqlen_k,
             softmax_scale=softmax_scale,
-            causal=True,
+            **{fwd_causal_kw: True},
         )
         return res[0], res[1]
 
@@ -320,7 +352,7 @@ def _make_fa3_backend() -> _DistantFlashBackend | None:
             "dk": dk,
             "dv": dv,
             "softmax_scale": softmax_scale,
-            causal_kw: True,
+            bwd_causal_kw: True,
         }
         if has_det:
             kwargs["deterministic"] = deterministic
@@ -718,6 +750,7 @@ def _ensure_unit_last_stride(tensor: torch.Tensor) -> torch.Tensor:
 
 
 _P_REV_CACHE_ATTR = "_inkling2_p_rev_cache"
+_P_SHIFTED_CACHE_ATTR = "_inkling2_p_shifted_cache"
 
 
 def _cached_p_rev(proj: torch.Tensor, bias_dtype: torch.dtype) -> torch.Tensor:
@@ -732,6 +765,24 @@ def _cached_p_rev(proj: torch.Tensor, bias_dtype: torch.dtype) -> torch.Tensor:
     with contextlib.suppress(AttributeError, RuntimeError):
         setattr(proj, _P_REV_CACHE_ATTR, (key, p_rev))
     return p_rev
+
+
+def _cached_p_shifted(p_rev: torch.Tensor) -> torch.Tensor:
+    """Return cached 8-residue shifted projection ``[8, D_rel, E + 8]`` where slice ``r`` holds ``p_rev`` shifted right
+    by ``(r + 1) & 7`` columns with exact zero padding, enabling 16-byte-aligned 128-bit bias loads/stores."""
+    key = (p_rev.dtype, p_rev.device, p_rev.data_ptr(), p_rev._version, p_rev.shape)
+    cached = getattr(p_rev, _P_SHIFTED_CACHE_ATTR, None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    d_rel, extent = p_rev.shape
+    with torch.no_grad():
+        p_shifted = torch.zeros((8, d_rel, extent + 8), device=p_rev.device, dtype=p_rev.dtype)
+        for r in range(8):
+            shift = (r + 1) & 7
+            p_shifted[r, :, shift : shift + extent] = p_rev
+    with contextlib.suppress(AttributeError, RuntimeError):
+        setattr(p_rev, _P_SHIFTED_CACHE_ATTR, (key, p_shifted))
+    return p_shifted
 
 
 def _materialize_bias_rev_chunk(
@@ -752,6 +803,31 @@ def _materialize_bias_rev_chunk(
         r_bhs = r_bhs.contiguous()
     bias_rev = torch.mm(r_bhs.reshape(-1, d_rel), p_rev).view(b_size, h_q, q_hi - q_lo, extent)
     return bias_rev, r_bhs
+
+
+def _materialize_bias_aligned_chunk(
+    relative_states: torch.Tensor,
+    p_shifted: torch.Tensor,
+    q_lo: int,
+    q_hi: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute 8-residue 16-byte-aligned ``[8, B, H_q, (q_hi - q_lo) // 8, E + 8]`` bias via one batched ``bmm``."""
+    b_size, _, h_q, d_rel = relative_states.shape
+    s_chunk = q_hi - q_lo
+    m_chunk = s_chunk // 8
+    e_pad = p_shifted.shape[2]
+    r_chunk = relative_states[:, q_lo:q_hi, :, :]
+    if r_chunk.dtype != p_shifted.dtype:
+        r_chunk = r_chunk.to(p_shifted.dtype)
+    # [B, m_chunk, 8, H_q, d_rel] -> [8, B, H_q, m_chunk, d_rel] -> [8, B*H_q*m_chunk, d_rel]
+    r8 = (
+        r_chunk.view(b_size, m_chunk, 8, h_q, d_rel)
+        .permute(2, 0, 3, 1, 4)
+        .reshape(8, b_size * h_q * m_chunk, d_rel)
+        .contiguous()
+    )
+    bias_al = torch.bmm(r8, p_shifted).view(8, b_size, h_q, m_chunk, e_pad)
+    return bias_al, r8
 
 
 def eager_inkling2_relative_attention(
@@ -1090,6 +1166,7 @@ if triton is not None:
             "S_chunk",
             "q_offset",
             "E",
+            "sb_r",
             "sb_b",
             "sb_s",
             "sb_h",
@@ -1122,6 +1199,7 @@ if triton is not None:
         sv_b,
         sv_h,
         sv_s,
+        sb_r,
         sb_b,
         sb_s,
         sb_h,
@@ -1139,9 +1217,10 @@ if triton is not None:
         HAS_PAD_MASK: tl.constexpr,
         INPUT_PRECISION: tl.constexpr,
         HAS_DISTANT: tl.constexpr = True,
+        ALIGNED_BIAS: tl.constexpr = False,
     ):
-        """Batched FlashAttention-2 forward with online sinks, coalesced unit-stride ``bias_rev`` reads, and an
-        unmasked interior loop over full-valid near tiles."""
+        """Batched FlashAttention-2 forward with online sinks, in-place WGMMA accumulation, ``evict_first`` bias
+        streaming (head-major or 16-byte-aligned 8-residue), and an unmasked interior loop over full-valid tiles."""
         q_blk = tl.program_id(0)
         bh = tl.program_id(1)
         b = (bh // H_Q).to(tl.int64)
@@ -1190,7 +1269,14 @@ if triton is not None:
             can_unmask = (q_local0 + BM <= S_chunk) & (full_end_cand > full_start)
             full_end = tl.where(can_unmask, tl.minimum(full_end_cand, k_end), full_start)
 
-        bias_row_ptrs = Bias_rev_ptr + bias_base + q_local_offs[:, None].to(tl.int64) * sb_s
+        if ALIGNED_BIAS:
+            q_r = (q_local_offs & 7).to(tl.int64)
+            q_m = (q_local_offs >> 3).to(tl.int64)
+            bias_row_ptrs = Bias_rev_ptr + q_r[:, None] * sb_r + bias_base + q_m[:, None] * sb_s
+            al_base = ((E >> 3) << 3) - (((q_offs[:, None] + 1) >> 3) << 3)
+        else:
+            bias_row_ptrs = Bias_rev_ptr + bias_base + q_local_offs[:, None].to(tl.int64) * sb_s
+            al_base = E - 1 - q_offs[:, None]
         rev_base = E - 1 - q_offs[:, None]
 
         # Online sink initialization in log2 space: exact identity to appending one logit `sink_i` with value zero.
@@ -1229,7 +1315,8 @@ if triton is not None:
                     mask=k_mask[:, None],
                     other=0.0,
                 )
-                acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v, input_precision=INPUT_PRECISION)
+                acc = acc * alpha[:, None]
+                acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
                 m_i = m_new
 
         # 2a. Near-left boundary tiles (may cross first_k or distance == E).
@@ -1244,7 +1331,10 @@ if triton is not None:
             qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION) * scale
             rev_d = rev_base + k_offs[None, :]
             bias_mask = (rev_d >= 0) & (rev_d < E) & q_mask[:, None] & k_mask[None, :]
-            bias = tl.load(bias_row_ptrs + rev_d, mask=bias_mask, other=0.0).to(tl.float32)
+            b_col = (al_base + k0) + n_offs[None, :] if ALIGNED_BIAS else rev_d
+            bias = tl.load(bias_row_ptrs + b_col, mask=bias_mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
             qk_log2 = (qk + bias) * _LOG2E
             valid = (
                 (k_offs[None, :] >= first_k[:, None])
@@ -1265,7 +1355,8 @@ if triton is not None:
                 mask=k_mask[:, None],
                 other=0.0,
             )
-            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v, input_precision=INPUT_PRECISION)
+            acc = acc * alpha[:, None]
+            acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
             m_i = m_new
 
         # 2b. Near interior unmasked tiles: all pairs valid and 0 <= rev_d < E (dominant loop on sliding layers).
@@ -1274,15 +1365,16 @@ if triton is not None:
                 k_offs = k0 + n_offs
                 k = tl.load(K_ptr + k_base + k_offs[:, None].to(tl.int64) * sk_s + d_offs[None, :])
                 qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION) * scale
-                rev_d = rev_base + k_offs[None, :]
-                bias = tl.load(bias_row_ptrs + rev_d).to(tl.float32)
+                b_col = (al_base + k0) + n_offs[None, :] if ALIGNED_BIAS else (rev_base + k_offs[None, :])
+                bias = tl.load(bias_row_ptrs + b_col, eviction_policy="evict_first").to(tl.float32)
                 qk_log2 = (qk + bias) * _LOG2E
                 m_new = tl.maximum(m_i, tl.max(qk_log2, axis=1))
                 alpha = tl.exp2(m_i - m_new)
                 p = tl.exp2(qk_log2 - m_new[:, None])
                 l_i = l_i * alpha + tl.sum(p, axis=1)
                 v = tl.load(V_ptr + v_base + k_offs[:, None].to(tl.int64) * sv_s + d_offs[None, :])
-                acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v, input_precision=INPUT_PRECISION)
+                acc = acc * alpha[:, None]
+                acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
                 m_i = m_new
 
         # 2c. Near-diagonal causal boundary tiles.
@@ -1297,7 +1389,10 @@ if triton is not None:
             qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION) * scale
             rev_d = rev_base + k_offs[None, :]
             bias_mask = (rev_d >= 0) & (rev_d < E) & q_mask[:, None] & k_mask[None, :]
-            bias = tl.load(bias_row_ptrs + rev_d, mask=bias_mask, other=0.0).to(tl.float32)
+            b_col = (al_base + k0) + n_offs[None, :] if ALIGNED_BIAS else rev_d
+            bias = tl.load(bias_row_ptrs + b_col, mask=bias_mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
             qk_log2 = (qk + bias) * _LOG2E
             valid = (
                 (k_offs[None, :] >= first_k[:, None])
@@ -1318,7 +1413,8 @@ if triton is not None:
                 mask=k_mask[:, None],
                 other=0.0,
             )
-            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v, input_precision=INPUT_PRECISION)
+            acc = acc * alpha[:, None]
+            acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
             m_i = m_new
 
         lse = (m_i + tl.log2(l_i)) * _LN2
@@ -1409,11 +1505,10 @@ if triton is not None:
             "S_chunk",
             "q_offset",
             "E",
+            "sb_r",
             "sb_b",
             "sb_s",
             "sb_h",
-            "write_dq",
-            "write_dbias",
         ],
     )
     def _rel_attn_bwd_dq_kernel(
@@ -1445,14 +1540,13 @@ if triton is not None:
         sdo_b,
         sdo_s,
         sdo_h,
+        sb_r,
         sb_b,
         sb_s,
         sb_h,
         sdq_b,
         sdq_s,
         sdq_h,
-        write_dq,
-        write_dbias,
         H_Q: tl.constexpr,
         G: tl.constexpr,
         HEAD_DIM: tl.constexpr,
@@ -1462,8 +1556,11 @@ if triton is not None:
         INPUT_PRECISION: tl.constexpr,
         HAS_DISTANT: tl.constexpr = True,
         ADD_INTO_DQ: tl.constexpr = False,
+        WRITE_DQ: tl.constexpr = True,
+        WRITE_DBIAS: tl.constexpr = True,
+        ALIGNED_BIAS: tl.constexpr = False,
     ):
-        """Atomic-free ``dQ`` and coalesced unit-stride ``dBias_rev`` backward with unmasked interior near loop."""
+        """Atomic-free ``dQ`` and ``dBias_rev`` backward with in-place WGMMA accumulation and ``evict_first`` bias."""
         q_blk = tl.program_id(0)
         bh = tl.program_id(1)
         b = (bh // H_Q).to(tl.int64)
@@ -1517,43 +1614,52 @@ if triton is not None:
             can_unmask = (q_local0 + BM <= S_chunk) & (full_end_cand > full_start)
             full_end = tl.where(can_unmask, tl.minimum(full_end_cand, k_end), full_start)
 
-        bias_row_ptrs = Bias_rev_ptr + bias_base + q_local_offs[:, None].to(tl.int64) * sb_s
-        dbias_row_ptrs = dBias_rev_ptr + bias_base + q_local_offs[:, None].to(tl.int64) * sb_s
+        if ALIGNED_BIAS:
+            q_r = (q_local_offs & 7).to(tl.int64)
+            q_m = (q_local_offs >> 3).to(tl.int64)
+            row_off = q_r[:, None] * sb_r + bias_base + q_m[:, None] * sb_s
+            bias_row_ptrs = Bias_rev_ptr + row_off
+            dbias_row_ptrs = dBias_rev_ptr + row_off
+            al_base = ((E >> 3) << 3) - (((q_offs[:, None] + 1) >> 3) << 3)
+        else:
+            row_off = bias_base + q_local_offs[:, None].to(tl.int64) * sb_s
+            bias_row_ptrs = Bias_rev_ptr + row_off
+            dbias_row_ptrs = dBias_rev_ptr + row_off
+            al_base = E - 1 - q_offs[:, None]
         rev_base = E - 1 - q_offs[:, None]
         scale_log2 = scale * _LOG2E
 
         dq = tl.zeros((BM, HEAD_DIM), dtype=tl.float32)
 
         # 1. Distant KV tiles: zero relative bias and zero contribution to dBias_rev.
-        if HAS_DISTANT:  # noqa: SIM102 — outer constexpr guard keeps distant loop dead-code-eliminated in Triton
-            if write_dq != 0:
-                for k0 in range(k_start, near_start, BN):
-                    k_offs = k0 + n_offs
-                    k_mask = k_offs < S
-                    k = tl.load(
-                        K_ptr + k_base + k_offs[:, None].to(tl.int64) * sk_s + d_offs[None, :],
-                        mask=k_mask[:, None],
-                        other=0.0,
-                    )
-                    v = tl.load(
-                        V_ptr + v_base + k_offs[:, None].to(tl.int64) * sv_s + d_offs[None, :],
-                        mask=k_mask[:, None],
-                        other=0.0,
-                    )
-                    qk_log2 = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION) * scale_log2
-                    valid = (
-                        (k_offs[None, :] >= first_k[:, None])
-                        & (k_offs[None, :] <= q_offs[:, None])
-                        & q_mask[:, None]
-                        & k_mask[None, :]
-                    )
-                    if HAS_PAD_MASK:
-                        vk = tl.load(valid_k_ptr + row_seq_base + k_offs.to(tl.int64), mask=k_mask, other=0) != 0
-                        valid = valid & vk[None, :]
-                    p = tl.where(valid, tl.exp2(qk_log2 - lse_log2[:, None]), 0.0)
-                    dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
-                    ds = tl.where(valid, p * (dp - delta[:, None]), 0.0)
-                    dq += tl.dot(ds.to(k.dtype), k, input_precision=INPUT_PRECISION)
+        if HAS_DISTANT and WRITE_DQ:
+            for k0 in range(k_start, near_start, BN):
+                k_offs = k0 + n_offs
+                k_mask = k_offs < S
+                k = tl.load(
+                    K_ptr + k_base + k_offs[:, None].to(tl.int64) * sk_s + d_offs[None, :],
+                    mask=k_mask[:, None],
+                    other=0.0,
+                )
+                v = tl.load(
+                    V_ptr + v_base + k_offs[:, None].to(tl.int64) * sv_s + d_offs[None, :],
+                    mask=k_mask[:, None],
+                    other=0.0,
+                )
+                qk_log2 = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION) * scale_log2
+                valid = (
+                    (k_offs[None, :] >= first_k[:, None])
+                    & (k_offs[None, :] <= q_offs[:, None])
+                    & q_mask[:, None]
+                    & k_mask[None, :]
+                )
+                if HAS_PAD_MASK:
+                    vk = tl.load(valid_k_ptr + row_seq_base + k_offs.to(tl.int64), mask=k_mask, other=0) != 0
+                    valid = valid & vk[None, :]
+                p = tl.where(valid, tl.exp2(qk_log2 - lse_log2[:, None]), 0.0)
+                dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
+                ds = tl.where(valid, p * (dp - delta[:, None]), 0.0)
+                dq = tl.dot(ds.to(k.dtype), k, acc=dq, input_precision=INPUT_PRECISION)
 
         # 2a. Near-left boundary tiles.
         for k0 in range(near_start, full_start, BN):
@@ -1572,7 +1678,10 @@ if triton is not None:
             qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION) * scale
             rev_d = rev_base + k_offs[None, :]
             bias_mask = (rev_d >= 0) & (rev_d < E) & q_mask[:, None] & k_mask[None, :]
-            bias = tl.load(bias_row_ptrs + rev_d, mask=bias_mask, other=0.0).to(tl.float32)
+            b_col = (al_base + k0) + n_offs[None, :] if ALIGNED_BIAS else rev_d
+            bias = tl.load(bias_row_ptrs + b_col, mask=bias_mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
             valid = (
                 (k_offs[None, :] >= first_k[:, None])
                 & (k_offs[None, :] <= q_offs[:, None])
@@ -1585,10 +1694,15 @@ if triton is not None:
             p = tl.where(valid, tl.exp2((qk + bias) * _LOG2E - lse_log2[:, None]), 0.0)
             dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
             ds = tl.where(valid, p * (dp - delta[:, None]), 0.0)
-            if write_dq != 0:
-                dq += tl.dot(ds.to(k.dtype), k, input_precision=INPUT_PRECISION)
-            if write_dbias != 0:
-                tl.store(dbias_row_ptrs + rev_d, ds.to(dBias_rev_ptr.dtype.element_ty), mask=bias_mask)
+            if WRITE_DQ:
+                dq = tl.dot(ds.to(k.dtype), k, acc=dq, input_precision=INPUT_PRECISION)
+            if WRITE_DBIAS:
+                tl.store(
+                    dbias_row_ptrs + b_col,
+                    ds.to(dBias_rev_ptr.dtype.element_ty),
+                    mask=bias_mask,
+                    eviction_policy="evict_first",
+                )
 
         # 2b. Near interior unmasked tiles.
         if not HAS_PAD_MASK:
@@ -1597,15 +1711,19 @@ if triton is not None:
                 k = tl.load(K_ptr + k_base + k_offs[:, None].to(tl.int64) * sk_s + d_offs[None, :])
                 v = tl.load(V_ptr + v_base + k_offs[:, None].to(tl.int64) * sv_s + d_offs[None, :])
                 qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION) * scale
-                rev_d = rev_base + k_offs[None, :]
-                bias = tl.load(bias_row_ptrs + rev_d).to(tl.float32)
+                b_col = (al_base + k0) + n_offs[None, :] if ALIGNED_BIAS else (rev_base + k_offs[None, :])
+                bias = tl.load(bias_row_ptrs + b_col, eviction_policy="evict_first").to(tl.float32)
                 p = tl.exp2((qk + bias) * _LOG2E - lse_log2[:, None])
                 dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
                 ds = p * (dp - delta[:, None])
-                if write_dq != 0:
-                    dq += tl.dot(ds.to(k.dtype), k, input_precision=INPUT_PRECISION)
-                if write_dbias != 0:
-                    tl.store(dbias_row_ptrs + rev_d, ds.to(dBias_rev_ptr.dtype.element_ty))
+                if WRITE_DQ:
+                    dq = tl.dot(ds.to(k.dtype), k, acc=dq, input_precision=INPUT_PRECISION)
+                if WRITE_DBIAS:
+                    tl.store(
+                        dbias_row_ptrs + b_col,
+                        ds.to(dBias_rev_ptr.dtype.element_ty),
+                        eviction_policy="evict_first",
+                    )
 
         # 2c. Near-diagonal causal boundary tiles.
         for k0 in range(full_end, k_end, BN):
@@ -1624,7 +1742,10 @@ if triton is not None:
             qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION) * scale
             rev_d = rev_base + k_offs[None, :]
             bias_mask = (rev_d >= 0) & (rev_d < E) & q_mask[:, None] & k_mask[None, :]
-            bias = tl.load(bias_row_ptrs + rev_d, mask=bias_mask, other=0.0).to(tl.float32)
+            b_col = (al_base + k0) + n_offs[None, :] if ALIGNED_BIAS else rev_d
+            bias = tl.load(bias_row_ptrs + b_col, mask=bias_mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
             valid = (
                 (k_offs[None, :] >= first_k[:, None])
                 & (k_offs[None, :] <= q_offs[:, None])
@@ -1637,12 +1758,17 @@ if triton is not None:
             p = tl.where(valid, tl.exp2((qk + bias) * _LOG2E - lse_log2[:, None]), 0.0)
             dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
             ds = tl.where(valid, p * (dp - delta[:, None]), 0.0)
-            if write_dq != 0:
-                dq += tl.dot(ds.to(k.dtype), k, input_precision=INPUT_PRECISION)
-            if write_dbias != 0:
-                tl.store(dbias_row_ptrs + rev_d, ds.to(dBias_rev_ptr.dtype.element_ty), mask=bias_mask)
+            if WRITE_DQ:
+                dq = tl.dot(ds.to(k.dtype), k, acc=dq, input_precision=INPUT_PRECISION)
+            if WRITE_DBIAS:
+                tl.store(
+                    dbias_row_ptrs + b_col,
+                    ds.to(dBias_rev_ptr.dtype.element_ty),
+                    mask=bias_mask,
+                    eviction_policy="evict_first",
+                )
 
-        if write_dq != 0:
+        if WRITE_DQ:
             dq = dq * scale
             dq_ptrs = dQ_ptr + b * sdq_b + h * sdq_h + q_offs[:, None].to(tl.int64) * sdq_s + d_offs[None, :]
             if ADD_INTO_DQ:
@@ -1655,11 +1781,10 @@ if triton is not None:
             "q_chunk_start",
             "q_chunk_end",
             "E",
+            "sb_r",
             "sb_b",
             "sb_s",
             "sb_h",
-            "write_dk",
-            "write_dv",
             "accum_in",
             "apply_scale",
         ],
@@ -1694,6 +1819,7 @@ if triton is not None:
         sdo_b,
         sdo_s,
         sdo_h,
+        sb_r,
         sb_b,
         sb_s,
         sb_h,
@@ -1703,8 +1829,6 @@ if triton is not None:
         sdv_b,
         sdv_s,
         sdv_h,
-        write_dk,
-        write_dv,
         accum_in,
         apply_scale,
         H_Q: tl.constexpr,
@@ -1717,16 +1841,20 @@ if triton is not None:
         INPUT_PRECISION: tl.constexpr,
         HAS_DISTANT: tl.constexpr = True,
         ADD_INTO_DK_DV: tl.constexpr = False,
+        WRITE_DK: tl.constexpr = True,
+        WRITE_DV: tl.constexpr = True,
+        ALIGNED_BIAS: tl.constexpr = False,
     ):
         """Atomic-free bitwise-deterministic ``dK`` and ``dV`` backward reducing across all ``G`` query heads per KV
-        head, with coalesced ``bias_rev`` reads and an unmasked interior Q loop."""
+        head with in-place WGMMA accumulation and ``evict_first`` bias streaming."""
         k_blk = tl.program_id(0)
         bh_kv = tl.program_id(1)
         b = (bh_kv // H_KV).to(tl.int64)
         h_kv = (bh_kv % H_KV).to(tl.int64)
 
         k0 = k_blk * BN
-        k_offs = k0 + tl.arange(0, BN)
+        n_offs = tl.arange(0, BN)
+        k_offs = k0 + n_offs
         k_mask = k_offs < S
         d_offs = tl.arange(0, HEAD_DIM)
         m_offs = tl.arange(0, BM)
@@ -1785,7 +1913,7 @@ if triton is not None:
                     mask=k_mask[:, None],
                     other=0.0,
                 ).to(tl.float32)
-                if write_dk != 0
+                if WRITE_DK
                 else tl.zeros((BN, HEAD_DIM), dtype=tl.float32)
             )
             dv = (
@@ -1794,7 +1922,7 @@ if triton is not None:
                     mask=k_mask[:, None],
                     other=0.0,
                 ).to(tl.float32)
-                if write_dv != 0
+                if WRITE_DV
                 else tl.zeros((BN, HEAD_DIM), dtype=tl.float32)
             )
         else:
@@ -1802,6 +1930,7 @@ if triton is not None:
             dv = tl.zeros((BN, HEAD_DIM), dtype=tl.float32)
 
         scale_log2 = scale * _LOG2E
+        e_al = (E >> 3) << 3
 
         for g in range(0, G):
             h = h_kv * G + g
@@ -1832,11 +1961,21 @@ if triton is not None:
                 qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION) * scale
                 rev_d = (E - 1 - q_offs[:, None]) + k_offs[None, :]
                 bias_mask = (rev_d >= 0) & (rev_d < E) & q_mask[:, None] & k_mask[None, :]
-                bias = tl.load(
-                    Bias_rev_ptr + bias_base + q_local_offs[:, None].to(tl.int64) * sb_s + rev_d,
-                    mask=bias_mask,
-                    other=0.0,
-                ).to(tl.float32)
+                if ALIGNED_BIAS:
+                    q_r = (q_local_offs & 7).to(tl.int64)
+                    q_m = (q_local_offs >> 3).to(tl.int64)
+                    col_al0 = e_al - (((q_offs[:, None] + 1) >> 3) << 3) + k0
+                    b_ptrs = (
+                        Bias_rev_ptr
+                        + q_r[:, None] * sb_r
+                        + bias_base
+                        + q_m[:, None] * sb_s
+                        + col_al0
+                        + n_offs[None, :]
+                    )
+                else:
+                    b_ptrs = Bias_rev_ptr + bias_base + q_local_offs[:, None].to(tl.int64) * sb_s + rev_d
+                bias = tl.load(b_ptrs, mask=bias_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
                 valid = (
                     (k_offs[None, :] >= first_k[:, None])
                     & (k_offs[None, :] <= q_offs[:, None])
@@ -1846,12 +1985,12 @@ if triton is not None:
                 if HAS_PAD_MASK:
                     valid = valid & vk[None, :]
                 p = tl.where(valid, tl.exp2((qk + bias) * _LOG2E - lse_log2[:, None]), 0.0)
-                if write_dv != 0:
-                    dv += tl.dot(tl.trans(p.to(do.dtype)), do, input_precision=INPUT_PRECISION)
-                if write_dk != 0:
+                if WRITE_DV:
+                    dv = tl.dot(tl.trans(p.to(do.dtype)), do, acc=dv, input_precision=INPUT_PRECISION)
+                if WRITE_DK:
                     dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
                     ds = tl.where(valid, p * (dp - delta[:, None]), 0.0)
-                    dk += tl.dot(tl.trans(ds.to(q.dtype)), q, input_precision=INPUT_PRECISION)
+                    dk = tl.dot(tl.trans(ds.to(q.dtype)), q, acc=dk, input_precision=INPUT_PRECISION)
 
             # 1b. Near interior unmasked Q tiles (dominant loop on sliding layers).
             if not HAS_PAD_MASK:
@@ -1864,17 +2003,29 @@ if triton is not None:
                     delta = tl.load(delta_ptr + bh_seq_base + q_offs.to(tl.int64))
 
                     qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION) * scale
-                    rev_d = (E - 1 - q_offs[:, None]) + k_offs[None, :]
-                    bias = tl.load(Bias_rev_ptr + bias_base + q_local_offs[:, None].to(tl.int64) * sb_s + rev_d).to(
-                        tl.float32
-                    )
+                    if ALIGNED_BIAS:
+                        q_r = (q_local_offs & 7).to(tl.int64)
+                        q_m = (q_local_offs >> 3).to(tl.int64)
+                        col_al0 = e_al - (((q_offs[:, None] + 1) >> 3) << 3) + k0
+                        b_ptrs = (
+                            Bias_rev_ptr
+                            + q_r[:, None] * sb_r
+                            + bias_base
+                            + q_m[:, None] * sb_s
+                            + col_al0
+                            + n_offs[None, :]
+                        )
+                    else:
+                        rev_d = (E - 1 - q_offs[:, None]) + k_offs[None, :]
+                        b_ptrs = Bias_rev_ptr + bias_base + q_local_offs[:, None].to(tl.int64) * sb_s + rev_d
+                    bias = tl.load(b_ptrs, eviction_policy="evict_first").to(tl.float32)
                     p = tl.exp2((qk + bias) * _LOG2E - lse_log2[:, None])
-                    if write_dv != 0:
-                        dv += tl.dot(tl.trans(p.to(do.dtype)), do, input_precision=INPUT_PRECISION)
-                    if write_dk != 0:
+                    if WRITE_DV:
+                        dv = tl.dot(tl.trans(p.to(do.dtype)), do, acc=dv, input_precision=INPUT_PRECISION)
+                    if WRITE_DK:
                         dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
                         ds = p * (dp - delta[:, None])
-                        dk += tl.dot(tl.trans(ds.to(q.dtype)), q, input_precision=INPUT_PRECISION)
+                        dk = tl.dot(tl.trans(ds.to(q.dtype)), q, acc=dk, input_precision=INPUT_PRECISION)
 
             # 1c. Near-right boundary Q tiles.
             for q0 in range(q_full_end, q_distant_start, BM):
@@ -1898,11 +2049,21 @@ if triton is not None:
                 qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION) * scale
                 rev_d = (E - 1 - q_offs[:, None]) + k_offs[None, :]
                 bias_mask = (rev_d >= 0) & (rev_d < E) & q_mask[:, None] & k_mask[None, :]
-                bias = tl.load(
-                    Bias_rev_ptr + bias_base + q_local_offs[:, None].to(tl.int64) * sb_s + rev_d,
-                    mask=bias_mask,
-                    other=0.0,
-                ).to(tl.float32)
+                if ALIGNED_BIAS:
+                    q_r = (q_local_offs & 7).to(tl.int64)
+                    q_m = (q_local_offs >> 3).to(tl.int64)
+                    col_al0 = e_al - (((q_offs[:, None] + 1) >> 3) << 3) + k0
+                    b_ptrs = (
+                        Bias_rev_ptr
+                        + q_r[:, None] * sb_r
+                        + bias_base
+                        + q_m[:, None] * sb_s
+                        + col_al0
+                        + n_offs[None, :]
+                    )
+                else:
+                    b_ptrs = Bias_rev_ptr + bias_base + q_local_offs[:, None].to(tl.int64) * sb_s + rev_d
+                bias = tl.load(b_ptrs, mask=bias_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
                 valid = (
                     (k_offs[None, :] >= first_k[:, None])
                     & (k_offs[None, :] <= q_offs[:, None])
@@ -1912,12 +2073,12 @@ if triton is not None:
                 if HAS_PAD_MASK:
                     valid = valid & vk[None, :]
                 p = tl.where(valid, tl.exp2((qk + bias) * _LOG2E - lse_log2[:, None]), 0.0)
-                if write_dv != 0:
-                    dv += tl.dot(tl.trans(p.to(do.dtype)), do, input_precision=INPUT_PRECISION)
-                if write_dk != 0:
+                if WRITE_DV:
+                    dv = tl.dot(tl.trans(p.to(do.dtype)), do, acc=dv, input_precision=INPUT_PRECISION)
+                if WRITE_DK:
                     dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
                     ds = tl.where(valid, p * (dp - delta[:, None]), 0.0)
-                    dk += tl.dot(tl.trans(ds.to(q.dtype)), q, input_precision=INPUT_PRECISION)
+                    dk = tl.dot(tl.trans(ds.to(q.dtype)), q, acc=dk, input_precision=INPUT_PRECISION)
 
             # 2. Distant Q tiles: every pair has distance >= E, so relative bias is identically zero.
             if HAS_DISTANT:
@@ -1948,21 +2109,21 @@ if triton is not None:
                     if HAS_PAD_MASK:
                         valid = valid & vk[None, :]
                     p = tl.where(valid, tl.exp2(qk_log2 - lse_log2[:, None]), 0.0)
-                    if write_dv != 0:
-                        dv += tl.dot(tl.trans(p.to(do.dtype)), do, input_precision=INPUT_PRECISION)
-                    if write_dk != 0:
+                    if WRITE_DV:
+                        dv = tl.dot(tl.trans(p.to(do.dtype)), do, acc=dv, input_precision=INPUT_PRECISION)
+                    if WRITE_DK:
                         dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
                         ds = tl.where(valid, p * (dp - delta[:, None]), 0.0)
-                        dk += tl.dot(tl.trans(ds.to(q.dtype)), q, input_precision=INPUT_PRECISION)
+                        dk = tl.dot(tl.trans(ds.to(q.dtype)), q, acc=dk, input_precision=INPUT_PRECISION)
 
-        if write_dk != 0:
+        if WRITE_DK:
             if apply_scale != 0:
                 dk = dk * scale
             dk_ptrs = dK_ptr + b * sdk_b + h_kv * sdk_h + k_offs[:, None].to(tl.int64) * sdk_s + d_offs[None, :]
             if ADD_INTO_DK_DV:
                 dk = dk + tl.load(dk_ptrs, mask=k_mask[:, None], other=0.0).to(tl.float32)
             tl.store(dk_ptrs, dk.to(dK_ptr.dtype.element_ty), mask=k_mask[:, None])
-        if write_dv != 0:
+        if WRITE_DV:
             dv_ptrs = dV_ptr + b * sdv_b + h_kv * sdv_h + k_offs[:, None].to(tl.int64) * sdv_s + d_offs[None, :]
             if ADD_INTO_DK_DV:
                 dv = dv + tl.load(dv_ptrs, mask=k_mask[:, None], other=0.0).to(tl.float32)
@@ -2079,27 +2240,475 @@ if triton is not None:
         tl.store(dst_ptrs, (dst_val + src_val).to(Dst_ptr.dtype.element_ty), mask=t_mask[:, None])
 
 
-def _fwd_tile_config(dtype: torch.dtype, device: torch.device) -> tuple[int, int, int, int]:
-    """``(BM, BN, num_warps, num_stages)`` tuned for Hopper/Blackwell WGMMA (128x64, 3 stages) and SM80/SM89 fallback."""
+def _default_rel_attn_profile(dtype: torch.dtype, device: torch.device) -> _RelAttnProfile:
     if dtype == torch.float32:
-        return (32, 32, 4, 2)
+        return _RelAttnProfile((32, 32, 4, 2), (32, 32, 4, 2), (32, 32, 4, 2), False)
     major, _ = _device_capability(device)
     if major >= 9:
-        return (128, 64, 8, 3)
-    return (64, 64, 4, 2)
+        return _RelAttnProfile((128, 64, 8, 3), (128, 64, 8, 3), (64, 128, 4, 3), False)
+    return _RelAttnProfile((64, 64, 4, 2), (64, 64, 4, 2), (64, 64, 4, 2), False)
 
 
-def _bwd_dq_tile_config(dtype: torch.dtype, device: torch.device) -> tuple[int, int, int, int]:
-    if dtype == torch.float32:
-        return (32, 32, 4, 2)
+def _select_rel_attn_profile(dtype: torch.dtype, device: torch.device, head_dim: int) -> _RelAttnProfile:
+    """Empirically micro-select the fastest Hopper/Blackwell tile configs and bias layout (BHSD vs 16-byte-aligned
+    8-residue) once per ``(device, dtype, head_dim)``; falls back to safe static defaults off SM90+ or during capture."""
+    default = _default_rel_attn_profile(dtype, device)
+    if (
+        triton is None
+        or device.type != "cuda"
+        or dtype not in _DISTANT_FA_DTYPES
+        or os.environ.get("TRITON_INTERPRET", "0") == "1"
+    ):
+        return default
     major, _ = _device_capability(device)
-    return (64, 64, 4, 3 if major >= 9 else 2)
+    if major < 9:
+        return default
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (dev_idx, dtype, head_dim)
+    cached = _REL_ATTN_PROFILE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if torch.cuda.is_current_stream_capturing():
+        return default
+
+    env_aligned = os.environ.get(_REL_ATTN_ALIGNED_BIAS_ENV, "auto").strip().lower()
+    fwd_cands = ((128, 64, 8, 3), (128, 64, 4, 3), (128, 128, 8, 3))
+    dq_cands = ((128, 64, 8, 3), (64, 64, 4, 3), (128, 64, 4, 3))
+    dk_cands = ((64, 128, 4, 3), (64, 128, 8, 3), (64, 64, 4, 3), (64, 64, 8, 2))
+
+    try:
+        with torch.no_grad(), torch.amp.autocast("cuda", enabled=False):
+            b_size, h_q, h_kv, seq_len, extent = 1, 24, 8, 2048, MAX_REL_EXTENT
+            groups = h_q // h_kv
+            scale = head_dim**-0.5
+            q = torch.randn((b_size, seq_len, h_q, head_dim), device=device, dtype=dtype).transpose(1, 2)
+            k = torch.randn((b_size, seq_len, h_kv, head_dim), device=device, dtype=dtype).transpose(1, 2)
+            v = torch.randn((b_size, seq_len, h_kv, head_dim), device=device, dtype=dtype).transpose(1, 2)
+            do = torch.randn((b_size, seq_len, h_q, head_dim), device=device, dtype=dtype)
+            r = torch.randn((b_size, seq_len, h_q, REL_BIAS_DIM), device=device, dtype=dtype)
+            p_rev = torch.randn((REL_BIAS_DIM, extent), device=device, dtype=dtype)
+            p_sh = _cached_p_shifted(p_rev)
+            sinks_3d = torch.zeros((b_size, h_q, seq_len), device=device, dtype=dtype)
+            pos = torch.arange(seq_len, device=device).unsqueeze(0)
+            first_k, last_q = _document_bounds(pos, extent, b_size, seq_len)
+            out = torch.empty((b_size, seq_len, h_q, head_dim), device=device, dtype=dtype)
+            lse = torch.empty((b_size * h_q, seq_len), device=device, dtype=torch.float32)
+            delta = torch.zeros((b_size * h_q, seq_len), device=device, dtype=torch.float32)
+            dq_buf = torch.empty_like(out)
+            dk_buf = torch.empty((b_size, seq_len, h_kv, head_dim), device=device, dtype=dtype)
+            dv_buf = torch.empty_like(dk_buf)
+            bias_bhsd, _ = _materialize_bias_rev_chunk(r, p_rev, 0, seq_len)
+            dbias_bhsd = torch.zeros_like(bias_bhsd)
+
+            def _time_ms(fn: Callable[[], None], iters: int = 4) -> float:
+                fn()
+                torch.cuda.synchronize(device)
+                t0 = torch.cuda.Event(enable_timing=True)
+                t1 = torch.cuda.Event(enable_timing=True)
+                t0.record()
+                for _ in range(iters):
+                    fn()
+                t1.record()
+                torch.cuda.synchronize(device)
+                return t0.elapsed_time(t1) / iters
+
+            best_fwd, best_fwd_ms = default.fwd_cfg, float("inf")
+            for cfg in fwd_cands:
+                bm, bn, nw, ns = cfg
+                try:
+                    ms = _time_ms(
+                        lambda bm=bm, bn=bn, nw=nw, ns=ns: _rel_attn_fwd_kernel[(triton.cdiv(seq_len, bm), h_q)](
+                            q,
+                            k,
+                            v,
+                            bias_bhsd,
+                            sinks_3d,
+                            first_k,
+                            first_k,
+                            out,
+                            lse,
+                            seq_len,
+                            seq_len,
+                            0,
+                            extent,
+                            scale,
+                            q.stride(0),
+                            q.stride(1),
+                            q.stride(2),
+                            k.stride(0),
+                            k.stride(1),
+                            k.stride(2),
+                            v.stride(0),
+                            v.stride(1),
+                            v.stride(2),
+                            0,
+                            bias_bhsd.stride(0),
+                            bias_bhsd.stride(2),
+                            bias_bhsd.stride(1),
+                            sinks_3d.stride(0),
+                            sinks_3d.stride(1),
+                            sinks_3d.stride(2),
+                            out.stride(0),
+                            out.stride(1),
+                            out.stride(2),
+                            H_Q=h_q,
+                            G=groups,
+                            HEAD_DIM=head_dim,
+                            BM=bm,
+                            BN=bn,
+                            HAS_PAD_MASK=False,
+                            INPUT_PRECISION="tf32",
+                            HAS_DISTANT=False,
+                            ALIGNED_BIAS=False,
+                            num_warps=nw,
+                            num_stages=ns,
+                        )
+                    )
+                    if ms < best_fwd_ms:
+                        best_fwd_ms, best_fwd = ms, cfg
+                except Exception:
+                    continue
+
+            best_dq, best_dq_ms = default.dq_cfg, float("inf")
+            for cfg in dq_cands:
+                bm, bn, nw, ns = cfg
+                try:
+                    ms = _time_ms(
+                        lambda bm=bm, bn=bn, nw=nw, ns=ns: _rel_attn_bwd_dq_kernel[(triton.cdiv(seq_len, bm), h_q)](
+                            q,
+                            k,
+                            v,
+                            do,
+                            lse,
+                            delta,
+                            bias_bhsd,
+                            first_k,
+                            first_k,
+                            dq_buf,
+                            dbias_bhsd,
+                            seq_len,
+                            seq_len,
+                            0,
+                            extent,
+                            scale,
+                            q.stride(0),
+                            q.stride(1),
+                            q.stride(2),
+                            k.stride(0),
+                            k.stride(1),
+                            k.stride(2),
+                            v.stride(0),
+                            v.stride(1),
+                            v.stride(2),
+                            do.stride(0),
+                            do.stride(1),
+                            do.stride(2),
+                            0,
+                            bias_bhsd.stride(0),
+                            bias_bhsd.stride(2),
+                            bias_bhsd.stride(1),
+                            dq_buf.stride(0),
+                            dq_buf.stride(1),
+                            dq_buf.stride(2),
+                            H_Q=h_q,
+                            G=groups,
+                            HEAD_DIM=head_dim,
+                            BM=bm,
+                            BN=bn,
+                            HAS_PAD_MASK=False,
+                            INPUT_PRECISION="tf32",
+                            HAS_DISTANT=False,
+                            ADD_INTO_DQ=False,
+                            WRITE_DQ=True,
+                            WRITE_DBIAS=True,
+                            ALIGNED_BIAS=False,
+                            num_warps=nw,
+                            num_stages=ns,
+                        )
+                    )
+                    if ms < best_dq_ms:
+                        best_dq_ms, best_dq = ms, cfg
+                except Exception:
+                    continue
+
+            best_dk, best_dk_ms = default.dk_cfg, float("inf")
+            for cfg in dk_cands:
+                bm, bn, nw, ns = cfg
+                try:
+                    ms = _time_ms(
+                        lambda bm=bm, bn=bn, nw=nw, ns=ns: _rel_attn_bwd_dk_dv_kernel[
+                            (triton.cdiv(seq_len, bn), h_kv)
+                        ](
+                            q,
+                            k,
+                            v,
+                            do,
+                            lse,
+                            delta,
+                            bias_bhsd,
+                            first_k,
+                            last_q,
+                            first_k,
+                            dk_buf,
+                            dv_buf,
+                            seq_len,
+                            0,
+                            seq_len,
+                            extent,
+                            scale,
+                            q.stride(0),
+                            q.stride(1),
+                            q.stride(2),
+                            k.stride(0),
+                            k.stride(1),
+                            k.stride(2),
+                            v.stride(0),
+                            v.stride(1),
+                            v.stride(2),
+                            do.stride(0),
+                            do.stride(1),
+                            do.stride(2),
+                            0,
+                            bias_bhsd.stride(0),
+                            bias_bhsd.stride(2),
+                            bias_bhsd.stride(1),
+                            dk_buf.stride(0),
+                            dk_buf.stride(1),
+                            dk_buf.stride(2),
+                            dv_buf.stride(0),
+                            dv_buf.stride(1),
+                            dv_buf.stride(2),
+                            0,
+                            1,
+                            H_Q=h_q,
+                            H_KV=h_kv,
+                            G=groups,
+                            HEAD_DIM=head_dim,
+                            BM=bm,
+                            BN=bn,
+                            HAS_PAD_MASK=False,
+                            INPUT_PRECISION="tf32",
+                            HAS_DISTANT=False,
+                            ADD_INTO_DK_DV=False,
+                            WRITE_DK=True,
+                            WRITE_DV=True,
+                            ALIGNED_BIAS=False,
+                            num_warps=nw,
+                            num_stages=ns,
+                        )
+                    )
+                    if ms < best_dk_ms:
+                        best_dk_ms, best_dk = ms, cfg
+                except Exception:
+                    continue
+
+            use_aligned = False
+            if env_aligned in ("1", "true", "yes", "on"):
+                use_aligned = True
+            elif env_aligned == "auto":
+                try:
+                    bias_al, _ = _materialize_bias_aligned_chunk(r, p_sh, 0, seq_len)
+                    dbias_al = torch.zeros_like(bias_al)
+
+                    def _run_step(*, aligned: bool) -> None:
+                        if aligned:
+                            b_t, _ = _materialize_bias_aligned_chunk(r, p_sh, 0, seq_len)
+                            sb_r, sb_b, sb_h, sb_s = b_t.stride(0), b_t.stride(1), b_t.stride(2), b_t.stride(3)
+                            db_t = dbias_al
+                        else:
+                            b_t, _ = _materialize_bias_rev_chunk(r, p_rev, 0, seq_len)
+                            sb_r, sb_b, sb_h, sb_s = 0, b_t.stride(0), b_t.stride(1), b_t.stride(2)
+                            db_t = dbias_bhsd
+                        fbm, fbn, fnw, fns = best_fwd
+                        _rel_attn_fwd_kernel[(triton.cdiv(seq_len, fbm), h_q)](
+                            q,
+                            k,
+                            v,
+                            b_t,
+                            sinks_3d,
+                            first_k,
+                            first_k,
+                            out,
+                            lse,
+                            seq_len,
+                            seq_len,
+                            0,
+                            extent,
+                            scale,
+                            q.stride(0),
+                            q.stride(1),
+                            q.stride(2),
+                            k.stride(0),
+                            k.stride(1),
+                            k.stride(2),
+                            v.stride(0),
+                            v.stride(1),
+                            v.stride(2),
+                            sb_r,
+                            sb_b,
+                            sb_s,
+                            sb_h,
+                            sinks_3d.stride(0),
+                            sinks_3d.stride(1),
+                            sinks_3d.stride(2),
+                            out.stride(0),
+                            out.stride(1),
+                            out.stride(2),
+                            H_Q=h_q,
+                            G=groups,
+                            HEAD_DIM=head_dim,
+                            BM=fbm,
+                            BN=fbn,
+                            HAS_PAD_MASK=False,
+                            INPUT_PRECISION="tf32",
+                            HAS_DISTANT=False,
+                            ALIGNED_BIAS=aligned,
+                            num_warps=fnw,
+                            num_stages=fns,
+                        )
+                        qbm, qbn, qnw, qns = best_dq
+                        _rel_attn_bwd_dq_kernel[(triton.cdiv(seq_len, qbm), h_q)](
+                            q,
+                            k,
+                            v,
+                            do,
+                            lse,
+                            delta,
+                            b_t,
+                            first_k,
+                            first_k,
+                            dq_buf,
+                            db_t,
+                            seq_len,
+                            seq_len,
+                            0,
+                            extent,
+                            scale,
+                            q.stride(0),
+                            q.stride(1),
+                            q.stride(2),
+                            k.stride(0),
+                            k.stride(1),
+                            k.stride(2),
+                            v.stride(0),
+                            v.stride(1),
+                            v.stride(2),
+                            do.stride(0),
+                            do.stride(1),
+                            do.stride(2),
+                            sb_r,
+                            sb_b,
+                            sb_s,
+                            sb_h,
+                            dq_buf.stride(0),
+                            dq_buf.stride(1),
+                            dq_buf.stride(2),
+                            H_Q=h_q,
+                            G=groups,
+                            HEAD_DIM=head_dim,
+                            BM=qbm,
+                            BN=qbn,
+                            HAS_PAD_MASK=False,
+                            INPUT_PRECISION="tf32",
+                            HAS_DISTANT=False,
+                            ADD_INTO_DQ=False,
+                            WRITE_DQ=True,
+                            WRITE_DBIAS=True,
+                            ALIGNED_BIAS=aligned,
+                            num_warps=qnw,
+                            num_stages=qns,
+                        )
+                        kbm, kbn, knw, kns = best_dk
+                        _rel_attn_bwd_dk_dv_kernel[(triton.cdiv(seq_len, kbn), h_kv)](
+                            q,
+                            k,
+                            v,
+                            do,
+                            lse,
+                            delta,
+                            b_t,
+                            first_k,
+                            last_q,
+                            first_k,
+                            dk_buf,
+                            dv_buf,
+                            seq_len,
+                            0,
+                            seq_len,
+                            extent,
+                            scale,
+                            q.stride(0),
+                            q.stride(1),
+                            q.stride(2),
+                            k.stride(0),
+                            k.stride(1),
+                            k.stride(2),
+                            v.stride(0),
+                            v.stride(1),
+                            v.stride(2),
+                            do.stride(0),
+                            do.stride(1),
+                            do.stride(2),
+                            sb_r,
+                            sb_b,
+                            sb_s,
+                            sb_h,
+                            dk_buf.stride(0),
+                            dk_buf.stride(1),
+                            dk_buf.stride(2),
+                            dv_buf.stride(0),
+                            dv_buf.stride(1),
+                            dv_buf.stride(2),
+                            0,
+                            1,
+                            H_Q=h_q,
+                            H_KV=h_kv,
+                            G=groups,
+                            HEAD_DIM=head_dim,
+                            BM=kbm,
+                            BN=kbn,
+                            HAS_PAD_MASK=False,
+                            INPUT_PRECISION="tf32",
+                            HAS_DISTANT=False,
+                            ADD_INTO_DK_DV=False,
+                            WRITE_DK=True,
+                            WRITE_DV=True,
+                            ALIGNED_BIAS=aligned,
+                            num_warps=knw,
+                            num_stages=kns,
+                        )
+
+                    ms_bhsd = _time_ms(lambda: _run_step(aligned=False), iters=3)
+                    ms_al = _time_ms(lambda: _run_step(aligned=True), iters=3)
+                    use_aligned = ms_al < 0.98 * ms_bhsd
+                except Exception:
+                    use_aligned = False
+
+            profile = _RelAttnProfile(best_fwd, best_dq, best_dk, use_aligned)
+    except Exception:
+        profile = default
+
+    _REL_ATTN_PROFILE_CACHE[key] = profile
+    if key not in _REL_ATTN_PROFILE_LOGGED:
+        _REL_ATTN_PROFILE_LOGGED.add(key)
+        logger.info(
+            f"Inkling 2 relative-attn SM90+ profile on (cuda:{dev_idx}, {dtype}, D={head_dim}): "
+            f"fwd={profile.fwd_cfg}, bwd_dq={profile.dq_cfg}, bwd_dkdv={profile.dk_cfg}, "
+            f"aligned_bias={profile.use_aligned_bias}."
+        )
+    return profile
 
 
-def _bwd_dkdv_tile_config(dtype: torch.dtype, device: torch.device) -> tuple[int, int, int, int]:
-    if dtype == torch.float32:
-        return (32, 32, 4, 2)
-    return (64, 64, 8, 2)
+def _fwd_tile_config(dtype: torch.dtype, device: torch.device, head_dim: int = 128) -> tuple[int, int, int, int]:
+    return _select_rel_attn_profile(dtype, device, head_dim).fwd_cfg
+
+
+def _bwd_dq_tile_config(dtype: torch.dtype, device: torch.device, head_dim: int = 128) -> tuple[int, int, int, int]:
+    return _select_rel_attn_profile(dtype, device, head_dim).dq_cfg
+
+
+def _bwd_dkdv_tile_config(dtype: torch.dtype, device: torch.device, head_dim: int = 128) -> tuple[int, int, int, int]:
+    return _select_rel_attn_profile(dtype, device, head_dim).dk_cfg
 
 
 def _launch_local_fwd(
@@ -2127,22 +2736,32 @@ def _launch_local_fwd(
     extent = p_rev.shape[1]
     device = query.device
 
-    bm, bn, num_warps, num_stages = _fwd_tile_config(query.dtype, device)
+    profile = _select_rel_attn_profile(query.dtype, device, head_dim)
+    bm, bn, num_warps, num_stages = profile.fwd_cfg
     has_pad_mask = valid_k is not None
     vk_arg = valid_k if valid_k is not None else first_key
     input_precision = "ieee" if query.dtype == torch.float32 else "tf32"
     q_chunk = _q_chunk_size(b_size, seq_len, h_q, extent, p_rev.element_size(), bm)
+    use_aligned_base = profile.use_aligned_bias and (extent % 8 == 0) and (q_chunk % 8 == 0)
+    p_shifted = _cached_p_shifted(p_rev) if use_aligned_base else None
 
     for q_lo in range(0, seq_len, q_chunk):
         q_hi = min(q_lo + q_chunk, seq_len)
         s_chunk = q_hi - q_lo
-        bias_rev, _ = _materialize_bias_rev_chunk(relative_states, p_rev, q_lo, q_hi)
+        use_aligned = use_aligned_base and (q_lo % 8 == 0) and (s_chunk % 8 == 0)
+        if use_aligned:
+            assert p_shifted is not None
+            bias_t, _ = _materialize_bias_aligned_chunk(relative_states, p_shifted, q_lo, q_hi)
+            sb_r, sb_b, sb_h, sb_s = bias_t.stride(0), bias_t.stride(1), bias_t.stride(2), bias_t.stride(3)
+        else:
+            bias_t, _ = _materialize_bias_rev_chunk(relative_states, p_rev, q_lo, q_hi)
+            sb_r, sb_b, sb_h, sb_s = 0, bias_t.stride(0), bias_t.stride(1), bias_t.stride(2)
         grid = (triton.cdiv(s_chunk, bm), b_size * h_q)
         _rel_attn_fwd_kernel[grid](
             query,
             key,
             value,
-            bias_rev,
+            bias_t,
             sinks_3d,
             first_key,
             vk_arg,
@@ -2162,9 +2781,10 @@ def _launch_local_fwd(
             value.stride(0),
             value.stride(1),
             value.stride(2),
-            bias_rev.stride(0),
-            bias_rev.stride(2),
-            bias_rev.stride(1),
+            sb_r,
+            sb_b,
+            sb_s,
+            sb_h,
             sinks_3d.stride(0),
             sinks_3d.stride(1),
             sinks_3d.stride(2),
@@ -2179,13 +2799,14 @@ def _launch_local_fwd(
             HAS_PAD_MASK=has_pad_mask,
             INPUT_PRECISION=input_precision,
             HAS_DISTANT=has_distant,
+            ALIGNED_BIAS=use_aligned,
             num_warps=num_warps,
             num_stages=num_stages,
         )
-        if q_chunk == seq_len and in_recompute and _has_recompute_bias_headroom(device, bias_rev.nbytes):
-            recompute_tag._recompute_bias_rev = bias_rev
+        if q_chunk == seq_len and in_recompute and _has_recompute_bias_headroom(device, bias_t.nbytes):
+            recompute_tag._recompute_bias_rev = (bias_t, use_aligned)
             if _RECOMPUTE_EPHEMERAL_OBSERVER is not None:
-                _RECOMPUTE_EPHEMERAL_OBSERVER(bias_rev.nbytes)
+                _RECOMPUTE_EPHEMERAL_OBSERVER(bias_t.nbytes)
 
 
 def _launch_local_bwd(
@@ -2200,7 +2821,7 @@ def _launch_local_bwd(
     first_key: torch.Tensor,
     last_query: torch.Tensor,
     valid_k: torch.Tensor | None,
-    cached_bias_rev: torch.Tensor | None,
+    cached_bias_entry: tuple[torch.Tensor, bool] | torch.Tensor | None,
     dq_buf: torch.Tensor | None,
     dk_accum: torch.Tensor | None,
     dv_accum: torch.Tensor | None,
@@ -2214,6 +2835,8 @@ def _launch_local_bwd(
     q_chunk: int,
     dq_cfg: tuple[int, int, int, int],
     dk_cfg: tuple[int, int, int, int],
+    use_aligned_bias: bool = False,
+    is_single_doc: bool = False,
 ) -> None:
     b_size, h_q, seq_len, head_dim = query.shape
     h_kv = key.shape[1]
@@ -2233,6 +2856,8 @@ def _launch_local_bwd(
     needs_p = dp_rev_fp32 is not None
     needs_dbias = needs_r or needs_p
     p_rev_t = p_rev.t() if needs_r else None
+    use_aligned_base = use_aligned_bias and (extent % 8 == 0) and (q_chunk % 8 == 0)
+    p_shifted = _cached_p_shifted(p_rev) if use_aligned_base else None
 
     for q_lo in range(0, seq_len, q_chunk):
         q_hi = min(q_lo + q_chunk, seq_len)
@@ -2241,18 +2866,51 @@ def _launch_local_bwd(
         is_last = q_hi == seq_len
 
         r_bhs: torch.Tensor | None = None
-        if not multi_chunk and cached_bias_rev is not None:
-            bias_rev = cached_bias_rev
-            cached_bias_rev = None
+        r8: torch.Tensor | None = None
+        use_aligned = use_aligned_base and (q_lo % 8 == 0) and (s_chunk % 8 == 0)
+        if not multi_chunk and cached_bias_entry is not None:
+            if isinstance(cached_bias_entry, tuple):
+                bias_t, use_aligned = cached_bias_entry
+            else:
+                bias_t, use_aligned = cached_bias_entry, False
+            cached_bias_entry = None
+            if use_aligned and p_shifted is None:
+                p_shifted = _cached_p_shifted(p_rev)
+        elif use_aligned:
+            assert p_shifted is not None
+            bias_t, r8 = _materialize_bias_aligned_chunk(relative_states, p_shifted, q_lo, q_hi)
         else:
-            bias_rev, r_bhs = _materialize_bias_rev_chunk(relative_states, p_rev, q_lo, q_hi)
+            bias_t, r_bhs = _materialize_bias_rev_chunk(relative_states, p_rev, q_lo, q_hi)
+
+        if use_aligned:
+            sb_r, sb_b, sb_h, sb_s = bias_t.stride(0), bias_t.stride(1), bias_t.stride(2), bias_t.stride(3)
+        else:
+            sb_r, sb_b, sb_h, sb_s = 0, bias_t.stride(0), bias_t.stride(1), bias_t.stride(2)
 
         if needs_q or needs_dbias:
-            dbias_rev = (
-                torch.zeros((b_size, h_q, s_chunk, extent), device=device, dtype=p_rev.dtype) if needs_dbias else None
-            )
+            dbias_t: torch.Tensor | None = None
+            if needs_dbias:
+                if use_aligned:
+                    m_chunk = s_chunk // 8
+                    e_pad = extent + 8
+                    if is_single_doc and not has_pad_mask:
+                        dbias_t = torch.empty((8, b_size, h_q, m_chunk, e_pad), device=device, dtype=p_rev.dtype)
+                        dbias_t[..., :7].zero_()
+                        dbias_t[..., extent:].zero_()
+                        zero_m = max(0, min(m_chunk, (extent - 1 - q_lo + 7) // 8))
+                        if zero_m > 0:
+                            dbias_t[:, :, :, :zero_m, :].zero_()
+                    else:
+                        dbias_t = torch.zeros((8, b_size, h_q, m_chunk, e_pad), device=device, dtype=p_rev.dtype)
+                elif is_single_doc and not has_pad_mask:
+                    dbias_t = torch.empty((b_size, h_q, s_chunk, extent), device=device, dtype=p_rev.dtype)
+                    zero_rows = max(0, min(s_chunk, extent - 1 - q_lo))
+                    if zero_rows > 0:
+                        dbias_t[:, :, :zero_rows, :].zero_()
+                else:
+                    dbias_t = torch.zeros((b_size, h_q, s_chunk, extent), device=device, dtype=p_rev.dtype)
             dq_arg = dq_buf if dq_buf is not None else grad_out
-            dbias_arg = dbias_rev if dbias_rev is not None else bias_rev
+            dbias_arg = dbias_t if dbias_t is not None else bias_t
             _rel_attn_bwd_dq_kernel[(triton.cdiv(s_chunk, dq_bm), b_size * h_q)](
                 query,
                 key,
@@ -2260,7 +2918,7 @@ def _launch_local_bwd(
                 grad_out,
                 lse,
                 delta,
-                bias_rev,
+                bias_t,
                 first_key,
                 vk_arg,
                 dq_arg,
@@ -2282,14 +2940,13 @@ def _launch_local_bwd(
                 grad_out.stride(0),
                 grad_out.stride(1),
                 grad_out.stride(2),
-                bias_rev.stride(0),
-                bias_rev.stride(2),
-                bias_rev.stride(1),
+                sb_r,
+                sb_b,
+                sb_s,
+                sb_h,
                 dq_arg.stride(0),
                 dq_arg.stride(1),
                 dq_arg.stride(2),
-                int(needs_q),
-                int(needs_dbias),
                 H_Q=h_q,
                 G=groups,
                 HEAD_DIM=head_dim,
@@ -2299,29 +2956,63 @@ def _launch_local_bwd(
                 INPUT_PRECISION=input_precision,
                 HAS_DISTANT=has_distant,
                 ADD_INTO_DQ=add_into_dq,
+                WRITE_DQ=needs_q,
+                WRITE_DBIAS=needs_dbias,
+                ALIGNED_BIAS=use_aligned,
                 num_warps=dq_warps,
                 num_stages=dq_stages,
             )
-            if dbias_rev is not None:
-                dbias_2d = dbias_rev.view(-1, extent)
-                if needs_r:
-                    assert dr is not None and p_rev_t is not None
-                    dr_chunk = torch.mm(dbias_2d, p_rev_t).view(b_size, h_q, s_chunk, REL_BIAS_DIM).transpose(1, 2)
-                    dr[:, q_lo:q_hi] = dr_chunk.to(dr.dtype) if dr_chunk.dtype != dr.dtype else dr_chunk
-                if needs_p:
-                    assert dp_rev_fp32 is not None
-                    if r_bhs is None:
-                        r_bhs = relative_states[:, q_lo:q_hi, :, :].transpose(1, 2)
-                        if r_bhs.dtype != p_rev.dtype:
-                            r_bhs = r_bhs.to(p_rev.dtype)
-                        if not r_bhs.is_contiguous():
-                            r_bhs = r_bhs.contiguous()
-                    r_t = r_bhs.reshape(-1, REL_BIAS_DIM).t()
-                    if multi_chunk:
-                        dp_rev_fp32.add_(mm_fp32(r_t, dbias_2d))
-                    else:
-                        mm_fp32(r_t, dbias_2d, out=dp_rev_fp32)
-                del dbias_2d, dbias_rev
+            if dbias_t is not None:
+                if use_aligned:
+                    assert p_shifted is not None
+                    m_chunk = s_chunk // 8
+                    e_pad = extent + 8
+                    dbias_3d = dbias_t.view(8, b_size * h_q * m_chunk, e_pad)
+                    if needs_r:
+                        assert dr is not None
+                        dr8 = torch.bmm(dbias_3d, p_shifted.transpose(1, 2))
+                        dr_chunk = (
+                            dr8.view(8, b_size, h_q, m_chunk, REL_BIAS_DIM)
+                            .permute(1, 3, 0, 2, 4)
+                            .reshape(b_size, s_chunk, h_q, REL_BIAS_DIM)
+                        )
+                        dr[:, q_lo:q_hi] = dr_chunk.to(dr.dtype) if dr_chunk.dtype != dr.dtype else dr_chunk
+                    if needs_p:
+                        assert dp_rev_fp32 is not None
+                        if r8 is None:
+                            r_chunk = relative_states[:, q_lo:q_hi, :, :]
+                            if r_chunk.dtype != p_shifted.dtype:
+                                r_chunk = r_chunk.to(p_shifted.dtype)
+                            r8 = (
+                                r_chunk.view(b_size, m_chunk, 8, h_q, REL_BIAS_DIM)
+                                .permute(2, 0, 3, 1, 4)
+                                .reshape(8, b_size * h_q * m_chunk, REL_BIAS_DIM)
+                                .contiguous()
+                            )
+                        for r_idx in range(8):
+                            shift = (r_idx + 1) & 7
+                            dp_rev_fp32.add_(mm_fp32(r8[r_idx].t(), dbias_3d[r_idx, :, shift : shift + extent]))
+                    del dbias_3d, dbias_t
+                else:
+                    dbias_2d = dbias_t.view(-1, extent)
+                    if needs_r:
+                        assert dr is not None and p_rev_t is not None
+                        dr_chunk = torch.mm(dbias_2d, p_rev_t).view(b_size, h_q, s_chunk, REL_BIAS_DIM).transpose(1, 2)
+                        dr[:, q_lo:q_hi] = dr_chunk.to(dr.dtype) if dr_chunk.dtype != dr.dtype else dr_chunk
+                    if needs_p:
+                        assert dp_rev_fp32 is not None
+                        if r_bhs is None:
+                            r_bhs = relative_states[:, q_lo:q_hi, :, :].transpose(1, 2)
+                            if r_bhs.dtype != p_rev.dtype:
+                                r_bhs = r_bhs.to(p_rev.dtype)
+                            if not r_bhs.is_contiguous():
+                                r_bhs = r_bhs.contiguous()
+                        r_t = r_bhs.reshape(-1, REL_BIAS_DIM).t()
+                        if multi_chunk:
+                            dp_rev_fp32.add_(mm_fp32(r_t, dbias_2d))
+                        else:
+                            mm_fp32(r_t, dbias_2d, out=dp_rev_fp32)
+                    del dbias_2d, dbias_t
 
         if needs_k or needs_v:
             dk_arg = dk_accum if dk_accum is not None else key
@@ -2343,7 +3034,7 @@ def _launch_local_bwd(
                 grad_out,
                 lse,
                 delta,
-                bias_rev,
+                bias_t,
                 first_key,
                 last_query,
                 vk_arg,
@@ -2366,17 +3057,16 @@ def _launch_local_bwd(
                 grad_out.stride(0),
                 grad_out.stride(1),
                 grad_out.stride(2),
-                bias_rev.stride(0),
-                bias_rev.stride(2),
-                bias_rev.stride(1),
+                sb_r,
+                sb_b,
+                sb_s,
+                sb_h,
                 dk_s0,
                 dk_s1,
                 dk_s2,
                 dv_s0,
                 dv_s1,
                 dv_s2,
-                int(needs_k),
-                int(needs_v),
                 int(not is_first),
                 int(is_last),
                 H_Q=h_q,
@@ -2389,10 +3079,13 @@ def _launch_local_bwd(
                 INPUT_PRECISION=input_precision,
                 HAS_DISTANT=has_distant,
                 ADD_INTO_DK_DV=add_into_dk_dv,
+                WRITE_DK=needs_k,
+                WRITE_DV=needs_v,
+                ALIGNED_BIAS=use_aligned,
                 num_warps=dk_warps,
                 num_stages=dk_stages,
             )
-        del bias_rev
+        del bias_t
 
 
 def _launch_scatter_add_unique(dst: torch.Tensor, src: torch.Tensor, idx: torch.Tensor) -> None:
@@ -2434,6 +3127,7 @@ class _Inkling2RelativeAttention(torch.autograd.Function):
         scaling: float,
         has_distant: bool,
         in_recompute: bool,
+        is_single_doc: bool = False,
     ) -> torch.Tensor:
         b_size, h_q, seq_len, head_dim = query.shape
         device = query.device
@@ -2472,6 +3166,7 @@ class _Inkling2RelativeAttention(torch.autograd.Function):
         ctx.valid_k = valid_k
         ctx.scaling = float(scaling)
         ctx.has_distant = bool(has_distant)
+        ctx.is_single_doc = bool(is_single_doc)
         ctx.proj_dtype = proj.dtype
         ctx.sinks_dtype = sinks.dtype
         return out
@@ -2497,7 +3192,7 @@ class _Inkling2RelativeAttention(torch.autograd.Function):
         if cached_bias_rev is not None:
             recompute_tag._recompute_bias_rev = None
         if not (needs_q or needs_k or needs_v or needs_r or needs_p or needs_s):
-            return (None,) * 12
+            return (None,) * 13
 
         b_size, h_q, seq_len, head_dim = query.shape
         h_kv = key.shape[1]
@@ -2525,6 +3220,7 @@ class _Inkling2RelativeAttention(torch.autograd.Function):
                 dr,
                 dp,
                 None if dsink_buf is None else dsink_buf.transpose(1, 2).unsqueeze(-1),
+                None,
                 None,
                 None,
                 None,
@@ -2567,8 +3263,9 @@ class _Inkling2RelativeAttention(torch.autograd.Function):
             num_warps=4,
         )
 
-        dq_cfg = _bwd_dq_tile_config(query.dtype, device)
-        dk_cfg = _bwd_dkdv_tile_config(query.dtype, device)
+        profile = _select_rel_attn_profile(query.dtype, device, head_dim)
+        dq_cfg = profile.dq_cfg
+        dk_cfg = profile.dk_cfg
         q_chunk = _q_chunk_size(b_size, seq_len, h_q, extent, p_rev.element_size(), max(dq_cfg[0], dk_cfg[0]))
         multi_chunk = q_chunk < seq_len
 
@@ -2609,6 +3306,8 @@ class _Inkling2RelativeAttention(torch.autograd.Function):
             q_chunk=q_chunk,
             dq_cfg=dq_cfg,
             dk_cfg=dk_cfg,
+            use_aligned_bias=profile.use_aligned_bias,
+            is_single_doc=ctx.is_single_doc,
         )
 
         if multi_chunk:
@@ -2626,6 +3325,7 @@ class _Inkling2RelativeAttention(torch.autograd.Function):
             dr,
             dp,
             None if dsink_buf is None else dsink_buf.transpose(1, 2).unsqueeze(-1),
+            None,
             None,
             None,
             None,
@@ -2875,8 +3575,9 @@ class _Inkling2DistantPrefixRelativeAttention(torch.autograd.Function):
             num_warps=4,
         )
 
-        dq_cfg = _bwd_dq_tile_config(query.dtype, device)
-        dk_cfg = _bwd_dkdv_tile_config(query.dtype, device)
+        profile = _select_rel_attn_profile(query.dtype, device, head_dim)
+        dq_cfg = profile.dq_cfg
+        dk_cfg = profile.dk_cfg
         q_chunk = _q_chunk_size(b_size, seq_len, h_q, extent, p_rev.element_size(), max(dq_cfg[0], dk_cfg[0]))
         multi_chunk = q_chunk < seq_len
         deterministic = os.environ.get(_FA_DETERMINISTIC_ENV, "0") == "1"
@@ -3026,6 +3727,8 @@ class _Inkling2DistantPrefixRelativeAttention(torch.autograd.Function):
             q_chunk=q_chunk,
             dq_cfg=dq_cfg,
             dk_cfg=dk_cfg,
+            use_aligned_bias=profile.use_aligned_bias,
+            is_single_doc=(plan.mode == "dense"),
         )
 
         if plan.mode == "varlen":
@@ -3097,8 +3800,11 @@ def inkling2_relative_attention(
         )
     b_size, _, seq_len, _ = query.shape
     extent = proj.shape[1]
+    is_single_doc = position_ids is None or getattr(position_ids, "_inkling2_restarts", None) is False
     if position_ids is None:
         position_ids = torch.arange(seq_len, device=query.device).unsqueeze(0)
+        with contextlib.suppress(AttributeError, RuntimeError):
+            position_ids._inkling2_restarts = False
     # Checked outside Function.forward because autograd disables grad inside Function.forward.
     in_recompute = (
         torch.is_grad_enabled()
@@ -3123,6 +3829,7 @@ def inkling2_relative_attention(
                 float(scaling),
                 False,
                 in_recompute,
+                getattr(position_ids, "_inkling2_restarts", None) is False,
             )
         backend = _resolve_distant_flash_backend(query.device, query.dtype)
         if backend is not None:
@@ -3158,6 +3865,7 @@ def inkling2_relative_attention(
         float(scaling),
         has_distant,
         in_recompute,
+        is_single_doc,
     )
 
 
@@ -3288,4 +3996,6 @@ def bench_rel_attn_cuda(
     _measure("sliding_triton", extent, True)
     _measure("full_triton", None, True)
     _measure("full_fa_hybrid", None, False)
+    prof = _select_rel_attn_profile(dtype, device, head_dim)
+    results["aligned_bias"] = float(prof.use_aligned_bias)
     return results
