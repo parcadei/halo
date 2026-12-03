@@ -17,6 +17,7 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributed.fsdp import FSDPModule
 from transformers import GptOssConfig, GptOssForCausalLM, TrainerCallback
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations import flash_attention as fa_integ
@@ -29,21 +30,27 @@ except ImportError:
     AdamWBF16 = None
     _cached_param_index = None
 
+from halo.callbacks.gradient_checkpointing_plan import AutoTapeSACCallback, MemoryReader
 from halo.callbacks.model_flops import _is_expert_param
 from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.checkpoint.tools.ep_shard_merge import group_expert_weights
 from halo.distributed.context_parallel.families import GptOssUlyssesAttention
+from halo.distributed.expert_parallel import config as ep_cfg_mod
+from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.backends import _ElasticBackend
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
+from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.fsdp import (
     EP_LAYERS_PER_UNIT,
     LAYERS_PER_UNIT,
     IdentityParamSet,
+    _configure_zero2_forward_prefetch,
     _layer_units,
     layers_per_shard_group,
 )
 from halo.distributed.tensor_parallel import local_linears, parallelize_attention
+from halo.kernels import gptoss_sonic_moe
 from halo.kernels.fused_grad_norm import _build_norm_index_table, fused_grad_norm_sq
 from halo.kernels.gptoss_linear_ce import (
     CP_HEAD_CHUNK_BUDGET_BYTES,
@@ -61,6 +68,13 @@ from halo.kernels.gptoss_moe_fused import (
 )
 from halo.kernels.gptoss_rope import apply_gptoss_half_rope_qk
 from halo.kernels.gptoss_sink_rescale import sink_rescale_fwd, sink_rescale_grad_s
+from halo.kernels.gptoss_sonic_moe import (
+    GptOssSonicExpertFFN,
+    _ref_varlen_k,
+    _ref_varlen_m,
+    build_lpt_schedule,
+    verify_quack_distinct_buffer_parity,
+)
 from halo.models.attention.gpt_oss_sinks import _wrap_hopper_flash_entry
 from halo.models.families import gpt_oss as gpt_oss_family
 from halo.models.families.gpt_oss import (
@@ -69,10 +83,23 @@ from halo.models.families.gpt_oss import (
     compute_compacted_flce_loss,
     compute_gpt_oss_aux_loss,
 )
-from halo.models.gradient_checkpointing import RecomputeScope
+from halo.models.gradient_checkpointing import RecomputeScope, enable_scoped_gradient_checkpointing
+from halo.models.gradient_checkpointing_plan import (
+    AUTO_TAPESAC_EP_BUDGET_FRACTION,
+    CHECKPOINTING_OFF,
+    StepMemory,
+    apply_continuous_checkpointing_policy,
+    checkpointed_layer_count,
+    continuous_checkpoint_indices,
+    plan_budget_bytes_for_fraction,
+    predict_continuous_peak,
+    predict_peak,
+    resolve_continuous_policy,
+)
 from halo.models.moe.expert_layout import to_hub_expert_tensors
 from halo.models.moe.family_specs import GPT_OSS
 from halo.optimizers.stochastic_rounding import sr_param_index
+from halo.trainers.parallelism import grad_clipping as gc_mod
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
 from halo.trainers.parallelism.grad_sync import GradientSyncMixin
 from tests.common.distributed import fake_process_group_mesh
@@ -948,6 +975,7 @@ def test_fused_grad_norm_table_and_invariants():
     "rel_path",
     [
         "halo/kernels/gptoss_moe_fused.py",
+        "halo/kernels/gptoss_sonic_moe.py",
         "halo/kernels/gptoss_sink_rescale.py",
         "halo/kernels/gptoss_rope.py",
         "halo/kernels/gptoss_linear_ce.py",
@@ -1293,6 +1321,596 @@ def test_adamw_bf16_state_dict_has_no_internal_cache_keys():
     opt.step()
     assert set(opt.state[p].keys()) == {"step", "exp_avg", "exp_avg_sq"}
     assert _cached_param_index("model.layers.0.weight") == sr_param_index("model.layers.0.weight")
+
+
+# ---------------------------------------------------------------------------
+# 11. SonicMoE exact adjoint backward, QuACK 2-call TMA guard, deferred-dW
+#     async DeepEP overlap, expert norm overlap, FSDP2 prefetch, Auto-TapeSAC
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("bias_mode", ["trainable", "frozen", "none"])
+@pytest.mark.parametrize("wire_hidden", [24, 32], ids=["exact", "padded_tail"])
+def test_sonic_moe_expert_ffn_exact_adjoint_parity_and_empty_experts(dtype, bias_mode, wire_hidden):
+    torch.manual_seed(113)
+    n_tokens, top_k, num_experts, hidden, inter = 12, 2, 4, 24, 20
+    # Force experts 1 and 3 to be empty (skewed routing) to prove exact zero weight/bias gradients.
+    assignments = torch.randint(0, num_experts, (n_tokens, top_k))
+    assignments = torch.where((assignments == 1) | (assignments == 3), torch.zeros_like(assignments), assignments)
+    raw_weights = F.softmax(torch.randn(n_tokens, top_k), dim=-1).to(torch.float32)
+
+    flat_e = assignments.reshape(-1)
+    order = torch.argsort(flat_e, stable=True)
+    sorted_eids = flat_e[order]
+    sorted_tok = order // top_k
+    sorted_w0 = raw_weights.reshape(-1)[order]
+    counts_t = torch.bincount(sorted_eids, minlength=num_experts)
+    counts = tuple(int(c) for c in counts_t.tolist())
+    offs = counts_t.to(torch.int32).cumsum(0)
+    n_sorted = sorted_tok.numel()
+    inv_map = torch.full((n_tokens, top_k), n_sorted, dtype=torch.long)
+    seen = [0] * n_tokens
+    for j, tok in enumerate(sorted_tok.tolist()):
+        inv_map[tok, seen[tok]] = j
+        seen[tok] += 1
+
+    # Keep inputs strictly away from the exact clamp boundary (+-7.0) where PyTorch >=2.14 differs from <=2.12.
+    x0 = (torch.randn(n_tokens, wire_hidden) * 0.4).to(dtype)
+    if wire_hidden > hidden:
+        x0[:, hidden:] = 123.0
+    w1_0 = (torch.randn(num_experts, hidden, 2 * inter) * 0.25).to(dtype)
+    w2_0 = (torch.randn(num_experts, inter, hidden) * 0.25).to(dtype)
+    b1_0 = (torch.randn(num_experts, 2 * inter) * 0.2).to(dtype) if bias_mode != "none" else None
+    b2_0 = (torch.randn(num_experts, hidden) * 0.2).to(dtype) if bias_mode != "none" else None
+    cotangent = (torch.randn(n_tokens, wire_hidden) * 0.5).to(dtype)
+    if wire_hidden > hidden:
+        cotangent[:, hidden:] = 777.0
+
+    x = x0.clone().requires_grad_(True)
+    sw = sorted_w0.clone().requires_grad_(True)
+    w1 = w1_0.clone().requires_grad_(True)
+    w2 = w2_0.clone().requires_grad_(True)
+    b1 = None if b1_0 is None else b1_0.clone().requires_grad_(bias_mode == "trainable")
+    b2 = None if b2_0 is None else b2_0.clone().requires_grad_(bias_mode == "trainable")
+
+    out = GptOssSonicExpertFFN.apply(
+        x,
+        sw,
+        w1,
+        w2,
+        b1,
+        b2,
+        sorted_tok,
+        sorted_eids,
+        offs,
+        inv_map,
+        counts,
+        hidden,
+        1.702,
+        7.0,
+        dtype,
+        "grouped_mm",
+        None,
+    )
+    out.backward(cotangent)
+
+    # Exact eager reference.
+    rx = x0[:, :hidden].clone().requires_grad_(True)
+    rsw = sorted_w0.clone().requires_grad_(True)
+    rw1 = w1_0.clone().requires_grad_(True)
+    rw2 = w2_0.clone().requires_grad_(True)
+    rb1 = None if b1_0 is None else b1_0.clone().requires_grad_(bias_mode == "trainable")
+    rb2 = None if b2_0 is None else b2_0.clone().requires_grad_(bias_mode == "trainable")
+
+    sorted_x = rx.index_select(0, sorted_tok)
+    ref_gu = torch.empty((n_sorted, 2 * inter), dtype=dtype)
+    start = 0
+    for e, end in enumerate(offs.tolist()):
+        if end > start:
+            ref_gu[start:end] = sorted_x[start:end] @ rw1[e]
+        start = end
+    if rb1 is not None:
+        ref_gu = ref_gu + rb1.index_select(0, sorted_eids)
+    rg, ru = ref_gu.chunk(2, dim=-1)
+    ref_act = _reference_gptoss_glu(rg.float(), ru.float()).to(dtype)
+    ref_down = torch.empty((n_sorted, hidden), dtype=dtype)
+    start = 0
+    for e, end in enumerate(offs.tolist()):
+        if end > start:
+            ref_down[start:end] = ref_act[start:end] @ rw2[e]
+        start = end
+    if rb2 is not None:
+        ref_down = ref_down + rb2.index_select(0, sorted_eids)
+    ref_out = torch.zeros((n_tokens, hidden), dtype=torch.float32)
+    ref_out.index_add_(0, sorted_tok, ref_down.float() * rsw.unsqueeze(-1))
+    ref_out = ref_out.to(dtype)
+    ref_out.backward(cotangent[:, :hidden])
+
+    atol = 1e-4 if dtype is torch.float32 else 3e-2
+    rtol = 1e-4 if dtype is torch.float32 else 3e-2
+    assert out.shape == (n_tokens, wire_hidden)
+    torch.testing.assert_close(out[:, :hidden], ref_out, rtol=rtol, atol=atol)
+    if wire_hidden > hidden:
+        assert torch.count_nonzero(out[:, hidden:]) == 0
+        assert torch.count_nonzero(x.grad[:, hidden:]) == 0
+    torch.testing.assert_close(x.grad[:, :hidden], rx.grad, rtol=rtol, atol=atol)
+    torch.testing.assert_close(sw.grad, rsw.grad, rtol=rtol, atol=atol)
+    torch.testing.assert_close(w1.grad, rw1.grad, rtol=rtol, atol=atol)
+    torch.testing.assert_close(w2.grad, rw2.grad, rtol=rtol, atol=atol)
+    for empty_e in (1, 3):
+        assert torch.count_nonzero(w1.grad[empty_e]) == 0
+        assert torch.count_nonzero(w2.grad[empty_e]) == 0
+    if bias_mode == "trainable":
+        torch.testing.assert_close(b1.grad, rb1.grad, rtol=rtol, atol=atol)
+        torch.testing.assert_close(b2.grad, rb2.grad, rtol=rtol, atol=atol)
+        for empty_e in (1, 3):
+            assert torch.count_nonzero(b1.grad[empty_e]) == 0
+            assert torch.count_nonzero(b2.grad[empty_e]) == 0
+    elif bias_mode == "frozen":
+        assert b1.grad is None and b2.grad is None
+
+    # Empty n_rows == 0 path must return zero weight/bias gradients cleanly.
+    ex = torch.empty((0, wire_hidden), dtype=dtype, requires_grad=True)
+    esw = torch.empty((0,), dtype=torch.float32, requires_grad=True)
+    ew1 = w1_0.clone().requires_grad_(True)
+    ew2 = w2_0.clone().requires_grad_(True)
+    eb1 = None if b1_0 is None else b1_0.clone().requires_grad_(True)
+    eb2 = None if b2_0 is None else b2_0.clone().requires_grad_(True)
+    eout = GptOssSonicExpertFFN.apply(
+        ex,
+        esw,
+        ew1,
+        ew2,
+        eb1,
+        eb2,
+        torch.empty((0,), dtype=torch.long),
+        torch.empty((0,), dtype=torch.long),
+        torch.zeros(num_experts, dtype=torch.int32),
+        torch.empty((0, top_k), dtype=torch.long),
+        (0,) * num_experts,
+        hidden,
+        1.702,
+        7.0,
+        dtype,
+        "grouped_mm",
+        None,
+    )
+    eout.backward(torch.empty_like(eout))
+    assert torch.count_nonzero(ew1.grad) == 0 and torch.count_nonzero(ew2.grad) == 0
+    if eb1 is not None:
+        assert torch.count_nonzero(eb1.grad) == 0 and torch.count_nonzero(eb2.grad) == 0
+
+
+def test_sonic_moe_ep_dispatch_compute_combine_async_deferred_dw_order_and_parity(monkeypatch):
+    torch.manual_seed(127)
+    cfg = _tiny_gptoss_config(num_hidden_layers=1, hidden_size=24, intermediate_size=16, num_local_experts=4)
+    model = GptOssForCausalLM(cfg)
+    orig_mlp = model.model.layers[0].mlp
+    # Construct a local-only EPGptOssMoELayer with grouped_mm layout, then attach a mock ep_size=2 backend.
+    monkeypatch.setattr(ep_cfg_mod, "supports_grouped_mm", lambda: True)
+    ep_cfg = EPConfig(
+        1,
+        stage_world_size=1,
+        nvlink_domain_size=1,
+        experts_fsdp_managed=False,
+        use_grouped_gemm=True,
+    )
+    ep_cfg.finalize_expert_assignment(4)
+    layer = EPGptOssMoELayer(orig_mlp, ep_cfg)
+    ref_layer = copy.deepcopy(layer)
+
+    events: list[str] = []
+
+    class _MockEvent:
+        def current_stream_wait(self, release_handle: bool = False):
+            assert release_handle is True
+            events.append("wait_event")
+
+    class _MockAsyncBackend:
+        wire_hidden = 32
+        needs_wire_pad = True
+
+        def dispatch_forward(self, x, topk_idx, topk_weights, *, keep_wire_width=False):
+            counts = tuple(int((topk_idx == e).sum().item()) for e in range(4))
+            recv_x = pad_last_dim_zero(x, self.wire_hidden) if keep_wire_width else x
+            return recv_x, topk_idx, topk_weights, {"n": x.shape[0]}, counts
+
+        def combine_forward(self, x, topk_weights, handle):
+            return x[:, :24]
+
+        def combine_backward(self, grad_combined_x, handle, *, keep_wire_width=False):
+            return pad_last_dim_zero(grad_combined_x, self.wire_hidden) if keep_wire_width else grad_combined_x
+
+        def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+            events.append("dispatch_backward_async")
+            return grad_recv_x[:, :24], grad_recv_topk_weights, _MockEvent()
+
+    layer.ep_size = 2
+    layer.dispatcher._noop = False
+    layer.dispatcher.backend = _MockAsyncBackend()
+    layer.dispatcher._ensure_buffer = lambda *_a, **_k: None
+
+    orig_vk = gptoss_sonic_moe.sonic_varlen_k_gemm
+
+    def _spy_vk(*args, **kwargs):
+        events.append("dw")
+        return orig_vk(*args, **kwargs)
+
+    monkeypatch.setattr(gptoss_sonic_moe, "sonic_varlen_k_gemm", _spy_vk)
+
+    x0 = torch.randn(2, 6, 24) * 0.4
+    cotangent = torch.randn(2, 6, 24) * 0.5
+
+    x = x0.clone().requires_grad_(True)
+    layer._sonic_norm_step_token = 42
+    layer._sonic_norm_sq_record = None
+    out, logits = layer(x)
+    out.backward(cotangent)
+
+    # Exact deferred-dW async overlap order: dispatch_backward_async -> dW2 -> dW1 -> wait_event!
+    assert events == ["dispatch_backward_async", "dw", "dw", "wait_event"]
+    assert layer._sonic_norm_sq_record is not None
+    rec_token, rec_ids, rec_norm_sq = layer._sonic_norm_sq_record
+    assert rec_token == 42
+
+    # Compare against ep_size=1 reference (uses GptOssSonicExpertFFN with identical weights).
+    rx = x0.clone().requires_grad_(True)
+    ref_out, ref_logits = ref_layer(rx)
+    ref_out.backward(cotangent)
+
+    torch.testing.assert_close(out, ref_out, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(logits, ref_logits, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(x.grad, rx.grad, rtol=1e-5, atol=1e-5)
+    for (name, p), (_, rp) in zip(layer.named_parameters(), ref_layer.named_parameters(), strict=True):
+        torch.testing.assert_close(p.grad, rp.grad, rtol=1e-5, atol=1e-5, msg=name)
+
+    # Verify recorded L2-warm expert norm matches exact sum of expert squared norms.
+    expected_expert_params = [p for _, p in layer.expert_named_params() if p.grad is not None]
+    assert set(rec_ids) == {id(p) for p in expected_expert_params}
+    expected_norm_sq = sum(p.grad.float().pow(2).sum() for p in expected_expert_params)
+    torch.testing.assert_close(rec_norm_sq, expected_norm_sq, rtol=1e-5, atol=1e-6)
+
+
+def test_verify_quack_distinct_buffer_parity_catches_stale_tma_and_empty_expert_leaks():
+    def _healthy_gemm(
+        A, B, *, out, cu_seqlens_m=None, cu_seqlens_k=None, A_idx=None, batch_idx_permute=None, tuned=False
+    ):
+        if cu_seqlens_m is not None:
+            out.copy_(_ref_varlen_m(A, B, cu_seqlens_m[1:], A_idx))
+        else:
+            out.copy_(_ref_varlen_k(A, B, cu_seqlens_k[1:], A_idx, transpose_out=False))
+
+    assert (
+        verify_quack_distinct_buffer_parity(_healthy_gemm, device=torch.device("cpu"), dtype=torch.float32)
+        == "quack_full"
+    )
+
+    def _nmajor_only_gemm(
+        A, B, *, out, cu_seqlens_m=None, cu_seqlens_k=None, A_idx=None, batch_idx_permute=None, tuned=False
+    ):
+        if out.stride(-1) != 1:
+            raise RuntimeError("m-major output unsupported")
+        _healthy_gemm(
+            A,
+            B,
+            out=out,
+            cu_seqlens_m=cu_seqlens_m,
+            cu_seqlens_k=cu_seqlens_k,
+            A_idx=A_idx,
+            batch_idx_permute=batch_idx_permute,
+        )
+
+    assert (
+        verify_quack_distinct_buffer_parity(_nmajor_only_gemm, device=torch.device("cpu"), dtype=torch.float32)
+        == "quack_nmajor_dw2"
+    )
+
+    # Simulate TVM-FFI stale TMA descriptor bug: call 2 with the same shape silently reads call 1's buffer A1!
+    stale_cache: dict[tuple, torch.Tensor] = {}
+
+    def _stale_tma_gemm(
+        A, B, *, out, cu_seqlens_m=None, cu_seqlens_k=None, A_idx=None, batch_idx_permute=None, tuned=False
+    ):
+        key = (tuple(A.shape), tuple(B.shape), cu_seqlens_m is not None, A_idx is not None)
+        cached_a = stale_cache.setdefault(key, A.clone())
+        _healthy_gemm(
+            cached_a,
+            B,
+            out=out,
+            cu_seqlens_m=cu_seqlens_m,
+            cu_seqlens_k=cu_seqlens_k,
+            A_idx=A_idx,
+            batch_idx_permute=batch_idx_permute,
+        )
+
+    assert (
+        verify_quack_distinct_buffer_parity(_stale_tma_gemm, device=torch.device("cpu"), dtype=torch.float32)
+        == "grouped_mm"
+    )
+
+    # Simulate empty-expert leakage in varlen_k (writes non-zero into empty expert 1).
+    def _leaky_empty_gemm(
+        A, B, *, out, cu_seqlens_m=None, cu_seqlens_k=None, A_idx=None, batch_idx_permute=None, tuned=False
+    ):
+        _healthy_gemm(
+            A,
+            B,
+            out=out,
+            cu_seqlens_m=cu_seqlens_m,
+            cu_seqlens_k=cu_seqlens_k,
+            A_idx=A_idx,
+            batch_idx_permute=batch_idx_permute,
+        )
+        if cu_seqlens_k is not None:
+            out[1].fill_(0.5)
+
+    assert (
+        verify_quack_distinct_buffer_parity(_leaky_empty_gemm, device=torch.device("cpu"), dtype=torch.float32)
+        == "grouped_mm"
+    )
+
+    # LPT schedule puts heaviest experts first and detects empty experts accurately.
+    offs = torch.tensor([2, 2, 10, 14], dtype=torch.int32)
+    lpt, has_empty = build_lpt_schedule((2, 0, 8, 4), offs, torch.device("cpu"))
+    assert lpt.tolist() == [2, 3, 0, 1] and has_empty is True
+    lpt2, has_empty2 = build_lpt_schedule((3, 5, 1), torch.tensor([3, 8, 9], dtype=torch.int32), torch.device("cpu"))
+    assert lpt2.tolist() == [1, 0, 2] and has_empty2 is False
+
+
+def test_elastic_backend_dispatch_backward_async_flags_and_env_killswitch(monkeypatch):
+    calls: list[dict] = []
+    fake_evt = object()
+    captured_evt = object()
+
+    class _FakeBuffer:
+        def capture(self):
+            return captured_evt
+
+        def combine(self, x, **kwargs):
+            calls.append(kwargs)
+            return x, kwargs.get("topk_weights"), fake_evt
+
+    backend = _ElasticBackend(SimpleNamespace(hidden_dim=2880))
+    backend._arena = SimpleNamespace(buffer=_FakeBuffer())
+    grad_recv = torch.zeros(4, 3072, dtype=torch.bfloat16)
+    grad_w = torch.zeros(4, 4, dtype=torch.float32)
+
+    monkeypatch.setenv("HALO_EP_ASYNC_BACKWARD", "1")
+    gx, gw, evt = backend.dispatch_backward_async(grad_recv, grad_w, "handle")
+    assert gx.shape == (4, 2880) and gw is grad_w and evt is fake_evt
+    assert calls[-1]["previous_event"] is captured_evt
+    assert calls[-1]["async_with_compute_stream"] is True
+    assert calls[-1]["allocate_on_comm_stream"] is True
+
+    monkeypatch.setenv("HALO_EP_ASYNC_BACKWARD", "0")
+    gx2, gw2, evt2 = backend.dispatch_backward_async(grad_recv, grad_w, "handle")
+    assert gx2.shape == (4, 2880) and evt2 is None and "async_with_compute_stream" not in calls[-1]
+
+
+def test_backward_overlapped_expert_norm_sq_skips_expert_scan_and_enforces_safety_guards(monkeypatch):
+    torch.manual_seed(131)
+    p_exp1 = nn.Parameter(torch.randn(8, 8))
+    p_exp2 = nn.Parameter(torch.randn(8, 4))
+    p_other = nn.Parameter(torch.randn(6, 6))
+    p_exp1.grad = torch.randn_like(p_exp1)
+    p_exp2.grad = torch.randn_like(p_exp2)
+    p_other.grad = torch.randn_like(p_other)
+    params = [p_exp1, p_exp2, p_other]
+
+    layer = SimpleNamespace(
+        _sonic_norm_step_token=99,
+        _sonic_norm_sq_record=(
+            99,
+            (id(p_exp1), id(p_exp2)),
+            p_exp1.grad.float().pow(2).sum() + p_exp2.grad.float().pow(2).sum(),
+        ),
+    )
+
+    class _StubTrainer(GradientClippingMixin):
+        def __init__(self, *, grad_accum=1, callbacks=(), deferred_div=None):
+            self.args = SimpleNamespace(gradient_accumulation_steps=grad_accum)
+            self.state = SimpleNamespace(global_step=3)
+            self._device_mesh = None
+            self._fsdp_wrapped = False
+            self._pp_chain_group = None
+            self._ep_config = SimpleNamespace(
+                sweep_reduces_across_replicas=False,
+                expert_tp_size=1,
+                expert_tp_group=None,
+                dispatch_ep_group=None,
+            )
+            self._deferred_expert_grad_divisor = (self.state, 3, deferred_div) if deferred_div is not None else None
+            self.callback_handler = SimpleNamespace(callbacks=list(callbacks))
+            self._active_sonic_norm_token = 99
+
+        def _ep_layers(self):
+            return [layer]
+
+        def _get_sharded_expert_param_ids(self):
+            return {id(p_exp1), id(p_exp2)}
+
+        def _tp_sharded_plain_param_ids(self):
+            return set()
+
+    scanned_buckets: list[int] = []
+    orig_norm = gc_mod.local_grad_norm_sq
+
+    def _spy_norm(shards, *, device):
+        scanned_buckets.append(len(shards))
+        return orig_norm(shards, device=device)
+
+    monkeypatch.setattr(gc_mod, "local_grad_norm_sq", _spy_norm)
+    monkeypatch.setattr(gc_mod, "current_device", lambda: torch.device("cpu"))
+
+    # Happy path with deferred divisor 2.0: skips expert scan and matches exact global norm.
+    trainer = _StubTrainer(deferred_div=2.0)
+    got_norm = trainer._compute_global_grad_norm(params)
+    expected = (
+        p_other.grad.float().pow(2).sum()
+        + 0.25 * (p_exp1.grad.float().pow(2).sum() + p_exp2.grad.float().pow(2).sum())
+    ).sqrt()
+    torch.testing.assert_close(got_norm, expected, rtol=1e-6, atol=1e-6)
+    # Expert bucket had 2 shards and was NOT passed to local_grad_norm_sq (only "other" had 1 shard).
+    assert 2 not in scanned_buckets
+
+    # Safety guard 1: grad_accum > 1 rejects cache and scans expert bucket.
+    layer._sonic_norm_step_token = 99
+    layer._sonic_norm_sq_record = (99, (id(p_exp1), id(p_exp2)), torch.tensor(99999.0))
+    scanned_buckets.clear()
+    t_ga = _StubTrainer(grad_accum=2)
+    got_ga = t_ga._compute_global_grad_norm(params)
+    assert 2 in scanned_buckets
+    exact_unscaled = (
+        p_other.grad.float().pow(2).sum() + p_exp1.grad.float().pow(2).sum() + p_exp2.grad.float().pow(2).sum()
+    ).sqrt()
+    torch.testing.assert_close(got_ga, exact_unscaled, rtol=1e-6, atol=1e-6)
+
+    # Safety guard 2: external on_pre_optimizer_step callback rejects cache.
+    class _ExternalCb(TrainerCallback):
+        __module__ = "external_user_pkg.hooks"
+
+        def on_pre_optimizer_step(self, args, state, control, **kwargs):
+            pass
+
+    layer._sonic_norm_step_token = 99
+    layer._sonic_norm_sq_record = (99, (id(p_exp1), id(p_exp2)), torch.tensor(99999.0))
+    scanned_buckets.clear()
+    t_ext = _StubTrainer(callbacks=[_ExternalCb()])
+    got_ext = t_ext._compute_global_grad_norm(params)
+    assert 2 in scanned_buckets
+    torch.testing.assert_close(got_ext, exact_unscaled, rtol=1e-6, atol=1e-6)
+
+
+def test_fsdp2_zero2_explicit_forward_prefetch_chain():
+    class _FakeFSDP(nn.Module, FSDPModule):
+        def __new__(cls, *_args, **_kwargs):
+            return nn.Module.__new__(cls)
+
+        def __init__(self, state):
+            super().__init__()
+            self._state = state
+            self.prefetched: list[nn.Module] = []
+
+        def _get_fsdp_state(self):
+            return self._state
+
+        def set_modules_to_forward_prefetch(self, modules):
+            self.prefetched = list(modules)
+
+    def _mk(has_group: bool = True):
+        return _FakeFSDP(SimpleNamespace(_fsdp_param_group=object() if has_group else None))
+
+    root, backbone = _mk(), _mk()
+    u0, r0, u1, u2 = _mk(), _mk(), _mk(), _mk()
+    empty_group = _mk(has_group=False)
+
+    _configure_zero2_forward_prefetch(root, backbone, [[u0, r0, empty_group], [u1], [u2]])
+    assert root.prefetched == [backbone]
+    assert backbone.prefetched == [u0, r0]
+    assert u0.prefetched == [u1]
+    assert u1.prefetched == [u2]
+    assert u2.prefetched == []
+
+
+def test_auto_tapesac_continuous_solver_seq_scaling_moe_only_and_bitwise_grads():
+    # Continuous indices: monotonic sizes 0..24 and evenly spaced.
+    for k in range(25):
+        idx = continuous_checkpoint_indices(24, k)
+        assert len(idx) == k
+        assert idx <= set(range(24))
+    assert continuous_checkpoint_indices(24, 12) == set(range(0, 24, 2))
+
+    # Exact byte match with discrete predict_peak at seq_scale=1.0.
+    step = StepMemory(
+        peak=25_000,
+        head_phase_peak=22_000,
+        backward_peak=24_000,
+        layer_recompute_bytes=500,
+        layer_input_bytes=50,
+        reserved_peak=26_000,
+        non_torch_bytes=1_000,
+    )
+    for k in (CHECKPOINTING_OFF, 8, 4, 3, 2, 1):
+        assert predict_continuous_peak(step, 24, checkpointed_layer_count(24, k)) == predict_peak(step, 24, k)
+
+    # Massive free headroom (16k ep8-cp8 shape): resolves to 0/24 checkpointed layers!
+    budget_plenty = plan_budget_bytes_for_fraction(step, 141_000, AUTO_TAPESAC_EP_BUDGET_FRACTION)
+    assert resolve_continuous_policy(step, 24, budget_plenty, seq_scale=1.0)[:2] == (0, False)
+
+    # Tight budget with allow_moe_only=True selects selective MoE-only checkpointing (0 attention recomputes).
+    tight_budget = 29_000
+    k_moe, is_moe, pred_moe = resolve_continuous_policy(
+        step, 24, tight_budget, seq_scale=1.0, allow_moe_only=True, mlp_recompute_bytes=350
+    )
+    assert is_moe is True and 1 <= k_moe <= 24 and pred_moe <= tight_budget
+
+    # Unpacked seq_scale=4.0 forces conservative increase in checkpointed count (OOM-proof).
+    k_scaled, _, _ = resolve_continuous_policy(step, 24, 38_000, seq_scale=4.0)
+    k_unscaled, _, _ = resolve_continuous_policy(step, 24, 38_000, seq_scale=1.0)
+    assert k_scaled > k_unscaled
+
+    # Bitwise gradient parity of continuous full-layer AND MoE-only checkpointing on GptOssForCausalLM!
+    torch.manual_seed(139)
+    cfg = _tiny_gptoss_config(num_hidden_layers=4, output_router_logits=False, router_aux_loss_coef=0.0)
+    model = GptOssForCausalLM(cfg).train()
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+    model.enable_input_require_grads()
+
+    ref = copy.deepcopy(model)
+    ids = torch.randint(0, cfg.vocab_size, (1, 12), generator=torch.Generator().manual_seed(3))
+
+    def _run_grads(m):
+        m.zero_grad(set_to_none=True)
+        loss = m(input_ids=ids, labels=ids).loss
+        loss.backward()
+        return loss.item(), {n: p.grad.clone() for n, p in m.named_parameters() if p.grad is not None}
+
+    ref_loss, ref_grads = _run_grads(ref)
+    for count, moe_only in ((0, False), (2, False), (2, True), (4, True)):
+        applied = apply_continuous_checkpointing_policy(model, count, moe_only=moe_only)
+        assert applied == count
+        loss, grads = _run_grads(model)
+        assert loss == ref_loss
+        for name, rg in ref_grads.items():
+            assert torch.equal(grads[name], rg), (count, moe_only, name)
+
+    # Full callback lifecycle: step 1 warmup -> step 2 StepMemoryProbe(track_mlp=True) -> step 3 relaxed flags.
+    cur_mem = [10_000]
+    peak_mem = [10_000]
+
+    def _reset():
+        peak_mem[0] = cur_mem[0]
+
+    def _alloc_reader():
+        cur_mem[0] += 100
+        peak_mem[0] = max(peak_mem[0], cur_mem[0])
+        return cur_mem[0]
+
+    reader = MemoryReader(_alloc_reader, lambda: peak_mem[0], lambda: peak_mem[0], _reset, lambda: 0)
+    apply_continuous_checkpointing_policy(model, 4, moe_only=False)
+    cb = AutoTapeSACCallback(
+        num_layers=4,
+        total_device_bytes=10**9,
+        ep_group_size=8,
+        max_micro_tokens=12,
+        allow_moe_only=True,
+        reader=reader,
+    )
+    state = SimpleNamespace(global_step=1)
+    # Step 1: no probe
+    cb.on_step_begin(None, state, None, model=model)
+    cb.on_step_end(None, state, None, model=model)
+    assert cb.resolved_policy is None
+    # Step 2: probe measures recompute + MLP delta and relaxes to 0/4
+    state.global_step = 2
+    cb.on_step_begin(None, state, None, model=model)
+    cb.observe_inputs({"input_ids": ids})
+    _run_grads(model)
+    cb.on_pre_optimizer_step(None, state, None)
+    cb.on_step_end(None, state, None, model=model)
+    assert cb.resolved_policy == (0, False)
+    assert not any(layer.gradient_checkpointing for layer in model.model.layers)
 
 
 if __name__ == "__main__":

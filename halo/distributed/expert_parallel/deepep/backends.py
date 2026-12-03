@@ -258,6 +258,14 @@ class DeepEPBackend(ABC):
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
         """A dispatch's backward, a combine → ``(grad_x, grad_topk_weights)``."""
 
+    def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+        """Launch a dispatch backward asynchronously when supported, returning ``(grad_x, grad_w, event)``.
+
+        Default synchronous fallback returns ``event=None`` so backends without overlap remain compatible.
+        """
+        grad_x, grad_w = self.dispatch_backward(grad_recv_x, grad_recv_topk_weights, handle)
+        return grad_x, grad_w, None
+
     @abstractmethod
     def combine_forward(self, x, topk_weights, handle):
         """Combine → ``combined_x``."""
@@ -401,6 +409,27 @@ class _ElasticBackend(DeepEPBackend):
             self._pad(grad_recv_x), handle=handle, topk_weights=grad_recv_topk_weights, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(grad_x), grad_w
+
+    def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+        """Launch DeepEP V2 ``combine`` on its communication stream so deferred ``dW2``/``dW1`` GEMMs on the
+        compute stream overlap concurrently under ``CUDA_DEVICE_MAX_CONNECTIONS=1``."""
+        if (
+            os.environ.get("HALO_EP_ASYNC_BACKWARD", "1").strip().lower() in ("0", "false", "no", "off")
+            or torch.are_deterministic_algorithms_enabled()
+        ):
+            grad_x, grad_w = self.dispatch_backward(grad_recv_x, grad_recv_topk_weights, handle)
+            return grad_x, grad_w, None
+        prev_evt = self.buffer.capture()
+        grad_x, grad_w, evt = self.buffer.combine(
+            self._pad(grad_recv_x),
+            handle=handle,
+            topk_weights=grad_recv_topk_weights,
+            num_qps=DEEPEP_NUM_QPS,
+            previous_event=prev_evt,
+            async_with_compute_stream=True,
+            allocate_on_comm_stream=True,
+        )
+        return self._slice(grad_x), grad_w, evt
 
     def combine_forward(self, x, topk_weights, handle):
         combined_x, _, _ = self.buffer.combine(

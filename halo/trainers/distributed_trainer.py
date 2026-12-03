@@ -2,11 +2,13 @@
 module."""
 
 import logging
+import os
 from typing import Any, ClassVar, Literal
 
 import torch
 import torch.nn as nn
 
+from halo.callbacks.gradient_checkpointing_plan import maybe_build_auto_tapesac_callback
 from halo.checkpoint.parallel.ep import reject_unmergeable_ep_sharded_save
 from halo.configs.script_arguments import DEFAULT_MAX_CONSECUTIVE_NONFINITE_STEPS
 from halo.distributed.expert_parallel.deepep.backends import free_retired_ep_buffers, free_unclaimed_ep_buffers
@@ -559,7 +561,27 @@ class DistributedTrainerMixin(
         # FSDP2's dynamic subclass is absent from _CAN_RECORD_REGISTRY, so router logits go uncaptured.
         if self._fsdp_wrapped:
             self._register_output_capturing_for_fsdp()
+        self._install_auto_tapesac()
         self._apply_torch_compile()
+
+    def _install_auto_tapesac(self) -> None:
+        """Attach :class:`AutoTapeSACCallback` when an EP/CP CUDA run uses full GC without an explicit plan."""
+        self._auto_tapesac_callback = None
+        if not (hasattr(self, "add_callback") and hasattr(self, "callback_handler")):
+            return
+        model = self._top_level_model()
+        max_row_len = type(self).declared_row_length(self.args, getattr(model, "config", None))
+        cb = maybe_build_auto_tapesac_callback(
+            self.args,
+            model,
+            self.parallelism_config,
+            type(self),
+            existing_callbacks=getattr(self.callback_handler, "callbacks", ()),
+            max_row_length=max_row_len,
+        )
+        if cb is not None:
+            self.add_callback(cb)
+            self._auto_tapesac_callback = cb
 
     def _move_model_to_device(self, model, device):
         verify_no_meta_tensors(model)
@@ -613,6 +635,35 @@ class DistributedTrainerMixin(
                 logs["num_unmasked_output_tokens_seen"] = total_output_tokens
         super().log(logs, start_time)
 
+    def _arm_sonic_expert_norm_capture(self) -> None:
+        """Stamp a per-step token on EP layers so SonicMoE backward records L2-warm expert gradient squared
+        norms concurrently with deferred ``dW`` GEMMs when safe (single-microbatch, single-EP-group, no ETP/TP)."""
+        self._active_sonic_norm_token = None
+        ep_layers = self._ep_layers()
+        if not ep_layers:
+            return
+        ep_cfg = self._ep_config
+        enabled = (
+            os.environ.get("HALO_EXPERT_NORM_OVERLAP", "1").strip().lower() not in ("0", "false", "no", "off")
+            and getattr(self.args, "gradient_accumulation_steps", 1) == 1
+            and ep_cfg is not None
+            and not ep_cfg.sweep_reduces_across_replicas
+            and ep_cfg.expert_tp_size == 1
+            and not ep_cfg.experts_fsdp_managed
+            and not self.parallelism_config.is_tp_mode
+        )
+        if not enabled:
+            for layer in ep_layers:
+                layer._sonic_norm_step_token = None
+                layer._sonic_norm_sq_record = None
+            return
+        token = getattr(self, "_sonic_norm_token_seq", 0) + 1
+        self._sonic_norm_token_seq = token
+        self._active_sonic_norm_token = token
+        for layer in ep_layers:
+            layer._sonic_norm_step_token = token
+            layer._sonic_norm_sq_record = None
+
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
         step's last backward is done, which frees the DeepEP buffers its grows retired."""
@@ -624,8 +675,11 @@ class DistributedTrainerMixin(
             free_retired_ep_buffers()
             return loss
         self._warn_once_on_thin_memory_margin()
+        if (tapesac := getattr(self, "_auto_tapesac_callback", None)) is not None:
+            tapesac.observe_inputs(inputs)
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
+        self._arm_sonic_expert_norm_capture()
         try:
             loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:

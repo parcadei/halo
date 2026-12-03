@@ -16,8 +16,16 @@ from halo.kernels.gptoss_moe_fused import (
     GptOssWeightedUnpermuteBias,
     warm_gptoss_moe_kernels,
 )
+from halo.kernels.gptoss_sonic_moe import (
+    EPGptOssSonicDispatchComputeCombine,
+    GptOssSonicExpertFFN,
+    resolve_quack_mode,
+    sonic_moe_enabled,
+    warm_gptoss_sonic_kernels,
+)
 from halo.kernels.moe_permute import MoEExpertBiasGather
 from halo.kernels.moe_route_sort import sort_routing_by_expert
+from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.expert_layout import split_interleaved_gate_up
 from halo.models.moe.family_specs import GPT_OSS
@@ -187,6 +195,57 @@ class EPGptOssMoELayer(EPMoELayerBase):
     def _deinterleaved_gate_up_attrs(self) -> tuple[str, str]:
         return ("gate_proj_gmm", "up_proj_gmm") if hasattr(self, "gate_proj_gmm") else ("gate_proj", "up_proj")
 
+    def _use_sonic_moe(self) -> bool:
+        """True when this layer can execute the exact-adjoint SonicMoE / QuACK path (packed bf16/fp16/fp32
+        grouped experts without expert-TP, expert-LoRA, or lowp fake/native quant)."""
+        return (
+            sonic_moe_enabled()
+            and self._use_grouped_mm
+            and hasattr(self, "gate_up_proj_gmm")
+            and self.expert_tp_size == 1
+            and self._lowp is None
+            and not self._expert_lora_attrs
+            and fused_glu_enabled()
+        )
+
+    def _resolve_quack_mode(self, device: torch.device, dtype: torch.dtype) -> str:
+        return resolve_quack_mode(device, dtype)
+
+    def _dispatch_compute_combine(
+        self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
+    ) -> torch.Tensor:
+        """Fuse DeepEP dispatch -> SonicMoE exact-adjoint experts -> combine into one autograd node outside
+        gradient-checkpoint recompute scopes so backward overlaps async ``dispatch_backward`` with deferred
+        ``dW2``/``dW1`` GEMMs. Inside GC scopes or at ``ep_size == 1``, fall back to the base dispatcher while
+        still using :class:`GptOssSonicExpertFFN` inside :meth:`_compute_experts_grouped`."""
+        if (
+            not self._use_sonic_moe()
+            or self.ep_size <= 1
+            or active_recompute_scope() is not None
+            or (self.training and in_backward_pass())
+        ):
+            return super()._dispatch_compute_combine(flat, experts, weights, input_dtype)
+
+        self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
+        self._record_expert_load(experts)
+        if self._capture_routing:
+            self._captured_routing_chunks.append(experts.detach().to(torch.int16))
+
+        flat = self._rank_uniform_dispatch_input(flat, weights)
+        quack_mode = self._resolve_quack_mode(flat.device, input_dtype)
+        return EPGptOssSonicDispatchComputeCombine.apply(
+            flat,
+            experts,
+            weights,
+            self.gate_up_proj_gmm,
+            self.down_proj,
+            getattr(self, "gate_up_proj_gmm_bias", None),
+            getattr(self, "down_proj_bias", None),
+            self,
+            input_dtype,
+            quack_mode,
+        )
+
     def _warm_expert_kernels(self, device: torch.device, dtype: torch.dtype, hidden: int, top_k: int) -> None:
         already_warmed = self._expert_kernels_warmed
         super()._warm_expert_kernels(device, dtype, hidden, top_k)
@@ -224,6 +283,22 @@ class EPGptOssMoELayer(EPMoELayerBase):
                 dtype=dtype,
                 bias_dtype=bias_dtype,
             )
+            if self._use_sonic_moe():
+                warm_gptoss_sonic_kernels(
+                    _WARMUP_TOKENS,
+                    self.experts_per_rank,
+                    hidden,
+                    wire_hidden,
+                    self._expert_intermediate_width(),
+                    top_k,
+                    has_gate_up_bias=bias_param is not None,
+                    has_down_bias=down_bias is not None,
+                    alpha=self._gptoss_alpha,
+                    limit=self._gptoss_limit,
+                    device=device,
+                    dtype=dtype,
+                    bias_dtype=bias_dtype,
+                )
 
     def _compute_experts_grouped(
         self,
@@ -234,12 +309,33 @@ class EPGptOssMoELayer(EPMoELayerBase):
         *,
         recv_counts: tuple[int, ...] | None,
     ) -> torch.Tensor:
-        """Sort (reading wire-padded tokens in place) -> 2-GEMM bias-fused FFN -> bias-fused weighted unpermute
-        writing zero-tail wire-padded output directly."""
+        """Sort (reading wire-padded tokens in place) -> exact-adjoint SonicMoE FFN (or fallback 2-GEMM
+        bias-fused FFN) writing zero-tail wire-padded output directly."""
         counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
         sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
             experts, weights, self.experts_per_rank, counts
         )
+        if self._use_sonic_moe():
+            quack_mode = self._resolve_quack_mode(tokens.device, output_dtype)
+            return GptOssSonicExpertFFN.apply(
+                tokens,
+                sorted_weights,
+                self.gate_up_proj_gmm,
+                self.down_proj,
+                getattr(self, "gate_up_proj_gmm_bias", None),
+                getattr(self, "down_proj_bias", None),
+                sorted_token_idx,
+                sorted_expert_ids,
+                offs,
+                inv_map,
+                counts,
+                self.hidden_dim,
+                self._gptoss_alpha,
+                self._gptoss_limit,
+                output_dtype,
+                quack_mode,
+                self,
+            )
         wire_hidden = tokens.shape[-1]
         sorted_tokens = GptOssGatherPermute.apply(tokens, sorted_token_idx, inv_map, self.hidden_dim)
 

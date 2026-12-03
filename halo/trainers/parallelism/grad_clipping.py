@@ -10,6 +10,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
+from transformers import TrainerCallback
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
@@ -160,13 +161,73 @@ class GradientClippingMixin:
         stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if p.grad is not None}
         return optimizer if clipped == stepped else None
 
+    def _try_cached_expert_norm_sq(
+        self, params: list[nn.Parameter], expert_ids: set[int], device: torch.device
+    ) -> torch.Tensor | None:
+        """Return the L2-warm expert squared norm accumulated during SonicMoE backward when every active expert
+        parameter gradient is accounted for exactly once without intervening mutation, else ``None``."""
+        token = getattr(self, "_active_sonic_norm_token", None)
+        if token is None:
+            return None
+        self._active_sonic_norm_token = None
+        ep_layers = self._ep_layers() if hasattr(self, "_ep_layers") else []
+        try:
+            args = getattr(self, "args", None)
+            if args is not None and getattr(args, "gradient_accumulation_steps", 1) != 1:
+                return None
+            ep_cfg = self._ep_config
+            if ep_cfg is None or ep_cfg.sweep_reduces_across_replicas or ep_cfg.expert_tp_size > 1:
+                return None
+            handler = getattr(self, "callback_handler", None)
+            if handler is not None:
+                for cb in getattr(handler, "callbacks", ()):
+                    cls = type(cb)
+                    if (
+                        cls.on_pre_optimizer_step is not TrainerCallback.on_pre_optimizer_step
+                        and not cls.__module__.startswith("halo.")
+                    ):
+                        return None
+            if not ep_layers:
+                return None
+            expected_ids = {id(p) for p in params if id(p) in expert_ids and p.grad is not None}
+            if not expected_ids:
+                return None
+            seen_ids: set[int] = set()
+            layer_norms: list[torch.Tensor] = []
+            for layer in ep_layers:
+                rec = getattr(layer, "_sonic_norm_sq_record", None)
+                if rec is None:
+                    return None
+                rec_token, param_ids, norm_sq = rec
+                if rec_token != token or norm_sq.device != device:
+                    return None
+                for pid in param_ids:
+                    if pid in seen_ids:
+                        return None
+                    seen_ids.add(pid)
+                layer_norms.append(norm_sq)
+            if seen_ids != expected_ids:
+                return None
+            return torch.stack(layer_norms).sum()
+        finally:
+            for layer in ep_layers:
+                layer._sonic_norm_step_token = None
+                layer._sonic_norm_sq_record = None
+
     def _compute_global_grad_norm(self, params: list[nn.Parameter]) -> torch.Tensor:
         """COLLECTIVE. Each bucket reduces over the group that tiles its shards once. Every reduce is gated on config,
         never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages."""
         device = current_device()
+        expert_ids = self._get_sharded_expert_param_ids()
+        cached_expert_norm_sq = self._try_cached_expert_norm_sq(params, expert_ids, device)
+        buckets = self._bucket_grad_shards(params)
         norm_sq = {
-            name: local_grad_norm_sq(shards, device=device)
-            for name, shards in self._bucket_grad_shards(params).items()
+            name: (
+                cached_expert_norm_sq
+                if (name == "expert" and cached_expert_norm_sq is not None)
+                else local_grad_norm_sq(shards, device=device)
+            )
+            for name, shards in buckets.items()
         }
         total_norm_sq = norm_sq["other"]
         if self._device_mesh is not None:
@@ -176,7 +237,6 @@ class GradientClippingMixin:
         elif self._fsdp_wrapped:
             # Off the first non-expert DTensor *parameter*, which exists in identical order on every rank
             # (unlike the first non-None grad); without one, the stage group, never a cross-stage reduce.
-            expert_ids = self._get_sharded_expert_param_ids()
             sharded = next(
                 (
                     p

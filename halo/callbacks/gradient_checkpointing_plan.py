@@ -21,21 +21,27 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.hardware import detect_gpu_model
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
+    AUTO_TAPESAC_DENSE_BUDGET_FRACTION,
+    AUTO_TAPESAC_EP_BUDGET_FRACTION,
     PLAN_OFF_REMEDY,
     RUN_PLAN_VERSION,
     GradientCheckpointingPlan,
     PlanContext,
     StepMemory,
     apply_checkpointing_policy,
+    apply_continuous_checkpointing_policy,
     candidate_policies,
     fingerprint_mismatches,
     plan_budget_bytes,
+    plan_budget_bytes_for_fraction,
     plan_layers,
     recompute_floor_index,
     reject_unplannable_run,
+    resolve_continuous_policy,
     resolve_policy,
 )
 from halo.models.introspection.loops import is_looped
+from halo.models.introspection.modality import config_declares_multimodality
 from halo.runtime.consensus import (
     DeferredRankFailure,
     barrier_on_exit,
@@ -89,19 +95,44 @@ class StepMemoryProbe:
     transformers checkpoints a layer's ``forward``, inside its module hooks, so only the checkpointed function runs again
     in the recompute. Early stop is off for the step, so a non-reentrant recompute runs to its layer's end."""
 
-    def __init__(self, model, reader: MemoryReader):
+    def __init__(self, model, reader: MemoryReader, *, track_mlp: bool = False):
         self._reader = reader
         self._head_phase_peak = 0
         self._backward_peak: int | None = None
         self._recompute: list[int] = []
+        self._mlp_recompute: list[int] = []
+        self._mlp_start_stack: list[int] = []
+        self._mlp_hook_handles = []
         self._layer_input = 0
         self._in_backward_recompute = False
-        self._checkpoint_funcs = {layer: layer._gradient_checkpointing_func for layer in plan_layers(model)}
+        layers = plan_layers(model)
+        self._checkpoint_funcs = {layer: layer._gradient_checkpointing_func for layer in layers}
         for layer, checkpoint in self._checkpoint_funcs.items():
             layer._gradient_checkpointing_func = self._measuring(checkpoint)
+        if track_mlp:
+            for layer in layers:
+                mlp = getattr(layer, "mlp", None)
+                if mlp is not None:
+                    self._mlp_hook_handles.append(mlp.register_forward_pre_hook(self._mlp_pre_hook))
+                    self._mlp_hook_handles.append(mlp.register_forward_hook(self._mlp_post_hook))
         self._early_stop = torch.utils.checkpoint.set_checkpoint_early_stop(False)
         self._early_stop.__enter__()
         reader.reset_peak()
+
+    @property
+    def mlp_recompute_bytes(self) -> int:
+        return max(self._mlp_recompute, default=0)
+
+    def _mlp_pre_hook(self, _module, _args) -> None:
+        if in_backward_pass():
+            self._mlp_start_stack.append(self._reader.allocated())
+
+    def _mlp_post_hook(self, _module, _args, _output) -> None:
+        if in_backward_pass() and self._mlp_start_stack:
+            start = self._mlp_start_stack.pop()
+            delta = self._reader.allocated() - start
+            if delta > 0:
+                self._mlp_recompute.append(delta)
 
     def mark_backward_end(self) -> None:
         """Take the peak of the step's forwards and backwards, before the optimizer step allocates its own."""
@@ -112,6 +143,9 @@ class StepMemoryProbe:
         checkpointed)."""
         for layer, checkpoint in self._checkpoint_funcs.items():
             layer._gradient_checkpointing_func = checkpoint
+        for handle in self._mlp_hook_handles:
+            handle.remove()
+        self._mlp_hook_handles.clear()
         self._early_stop.__exit__(None, None, None)
         if not self._recompute:
             return None
@@ -385,3 +419,161 @@ def build_gradient_checkpointing_plan_callback(
     )
     floor_index = restore_recompute_floor(training_config.output_dir, fingerprint, context.num_layers)
     return GradientCheckpointingPlanCallback(context, total_device_bytes=total_device_bytes, floor_index=floor_index)
+
+
+class AutoTapeSACCallback(TrainerCallback):
+    """Automatic memory-budgeted continuous activation checkpointing (``0 .. L`` layers, plus MoE-only selective
+    checkpointing under Ulysses CP) for EP/CP runs with ``gradient_checkpointing=True`` and no explicit plan.
+
+    Measures steady-state step :data:`MEASURE_STEP`, scales per-layer activation cost by ``max_tokens / step2_tokens``
+    for OOM safety on variable-length batches, agrees a world-uniform policy under the 72% EP budget ceiling, and
+    applies it from step 3 onward.
+    """
+
+    def __init__(
+        self,
+        *,
+        num_layers: int,
+        total_device_bytes: int,
+        ep_group_size: int,
+        max_micro_tokens: int | None,
+        allow_moe_only: bool,
+        reader: MemoryReader = CUDA_MEMORY,
+    ):
+        self.num_layers = num_layers
+        self.total_device_bytes = total_device_bytes
+        self.ep_group_size = ep_group_size
+        self.max_micro_tokens = max_micro_tokens
+        self.allow_moe_only = allow_moe_only
+        self.reader = reader
+        self.resolved_policy: tuple[int, bool] | None = None
+        self._steps_begun = 0
+        self._probe: StepMemoryProbe | None = None
+        self._measured_micro_tokens = 0
+        self._done = False
+
+    def observe_inputs(self, inputs: dict | None) -> None:
+        if self._probe is None or not isinstance(inputs, dict):
+            return
+        ids = inputs.get("input_ids")
+        if isinstance(ids, torch.Tensor):
+            self._measured_micro_tokens = max(self._measured_micro_tokens, int(ids.numel()))
+            return
+        embeds = inputs.get("inputs_embeds")
+        if isinstance(embeds, torch.Tensor) and embeds.ndim >= 2:
+            self._measured_micro_tokens = max(self._measured_micro_tokens, int(embeds.shape[0] * embeds.shape[1]))
+
+    def on_step_begin(self, args, state, control, model=None, **kwargs):
+        if self._done:
+            return
+        self._steps_begun += 1
+        if self._steps_begun == MEASURE_STEP and model is not None:
+            self._measured_micro_tokens = 0
+            self._probe = StepMemoryProbe(model, self.reader, track_mlp=self.allow_moe_only)
+
+    def on_pre_optimizer_step(self, args, state, control, **kwargs):
+        if self._probe is not None:
+            self._probe.mark_backward_end()
+
+    def on_step_end(self, args, state, control, model=None, **kwargs):
+        if self._probe is None:
+            return
+        probe, self._probe = self._probe, None
+        reading = probe.close()
+        mlp_bytes = probe.mlp_recompute_bytes
+        self._done = True
+
+        # Every rank must have measured recomputation; if GC was disabled externally, keep current flags intact.
+        if rank_min([1 if reading is not None else 0])[0] == 0:
+            return
+        world = step_memory_across_ranks(reading)
+        world_mlp = rank_max([mlp_bytes])[0] if self.allow_moe_only else 0
+        world_min_tokens = rank_min([self._measured_micro_tokens])[0]
+        if self.max_micro_tokens is not None and self.max_micro_tokens > 0 and world_min_tokens > 0:
+            seq_scale = max(1.0, self.max_micro_tokens / world_min_tokens)
+        else:
+            seq_scale = 1.0
+
+        fraction = AUTO_TAPESAC_EP_BUDGET_FRACTION if self.ep_group_size > 1 else AUTO_TAPESAC_DENSE_BUDGET_FRACTION
+        budget = plan_budget_bytes_for_fraction(world, self.total_device_bytes, fraction)
+        checkpointed, moe_only, predicted = resolve_continuous_policy(
+            world,
+            self.num_layers,
+            budget,
+            seq_scale=seq_scale,
+            allow_moe_only=self.allow_moe_only,
+            mlp_recompute_bytes=world_mlp,
+        )
+        reject_divergent_settings(
+            {"checkpointed": checkpointed, "moe_only": moe_only},
+            "The automatic continuous checkpointing policy",
+            "Set HALO_ADAPTIVE_GC=0 to keep static full gradient checkpointing.",
+        )
+        self.resolved_policy = (checkpointed, moe_only)
+        apply_continuous_checkpointing_policy(model, checkpointed, moe_only=moe_only)
+        if is_global_main_process():
+            gib = 2**30
+            mode_label = "moe-only" if moe_only else "full-layer"
+            logger.info(
+                f"Auto-TapeSAC at step {state.global_step}: checkpointing {checkpointed}/{self.num_layers} layers "
+                f"({mode_label}, seq_scale={seq_scale:.2f}x), predicted peak {predicted / gib:.2f} GiB vs "
+                f"{budget / gib:.2f} GiB budget ({fraction:.0%} ceiling; measured full-GC peak "
+                f"{world.peak / gib:.2f} GiB, layer {world.layer_recompute_bytes / gib:.3f} GiB)."
+            )
+
+
+def maybe_build_auto_tapesac_callback(
+    training_config,
+    model,
+    parallelism_config: ParallelismConfig,
+    trainer_cls: type,
+    *,
+    existing_callbacks: list | tuple = (),
+    max_row_length: int | None = None,
+) -> AutoTapeSACCallback | None:
+    """COLLECTIVE when eligible. Build :class:`AutoTapeSACCallback` on CUDA EP/CP runs with
+    ``gradient_checkpointing=True`` and no explicit plan or ``every_n_layers`` override."""
+    if os.environ.get("HALO_ADAPTIVE_GC", "1").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    if not torch.cuda.is_available():
+        return None
+    if training_config is None or not bool(getattr(training_config, "gradient_checkpointing", False)):
+        return None
+    if any(isinstance(cb, (GradientCheckpointingPlanCallback, AutoTapeSACCallback)) for cb in existing_callbacks):
+        return None
+    gc_kwargs = getattr(training_config, "gradient_checkpointing_kwargs", None) or {}
+    if "every_n_layers" in gc_kwargs or bool(gc_kwargs.get("offload", False)):
+        return None
+    if not (parallelism_config.has_ep_group or parallelism_config.is_cp_mode):
+        return None
+    if (
+        parallelism_config.pp_size > 1
+        or bool(getattr(training_config, "torch_compile", False))
+        or bool(getattr(training_config, "auto_find_batch_size", False))
+        or getattr(trainer_cls, "SYNCS_TO_EXTERNAL_GENERATOR", False)
+    ):
+        return None
+    model_config = getattr(model, "config", None)
+    if model_config is None or is_looped(model_config) or config_declares_multimodality(model_config):
+        return None
+    layers = plan_layers(model)
+    if not layers:
+        return None
+    total_device_bytes = rank_min([torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory])[0]
+    batch_size = int(getattr(training_config, "per_device_train_batch_size", 1) or 1)
+    max_micro_tokens = max_row_length * batch_size if max_row_length is not None and max_row_length > 0 else None
+    output_router_logits = bool(getattr(model_config, "output_router_logits", False))
+    allow_moe_only = (
+        parallelism_config.is_cp_mode
+        and parallelism_config.has_ep_group
+        and not parallelism_config.fsdp_reshard_after_forward
+        and not output_router_logits
+        and all(getattr(layer, "mlp", None) is not None for layer in layers)
+    )
+    return AutoTapeSACCallback(
+        num_layers=len(layers),
+        total_device_bytes=total_device_bytes,
+        ep_group_size=parallelism_config.ep_group_size,
+        max_micro_tokens=max_micro_tokens,
+        allow_moe_only=allow_moe_only,
+    )

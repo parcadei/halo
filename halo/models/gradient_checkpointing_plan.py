@@ -3,6 +3,8 @@ step. Policies replay the same forward, so losses and gradients match full check
 
 from __future__ import annotations
 
+import functools
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -18,6 +20,10 @@ CHECKPOINTING_OFF = 0
 # step, so an EP group plans with more headroom than its measured step showed.
 DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.75
+# Conservative ceiling for automatic continuous TapeSAC relaxation on EP/CP runs (leaves 28% headroom for
+# routing skew, sequence-length peaks, and allocator fragmentation).
+AUTO_TAPESAC_EP_BUDGET_FRACTION = 0.72
+AUTO_TAPESAC_DENSE_BUDGET_FRACTION = 0.80
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
 )
@@ -207,3 +213,144 @@ def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> i
     for index, layer in enumerate(layers):
         layer.gradient_checkpointing = every_n_layers != CHECKPOINTING_OFF and index % every_n_layers == 0
     return sum(layer.gradient_checkpointing for layer in layers)
+
+
+def plan_budget_bytes_for_fraction(step: StepMemory, total_device_bytes: int, fraction: float) -> int:
+    """Device budget for an explicit ``fraction``, net of non-torch memory and scaled by observed fragmentation."""
+    device_share = max(0, int(total_device_bytes * fraction) - step.non_torch_bytes)
+    return device_share * step.peak // max(step.reserved_peak, step.peak, 1)
+
+
+def continuous_checkpoint_indices(num_layers: int, checkpointed_count: int) -> set[int]:
+    """Return ``checkpointed_count`` evenly spaced layer indices in ``0 .. num_layers - 1``."""
+    if checkpointed_count <= 0 or num_layers <= 0:
+        return set()
+    if checkpointed_count >= num_layers:
+        return set(range(num_layers))
+    return {(i * num_layers) // checkpointed_count for i in range(checkpointed_count)}
+
+
+def predict_continuous_peak(
+    step: StepMemory,
+    num_layers: int,
+    checkpointed_count: int,
+    *,
+    seq_scale: float = 1.0,
+    moe_only: bool = False,
+    mlp_recompute_bytes: int = 0,
+) -> int:
+    """Predict peak allocated bytes for checkpointing ``checkpointed_count`` out of ``num_layers`` layers,
+    optionally scaling activations by ``seq_scale = max(1, max_tokens / measured_tokens)`` and supporting
+    selective MoE-only checkpointing (keeping attention uncheckpointed under Ulysses CP)."""
+    scale = max(1.0, float(seq_scale))
+    scaled_recompute = int(math.ceil(step.layer_recompute_bytes * scale))
+    worst_step_growth = max(0, scaled_recompute - step.layer_recompute_bytes)
+    uncheckpointed = max(0, num_layers - checkpointed_count)
+    if moe_only and mlp_recompute_bytes > step.layer_input_bytes:
+        scaled_mlp = int(math.ceil(mlp_recompute_bytes * scale))
+        scaled_attn = max(0, scaled_recompute - scaled_mlp)
+        extra = uncheckpointed * max(0, scaled_recompute - step.layer_input_bytes) + checkpointed_count * scaled_attn
+        head_phase = step.head_phase_peak + worst_step_growth + extra
+        backward = step.backward_peak + worst_step_growth + extra
+        return max(head_phase, backward, step.peak)
+    extra = uncheckpointed * max(0, scaled_recompute - step.layer_input_bytes)
+    head_phase = step.head_phase_peak + worst_step_growth + extra
+    backward = step.backward_peak + worst_step_growth + extra - (scaled_recompute if checkpointed_count == 0 else 0)
+    return max(head_phase, backward, step.peak)
+
+
+def resolve_continuous_policy(
+    step: StepMemory,
+    num_layers: int,
+    budget_bytes: int,
+    *,
+    seq_scale: float = 1.0,
+    allow_moe_only: bool = False,
+    mlp_recompute_bytes: int = 0,
+) -> tuple[int, bool, int]:
+    """Pick the minimum-recompute continuous policy ``(checkpointed_count, moe_only, predicted_peak)`` fitting
+    ``budget_bytes``. Tries zero checkpointing first, then selective MoE-only checkpointing (preserving Ulysses
+    attention without redundant all-to-all recomputes) when ``allow_moe_only`` has a valid MLP reading, and finally
+    continuous full-layer checkpointing ``1 .. num_layers``."""
+    zero_peak = predict_continuous_peak(step, num_layers, 0, seq_scale=seq_scale)
+    if zero_peak <= budget_bytes:
+        return 0, False, zero_peak
+    if allow_moe_only and mlp_recompute_bytes > step.layer_input_bytes:
+        for count in range(1, num_layers + 1):
+            pred = predict_continuous_peak(
+                step,
+                num_layers,
+                count,
+                seq_scale=seq_scale,
+                moe_only=True,
+                mlp_recompute_bytes=mlp_recompute_bytes,
+            )
+            if pred <= budget_bytes:
+                return count, True, pred
+    for count in range(1, num_layers + 1):
+        pred = predict_continuous_peak(step, num_layers, count, seq_scale=seq_scale)
+        if pred <= budget_bytes or count == num_layers:
+            return count, False, pred
+    return num_layers, False, predict_continuous_peak(step, num_layers, num_layers, seq_scale=seq_scale)
+
+
+def _restore_selective_mlp_checkpoint(layer: GradientCheckpointingLayer) -> None:
+    mlp = getattr(layer, "mlp", None)
+    if mlp is not None and hasattr(mlp, "_auto_tapesac_orig_forward"):
+        mlp.forward = mlp._auto_tapesac_orig_forward
+        delattr(mlp, "_auto_tapesac_orig_forward")
+
+
+def _install_selective_mlp_checkpoint(layer: GradientCheckpointingLayer) -> bool:
+    mlp = getattr(layer, "mlp", None)
+    ckpt_fn = getattr(layer, "_gradient_checkpointing_func", None)
+    if mlp is None or ckpt_fn is None:
+        return False
+    orig_forward = mlp.forward
+
+    @functools.wraps(orig_forward)
+    def _checkpointed_mlp_forward(*args, **kwargs):
+        if mlp.training and torch.is_grad_enabled():
+            fn = layer._gradient_checkpointing_func
+            if (
+                args
+                and isinstance(args[0], torch.Tensor)
+                and not args[0].requires_grad
+                and any(p.requires_grad for p in mlp.parameters())
+            ):
+                args = (args[0].detach().requires_grad_(), *args[1:])
+            return fn(orig_forward, *args, **kwargs)
+        return orig_forward(*args, **kwargs)
+
+    mlp._auto_tapesac_orig_forward = orig_forward
+    mlp.forward = _checkpointed_mlp_forward
+    return True
+
+
+def apply_continuous_checkpointing_policy(
+    model: torch.nn.Module, checkpointed_count: int, *, moe_only: bool = False
+) -> int:
+    """Apply a continuous ``0 .. L`` checkpointing policy (full-layer or MoE-only) while keeping each layer's
+    installed scoped checkpoint function intact. Returns the count of checkpointed layers/MLPs."""
+    layers = plan_layers(model)
+    if not layers:
+        raise RuntimeError(
+            f"{type(model).__name__} has no text decoder GradientCheckpointingLayer to set a policy on."
+        )
+    indices = continuous_checkpoint_indices(len(layers), checkpointed_count)
+    for layer in layers:
+        _restore_selective_mlp_checkpoint(layer)
+    if not moe_only:
+        for index, layer in enumerate(layers):
+            layer.gradient_checkpointing = index in indices
+        return sum(layer.gradient_checkpointing for layer in layers)
+    applied = 0
+    for index, layer in enumerate(layers):
+        if index in indices and _install_selective_mlp_checkpoint(layer):
+            layer.gradient_checkpointing = False
+            applied += 1
+        else:
+            layer.gradient_checkpointing = index in indices
+            if layer.gradient_checkpointing:
+                applied += 1
+    return applied

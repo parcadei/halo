@@ -238,10 +238,13 @@ class GradientSyncMixin:
                 self._deferred_expert_grad_divisor = (self.state, self.state.global_step, float(expert_divisor))
                 return
             self._deferred_expert_grad_divisor = None
+            # Expert grads are mutated in place below, invalidating any pre-sweep L2-warm norm cache.
+            self._active_sonic_norm_token = None
             for param in present:
                 param.grad.div_(expert_divisor)
             return
 
+        self._active_sonic_norm_token = None
         if replica_group is not None:
             expert_grads = [p.grad for p in agree_grad_presence(expert_params, replica_group)]
             reduce_grads_bucketed(

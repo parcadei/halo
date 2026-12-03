@@ -3,6 +3,7 @@ multi-layer unit's hooks and :func:`complete_fsdp2_post_backward` drive FSDP2 in
 
 import functools
 import logging
+import os
 from collections.abc import Sequence
 
 import torch
@@ -405,20 +406,26 @@ def apply_fsdp2_per_layer(
             [layer_calls.get(id(layer), 1) for layer in trunk],
             **unit_kwargs,
         )
+        num_trunk_units = len(units)
         if head is not None:
             units.append([len(trunk)])
-        for unit in units:
+        trunk_prefetch_targets: list[list[nn.Module]] = []
+        for unit_idx, unit in enumerate(units):
             unit_layers = [layers[index] for index in unit]
+            unit_splits: list[nn.Module] = []
             for index in unit:
                 split_off += [type(module).__name__ for module in splits[index]]
                 for module in splits[index]:
                     _shard(module, reserved=root_reserved)
+                    unit_splits.append(module)
             _shard(*unit_layers, reserved=root_reserved)
             if len(unit_layers) > 1:
                 _install_unit_hooks(unit_layers)
             for index in unit:
                 if splits[index]:
                     _unshard_with_layer(layers[index], splits[index])
+            if unit_idx < num_trunk_units:
+                trunk_prefetch_targets.append([unit_layers[0], *unit_splits])
             sharded += 1 + sum(len(splits[index]) for index in unit)
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
@@ -427,16 +434,57 @@ def apply_fsdp2_per_layer(
                 f"    - {len(split_off)} submodule(s) sharded as their own group for a uniform trainable "
                 f"dtype per group: {sorted(set(split_off))}"
             )
+    else:
+        trunk_prefetch_targets = []
 
     # With no reachable layer list the root is sharded anyway, or nothing would sync its gradients.
     if model is not embed_backbone or layers is None:
         _shard(model, reserved=IdentityParamSet())
         sharded += 1
 
+    # Under ZeRO-2 (reshard_after_forward=False), every unit stays unsharded through the step anyway, so chaining
+    # explicit forward prefetch along model -> embed_backbone -> unit_0 -> ... -> unit_{U-1} overlaps every AllGather
+    # behind the previous module's forward compute at zero extra peak memory.
+    if (
+        not reshard_after_forward
+        and trunk_prefetch_targets
+        and os.environ.get("HALO_FSDP2_FORWARD_PREFETCH", "1").strip().lower() not in ("0", "false", "no", "off")
+    ):
+        _configure_zero2_forward_prefetch(model, embed_backbone, trunk_prefetch_targets)
+
     if config_declares_multimodality(getattr(model, "config", None)):
         for module in {embed_backbone, model}:
             _agree_grad_presence_before_reducing(module)
     return sharded
+
+
+def _configure_zero2_forward_prefetch(
+    model: nn.Module, embed_backbone: nn.Module, trunk_prefetch_targets: list[list[nn.Module]]
+) -> None:
+    """Wire explicit forward AllGather prefetch across ZeRO-2 shard groups in forward execution order."""
+
+    def _set_prefetch(src: nn.Module, targets: list[nn.Module]) -> None:
+        if not isinstance(src, FSDPModule) or not hasattr(src, "set_modules_to_forward_prefetch"):
+            return
+        src_state = src._get_fsdp_state()
+        valid: list[FSDPModule] = []
+        seen_states = {id(src_state)}
+        for tgt in targets:
+            if not isinstance(tgt, FSDPModule):
+                continue
+            tgt_state = tgt._get_fsdp_state()
+            if id(tgt_state) in seen_states or tgt_state._fsdp_param_group is None:
+                continue
+            seen_states.add(id(tgt_state))
+            valid.append(tgt)
+        if valid:
+            src.set_modules_to_forward_prefetch(valid)
+
+    if model is not embed_backbone:
+        _set_prefetch(model, [embed_backbone])
+    _set_prefetch(embed_backbone, trunk_prefetch_targets[0])
+    for idx in range(len(trunk_prefetch_targets) - 1):
+        _set_prefetch(trunk_prefetch_targets[idx][0], trunk_prefetch_targets[idx + 1])
 
 
 def _apply_fsdp2(
