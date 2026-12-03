@@ -118,6 +118,18 @@ def pipelined_expert_adamw_enabled() -> bool:
     return os.environ.get("HALO_PIPELINED_EXPERT_ADAMW", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
+def _effective_pipeline_free_bytes(
+    mem_free: int,
+    mem_reserved: int,
+    cur_allocated: int,
+    max_allocated: int,
+) -> int:
+    """Estimate free headroom at peak step memory rather than post-backward step() trough so workloads operating
+    near the VRAM ceiling during forward/backward stay synchronous and avoid cross-stream allocator fragmentation."""
+    peak_allocated = max(cur_allocated, max_allocated)
+    return max(0, mem_free + mem_reserved - peak_allocated)
+
+
 def _select_pipeline_start_idx(
     num_layers: int,
     effective_free_bytes: int,
@@ -1254,10 +1266,15 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         if any_uninit:
             return None
         mem_free, _ = torch.cuda.mem_get_info(pipe_device)
-        cached_free = max(0, torch.cuda.memory_reserved(pipe_device) - torch.cuda.memory_allocated(pipe_device))
+        effective_free = _effective_pipeline_free_bytes(
+            mem_free,
+            torch.cuda.memory_reserved(pipe_device),
+            torch.cuda.memory_allocated(pipe_device),
+            torch.cuda.max_memory_allocated(pipe_device),
+        )
         return _select_pipeline_start_idx(
             n_layers,
-            mem_free + cached_free,
+            effective_free,
             pipe_grad_bytes,
             any_uninitialized=False,
         )
@@ -1739,8 +1756,13 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             opt_stream.wait_event(step_ready_evt)
 
             with torch.cuda.stream(opt_stream):
+                table_size_by_dev: dict[torch.device, int] = {}
                 for layer_idx, layer_dev, chunks, scale_refs in staged_layers:
-                    table_size = _tensors_per_launch(layer_dev)
+                    table_size = table_size_by_dev.get(layer_dev)
+                    if table_size is None:
+                        table_size = _tensors_per_launch(layer_dev)
+                        table_size_by_dev[layer_dev] = table_size
+                    recorded_ids: set[int] = set()
                     for kind, sub, dev_idx, dev_hp, num_progs, scale, slot in chunks:
                         try:
                             if kind == "bf16":
@@ -1749,8 +1771,10 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                                 _launch_fused_fp32(sub, dev_idx, dev_hp, num_progs, scale, skip, table_size)
                             for upd in sub:
                                 local_g = upd.tensors[1]
-                                if local_g.is_cuda:
+                                gid = id(local_g)
+                                if local_g.is_cuda and gid not in recorded_ids:
                                     local_g.record_stream(opt_stream)
+                                    recorded_ids.add(gid)
                         finally:
                             _finish_staging_slot(slot, layer_dev, stream=opt_stream)
                     done_evt = torch.cuda.Event()
@@ -1761,8 +1785,10 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     if skip is not None:
                         refs.append(skip)
                     for ref in refs:
-                        if isinstance(ref, Tensor) and ref.is_cuda:
+                        rid = id(ref)
+                        if isinstance(ref, Tensor) and ref.is_cuda and rid not in recorded_ids:
                             ref.record_stream(opt_stream)
+                            recorded_ids.add(rid)
                     self._pending_pipe_layers[id(layer_key)] = _PendingPipelinedLayer(
                         device=layer_dev,
                         event=done_evt,

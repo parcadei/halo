@@ -4504,5 +4504,186 @@ def test_multistep_pipelined_adamw_deferred_dw1_and_shared_norm_three_step_parit
             torch.testing.assert_close(p_o, p_r, rtol=1e-5, atol=1e-5, msg=f"L{i}.{name}")
 
 
+def test_quack_epilogue_runners_normalize_noncontiguous_inputs_and_preserve_wire_slice_zero_copy(monkeypatch):
+    """Both run_gptoss_fc1_swiglu_epilogue and run_gptoss_dx2_dswiglu_epilogue must satisfy QuACK TVM-FFI's
+    stride(1)==1 & 16B alignment contract for expanded/transposed/broadcast/unaligned inputs and non-contiguous
+    outputs/metadata, while keeping wire-padded slices (e.g. stride=(144, 1)) zero-copy."""
+    captured: list[dict[str, object]] = []
+
+    class _FakeBwdMod:
+        def _alloc_sinks(self, epi, lead, width, cfg, device, is_bwd, *, num_seqs):
+            sinks = {
+                "dscore": torch.zeros((lead[0], 1), device=device, dtype=torch.float32),
+                "dbias_g": torch.zeros((num_seqs, width), device=device, dtype=torch.float32),
+                "dbias_u": torch.zeros((num_seqs, width), device=device, dtype=torch.float32),
+            }
+            epi.update(sinks)
+            return sinks
+
+        def _finalize_sink(self, name, sink, cu_offs, plan):
+            assert cu_offs.dtype is torch.int32 and cu_offs.is_contiguous()
+            return sink.squeeze(-1) if name == "dscore" else sink
+
+    def _strict_run_plan(plan, A, B, D, C, epi_vals, *, cu_seqlens_m, A_idx=None):
+        align_elems = max(1, 16 // max(1, A.element_size()))
+        assert A.ndim == 2
+        assert A.stride(1) == 1, f"mA.strides[1] must be 1, got {A.stride()}"
+        assert A.stride(0) >= A.shape[1] and A.stride(0) % align_elems == 0, f"bad mA.stride(0): {A.stride()}"
+        assert cu_seqlens_m.dtype is torch.int32 and cu_seqlens_m.is_contiguous()
+        if A_idx is not None:
+            assert A_idx.dtype is torch.int32 and A_idx.is_contiguous()
+        if D is not None:
+            assert D.is_contiguous()
+        if C is not None:
+            assert C.is_contiguous()
+        assert epi_vals["postact"].is_contiguous()
+        if "bias" in epi_vals and epi_vals["bias"] is not None:
+            assert epi_vals["bias"].is_contiguous()
+        if "score" in epi_vals:
+            assert epi_vals["score"].dtype is torch.float32 and epi_vals["score"].is_contiguous()
+        captured.append({"plan": plan, "A": A, "B": B, "D": D, "C": C})
+        if D is not None:
+            D.fill_(1.5)
+        epi_vals["postact"].fill_(2.5)
+        if "dscore" in epi_vals:
+            epi_vals["dscore"].fill_(0.25)
+            epi_vals["dbias_g"].fill_(0.5)
+            epi_vals["dbias_u"].fill_(-0.5)
+
+    monkeypatch.setattr(qe, "_run_gemm_epi_plan", _strict_run_plan)
+
+    n_tokens, n_sorted, num_experts, hidden, inter = 8, 12, 2, 128, 64
+    cu_i64 = torch.tensor([0, 6, 12], dtype=torch.int64)
+    idx_noncontig = torch.arange(2 * n_sorted, dtype=torch.int64)[::2] % n_tokens
+    w1_nc = torch.randn(num_experts, 2 * inter, hidden, dtype=torch.bfloat16).transpose(1, 2)
+    b1_nc = torch.randn(2 * inter, num_experts, dtype=torch.bfloat16).t()
+    w2_nc = torch.randn(num_experts, hidden, inter, dtype=torch.bfloat16).transpose(1, 2)
+    preact_nc = torch.randn(2 * inter, n_sorted, dtype=torch.bfloat16).t()
+    sw_nc = torch.rand(2 * n_sorted, dtype=torch.bfloat16)[::2]
+
+    bad_a_cases = [
+        # Exact out.sum().backward() expanded scalar grad: stride == (0, 0)!
+        torch.ones((), dtype=torch.bfloat16).expand(n_tokens, hidden),
+        # Column-major / transposed view: stride == (1, n_tokens).
+        torch.randn(hidden, n_tokens, dtype=torch.bfloat16).t(),
+        # Row-broadcast view: stride == (0, 1).
+        torch.randn(1, hidden, dtype=torch.bfloat16).expand(n_tokens, hidden),
+        # Unaligned row stride (130 % 8 != 0).
+        torch.randn(n_tokens, hidden + 2, dtype=torch.bfloat16)[:, :hidden],
+    ]
+
+    for use_gather in (True, False):
+        fwd_op = qe._ResolvedEpiOp(
+            mod=None,
+            plan="fwd",
+            config=None,
+            config_name="test",
+            b_kn=True,
+            use_gather_a=use_gather,
+            has_bias=True,
+            store_d=True,
+            median_us=1.0,
+        )
+        bwd_op = qe._ResolvedEpiOp(
+            mod=_FakeBwdMod(),
+            plan="bwd",
+            config=None,
+            config_name="test",
+            b_kn=False,
+            use_gather_a=use_gather,
+            has_bias=True,
+            store_d=True,
+            median_us=1.0,
+        )
+        for bad_a in bad_a_cases:
+            pre_out_nc = torch.zeros(2 * inter, n_sorted, dtype=torch.bfloat16).t()
+            post_out_nc = torch.zeros(inter, n_sorted, dtype=torch.bfloat16).t()
+            d_out, p_out = qe.run_gptoss_fc1_swiglu_epilogue(
+                fwd_op,
+                bad_a,
+                w1_nc,
+                b1_nc,
+                cu_i64,
+                idx_noncontig,
+                store_preact=True,
+                preact_out=pre_out_nc,
+                postact_out=post_out_nc,
+            )
+            assert d_out is pre_out_nc and float(pre_out_nc.min().item()) == 1.5
+            assert p_out is post_out_nc and float(post_out_nc.min().item()) == 2.5
+
+            dh_out_nc = torch.zeros(2 * inter, n_sorted, dtype=torch.bfloat16).t()
+            ap_out_nc = torch.zeros(inter, n_sorted, dtype=torch.bfloat16).t()
+            dh, ap, ds, db1 = qe.run_gptoss_dx2_dswiglu_epilogue(
+                bwd_op,
+                bad_a,
+                w2_nc,
+                preact_nc,
+                sw_nc,
+                cu_i64,
+                idx_noncontig,
+                b1_dtype=torch.bfloat16,
+                dh_out=dh_out_nc,
+                a_prime_out=ap_out_nc,
+            )
+            assert dh is dh_out_nc and float(dh_out_nc.min().item()) == 1.5
+            assert ap is ap_out_nc and float(ap_out_nc.min().item()) == 2.5
+            assert ds.shape == (n_sorted,) and db1 is not None and db1.shape == (num_experts, 2 * inter)
+
+    # Valid wire-padded slice (stride=(144, 1), 144 % 8 == 0) MUST stay zero-copy under gather_A=True!
+    wire_buf = torch.randn(n_tokens, hidden + 16, dtype=torch.bfloat16)
+    wire_slice = wire_buf[:, :hidden]
+    captured.clear()
+    fwd_gather_op = qe._ResolvedEpiOp(
+        mod=None,
+        plan="fwd",
+        config=None,
+        config_name="test",
+        b_kn=True,
+        use_gather_a=True,
+        has_bias=False,
+        store_d=True,
+        median_us=1.0,
+    )
+    qe.run_gptoss_fc1_swiglu_epilogue(
+        fwd_gather_op,
+        wire_slice,
+        w1_nc.contiguous(),
+        None,
+        cu_i64.to(torch.int32),
+        idx_noncontig.to(torch.int32).contiguous(),
+        store_preact=True,
+    )
+    assert captured[-1]["A"].data_ptr() == wire_slice.data_ptr()
+    assert captured[-1]["A"].stride() == (hidden + 16, 1)
+
+
+def test_adamw_bf16_pipeline_vram_guard_uses_peak_allocated_to_protect_32k_ceiling():
+    """Step-pipelined AdamW must evaluate headroom against max_memory_allocated (peak forward/backward),
+    keeping 4K/8K/16K EP2 fully pipelined while keeping 32K near the VRAM ceiling synchronous."""
+    if adamw_bf16 is None or _select_pipeline_start_idx is None:
+        pytest.skip("triton unavailable")
+    gib = 1024**3
+    pipe_grad = int(8.9 * gib)
+    # 134 GiB available to PyTorch (139.8 GiB H200 minus ~5.8 GiB DeepEP/NCCL/CUDA context).
+    # At step() time activations are freed so cur_allocated drops to 82 GiB (mem_free=32, reserved=102).
+    mem_free, mem_reserved, cur_alloc = 32 * gib, 102 * gib, 82 * gib
+
+    # 4K / 8K / 16K EP2: peak_allocated = 82 / 92 / 104 GiB -> plenty of headroom -> full pipelining (start=1).
+    for peak_gib in (82, 92, 104):
+        eff_free = adamw_bf16._effective_pipeline_free_bytes(mem_free, mem_reserved, cur_alloc, peak_gib * gib)
+        assert _select_pipeline_start_idx(24, eff_free, pipe_grad, any_uninitialized=False) == 1
+
+    # Borderline headroom (peak=114 GiB -> 20 GiB free): narrows to upper-half pipelining (start=12).
+    eff_mid = adamw_bf16._effective_pipeline_free_bytes(mem_free, mem_reserved, cur_alloc, 114 * gib)
+    assert _select_pipeline_start_idx(24, eff_mid, pipe_grad, any_uninitialized=False) == 12
+
+    # 32K EP2: peak_allocated=122 GiB (only 12 GiB free at peak even though step() trough looks like 52 GiB free!)
+    # -> MUST return None (clean synchronous, avoiding cross-stream CachingAllocator fragmentation).
+    eff_32k = adamw_bf16._effective_pipeline_free_bytes(mem_free, mem_reserved, cur_alloc, 122 * gib)
+    assert eff_32k == 12 * gib
+    assert _select_pipeline_start_idx(24, eff_32k, pipe_grad, any_uninitialized=False) is None
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

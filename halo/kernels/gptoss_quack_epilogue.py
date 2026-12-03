@@ -895,6 +895,28 @@ def resolve_gptoss_quack_epilogue(
     return bundle
 
 
+def _ensure_quack_2d_row_major(t: torch.Tensor) -> torch.Tensor:
+    """Normalize a 2D k-major operand for QuACK TVM-FFI (``stride(1) == 1``, 16-byte aligned row stride and base
+    pointer) while preserving zero-copy views on valid wire-padded slices such as ``recv_x[:, :hidden]``."""
+    if t.ndim != 2:
+        t = t.reshape(-1, t.shape[-1])
+    align_elems = max(1, 16 // max(1, t.element_size()))
+    if (
+        t.stride(1) != 1
+        or t.stride(0) < t.shape[1]
+        or t.stride(0) % align_elems != 0
+        or (t.numel() > 0 and t.data_ptr() % 16 != 0)
+    ):
+        return t.contiguous()
+    return t
+
+
+def _ensure_quack_i32_1d(t: torch.Tensor) -> torch.Tensor:
+    if t.dtype is torch.int32 and t.is_contiguous():
+        return t
+    return t.to(dtype=torch.int32).contiguous()
+
+
 def run_gptoss_fc1_swiglu_epilogue(
     op: _ResolvedEpiOp,
     x: torch.Tensor,
@@ -917,20 +939,32 @@ def run_gptoss_fc1_swiglu_epilogue(
         return pre, post
 
     if op.use_gather_a:
-        a_mat = x
-        idx_arg = a_idx_i32
+        a_mat = _ensure_quack_2d_row_major(x)
+        idx_arg = _ensure_quack_i32_1d(a_idx_i32) if a_idx_i32 is not None else None
     else:
         a_mat = x.index_select(0, a_idx_i32.long()) if a_idx_i32 is not None else x
-        if not a_mat.is_contiguous():
-            a_mat = a_mat.contiguous()
+        a_mat = _ensure_quack_2d_row_major(a_mat)
         idx_arg = None
 
-    d_buf = (preact_out if preact_out is not None else x.new_empty((n_sorted, two_m))) if store_preact else None
-    post_buf = postact_out if postact_out is not None else x.new_empty((n_sorted, width))
+    cu_i32 = _ensure_quack_i32_1d(cu_offs)
+    w1_c = w1 if w1.is_contiguous() else w1.contiguous()
+    b1_c = None if b1 is None else (b1 if b1.is_contiguous() else b1.contiguous())
+
+    use_pre_direct = (
+        store_preact
+        and preact_out is not None
+        and preact_out.is_contiguous()
+        and tuple(preact_out.shape) == (n_sorted, two_m)
+    )
+    use_post_direct = (
+        postact_out is not None and postact_out.is_contiguous() and tuple(postact_out.shape) == (n_sorted, width)
+    )
+    d_buf = (preact_out if use_pre_direct else a_mat.new_empty((n_sorted, two_m))) if store_preact else None
+    post_buf = postact_out if use_post_direct else a_mat.new_empty((n_sorted, width))
     epi_vals: dict[str, Any] = {"postact": post_buf}
     if op.has_bias:
-        epi_vals["bias"] = b1
-    b_mat = w1 if op.b_kn else w1.mT
+        epi_vals["bias"] = b1_c
+    b_mat = w1_c if op.b_kn else w1_c.mT
     _run_gemm_epi_plan(
         op.plan,
         a_mat,
@@ -938,9 +972,15 @@ def run_gptoss_fc1_swiglu_epilogue(
         d_buf,
         None,
         epi_vals,
-        cu_seqlens_m=cu_offs,
+        cu_seqlens_m=cu_i32,
         A_idx=idx_arg,
     )
+    if store_preact and preact_out is not None and not use_pre_direct and d_buf is not None:
+        preact_out.copy_(d_buf)
+        d_buf = preact_out
+    if postact_out is not None and not use_post_direct:
+        postact_out.copy_(post_buf)
+        post_buf = postact_out
     return d_buf, post_buf
 
 
@@ -973,36 +1013,52 @@ def run_gptoss_dx2_dswiglu_epilogue(
         return dh, ap, ds, db1
 
     if op.use_gather_a:
-        a_mat = grad_out
-        idx_arg = a_idx_i32
+        a_mat = _ensure_quack_2d_row_major(grad_out)
+        idx_arg = _ensure_quack_i32_1d(a_idx_i32) if a_idx_i32 is not None else None
     else:
         a_mat = grad_out.index_select(0, a_idx_i32.long()) if a_idx_i32 is not None else grad_out
-        if not a_mat.is_contiguous():
-            a_mat = a_mat.contiguous()
+        a_mat = _ensure_quack_2d_row_major(a_mat)
         idx_arg = None
 
-    dh = dh_out if dh_out is not None else torch.empty_like(preact)
-    ap = a_prime_out if a_prime_out is not None else preact.new_empty((n_sorted, width))
-    score_f32 = sorted_weights if sorted_weights.dtype is torch.float32 else sorted_weights.float()
+    cu_i32 = _ensure_quack_i32_1d(cu_offs)
+    w2_c = w2 if w2.is_contiguous() else w2.contiguous()
+    preact_c = preact if preact.is_contiguous() else preact.contiguous()
+    use_dh_direct = dh_out is not None and dh_out.is_contiguous() and tuple(dh_out.shape) == (n_sorted, 2 * width)
+    use_ap_direct = (
+        a_prime_out is not None and a_prime_out.is_contiguous() and tuple(a_prime_out.shape) == (n_sorted, width)
+    )
+    dh = dh_out if use_dh_direct else torch.empty_like(preact_c)
+    ap = a_prime_out if use_ap_direct else preact_c.new_empty((n_sorted, width))
+    score_f32 = (
+        sorted_weights
+        if (sorted_weights.dtype is torch.float32 and sorted_weights.is_contiguous())
+        else sorted_weights.to(dtype=torch.float32).contiguous()
+    )
     epi_vals: dict[str, Any] = {"postact": ap, "score": score_f32}
-    sinks = op.mod._alloc_sinks(epi_vals, (n_sorted,), width, op.config, preact.device, False, num_seqs=num_experts)
-    b_mat = w2.transpose(-1, -2) if op.b_kn else w2
+    sinks = op.mod._alloc_sinks(epi_vals, (n_sorted,), width, op.config, preact_c.device, False, num_seqs=num_experts)
+    b_mat = w2_c.transpose(-1, -2) if op.b_kn else w2_c
     _run_gemm_epi_plan(
         op.plan,
         a_mat,
         b_mat,
         dh,
-        preact,
+        preact_c,
         epi_vals,
-        cu_seqlens_m=cu_offs,
+        cu_seqlens_m=cu_i32,
         A_idx=idx_arg,
     )
-    dscore = op.mod._finalize_sink("dscore", sinks["dscore"], cu_offs, op.plan)
+    dscore = op.mod._finalize_sink("dscore", sinks["dscore"], cu_i32, op.plan)
     db1: torch.Tensor | None = None
     if op.has_bias:
-        dbg = op.mod._finalize_sink("dbias_g", sinks["dbias_g"], cu_offs, op.plan)
-        dbu = op.mod._finalize_sink("dbias_u", sinks["dbias_u"], cu_offs, op.plan)
+        dbg = op.mod._finalize_sink("dbias_g", sinks["dbias_g"], cu_i32, op.plan)
+        dbu = op.mod._finalize_sink("dbias_u", sinks["dbias_u"], cu_i32, op.plan)
         db1 = torch.stack((dbg, dbu), dim=-1).flatten(-2, -1)
         if b1_dtype is not None and db1.dtype != b1_dtype:
             db1 = db1.to(b1_dtype)
+    if dh_out is not None and not use_dh_direct:
+        dh_out.copy_(dh)
+        dh = dh_out
+    if a_prime_out is not None and not use_ap_direct:
+        a_prime_out.copy_(ap)
+        ap = a_prime_out
     return dh, ap, dscore, db1

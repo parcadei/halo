@@ -1445,7 +1445,12 @@ def sonic_varlen_m_gemm(
         if op_mode == "plain" and a_idx_use is not None:
             a_src = a_src.index_select(0, a_idx_use.long())
             a_idx_use = None
-        if a_src.stride(-1) != 1:
+        align_elems = max(1, 16 // max(1, a_src.element_size()))
+        if (
+            a_src.stride(-1) != 1
+            or (a_src.ndim == 2 and (a_src.stride(0) < a_src.shape[1] or a_src.stride(0) % align_elems != 0))
+            or (a_src.numel() > 0 and a_src.data_ptr() % 16 != 0)
+        ):
             a_src = a_src.contiguous()
         cu_m = cu_offs if cu_offs.dtype is torch.int32 else cu_offs.to(torch.int32)
         a_idx = (
