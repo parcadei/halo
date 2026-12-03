@@ -1260,3 +1260,85 @@ def test_tier1_offload_region_bitwise_parity_and_single_slab_reuse():
 
     # Single slab allocation across all 3 steps (zero per-step host reallocation).
     assert pool.slab_alloc_count == 1
+
+
+def test_step_context_subtracts_graph_captured_bytes_and_tolerates_graph_extra_headroom():
+    """Exact H200 4096x1 closed-loop regression test: when StaticBlockGraphRunner captures 52 layers into a private
+    CUDA graph pool (+57.7 GiB allocated, +2.73 GiB static extra), ``step_context(graph_captured_bytes=...)`` must NOT
+    double-count the graph pool or demote out of 52/52 Tier-0, while still demoting on genuine non-graph OOM risk."""
+
+    class _DummyLayer(GradientCheckpointingLayer):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.zeros(1))
+            self.gradient_checkpointing = True
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    class _DummyModel(nn.Module):
+        def __init__(self, n_layers: int) -> None:
+            super().__init__()
+            self.layers = nn.ModuleList([_DummyLayer() for _ in range(n_layers)])
+
+    model = _DummyModel(52)
+    live_alloc = [int(58.0 * GIB)]
+    reader = MemoryReader(
+        allocated=lambda: live_alloc[0],
+        peak=lambda: live_alloc[0],
+        reserved_peak=lambda: int(live_alloc[0] * 1.03),
+        reset_peak=lambda: None,
+        non_torch=lambda: int(0.73 * GIB),
+        total_device_bytes=lambda: int(139.8 * GIB),
+        host_offload_budget=lambda: int(96.0 * GIB),
+    )
+    ctrl = TapeSACController(model, reader=reader)
+    # Seed calibrated reading matching live H200 4096x1 (pred=116.67 GiB <= budget=116.92 GiB, T0=52).
+    cal = CalibrationReading(
+        peak=int(61.73 * GIB),
+        head_phase_peak=int(61.73 * GIB),
+        backward_peak=int(61.73 * GIB),
+        layer_t0_bytes=int(1138.7 * 1024**2),
+        layer_t1_bytes=int(631.4 * 1024**2),
+        layer_t2_bytes=int(232.3 * 1024**2),
+        layer_input_bytes=int(52.0 * 1024**2),
+        reserved_peak=int(64.40 * GIB),
+        non_torch_bytes=int(0.73 * GIB),
+        base_alloc_bytes=int(58.0 * GIB),
+        cal_tokens=4096,
+        total_device_bytes=int(139.8 * GIB),
+        layer_offload_bytes=int(312.0 * 1024**2),
+        host_offload_budget_bytes=int(96.0 * GIB),
+    )
+    ctrl._calibrated = True
+    ctrl._cal_reading = cal
+    ctrl._num_layers = 52
+    ctrl._base_plan = resolve_tape_sac_plan(cal, num_layers=52, is_ep=False)
+    assert ctrl._base_plan.counts == (52, 0, 0, 0)
+
+    graph_pool = int(57.7 * GIB)
+    graph_extra = int(2.73 * GIB)
+
+    # 1. After graph capture, allocated() jumps to 115.7 GiB. Passing graph_captured_bytes keeps 52/52 Tier-0!
+    live_alloc[0] = int(58.0 * GIB) + graph_pool
+    with ctrl.step_context(tokens=4096, graph_captured_bytes=graph_pool, graph_extra_bytes=graph_extra) as plan_steady:
+        assert plan_steady is not None
+        assert plan_steady.counts == (52, 0, 0, 0)
+        # Emergency brake allows graph_extra_bytes headroom (120 GiB < 0.89*139.8 + 2.73 = 127.15 GiB).
+        live_alloc[0] = int(120.0 * GIB)
+        assert ctrl.maybe_trigger_emergency_brake(model.layers[0]) == LayerTier.TIER_0
+        # Genuine OOM spike (>92% of 139.8 = 128.6 GiB) STILL fires the emergency brake!
+        live_alloc[0] = int(130.0 * GIB)
+        assert ctrl.maybe_trigger_emergency_brake(model.layers[0]) == LayerTier.TIER_2
+
+    # 2. Small +1.0 GiB non-graph jitter stays locked at 52/52 Tier-0 (116.67 + 1.0 + 2.73 = 120.4 <= 125.8 GiB).
+    live_alloc[0] = int(59.0 * GIB) + graph_pool
+    with ctrl.step_context(tokens=4096, graph_captured_bytes=graph_pool, graph_extra_bytes=graph_extra) as plan_jitter:
+        assert plan_jitter is not None
+        assert plan_jitter.counts == (52, 0, 0, 0)
+
+    # 3. Large +15 GiB genuine non-graph allocation growth exceeds 90% ceiling -> safely demotes out of Tier-0!
+    live_alloc[0] = int(73.0 * GIB) + graph_pool
+    with ctrl.step_context(tokens=4096, graph_captured_bytes=graph_pool, graph_extra_bytes=graph_extra) as plan_spike:
+        assert plan_spike is not None
+        assert plan_spike.counts[0] < 52

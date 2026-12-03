@@ -586,6 +586,9 @@ class StaticBlockGraphRunner:
         self._observing_ac_dtype: torch.dtype | None = None
 
         self._captured_sig: CaptureSignature | None = None
+        self._captured_pool_bytes: int = 0
+        self._captured_extra_bytes: int = 0
+        self._abandoned_sigs: set[CaptureSignature] = set()
         self._param_guards: tuple[tuple[nn.Parameter, int, bool], ...] = ()
         self._slots_a: tuple[_StaticGraphSlot, ...] = ()
         self._slots_b: tuple[_StaticGraphSlot, ...] = ()
@@ -614,15 +617,36 @@ class StaticBlockGraphRunner:
     def is_observing(self) -> bool:
         return self._observing_step
 
-    def invalidate(self) -> None:
-        """Drop all captured CUDA graphs and static buffers cleanly."""
-        was_cuda = (
-            self._captured_sig is not None and self._captured_sig.device.type == "cuda" and torch.cuda.is_available()
-        )
+    @property
+    def captured_pool_bytes(self) -> int:
+        """Exact device bytes pinned by the live captured CUDA graph pool and static IO/grad buffers."""
+        return self._captured_pool_bytes if self._captured else 0
+
+    @property
+    def captured_extra_bytes(self) -> int:
+        """Estimated extra static IO/grad overhead bytes on top of steady-state Tier-0 activations."""
+        return self._captured_extra_bytes if self._captured else 0
+
+    @property
+    def abandoned_sigs(self) -> frozenset[CaptureSignature]:
+        return frozenset(self._abandoned_sigs)
+
+    def invalidate(self, *, abandon_sig: bool = False) -> None:
+        """Drop all captured CUDA graphs and static buffers cleanly.
+
+        When ``abandon_sig=True`` (e.g. TapeSAC demoted a previously captured shape out of ``all_tier_0``),
+        latches the signature into ``_abandoned_sigs`` so it never re-captures and oscillates."""
+        sig = self._captured_sig
+        was_cuda = sig is not None and sig.device.type == "cuda" and torch.cuda.is_available()
+        if abandon_sig and sig is not None:
+            self._abandoned_sigs.add(sig)
+            self._observed_sig = None
         self._captured = False
         self._replaying_step = False
         self._in_flight_replay = False
         self._captured_sig = None
+        self._captured_pool_bytes = 0
+        self._captured_extra_bytes = 0
         self._param_guards = ()
         self._slots_a = ()
         self._slots_b = ()
@@ -748,6 +772,9 @@ class StaticBlockGraphRunner:
         *,
         predicted_peak_bytes: int = 0,
     ) -> bool:
+        if sig in self._abandoned_sigs:
+            self._observed_sig = None
+            return False
         if not self._allow_cpu_for_test and not _has_capture_vram_headroom(
             layers, sig, predicted_peak_bytes=predicted_peak_bytes
         ):
@@ -762,6 +789,8 @@ class StaticBlockGraphRunner:
         t0 = time.perf_counter()
         try:
             device = sig.device
+            is_cuda = device.type == "cuda" and torch.cuda.is_available()
+            pre_alloc = torch.cuda.memory_allocated(device) if is_cuda else 0
             gpu_step_seed = torch.ones((), device=device, dtype=torch.int64)
             shared_cos = (
                 torch.ones(sig.cos_shape, device=device, dtype=sig.cos_dtype)
@@ -781,20 +810,24 @@ class StaticBlockGraphRunner:
                 shared_cos=shared_cos,
                 shared_sin=shared_sin,
             )
+            est_extra = _estimate_extra_capture_bytes(layers, sig)
+            post_alloc = torch.cuda.memory_allocated(device) if is_cuda else 0
             self._slots_a = slots_a
             self._slots_b = slots_b
             self._shared_cos = shared_cos
             self._shared_sin = shared_sin
             self._gpu_step_seed = gpu_step_seed
             self._captured_sig = sig
+            self._captured_extra_bytes = est_extra
+            self._captured_pool_bytes = max(0, post_alloc - pre_alloc) if is_cuda else est_extra
             self._param_guards = _all_layer_param_guards(layers)
             self._captured = True
             elapsed = time.perf_counter() - t0
             if is_global_main_process():
-                est_gib = _estimate_extra_capture_bytes(layers, sig) / (1024.0**3)
+                gib = 1024.0**3
                 logger.info(
                     "StaticBlockGraphRunner captured %d layers (%d fwd+bwd CUDA graphs, rope=%d, nope=%d) "
-                    "for shape=%s dtype=%s in %.2fs (est_extra=%.2fGiB)",
+                    "for shape=%s dtype=%s in %.2fs (pool=%.2fGiB, est_extra=%.2fGiB)",
                     len(layers),
                     2 * len(layers),
                     sum(sig.rope_mask),
@@ -802,7 +835,8 @@ class StaticBlockGraphRunner:
                     sig.x_shape,
                     sig.x_dtype,
                     elapsed,
-                    est_gib,
+                    self._captured_pool_bytes / gib,
+                    est_extra / gib,
                 )
             return True
         except Exception as exc:
@@ -855,7 +889,7 @@ class StaticBlockGraphRunner:
     ):
         """Per-backbone-forward context activating observation, 1-time 2-phase capture, or zero-overhead replay."""
         if not all_tier_0 and self._captured:
-            self.invalidate()
+            self.invalidate(abandon_sig=True)
         if (
             self._disabled
             or self._failed
@@ -868,6 +902,18 @@ class StaticBlockGraphRunner:
 
         ac_enabled = bool(torch.is_autocast_enabled("cuda")) if device.type == "cuda" else False
         ac_dtype = torch.get_autocast_dtype("cuda") if ac_enabled else None
+
+        if any(
+            s.num_layers == len(layers)
+            and s.batch_size == batch_size
+            and s.seq_len == seq_len
+            and s.device == device
+            and s.autocast_enabled == ac_enabled
+            and s.autocast_dtype == ac_dtype
+            for s in self._abandoned_sigs
+        ):
+            yield None
+            return
 
         if self._captured:
             if self._in_flight_replay:

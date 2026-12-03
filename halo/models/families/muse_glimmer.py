@@ -876,6 +876,9 @@ def _build_conditional_generation_forward(upstream):
         tokens = infer_batch_tokens(input_ids, inputs_embeds)
         is_multimodal = pixel_values is not None or pixel_values_videos is not None or mm_encoder_outputs is not None
         tape_sac = get_tape_sac_controller(self)
+        existing_runner = getattr(self.model, "_halo_static_graph_runner", None)
+        graph_captured_bytes = existing_runner.captured_pool_bytes if existing_runner is not None else 0
+        graph_extra_bytes = existing_runner.captured_extra_bytes if existing_runner is not None else 0
         if not can_fuse_lm_head(
             self,
             labels=labels,
@@ -885,7 +888,12 @@ def _build_conditional_generation_forward(upstream):
             kwargs=kwargs,
             inputs_embeds=inputs_embeds,
         ):
-            with tape_sac.step_context(tokens=tokens, is_multimodal=is_multimodal):
+            with tape_sac.step_context(
+                tokens=tokens,
+                is_multimodal=is_multimodal,
+                graph_captured_bytes=graph_captured_bytes,
+                graph_extra_bytes=graph_extra_bytes,
+            ):
                 return upstream(
                     self,
                     input_ids=input_ids,
@@ -918,7 +926,12 @@ def _build_conditional_generation_forward(upstream):
             shift_labels = shift_causal_labels(labels, ignore_index=ignore_index)
         valid_idx = resolve_valid_label_indices(shift_labels, ignore_index=ignore_index)
 
-        with tape_sac.step_context(tokens=tokens, is_multimodal=is_multimodal) as step_plan:
+        with tape_sac.step_context(
+            tokens=tokens,
+            is_multimodal=is_multimodal,
+            graph_captured_bytes=graph_captured_bytes,
+            graph_extra_bytes=graph_extra_bytes,
+        ) as step_plan:
             active_layers = tape_sac.active_layers
             all_tier_0 = bool(
                 step_plan is not None
@@ -964,9 +977,10 @@ def _build_conditional_generation_forward(upstream):
                     if active_runner is not None:
                         active_runner.track_step_output(outputs.last_hidden_state)
             else:
-                existing_runner = getattr(self.model, "_halo_static_graph_runner", None)
                 if existing_runner is not None and existing_runner.is_captured:
-                    existing_runner.invalidate()
+                    # Latch signature as abandoned when TapeSAC explicitly demoted it out of all_tier_0 so it
+                    # never re-captures and ping-pongs on subsequent steps.
+                    existing_runner.invalidate(abandon_sig=bool(step_plan is not None and not all_tier_0))
                 outputs = self.model(
                     input_ids=input_ids,
                     pixel_values=pixel_values,

@@ -69,6 +69,13 @@ EVICTION_CREDIT_FACTOR = 0.95
 # Single-GPU host-only emergency brake: if live allocated bytes exceed this fraction during forward, downgrade
 # remaining layers to Tier-F immediately (leaves >15 GiB untouched on 140 GiB H200).
 SINGLE_GPU_EMERGENCY_FRACTION = 0.89
+# Steady-state VRAM ceiling when Tier-0 static CUDA Graphs are already captured (leaves >= max(12 GiB, 10%) free).
+GRAPH_STEADY_STATE_FRACTION = 0.90
+# Max simultaneous in-flight async D2H offload tensors before host-syncing the oldest D2H event so PyTorch's
+# CUDACachingAllocator reclaims ``record_stream`` blocks promptly instead of growing ``memory_reserved``.
+MAX_IN_FLIGHT_D2H_SMALL = 3
+MAX_IN_FLIGHT_D2H_LARGE = 2
+LARGE_D2H_THRESHOLD_BYTES = 1024**3
 # Fixed-point scale for the int64 world reduction of reserved / allocated ratio (matches gradient_checkpointing_plan).
 RESERVED_RATIO_SCALE = 10**6
 # Calibration runs on forward #2 after step 1 warmup and lazy optimizer state initialization.
@@ -250,6 +257,7 @@ class _PinnedHostOffloadPool:
         self._d2h_events: list[Any] = []
         self._h2d_events: list[Any] = []
         self._slot_free_events: list[Any] = []
+        self._in_flight_d2h_slots: list[int] = []
         self._records: dict[int, _OffloadedRecord] = {}
 
     @property
@@ -292,10 +300,12 @@ class _PinnedHostOffloadPool:
     def release_staging(self) -> None:
         """Drop transient GPU staging buffers when a step has zero offload layers."""
         self._staging_gpu.clear()
+        self._in_flight_d2h_slots.clear()
         self._records.clear()
 
     def begin_step(self) -> None:
         self._records.clear()
+        self._in_flight_d2h_slots.clear()
         if self._device is not None and self._device.type == "cuda" and self._slot_free_events:
             stream = torch.cuda.current_stream(self._device)
             for evt in self._slot_free_events:
@@ -316,6 +326,12 @@ class _PinnedHostOffloadPool:
         host_dst = self.host_slice(slot_id, nbytes)
         src_u8 = tensor.detach().contiguous().view(torch.uint8).reshape(-1)
         if tensor.is_cuda and self._offload_stream is not None:
+            # Bound in-flight D2H transfers to 2-3 layers ahead so CUDACachingAllocator reclaims record_stream blocks
+            # promptly while CPU stays multiple full layers ahead of GPU (zero GPU bubbles, bounded memory_reserved).
+            max_in_flight = MAX_IN_FLIGHT_D2H_LARGE if nbytes >= LARGE_D2H_THRESHOLD_BYTES else MAX_IN_FLIGHT_D2H_SMALL
+            while len(self._in_flight_d2h_slots) >= max_in_flight:
+                oldest_slot = self._in_flight_d2h_slots.pop(0)
+                self._d2h_events[oldest_slot].synchronize()
             compute_stream = torch.cuda.current_stream(tensor.device)
             ready_evt = torch.cuda.Event()
             ready_evt.record(compute_stream)
@@ -325,6 +341,7 @@ class _PinnedHostOffloadPool:
                 host_dst.copy_(src_u8, non_blocking=True)
                 self._d2h_events[slot_id].record(offload_stream)
             tensor.record_stream(offload_stream)
+            self._in_flight_d2h_slots.append(slot_id)
         else:
             host_dst.copy_(src_u8)
         return host_dst
@@ -1287,6 +1304,7 @@ class TapeSACController:
         # Single-GPU runtime emergency brake and pinned-host offload coordinator state.
         self._active_layers: list[GradientCheckpointingLayer] = []
         self._emergency_triggered: bool = False
+        self._active_graph_extra_bytes: int = 0
         self._offload_pool = _PinnedHostOffloadPool()
         self._offload_lead_layer_id: int = -1
         self._offload_last_slot_id: int = -1
@@ -1505,12 +1523,19 @@ class TapeSACController:
         return output
 
     def maybe_trigger_emergency_brake(self, current_layer: nn.Module) -> LayerTier:
-        """Single-GPU host-only OOM guard: if live allocated VRAM crosses ``SINGLE_GPU_EMERGENCY_FRACTION``,
-        immediately force all subsequent layers in this forward to Tier-F and downgrade the current layer."""
+        """Single-GPU host-only OOM guard: if live allocated VRAM crosses ``SINGLE_GPU_EMERGENCY_FRACTION``
+        (plus active static CUDA Graph buffer allowance, capped at 92% of device VRAM), immediately force all
+        subsequent layers in this forward to Tier-F and downgrade the current layer."""
         cur_tier = layer_tape_sac_tier(current_layer)
         if is_multi_rank_run() or cur_tier == LayerTier.TIER_F or self._cal_reading is None:
             return cur_tier
-        limit = int(self._cal_reading.total_device_bytes * SINGLE_GPU_EMERGENCY_FRACTION)
+        total = self._cal_reading.total_device_bytes
+        base_limit = int(total * SINGLE_GPU_EMERGENCY_FRACTION)
+        limit = (
+            min(int(total * 0.92), base_limit + self._active_graph_extra_bytes)
+            if self._active_graph_extra_bytes > 0
+            else base_limit
+        )
         if self._reader.allocated() <= limit:
             return cur_tier
 
@@ -1540,8 +1565,14 @@ class TapeSACController:
         *,
         tokens: int,
         is_multimodal: bool = False,
+        graph_captured_bytes: int = 0,
+        graph_extra_bytes: int = 0,
     ) -> Iterator[TapeSACPlan | None]:
-        """Configure per-layer TapeSAC tiers for one training forward and unconditionally restore all flags on exit."""
+        """Configure per-layer TapeSAC tiers for one training forward and unconditionally restore all flags on exit.
+
+        ``graph_captured_bytes`` subtracts device bytes already pinned inside a captured ``StaticBlockGraphRunner``
+        memory pool (which replace eager per-layer activations rather than adding to them) so Step-4+ planning never
+        double-counts captured activations and oscillates with graph capture."""
         if not self._model.training or not torch.is_grad_enabled() or self._disabled_reason is not None:
             yield None
             return
@@ -1604,7 +1635,9 @@ class TapeSACController:
         self._step_count += 1
         assert self._cal_reading is not None and self._base_plan is not None
         cur_tokens = max(tokens, 1)
-        cur_base_alloc = self._reader.allocated()
+        pinned_graph_bytes = max(0, int(graph_captured_bytes))
+        extra_graph_bytes = max(0, int(graph_extra_bytes))
+        cur_base_alloc = max(0, self._reader.allocated() - pinned_graph_bytes)
         if is_multi_rank_run():
             world_tokens, world_base_alloc, world_mm = rank_max([cur_tokens, cur_base_alloc, int(is_multimodal)])
             if world_mm != 0:
@@ -1616,7 +1649,20 @@ class TapeSACController:
                 return
             world_tokens, world_base_alloc = cur_tokens, cur_base_alloc
 
-        if world_tokens == self._cal_reading.cal_tokens and world_base_alloc <= self._cal_reading.base_alloc_bytes:
+        keep_base_plan = world_tokens == self._cal_reading.cal_tokens and (
+            world_base_alloc <= self._cal_reading.base_alloc_bytes
+        )
+        if not keep_base_plan and pinned_graph_bytes > 0 and world_tokens == self._cal_reading.cal_tokens:
+            # When Tier-0 static graphs are already captured, tolerate small steady-state allocator/extra-buffer
+            # variance so long as projected peak stays within 90% of VRAM and >= MIN_FREE_HEADROOM_BYTES free.
+            total = self._cal_reading.total_device_bytes
+            min_headroom = max(MIN_FREE_HEADROOM_BYTES, int(total * MIN_FREE_HEADROOM_FRACTION))
+            safe_graph_ceiling = min(int(total * GRAPH_STEADY_STATE_FRACTION), total - min_headroom)
+            delta_non_graph = max(0, world_base_alloc - self._cal_reading.base_alloc_bytes)
+            projected_graph_peak = self._base_plan.predicted_peak_bytes + delta_non_graph + extra_graph_bytes
+            keep_base_plan = projected_graph_peak <= safe_graph_ceiling
+
+        if keep_base_plan:
             step_plan = self._base_plan
         else:
             eff_reading = rescale_reading_for_step(
@@ -1641,6 +1687,7 @@ class TapeSACController:
         orig_flags = [layer.gradient_checkpointing for layer in layers]
         self._active_layers = layers
         self._emergency_triggered = False
+        self._active_graph_extra_bytes = extra_graph_bytes
         self._offload_lead_layer_id = -1
         self._offload_last_slot_id = -1
 
@@ -1712,6 +1759,7 @@ class TapeSACController:
         finally:
             _tls.active_controller = prev_ctrl
             self._active_layers = []
+            self._active_graph_extra_bytes = 0
             for layer, orig_flag in zip(layers, orig_flags, strict=True):
                 layer.gradient_checkpointing = orig_flag
                 setattr(layer, _TIER_ATTR, LayerTier.TIER_F)

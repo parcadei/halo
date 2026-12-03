@@ -513,3 +513,54 @@ def test_static_graph_runner_opt_out_capture_error_and_safety_guards(
         assert not _is_single_gpu_plain_model(list(model.layers))
     finally:
         hook.remove()
+
+
+def test_static_graph_runner_hysteresis_latch_and_pool_bytes_prevent_ping_pong(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once a captured signature is invalidated by ``not all_tier_0``, the 1-way hysteresis latch prevents that
+    signature from ever re-capturing and ping-ponging across steps, while ``captured_pool_bytes`` accurately tracks
+    live graph memory and clears to 0 on invalidation."""
+    events: list[str] = []
+    _install_mock_chained_two_phase_capture(monkeypatch, events)
+    torch.manual_seed(41)
+
+    model = _ToyGlimmerBackbone(rope_flags=(True, False), hidden=16)
+    runner = StaticBlockGraphRunner(allow_cpu_for_test=True)
+    x = torch.randn(2, 6, 16, requires_grad=True)
+    cos = torch.randn(1, 6, 8)
+    sin = torch.randn(1, 6, 8)
+
+    # Step 1 observes, Step 2 captures once and exposes non-zero pool & extra byte counters.
+    assert runner.captured_pool_bytes == 0 and runner.captured_extra_bytes == 0
+    for _ in range(2):
+        y = model.forward_with_runner(runner, x.detach().requires_grad_(True), cos, sin, all_tier_0=True)
+        y.sum().backward()
+    assert runner.is_captured
+    assert runner.captured_pool_bytes > 0
+    assert runner.captured_extra_bytes > 0
+    assert events.count("cap_fwd_a:0") == 1
+
+    # Demotion to all_tier_0=False invalidates, clears byte counters, and latches signature into abandoned_sigs.
+    y_demoted = model.forward_with_runner(runner, x.detach().requires_grad_(True), cos, sin, all_tier_0=False)
+    y_demoted.sum().backward()
+    assert not runner.is_captured
+    assert runner.captured_pool_bytes == 0 and runner.captured_extra_bytes == 0
+    assert len(runner.abandoned_sigs) == 1
+
+    # Even if all_tier_0 returns True for the abandoned shape across 5 steps, it NEVER re-captures (zero ping-pong!).
+    for _ in range(5):
+        y_after = model.forward_with_runner(runner, x.detach().requires_grad_(True), cos, sin, all_tier_0=True)
+        y_after.sum().backward()
+    assert not runner.is_captured
+    assert events.count("cap_fwd_a:0") == 1
+
+    # A different shape (e.g. shorter sequence length) is NOT latched and can still observe + capture cleanly.
+    x_other = torch.randn(2, 4, 16, requires_grad=True)
+    cos_o = torch.randn(1, 4, 8)
+    sin_o = torch.randn(1, 4, 8)
+    for _ in range(2):
+        y_o = model.forward_with_runner(runner, x_other.detach().requires_grad_(True), cos_o, sin_o, all_tier_0=True)
+        y_o.sum().backward()
+    assert runner.is_captured
+    assert events.count("cap_fwd_a:0") == 2

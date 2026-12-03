@@ -100,7 +100,10 @@ def _next_graph_seed_and_salts(n_branches: int, device: torch.device) -> tuple[t
 
 
 def _lora_zero_drop_env_mode() -> str:
-    return os.environ.get("HALO_LORA_ZERO_DROP", "auto").strip().lower()
+    # Default off: live H200 SM90 A/B benchmarks measured cuBLAS batched GEMM + 1-bit pure-bandwidth dropout/add
+    # at 1.5x-6.2x faster than fused Philox-LoRA across all 3 Glimmer projections (qkv_3b 0.337 vs 2.092ms,
+    # gate_up_2b 0.251 vs 0.672ms, down_1b 0.447 vs 1.248ms). Opt in via HALO_LORA_ZERO_DROP=1|dx_only|auto.
+    return os.environ.get("HALO_LORA_ZERO_DROP", "0").strip().lower()
 
 
 def _pad_rank_tc(rank: int) -> int:
@@ -1872,8 +1875,8 @@ def _triton_multi_branch_masked_scale_add_u8(
 
 def _triton_fused_1bit_lora_dx_add_group(
     d_x_2d: torch.Tensor,
-    dh_batched: torch.Tensor,
-    a_batched: torch.Tensor,
+    dh_batched: torch.Tensor | list[torch.Tensor] | tuple[torch.Tensor, ...],
+    a_batched: torch.Tensor | list[torch.Tensor] | tuple[torch.Tensor, ...],
     bitmask_batched: torch.Tensor,
     eff_scales: list[float],
 ) -> None:
@@ -1884,11 +1887,13 @@ def _triton_fused_1bit_lora_dx_add_group(
     if n_rows == 0 or in_features == 0:
         return
     assert in_features % 8 == 0, "Fused 1-bit LoRA dX add requires in_features divisible by 8."
-    rank = a_batched.shape[1]
-    assert dh_batched.shape == (n_branches, n_rows, rank) and a_batched.shape == (n_branches, rank, in_features)
+    dh_t = dh_batched if isinstance(dh_batched, torch.Tensor) else torch.stack(list(dh_batched), dim=0)
+    a_t = a_batched if isinstance(a_batched, torch.Tensor) else torch.stack(list(a_batched), dim=0)
+    rank = a_t.shape[1]
+    assert dh_t.shape == (n_branches, n_rows, rank) and a_t.shape == (n_branches, rank, in_features)
     n_lanes = bitmask_batched.shape[1]
-    dh_c = dh_batched.contiguous()
-    a_c = a_batched.contiguous()
+    dh_c = dh_t.contiguous()
+    a_c = a_t.contiguous()
     r_pad = _pad_rank_tc(rank)
     bk = min(_DX_FUSED_BK, r_pad)
 
@@ -3186,6 +3191,7 @@ def warm_fused_lora_kernels(
     x_aligned = torch.empty((32, 64), device=device, dtype=dtype)
     dx_aligned = torch.empty((32, 64), device=device, dtype=dtype)
     gpu_seed = torch.ones((), device=device, dtype=torch.int64)
+    warm_zero_drop = _lora_zero_drop_env_mode() not in ("0", "false", "off", "no")
     for n_b in sorted(set(branch_counts)):
         if not 1 <= n_b <= _MAX_DROPOUT_BRANCHES:
             continue
@@ -3197,7 +3203,7 @@ def warm_fused_lora_kernels(
         assert bitmask_b is not None
         _triton_apply_bitmask_scale(x_aligned, bitmask_b, tuple(ps))
         _triton_multi_branch_masked_scale_add_1bit(dx_aligned, x_drop_b, bitmask_b, eff_scales)
-        if dtype in _TENSOR_CORE_DTYPES:
+        if warm_zero_drop and dtype in _TENSOR_CORE_DTYPES:
             for r in sorted(set(ranks)):
                 if not 1 <= r <= _LORA_FUSED_MAX_RANK:
                     continue

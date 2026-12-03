@@ -2121,6 +2121,9 @@ def test_lora_graph_seed_context_and_zero_drop_guards(monkeypatch):
     assert fl._next_graph_seed_and_salts(2, torch.device("cpu")) == (None, None)
 
     x_cpu = torch.zeros((16, 64), dtype=torch.bfloat16)
+    monkeypatch.delenv("HALO_LORA_ZERO_DROP", raising=False)
+    assert fl._lora_zero_drop_env_mode() == "0"
+    assert fl._select_lora_dropout_strategy(x_cpu, 64, 3) == (False, False)
     monkeypatch.setenv("HALO_LORA_ZERO_DROP", "0")
     assert fl._select_lora_dropout_strategy(x_cpu, 64, 3) == (False, False)
     monkeypatch.setenv("HALO_LORA_ZERO_DROP", "1")
