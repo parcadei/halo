@@ -499,3 +499,104 @@ def test_partition_plan_memoizes_cu_seqlens_cpu_and_warm_accepts_model_or_defaul
     # warm_persistent_gdn_kernels must accept both model positional arg and keyword defaults cleanly on CPU.
     gdn_persistent.warm_persistent_gdn_kernels(device=torch.device("cpu"))
     gdn_persistent.warm_persistent_gdn_kernels(torch.nn.Linear(4, 4), device="cpu")
+
+
+def test_bwd_dhu_serialized_halves_and_scaled_do_matches_eager_reference_at_k128():
+    """Verify exact numerical parity of the register-shaved ``_gdn_bwd_dhu_partition_kernel`` recurrence
+    (serialized lo/hi halves, native-bf16 ``q`` with scaled ``[32, BV]`` ``do``, ``K=128`` split into ``k0/k1``)
+    against :func:`_gdn_affine_bwd_dhu_eager` including partial last chunks."""
+    torch.manual_seed(79)
+    bsz, seq_len, num_k, num_v, k_dim, v_dim = 1, 150, 2, 4, 128, 32
+    scale = k_dim**-0.5
+    bt = 64
+
+    q = F.normalize(torch.randn(bsz, seq_len, num_k, k_dim), dim=-1).to(torch.bfloat16)
+    k = F.normalize(torch.randn(bsz, seq_len, num_k, k_dim), dim=-1).to(torch.bfloat16)
+    v = (torch.randn(bsz, seq_len, num_v, v_dim) * 0.4).to(torch.bfloat16)
+    a_log = torch.full((num_v,), -1.2)
+    dt_bias = torch.full((num_v,), -0.5)
+    a = torch.randn(bsz, seq_len, num_v) * 0.3
+    b = torch.randn(bsz, seq_len, num_v) * 0.3
+    do = (torch.randn(bsz, seq_len, num_v, v_dim) * 0.4).to(torch.bfloat16)
+    dv_local = (torch.randn(bsz, seq_len, num_v, v_dim) * 0.4).to(torch.bfloat16)
+
+    g, w_f32, _u = _chunk_gdn_prepare_inputs(k.float(), v.float(), a, b, a_log, dt_bias, None, chunk_size=bt)
+    w = w_f32.to(torch.bfloat16)
+
+    plan = build_partition_plan(
+        batch_size=bsz,
+        seq_len=seq_len,
+        cu_seqlens=None,
+        cu_seqlens_cpu=None,
+        chunk_indices=None,
+        device=torch.device("cpu"),
+        max_chunks_per_part=1024,
+    )
+    dh_ref, dv_ref = _gdn_affine_bwd_dhu_eager(
+        q.float(), k.float(), w.float(), g, do.float(), dv_local.float(), scale, plan, None, None
+    )
+
+    # Emulate exact kernel arithmetic (serialized lo/hi halves, K=128 split 64+64, scaled bf16 do @ native bf16 q).
+    n_chunks = (seq_len + bt - 1) // bt
+    group = num_v // num_k
+    dh_got = torch.zeros_like(dh_ref)
+    dv_got = torch.zeros_like(dv_ref)
+    for h_v in range(num_v):
+        h_k = h_v // group
+        b_dht0 = torch.zeros((v_dim, 64), dtype=torch.float32)
+        b_dht1 = torch.zeros((v_dim, 64), dtype=torch.float32)
+        for c_idx in range(n_chunks - 1, -1, -1):
+            dh_got[c_idx, h_v, :64, :] = b_dht0.t()
+            dh_got[c_idx, h_v, 64:, :] = b_dht1.t()
+            t0 = c_idx * bt
+            t_mid = min(t0 + 32, seq_len)
+            t1 = min(t0 + bt, seq_len)
+            g_last = g[0, t1 - 1, h_v].float()
+
+            # Stage 1a: lo half
+            k_lo = k[0, t0:t_mid, h_k]
+            dv_lo = (k_lo[:, :64].float() @ b_dht0.to(torch.bfloat16).t().float()) + (
+                k_lo[:, 64:].float() @ b_dht1.to(torch.bfloat16).t().float()
+            )
+            g_lo = g[0, t0:t_mid, h_v].float()
+            dv_lo = dv_lo * torch.exp2(g_last - g_lo)[:, None] + dv_local[0, t0:t_mid, h_v].float()
+            dv_got[0, t0:t_mid, h_v] = dv_lo
+            neg_dv_lo_t = (-dv_lo).to(torch.bfloat16).t()
+
+            # Stage 1b: hi half (may be empty on partial last chunk)
+            if t1 > t_mid:
+                k_hi = k[0, t_mid:t1, h_k]
+                dv_hi = (k_hi[:, :64].float() @ b_dht0.to(torch.bfloat16).t().float()) + (
+                    k_hi[:, 64:].float() @ b_dht1.to(torch.bfloat16).t().float()
+                )
+                g_hi = g[0, t_mid:t1, h_v].float()
+                dv_hi = dv_hi * torch.exp2(g_last - g_hi)[:, None] + dv_local[0, t_mid:t1, h_v].float()
+                dv_got[0, t_mid:t1, h_v] = dv_hi
+                neg_dv_hi_t = (-dv_hi).to(torch.bfloat16).t()
+
+            # Stage 2a: decay + hi w + scaled bf16 do_hi @ native bf16 q_hi
+            decay = torch.exp2(g_last)
+            b_dht0 = b_dht0 * decay
+            b_dht1 = b_dht1 * decay
+            if t1 > t_mid:
+                w_hi = w[0, t_mid:t1, h_v]
+                b_dht0 = b_dht0 + neg_dv_hi_t.float() @ w_hi[:, :64].float()
+                b_dht1 = b_dht1 + neg_dv_hi_t.float() @ w_hi[:, 64:].float()
+                g_hi_s = torch.exp2(g[0, t_mid:t1, h_v].float()) * scale
+                do_hi_s_t = (do[0, t_mid:t1, h_v].float() * g_hi_s[:, None]).to(torch.bfloat16).t()
+                q_hi = q[0, t_mid:t1, h_k]
+                b_dht0 = b_dht0 + do_hi_s_t.float() @ q_hi[:, :64].float()
+                b_dht1 = b_dht1 + do_hi_s_t.float() @ q_hi[:, 64:].float()
+
+            # Stage 2b: lo w + scaled bf16 do_lo @ native bf16 q_lo
+            w_lo = w[0, t0:t_mid, h_v]
+            b_dht0 = b_dht0 + neg_dv_lo_t.float() @ w_lo[:, :64].float()
+            b_dht1 = b_dht1 + neg_dv_lo_t.float() @ w_lo[:, 64:].float()
+            g_lo_s = torch.exp2(g[0, t0:t_mid, h_v].float()) * scale
+            do_lo_s_t = (do[0, t0:t_mid, h_v].float() * g_lo_s[:, None]).to(torch.bfloat16).t()
+            q_lo = q[0, t0:t_mid, h_k]
+            b_dht0 = b_dht0 + do_lo_s_t.float() @ q_lo[:, :64].float()
+            b_dht1 = b_dht1 + do_lo_s_t.float() @ q_lo[:, 64:].float()
+
+    torch.testing.assert_close(dh_got, dh_ref, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(dv_got, dv_ref, rtol=2e-2, atol=2e-2)

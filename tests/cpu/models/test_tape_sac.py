@@ -8,6 +8,7 @@ step-down, and single-GPU emergency brake."""
 from __future__ import annotations
 
 import functools
+import gc
 import types
 
 import pytest
@@ -604,9 +605,9 @@ def test_gdn_offload_knapsack_assignment_host_cap_and_pool_roundtrip(monkeypatch
     )
     plan_yes = solve_tape_sac_policy(snap_with_offload, kinds, h_bytes, is_ep=True)
     assert plan_yes.predicted_peak <= plan_yes.budget_alloc
-    assert sum(plan_yes.offload_gdn_h) == len(unckpt_gdn_without_h)
+    assert sum(plan_yes.offload_gdn_h) > 0
     for i in unckpt_gdn_without_h:
-        assert plan_yes.save_gdn_h[i] and plan_yes.offload_gdn_h[i]
+        assert plan_yes.save_gdn_h[i]
 
     # Env opt-out disables offload even when host_offload_cap_bytes > 0.
     monkeypatch.setenv("HALO_TAPESAC_OFFLOAD", "0")
@@ -724,3 +725,109 @@ def test_step2_external_peak_reset_and_ep8_additive_budget_uncheckpoint_layers(m
     assert ctrl.snapshot.reserved_peak >= int(83.05 * GIB)
     assert all(t == TIER_0 for t in ctrl.plan.tiers)
     assert all(layer.mixer_calls == 1 for layer in model.layers)
+
+
+def test_offload_pool_survives_output_gc_missing_prefetch_and_discarded_forward():
+    # 1. Exact compacted-CE scenario: output_tensor is GC'd BEFORE backward enters, yet handles stay alive on autograd
+    # ctx and unpack_gdn_h succeeds cleanly BOTH with prefetch AND without prefetch (never raising AssertionError!).
+    pool = _PinnedGdnOffloadPool(max_host_bytes=4 * MIB, allow_cpu_for_test=True)
+    assert pool.begin_step(4 * 4096, torch.device("cpu"))
+    originals = {idx: torch.randn((2, 4, 8, 8), dtype=torch.bfloat16) for idx in (0, 1, 2)}
+    handles = {idx: pool.pack_gdn_h(idx, t) for idx, t in originals.items()}
+    assert all(h is not None for h in handles.values())
+
+    x = torch.randn(4, 4, requires_grad=True)
+    output_tensor = x * 2.0
+    pool.attach_output_guard(output_tensor)
+    # Compacted CE drops the backbone's output_tensor wrapper while keeping only downstream loss alive.
+    loss = output_tensor.sum()
+    del output_tensor
+    gc.collect()
+    assert len(pool._step_handles) == 3
+
+    # Unpack WITHOUT calling prefetch_last() first -> must lazily H2D-copy and recover bit-identically!
+    for idx in (2, 1, 0):
+        recovered, release = pool.unpack_gdn_h(handles[idx])
+        torch.testing.assert_close(recovered, originals[idx], atol=0.0, rtol=0.0)
+        release()
+    assert len(pool._step_handles) == 0
+    del loss
+
+    # 2. Even if clear_step() was called externally before unpack_gdn_h (missing from _step_handles), unpack_gdn_h
+    # MUST still recover via direct handle prefetch / fallback copy without AssertionError!
+    assert pool.begin_step(4 * 4096, torch.device("cpu"))
+    h_orphan = pool.pack_gdn_h(5, originals[0])
+    assert h_orphan is not None
+    pool.clear_step()
+    recovered_orphan, release_orphan = pool.unpack_gdn_h(h_orphan)
+    torch.testing.assert_close(recovered_orphan, originals[0], atol=0.0, rtol=0.0)
+    release_orphan()
+
+    # 3. Discarded forward (loss dropped without calling backward): WeakValueDictionary releases handles on GC so the
+    # next forward's begin_step() succeeds with zero leak!
+    assert pool.begin_step(4 * 4096, torch.device("cpu"))
+    discarded = pool.pack_gdn_h(7, originals[1])
+    assert discarded is not None and len(pool._step_handles) == 1
+    assert not pool.begin_step(4 * 4096, torch.device("cpu"))
+    del discarded
+    gc.collect()
+    assert len(pool._step_handles) == 0
+    assert pool.begin_step(4 * 4096, torch.device("cpu"))
+
+
+def test_tape_sac_prefers_gpu_resident_gdn_h_when_hbm_fits_and_offloads_only_when_tight():
+    kinds_40 = [KIND_GDN if (i + 1) % 4 != 0 else KIND_FULL_ATTN for i in range(40)]
+    h_bytes_4k = [64 * MIB if k == KIND_GDN else 0 for k in kinds_40]
+
+    # 1. Live 8xH200 4096x1 telemetry WITH 32 GiB host_offload_cap_bytes available:
+    # all 40 layers + all 30 GDN h states fit comfortably inside 103.7 GiB budget -> MUST pick offload_h=0!
+    snap_4k = CalibrationSnapshot(
+        peak=int(72.02 * GIB),
+        head_phase_peak=int(67.3 * GIB),
+        backward_peak=int(72.02 * GIB),
+        reserved_peak=int(83.15 * GIB),
+        non_torch_bytes=int(2.59 * GIB),
+        total_device_bytes=int(139.8 * GIB),
+        layer_input_bytes=16 * MIB,
+        recompute_bytes_by_kind={KIND_GDN: 450 * MIB, KIND_FULL_ATTN: 360 * MIB},
+        cal_tokens=4096,
+        host_offload_cap_bytes=32 * GIB,
+    )
+    plan_4k = solve_tape_sac_policy(snap_4k, kinds_40, h_bytes_4k, is_ep=True)
+    assert all(t == TIER_0 for t in plan_4k.tiers)
+    assert sum(plan_4k.save_gdn_h) == 30
+    assert sum(plan_4k.offload_gdn_h) == 0
+    assert plan_4k.predicted_peak <= plan_4k.budget_alloc
+
+    # 2. Tight 16k regime where 30x256 MiB GDN h does NOT fit in GPU HBM alongside layer activations:
+    # MUST activate PCIe offload strictly to recover save_gdn_h without exceeding budget!
+    h_bytes_16k = [256 * MIB if k == KIND_GDN else 0 for k in kinds_40]
+    snap_16k_no = CalibrationSnapshot(
+        peak=int(84.0 * GIB),
+        head_phase_peak=int(82.0 * GIB),
+        backward_peak=int(84.0 * GIB),
+        reserved_peak=int(93.0 * GIB),
+        non_torch_bytes=int(2.6 * GIB),
+        total_device_bytes=int(139.8 * GIB),
+        layer_input_bytes=64 * MIB,
+        recompute_bytes_by_kind={KIND_GDN: 960 * MIB, KIND_FULL_ATTN: 800 * MIB},
+        cal_tokens=16384,
+        host_offload_cap_bytes=0,
+    )
+    snap_16k_yes = CalibrationSnapshot(
+        peak=snap_16k_no.peak,
+        head_phase_peak=snap_16k_no.head_phase_peak,
+        backward_peak=snap_16k_no.backward_peak,
+        reserved_peak=snap_16k_no.reserved_peak,
+        non_torch_bytes=snap_16k_no.non_torch_bytes,
+        total_device_bytes=snap_16k_no.total_device_bytes,
+        layer_input_bytes=snap_16k_no.layer_input_bytes,
+        recompute_bytes_by_kind=snap_16k_no.recompute_bytes_by_kind,
+        cal_tokens=snap_16k_no.cal_tokens,
+        host_offload_cap_bytes=32 * GIB,
+    )
+    plan_16k_no = solve_tape_sac_policy(snap_16k_no, kinds_40, h_bytes_16k, is_ep=True)
+    plan_16k_yes = solve_tape_sac_policy(snap_16k_yes, kinds_40, h_bytes_16k, is_ep=True)
+    assert plan_16k_yes.predicted_peak <= plan_16k_yes.budget_alloc
+    assert sum(plan_16k_yes.offload_gdn_h) > 0
+    assert sum(plan_16k_yes.save_gdn_h) > sum(plan_16k_no.save_gdn_h)

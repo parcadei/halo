@@ -277,6 +277,7 @@ class _OffloadedGdnHHandle:
         "prev_layer_idx",
         "prefetched",
         "unpacked",
+        "__weakref__",
     )
 
     def __init__(
@@ -320,7 +321,10 @@ class _PinnedGdnOffloadPool:
         self._h2d_stream = None
         self._gpu_ring: list[torch.Tensor | None] = [None, None]
         self._ring_free_evts: list[object | None] = [None, None]
-        self._step_handles: dict[int, _OffloadedGdnHHandle] = {}
+        # WeakValueDictionary tracks handles strictly for the lifetime of autograd ctx.offload_handle:
+        # if a forward output is discarded without calling backward(), handles GC cleanly with zero leak,
+        # and unlike weakref.finalize(output_tensor) it NEVER fires prematurely after compacted CE drops hidden_states!
+        self._step_handles: weakref.WeakValueDictionary[int, _OffloadedGdnHHandle] = weakref.WeakValueDictionary()
         self._step_order: list[int] = []
         self._step_cursor_bytes: int = 0
         self._step_busy: bool = False
@@ -374,11 +378,10 @@ class _PinnedGdnOffloadPool:
             self.clear_step()
 
     def attach_output_guard(self, output_tensor: torch.Tensor | None) -> None:
-        """Arm 1-layer-ahead backward prefetch of the final offloaded GDN layer and leak-proof GC cleanup."""
+        """Arm 1-layer-ahead backward prefetch of the final offloaded GDN layer via a grad_fn backward hook."""
         if output_tensor is None or not output_tensor.requires_grad:
             return
         gen = self._step_gen
-        weakref.finalize(output_tensor, self._clear_if_gen, gen)
         prefetched = [False]
 
         def _prefetch_last_on_bwd(_grad: torch.Tensor):
@@ -439,12 +442,9 @@ class _PinnedGdnOffloadPool:
         self._step_order.append(layer_idx)
         return handle
 
-    def prefetch_layer(self, layer_idx: int | None) -> None:
-        """Issue non-blocking H2D copy for ``layer_idx`` into its 2-slot GPU staging ring slot."""
-        if layer_idx is None:
-            return
-        handle = self._step_handles.get(layer_idx)
-        if handle is None or handle.prefetched or handle.unpacked:
+    def _prefetch_handle(self, handle: _OffloadedGdnHHandle) -> None:
+        """Issue non-blocking H2D copy for ``handle`` directly into its 2-slot GPU staging ring slot."""
+        if handle.prefetched or handle.unpacked:
             return
         handle.prefetched = True
         slot = handle.ring_slot
@@ -466,6 +466,14 @@ class _PinnedGdnOffloadPool:
             gpu_view.copy_(handle.host_view)
         handle.gpu_view = gpu_view
 
+    def prefetch_layer(self, layer_idx: int | None) -> None:
+        """Issue non-blocking H2D copy for ``layer_idx`` into its 2-slot GPU staging ring slot."""
+        if layer_idx is None:
+            return
+        handle = self._step_handles.get(layer_idx)
+        if handle is not None:
+            self._prefetch_handle(handle)
+
     def prefetch_last(self) -> None:
         """Prefetch the last offloaded GDN layer upon backbone backward entry (hides H2D behind final norm/attn)."""
         if self._step_order:
@@ -473,20 +481,33 @@ class _PinnedGdnOffloadPool:
 
     def unpack_gdn_h(self, handle: _OffloadedGdnHHandle) -> tuple[torch.Tensor, Callable[[], None]]:
         """Await H2D completion for ``handle``, kick off 1-layer-ahead prefetch for ``handle.prev_layer_idx``,
-        and return ``(h_gpu, release_slot_fn)``."""
-        if not handle.prefetched:
-            self.prefetch_layer(handle.layer_idx)
-        if handle.device.type == "cuda" and not self._allow_cpu_for_test and handle.h2d_done_evt is not None:
+        and return ``(h_gpu, release_slot_fn)``. Always recovers via direct H2D copy if not pre-staged."""
+        if handle.gpu_view is None:
+            self._prefetch_handle(handle)
+        if handle.device.type == "cuda" and not self._allow_cpu_for_test:
             compute_stream = torch.cuda.current_stream(handle.device)
-            compute_stream.wait_event(handle.h2d_done_evt)
+            if handle.h2d_done_evt is not None:
+                compute_stream.wait_event(handle.h2d_done_evt)
+            elif handle.d2h_done_evt is not None:
+                compute_stream.wait_event(handle.d2h_done_evt)
         # Immediately overlap next-earlier GDN layer's H2D copy into the opposite ring slot!
         if handle.prev_layer_idx is not None:
             self.prefetch_layer(handle.prev_layer_idx)
 
         handle.unpacked = True
-        self._step_handles.pop(handle.layer_idx, None)
+        if self._step_handles.get(handle.layer_idx) is handle:
+            self._step_handles.pop(handle.layer_idx, None)
+        if not self._step_handles:
+            self._step_order.clear()
+            self._step_cursor_bytes = 0
+
         gpu_view = handle.gpu_view
-        assert gpu_view is not None
+        handle.gpu_view = None
+        if gpu_view is None:
+            # Crash-proof fallback if a handle was already unpacked or bypassed the ring.
+            fallback = handle.host_view.to(device=handle.device, dtype=handle.dtype)
+            return fallback, (lambda: None)
+
         slot = handle.ring_slot
         device = handle.device
         released = [False]
@@ -786,7 +807,15 @@ def solve_tape_sac_policy(
                     save_h_r[i] = True
                     offload_r[i] = True
                     used_host += aligned_h
-                    total_gain += _TIER_0_EXTRA_GAIN_WITH_H
+                    # TIER_0 already counted _TIER_0_EXTRA_GAIN_NO_H; never double-count gain over GPU-resident
+                    # save_h, and subtract a tiny PCIe tie-break penalty so GPU-resident save_h always wins when
+                    # HBM has room.
+                    delta_gain = (
+                        (_TIER_0_EXTRA_GAIN_WITH_H - _TIER_0_EXTRA_GAIN_NO_H)
+                        if tiers_r[i] == TIER_0
+                        else _TIER_0_EXTRA_GAIN_WITH_H
+                    )
+                    total_gain += delta_gain - 1e-3
 
         return tiers_r, tuple(save_h_r), tuple(offload_r), used, total_gain
 
@@ -795,25 +824,47 @@ def solve_tape_sac_policy(
         avail_extra, offload_gdn_free=False, host_cap_bytes=0
     )
 
-    # Plan B: reserve one shared 2-slot GPU staging ring and offload GDN saved_h to bounded pinned host DRAM.
-    # Adopted strictly when it yields higher total recompute gain (e.g. tight 8k/16k/32k/max EP8 regimes).
+    # Plan B: reserve one shared 2-slot GPU staging ring and offload only GDN saved_h states that do not fit HBM.
+    # Adopted strictly when it yields higher total recompute gain (e.g. tight 8k/16k/32k/max EP8 regimes), and any
+    # leftover GPU slack promotes offloaded layers back to GPU-resident HBM so PCIe traffic is strictly minimal.
     host_cap = snapshot.host_offload_cap_bytes if _env_offload_enabled() else 0
     gdn_h_sizes = [
         int(gdn_h_bytes[i] * scale)
         for i in range(num_calls)
         if layer_kinds[i] == KIND_GDN and i < len(gdn_h_bytes) and gdn_h_bytes[i] > 0
     ]
-    if host_cap > 0 and gdn_h_sizes:
+    all_t0_with_h = all(t == TIER_0 for t in tiers) and all(
+        save_h_flags[i]
+        for i in range(num_calls)
+        if layer_kinds[i] == KIND_GDN and i < len(gdn_h_bytes) and gdn_h_bytes[i] > 0
+    )
+    if host_cap > 0 and gdn_h_sizes and not all_t0_with_h:
         ring_bytes = 2 * max(gdn_h_sizes)
         if avail_extra >= ring_bytes:
             t_b, sh_b, off_b, used_b, gain_b = _run_knapsack(
                 avail_extra - ring_bytes, offload_gdn_free=True, host_cap_bytes=host_cap
             )
             if any(off_b) and gain_b > best_gain + 1e-6:
-                tiers = t_b
-                save_h_flags = sh_b
-                offload_h_flags = off_b
-                used_bytes = used_b + ring_bytes
+                off_b_list = list(off_b)
+                slack = max(0, (avail_extra - ring_bytes) - used_b)
+                for i in range(num_calls):
+                    if not off_b_list[i]:
+                        continue
+                    h_b = int(gdn_h_bytes[i] * scale) if i < len(gdn_h_bytes) else 0
+                    if 0 < h_b <= slack:
+                        off_b_list[i] = False
+                        used_b += h_b
+                        slack -= h_b
+                if any(off_b_list):
+                    tiers = t_b
+                    save_h_flags = sh_b
+                    offload_h_flags = tuple(off_b_list)
+                    used_bytes = used_b + ring_bytes
+                else:
+                    tiers = t_b
+                    save_h_flags = sh_b
+                    offload_h_flags = (False,) * num_calls
+                    used_bytes = used_b
 
     padded_extra = int(used_bytes * EXTRA_SAFETY_MARGIN)
     predicted_peak = max(snapshot.peak, base_active_peak + padded_extra)
