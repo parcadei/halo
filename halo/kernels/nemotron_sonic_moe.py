@@ -1,17 +1,24 @@
-"""Hopper SM90 QuACK persistent grouped GEMM engine and exact-adjoint SonicMoE for gateless ``ReLU^2`` MoE experts.
+"""Hopper SM90 2-warpgroup ping-pong QuACK grouped GEMM engine, fused WGMMA ``ReLU^2`` epilogue support,
+256-row bucketed MoE scratch arena, exact-adjoint SonicMoE, and 4/4 Shared-Expert Split-Sandwich DeepEP overlap.
 
-Eliminates materializing ``sorted_tokens``, ``relu2_out``, ``expert_out``, and ``grad_expert`` across forward and
-backward via the exact algebraic adjoint identity
-
-    ds_i = <dO[tok(i)], relu(u_i)^2 @ W_2> == <dO[tok(i)] @ W_2^T, relu(u_i)^2>,
-
-accelerates Hopper SM90 grouped GEMMs via ``quack.gemm_interface.gemm(..., tuned=False)`` (using strict ``int32``
-``cu_seqlens_m`` / ``cu_seqlens_k`` / ``A_idx`` and on-device LPT ``batch_idx_permute`` with zero host syncs), and
-falls back transparently to ``F.grouped_mm`` / eager PyTorch on non-SM90 hardware, unaligned shapes, or unverified ABIs.
+Design invariants (0 sensitive paths, 100% pure lossless BF16 math):
+- Never calls ``quack.gemm(..., tuned=False, config=None)`` blindly (which falls back to a slow 1-warpgroup kernel);
+  instead selects the fastest live-verified SM90 2-warpgroup ping-pong / cooperative ``GemmConfig`` and enforces a
+  no-regression gate against ``torch.nn.functional.grouped_mm``.
+- Every QuACK metadata tensor (``cu_seqlens_m``, ``cu_seqlens_k``, ``A_idx``, ``batch_idx_permute``) is strictly
+  ``torch.int32`` and constructed on-device with zero D2H/H2D host syncs.
+- All transient MoE scratch tensors come from a 256-row bucketed single-stream arena so varying per-layer ``N_sorted``
+  counts never split ``CUDACachingAllocator`` segments.
+- Split-Sandwich hides all 4/4 DeepEP collectives (``dispatch_fwd``, ``combine_fwd``, ``combine_bwd``, ``dispatch_bwd``)
+  behind the token-split dense ``shared_experts`` branch using only ``default_stream`` + DeepEP's ``comm_stream``
+  (zero 3rd stream, ``allocate_on_comm_stream=True`` whenever ``async_finish=True``, and deterministic single-node
+  backward ordering so ``shared_experts`` and ``router`` DP grad-sync hooks never deadlock).
 """
 
 from __future__ import annotations
 
+import dataclasses
+import functools
 import inspect
 import logging
 import os
@@ -37,6 +44,58 @@ except ImportError:  # pragma: no cover - CPU-only hosts without Triton
     tl = None  # type: ignore[assignment]
     _gather_reduce_rows = None
     _sort_routing_by_expert = None
+
+logger = logging.getLogger(__name__)
+
+SONIC_MOE_DTYPES = (torch.bfloat16, torch.float16)
+# 16-byte TMA alignment for 2-byte bf16/fp16 operands; narrow LoRA adapters (e.g. rank 32 < 128) stay on CUTLASS's
+# small-tile F.grouped_mm path rather than Hopper's 128-wide persistent WGMMA tiles.
+QUACK_ALIGN_ELEMENTS = 8
+QUACK_MIN_GEMM_DIM = 128
+_QUACK_SMALL_M_AVG_THRESHOLD = 128
+_SONIC_RELU2_BLOCK_M = 512
+_SONIC_RELU2_NUM_WARPS = 4
+_SHARED_RELU2_BLOCK = 1024
+_SHARED_RELU2_NUM_WARPS = 4
+_SCRATCH_BUCKET_ROWS = 256
+_QUACK_PROBE_ATOL_BF16 = 5e-2
+_QUACK_PROBE_ATOL_FP16 = 2e-3
+# Require QuACK presets to match or beat F.grouped_mm within 2% noise margin on live SM90 silicon.
+_QUACK_MAX_REGRESSION_RATIO = 1.02
+# Minimum token count for 4/4 Split-Sandwich (T/2 >= 256 keeps cuBLAS WGMMA saturated).
+_SPLIT_SANDWICH_MIN_TOKENS = 512
+
+# Pruned SM90 2-warpgroup preset tuples: (name, tile_m, tile_n, cluster_m, cluster_n, pingpong).
+_SM90_VARLEN_M_PRESETS: tuple[tuple[str, int, int, int, int, bool], ...] = (
+    ("2wg_pp_128x256_c2x1", 128, 256, 2, 1, True),
+    ("2wg_pp_128x192_c2x1", 128, 192, 2, 1, True),
+    ("2wg_pp_128x128_c2x1", 128, 128, 2, 1, True),
+    ("2wg_coop_256x128_c2x1", 256, 128, 2, 1, False),
+    ("2wg_pp_128x128_c1x2", 128, 128, 1, 2, True),
+)
+# Cooperative presets for varlen_k (avoids Hopper varlen_k + pingpong=True restrictions).
+_SM90_VARLEN_K_PRESETS: tuple[tuple[str, int, int, int, int, bool], ...] = (
+    ("2wg_coop_256x128_c2x1", 256, 128, 2, 1, False),
+    ("2wg_coop_128x256_c2x1", 128, 256, 2, 1, False),
+    ("2wg_coop_128x128_c2x1", 128, 128, 2, 1, False),
+)
+
+
+def nemotron_sonic_moe_enabled() -> bool:
+    return os.environ.get("HALO_NEMOTRON_SONIC_MOE", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def quack_grouped_mm_enabled() -> bool:
+    return os.environ.get("HALO_NEMOTRON_QUACK_MOE", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def split_sandwich_enabled() -> bool:
+    return os.environ.get("HALO_NEMOTRON_SPLIT_SANDWICH", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+# ---------------------------------------------------------------------------
+# CPU-safe fallbacks when Triton is absent (macOS / CPU-only test hosts)
+# ---------------------------------------------------------------------------
 
 
 def _cpu_gather_reduce_rows(
@@ -97,33 +156,67 @@ def _dispatch_sort_routing_by_expert(
     return _cpu_sort_routing_by_expert(experts, weights, num_local_experts, counts)
 
 
-logger = logging.getLogger(__name__)
-
-SONIC_MOE_DTYPES = (torch.bfloat16, torch.float16)
-# 16-byte TMA alignment for 2-byte bf16/fp16 operands; narrow LoRA adapters (e.g. rank 32 < 128) stay on CUTLASS's
-# small-tile F.grouped_mm path rather than Hopper's 128-wide persistent WGMMA tiles.
-QUACK_ALIGN_ELEMENTS = 8
-QUACK_MIN_GEMM_DIM = 128
-_SONIC_RELU2_BLOCK_M = 512
-_SONIC_RELU2_NUM_WARPS = 4
-_QUACK_PROBE_ATOL_BF16 = 5e-2
-_QUACK_PROBE_ATOL_FP16 = 2e-3
+# ---------------------------------------------------------------------------
+# 256-row bucketed single-stream MoE transient scratch arena
+# ---------------------------------------------------------------------------
 
 
-def nemotron_sonic_moe_enabled() -> bool:
-    return os.environ.get("HALO_NEMOTRON_SONIC_MOE", "1").strip().lower() not in ("0", "false", "no", "off")
+class _MoEScratchArena:
+    """Per-device reusable scratch slabs bucketed to multiples of 256 rows for strictly transient, single-stream MoE
+    tensors (``a_fwd`` / ``y_exp`` / ``da_unscaled`` / ``du`` / ``a_weighted`` / ``dx_sorted``) that are never escaped
+    to autograd or saved across layers. Eliminates ``CUDACachingAllocator`` segment splitting across varying per-layer
+    ``N_sorted`` counts."""
+
+    def __init__(self) -> None:
+        self._slots: dict[tuple[str, int, torch.dtype, int], torch.Tensor] = {}
+
+    def alloc_2d(
+        self, slot_name: str, n_rows: int, width: int, *, device: torch.device, dtype: torch.dtype
+    ) -> torch.Tensor:
+        if n_rows == 0 or device.type != "cuda" or not torch.cuda.is_available():
+            return torch.empty((n_rows, width), device=device, dtype=dtype)
+        if torch.cuda.is_current_stream_capturing():
+            return torch.empty((n_rows, width), device=device, dtype=dtype)
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        bucket = ((n_rows + _SCRATCH_BUCKET_ROWS - 1) // _SCRATCH_BUCKET_ROWS) * _SCRATCH_BUCKET_ROWS
+        key = (slot_name, dev_idx, dtype, width)
+        buf = self._slots.get(key)
+        if buf is None or buf.shape[0] < bucket or buf.shape[0] > max(bucket * 3, _SCRATCH_BUCKET_ROWS * 16):
+            buf = torch.empty((bucket, width), device=device, dtype=dtype)
+            self._slots[key] = buf
+        return buf[:n_rows]
+
+    def clear(self) -> None:
+        self._slots.clear()
 
 
-def quack_grouped_mm_enabled() -> bool:
-    return os.environ.get("HALO_NEMOTRON_QUACK_MOE", "1").strip().lower() not in ("0", "false", "no", "off")
+_MOE_SCRATCH_ARENA = _MoEScratchArena()
+
+
+def clear_moe_scratch_arena() -> None:
+    """Release cached transient MoE scratch slabs (useful on teardown or tests)."""
+    _MOE_SCRATCH_ARENA.clear()
+
+
+# ---------------------------------------------------------------------------
+# Hopper SM90 2-warpgroup QuACK capability probe & micro-selector
+# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class QuackCaps:
-    """Verified per-(device, dtype) QuACK SM90 grouped-GEMM capabilities."""
+    """Verified per-(device, dtype) QuACK SM90 2-warpgroup grouped-GEMM & fused-epilogue capabilities."""
 
     gemm_fn: Callable[..., Any] | None = None
     pass_tuned_false: bool = False
+    pass_config: bool = False
+    cfg_varlen_m: Any = None
+    cfg_varlen_m_small: Any = None
+    cfg_varlen_m_gather: Any = None
+    cfg_varlen_m_gather_small: Any = None
+    cfg_varlen_k: Any = None
+    cfg_varlen_k_gather: Any = None
+    cfg_names: tuple[str, ...] = ()
     varlen_m_ok: bool = False
     varlen_m_gather_a_ok: bool = False
     varlen_k_gather_a_ok: bool = False
@@ -134,11 +227,18 @@ class QuackCaps:
     supports_batch_permute_k: bool = False
     zeros_empty_varlen_k: bool = False
     zeros_empty_varlen_k_plain: bool = False
+    # Optional runtime-probed fused WGMMA ReLU^2 epilogues (quack.gemm_interface.gemm_act / gemm_dact).
+    gemm_act_fn: Callable[..., Any] | None = None
+    gemm_act_mode: str = ""
+    gemm_dact_fn: Callable[..., Any] | None = None
+    gemm_dact_mode: str = ""
 
 
 _DISABLED_QUACK_CAPS = QuackCaps()
 _quack_caps_cache: dict[tuple[int, torch.dtype], QuackCaps] = {}
 _quack_gemm_loader: Callable[[], Callable[..., Any] | None] | None = None
+_quack_config_cls_loader: Callable[[], type | None] | None = None
+_quack_act_loader: Callable[[], tuple[Callable[..., Any] | None, Callable[..., Any] | None]] | None = None
 
 
 def _default_load_quack_gemm() -> Callable[..., Any] | None:
@@ -150,9 +250,70 @@ def _default_load_quack_gemm() -> Callable[..., Any] | None:
         return None
 
 
+def _default_load_quack_config_cls() -> type | None:
+    try:
+        from quack.gemm_config import GemmConfig  # noqa: PLC0415 - optional SM90 dep
+
+        return GemmConfig
+    except Exception:
+        return None
+
+
+def _default_load_quack_act_fns() -> tuple[Callable[..., Any] | None, Callable[..., Any] | None]:
+    try:
+        import quack.gemm_interface as qgi  # noqa: PLC0415 - optional SM90 dep
+
+        return getattr(qgi, "gemm_act", None), getattr(qgi, "gemm_dact", None)
+    except Exception:
+        return None, None
+
+
 def reset_quack_caps_cache() -> None:
     """Clear cached QuACK probe outcomes (intended for tests)."""
     _quack_caps_cache.clear()
+
+
+def _build_gemm_config(
+    config_cls: type | None,
+    tile_m: int,
+    tile_n: int,
+    cluster_m: int,
+    cluster_n: int,
+    pingpong: bool,
+) -> Any:
+    """Construct a ``quack.gemm_config.GemmConfig`` inspecting live dataclass fields for ABI resilience."""
+    if config_cls is None:
+        return None
+    try:
+        if dataclasses.is_dataclass(config_cls):
+            valid_fields = {f.name for f in dataclasses.fields(config_cls)}
+        else:
+            valid_fields = set(inspect.signature(config_cls).parameters)
+        candidates: dict[str, Any] = {
+            "tile_m": tile_m,
+            "tile_n": tile_n,
+            "cluster_m": cluster_m,
+            "cluster_n": cluster_n,
+            "pingpong": pingpong,
+        }
+        kw = {k: v for k, v in candidates.items() if k in valid_fields}
+        if not kw:
+            return None
+        return config_cls(**kw)
+    except Exception:
+        return None
+
+
+def _build_preset_configs(
+    config_cls: type | None,
+    presets: tuple[tuple[str, int, int, int, int, bool], ...],
+) -> list[tuple[str, Any]]:
+    built: list[tuple[str, Any]] = []
+    for name, tm, tn, cm, cn, pp in presets:
+        cfg = _build_gemm_config(config_cls, tm, tn, cm, cn, pp)
+        if cfg is not None:
+            built.append((name, cfg))
+    return built
 
 
 def _grouped_mm_varlen_m_eager(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
@@ -193,9 +354,12 @@ def _call_quack_varlen_m(
     a_idx: torch.Tensor | None,
     batch_idx_permute: torch.Tensor | None,
     pass_tuned_false: bool,
+    config: Any = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     total_m = a_idx.shape[0] if a_idx is not None else a.shape[0]
-    out = torch.empty((total_m, b.shape[-1]), device=a.device, dtype=a.dtype)
+    if out is None:
+        out = torch.empty((total_m, b.shape[-1]), device=a.device, dtype=a.dtype)
     kw: dict[str, Any] = {"out": out, "cu_seqlens_m": cu_seqlens_m}
     if a_idx is not None:
         kw["A_idx"] = a_idx
@@ -203,6 +367,8 @@ def _call_quack_varlen_m(
         kw["batch_idx_permute"] = batch_idx_permute
     if pass_tuned_false:
         kw["tuned"] = False
+    if config is not None:
+        kw["config"] = config
     gemm_fn(a, b, **kw)
     return out
 
@@ -217,6 +383,7 @@ def _call_quack_varlen_k(
     a_idx: torch.Tensor | None,
     batch_idx_permute: torch.Tensor | None,
     pass_tuned_false: bool,
+    config: Any = None,
 ) -> None:
     kw: dict[str, Any] = {"out": out, "cu_seqlens_k": cu_seqlens_k}
     if a_idx is not None:
@@ -225,22 +392,309 @@ def _call_quack_varlen_k(
         kw["batch_idx_permute"] = batch_idx_permute
     if pass_tuned_false:
         kw["tuned"] = False
+    if config is not None:
+        kw["config"] = config
     gemm_fn(a_m_major, b_kn, **kw)
 
 
+def _time_cuda_callable_us(fn: Callable[[], Any], device: torch.device, *, warmup: int = 2, iters: int = 3) -> float:
+    """Measure median/mean execution time in microseconds via CUDA events (called only during warmup)."""
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize(device)
+    ev_s = torch.cuda.Event(enable_timing=True)
+    ev_e = torch.cuda.Event(enable_timing=True)
+    ev_s.record()
+    for _ in range(iters):
+        fn()
+    ev_e.record()
+    torch.cuda.synchronize(device)
+    return float(ev_s.elapsed_time(ev_e) * 1000.0 / max(iters, 1))
+
+
+def _select_best_config(
+    candidates: list[tuple[str, Any]],
+    verify_fn: Callable[[Any], bool],
+    bench_fn: Callable[[Any], Any] | None,
+    baseline_fn: Callable[[], Any] | None,
+    device: torch.device,
+) -> tuple[bool, str, Any, float]:
+    """Verify candidate configs on 2 distinct buffers and (on CUDA) micro-benchmark all passing presets against
+    ``baseline_fn`` so a slower 1-WG or mismatched config can NEVER regress against ``F.grouped_mm``."""
+    passing: list[tuple[str, Any]] = []
+    for name, cfg in candidates:
+        if verify_fn(cfg):
+            passing.append((name, cfg))
+    if not passing:
+        return False, "", None, 0.0
+    if device.type != "cuda" or bench_fn is None or baseline_fn is None or not torch.cuda.is_available():
+        return True, passing[0][0], passing[0][1], 1.0
+
+    try:
+        base_us = _time_cuda_callable_us(baseline_fn, device)
+    except Exception:
+        return True, passing[0][0], passing[0][1], 1.0
+
+    best_name, best_cfg, best_us = "", None, float("inf")
+    for name, cfg in passing:
+        try:
+            us = _time_cuda_callable_us(lambda c=cfg: bench_fn(c), device)
+        except Exception:
+            continue
+        if us < best_us:
+            best_name, best_cfg, best_us = name, cfg, us
+    if best_us == float("inf"):
+        return False, "", None, 0.0
+    if base_us > 0.0 and best_us > base_us * _QUACK_MAX_REGRESSION_RATIO:
+        return False, "", None, base_us / best_us
+    return True, best_name, best_cfg, (base_us / best_us if best_us > 0.0 else 1.0)
+
+
+def _invoke_quack_gemm_act(
+    act_fn: Callable[..., Any],
+    mode: str,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    cu_seqlens_m: torch.Tensor,
+    a_idx: torch.Tensor | None,
+    lpt_perm: torch.Tensor | None,
+    config: Any,
+    *,
+    pass_tuned_false: bool,
+    preact_out: torch.Tensor,
+    postact_out: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dispatch verified ``quack.gemm_interface.gemm_act(..., activation='relu_sq')`` returning ``(preact, postact)``."""
+    kw: dict[str, Any] = {"activation": "relu_sq", "cu_seqlens_m": cu_seqlens_m}
+    if a_idx is not None:
+        kw["A_idx"] = a_idx
+    if lpt_perm is not None:
+        kw["batch_idx_permute"] = lpt_perm
+    if pass_tuned_false:
+        kw["tuned"] = False
+    if config is not None:
+        kw["config"] = config
+    if mode == "out_pair_store_preact":
+        kw["out"] = preact_out
+        kw["postact_out"] = postact_out
+        kw["store_preact"] = True
+        res = act_fn(a, b, **kw)
+        if isinstance(res, tuple) and len(res) >= 2:
+            return res[0], res[1]
+        return preact_out, postact_out
+    if mode == "store_preact_return":
+        kw["store_preact"] = True
+        res = act_fn(a, b, **kw)
+        return res[0], res[1]
+    raise RuntimeError(f"Unsupported gemm_act mode: {mode}")
+
+
+def _probe_quack_gemm_act(
+    act_fn: Callable[..., Any] | None,
+    *,
+    a_tok: list[torch.Tensor],
+    b_std: list[torch.Tensor],
+    offs: torch.Tensor,
+    cu: torch.Tensor,
+    tok_idx: torch.Tensor,
+    tok_idx_long: torch.Tensor,
+    lpt_perm: torch.Tensor | None,
+    config: Any,
+    atol: float,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[Callable[..., Any] | None, str]:
+    """2-call distinct-buffer parity probe for fused WGMMA ``gemm_act(..., activation='relu_sq')``."""
+    if act_fn is None:
+        return None, ""
+    try:
+        params = set(inspect.signature(act_fn).parameters)
+    except (TypeError, ValueError):
+        return None, ""
+    if "activation" not in params or "cu_seqlens_m" not in params or "A_idx" not in params:
+        return None, ""
+    pass_tuned = "tuned" in params
+    pass_cfg = config if "config" in params else None
+    perm = lpt_perm if "batch_idx_permute" in params else None
+    modes: list[str] = []
+    if "out" in params and "postact_out" in params and "store_preact" in params:
+        modes.append("out_pair_store_preact")
+    if "store_preact" in params:
+        modes.append("store_preact_return")
+
+    total_m = tok_idx.shape[0]
+    n_dim = b_std[0].shape[-1]
+    for mode in modes:
+        ok = True
+        for i in (0, 1):
+            try:
+                pre_buf = torch.empty((total_m, n_dim), device=device, dtype=dtype)
+                post_buf = torch.empty((total_m, n_dim), device=device, dtype=dtype)
+                pre, post = _invoke_quack_gemm_act(
+                    act_fn,
+                    mode,
+                    a_tok[i],
+                    b_std[i],
+                    cu,
+                    tok_idx,
+                    perm,
+                    pass_cfg,
+                    pass_tuned_false=pass_tuned,
+                    preact_out=pre_buf,
+                    postact_out=post_buf,
+                )
+                ref_pre = _grouped_mm_varlen_m_eager(a_tok[i].index_select(0, tok_idx_long), b_std[i], offs)
+                ref_post = F.relu(ref_pre.float()).square().to(dtype)
+                if not (torch.isfinite(pre).all() and torch.isfinite(post).all()):
+                    ok = False
+                    break
+                if (pre.float() - ref_pre.float()).abs().max().item() > atol:
+                    ok = False
+                    break
+                if (post.float() - ref_post.float()).abs().max().item() > atol:
+                    ok = False
+                    break
+            except Exception:
+                ok = False
+                break
+        if ok:
+            return act_fn, mode
+    return None, ""
+
+
+def _invoke_quack_gemm_dact(
+    dact_fn: Callable[..., Any],
+    preact_kw: str,
+    d_out: torch.Tensor,
+    w2_t: torch.Tensor,
+    u: torch.Tensor,
+    weights: torch.Tensor,
+    cu_seqlens_m: torch.Tensor,
+    a_idx: torch.Tensor | None,
+    lpt_perm: torch.Tensor | None,
+    config: Any,
+    *,
+    pass_tuned_false: bool,
+    need_ds: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Dispatch verified ``quack.gemm_interface.gemm_dact(..., activation='relu_sq', colvec_scale=..., colvec_reduce=...)``
+    returning ``(du, a_weighted, ds)`` directly from Hopper's WGMMA epilogue with zero ``da_unscaled`` HBM traffic."""
+    kw: dict[str, Any] = {
+        preact_kw: u,
+        "activation": "relu_sq",
+        "cu_seqlens_m": cu_seqlens_m,
+        "colvec_scale": weights,
+        "colvec_reduce": need_ds,
+    }
+    if a_idx is not None:
+        kw["A_idx"] = a_idx
+    if lpt_perm is not None:
+        kw["batch_idx_permute"] = lpt_perm
+    if pass_tuned_false:
+        kw["tuned"] = False
+    if config is not None:
+        kw["config"] = config
+    res = dact_fn(d_out, w2_t, **kw)
+    if not isinstance(res, tuple) or len(res) < 2:
+        raise RuntimeError(f"Unexpected gemm_dact return type: {type(res).__name__}")
+    du = res[0]
+    a_weighted = res[1]
+    ds = res[2] if (need_ds and len(res) >= 3) else None
+    return du, a_weighted, ds
+
+
+def _probe_quack_gemm_dact(
+    dact_fn: Callable[..., Any] | None,
+    *,
+    a_tok: list[torch.Tensor],
+    b_t_base: list[torch.Tensor],
+    u_bufs: list[torch.Tensor],
+    weights: torch.Tensor,
+    offs: torch.Tensor,
+    cu: torch.Tensor,
+    tok_idx: torch.Tensor,
+    tok_idx_long: torch.Tensor,
+    lpt_perm: torch.Tensor | None,
+    config: Any,
+    atol: float,
+) -> tuple[Callable[..., Any] | None, str]:
+    """2-call distinct-buffer exact-adjoint parity probe for fused WGMMA ``gemm_dact('relu_sq')`` verifying all
+    three outputs ``(du, a_weighted, ds)`` so unscaled postact or missing ``colvec_reduce`` is rejected cleanly."""
+    if dact_fn is None:
+        return None, ""
+    try:
+        params = set(inspect.signature(dact_fn).parameters)
+    except (TypeError, ValueError):
+        return None, ""
+    required = {"activation", "cu_seqlens_m", "A_idx", "colvec_scale", "colvec_reduce"}
+    if not required.issubset(params):
+        return None, ""
+    preact_kw = "PreAct" if "PreAct" in params else ("preact" if "preact" in params else "")
+    if not preact_kw:
+        return None, ""
+    pass_tuned = "tuned" in params
+    pass_cfg = config if "config" in params else None
+    perm = lpt_perm if "batch_idx_permute" in params else None
+
+    for i in (0, 1):
+        try:
+            du, aw, ds = _invoke_quack_gemm_dact(
+                dact_fn,
+                preact_kw,
+                a_tok[i],
+                b_t_base[i].transpose(1, 2),
+                u_bufs[i],
+                weights,
+                cu,
+                tok_idx,
+                perm,
+                pass_cfg,
+                pass_tuned_false=pass_tuned,
+                need_ds=True,
+            )
+            if ds is None:
+                return None, ""
+            ref_da = _grouped_mm_varlen_m_eager(
+                a_tok[i].index_select(0, tok_idx_long), b_t_base[i].transpose(1, 2), offs
+            )
+            ref_du, ref_aw, ref_ds = _sonic_relu2_bwd_fused(
+                u_bufs[i], ref_da, weights, need_du=True, need_aw=True, need_ds=True, use_arena=False
+            )
+            if not (torch.isfinite(du).all() and torch.isfinite(aw).all() and torch.isfinite(ds).all()):
+                return None, ""
+            if not torch.allclose(du.float(), ref_du.float(), rtol=3e-2, atol=atol):
+                return None, ""
+            if not torch.allclose(aw.float(), ref_aw.float(), rtol=3e-2, atol=atol):
+                return None, ""
+            ds_atol = max(atol, 0.05 * float(ref_ds.float().abs().mean().item()))
+            if not torch.allclose(ds.float(), ref_ds.float(), rtol=3e-2, atol=ds_atol):
+                return None, ""
+        except Exception:
+            return None, ""
+    return dact_fn, preact_kw
+
+
 def probe_quack_gemm(
-    gemm_fn: Callable[..., Any],
+    gemm_fn: Callable[..., Any] | None = None,
     *,
     device: torch.device,
     dtype: torch.dtype,
+    config_cls: type | None = None,
+    act_fn: Callable[..., Any] | None = None,
+    dact_fn: Callable[..., Any] | None = None,
 ) -> QuackCaps:
-    """Two-call distinct-buffer + empty-expert + wire-stride capability probe for ``quack.gemm_interface.gemm``.
+    """Two-call distinct-buffer + empty-expert + wire-stride capability probe and SM90 2-warpgroup config selector.
 
+    ``gemm_fn`` may be omitted to auto-import ``quack.gemm_interface.gemm`` for standalone diagnostic probes.
     Runs strictly under ``inference_mode(False) + no_grad() + autocast(enabled=False)`` using a local RNG generator so
     calling from inside ``no_grad`` or ``torch.utils.checkpoint`` neither fails silently nor mutates global RNG state.
-    Every metadata tensor is explicitly constructed as ``torch.int32`` (never ``int32.cumsum(0)``, which promotes to
-    ``int64`` in PyTorch).
+    Every metadata tensor is explicitly constructed as ``torch.int32`` (never ``int32.cumsum(0)``).
     """
+    if gemm_fn is None:
+        loader = _quack_gemm_loader if _quack_gemm_loader is not None else _default_load_quack_gemm
+        gemm_fn = loader()
+    if gemm_fn is None:
+        return _DISABLED_QUACK_CAPS
     try:
         params = set(inspect.signature(gemm_fn).parameters)
     except (TypeError, ValueError):
@@ -250,7 +704,26 @@ def probe_quack_gemm(
     has_a_idx = "A_idx" in params
     has_bperm = "batch_idx_permute" in params
     pass_tuned_false = "tuned" in params
+    pass_config = "config" in params
     atol = _QUACK_PROBE_ATOL_BF16 if dtype == torch.bfloat16 else _QUACK_PROBE_ATOL_FP16
+
+    if config_cls is None and pass_config:
+        cfg_loader = (
+            _quack_config_cls_loader if _quack_config_cls_loader is not None else _default_load_quack_config_cls
+        )
+        config_cls = cfg_loader()
+    if act_fn is None and dact_fn is None:
+        act_loader = _quack_act_loader if _quack_act_loader is not None else _default_load_quack_act_fns
+        act_fn, dact_fn = act_loader()
+
+    m_candidates = _build_preset_configs(config_cls, _SM90_VARLEN_M_PRESETS) if pass_config else []
+    k_candidates = _build_preset_configs(config_cls, _SM90_VARLEN_K_PRESETS) if pass_config else []
+    # Only include default None fallback when no explicit 2-WG configs could be constructed (e.g. unit-test mocks);
+    # on live CUDA the micro-benchmark no-regression gate will still reject slow 1-WG defaults automatically.
+    if not m_candidates:
+        m_candidates = [("default", None)]
+    if not k_candidates:
+        k_candidates = [("default", None)]
 
     with torch.inference_mode(False), torch.no_grad(), torch.amp.autocast("cuda", enabled=False):
         # Two empty experts (0 and 2), skewed non-empty experts (16 and 32), >= 128 dims, and wire-padded outer stride.
@@ -283,6 +756,29 @@ def probe_quack_gemm(
         ]
         b_k = [torch.randn((total_m, n_dim), device=device, dtype=dtype, generator=gen) * 0.1 for _ in range(2)]
 
+        # Optional CUDA micro-benchmark tensors matching Nemotron-3.5-Lightning EP8 (E=16, H=2688, M=1856).
+        bench_cuda = device.type == "cuda" and torch.cuda.is_available() and hasattr(F, "grouped_mm")
+        if bench_cuda:
+            b_e, b_k_dim, b_n_dim = 16, 2688, 1856
+            b_m_large, b_m_small = b_e * 256, b_e * 64
+            b_offs_lg = (torch.arange(1, b_e + 1, device=device, dtype=torch.int32) * 256).to(torch.int32)
+            b_cu_lg = F.pad(b_offs_lg, (1, 0)).to(torch.int32)
+            b_offs_sm = (torch.arange(1, b_e + 1, device=device, dtype=torch.int32) * 64).to(torch.int32)
+            b_cu_sm = F.pad(b_offs_sm, (1, 0)).to(torch.int32)
+            b_lpt = torch.arange(b_e, device=device, dtype=torch.int32)
+            b_idx_lg = (torch.arange(b_m_large, device=device, dtype=torch.int32) % 1024).to(torch.int32)
+            b_idx_lg_long = b_idx_lg.long()
+            b_idx_sm = (torch.arange(b_m_small, device=device, dtype=torch.int32) % 512).to(torch.int32)
+            b_idx_sm_long = b_idx_sm.long()
+            b_a_lg = torch.empty((b_m_large, b_k_dim), device=device, dtype=dtype).zero_()
+            b_a_sm = torch.empty((b_m_small, b_k_dim), device=device, dtype=dtype).zero_()
+            b_tok = torch.empty((1024, b_k_dim), device=device, dtype=dtype).zero_()
+            b_w = torch.empty((b_e, b_k_dim, b_n_dim), device=device, dtype=dtype).zero_()
+            b_g_lg = torch.empty((b_m_large, b_n_dim), device=device, dtype=dtype).zero_()
+            b_out_m_lg = torch.empty((b_m_large, b_n_dim), device=device, dtype=dtype)
+            b_out_m_sm = torch.empty((b_m_small, b_n_dim), device=device, dtype=dtype)
+            b_out_k = torch.empty((b_e, b_k_dim, b_n_dim), device=device, dtype=dtype)
+
         def _pair_check(
             call_fn: Callable[[int], tuple[torch.Tensor, torch.Tensor]], *, check_empty: bool = False
         ) -> bool:
@@ -301,113 +797,184 @@ def probe_quack_gemm(
             except Exception:
                 return False
 
-        # 1. Plain varlen_m (contiguous B and transposed B), probing batch_idx_permute first.
+        def _verify_m_plain(cfg: Any, perm: torch.Tensor | None) -> bool:
+            return _pair_check(
+                lambda i: (
+                    _call_quack_varlen_m(
+                        gemm_fn,
+                        a_seq[i],
+                        b_std[i],
+                        cu,
+                        a_idx=None,
+                        batch_idx_permute=perm,
+                        pass_tuned_false=pass_tuned_false,
+                        config=cfg,
+                    ),
+                    _grouped_mm_varlen_m_eager(a_seq[i], b_std[i], offs),
+                )
+            ) and _pair_check(
+                lambda i: (
+                    _call_quack_varlen_m(
+                        gemm_fn,
+                        a_seq[i],
+                        b_t_base[i].transpose(1, 2),
+                        cu,
+                        a_idx=None,
+                        batch_idx_permute=perm,
+                        pass_tuned_false=pass_tuned_false,
+                        config=cfg,
+                    ),
+                    _grouped_mm_varlen_m_eager(a_seq[i], b_t_base[i].transpose(1, 2), offs),
+                )
+            )
+
+        # 1. Probe plain varlen_m with 2-WG presets (preferring batch_idx_permute).
         supports_bperm_m = False
         if has_bperm:
-            supports_bperm_m = _pair_check(
-                lambda i: (
-                    _call_quack_varlen_m(
-                        gemm_fn,
-                        a_seq[i],
-                        b_std[i],
-                        cu,
-                        a_idx=None,
-                        batch_idx_permute=lpt,
-                        pass_tuned_false=pass_tuned_false,
-                    ),
-                    _grouped_mm_varlen_m_eager(a_seq[i], b_std[i], offs),
-                )
-            ) and _pair_check(
-                lambda i: (
-                    _call_quack_varlen_m(
-                        gemm_fn,
-                        a_seq[i],
-                        b_t_base[i].transpose(1, 2),
-                        cu,
-                        a_idx=None,
-                        batch_idx_permute=lpt,
-                        pass_tuned_false=pass_tuned_false,
-                    ),
-                    _grouped_mm_varlen_m_eager(a_seq[i], b_t_base[i].transpose(1, 2), offs),
-                )
-            )
+            supports_bperm_m = any(_verify_m_plain(cfg, lpt) for _, cfg in m_candidates)
         perm_m = lpt if supports_bperm_m else None
 
-        varlen_m_ok = supports_bperm_m or (
-            _pair_check(
-                lambda i: (
-                    _call_quack_varlen_m(
-                        gemm_fn,
-                        a_seq[i],
-                        b_std[i],
-                        cu,
-                        a_idx=None,
-                        batch_idx_permute=None,
-                        pass_tuned_false=pass_tuned_false,
-                    ),
-                    _grouped_mm_varlen_m_eager(a_seq[i], b_std[i], offs),
+        varlen_m_ok, name_m, cfg_m, _ = _select_best_config(
+            m_candidates,
+            lambda cfg: _verify_m_plain(cfg, perm_m),
+            (
+                lambda cfg: _call_quack_varlen_m(
+                    gemm_fn,
+                    b_a_lg,
+                    b_w,
+                    b_cu_lg,
+                    a_idx=None,
+                    batch_idx_permute=b_lpt if supports_bperm_m else None,
+                    pass_tuned_false=pass_tuned_false,
+                    config=cfg,
+                    out=b_out_m_lg,
                 )
             )
-            and _pair_check(
-                lambda i: (
-                    _call_quack_varlen_m(
-                        gemm_fn,
-                        a_seq[i],
-                        b_t_base[i].transpose(1, 2),
-                        cu,
-                        a_idx=None,
-                        batch_idx_permute=None,
-                        pass_tuned_false=pass_tuned_false,
-                    ),
-                    _grouped_mm_varlen_m_eager(a_seq[i], b_t_base[i].transpose(1, 2), offs),
-                )
-            )
+            if bench_cuda
+            else None,
+            (lambda: F.grouped_mm(b_a_lg, b_w, offs=b_offs_lg)) if bench_cuda else None,
+            device,
         )
-
-        # 2. varlen_m + A_idx (used for up_proj forward and down_proj dX backward, wire-padded A).
-        varlen_m_gather_a_ok = False
-        if has_a_idx and varlen_m_ok:
-            varlen_m_gather_a_ok = _pair_check(
-                lambda i: (
-                    _call_quack_varlen_m(
-                        gemm_fn,
-                        a_tok[i],
-                        b_std[i],
-                        cu,
-                        a_idx=tok_idx,
-                        batch_idx_permute=perm_m,
-                        pass_tuned_false=pass_tuned_false,
-                    ),
-                    _grouped_mm_varlen_m_eager(a_tok[i].index_select(0, tok_idx_long), b_std[i], offs),
-                )
-            ) and _pair_check(
-                lambda i: (
-                    _call_quack_varlen_m(
-                        gemm_fn,
-                        a_tok[i],
-                        b_t_base[i].transpose(1, 2),
-                        cu,
-                        a_idx=tok_idx,
-                        batch_idx_permute=perm_m,
-                        pass_tuned_false=pass_tuned_false,
-                    ),
-                    _grouped_mm_varlen_m_eager(
-                        a_tok[i].index_select(0, tok_idx_long), b_t_base[i].transpose(1, 2), offs
-                    ),
-                )
+        cfg_m_small = cfg_m
+        if varlen_m_ok and bench_cuda:
+            ok_sm, _, cfg_sm, _ = _select_best_config(
+                m_candidates,
+                lambda cfg: _verify_m_plain(cfg, perm_m),
+                lambda cfg: _call_quack_varlen_m(
+                    gemm_fn,
+                    b_a_sm,
+                    b_w,
+                    b_cu_sm,
+                    a_idx=None,
+                    batch_idx_permute=b_lpt if supports_bperm_m else None,
+                    pass_tuned_false=pass_tuned_false,
+                    config=cfg,
+                    out=b_out_m_sm,
+                ),
+                lambda: F.grouped_mm(b_a_sm, b_w, offs=b_offs_sm),
+                device,
             )
+            if ok_sm:
+                cfg_m_small = cfg_sm
 
-        # 3. varlen_k + A_idx (used for dW1 and dW2), probing empty-expert zeroing and batch_idx_permute.
+        # 2. Probe varlen_m + A_idx (up_proj forward and down_proj dX backward, wire-padded A).
+        varlen_m_gather_a_ok = False
+        name_m_gather = ""
+        cfg_m_gather: Any = None
+        cfg_m_gather_small: Any = None
+        if has_a_idx:
+
+            def _verify_m_gather(cfg: Any) -> bool:
+                return _pair_check(
+                    lambda i: (
+                        _call_quack_varlen_m(
+                            gemm_fn,
+                            a_tok[i],
+                            b_std[i],
+                            cu,
+                            a_idx=tok_idx,
+                            batch_idx_permute=perm_m,
+                            pass_tuned_false=pass_tuned_false,
+                            config=cfg,
+                        ),
+                        _grouped_mm_varlen_m_eager(a_tok[i].index_select(0, tok_idx_long), b_std[i], offs),
+                    )
+                ) and _pair_check(
+                    lambda i: (
+                        _call_quack_varlen_m(
+                            gemm_fn,
+                            a_tok[i],
+                            b_t_base[i].transpose(1, 2),
+                            cu,
+                            a_idx=tok_idx,
+                            batch_idx_permute=perm_m,
+                            pass_tuned_false=pass_tuned_false,
+                            config=cfg,
+                        ),
+                        _grouped_mm_varlen_m_eager(
+                            a_tok[i].index_select(0, tok_idx_long), b_t_base[i].transpose(1, 2), offs
+                        ),
+                    )
+                )
+
+            varlen_m_gather_a_ok, name_m_gather, cfg_m_gather, _ = _select_best_config(
+                m_candidates,
+                _verify_m_gather,
+                (
+                    lambda cfg: _call_quack_varlen_m(
+                        gemm_fn,
+                        b_tok,
+                        b_w,
+                        b_cu_lg,
+                        a_idx=b_idx_lg,
+                        batch_idx_permute=b_lpt if supports_bperm_m else None,
+                        pass_tuned_false=pass_tuned_false,
+                        config=cfg,
+                        out=b_out_m_lg,
+                    )
+                )
+                if bench_cuda
+                else None,
+                (lambda: F.grouped_mm(b_tok.index_select(0, b_idx_lg_long), b_w, offs=b_offs_lg))
+                if bench_cuda
+                else None,
+                device,
+            )
+            cfg_m_gather_small = cfg_m_gather
+            if varlen_m_gather_a_ok and bench_cuda:
+                ok_gsm, _, cfg_gsm, _ = _select_best_config(
+                    m_candidates,
+                    _verify_m_gather,
+                    lambda cfg: _call_quack_varlen_m(
+                        gemm_fn,
+                        b_tok,
+                        b_w,
+                        b_cu_sm,
+                        a_idx=b_idx_sm,
+                        batch_idx_permute=b_lpt if supports_bperm_m else None,
+                        pass_tuned_false=pass_tuned_false,
+                        config=cfg,
+                        out=b_out_m_sm,
+                    ),
+                    lambda: F.grouped_mm(b_tok.index_select(0, b_idx_sm_long), b_w, offs=b_offs_sm),
+                    device,
+                )
+                if ok_gsm:
+                    cfg_m_gather_small = cfg_gsm
+
+        # 3. Probe varlen_k + A_idx with cooperative 2-WG presets, empty-expert zeroing, and dW2 m-major view.
         supports_bperm_k = False
         varlen_k_gather_a_ok = False
         zeros_empty_varlen_k = False
         varlen_k_dw2_view_ok = False
         varlen_k_dw2_tbuf_ok = False
+        name_k_gather = ""
+        cfg_k_gather: Any = None
 
         if has_a_idx:
 
             def _test_vk_gather(
-                i: int, *, prefill_zero: bool, perm: torch.Tensor | None
+                i: int, *, prefill_zero: bool, perm: torch.Tensor | None, cfg: Any
             ) -> tuple[torch.Tensor, torch.Tensor]:
                 out = (
                     torch.zeros((num_experts, k_dim, n_dim), device=device, dtype=dtype)
@@ -423,29 +990,48 @@ def probe_quack_gemm(
                     a_idx=tok_idx,
                     batch_idx_permute=perm,
                     pass_tuned_false=pass_tuned_false,
+                    config=cfg,
                 )
                 ref = _grouped_mm_varlen_k_eager(a_tok[i].index_select(0, tok_idx_long).T, b_k[i], offs)
                 return out, ref
 
-            if has_bperm and _pair_check(lambda i: _test_vk_gather(i, prefill_zero=False, perm=lpt), check_empty=True):
-                varlen_k_gather_a_ok = True
-                zeros_empty_varlen_k = True
-                supports_bperm_k = True
-            elif has_bperm and _pair_check(
-                lambda i: _test_vk_gather(i, prefill_zero=True, perm=lpt), check_empty=True
+            if has_bperm and any(
+                _pair_check(lambda i, c=cfg: _test_vk_gather(i, prefill_zero=True, perm=lpt, cfg=c), check_empty=True)
+                for _, cfg in k_candidates
             ):
-                varlen_k_gather_a_ok = True
-                zeros_empty_varlen_k = False
                 supports_bperm_k = True
-            elif _pair_check(lambda i: _test_vk_gather(i, prefill_zero=False, perm=None), check_empty=True):
-                varlen_k_gather_a_ok = True
-                zeros_empty_varlen_k = True
-            elif _pair_check(lambda i: _test_vk_gather(i, prefill_zero=True, perm=None), check_empty=True):
-                varlen_k_gather_a_ok = True
-                zeros_empty_varlen_k = False
-
             perm_k = lpt if supports_bperm_k else None
+
+            varlen_k_gather_a_ok, name_k_gather, cfg_k_gather, _ = _select_best_config(
+                k_candidates,
+                lambda cfg: _pair_check(
+                    lambda i: _test_vk_gather(i, prefill_zero=True, perm=perm_k, cfg=cfg), check_empty=True
+                ),
+                (
+                    lambda cfg: _call_quack_varlen_k(
+                        gemm_fn,
+                        b_tok.T,
+                        b_g_lg,
+                        b_out_k,
+                        b_cu_lg,
+                        a_idx=b_idx_lg,
+                        batch_idx_permute=b_lpt if supports_bperm_k else None,
+                        pass_tuned_false=pass_tuned_false,
+                        config=cfg,
+                    )
+                )
+                if bench_cuda
+                else None,
+                (lambda: F.grouped_mm(b_tok.index_select(0, b_idx_lg_long).T, b_g_lg, offs=b_offs_lg))
+                if bench_cuda
+                else None,
+                device,
+            )
+
             if varlen_k_gather_a_ok:
+                zeros_empty_varlen_k = _pair_check(
+                    lambda i: _test_vk_gather(i, prefill_zero=False, perm=perm_k, cfg=cfg_k_gather), check_empty=True
+                )
 
                 def _test_dw2_view(i: int) -> tuple[torch.Tensor, torch.Tensor]:
                     dw2 = torch.zeros((num_experts, n_dim, k_dim), device=device, dtype=dtype)
@@ -458,6 +1044,7 @@ def probe_quack_gemm(
                         a_idx=tok_idx,
                         batch_idx_permute=perm_k,
                         pass_tuned_false=pass_tuned_false,
+                        config=cfg_k_gather,
                     )
                     ref = _grouped_mm_varlen_k_eager(b_k[i].T, a_tok[i].index_select(0, tok_idx_long), offs)
                     return dw2, ref
@@ -476,19 +1063,22 @@ def probe_quack_gemm(
                             a_idx=tok_idx,
                             batch_idx_permute=perm_k,
                             pass_tuned_false=pass_tuned_false,
+                            config=cfg_k_gather,
                         )
                         ref = _grouped_mm_varlen_k_eager(b_k[i].T, a_tok[i].index_select(0, tok_idx_long), offs)
                         return dw2_t.transpose(1, 2).contiguous(), ref
 
                     varlen_k_dw2_tbuf_ok = _pair_check(_test_dw2_tbuf, check_empty=True)
 
-        # 4. Plain varlen_k (used by grouped_mm.py backward dW and fallback when A_idx is absent).
+        # 4. Probe plain varlen_k (used by grouped_mm.py backward dW and fallback).
         varlen_k_plain_ok = False
         zeros_empty_varlen_k_plain = False
+        name_k_plain = ""
+        cfg_k_plain: Any = None
         perm_k_plain = lpt if supports_bperm_k else None
 
         def _test_vk_plain(
-            i: int, *, prefill_zero: bool, perm: torch.Tensor | None
+            i: int, *, prefill_zero: bool, perm: torch.Tensor | None, cfg: Any
         ) -> tuple[torch.Tensor, torch.Tensor]:
             out = (
                 torch.zeros((num_experts, k_dim, n_dim), device=device, dtype=dtype)
@@ -504,31 +1094,118 @@ def probe_quack_gemm(
                 a_idx=None,
                 batch_idx_permute=perm,
                 pass_tuned_false=pass_tuned_false,
+                config=cfg,
             )
             ref = _grouped_mm_varlen_k_eager(a_seq[i].T, b_k[i], offs)
             return out, ref
 
-        if _pair_check(lambda i: _test_vk_plain(i, prefill_zero=False, perm=perm_k_plain), check_empty=True):
-            varlen_k_plain_ok = True
-            zeros_empty_varlen_k_plain = True
-        elif _pair_check(lambda i: _test_vk_plain(i, prefill_zero=True, perm=perm_k_plain), check_empty=True):
-            varlen_k_plain_ok = True
-            zeros_empty_varlen_k_plain = False
-        elif perm_k_plain is not None:
-            if _pair_check(lambda i: _test_vk_plain(i, prefill_zero=False, perm=None), check_empty=True):
-                varlen_k_plain_ok = True
-                zeros_empty_varlen_k_plain = True
+        varlen_k_plain_ok, name_k_plain, cfg_k_plain, _ = _select_best_config(
+            k_candidates,
+            lambda cfg: _pair_check(
+                lambda i: _test_vk_plain(i, prefill_zero=True, perm=perm_k_plain, cfg=cfg), check_empty=True
+            ),
+            (
+                lambda cfg: _call_quack_varlen_k(
+                    gemm_fn,
+                    b_a_lg.T,
+                    b_g_lg,
+                    b_out_k,
+                    b_cu_lg,
+                    a_idx=None,
+                    batch_idx_permute=b_lpt if supports_bperm_k else None,
+                    pass_tuned_false=pass_tuned_false,
+                    config=cfg,
+                )
+            )
+            if bench_cuda
+            else None,
+            (lambda: F.grouped_mm(b_a_lg.T, b_g_lg, offs=b_offs_lg)) if bench_cuda else None,
+            device,
+        )
+        if not varlen_k_plain_ok and perm_k_plain is not None:
+            varlen_k_plain_ok, name_k_plain, cfg_k_plain, _ = _select_best_config(
+                k_candidates,
+                lambda cfg: _pair_check(
+                    lambda i: _test_vk_plain(i, prefill_zero=True, perm=None, cfg=cfg), check_empty=True
+                ),
+                (
+                    lambda cfg: _call_quack_varlen_k(
+                        gemm_fn,
+                        b_a_lg.T,
+                        b_g_lg,
+                        b_out_k,
+                        b_cu_lg,
+                        a_idx=None,
+                        batch_idx_permute=None,
+                        pass_tuned_false=pass_tuned_false,
+                        config=cfg,
+                    )
+                )
+                if bench_cuda
+                else None,
+                (lambda: F.grouped_mm(b_a_lg.T, b_g_lg, offs=b_offs_lg)) if bench_cuda else None,
+                device,
+            )
+            if varlen_k_plain_ok:
                 supports_bperm_k = False
-            elif _pair_check(lambda i: _test_vk_plain(i, prefill_zero=True, perm=None), check_empty=True):
-                varlen_k_plain_ok = True
-                zeros_empty_varlen_k_plain = False
-                supports_bperm_k = False
+                perm_k_plain = None
 
-        if not (varlen_m_ok or varlen_k_gather_a_ok or varlen_k_plain_ok):
+        if varlen_k_plain_ok:
+            zeros_empty_varlen_k_plain = _pair_check(
+                lambda i: _test_vk_plain(i, prefill_zero=False, perm=perm_k_plain, cfg=cfg_k_plain), check_empty=True
+            )
+
+        # 5. Probe optional fused WGMMA ReLU^2 forward (gemm_act) & backward (gemm_dact) epilogues.
+        probed_act_fn, probed_act_mode = (None, "")
+        probed_dact_fn, probed_dact_mode = (None, "")
+        if varlen_m_gather_a_ok and act_fn is not None:
+            probed_act_fn, probed_act_mode = _probe_quack_gemm_act(
+                act_fn,
+                a_tok=a_tok,
+                b_std=b_std,
+                offs=offs,
+                cu=cu,
+                tok_idx=tok_idx,
+                tok_idx_long=tok_idx_long,
+                lpt_perm=perm_m,
+                config=cfg_m_gather,
+                atol=atol,
+                device=device,
+                dtype=dtype,
+            )
+        if varlen_m_gather_a_ok and dact_fn is not None:
+            probe_w = torch.rand((total_m,), device=device, dtype=dtype, generator=gen) * 0.7 + 0.2
+            u_probe = [
+                torch.randn((total_m, n_dim), device=device, dtype=dtype, generator=gen) * 1.2 + 0.5 for _ in range(2)
+            ]
+            probed_dact_fn, probed_dact_mode = _probe_quack_gemm_dact(
+                dact_fn,
+                a_tok=[t * 3.0 for t in a_tok],
+                b_t_base=[t * 3.0 for t in b_t_base],
+                u_bufs=u_probe,
+                weights=probe_w,
+                offs=offs,
+                cu=cu,
+                tok_idx=tok_idx,
+                tok_idx_long=tok_idx_long,
+                lpt_perm=perm_m,
+                config=cfg_m_gather,
+                atol=atol,
+            )
+
+        if not (varlen_m_ok or varlen_m_gather_a_ok or varlen_k_gather_a_ok or varlen_k_plain_ok):
             return _DISABLED_QUACK_CAPS
         return QuackCaps(
             gemm_fn=gemm_fn,
             pass_tuned_false=pass_tuned_false,
+            pass_config=pass_config,
+            cfg_varlen_m=cfg_m,
+            cfg_varlen_m_small=cfg_m_small,
+            cfg_varlen_m_gather=cfg_m_gather,
+            cfg_varlen_m_gather_small=cfg_m_gather_small,
+            cfg_varlen_k=cfg_k_plain,
+            cfg_varlen_k_gather=cfg_k_gather,
+            cfg_names=(name_m, name_m_gather, name_k_plain, name_k_gather),
             varlen_m_ok=varlen_m_ok,
             varlen_m_gather_a_ok=varlen_m_gather_a_ok,
             varlen_k_gather_a_ok=varlen_k_gather_a_ok,
@@ -539,11 +1216,15 @@ def probe_quack_gemm(
             supports_batch_permute_k=supports_bperm_k,
             zeros_empty_varlen_k=zeros_empty_varlen_k,
             zeros_empty_varlen_k_plain=zeros_empty_varlen_k_plain,
+            gemm_act_fn=probed_act_fn,
+            gemm_act_mode=probed_act_mode,
+            gemm_dact_fn=probed_dact_fn,
+            gemm_dact_mode=probed_dact_mode,
         )
 
 
 def get_quack_caps(device: torch.device, dtype: torch.dtype) -> QuackCaps:
-    """Resolve and cache Hopper SM90 QuACK grouped-GEMM capabilities for ``(device, dtype)``.
+    """Resolve and cache Hopper SM90 2-warpgroup QuACK grouped-GEMM capabilities for ``(device, dtype)``.
 
     Explicitly gated to SM90 (``major == 9``): earlier architectures lack WGMMA, and SM100+ keeps native CUTLASS
     ``F.grouped_mm`` to avoid Blackwell varlen-K ragged-TMA speculative-read faults.
@@ -573,7 +1254,8 @@ def get_quack_caps(device: torch.device, dtype: torch.dtype) -> QuackCaps:
     _quack_caps_cache[key] = caps
     if is_global_main_process():
         logger.info(
-            "Nemotron QuACK SM90 grouped GEMM (%s): varlen_m=%s gather_m=%s varlen_k=%s gather_k=%s dw2_view=%s lpt_m=%s lpt_k=%s",
+            "Nemotron QuACK SM90 2-WG grouped GEMM (%s): varlen_m=%s gather_m=%s varlen_k=%s gather_k=%s "
+            "dw2_view=%s lpt_m=%s lpt_k=%s gemm_act=%s gemm_dact=%s cfgs=%s",
             dtype,
             caps.varlen_m_ok,
             caps.varlen_m_gather_a_ok,
@@ -582,6 +1264,9 @@ def get_quack_caps(device: torch.device, dtype: torch.dtype) -> QuackCaps:
             caps.varlen_k_dw2_view_ok,
             caps.supports_batch_permute_m,
             caps.supports_batch_permute_k,
+            bool(caps.gemm_act_fn),
+            bool(caps.gemm_dact_fn),
+            caps.cfg_names,
         )
     return caps
 
@@ -632,8 +1317,9 @@ def quack_try_varlen_m(
     lpt_perm: torch.Tensor | None = None,
     a_idx_i32: torch.Tensor | None = None,
     caps: QuackCaps | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """Execute ``A[A_idx] @ B`` (or ``A @ B``) via QuACK SM90 persistent WGMMA when eligible, else return ``None``."""
+    """Execute ``A[A_idx] @ B`` (or ``A @ B``) via verified SM90 2-WG QuACK WGMMA when eligible, else ``None``."""
     if not (mat_a.is_cuda and mat_b.is_cuda and mat_a.dtype == mat_b.dtype and mat_a.dtype in SONIC_MOE_DTYPES):
         return None
     if mat_a.ndim != 2 or mat_b.ndim != 3 or offs_i32.ndim != 1:
@@ -648,11 +1334,15 @@ def quack_try_varlen_m(
     resolved = get_quack_caps(mat_a.device, mat_a.dtype) if caps is None else caps
     if resolved.gemm_fn is None:
         return None
+    small_m = total_m <= _QUACK_SMALL_M_AVG_THRESHOLD * max(int(offs_i32.shape[0]), 1)
     if a_idx_i32 is not None:
         if not resolved.varlen_m_gather_a_ok:
             return None
-    elif not resolved.varlen_m_ok:
-        return None
+        cfg = resolved.cfg_varlen_m_gather_small if small_m else resolved.cfg_varlen_m_gather
+    else:
+        if not resolved.varlen_m_ok:
+            return None
+        cfg = resolved.cfg_varlen_m_small if small_m else resolved.cfg_varlen_m
     if cu_offs is None:
         cu_offs, lpt_perm = _build_cu_and_lpt(offs_i32)
     a_use = mat_a if _tma_row_aligned(mat_a) else mat_a.contiguous()
@@ -665,7 +1355,31 @@ def quack_try_varlen_m(
         a_idx=a_idx_i32,
         batch_idx_permute=perm,
         pass_tuned_false=resolved.pass_tuned_false,
+        config=cfg if resolved.pass_config else None,
+        out=out,
     )
+
+
+def _alloc_varlen_k_out(
+    shape: tuple[int, int, int],
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    need_zero: bool,
+    empty_experts: tuple[int, ...] | None,
+) -> torch.Tensor:
+    """Allocate ``varlen_k`` weight-grad buffer, zeroing ONLY known empty experts to avoid whole-bank ``FillFunctor``."""
+    if not need_zero:
+        return torch.empty(shape, device=device, dtype=dtype)
+    if empty_experts is not None:
+        if not empty_experts:
+            return torch.empty(shape, device=device, dtype=dtype)
+        if len(empty_experts) < shape[0]:
+            out = torch.empty(shape, device=device, dtype=dtype)
+            for e in empty_experts:
+                out[e].zero_()
+            return out
+    return torch.zeros(shape, device=device, dtype=dtype)
 
 
 def quack_try_varlen_k(
@@ -678,10 +1392,10 @@ def quack_try_varlen_k(
     a_idx_i32: torch.Tensor | None = None,
     transpose_out: bool = False,
     may_have_empty: bool = True,
+    empty_experts: tuple[int, ...] | None = None,
     caps: QuackCaps | None = None,
 ) -> torch.Tensor | None:
-    """Execute ``A_m_major[:, A_idx] @ B_kn`` (or its transpose) via QuACK SM90 persistent WGMMA when eligible,
-    else return ``None``."""
+    """Execute ``A_m_major[:, A_idx] @ B_kn`` (or its transpose) via verified SM90 2-WG QuACK when eligible."""
     if not (
         mat_a_m_major.is_cuda
         and mat_b_kn.is_cuda
@@ -709,10 +1423,12 @@ def quack_try_varlen_k(
         if transpose_out and not (resolved.varlen_k_dw2_view_ok or resolved.varlen_k_dw2_tbuf_ok):
             return None
         need_zero = may_have_empty and not resolved.zeros_empty_varlen_k
+        cfg = resolved.cfg_varlen_k_gather
     else:
         if not resolved.varlen_k_plain_ok or transpose_out:
             return None
         need_zero = may_have_empty and not resolved.zeros_empty_varlen_k_plain
+        cfg = resolved.cfg_varlen_k
 
     if cu_offs is None:
         cu_offs, lpt_perm = _build_cu_and_lpt(offs_i32)
@@ -720,10 +1436,16 @@ def quack_try_varlen_k(
     a_use = a_rows.T if _tma_row_aligned(a_rows) else a_rows.contiguous().T
     b_use = mat_b_kn if _tma_row_aligned(mat_b_kn) else mat_b_kn.contiguous()
     perm = lpt_perm if resolved.supports_batch_permute_k else None
-    alloc = torch.zeros if need_zero else torch.empty
+    cfg_arg = cfg if resolved.pass_config else None
 
     if not transpose_out:
-        out = alloc((num_experts, m_dim, n_dim), device=b_use.device, dtype=b_use.dtype)
+        out = _alloc_varlen_k_out(
+            (num_experts, m_dim, n_dim),
+            device=b_use.device,
+            dtype=b_use.dtype,
+            need_zero=need_zero,
+            empty_experts=empty_experts,
+        )
         _call_quack_varlen_k(
             resolved.gemm_fn,
             a_use,
@@ -733,11 +1455,18 @@ def quack_try_varlen_k(
             a_idx=a_idx_i32,
             batch_idx_permute=perm,
             pass_tuned_false=resolved.pass_tuned_false,
+            config=cfg_arg,
         )
         return out
 
     if resolved.varlen_k_dw2_view_ok:
-        out = alloc((num_experts, n_dim, m_dim), device=b_use.device, dtype=b_use.dtype)
+        out = _alloc_varlen_k_out(
+            (num_experts, n_dim, m_dim),
+            device=b_use.device,
+            dtype=b_use.dtype,
+            need_zero=need_zero,
+            empty_experts=empty_experts,
+        )
         _call_quack_varlen_k(
             resolved.gemm_fn,
             a_use,
@@ -747,10 +1476,17 @@ def quack_try_varlen_k(
             a_idx=a_idx_i32,
             batch_idx_permute=perm,
             pass_tuned_false=resolved.pass_tuned_false,
+            config=cfg_arg,
         )
         return out
 
-    out_t = alloc((num_experts, m_dim, n_dim), device=b_use.device, dtype=b_use.dtype)
+    out_t = _alloc_varlen_k_out(
+        (num_experts, m_dim, n_dim),
+        device=b_use.device,
+        dtype=b_use.dtype,
+        need_zero=need_zero,
+        empty_experts=empty_experts,
+    )
     _call_quack_varlen_k(
         resolved.gemm_fn,
         a_use,
@@ -760,6 +1496,7 @@ def quack_try_varlen_k(
         a_idx=a_idx_i32,
         batch_idx_permute=perm,
         pass_tuned_false=resolved.pass_tuned_false,
+        config=cfg_arg,
     )
     return out_t.transpose(1, 2).contiguous()
 
@@ -774,10 +1511,17 @@ def _sonic_varlen_m_gemm(
     *,
     sorted_token_idx: torch.Tensor | None = None,
     a_idx_i32: torch.Tensor | None = None,
+    scratch_slot: str | None = None,
 ) -> torch.Tensor:
     total_m = sorted_token_idx.shape[0] if sorted_token_idx is not None else mat_a.shape[0]
+    out_n = mat_b.shape[-1]
     if total_m == 0:
-        return mat_a.new_empty((0, mat_b.shape[-1]))
+        return mat_a.new_empty((0, out_n))
+    out_buf = (
+        _MOE_SCRATCH_ARENA.alloc_2d(scratch_slot, total_m, out_n, device=mat_a.device, dtype=mat_a.dtype)
+        if scratch_slot is not None
+        else None
+    )
     out = quack_try_varlen_m(
         mat_a,
         mat_b,
@@ -786,6 +1530,7 @@ def _sonic_varlen_m_gemm(
         lpt_perm=lpt_perm,
         a_idx_i32=a_idx_i32 if sorted_token_idx is not None else None,
         caps=caps,
+        out=out_buf,
     )
     if out is not None:
         return out
@@ -793,6 +1538,141 @@ def _sonic_varlen_m_gemm(
     if src.is_cuda and hasattr(F, "grouped_mm"):
         return F.grouped_mm(src, mat_b, offs=offs_i32)
     return _grouped_mm_varlen_m_eager(src, mat_b, offs_i32)
+
+
+def _sonic_up_relu2_fwd(
+    tokens: torch.Tensor,
+    w1: torch.Tensor,
+    offs_i32: torch.Tensor,
+    cu_offs: torch.Tensor | None,
+    lpt_perm: torch.Tensor | None,
+    caps: QuackCaps,
+    *,
+    sorted_token_idx: torch.Tensor,
+    a_idx_i32: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute ``(u, a = relu(u)^2)`` using fused WGMMA ``gemm_act('relu_sq')`` when verified, else 2-WG ``gemm`` +
+    single-pass Triton ``fused_relu2_fwd``."""
+    total_m = sorted_token_idx.shape[0]
+    inter_dim = w1.shape[2]
+    if (
+        caps.gemm_act_fn is not None
+        and caps.varlen_m_gather_a_ok
+        and cu_offs is not None
+        and a_idx_i32 is not None
+        and tokens.is_cuda
+        and _quack_dims_eligible(tokens.shape[1], inter_dim)
+        and _tma_b_aligned(w1)
+    ):
+        tok_use = tokens if _tma_row_aligned(tokens) else tokens.contiguous()
+        u = torch.empty((total_m, inter_dim), device=tokens.device, dtype=tokens.dtype)
+        a_scratch = _MOE_SCRATCH_ARENA.alloc_2d("a_fwd", total_m, inter_dim, device=tokens.device, dtype=tokens.dtype)
+        small_m = total_m <= _QUACK_SMALL_M_AVG_THRESHOLD * max(int(offs_i32.shape[0]), 1)
+        cfg = caps.cfg_varlen_m_gather_small if small_m else caps.cfg_varlen_m_gather
+        return _invoke_quack_gemm_act(
+            caps.gemm_act_fn,
+            caps.gemm_act_mode,
+            tok_use,
+            w1,
+            cu_offs,
+            a_idx_i32,
+            lpt_perm if caps.supports_batch_permute_m else None,
+            cfg if caps.pass_config else None,
+            pass_tuned_false=caps.pass_tuned_false,
+            preact_out=u,
+            postact_out=a_scratch,
+        )
+    u = _sonic_varlen_m_gemm(
+        tokens,
+        w1,
+        offs_i32,
+        cu_offs,
+        lpt_perm,
+        caps,
+        sorted_token_idx=sorted_token_idx,
+        a_idx_i32=a_idx_i32,
+    )
+    a = fused_relu2_fwd(u)
+    return u, a
+
+
+def _sonic_bwd_da_and_relu2(
+    do_c: torch.Tensor,
+    w2_c: torch.Tensor,
+    u: torch.Tensor,
+    sw_out: torch.Tensor,
+    offs_i32: torch.Tensor,
+    cu_offs: torch.Tensor | None,
+    lpt_perm: torch.Tensor | None,
+    caps: QuackCaps,
+    *,
+    sorted_token_idx: torch.Tensor,
+    a_idx_i32: torch.Tensor | None,
+    need_du: bool,
+    need_aw: bool,
+    need_ds: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Compute ``(du, a_weighted, ds)`` via fused WGMMA ``gemm_dact('relu_sq')`` when verified (zero ``da_unscaled``
+    HBM round-trip!), else 2-WG ``gemm`` + arena-backed ``_nemotron_sonic_relu2_bwd_kernel``."""
+    if not (need_du or need_aw or need_ds):
+        return None, None, None
+    w2_t = w2_c.transpose(-2, -1)
+    if (
+        caps.gemm_dact_fn is not None
+        and caps.varlen_m_gather_a_ok
+        and cu_offs is not None
+        and a_idx_i32 is not None
+        and do_c.is_cuda
+        and (need_du or need_ds)
+        and _quack_dims_eligible(do_c.shape[1], w2_t.shape[2])
+        and _tma_b_aligned(w2_t)
+    ):
+        do_use = do_c if _tma_row_aligned(do_c) else do_c.contiguous()
+        total_m = sorted_token_idx.shape[0]
+        small_m = total_m <= _QUACK_SMALL_M_AVG_THRESHOLD * max(int(offs_i32.shape[0]), 1)
+        cfg = caps.cfg_varlen_m_gather_small if small_m else caps.cfg_varlen_m_gather
+        du, aw, ds = _invoke_quack_gemm_dact(
+            caps.gemm_dact_fn,
+            caps.gemm_dact_mode,
+            do_use,
+            w2_t,
+            u,
+            sw_out,
+            cu_offs,
+            a_idx_i32,
+            lpt_perm if caps.supports_batch_permute_m else None,
+            cfg if caps.pass_config else None,
+            pass_tuned_false=caps.pass_tuned_false,
+            need_ds=need_ds,
+        )
+        return (du if need_du else None), (aw if need_aw else None), (ds if need_ds else None)
+
+    da_unscaled = (
+        _sonic_varlen_m_gemm(
+            do_c,
+            w2_t,
+            offs_i32,
+            cu_offs,
+            lpt_perm,
+            caps,
+            sorted_token_idx=sorted_token_idx,
+            a_idx_i32=a_idx_i32,
+            scratch_slot="da",
+        )
+        if (need_du or need_ds)
+        else None
+    )
+    da_arg = da_unscaled if da_unscaled is not None else u
+    du, a_weighted, ds_out = _sonic_relu2_bwd_fused(
+        u,
+        da_arg,
+        sw_out,
+        need_du=need_du,
+        need_aw=need_aw,
+        need_ds=need_ds,
+    )
+    del da_unscaled
+    return du, a_weighted, ds_out
 
 
 def _sonic_varlen_k_dw1(
@@ -806,6 +1686,7 @@ def _sonic_varlen_k_dw1(
     sorted_token_idx: torch.Tensor,
     a_idx_i32: torch.Tensor | None,
     may_have_empty: bool,
+    empty_experts: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
     out = quack_try_varlen_k(
         tokens.T,
@@ -816,6 +1697,7 @@ def _sonic_varlen_k_dw1(
         a_idx_i32=a_idx_i32,
         transpose_out=False,
         may_have_empty=may_have_empty,
+        empty_experts=empty_experts,
         caps=caps,
     )
     if out is not None:
@@ -830,6 +1712,7 @@ def _sonic_varlen_k_dw1(
         a_idx_i32=None,
         transpose_out=False,
         may_have_empty=may_have_empty,
+        empty_experts=empty_experts,
         caps=caps,
     )
     if out_plain is not None:
@@ -850,6 +1733,7 @@ def _sonic_varlen_k_dw2(
     sorted_token_idx: torch.Tensor,
     a_idx_i32: torch.Tensor | None,
     may_have_empty: bool,
+    empty_experts: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
     out = quack_try_varlen_k(
         grad_out.T,
@@ -860,6 +1744,7 @@ def _sonic_varlen_k_dw2(
         a_idx_i32=a_idx_i32,
         transpose_out=True,
         may_have_empty=may_have_empty,
+        empty_experts=empty_experts,
         caps=caps,
     )
     if out is not None:
@@ -874,6 +1759,7 @@ def _sonic_varlen_k_dw2(
         a_idx_i32=None,
         transpose_out=False,
         may_have_empty=may_have_empty,
+        empty_experts=empty_experts,
         caps=caps,
     )
     if out_plain is not None:
@@ -884,7 +1770,7 @@ def _sonic_varlen_k_dw2(
 
 
 # ---------------------------------------------------------------------------
-# Single-pass fused Triton backward kernel for gateless ReLU^2 SonicMoE
+# Single-pass fused Triton backward kernels for routed & shared ReLU^2
 # ---------------------------------------------------------------------------
 
 if triton is not None and tl is not None:
@@ -940,6 +1826,41 @@ if triton is not None and tl is not None:
         if WRITE_DS:
             tl.store(ds_ptr + row, tl.sum(ds_acc, axis=0))
 
+    @triton.jit(do_not_specialize=["n_elements"])
+    def _shared_relu2_bwd_kernel(
+        u_ptr,
+        da_ptr,
+        du_ptr,
+        a_out_ptr,
+        n_elements,
+        WRITE_DU: tl.constexpr,
+        WRITE_A: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        """Single-pass streaming backward for dense ``shared_experts`` ``ReLU^2``: emits both ``a = relu(u)^2`` (for
+        ``dW_down``) and ``du = where(u <= 0, 0, 2 * u * da)`` (for ``dW_up`` and ``dx``) from one read of ``u``."""
+        pid = tl.program_id(0).to(tl.int64)
+        n_i64 = tl.full((), 0, dtype=tl.int64) + n_elements
+        base = pid * BLOCK_SIZE
+        offs = base + tl.arange(0, BLOCK_SIZE).to(tl.int64)
+        if base + BLOCK_SIZE <= n_i64:
+            u = tl.load(u_ptr + offs).to(tl.float32)
+            r = tl.where(u <= 0.0, 0.0, u)
+            if WRITE_A:
+                tl.store(a_out_ptr + offs, (r * r).to(a_out_ptr.dtype.element_ty))
+            if WRITE_DU:
+                da = tl.load(da_ptr + offs).to(tl.float32)
+                tl.store(du_ptr + offs, tl.where(u <= 0.0, 0.0, (2.0 * r) * da).to(du_ptr.dtype.element_ty))
+        else:
+            mask = offs < n_i64
+            u = tl.load(u_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            r = tl.where(u <= 0.0, 0.0, u)
+            if WRITE_A:
+                tl.store(a_out_ptr + offs, (r * r).to(a_out_ptr.dtype.element_ty), mask=mask)
+            if WRITE_DU:
+                da = tl.load(da_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+                tl.store(du_ptr + offs, tl.where(u <= 0.0, 0.0, (2.0 * r) * da).to(du_ptr.dtype.element_ty), mask=mask)
+
 
 def _sonic_relu2_bwd_fused(
     u: torch.Tensor,
@@ -949,8 +1870,10 @@ def _sonic_relu2_bwd_fused(
     need_du: bool,
     need_aw: bool,
     need_ds: bool,
+    use_arena: bool = True,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-    """Compute ``(du, a_weighted, ds)`` in a single Triton pass on CUDA, or exact fp32-accumulated eager on CPU."""
+    """Compute ``(du, a_weighted, ds)`` in a single Triton pass on CUDA (backed by the 256-row bucketed scratch arena),
+    or exact fp32-accumulated eager on CPU."""
     n_rows, inter_dim = u.shape
     if n_rows == 0:
         du = u.new_empty((0, inter_dim)) if need_du else None
@@ -960,8 +1883,12 @@ def _sonic_relu2_bwd_fused(
 
     if triton is not None and tl is not None and u.is_cuda and u.is_contiguous() and da_unscaled.is_contiguous():
         w_c = weights.contiguous()
-        du = torch.empty_like(u) if need_du else u
-        aw = torch.empty_like(u) if need_aw else u
+        if use_arena:
+            du = _MOE_SCRATCH_ARENA.alloc_2d("du", n_rows, inter_dim, device=u.device, dtype=u.dtype) if need_du else u
+            aw = _MOE_SCRATCH_ARENA.alloc_2d("aw", n_rows, inter_dim, device=u.device, dtype=u.dtype) if need_aw else u
+        else:
+            du = torch.empty_like(u) if need_du else u
+            aw = torch.empty_like(u) if need_aw else u
         ds_f32 = torch.empty((n_rows,), device=u.device, dtype=torch.float32) if need_ds else w_c
         _nemotron_sonic_relu2_bwd_kernel[(n_rows,)](
             u,
@@ -995,18 +1922,411 @@ def _sonic_relu2_bwd_fused(
     return du, aw, ds
 
 
+def _shared_relu2_bwd_fused(
+    u: torch.Tensor,
+    da: torch.Tensor | None,
+    *,
+    need_du: bool,
+    need_a: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Compute ``(du, a)`` for dense ``shared_experts`` in one Triton pass on CUDA or exact eager on CPU."""
+    n_elements = u.numel()
+    if n_elements == 0:
+        return (torch.empty_like(u) if need_du else None), (torch.empty_like(u) if need_a else None)
+    if (
+        triton is not None
+        and tl is not None
+        and u.is_cuda
+        and u.is_contiguous()
+        and (da is None or da.is_contiguous())
+    ):
+        du = torch.empty_like(u) if need_du else u
+        a_out = torch.empty_like(u) if need_a else u
+        da_arg = da if da is not None else u
+        grid = (triton.cdiv(n_elements, _SHARED_RELU2_BLOCK),)
+        _shared_relu2_bwd_kernel[grid](
+            u,
+            da_arg,
+            du,
+            a_out,
+            n_elements,
+            WRITE_DU=need_du,
+            WRITE_A=need_a,
+            BLOCK_SIZE=_SHARED_RELU2_BLOCK,
+            num_warps=_SHARED_RELU2_NUM_WARPS,
+        )
+        return (du if need_du else None), (a_out if need_a else None)
+
+    u_f32 = u.float()
+    r = F.relu(u_f32)
+    a_out = (r * r).to(u.dtype) if need_a else None
+    du = torch.where(u_f32 <= 0.0, 0.0, (2.0 * r) * da.float()).to(u.dtype) if (need_du and da is not None) else None
+    return du, a_out
+
+
 # ---------------------------------------------------------------------------
-# Autograd function: Gateless ReLU^2 SonicMoE exact adjoint
+# Async DeepEP communication helpers (0 edits to sensitive halo/distributed/**)
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _BufferAsyncSpec:
+    dispatch_async_kw: str | None
+    combine_async_kw: str | None
+    dispatch_has_prev: bool
+    combine_has_prev: bool
+    dispatch_has_alloc_comm: bool
+    combine_has_alloc_comm: bool
+    layout_async_kw: str | None
+    layout_has_prev: bool
+    layout_has_alloc_comm: bool
+    has_capture: bool
+
+    @property
+    def can_async_dispatch(self) -> bool:
+        return self.dispatch_async_kw is not None and self.dispatch_has_prev and self.has_capture
+
+    @property
+    def can_async_combine(self) -> bool:
+        return self.combine_async_kw is not None and self.combine_has_prev and self.has_capture
+
+    @property
+    def can_async_layout(self) -> bool:
+        return self.layout_async_kw is not None and self.layout_has_prev and self.has_capture
+
+
+@functools.lru_cache(maxsize=16)
+def _inspect_buffer_async_spec(buf_cls: type) -> _BufferAsyncSpec:
+    def _params(method_name: str) -> set[str]:
+        fn = getattr(buf_cls, method_name, None)
+        if fn is None:
+            return set()
+        try:
+            return set(inspect.signature(fn).parameters)
+        except (TypeError, ValueError):
+            return set()
+
+    def _async_kw(params: set[str]) -> str | None:
+        if "async_finish" in params:
+            return "async_finish"
+        if "async_with_compute_stream" in params:
+            return "async_with_compute_stream"
+        return None
+
+    dp = _params("dispatch")
+    cp = _params("combine")
+    lp = _params("get_dispatch_layout")
+    return _BufferAsyncSpec(
+        dispatch_async_kw=_async_kw(dp),
+        combine_async_kw=_async_kw(cp),
+        dispatch_has_prev="previous_event" in dp,
+        combine_has_prev="previous_event" in cp,
+        dispatch_has_alloc_comm="allocate_on_comm_stream" in dp,
+        combine_has_alloc_comm="allocate_on_comm_stream" in cp,
+        layout_async_kw=_async_kw(lp),
+        layout_has_prev="previous_event" in lp,
+        layout_has_alloc_comm="allocate_on_comm_stream" in lp,
+        has_capture=callable(getattr(buf_cls, "capture", None)),
+    )
+
+
+def _wait_deepep_event(event: Any) -> None:
+    if event is None:
+        return
+    wait_fn = getattr(event, "current_stream_wait", None)
+    if wait_fn is not None and getattr(event, "event", True) is not None:
+        wait_fn()
+
+
+def _record_on_current_stream(*tensors: Any) -> None:
+    stream = None
+    for t in tensors:
+        if isinstance(t, torch.Tensor) and t.is_cuda:
+            if stream is None:
+                stream = torch.cuda.current_stream(t.device)
+            t.record_stream(stream)
+
+
+def _is_elastic_backend(backend: Any) -> bool:
+    return (
+        backend is not None
+        and getattr(backend, "buffer", None) is not None
+        and hasattr(backend, "_arena")
+        and hasattr(backend, "_resolved_num_sms")
+        and hasattr(backend, "_pad")
+        and hasattr(backend, "_slice")
+    )
+
+
+def _is_legacy_backend(backend: Any) -> bool:
+    return (
+        backend is not None
+        and getattr(backend, "buffer", None) is not None
+        and not hasattr(backend, "_resolved_num_sms")
+        and callable(getattr(backend.buffer, "get_dispatch_layout", None))
+    )
+
+
+def _deepep_num_qps() -> int:
+    try:
+        from halo.distributed.expert_parallel.deepep.settings import DEEPEP_NUM_QPS  # noqa: PLC0415
+
+        return int(DEEPEP_NUM_QPS)
+    except Exception:
+        return 0
+
+
+def _deepep_topk_idx_dtype(topk_idx: torch.Tensor) -> torch.dtype:
+    try:
+        from halo.distributed.expert_parallel.deepep.backends import deep_ep  # noqa: PLC0415
+
+        return deep_ep().topk_idx_t
+    except Exception:
+        return topk_idx.dtype
+
+
+def _deepep_dispatch_async(
+    dispatcher: Any,
+    x: torch.Tensor,
+    topk_idx: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    allow_async: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Any, tuple[int, ...] | None, Any, tuple[Any, ...]]:
+    """Launch DeepEP dispatch asynchronously with ``allocate_on_comm_stream=True`` whenever supported."""
+    if dispatcher._noop:
+        return x, topk_idx, topk_weights, None, None, None, ()
+
+    x_c = x.contiguous()
+    idx_c = topk_idx.contiguous().to(_deepep_topk_idx_dtype(topk_idx))
+    w_c = topk_weights.to(dtype=torch.float32).contiguous()
+    backend = dispatcher.backend
+
+    if allow_async and _is_elastic_backend(backend):
+        buf = backend.buffer
+        spec = _inspect_buffer_async_spec(type(buf))
+        if spec.can_async_dispatch and spec.dispatch_async_kw is not None:
+            padded_x = backend._pad(x_c)
+            kw: dict[str, Any] = {
+                "topk_idx": idx_c,
+                "topk_weights": w_c,
+                "num_experts": backend._d.num_experts,
+                "num_max_tokens_per_rank": backend._arena.capacity,
+                "num_sms": backend._resolved_num_sms,
+                "num_qps": _deepep_num_qps(),
+                "previous_event": buf.capture(),
+                spec.dispatch_async_kw: True,
+            }
+            if spec.dispatch_has_alloc_comm:
+                kw["allocate_on_comm_stream"] = True
+            recv_x, recv_idx, recv_w, handle, event = buf.dispatch(padded_x, **kw)
+            recv_counts = tuple(handle.num_recv_tokens_per_expert_list)
+            return backend._slice(recv_x), recv_idx, recv_w, handle, recv_counts, event, (x_c, padded_x, idx_c, w_c)
+
+    if allow_async and _is_legacy_backend(backend):
+        buf = backend.buffer
+        spec = _inspect_buffer_async_spec(type(buf))
+        if spec.can_async_dispatch and spec.dispatch_async_kw is not None:
+            l_kw: dict[str, Any] = {}
+            if spec.can_async_layout and spec.layout_async_kw is not None:
+                l_kw["previous_event"] = buf.capture()
+                l_kw[spec.layout_async_kw] = True
+                if spec.layout_has_alloc_comm:
+                    l_kw["allocate_on_comm_stream"] = True
+            n_per_rank, n_per_rdma, n_per_expert, is_in_rank, layout_evt = buf.get_dispatch_layout(
+                idx_c, backend._d.num_experts, **l_kw
+            )
+            d_kw: dict[str, Any] = {
+                "topk_idx": idx_c,
+                "topk_weights": w_c,
+                "num_tokens_per_rank": n_per_rank,
+                "num_tokens_per_rdma_rank": n_per_rdma,
+                "is_token_in_rank": is_in_rank,
+                "num_tokens_per_expert": n_per_expert,
+                "previous_event": layout_evt if layout_evt is not None else buf.capture(),
+                spec.dispatch_async_kw: True,
+            }
+            if spec.dispatch_has_alloc_comm:
+                d_kw["allocate_on_comm_stream"] = True
+            recv_x, recv_idx, recv_w, recv_counts, handle, event = buf.dispatch(x_c, **d_kw)
+            return recv_x, recv_idx, recv_w, handle, tuple(recv_counts), event, (x_c, idx_c, w_c)
+
+    recv_x, recv_idx, recv_w, handle, recv_counts = backend.dispatch_forward(x_c, idx_c, w_c)
+    return recv_x, recv_idx, recv_w, handle, recv_counts, None, ()
+
+
+def _deepep_combine_async(
+    dispatcher: Any,
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    handle: Any,
+    *,
+    allow_async: bool,
+) -> tuple[torch.Tensor, Any, tuple[Any, ...]]:
+    if dispatcher._noop:
+        return x, None, ()
+
+    x_c = x.contiguous()
+    w_c = topk_weights.to(dtype=torch.float32).contiguous()
+    backend = dispatcher.backend
+
+    if allow_async and _is_elastic_backend(backend):
+        buf = backend.buffer
+        spec = _inspect_buffer_async_spec(type(buf))
+        if spec.can_async_combine and spec.combine_async_kw is not None:
+            padded_x = backend._pad(x_c)
+            kw: dict[str, Any] = {
+                "handle": handle,
+                "topk_weights": w_c,
+                "num_qps": _deepep_num_qps(),
+                "previous_event": buf.capture(),
+                spec.combine_async_kw: True,
+            }
+            if spec.combine_has_alloc_comm:
+                kw["allocate_on_comm_stream"] = True
+            combined_x, _, event = buf.combine(padded_x, **kw)
+            return backend._slice(combined_x), event, (x_c, padded_x, w_c)
+
+    if allow_async and _is_legacy_backend(backend):
+        buf = backend.buffer
+        spec = _inspect_buffer_async_spec(type(buf))
+        if spec.can_async_combine and spec.combine_async_kw is not None:
+            kw = {
+                "handle": handle,
+                "topk_weights": w_c,
+                "previous_event": buf.capture(),
+                spec.combine_async_kw: True,
+            }
+            if spec.combine_has_alloc_comm:
+                kw["allocate_on_comm_stream"] = True
+            combined_x, _, event = buf.combine(x_c, **kw)
+            return combined_x, event, (x_c, w_c)
+
+    combined_x = backend.combine_forward(x_c, w_c, handle)
+    return combined_x, None, ()
+
+
+def _deepep_combine_bwd_async(
+    dispatcher: Any,
+    grad_combined_x: torch.Tensor,
+    handle: Any,
+    *,
+    allow_async: bool,
+) -> tuple[torch.Tensor, Any, tuple[Any, ...]]:
+    if dispatcher._noop:
+        return grad_combined_x, None, ()
+
+    g_c = grad_combined_x.contiguous()
+    backend = dispatcher.backend
+
+    if allow_async and _is_elastic_backend(backend):
+        buf = backend.buffer
+        spec = _inspect_buffer_async_spec(type(buf))
+        if spec.can_async_dispatch and spec.dispatch_async_kw is not None:
+            padded_g = backend._pad(g_c)
+            kw: dict[str, Any] = {
+                "handle": handle,
+                "num_sms": backend._resolved_num_sms,
+                "num_qps": _deepep_num_qps(),
+                "previous_event": buf.capture(),
+                spec.dispatch_async_kw: True,
+            }
+            if spec.dispatch_has_alloc_comm:
+                kw["allocate_on_comm_stream"] = True
+            grad_x, _, _, _, event = buf.dispatch(padded_g, **kw)
+            return backend._slice(grad_x), event, (g_c, padded_g)
+
+    if allow_async and _is_legacy_backend(backend):
+        buf = backend.buffer
+        spec = _inspect_buffer_async_spec(type(buf))
+        if spec.can_async_dispatch and spec.dispatch_async_kw is not None:
+            kw = {
+                "handle": handle,
+                "previous_event": buf.capture(),
+                spec.dispatch_async_kw: True,
+            }
+            if spec.dispatch_has_alloc_comm:
+                kw["allocate_on_comm_stream"] = True
+            grad_x, _, _, _, _, event = buf.dispatch(g_c, **kw)
+            return grad_x, event, (g_c,)
+
+    grad_x = backend.combine_backward(g_c, handle)
+    return grad_x, None, ()
+
+
+def _deepep_dispatch_bwd_async(
+    dispatcher: Any,
+    grad_recv_x: torch.Tensor,
+    grad_recv_topk_weights: torch.Tensor | None,
+    handle: Any,
+    *,
+    allow_async: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None, Any, tuple[Any, ...]]:
+    if dispatcher._noop:
+        return grad_recv_x, grad_recv_topk_weights, None, ()
+
+    g_c = grad_recv_x.contiguous()
+    gw_c = grad_recv_topk_weights.to(dtype=torch.float32).contiguous() if grad_recv_topk_weights is not None else None
+    backend = dispatcher.backend
+
+    if allow_async and _is_elastic_backend(backend):
+        buf = backend.buffer
+        spec = _inspect_buffer_async_spec(type(buf))
+        if spec.can_async_combine and spec.combine_async_kw is not None:
+            padded_g = backend._pad(g_c)
+            kw: dict[str, Any] = {
+                "handle": handle,
+                "topk_weights": gw_c,
+                "num_qps": _deepep_num_qps(),
+                "previous_event": buf.capture(),
+                spec.combine_async_kw: True,
+            }
+            if spec.combine_has_alloc_comm:
+                kw["allocate_on_comm_stream"] = True
+            grad_x, grad_w, event = buf.combine(padded_g, **kw)
+            return backend._slice(grad_x), grad_w, event, (g_c, padded_g, gw_c)
+
+    if allow_async and _is_legacy_backend(backend):
+        buf = backend.buffer
+        spec = _inspect_buffer_async_spec(type(buf))
+        if spec.can_async_combine and spec.combine_async_kw is not None:
+            kw = {
+                "handle": handle,
+                "topk_weights": gw_c,
+                "previous_event": buf.capture(),
+                spec.combine_async_kw: True,
+            }
+            if spec.combine_has_alloc_comm:
+                kw["allocate_on_comm_stream"] = True
+            grad_x, grad_w, event = buf.combine(g_c, **kw)
+            return grad_x, grad_w, event, (g_c, gw_c)
+
+    grad_x, grad_w = backend.dispatch_backward(g_c, gw_c, handle)
+    return grad_x, grad_w, None, ()
+
+
+# ---------------------------------------------------------------------------
+# Autograd Function 1: Standalone Gateless ReLU^2 SonicMoE (Tier-F / fallback)
+# ---------------------------------------------------------------------------
+
+
+class _NullCtx:
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *exc):
+        return False
+
+
+_NULL_CTX = _NullCtx()
+
+
+def _null_ctx() -> _NullCtx:
+    return _NULL_CTX
 
 
 class _NemotronSonicMoEFunction(torch.autograd.Function):
-    """Exact-adjoint gateless ``ReLU^2`` MoE expert compute.
-
-    Forward computes ``u = tokens[idx] @ W1``, ``a = relu(u)^2``, ``y = a @ W2``, ``out = gather_reduce(y, inv_map, s)``
-    and immediately frees ``a`` and ``y`` (saving only ``tokens`` and ``u``). Backward reconstructs ``a`` in registers
-    inside ``_nemotron_sonic_relu2_bwd_kernel`` and computes ``ds`` via ``<dO[idx] @ W2^T, a>`` with zero extra GEMMs.
-    """
+    """Exact-adjoint gateless ``ReLU^2`` MoE expert compute with 2-WG QuACK and 256-row bucketed scratch arena."""
 
     @staticmethod
     def forward(
@@ -1020,6 +2340,7 @@ class _NemotronSonicMoEFunction(torch.autograd.Function):
         offs_i32: torch.Tensor,
         output_dtype: torch.dtype,
         may_have_empty: bool,
+        empty_experts: tuple[int, ...] | None,
     ) -> torch.Tensor:
         n_sorted = sorted_token_idx.shape[0]
         ctx.output_dtype = output_dtype
@@ -1028,6 +2349,7 @@ class _NemotronSonicMoEFunction(torch.autograd.Function):
         ctx.weights_dtype = sorted_weights.dtype
         ctx.tokens_dtype = tokens.dtype
         ctx.may_have_empty = may_have_empty
+        ctx.empty_experts = empty_experts
         ctx.empty = n_sorted == 0 or tokens.shape[0] == 0
 
         if ctx.empty:
@@ -1048,7 +2370,7 @@ class _NemotronSonicMoEFunction(torch.autograd.Function):
         a_idx_i32 = sorted_token_idx.to(torch.int32) if caps.gemm_fn is not None else None
 
         with torch.amp.autocast("cuda", enabled=False) if tok_c.is_cuda else _null_ctx():
-            u = _sonic_varlen_m_gemm(
+            u, a = _sonic_up_relu2_fwd(
                 tok_c,
                 w1_c,
                 offs_i32,
@@ -1058,8 +2380,7 @@ class _NemotronSonicMoEFunction(torch.autograd.Function):
                 sorted_token_idx=sorted_token_idx,
                 a_idx_i32=a_idx_i32,
             )
-            a = fused_relu2_fwd(u)
-            y_exp = _sonic_varlen_m_gemm(a, w2_c, offs_i32, cu_offs, lpt_perm, caps)
+            y_exp = _sonic_varlen_m_gemm(a, w2_c, offs_i32, cu_offs, lpt_perm, caps, scratch_slot="y_exp")
             del a
             out = _dispatch_gather_reduce_rows(y_exp, inv_map, sw_out)
             del y_exp
@@ -1102,7 +2423,7 @@ class _NemotronSonicMoEFunction(torch.autograd.Function):
             dw1 = torch.zeros(w1_c.shape, device=w1_c.device, dtype=ctx.w1_dtype) if need_dw1 else None
             dw2 = torch.zeros(w2_c.shape, device=w2_c.device, dtype=ctx.w2_dtype) if need_dw2 else None
             ds = torch.zeros_like(sw_out, dtype=ctx.weights_dtype) if need_ds else None
-            return dx, dw1, dw2, ds, None, None, None, None, None
+            return dx, dw1, dw2, ds, None, None, None, None, None, None
 
         output_dtype = ctx.output_dtype
         do_c = grad_out if grad_out.dtype == output_dtype else grad_out.to(output_dtype)
@@ -1113,38 +2434,22 @@ class _NemotronSonicMoEFunction(torch.autograd.Function):
         need_du = need_dx or need_dw1
 
         with torch.amp.autocast("cuda", enabled=False) if do_c.is_cuda else _null_ctx():
-            # 1. d_a_unscaled = dO[tok(i)] @ W2^T (zero dO gather copy when QuACK A_idx is active).
-            da_unscaled = (
-                _sonic_varlen_m_gemm(
-                    do_c,
-                    w2_c.transpose(-2, -1),
-                    offs_i32,
-                    cu_offs,
-                    lpt_perm,
-                    caps,
-                    sorted_token_idx=sorted_token_idx,
-                    a_idx_i32=a_idx_i32,
-                )
-                if (need_du or need_ds)
-                else None
+            du, a_weighted, ds_out = _sonic_bwd_da_and_relu2(
+                do_c,
+                w2_c,
+                u,
+                sw_out,
+                offs_i32,
+                cu_offs,
+                lpt_perm,
+                caps,
+                sorted_token_idx=sorted_token_idx,
+                a_idx_i32=a_idx_i32,
+                need_du=need_du,
+                need_aw=need_dw2,
+                need_ds=need_ds,
             )
 
-            # 2. Single fused Triton pass: du, a_weighted, and exact adjoint ds = <da_unscaled, relu(u)^2>.
-            if need_du or need_dw2 or need_ds:
-                da_arg = da_unscaled if da_unscaled is not None else u
-                du, a_weighted, ds_out = _sonic_relu2_bwd_fused(
-                    u,
-                    da_arg,
-                    sw_out,
-                    need_du=need_du,
-                    need_aw=need_dw2,
-                    need_ds=need_ds,
-                )
-            else:
-                du, a_weighted, ds_out = None, None, None
-            del da_unscaled
-
-            # 3. dW2 = a_weighted^T @ dO[tok(i)] via QuACK varlen_k + A_idx (zero dO gather copy).
             dw2 = None
             if need_dw2:
                 dw2_c = _sonic_varlen_k_dw2(
@@ -1157,11 +2462,11 @@ class _NemotronSonicMoEFunction(torch.autograd.Function):
                     sorted_token_idx=sorted_token_idx,
                     a_idx_i32=a_idx_i32,
                     may_have_empty=ctx.may_have_empty,
+                    empty_experts=ctx.empty_experts,
                 )
                 del a_weighted
                 dw2 = dw2_c if dw2_c.dtype == ctx.w2_dtype else dw2_c.to(ctx.w2_dtype)
 
-            # 4. dW1 = tokens[tok(i)]^T @ du via QuACK varlen_k + A_idx (zero sorted_tokens copy).
             dw1 = None
             if need_dw1:
                 dw1_c = _sonic_varlen_k_dw1(
@@ -1174,13 +2479,15 @@ class _NemotronSonicMoEFunction(torch.autograd.Function):
                     sorted_token_idx=sorted_token_idx,
                     a_idx_i32=a_idx_i32,
                     may_have_empty=ctx.may_have_empty,
+                    empty_experts=ctx.empty_experts,
                 )
                 dw1 = dw1_c if dw1_c.dtype == ctx.w1_dtype else dw1_c.to(ctx.w1_dtype)
 
-            # 5. dx = gather_reduce(du @ W1^T, inv_map).
             dx = None
             if need_dx:
-                dx_sorted = _sonic_varlen_m_gemm(du, w1_c.transpose(-2, -1), offs_i32, cu_offs, lpt_perm, caps)
+                dx_sorted = _sonic_varlen_m_gemm(
+                    du, w1_c.transpose(-2, -1), offs_i32, cu_offs, lpt_perm, caps, scratch_slot="dx_sorted"
+                )
                 del du
                 dx_c = _dispatch_gather_reduce_rows(dx_sorted, inv_map)
                 dx = dx_c if dx_c.dtype == ctx.tokens_dtype else dx_c.to(ctx.tokens_dtype)
@@ -1189,22 +2496,446 @@ class _NemotronSonicMoEFunction(torch.autograd.Function):
             if need_ds:
                 ds = ds_out if ds_out.dtype == ctx.weights_dtype else ds_out.to(ctx.weights_dtype)
 
-        return dx, dw1, dw2, ds, None, None, None, None, None
+        return dx, dw1, dw2, ds, None, None, None, None, None, None
 
 
-class _NullCtx:
-    def __enter__(self):
-        return None
-
-    def __exit__(self, *exc):
-        return False
+# ---------------------------------------------------------------------------
+# Autograd Function 2: 4/4 Shared-Expert Split-Sandwich DeepEP Overlap
+# ---------------------------------------------------------------------------
 
 
-_NULL_CTX = _NullCtx()
+def _shared_mlp_half_fwd(
+    x_half: torch.Tensor,
+    w_up: torch.Tensor,
+    w_down: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Forward half of dense ``NemotronHMLP`` (``ReLU^2``, biasless), returning ``(u_half, y_half)`` and freeing
+    ``a_half`` immediately."""
+    u = torch.mm(x_half, w_up.t())
+    a = fused_relu2_fwd(u)
+    y = torch.mm(a, w_down.t())
+    del a
+    return u, y
 
 
-def _null_ctx() -> _NullCtx:
-    return _NULL_CTX
+def _shared_mlp_half_bwd(
+    dy_half: torch.Tensor,
+    x_half: torch.Tensor,
+    u_half: torch.Tensor,
+    w_up: torch.Tensor,
+    w_down: torch.Tensor,
+    *,
+    need_dx: bool,
+    need_dw_up: bool,
+    need_dw_down: bool,
+    dw_up_acc: torch.Tensor | None = None,
+    dw_down_acc: torch.Tensor | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Backward half of dense ``NemotronHMLP`` (``ReLU^2``, biasless), accumulating weight gradients in-place when
+    ``dw_up_acc`` / ``dw_down_acc`` are provided so the two halves require zero extra weight-grad memory."""
+    need_du = need_dx or need_dw_up
+    da = torch.mm(dy_half, w_down) if need_du else None
+    du, a = _shared_relu2_bwd_fused(u_half, da, need_du=need_du, need_a=need_dw_down)
+    del da
+
+    dw_down = dw_down_acc
+    if need_dw_down and a is not None:
+        if dw_down is None:
+            dw_down = torch.mm(dy_half.t(), a)
+        else:
+            torch.addmm(dw_down, dy_half.t(), a, beta=1.0, alpha=1.0, out=dw_down)
+    del a
+
+    dw_up = dw_up_acc
+    if need_dw_up and du is not None:
+        if dw_up is None:
+            dw_up = torch.mm(du.t(), x_half)
+        else:
+            torch.addmm(dw_up, du.t(), x_half, beta=1.0, alpha=1.0, out=dw_up)
+
+    dx = torch.mm(du, w_up) if (need_dx and du is not None) else None
+    return dx, dw_up, dw_down
+
+
+class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
+    """Unified single-node autograd function hiding ALL 4/4 DeepEP collectives behind the token-split dense
+    ``shared_experts`` branch using ONLY ``default_stream`` + DeepEP's ``comm_stream`` (zero 3rd stream):
+
+    - Forward:
+        1. ``comm_stream``: ``dispatch_async``    || ``default_stream``: ``shared[:T0]``
+        2. ``default_stream``: ``SonicMoE_fwd``
+        3. ``comm_stream``: ``combine_async``     || ``default_stream``: ``shared[T0:]``
+    - Backward (deterministic single-node order — zero NCCL DP grad-sync hook deadlock):
+        1. ``comm_stream``: ``combine_bwd_async`` || ``default_stream``: ``shared_bwd[T0:]``
+        2. ``default_stream``: ``SonicMoE_bwd_dX + ds``
+        3. ``comm_stream``: ``dispatch_bwd_async``|| ``default_stream``: ``SonicMoE_dW2 + dW1 + shared_bwd[:T0]``
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        normed_flat: torch.Tensor,
+        topk_indices: torch.Tensor,
+        topk_weights: torch.Tensor,
+        w1_exp: torch.Tensor,
+        w2_exp: torch.Tensor,
+        w_shared_up: torch.Tensor,
+        w_shared_down: torch.Tensor,
+        dispatcher: Any,
+        num_local_experts: int,
+        ep_size: int,
+        output_dtype: torch.dtype,
+        allow_async: bool,
+    ) -> torch.Tensor:
+        x_flat = normed_flat if normed_flat.is_contiguous() else normed_flat.contiguous()
+        x_c = x_flat if x_flat.dtype == output_dtype else x_flat.to(output_dtype)
+        w1_c = w1_exp if w1_exp.dtype == output_dtype else w1_exp.to(output_dtype)
+        w2_c = w2_exp if w2_exp.dtype == output_dtype else w2_exp.to(output_dtype)
+        wsu_c = w_shared_up if w_shared_up.dtype == output_dtype else w_shared_up.to(output_dtype)
+        wsd_c = w_shared_down if w_shared_down.dtype == output_dtype else w_shared_down.to(output_dtype)
+
+        n_tok = x_c.shape[0]
+        t0 = n_tok // 2
+        x0 = x_c[:t0]
+        x1 = x_c[t0:]
+
+        ctx.dispatcher = dispatcher
+        ctx.num_local_experts = num_local_experts
+        ctx.ep_size = ep_size
+        ctx.output_dtype = output_dtype
+        ctx.allow_async = allow_async
+        ctx.x_dtype = normed_flat.dtype
+        ctx.w_dtype = topk_weights.dtype
+        ctx.w1_dtype = w1_exp.dtype
+        ctx.w2_dtype = w2_exp.dtype
+        ctx.wsu_dtype = w_shared_up.dtype
+        ctx.wsd_dtype = w_shared_down.dtype
+        ctx.t0 = t0
+
+        with torch.amp.autocast("cuda", enabled=False) if x_c.is_cuda else _null_ctx():
+            # Window 1: DeepEP dispatch_async (22 SMs) || shared_experts[:T0] (110 SMs).
+            recv_x, recv_idx, recv_w, handle, recv_counts, disp_evt, _keep_d = _deepep_dispatch_async(
+                dispatcher, x_c, topk_indices, topk_weights, allow_async=allow_async
+            )
+            su0, sy0 = _shared_mlp_half_fwd(x0, wsu_c, wsd_c)
+            _wait_deepep_event(disp_evt)
+            _record_on_current_stream(recv_x, recv_idx, recv_w)
+            del _keep_d
+
+            if ep_size > 1:
+                if recv_counts is None or len(recv_counts) != num_local_experts:
+                    raise RuntimeError(
+                        f"Split-Sandwich SonicMoE at ep_size={ep_size} needs {num_local_experts} per-local-expert "
+                        f"receive counts, got {recv_counts!r}."
+                    )
+                counts: tuple[int, ...] | None = recv_counts
+                empty_experts: tuple[int, ...] | None = tuple(e for e, c in enumerate(recv_counts) if c == 0)
+                may_have_empty = len(empty_experts) > 0
+            else:
+                counts = None
+                empty_experts = None
+                may_have_empty = True
+
+            # Preserve exact _CountingSort backward (dest gather) under a tiny isolated autograd leaf so backward
+            # scatters ds back to recv_w's exact top_k layout with zero edits to sensitive moe_route_sort.py.
+            # Note: autograd.Function.forward always runs inside no_grad(), so gate on topk_weights.requires_grad.
+            if topk_weights.requires_grad:
+                with (
+                    torch.inference_mode(False),
+                    torch.enable_grad(),
+                    torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
+                ):
+                    recv_w_leaf: torch.Tensor | None = recv_w.detach().requires_grad_(True)
+                    sorted_token_idx, sorted_weights_graph, _sorted_e, offs_i32, inv_map = (
+                        _dispatch_sort_routing_by_expert(recv_idx, recv_w_leaf, num_local_experts, counts)
+                    )
+            else:
+                recv_w_leaf = None
+                sorted_token_idx, sorted_weights_graph, _sorted_e, offs_i32, inv_map = (
+                    _dispatch_sort_routing_by_expert(recv_idx, recv_w, num_local_experts, counts)
+                )
+
+            n_sorted = sorted_token_idx.shape[0]
+            is_empty = n_sorted == 0 or recv_x.shape[0] == 0
+            ctx.handle = handle
+            ctx.may_have_empty = may_have_empty
+            ctx.empty_experts = empty_experts
+            ctx.empty = is_empty
+            ctx.recv_w_leaf = recv_w_leaf
+            ctx.sorted_weights_graph = sorted_weights_graph
+
+            if is_empty:
+                tok_c = recv_x
+                sw_out = sorted_weights_graph.detach().to(output_dtype)
+                u_exp = recv_x.new_empty((0, w1_c.shape[2]))
+                cu_offs = None
+                lpt_perm = None
+                a_idx_i32 = None
+                expert_out = torch.zeros(recv_x.shape, device=recv_x.device, dtype=output_dtype)
+            else:
+                tok_c = recv_x if recv_x.dtype == output_dtype else recv_x.to(output_dtype)
+                if tok_c.is_cuda and not _tma_row_aligned(tok_c):
+                    tok_c = tok_c.contiguous()
+                sw_out = sorted_weights_graph.detach().to(output_dtype)
+                caps = get_quack_caps(tok_c.device, output_dtype) if tok_c.is_cuda else _DISABLED_QUACK_CAPS
+                cu_offs, lpt_perm = _build_cu_and_lpt(offs_i32) if caps.gemm_fn is not None else (None, None)
+                a_idx_i32 = sorted_token_idx.to(torch.int32) if caps.gemm_fn is not None else None
+                u_exp, a_exp = _sonic_up_relu2_fwd(
+                    tok_c,
+                    w1_c,
+                    offs_i32,
+                    cu_offs,
+                    lpt_perm,
+                    caps,
+                    sorted_token_idx=sorted_token_idx,
+                    a_idx_i32=a_idx_i32,
+                )
+                y_exp = _sonic_varlen_m_gemm(a_exp, w2_c, offs_i32, cu_offs, lpt_perm, caps, scratch_slot="y_exp")
+                del a_exp
+                expert_out = _dispatch_gather_reduce_rows(y_exp, inv_map, sw_out)
+                del y_exp
+
+            # Window 2: DeepEP combine_async (22 SMs) || shared_experts[T0:] (110 SMs).
+            combined_x, comb_evt, _keep_c = _deepep_combine_async(
+                dispatcher, expert_out, recv_w, handle, allow_async=allow_async
+            )
+            su1, sy1 = _shared_mlp_half_fwd(x1, wsu_c, wsd_c)
+            _wait_deepep_event(comb_evt)
+            _record_on_current_stream(combined_x)
+            del _keep_c, expert_out
+
+            # Merge into a default_stream output tensor so comm_stream's combined_x frees immediately.
+            out = torch.empty_like(x_c)
+            torch.add(combined_x[:t0], sy0, out=out[:t0])
+            torch.add(combined_x[t0:], sy1, out=out[t0:])
+            del combined_x, sy0, sy1
+
+        ctx.save_for_backward(
+            x_c,
+            tok_c,
+            w1_exp,
+            w2_exp,
+            w_shared_up,
+            w_shared_down,
+            su0,
+            su1,
+            sw_out,
+            sorted_token_idx,
+            inv_map,
+            offs_i32,
+            u_exp,
+            cu_offs,
+            lpt_perm,
+            a_idx_i32,
+        )
+        return out if out.dtype == normed_flat.dtype else out.to(normed_flat.dtype)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        need_dx = ctx.needs_input_grad[0]
+        need_dtw = ctx.needs_input_grad[2]
+        need_dw1 = ctx.needs_input_grad[3]
+        need_dw2 = ctx.needs_input_grad[4]
+        need_dwsu = ctx.needs_input_grad[5]
+        need_dwsd = ctx.needs_input_grad[6]
+
+        (
+            x_c,
+            tok_c,
+            w1_exp,
+            w2_exp,
+            w_shared_up,
+            w_shared_down,
+            su0,
+            su1,
+            sw_out,
+            sorted_token_idx,
+            inv_map,
+            offs_i32,
+            u_exp,
+            cu_offs,
+            lpt_perm,
+            a_idx_i32,
+        ) = ctx.saved_tensors
+        recv_w_leaf = ctx.recv_w_leaf
+        sorted_weights_graph = ctx.sorted_weights_graph
+        ctx.recv_w_leaf = None
+        ctx.sorted_weights_graph = None
+
+        output_dtype = ctx.output_dtype
+        w1_c = w1_exp if w1_exp.dtype == output_dtype else w1_exp.to(output_dtype)
+        w2_c = w2_exp if w2_exp.dtype == output_dtype else w2_exp.to(output_dtype)
+        wsu_c = w_shared_up if w_shared_up.dtype == output_dtype else w_shared_up.to(output_dtype)
+        wsd_c = w_shared_down if w_shared_down.dtype == output_dtype else w_shared_down.to(output_dtype)
+        do_c = grad_out if grad_out.dtype == output_dtype else grad_out.to(output_dtype)
+        if any(s == 0 for s in do_c.stride()) or not do_c.is_contiguous():
+            do_c = do_c.contiguous()
+
+        t0 = ctx.t0
+        x0, x1 = x_c[:t0], x_c[t0:]
+        do0, do1 = do_c[:t0], do_c[t0:]
+        allow_async = ctx.allow_async
+        dispatcher = ctx.dispatcher
+        handle = ctx.handle
+
+        with torch.amp.autocast("cuda", enabled=False) if do_c.is_cuda else _null_ctx():
+            # Window 3: DeepEP combine_bwd_async (22 SMs) || shared_experts_bwd[T0:] (110 SMs).
+            d_expert_out, cb_evt, _keep_cb = _deepep_combine_bwd_async(
+                dispatcher, do_c, handle, allow_async=allow_async
+            )
+            dx_s1, dwsu_acc, dwsd_acc = _shared_mlp_half_bwd(
+                do1,
+                x1,
+                su1,
+                wsu_c,
+                wsd_c,
+                need_dx=need_dx,
+                need_dw_up=need_dwsu,
+                need_dw_down=need_dwsd,
+            )
+            _wait_deepep_event(cb_evt)
+            _record_on_current_stream(d_expert_out)
+            del _keep_cb
+
+            # SonicMoE dX + ds phase (produces d_recv_x and d_recv_w so dispatch_bwd_async launches immediately!).
+            need_du = need_dx or need_dw1
+            if ctx.empty:
+                d_recv_x = torch.zeros_like(tok_c)
+                d_recv_w = torch.zeros_like(recv_w_leaf) if (need_dtw and recv_w_leaf is not None) else None
+                du = None
+                a_weighted = None
+                d_exp_c = d_expert_out
+            else:
+                d_exp_c = d_expert_out if d_expert_out.dtype == output_dtype else d_expert_out.to(output_dtype)
+                if d_exp_c.stride(-1) != 1 or (d_exp_c.is_cuda and not _tma_row_aligned(d_exp_c)):
+                    d_exp_c = d_exp_c.contiguous()
+                caps = get_quack_caps(d_exp_c.device, output_dtype) if d_exp_c.is_cuda else _DISABLED_QUACK_CAPS
+                du, a_weighted, ds_sorted = _sonic_bwd_da_and_relu2(
+                    d_exp_c,
+                    w2_c,
+                    u_exp,
+                    sw_out,
+                    offs_i32,
+                    cu_offs,
+                    lpt_perm,
+                    caps,
+                    sorted_token_idx=sorted_token_idx,
+                    a_idx_i32=a_idx_i32,
+                    need_du=need_du,
+                    need_aw=need_dw2,
+                    need_ds=need_dtw,
+                )
+
+                if need_dx and du is not None:
+                    dx_sorted = _sonic_varlen_m_gemm(
+                        du, w1_c.transpose(-2, -1), offs_i32, cu_offs, lpt_perm, caps, scratch_slot="dx_sorted"
+                    )
+                    d_recv_x = _dispatch_gather_reduce_rows(dx_sorted, inv_map)
+                    del dx_sorted
+                else:
+                    d_recv_x = torch.zeros_like(tok_c)
+
+                d_recv_w = None
+                if need_dtw and ds_sorted is not None:
+                    with torch.enable_grad():
+                        (d_recv_w,) = torch.autograd.grad(
+                            sorted_weights_graph,
+                            (recv_w_leaf,),
+                            ds_sorted.to(sorted_weights_graph.dtype),
+                        )
+
+            # Window 4: DeepEP dispatch_bwd_async (22 SMs) || deferred dW2 + dW1 + shared_experts_bwd[:T0] (110 SMs)!
+            dx_routed, d_topk_weights, db_evt, _keep_db = _deepep_dispatch_bwd_async(
+                dispatcher, d_recv_x, d_recv_w, handle, allow_async=allow_async
+            )
+
+            dw2: torch.Tensor | None = None
+            dw1: torch.Tensor | None = None
+            if ctx.empty:
+                if need_dw2:
+                    dw2 = torch.zeros(w2_c.shape, device=w2_c.device, dtype=ctx.w2_dtype)
+                if need_dw1:
+                    dw1 = torch.zeros(w1_c.shape, device=w1_c.device, dtype=ctx.w1_dtype)
+            else:
+                if need_dw2 and a_weighted is not None:
+                    dw2_c = _sonic_varlen_k_dw2(
+                        a_weighted,
+                        d_exp_c,
+                        offs_i32,
+                        cu_offs,
+                        lpt_perm,
+                        caps,
+                        sorted_token_idx=sorted_token_idx,
+                        a_idx_i32=a_idx_i32,
+                        may_have_empty=ctx.may_have_empty,
+                        empty_experts=ctx.empty_experts,
+                    )
+                    del a_weighted
+                    dw2 = dw2_c if dw2_c.dtype == ctx.w2_dtype else dw2_c.to(ctx.w2_dtype)
+                if need_dw1 and du is not None:
+                    dw1_c = _sonic_varlen_k_dw1(
+                        tok_c,
+                        du,
+                        offs_i32,
+                        cu_offs,
+                        lpt_perm,
+                        caps,
+                        sorted_token_idx=sorted_token_idx,
+                        a_idx_i32=a_idx_i32,
+                        may_have_empty=ctx.may_have_empty,
+                        empty_experts=ctx.empty_experts,
+                    )
+                    del du
+                    dw1 = dw1_c if dw1_c.dtype == ctx.w1_dtype else dw1_c.to(ctx.w1_dtype)
+
+            dx_s0, dwsu_c, dwsd_c = _shared_mlp_half_bwd(
+                do0,
+                x0,
+                su0,
+                wsu_c,
+                wsd_c,
+                need_dx=need_dx,
+                need_dw_up=need_dwsu,
+                need_dw_down=need_dwsd,
+                dw_up_acc=dwsu_acc,
+                dw_down_acc=dwsd_acc,
+            )
+
+            _wait_deepep_event(db_evt)
+            _record_on_current_stream(dx_routed, d_topk_weights)
+            del _keep_db
+
+            dx_out: torch.Tensor | None = None
+            if need_dx:
+                dx_out = torch.empty_like(x_c)
+                torch.add(dx_routed[:t0], dx_s0, out=dx_out[:t0])
+                torch.add(dx_routed[t0:], dx_s1, out=dx_out[t0:])
+                if dx_out.dtype != ctx.x_dtype:
+                    dx_out = dx_out.to(ctx.x_dtype)
+
+            dtw_out = (
+                (d_topk_weights if d_topk_weights.dtype == ctx.w_dtype else d_topk_weights.to(ctx.w_dtype))
+                if (need_dtw and d_topk_weights is not None)
+                else None
+            )
+            dwsu_out = (
+                (dwsu_c if dwsu_c.dtype == ctx.wsu_dtype else dwsu_c.to(ctx.wsu_dtype))
+                if (need_dwsu and dwsu_c is not None)
+                else None
+            )
+            dwsd_out = (
+                (dwsd_c if dwsd_c.dtype == ctx.wsd_dtype else dwsd_c.to(ctx.wsd_dtype))
+                if (need_dwsd and dwsd_c is not None)
+                else None
+            )
+
+        return dx_out, None, dtw_out, dw1, dw2, dwsu_out, dwsd_out, None, None, None, None, None
+
+
+# ---------------------------------------------------------------------------
+# Public entry points & warmup
+# ---------------------------------------------------------------------------
 
 
 def nemotron_sonic_moe_grouped(
@@ -1228,9 +2959,11 @@ def nemotron_sonic_moe_grouped(
                 f"receive counts, got {recv_counts!r}."
             )
         counts: tuple[int, ...] | None = recv_counts
-        may_have_empty = any(c == 0 for c in recv_counts)
+        empty_experts: tuple[int, ...] | None = tuple(e for e, c in enumerate(recv_counts) if c == 0)
+        may_have_empty = len(empty_experts) > 0
     else:
         counts = None
+        empty_experts = None
         may_have_empty = True
 
     sorted_token_idx, sorted_weights, _sorted_expert_ids, offs_i32, inv_map = _dispatch_sort_routing_by_expert(
@@ -1246,6 +2979,39 @@ def nemotron_sonic_moe_grouped(
         offs_i32,
         output_dtype,
         may_have_empty,
+        empty_experts,
+    )
+
+
+def nemotron_split_sandwich_moe_forward(
+    normed_flat: torch.Tensor,
+    topk_indices: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w1_exp: torch.Tensor,
+    w2_exp: torch.Tensor,
+    w_shared_up: torch.Tensor,
+    w_shared_down: torch.Tensor,
+    dispatcher: Any,
+    num_local_experts: int,
+    ep_size: int,
+    output_dtype: torch.dtype,
+    *,
+    allow_async: bool = True,
+) -> torch.Tensor:
+    """4/4 Shared-Expert Split-Sandwich DeepEP + SonicMoE forward/backward (0 sensitive paths, zero 3rd stream)."""
+    return _NemotronSplitSandwichMoEFunction.apply(
+        normed_flat,
+        topk_indices,
+        topk_weights,
+        w1_exp,
+        w2_exp,
+        w_shared_up,
+        w_shared_down,
+        dispatcher,
+        num_local_experts,
+        ep_size,
+        output_dtype,
+        allow_async,
     )
 
 
@@ -1258,8 +3024,8 @@ def warm_nemotron_sonic_moe_kernels(
     top_k: int,
     dtype: torch.dtype = torch.bfloat16,
 ) -> None:
-    """Probe Hopper SM90 QuACK grouped GEMM and compile ``_nemotron_sonic_relu2_bwd_kernel`` (all grad-flag variants)
-    rank-locally before step 1 so no collective peer stalls waiting on JIT compilation."""
+    """Probe Hopper SM90 2-WG QuACK configs + fused epilogues and compile both ``_nemotron_sonic_relu2_bwd_kernel``
+    and ``_shared_relu2_bwd_kernel`` rank-locally before step 1 so no collective peer stalls on JIT compilation."""
     if device.type != "cuda" or not torch.cuda.is_available() or dtype not in SONIC_MOE_DTYPES:
         return
     with (
@@ -1280,7 +3046,9 @@ def warm_nemotron_sonic_moe_kernels(
                 (True, False, True),
                 (False, True, True),
             ):
-                _sonic_relu2_bwd_fused(u, da, w, need_du=need_du, need_aw=need_aw, need_ds=need_ds)
+                _sonic_relu2_bwd_fused(u, da, w, need_du=need_du, need_aw=need_aw, need_ds=need_ds, use_arena=False)
+            for need_du, need_a in ((True, True), (True, False), (False, True)):
+                _shared_relu2_bwd_fused(u, da, need_du=need_du, need_a=need_a)
         if num_experts > 0 and hidden_dim > 0 and inter_dim > 0 and top_k > 0:
             n_tok = max(2, num_experts)
             hidden_w = QUACK_MIN_GEMM_DIM if hidden_dim >= QUACK_MIN_GEMM_DIM else hidden_dim

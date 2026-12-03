@@ -12,9 +12,13 @@ from halo.kernels.mamba2_ssd import warm_mamba2_ssd_kernels
 from halo.kernels.nemotron_sonic_moe import (
     QUACK_MIN_GEMM_DIM,
     QuackCaps,
+    _alloc_varlen_k_out,
     _grouped_mm_varlen_k_eager,
     _grouped_mm_varlen_m_eager,
+    _MoEScratchArena,
+    clear_moe_scratch_arena,
     nemotron_sonic_moe_grouped,
+    nemotron_split_sandwich_moe_forward,
     probe_quack_gemm,
     quack_try_varlen_k,
     quack_try_varlen_m,
@@ -80,6 +84,7 @@ class _StrictMockQuackGemm:
         A_idx: torch.Tensor | None = None,
         batch_idx_permute: torch.Tensor | None = None,
         tuned: bool = True,
+        config=None,
     ) -> None:
         assert tuned is False, "Hot path and probe must pass tuned=False to prevent mid-training autotuning."
         if cu_seqlens_m is not None and cu_seqlens_m.dtype != torch.int32:
@@ -97,6 +102,7 @@ class _StrictMockQuackGemm:
                 "has_a_idx": A_idx is not None,
                 "has_bperm": batch_idx_permute is not None,
                 "out_shape": tuple(out.shape),
+                "config": config,
             }
         )
 
@@ -353,3 +359,412 @@ def test_get_quack_caps_gates_strictly_to_sm90_hopper(monkeypatch):
         assert len(mock.calls) == 0
 
     reset_quack_caps_cache()
+
+
+def test_quack_probe_auto_import_and_explicit_2wg_config_selection(monkeypatch):
+    """probe_quack_gemm(device=..., dtype=...) auto-imports gemm_fn when omitted and selects explicit 2-warpgroup
+    GemmConfig presets (never config=None 1-WG default)."""
+    from dataclasses import dataclass  # noqa: PLC0415
+
+    import halo.kernels.nemotron_sonic_moe as sm  # noqa: PLC0415
+
+    @dataclass(frozen=True)
+    class _MockGemmConfig:
+        tile_m: int = 128
+        tile_n: int = 192
+        cluster_m: int = 2
+        cluster_n: int = 1
+        pingpong: bool = True
+        max_swizzle_size: int = 8
+        raster_order: int = 1
+
+    mock = _StrictMockQuackGemm()
+    monkeypatch.setattr(sm, "_quack_gemm_loader", lambda: mock)
+    monkeypatch.setattr(sm, "_quack_config_cls_loader", lambda: _MockGemmConfig)
+    monkeypatch.setattr(sm, "_quack_act_loader", lambda: (None, None))
+
+    caps = probe_quack_gemm(device=torch.device("cpu"), dtype=torch.bfloat16)
+    assert caps.gemm_fn is mock
+    assert caps.varlen_m_ok is True
+    assert caps.varlen_m_gather_a_ok is True
+    assert caps.varlen_k_gather_a_ok is True
+    assert isinstance(caps.cfg_varlen_m, _MockGemmConfig)
+    assert caps.cfg_varlen_m.pingpong is True
+    assert caps.cfg_varlen_m.cluster_m == 2
+    assert isinstance(caps.cfg_varlen_k_gather, _MockGemmConfig)
+    assert caps.cfg_varlen_k_gather.tile_m == 256
+    assert caps.cfg_varlen_k_gather.pingpong is False
+    assert all(call["config"] is not None for call in mock.calls)
+
+
+def test_quack_probe_fused_gemm_act_and_dact_happy_and_fault_rejection(monkeypatch):
+    """Fused WGMMA gemm_act / gemm_dact ('relu_sq') probes verify exact scaling & colvec_reduce parity and reject
+    mismatched epilogues cleanly while keeping plain gemm active."""
+    import halo.kernels.nemotron_sonic_moe as sm  # noqa: PLC0415
+
+    mock = _StrictMockQuackGemm()
+
+    def _mock_gemm_act(
+        A,
+        B,
+        *,
+        out=None,
+        postact_out=None,
+        activation="relu_sq",
+        store_preact=True,
+        cu_seqlens_m=None,
+        A_idx=None,
+        batch_idx_permute=None,
+        tuned=True,
+        config=None,
+    ):
+        assert tuned is False and activation == "relu_sq" and store_preact is True
+        offs = cu_seqlens_m[1:]
+        src = A.index_select(0, A_idx.long()) if A_idx is not None else A
+        u = _grouped_mm_varlen_m_eager(src, B, offs)
+        out.copy_(u)
+        postact_out.copy_(F.relu(u.float()).square().to(postact_out.dtype))
+        return out, postact_out
+
+    def _make_mock_gemm_dact(*, bad_reduce: bool = False):
+        def _mock_gemm_dact(
+            A,
+            B,
+            *,
+            preact=None,
+            activation="relu_sq",
+            colvec_scale=None,
+            colvec_reduce=False,
+            cu_seqlens_m=None,
+            A_idx=None,
+            batch_idx_permute=None,
+            tuned=True,
+            config=None,
+        ):
+            assert tuned is False and activation == "relu_sq"
+            offs = cu_seqlens_m[1:]
+            src = A.index_select(0, A_idx.long()) if A_idx is not None else A
+            da = _grouped_mm_varlen_m_eager(src, B, offs)
+            u_f = preact.float()
+            relu_u = F.relu(u_f)
+            a_f = relu_u * relu_u
+            w_f = colvec_scale.float().unsqueeze(-1) if colvec_scale is not None else 1.0
+            du = (2.0 * relu_u * (da.float() * w_f)).to(preact.dtype)
+            aw = (a_f * w_f).to(preact.dtype)
+            if colvec_reduce:
+                ds = (da.float() * a_f).sum(dim=-1)
+                if bad_reduce:
+                    ds = ds * 0.5
+                return du, aw, ds.to(preact.dtype)
+            return du, aw
+
+        return _mock_gemm_dact
+
+    monkeypatch.setattr(sm, "_quack_config_cls_loader", lambda: None)
+    monkeypatch.setattr(sm, "_quack_act_loader", lambda: (_mock_gemm_act, _make_mock_gemm_dact(bad_reduce=False)))
+
+    caps = probe_quack_gemm(mock, device=torch.device("cpu"), dtype=torch.bfloat16)
+    assert caps.gemm_act_fn is _mock_gemm_act
+    assert caps.gemm_dact_fn is not None
+
+    monkeypatch.setattr(sm, "_quack_act_loader", lambda: (_mock_gemm_act, _make_mock_gemm_dact(bad_reduce=True)))
+    caps_bad = probe_quack_gemm(mock, device=torch.device("cpu"), dtype=torch.bfloat16)
+    assert caps_bad.gemm_act_fn is _mock_gemm_act
+    assert caps_bad.gemm_dact_fn is None
+    assert caps_bad.varlen_m_ok is True
+
+
+def test_moe_scratch_arena_256_row_bucketing_and_targeted_empty_zeroing(monkeypatch):
+    """Scratch arena buckets row counts to 256-row multiples to prevent allocator churn, and _alloc_varlen_k_out
+    zeroes ONLY explicitly empty experts rather than calling full torch.zeros."""
+    arena = _MoEScratchArena()
+    dev = torch.device("cpu")
+    # CPU returns fresh tensor; verify 256-row bucketing by simulating non-capturing CUDA branch on CPU backing.
+    t_cpu = arena.alloc_2d("y_exp", 100, 32, device=dev, dtype=torch.bfloat16)
+    assert t_cpu.shape == (100, 32)
+
+    orig_empty = torch.empty
+
+    def _cpu_empty(shape, *, device=None, dtype=None):
+        return orig_empty(shape, device="cpu", dtype=dtype)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch, "empty", _cpu_empty)
+    fake_cuda = torch.device("cuda", 0)
+    t1 = arena.alloc_2d("y_exp", 100, 32, device=fake_cuda, dtype=torch.bfloat16)
+    assert t1.shape == (100, 32)
+    t2 = arena.alloc_2d("y_exp", 250, 32, device=fake_cuda, dtype=torch.bfloat16)
+    assert t2.shape == (250, 32)
+    assert t2.data_ptr() == t1.data_ptr(), "Within 256-row bucket must reuse exact same backing buffer."
+    t3 = arena.alloc_2d("y_exp", 257, 32, device=fake_cuda, dtype=torch.bfloat16)
+    assert t3.shape == (257, 32)
+    assert arena._slots[("y_exp", 0, torch.bfloat16, 32)].shape[0] == 512
+    arena.clear()
+    assert len(arena._slots) == 0
+    clear_moe_scratch_arena()
+    monkeypatch.undo()
+
+    # Targeted zeroing: experts 1 and 3 are empty -> must be strictly 0.0.
+    out = _alloc_varlen_k_out(
+        (5, 8, 8),
+        device=dev,
+        dtype=torch.float32,
+        need_zero=True,
+        empty_experts=(1, 3),
+    )
+    assert torch.count_nonzero(out[1]).item() == 0
+    assert torch.count_nonzero(out[3]).item() == 0
+    # When empty_experts is empty tuple, zeroing is skipped entirely.
+    out_none_empty = _alloc_varlen_k_out(
+        (4, 4, 4),
+        device=dev,
+        dtype=torch.float32,
+        need_zero=True,
+        empty_experts=(),
+    )
+    assert out_none_empty.shape == (4, 4, 4)
+
+
+class _MockAsyncDeepEPDispatcher:
+    """Strict mock of real ``_ElasticBackend`` + ``ElasticBuffer`` DeepEP dispatcher exercising 4/4 Split-Sandwich
+    async dispatch/combine paths and enforcing ``allocate_on_comm_stream=True`` whenever ``async_finish=True``."""
+
+    def __init__(self, num_experts: int) -> None:
+        self._noop = False
+        self.num_experts = num_experts
+        self.events: list[str] = []
+        self.backend = self._Backend(self)
+
+    def _ensure_buffer(self, num_tokens: int, top_k: int) -> None:
+        self.events.append(f"ensure_buffer:{num_tokens}x{top_k}")
+
+    class _Handle:
+        def __init__(self, counts: list[int]) -> None:
+            self.num_recv_tokens_per_expert_list = counts
+
+    class _Event:
+        def __init__(self, log: list[str], tag: str) -> None:
+            self._log = log
+            self._tag = tag
+            self.event = object()
+
+        def current_stream_wait(self) -> None:
+            self._log.append(f"wait:{self._tag}")
+
+    class _Arena:
+        capacity = 4096
+
+    class _Buffer:
+        def __init__(self, parent: _MockAsyncDeepEPDispatcher) -> None:
+            self._parent = parent
+
+        def capture(self):
+            return self._parent._Event(self._parent.events, "capture")
+
+        def dispatch(
+            self,
+            x: torch.Tensor,
+            topk_idx: torch.Tensor | None = None,
+            topk_weights: torch.Tensor | None = None,
+            *,
+            num_experts: int | None = None,
+            num_max_tokens_per_rank: int | None = None,
+            handle=None,
+            previous_event=None,
+            async_finish: bool = False,
+            allocate_on_comm_stream: bool = False,
+            num_sms: int = 20,
+            num_qps: int = 0,
+        ):
+            if async_finish:
+                assert allocate_on_comm_stream is True, (
+                    "allocate_on_comm_stream must be True whenever async_finish=True"
+                )
+            assert previous_event is not None
+            if handle is not None:
+                # Backward of combine_forward: ElasticBuffer.dispatch(padded_g, handle=handle, ...).
+                self._parent.events.append("combine_bwd_async")
+                return (
+                    x.clone(),
+                    None,
+                    None,
+                    None,
+                    self._parent._Event(self._parent.events, "combine_bwd"),
+                )
+            self._parent.events.append("dispatch_fwd_async")
+            counts = [int((topk_idx == e).sum().item()) for e in range(self._parent.num_experts)]
+            h = self._parent._Handle(counts)
+            return (
+                x.clone(),
+                topk_idx.clone(),
+                topk_weights.clone(),
+                h,
+                self._parent._Event(self._parent.events, "dispatch_fwd"),
+            )
+
+        def combine(
+            self,
+            x: torch.Tensor,
+            *,
+            handle=None,
+            topk_weights: torch.Tensor | None = None,
+            previous_event=None,
+            async_finish: bool = False,
+            allocate_on_comm_stream: bool = False,
+            num_qps: int = 0,
+        ):
+            if async_finish:
+                assert allocate_on_comm_stream is True, (
+                    "allocate_on_comm_stream must be True whenever async_finish=True"
+                )
+            assert previous_event is not None and handle is not None
+            if "combine_bwd_async" in self._parent.events:
+                self._parent.events.append("dispatch_bwd_async")
+                gw = topk_weights.clone() if topk_weights is not None else None
+                return x.clone(), gw, self._parent._Event(self._parent.events, "dispatch_bwd")
+            self._parent.events.append("combine_fwd_async")
+            return x.clone(), None, self._parent._Event(self._parent.events, "combine_fwd")
+
+    class _Backend:
+        def __init__(self, parent: _MockAsyncDeepEPDispatcher) -> None:
+            self._d = parent
+            self.buffer = parent._Buffer(parent)
+            self._arena = parent._Arena()
+            self._resolved_num_sms = 22
+
+        @staticmethod
+        def _pad(x: torch.Tensor) -> torch.Tensor:
+            return x
+
+        @staticmethod
+        def _slice(x: torch.Tensor) -> torch.Tensor:
+            return x
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("weight_dtype", [torch.float32, torch.bfloat16])
+def test_split_sandwich_moe_exact_6_grad_parity_and_4of4_async_order(dtype: torch.dtype, weight_dtype: torch.dtype):
+    """4/4 Split-Sandwich matches eager routed ReLU^2 MoE + dense ReLU^2 shared_experts across all 6 gradients
+    (dx, d_topk_weights, dW1, dW2, dW_shared_up, dW_shared_down) and executes all 4 async DeepEP windows in exact
+    deterministic order with allocate_on_comm_stream=True."""
+    if dtype == torch.float32 and weight_dtype == torch.bfloat16:
+        pytest.skip("Output precision never exceeds master weight precision in practice.")
+    torch.manual_seed(123)
+    n_tok, hidden, inter, shared_inter, num_experts, top_k = 19, 32, 40, 48, 5, 3
+
+    x = (torch.randn(n_tok, hidden, dtype=dtype) * 0.25).requires_grad_(True)
+    x_ref = x.detach().clone().requires_grad_(True)
+    w1 = (torch.randn(num_experts, hidden, inter, dtype=weight_dtype) * 0.2).requires_grad_(True)
+    w1_ref = w1.detach().clone().requires_grad_(True)
+    w2 = (torch.randn(num_experts, inter, hidden, dtype=weight_dtype) * 0.2).requires_grad_(True)
+    w2_ref = w2.detach().clone().requires_grad_(True)
+    wsu = (torch.randn(shared_inter, hidden, dtype=weight_dtype) * 0.2).requires_grad_(True)
+    wsu_ref = wsu.detach().clone().requires_grad_(True)
+    wsd = (torch.randn(hidden, shared_inter, dtype=weight_dtype) * 0.2).requires_grad_(True)
+    wsd_ref = wsd.detach().clone().requires_grad_(True)
+
+    # Experts 0 and 3 strictly empty + -1 non-local slots.
+    choices = torch.tensor([-1, 1, 2, 4], dtype=torch.long)
+    experts = choices[torch.randint(0, len(choices), (n_tok, top_k))]
+    experts[0, :] = -1
+    weights = (torch.rand(n_tok, top_k, dtype=torch.float32) * 0.8 + 0.1).requires_grad_(True)
+    weights_ref = weights.detach().clone().requires_grad_(True)
+    grad_out = torch.randn(n_tok, hidden, dtype=dtype) * 0.3
+
+    disp = _MockAsyncDeepEPDispatcher(num_experts)
+    out = nemotron_split_sandwich_moe_forward(
+        x, experts, weights, w1, w2, wsu, wsd, disp, num_experts, 8, dtype, allow_async=True
+    )
+    out.backward(grad_out)
+
+    # Eager reference: routed ReLU^2 MoE + dense ReLU^2 shared_experts.
+    routed_ref = _eager_relu2_moe(x_ref, w1_ref, w2_ref, experts, weights_ref, num_experts, dtype)
+    su_ref = F.linear(x_ref.to(dtype), wsu_ref.to(dtype))
+    shared_ref = F.linear(F.relu(su_ref.float()).square().to(dtype), wsd_ref.to(dtype))
+    out_ref = routed_ref + shared_ref
+    out_ref.backward(grad_out)
+
+    atol = 1e-4 if dtype == torch.float32 else 3.5e-2
+    assert torch.allclose(out.float(), out_ref.float(), atol=atol, rtol=atol)
+    for got, ref, name in (
+        (x, x_ref, "dx"),
+        (weights, weights_ref, "d_topk_weights"),
+        (w1, w1_ref, "dW1"),
+        (w2, w2_ref, "dW2"),
+        (wsu, wsu_ref, "dW_shared_up"),
+        (wsd, wsd_ref, "dW_shared_down"),
+    ):
+        assert got.grad is not None and got.grad.dtype == got.dtype, f"{name} dtype mismatch"
+        assert torch.allclose(got.grad.float(), ref.grad.float(), atol=atol, rtol=atol), f"{name} parity mismatch"
+
+    assert torch.count_nonzero(w1.grad[0]).item() == 0
+    assert torch.count_nonzero(w1.grad[3]).item() == 0
+    assert torch.count_nonzero(w2.grad[0]).item() == 0
+    assert torch.count_nonzero(w2.grad[3]).item() == 0
+
+    # Verify exact 4/4 async DeepEP schedule order.
+    assert disp.events == [
+        "dispatch_fwd_async",
+        "wait:dispatch_fwd",
+        "combine_fwd_async",
+        "wait:combine_fwd",
+        "combine_bwd_async",
+        "wait:combine_bwd",
+        "dispatch_bwd_async",
+        "wait:dispatch_bwd",
+    ]
+
+
+def test_split_sandwich_moe_empty_rank_and_no_grad_eval():
+    """All -1 empty rank returns exact shared_experts output/grads and zero expert grads; no_grad eval skips
+    autograd graph construction cleanly."""
+    torch.manual_seed(9)
+    n_tok, hidden, inter, shared_inter, num_experts = 10, 16, 24, 24, 4
+    x = (torch.randn(n_tok, hidden, dtype=torch.bfloat16) * 0.25).requires_grad_(True)
+    x_ref = x.detach().clone().requires_grad_(True)
+    w1 = (torch.randn(num_experts, hidden, inter, dtype=torch.bfloat16) * 0.2).requires_grad_(True)
+    w2 = (torch.randn(num_experts, inter, hidden, dtype=torch.bfloat16) * 0.2).requires_grad_(True)
+    wsu = (torch.randn(shared_inter, hidden, dtype=torch.bfloat16) * 0.2).requires_grad_(True)
+    wsu_ref = wsu.detach().clone().requires_grad_(True)
+    wsd = (torch.randn(hidden, shared_inter, dtype=torch.bfloat16) * 0.2).requires_grad_(True)
+    wsd_ref = wsd.detach().clone().requires_grad_(True)
+    experts = torch.full((n_tok, 2), -1, dtype=torch.long)
+    weights = torch.ones((n_tok, 2), dtype=torch.float32, requires_grad=True)
+    grad_out = torch.randn(n_tok, hidden, dtype=torch.bfloat16) * 0.3
+
+    disp = _MockAsyncDeepEPDispatcher(num_experts)
+    out = nemotron_split_sandwich_moe_forward(
+        x, experts, weights, w1, w2, wsu, wsd, disp, num_experts, 8, torch.bfloat16, allow_async=True
+    )
+    out.backward(grad_out)
+
+    su_ref = F.linear(x_ref, wsu_ref)
+    out_ref = F.linear(F.relu(su_ref.float()).square().to(torch.bfloat16), wsd_ref)
+    out_ref.backward(grad_out)
+
+    assert torch.allclose(out.float(), out_ref.float(), atol=2e-2, rtol=2e-2)
+    assert torch.allclose(x.grad.float(), x_ref.grad.float(), atol=3e-2, rtol=3e-2)
+    assert torch.allclose(wsu.grad.float(), wsu_ref.grad.float(), atol=3e-2, rtol=3e-2)
+    assert torch.allclose(wsd.grad.float(), wsd_ref.grad.float(), atol=3e-2, rtol=3e-2)
+    assert torch.count_nonzero(w1.grad).item() == 0
+    assert torch.count_nonzero(w2.grad).item() == 0
+    assert torch.count_nonzero(weights.grad).item() == 0
+
+    disp_eval = _MockAsyncDeepEPDispatcher(num_experts)
+    with torch.no_grad():
+        out_eval = nemotron_split_sandwich_moe_forward(
+            x.detach(),
+            experts,
+            weights.detach(),
+            w1.detach(),
+            w2.detach(),
+            wsu.detach(),
+            wsd.detach(),
+            disp_eval,
+            num_experts,
+            8,
+            torch.bfloat16,
+            allow_async=True,
+        )
+    assert torch.allclose(out_eval.float(), out_ref.detach().float(), atol=2e-2, rtol=2e-2)

@@ -28,7 +28,7 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.env import env_flag
 from halo.models.gradient_checkpointing import in_backward_pass
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import get_local_world_size, is_global_main_process
 
 try:
     from accelerate.state import GradientState as _GradientState
@@ -44,9 +44,14 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-# Tier constants: Tier-0 = full uncheckpointed, Tier-1 = uncheckpointed + cheap-op replay eviction, Tier-F = full GC.
+# Tier constants:
+#   TIER_0       = full uncheckpointed (0 recompute)
+#   TIER_1       = uncheckpointed + cheap-op saved-tensor replay eviction
+#   TIER_OFFLOAD = uncheckpointed + slack-bounded PCIe Gen5 async double-buffered offload of largest layer activation
+#   TIER_F       = full-layer gradient checkpointing (keeping RecomputeScope intact)
 TIER_0 = 0
 TIER_1 = 1
+TIER_OFFLOAD = 2
 TIER_F = 3
 
 # Stricter than Halo's static planner (0.75 EP / 0.85 dense) to preserve a dropless-EP skew cushion.
@@ -58,6 +63,19 @@ EMERGENCY_ALLOC_FRACTION = 0.86
 
 # Fixed-point scale for encoding reserved/allocated ratio inside the int64 world reduction.
 _RATIO_SCALE = 10**6
+
+# Slack-bounded PCIe Gen5 offload constants (0 exposed stall + Linux OOM-killer safe pinned RAM cap).
+_OFFLOAD_SLACK_FRACTION = 0.85
+_OFFLOAD_MIN_BYTES = 8 * 1024**2
+_OFFLOAD_HOST_RAM_FRACTION = 0.25
+_OFFLOAD_HOST_CAP_BYTES = 32 * 1024**3
+_OFFLOAD_PROBE_BYTES = 16 * 1024**2
+_OFFLOAD_BYTES_RATIO: dict[str, float] = {
+    "linear_attention": 0.42,
+    "moe": 0.45,
+    "full_attention": 0.40,
+    "mlp": 0.45,
+}
 
 # Conservative Tier-1 activation retention factors (after evicting norm / ReLU^2 outputs) and replay compute factors.
 _BLOCK_TYPES = ("linear_attention", "full_attention", "moe", "mlp")
@@ -86,6 +104,55 @@ _replay_tls = threading.local()
 def tape_sac_enabled() -> bool:
     """Whether dynamic TapeSAC is enabled (default on; ``HALO_TAPE_SAC=0`` disables)."""
     return env_flag("HALO_TAPE_SAC", True)
+
+
+def tape_sac_offload_enabled() -> bool:
+    """Whether slack-bounded PCIe Gen5 ``TIER_OFFLOAD`` is enabled (default on; ``HALO_TAPE_SAC_OFFLOAD=0`` disables)."""
+    return env_flag("HALO_TAPE_SAC_OFFLOAD", True)
+
+
+def _read_host_pinned_budget_bytes() -> int:
+    """Per-rank pinned host RAM cap: ``min(25% MemAvailable / local_world_size, 32 GiB)`` from ``/proc/meminfo``."""
+    try:
+        mem_avail_kb = 0
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    mem_avail_kb = int(line.split()[1])
+                    break
+        if mem_avail_kb <= 0:
+            return 0
+        local_ws = max(1, int(get_local_world_size()))
+        per_rank = int((mem_avail_kb * 1024) * _OFFLOAD_HOST_RAM_FRACTION) // local_ws
+        return min(per_rank, _OFFLOAD_HOST_CAP_BYTES)
+    except Exception:
+        return 0
+
+
+def _measure_pcie_bw_bytes_per_ms(device: torch.device) -> int:
+    """One-shot 16 MiB pinned D2H+H2D bandwidth probe (<1 ms) returning conservative bytes/ms, or 0 if unavailable."""
+    if not tape_sac_offload_enabled() or device.type != "cuda" or not torch.cuda.is_available():
+        return 0
+    try:
+        with torch.inference_mode(False), torch.no_grad():
+            host = torch.empty(_OFFLOAD_PROBE_BYTES, dtype=torch.uint8, pin_memory=True)
+            dev = torch.empty(_OFFLOAD_PROBE_BYTES, dtype=torch.uint8, device=device)
+            host.copy_(dev, non_blocking=True)
+            dev.copy_(host, non_blocking=True)
+            torch.cuda.synchronize(device)
+            ev_s = torch.cuda.Event(enable_timing=True)
+            ev_e = torch.cuda.Event(enable_timing=True)
+            ev_s.record()
+            host.copy_(dev, non_blocking=True)
+            dev.copy_(host, non_blocking=True)
+            ev_e.record()
+            torch.cuda.synchronize(device)
+            ms = float(ev_s.elapsed_time(ev_e))
+            if ms <= 0.0:
+                return 0
+            return max(1, int((2 * _OFFLOAD_PROBE_BYTES) / ms))
+    except Exception:
+        return 0
 
 
 def _should_sync_gradients() -> bool:
@@ -222,13 +289,219 @@ def tape_sac_tier1_region():
 
 
 # ---------------------------------------------------------------------------
+# Slack-bounded PCIe Gen5 async double-buffered Tier-Offload engine
+# ---------------------------------------------------------------------------
+
+
+class _OffloadHandle:
+    """Lightweight handle returned by ``saved_tensors_hooks`` representing one offloaded activation tensor."""
+
+    __slots__ = (
+        "seq_pos",
+        "layer_idx",
+        "shape",
+        "dtype",
+        "nbytes",
+        "host_buf",
+        "d2h_done",
+        "h2d_done",
+        "prefetched_slot",
+        "prefetched_buf",
+    )
+
+    def __init__(
+        self,
+        seq_pos: int,
+        layer_idx: int,
+        shape: torch.Size,
+        dtype: torch.dtype,
+        nbytes: int,
+        host_buf: torch.Tensor,
+        d2h_done: Any,
+    ) -> None:
+        self.seq_pos = seq_pos
+        self.layer_idx = layer_idx
+        self.shape = shape
+        self.dtype = dtype
+        self.nbytes = nbytes
+        self.host_buf = host_buf
+        self.d2h_done = d2h_done
+        self.h2d_done: Any = None
+        self.prefetched_slot: int = -1
+        self.prefetched_buf: torch.Tensor | None = None
+
+
+class TapeSACOffloadEngine:
+    """Per-backbone double-buffered PCIe Gen5 activation offload engine:
+    - Offloads at most ONE large layer-local activation tensor per ``TIER_OFFLOAD`` layer strictly within its
+      computed PCIe slack cap (``<= 0.85 * fwd_ms * pcie_bw``).
+    - Reuses per-layer pinned host byte buffers bounded by ``host_budget_bytes``.
+    - Uses a 2-slot GPU prefetch ring with 1-layer backward lookahead and ``weakref`` liveness guards so no ring slot
+      can ever be overwritten while a returned view is still referenced."""
+
+    def __init__(self, device: torch.device, host_budget_bytes: int) -> None:
+        self.device = device
+        self.host_budget_bytes = max(0, int(host_budget_bytes))
+        self._is_cuda = device.type == "cuda" and torch.cuda.is_available()
+        self._d2h_stream = torch.cuda.Stream(device=device) if self._is_cuda else None
+        self._h2d_stream = torch.cuda.Stream(device=device) if self._is_cuda else None
+        self._host_slabs: dict[int, torch.Tensor] = {}
+        self._gpu_ring: list[torch.Tensor | None] = [None, None]
+        self._ring_free_evt: list[Any] = [None, None]
+        self._ring_refs: list[weakref.ref | None] = [None, None]
+        self._handles: list[_OffloadHandle] = []
+        self._used_host_bytes: int = 0
+
+    def reset_step(self) -> None:
+        self._handles.clear()
+        self._used_host_bytes = 0
+        self._ring_refs = [None, None]
+
+    def _acquire_host_slab(self, layer_idx: int, nbytes: int) -> torch.Tensor | None:
+        if self._used_host_bytes + nbytes > self.host_budget_bytes:
+            return None
+        slab = self._host_slabs.get(layer_idx)
+        if slab is None or slab.numel() < nbytes:
+            other_bytes = sum(t.numel() for k, t in self._host_slabs.items() if k != layer_idx)
+            if other_bytes + nbytes > self.host_budget_bytes:
+                return None
+            slab = torch.empty(nbytes, dtype=torch.uint8, pin_memory=self._is_cuda)
+            self._host_slabs[layer_idx] = slab
+        self._used_host_bytes += nbytes
+        return slab[:nbytes]
+
+    def _start_prefetch(self, handle: _OffloadHandle) -> None:
+        if handle.prefetched_buf is not None:
+            return
+        slot = handle.seq_pos % 2
+        if not self._is_cuda:
+            buf = torch.empty(handle.nbytes, dtype=torch.uint8, device=self.device)
+            buf.copy_(handle.host_buf)
+            handle.prefetched_slot = -1
+            handle.prefetched_buf = buf
+            return
+
+        prev_ref = self._ring_refs[slot]
+        can_reuse_ring = prev_ref is None or prev_ref() is None
+        if can_reuse_ring:
+            ring_buf = self._gpu_ring[slot]
+            if ring_buf is None or ring_buf.numel() < handle.nbytes:
+                ring_buf = torch.empty(handle.nbytes, dtype=torch.uint8, device=self.device)
+                self._gpu_ring[slot] = ring_buf
+            dst = ring_buf[: handle.nbytes]
+            used_slot = slot
+        else:
+            dst = torch.empty(handle.nbytes, dtype=torch.uint8, device=self.device)
+            used_slot = -1
+
+        assert self._h2d_stream is not None
+        with torch.cuda.stream(self._h2d_stream):
+            if handle.d2h_done is not None:
+                self._h2d_stream.wait_event(handle.d2h_done)
+            if used_slot >= 0 and self._ring_free_evt[used_slot] is not None:
+                self._h2d_stream.wait_event(self._ring_free_evt[used_slot])
+            dst.copy_(handle.host_buf, non_blocking=True)
+            h2d_done = torch.cuda.Event()
+            h2d_done.record(self._h2d_stream)
+        handle.prefetched_slot = used_slot
+        handle.prefetched_buf = dst
+        handle.h2d_done = h2d_done
+
+    @contextlib.contextmanager
+    def layer_region(self, layer_idx: int, max_offload_bytes: int, min_offload_bytes: int = _OFFLOAD_MIN_BYTES):
+        """Enter a ``TIER_OFFLOAD`` region for ``layer_idx``, offloading at most one large layer-local activation
+        tensor within ``[min_offload_bytes, max_offload_bytes]``."""
+        offloaded = [False]
+
+        def _pack(tensor: torch.Tensor):
+            if offloaded[0] or not isinstance(tensor, torch.Tensor) or isinstance(tensor, nn.Parameter):
+                return tensor
+            if tensor.device != self.device or not tensor.is_contiguous() or tensor.storage_offset() != 0:
+                return tensor
+            nbytes = int(tensor.numel() * tensor.element_size())
+            if nbytes < min_offload_bytes or nbytes > max_offload_bytes:
+                return tensor
+            if int(tensor.untyped_storage().nbytes()) != nbytes:
+                return tensor
+            host_buf = self._acquire_host_slab(layer_idx, nbytes)
+            if host_buf is None:
+                return tensor
+
+            raw_u8 = tensor.detach().view(torch.uint8).reshape(nbytes)
+            d2h_done = None
+            if self._is_cuda:
+                assert self._d2h_stream is not None
+                cur = torch.cuda.current_stream(self.device)
+                fwd_ready = torch.cuda.Event()
+                fwd_ready.record(cur)
+                with torch.cuda.stream(self._d2h_stream):
+                    self._d2h_stream.wait_event(fwd_ready)
+                    host_buf.copy_(raw_u8, non_blocking=True)
+                    d2h_done = torch.cuda.Event()
+                    d2h_done.record(self._d2h_stream)
+                tensor.record_stream(self._d2h_stream)
+            else:
+                host_buf.copy_(raw_u8)
+
+            offloaded[0] = True
+            handle = _OffloadHandle(
+                seq_pos=len(self._handles),
+                layer_idx=layer_idx,
+                shape=tensor.shape,
+                dtype=tensor.dtype,
+                nbytes=nbytes,
+                host_buf=host_buf,
+                d2h_done=d2h_done,
+            )
+            self._handles.append(handle)
+            return handle
+
+        def _unpack(packed):
+            if not isinstance(packed, _OffloadHandle):
+                return packed
+            handle = packed
+            if handle.prefetched_buf is None:
+                self._start_prefetch(handle)
+
+            if self._is_cuda:
+                cur = torch.cuda.current_stream(self.device)
+                if handle.h2d_done is not None:
+                    cur.wait_event(handle.h2d_done)
+                prev_pos = handle.seq_pos - 1
+                if prev_pos >= 0:
+                    prev_handle = self._handles[prev_pos]
+                    prev_slot = prev_pos % 2
+                    ev_free = torch.cuda.Event()
+                    ev_free.record(cur)
+                    self._ring_free_evt[prev_slot] = ev_free
+                    self._start_prefetch(prev_handle)
+            elif handle.seq_pos > 0:
+                self._start_prefetch(self._handles[handle.seq_pos - 1])
+
+            buf = handle.prefetched_buf
+            assert buf is not None
+            restored = buf.view(handle.dtype).view(handle.shape)
+            if self._is_cuda:
+                buf.record_stream(torch.cuda.current_stream(self.device))
+                if handle.prefetched_slot >= 0:
+                    self._ring_refs[handle.prefetched_slot] = weakref.ref(restored)
+            handle.prefetched_buf = None
+            handle.d2h_done = None
+            handle.h2d_done = None
+            return restored
+
+        with torch.autograd.graph.saved_tensors_hooks(_pack, _unpack):
+            yield
+
+
+# ---------------------------------------------------------------------------
 # Calibration data & deterministic Pareto knapsack solver
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class TapeSACCalibration:
-    """World-agreed steady-state memory & timing profile measured on Step 2 (all layers at Tier-F)."""
+    """World-agreed steady-state memory, compute, and PCIe DMA profile measured on Step 2 (all layers at Tier-F)."""
 
     peak_alloc: int
     head_phase_peak: int
@@ -240,6 +513,8 @@ class TapeSACCalibration:
     is_ep: bool
     recompute_bytes_by_type: dict[str, int]
     fwd_us_by_type: dict[str, int]
+    pcie_bw_bytes_per_ms: int = 0
+    host_pinned_budget_bytes: int = 0
 
 
 def available_activation_budget(cal: TapeSACCalibration) -> int:
@@ -328,6 +603,126 @@ def solve_tape_sac_policy(
             tiers[i] = TIER_0
             used += extra
 
+    # Stage 3: Promote remaining Tier-F layers to slack-bounded PCIe Gen5 TIER_OFFLOAD when DMA fits strictly
+    # inside 85% of layer compute time and both HBM (residual + 2-slot ring) and host pinned RAM stay in budget.
+    # When Tier-1 already consumed the HBM budget, also consider converting eligible Tier-1 layers to Tier-Offload
+    # (freeing bytes_t1 - residual_hbm per layer, amortizing the 2-slot ring across all offloaded layers) and commit
+    # ONLY when doing so strictly reduces the count of recomputed Tier-F layers within both HBM and host budgets.
+    if (
+        tape_sac_offload_enabled()
+        and cal.pcie_bw_bytes_per_ms > 0
+        and cal.host_pinned_budget_bytes > 0
+        and any(t == TIER_F for t in tiers)
+    ):
+
+        def _offload_spec(idx: int) -> tuple[int, int] | None:
+            bt = layer_types[idx]
+            offload_b = int(bytes_t0[idx] * _OFFLOAD_BYTES_RATIO.get(bt, 0.45))
+            if offload_b < _OFFLOAD_MIN_BYTES:
+                return None
+            fwd_ms = us_t0[idx] / 1000.0
+            dma_ms = offload_b / cal.pcie_bw_bytes_per_ms
+            if dma_ms > _OFFLOAD_SLACK_FRACTION * fwd_ms:
+                return None
+            return offload_b, bytes_t0[idx] - offload_b
+
+        cand_tiers = list(tiers)
+        cand_used = used
+        used_host = 0
+        ring_reserved = 0
+        max_offload_seen = 0
+
+        # Pass 3a: Directly promote any Tier-F layers that already fit in leftover HBM.
+        for i in sorted(
+            (idx for idx in range(n_layers) if cand_tiers[idx] == TIER_F),
+            key=lambda idx: (us_t0[idx] / max(bytes_t0[idx], 1), -idx),
+            reverse=True,
+        ):
+            spec = _offload_spec(i)
+            if spec is None:
+                continue
+            offload_b, residual_hbm = spec
+            new_max = max(max_offload_seen, offload_b)
+            ring_growth = 2 * new_max - ring_reserved
+            if (
+                cand_used + residual_hbm + ring_growth <= avail
+                and used_host + offload_b <= cal.host_pinned_budget_bytes
+            ):
+                cand_tiers[i] = TIER_OFFLOAD
+                cand_used += residual_hbm + ring_growth
+                used_host += offload_b
+                max_offload_seen = new_max
+                ring_reserved = 2 * new_max
+
+        # Pass 3b: If Tier-F layers still remain, offload largest eligible Tier-1/Tier-0 layers whose offload frees
+        # net HBM (cur_hbm > residual_hbm) and spend the freed HBM promoting additional Tier-F layers.
+        if any(t == TIER_F for t in cand_tiers):
+            donors = sorted(
+                (idx for idx in range(n_layers) if cand_tiers[idx] in (TIER_1, TIER_0)),
+                key=lambda idx: (
+                    (bytes_t0[idx] if cand_tiers[idx] == TIER_0 else bytes_t1[idx])
+                    - (_offload_spec(idx)[1] if _offload_spec(idx) is not None else bytes_t0[idx]),
+                    -idx,
+                ),
+                reverse=True,
+            )
+            tf_targets = sorted(
+                (idx for idx in range(n_layers) if cand_tiers[idx] == TIER_F),
+                key=lambda idx: (us_t0[idx] / max(bytes_t0[idx], 1), -idx),
+                reverse=True,
+            )
+            # Trial plan: convert eligible donors to free HBM, then greedily promote Tier-F targets.
+            trial_tiers = list(cand_tiers)
+            trial_used = cand_used
+            trial_host = used_host
+            trial_max = max_offload_seen
+            trial_ring = ring_reserved
+            for d in donors:
+                spec = _offload_spec(d)
+                if spec is None:
+                    continue
+                offload_b, residual_hbm = spec
+                cur_b = bytes_t0[d] if trial_tiers[d] == TIER_0 else bytes_t1[d]
+                if residual_hbm >= cur_b:
+                    continue
+                if trial_host + offload_b > cal.host_pinned_budget_bytes:
+                    continue
+                new_max = max(trial_max, offload_b)
+                ring_growth = 2 * new_max - trial_ring
+                trial_tiers[d] = TIER_OFFLOAD
+                trial_used = trial_used - cur_b + residual_hbm + ring_growth
+                trial_host += offload_b
+                trial_max = new_max
+                trial_ring = 2 * new_max
+
+                # Immediately attempt promoting waiting Tier-F targets whenever HBM headroom is available.
+                for t_idx in tf_targets:
+                    if trial_tiers[t_idx] != TIER_F:
+                        continue
+                    t_spec = _offload_spec(t_idx)
+                    if t_spec is None:
+                        continue
+                    t_off, t_res = t_spec
+                    t_new_max = max(trial_max, t_off)
+                    t_ring_growth = 2 * t_new_max - trial_ring
+                    if (
+                        trial_used + t_res + t_ring_growth <= avail
+                        and trial_host + t_off <= cal.host_pinned_budget_bytes
+                    ):
+                        trial_tiers[t_idx] = TIER_OFFLOAD
+                        trial_used += t_res + t_ring_growth
+                        trial_host += t_off
+                        trial_max = t_new_max
+                        trial_ring = 2 * t_new_max
+                        # Snapshot immediately if this strictly improves Tier-F count within budget.
+                        if trial_used <= avail and trial_tiers.count(TIER_F) < cand_tiers.count(TIER_F):
+                            cand_tiers = list(trial_tiers)
+                            cand_used = trial_used
+
+        if cand_tiers.count(TIER_F) < tiers.count(TIER_F) and cand_used <= avail:
+            tiers = cand_tiers
+            used = cand_used
+
     return tuple(tiers), used
 
 
@@ -352,6 +747,8 @@ def reduce_calibration_across_ranks(
             local.cal_tokens,
             *(local.recompute_bytes_by_type.get(bt, 0) for bt in _BLOCK_TYPES),
             *(local.fwd_us_by_type.get(bt, _DEFAULT_BLOCK_US[bt]) for bt in _BLOCK_TYPES),
+            -local.pcie_bw_bytes_per_ms,
+            -local.host_pinned_budget_bytes,
         ],
         dtype=torch.int64,
         device=device,
@@ -367,6 +764,8 @@ def reduce_calibration_across_ranks(
     cal_tokens = int(vals[6])
     recompute_map = {bt: int(vals[7 + idx]) for idx, bt in enumerate(_BLOCK_TYPES)}
     us_map = {bt: int(vals[11 + idx]) for idx, bt in enumerate(_BLOCK_TYPES)}
+    pcie_bw = max(0, -int(vals[15]))
+    host_budget = max(0, -int(vals[16]))
     reserved_peak = -(-peak_alloc * world_ratio // _RATIO_SCALE)
     return TapeSACCalibration(
         peak_alloc=peak_alloc,
@@ -379,6 +778,8 @@ def reduce_calibration_across_ranks(
         is_ep=local.is_ep,
         recompute_bytes_by_type=recompute_map,
         fwd_us_by_type=us_map,
+        pcie_bw_bytes_per_ms=pcie_bw,
+        host_pinned_budget_bytes=host_budget,
     )
 
 
@@ -500,6 +901,9 @@ class _Step2Probe:
                 pass
         self._events.clear()
 
+        pcie_bw = _measure_pcie_bw_bytes_per_ms(self.device)
+        host_budget = _read_host_pinned_budget_bytes() if pcie_bw > 0 else 0
+
         return TapeSACCalibration(
             peak_alloc=peak_alloc,
             head_phase_peak=self.head_phase_peak or peak_alloc,
@@ -511,6 +915,8 @@ class _Step2Probe:
             is_ep=is_ep,
             recompute_bytes_by_type=dict(self.recompute_by_type),
             fwd_us_by_type=fwd_us,
+            pcie_bw_bytes_per_ms=pcie_bw,
+            host_pinned_budget_bytes=host_budget,
         )
 
 
@@ -534,6 +940,7 @@ class TapeSACController:
         self._probe_tokens = 0
         self._calibration: TapeSACCalibration | None = None
         self._base_policy: tuple[int, ...] | None = None
+        self._offload_engine: TapeSACOffloadEngine | None = None
         self._logged_policy = False
 
     def _check_eligible(
@@ -586,18 +993,21 @@ class TapeSACController:
             self._logged_policy = True
             t0 = sum(1 for t in policy if t == TIER_0)
             t1 = sum(1 for t in policy if t == TIER_1)
+            toff = sum(1 for t in policy if t == TIER_OFFLOAD)
             tf = sum(1 for t in policy if t == TIER_F)
             gib = 1024**3
             logger.info(
-                "TapeSAC calibrated on step 2 (ep=%s, N_tok=%d): peak=%.2f GiB, res=%.2f GiB, avail=+%.2f GiB -> "
-                "policy: %d Tier-0, %d Tier-1, %d Tier-F (+%.2f GiB predicted)",
+                "TapeSAC calibrated on step 2 (ep=%s, N_tok=%d): peak=%.2f GiB, res=%.2f GiB, avail=+%.2f GiB, "
+                "pcie=%.1f GB/s -> policy: %d Tier-0, %d Tier-1, %d Tier-Offload, %d Tier-F (+%.2f GiB predicted)",
                 world_cal.is_ep,
                 world_cal.cal_tokens,
                 world_cal.peak_alloc / gib,
                 world_cal.reserved_peak / gib,
                 available_activation_budget(world_cal) / gib,
+                world_cal.pcie_bw_bytes_per_ms / 1e6,
                 t0,
                 t1,
+                toff,
                 tf,
                 extra / gib,
             )
@@ -682,13 +1092,29 @@ class TapeSACController:
             yield None
             return
 
+        has_offload = any(t == TIER_OFFLOAD for t in tiers)
+        offload_engine: TapeSACOffloadEngine | None = None
+        if has_offload and cal.host_pinned_budget_bytes > 0 and cal.pcie_bw_bytes_per_ms > 0:
+            if self._offload_engine is None:
+                self._offload_engine = TapeSACOffloadEngine(device, cal.host_pinned_budget_bytes)
+            offload_engine = self._offload_engine
+            offload_engine.reset_step()
+
         orig_flags = [bool(layer.gradient_checkpointing) for layer in self.layers]
         try:
-            for layer, tier in zip(self.layers, tiers, strict=True):
+            for idx, (layer, tier) in enumerate(zip(self.layers, tiers, strict=True)):
                 layer.gradient_checkpointing = tier == TIER_F
                 layer._halo_tape_sac_tier = tier
+                if tier == TIER_OFFLOAD and offload_engine is not None:
+                    bt = self.layer_types[idx]
+                    fwd_ms = max(1, cal.fwd_us_by_type.get(bt, _DEFAULT_BLOCK_US.get(bt, 300))) / 1000.0
+                    slack_cap = int(_OFFLOAD_SLACK_FRACTION * fwd_ms * cal.pcie_bw_bytes_per_ms)
+                    layer._halo_tape_sac_offload = (offload_engine, idx, slack_cap)
+                else:
+                    layer._halo_tape_sac_offload = None
             yield tiers
         finally:
             for layer, orig in zip(self.layers, orig_flags, strict=True):
                 layer.gradient_checkpointing = orig
                 layer._halo_tape_sac_tier = TIER_F
+                layer._halo_tape_sac_offload = None

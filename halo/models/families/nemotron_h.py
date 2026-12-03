@@ -37,19 +37,23 @@ from halo.kernels.nemotron_gated_norm import (
     warm_nemotron_gated_rms_norm_kernels,
 )
 from halo.kernels.nemotron_sonic_moe import (
+    _SPLIT_SANDWICH_MIN_TOKENS,
     SONIC_MOE_DTYPES,
     nemotron_sonic_moe_enabled,
     nemotron_sonic_moe_grouped,
+    nemotron_split_sandwich_moe_forward,
+    split_sandwich_enabled,
     warm_nemotron_sonic_moe_kernels,
 )
 from halo.models.attention.tensor_memo import TensorMemo
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass, patch_layer_forward
 from halo.models.introspection.config_access import config_model_types
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.tape_sac import (
     TIER_1,
     TIER_F,
+    TIER_OFFLOAD,
     TapeSACController,
     register_tape_sac_replay,
     replay_rms_norm,
@@ -823,10 +827,136 @@ def _install_nemotron_sonic_moe(moe: nn.Module) -> bool:
     return True
 
 
+def _can_run_split_sandwich_moe(moe: nn.Module, hidden_states: torch.Tensor, norm: nn.Module) -> bool:
+    """Whether ``moe`` is an ``EPNemotronHMoELayer`` eligible for 4/4 Shared-Expert Split-Sandwich DeepEP overlap
+    (hiding dispatch/combine in both forward and backward behind token-split ``shared_experts`` with zero 3rd stream
+    and deterministic single-node backward grad-sync order)."""
+    if (
+        not split_sandwich_enabled()
+        or not nemotron_sonic_moe_enabled()
+        or torch.compiler.is_compiling()
+        or _stock_ep_shared_overlap_enabled()
+    ):
+        return False
+    if type(moe).__name__ != "EPNemotronHMoELayer":
+        return False
+    if not isinstance(hidden_states, torch.Tensor) or not hidden_states.is_cuda or hidden_states.ndim < 2:
+        return False
+    norm_w = getattr(norm, "weight", None)
+    norm_dtype = norm_w.dtype if isinstance(norm_w, torch.Tensor) else hidden_states.dtype
+    if norm_dtype not in SONIC_MOE_DTYPES:
+        return False
+    hidden = hidden_states.shape[-1]
+    if hidden <= 0 or (hidden_states.numel() // hidden) < _SPLIT_SANDWICH_MIN_TOKENS:
+        return False
+    if int(getattr(moe, "ep_size", 1)) <= 1 or int(getattr(moe, "expert_tp_size", 1)) != 1:
+        return False
+    if not bool(getattr(moe, "_use_grouped_mm", False)) or getattr(moe, "_capture_routing", False):
+        return False
+    if active_recompute_scope() is not None or (moe.training and in_backward_pass()):
+        return False
+    lowp = getattr(moe, "_lowp", None)
+    if lowp is not None and getattr(lowp, "enabled", False):
+        return False
+    if getattr(moe, "_expert_adapters_enabled", False) and getattr(moe, "_expert_lora_attrs", None):
+        return False
+    if not isinstance(getattr(moe, "fc1_latent_proj", None), nn.Identity) or not isinstance(
+        getattr(moe, "fc2_latent_proj", None), nn.Identity
+    ):
+        return False
+    if not isinstance(getattr(moe, "act_fn", None), (FusedReLUSquaredActivation, ReLUSquaredActivation)):
+        return False
+    if hasattr(moe, "gate_up_proj") or hasattr(moe, "up_proj_bias") or hasattr(moe, "down_proj_bias"):
+        return False
+    if _has_module_hooks(moe):
+        return False
+    shared_attr = getattr(moe, "_shared_expert_attr", None)
+    shared = getattr(moe, shared_attr, None) if isinstance(shared_attr, str) else None
+    if shared is None or _has_module_hooks(shared):
+        return False
+    shared_up = getattr(shared, "up_proj", None)
+    shared_down = getattr(shared, "down_proj", None)
+    if type(shared_up) is not nn.Linear or type(shared_down) is not nn.Linear:
+        return False
+    if shared_up.bias is not None or shared_down.bias is not None:
+        return False
+    if _has_module_hooks(shared_up) or _has_module_hooks(shared_down):
+        return False
+    if not isinstance(getattr(shared, "act_fn", None), (FusedReLUSquaredActivation, ReLUSquaredActivation)):
+        return False
+    w1 = getattr(moe, "up_proj", None)
+    w2 = getattr(moe, "down_proj", None)
+    wsu = shared_up.weight
+    wsd = shared_down.weight
+    if any(
+        type(t) not in _PLAIN_TENSOR_TYPES or _is_dtensor(t) or t.device != hidden_states.device
+        for t in (w1, w2, wsu, wsd)
+    ):
+        return False
+    num_local = int(getattr(moe, "experts_per_rank", 0))
+    if (
+        num_local <= 0
+        or w1.ndim != 3
+        or w2.ndim != 3
+        or wsu.ndim != 2
+        or wsd.ndim != 2
+        or w1.shape[0] != num_local
+        or w1.shape[1] != hidden
+        or w2.shape[0] != num_local
+        or w2.shape[1] != w1.shape[2]
+        or w2.shape[2] != hidden
+        or wsu.shape[1] != hidden
+        or wsd.shape[0] != hidden
+        or wsd.shape[1] != wsu.shape[0]
+    ):
+        return False
+    return (
+        getattr(moe, "dispatcher", None) is not None
+        and callable(getattr(moe, "_route_hidden_states", None))
+        and callable(getattr(moe, "_warm_expert_kernels", None))
+        and callable(getattr(moe, "_record_expert_load", None))
+        and callable(getattr(moe, "_rank_uniform_dispatch_input", None))
+    )
+
+
+def _run_split_sandwich_moe(moe: nn.Module, normed_hidden: torch.Tensor) -> torch.Tensor:
+    """Execute 4/4 Shared-Expert Split-Sandwich DeepEP + SonicMoE on ``EPNemotronHMoELayer``, matching all
+    pre-dispatch warmup, load-recording, and rank-uniform leaf invariants of ``EPMoELayerBase``."""
+    orig_shape = normed_hidden.shape
+    flat = normed_hidden.reshape(-1, orig_shape[-1])
+    topk_indices, topk_weights = moe._route_hidden_states(flat)
+    experts_long = topk_indices.long()
+    weights_fp32 = topk_weights.float()
+
+    moe._warm_expert_kernels(flat.device, normed_hidden.dtype, flat.shape[-1], experts_long.shape[1])
+    moe._record_expert_load(experts_long)
+    flat_in = moe._rank_uniform_dispatch_input(flat, weights_fp32)
+    dispatcher = moe.dispatcher
+    if not getattr(dispatcher, "_noop", False) and callable(getattr(dispatcher, "_ensure_buffer", None)):
+        dispatcher._ensure_buffer(flat_in.shape[0], experts_long.shape[1])
+
+    shared = getattr(moe, moe._shared_expert_attr)
+    out_flat = nemotron_split_sandwich_moe_forward(
+        flat_in,
+        experts_long,
+        weights_fp32,
+        moe.up_proj,
+        moe.down_proj,
+        shared.up_proj.weight,
+        shared.down_proj.weight,
+        dispatcher,
+        int(moe.experts_per_rank),
+        int(moe.ep_size),
+        normed_hidden.dtype,
+        allow_async=True,
+    )
+    return out_flat.view(*orig_shape)
+
+
 def _patch_block_forward() -> None:
     """Wrap ``NemotronHBlock.forward`` (preserving ``GradientCheckpointingLayer`` outermost) to enter TapeSAC Tier-1
-    replay regions when scheduled, attach SonicMoE to ``EPNemotronHMoELayer``, and run deadlock-free shared-expert +
-    DeepEP dual-stream overlap on EP MoE blocks."""
+    replay or Tier-Offload async PCIe regions when scheduled, attach SonicMoE to ``EPNemotronHMoELayer``, and run 4/4
+    Split-Sandwich or deadlock-free dual-stream shared-expert + DeepEP overlap on EP MoE blocks."""
     block_cls = nemotron_modeling.NemotronHBlock
     original_forward = block_cls.forward
 
@@ -844,11 +974,15 @@ def _patch_block_forward() -> None:
             if self.block_type == "moe":
                 if not getattr(self.mixer, "_halo_sonic_moe_installed", False):
                     _install_nemotron_sonic_moe(self.mixer)
-                if _can_overlap_ep_shared_expert(self.mixer, hidden_states):
+                use_split = _can_run_split_sandwich_moe(self.mixer, hidden_states, self.norm)
+                use_overlap = (not use_split) and _can_overlap_ep_shared_expert(self.mixer, hidden_states)
+                if use_split or use_overlap:
                     residual = hidden_states
                     normed = self.norm(hidden_states.to(dtype=self.norm.weight.dtype))
                     if getattr(self, "residual_in_fp32", False):
                         residual = residual.to(torch.float32)
+                    if use_split and normed.dtype in SONIC_MOE_DTYPES:
+                        return residual + _run_split_sandwich_moe(self.mixer, normed)
                     return residual + _run_ep_shared_overlapped_moe(self.mixer, normed)
             return original_forward(
                 self,
@@ -860,9 +994,17 @@ def _patch_block_forward() -> None:
                 **kwargs,
             )
 
-        if getattr(self, "_halo_tape_sac_tier", TIER_F) == TIER_1 and self.training and torch.is_grad_enabled():
-            with tape_sac_tier1_region():
-                return _body()
+        tier = getattr(self, "_halo_tape_sac_tier", TIER_F)
+        if self.training and torch.is_grad_enabled():
+            if tier == TIER_1:
+                with tape_sac_tier1_region():
+                    return _body()
+            if tier == TIER_OFFLOAD:
+                off_spec = getattr(self, "_halo_tape_sac_offload", None)
+                if off_spec is not None:
+                    engine, l_idx, slack_cap = off_spec
+                    with engine.layer_region(l_idx, slack_cap):
+                        return _body()
         return _body()
 
     patch_layer_forward(block_cls, forward)
@@ -1240,6 +1382,7 @@ def apply_nemotron_h_patches() -> None:
     if is_global_main_process():
         logger.info(
             "Patched Nemotron-H's Mamba scan (BF16 Triton SSD v4 with Intra-Card-CP and per-group fp32 fallback), "
-            "native F.rms_norm, gated RMSNorm, fused ReLU^2, zero-cast BF16 LoRA projections, TapeSAC, deadlock-free "
-            "shared-expert overlap, time-step limit, Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
+            "native F.rms_norm, gated RMSNorm, fused ReLU^2, zero-cast BF16 LoRA projections, TapeSAC (with "
+            "slack-bounded async PCIe offload), 4/4 Split-Sandwich and dual-stream shared-expert overlap, "
+            "time-step limit, Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
         )

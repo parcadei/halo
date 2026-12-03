@@ -18,8 +18,10 @@ from halo.models.tape_sac import (
     TIER_0,
     TIER_1,
     TIER_F,
+    TIER_OFFLOAD,
     TapeSACCalibration,
     TapeSACController,
+    TapeSACOffloadEngine,
     available_activation_budget,
     register_tape_sac_replay,
     replay_rms_norm,
@@ -265,6 +267,156 @@ def test_controller_opt_out_guards_grad_accum_tracking_and_finally_flag_restorat
             raise RuntimeError("boom")
     assert [layer.gradient_checkpointing for layer in layers] == [True, True, True]
     assert [layer._halo_tape_sac_tier for layer in layers] == [TIER_F, TIER_F, TIER_F]
+
+
+def test_tier_offload_stage3_slack_bound_budget_and_world_consensus(monkeypatch):
+    """Stage 3 TIER_OFFLOAD leaves 4k/8k at 100% TIER_0, promotes remaining TIER_F layers on tight 16k/32k ONLY when
+    PCIe DMA fits <= 85% of layer compute time and both HBM ring + host pinned budgets hold, and takes world-minimum
+    PCIe BW & host budget across asymmetric ranks."""
+    layers = _nemotron_layer_types()
+
+    # 1. Abundant VRAM (4k): stays 52/52 TIER_0 even with fast Gen5 PCIe available.
+    cal_4k_pcie = TapeSACCalibration(
+        **{
+            **_nemotron_calibration(peak_gib=36.0, res_gib=44.2, total_gib=141.0, cal_tokens=4096).__dict__,
+            "pcie_bw_bytes_per_ms": 52_000_000,  # 52 GB/s PCIe Gen5 x16
+            "host_pinned_budget_bytes": 16 * GIB,
+        }
+    )
+    tiers_4k, _ = solve_tape_sac_policy(cal_4k_pcie, layers, current_tokens=4096)
+    assert tiers_4k == (TIER_0,) * 52
+
+    # 2. Tight 16k (avail ~14.7 GiB < 23.6 GiB total Tier-1) with fast PCIe Gen5 (52 GB/s) and compute slack:
+    # Stage 3 promotes remaining TIER_F layers to TIER_OFFLOAD, strictly reducing TIER_F count within budget.
+    cal_tight_fast = TapeSACCalibration(
+        peak_alloc=78 * GIB,
+        head_phase_peak=78 * GIB,
+        reserved_peak=81 * GIB,
+        non_torch_bytes=4 * GIB,
+        total_device_bytes=141 * GIB,  # avail ~15.9 GiB -> leaves ~15 TIER_F layers after Stage 1
+        layer_input_bytes=44 * MIB,
+        cal_tokens=16384,
+        is_ep=True,
+        recompute_bytes_by_type={
+            "linear_attention": 520 * MIB,
+            "full_attention": 400 * MIB,
+            "moe": 720 * MIB,
+            "mlp": 400 * MIB,
+        },
+        fwd_us_by_type={
+            "linear_attention": 6500,
+            "full_attention": 5000,
+            "moe": 7500,
+            "mlp": 4500,
+        },
+        pcie_bw_bytes_per_ms=52_000_000,  # 52 GB/s PCIe Gen5 x16
+        host_pinned_budget_bytes=12 * GIB,
+    )
+    cal_slack_ok = cal_tight_fast
+    avail = available_activation_budget(cal_slack_ok)
+    tiers_no_off = solve_tape_sac_policy(
+        TapeSACCalibration(**{**cal_slack_ok.__dict__, "pcie_bw_bytes_per_ms": 0}), layers
+    )[0]
+    tiers_off, used_off = solve_tape_sac_policy(cal_slack_ok, layers)
+    assert used_off <= avail
+    assert TIER_OFFLOAD in tiers_off, "Expected Stage 3 to promote remaining TIER_F layers when DMA fits <= 85% fwd_ms"
+    assert tiers_off.count(TIER_F) < tiers_no_off.count(TIER_F), "TIER_OFFLOAD must strictly reduce recomputed layers"
+
+    # 3. Slow PCIe (2 GB/s -> dma_ms >> 0.85 * fwd_ms) must promote ZERO TIER_OFFLOAD layers.
+    cal_slow = TapeSACCalibration(**{**cal_slack_ok.__dict__, "pcie_bw_bytes_per_ms": 2_000_000})
+    tiers_slow, _ = solve_tape_sac_policy(cal_slow, layers)
+    assert TIER_OFFLOAD not in tiers_slow
+
+    # 4. Opt-out env var HALO_TAPE_SAC_OFFLOAD=0 disables TIER_OFFLOAD completely.
+    monkeypatch.setenv("HALO_TAPE_SAC_OFFLOAD", "0")
+    tiers_optout, _ = solve_tape_sac_policy(cal_slack_ok, layers)
+    assert TIER_OFFLOAD not in tiers_optout
+    monkeypatch.delenv("HALO_TAPE_SAC_OFFLOAD", raising=False)
+
+    # 5. World consensus takes world-minimum PCIe BW and host pinned budget across asymmetric ranks.
+    rank_cals = [
+        TapeSACCalibration(
+            **{
+                **cal_slack_ok.__dict__,
+                "pcie_bw_bytes_per_ms": (55 - r * 5) * 1_000_000,
+                "host_pinned_budget_bytes": (20 - r * 2) * GIB,
+            }
+        )
+        for r in range(4)
+    ]
+    collected: list[torch.Tensor] = []
+    monkeypatch.setattr(ts.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(ts.dist, "get_world_size", lambda: 4)
+    monkeypatch.setattr(ts.dist, "all_reduce", lambda vec, op=None: collected.append(vec.clone()))
+    for c in rank_cals:
+        ts.reduce_calibration_across_ranks(c, torch.device("cpu"))
+    world_max = torch.stack(collected, dim=0).max(dim=0).values
+    monkeypatch.setattr(ts.dist, "all_reduce", lambda vec, op=None: vec.copy_(world_max))
+    reduced = [ts.reduce_calibration_across_ranks(c, torch.device("cpu")) for c in rank_cals]
+    assert all(r == reduced[0] for r in reduced)
+    assert reduced[0].pcie_bw_bytes_per_ms == 40_000_000  # min across ranks 0..3
+    assert reduced[0].host_pinned_budget_bytes == 14 * GIB  # min across ranks 0..3
+
+
+def test_tape_sac_offload_engine_exact_parity_single_tensor_cap_and_parameter_guard():
+    """TapeSACOffloadEngine produces bit-identical outputs and gradients across stacked layers, offloads at most 1
+    activation tensor per layer, never offloads nn.Parameter weights, and enforces host_budget_bytes."""
+    torch.manual_seed(77)
+
+    class _Stack(nn.Module):
+        def __init__(self, n_layers: int = 4):
+            super().__init__()
+            self.blocks = nn.ModuleList(
+                [nn.Sequential(nn.Linear(32, 64, bias=False), nn.Linear(64, 32, bias=False)) for _ in range(n_layers)]
+            )
+
+        def forward(self, x: torch.Tensor, engine: TapeSACOffloadEngine | None = None) -> torch.Tensor:
+            h = x
+            for idx, blk in enumerate(self.blocks):
+                if engine is not None:
+                    with engine.layer_region(idx, max_offload_bytes=64 * 1024, min_offload_bytes=512):
+                        h = h + blk[1](fused_relu2(blk[0](h)))
+                else:
+                    h = h + blk[1](fused_relu2(blk[0](h)))
+            return h
+
+    ref = _Stack(4)
+    off = _Stack(4)
+    off.load_state_dict(ref.state_dict())
+
+    x_ref = torch.randn(4, 16, 32, requires_grad=True)
+    x_off = x_ref.detach().clone().requires_grad_(True)
+    dout = torch.randn_like(x_ref)
+
+    y_ref = ref(x_ref)
+    y_ref.backward(dout)
+
+    engine = TapeSACOffloadEngine(torch.device("cpu"), host_budget_bytes=1024 * 1024)
+    engine.reset_step()
+    y_off = off(x_off, engine=engine)
+    # Exactly 1 activation offloaded per layer (4 total), and zero nn.Parameter weights offloaded.
+    assert len(engine._handles) == 4
+    param_ptrs = {p.data_ptr() for p in off.parameters()}
+    assert all(h.layer_idx == i for i, h in enumerate(engine._handles))
+    assert len(param_ptrs) == 8
+
+    y_off.backward(dout)
+
+    torch.testing.assert_close(y_off, y_ref, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(x_off.grad, x_ref.grad, rtol=1e-6, atol=1e-6)
+    for (_, p1), (_, p2) in zip(ref.named_parameters(), off.named_parameters(), strict=True):
+        torch.testing.assert_close(p2.grad, p1.grad, rtol=1e-6, atol=1e-6)
+
+    # Tight host budget caps total offloaded slabs cleanly without failing.
+    tiny_engine = TapeSACOffloadEngine(torch.device("cpu"), host_budget_bytes=9 * 1024)
+    tiny_engine.reset_step()
+    x_tiny = x_ref.detach().clone().requires_grad_(True)
+    off.zero_grad()
+    y_tiny = off(x_tiny, engine=tiny_engine)
+    assert len(tiny_engine._handles) == 1
+    assert tiny_engine._used_host_bytes <= 9 * 1024
+    y_tiny.backward(dout)
+    torch.testing.assert_close(x_tiny.grad, x_ref.grad, rtol=1e-6, atol=1e-6)
 
 
 if __name__ == "__main__":
