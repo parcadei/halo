@@ -31,7 +31,6 @@ FUSED_CE_DTYPES = (torch.bfloat16, torch.float32)
 _MIN_BLOCK_V = 128
 _MAX_BLOCK_V = 4096
 _LOG2E = 1.0 / math.log(2.0)
-_LN2 = math.log(2.0)
 # Tensors larger than 16M elements (~32 MiB bf16, e.g. [V, H] lm_head grads) scale in-place in backward to avoid
 # allocating a duplicate 1.5-2.0 GiB gradient buffer; smaller tensors stay out-of-place for gradcheck/retain_graph.
 _INPLACE_SCALE_THRESHOLD = 16 * 1024 * 1024
@@ -124,7 +123,7 @@ if triton is not None:
                 z2_t = _tl_tanh(u_t * inv_softcap) * softcap_log2
             else:
                 z2_t = u_t * softcap_log2
-            tl.store(losses_ptr + row, (lse2 - z2_t) * _LN2)
+            tl.store(losses_ptr + row, (lse2 - z2_t) * 0.6931471805599453)
             tl.store(correct_ptr + row, (row_argmax == target).to(tl.int32))
 
             if WRITE_GRAD:
