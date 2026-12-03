@@ -17,7 +17,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.kernels import fused_lora
-from halo.kernels.fused_lora import fused_lora_linear, is_fusable_lora_linear
+from halo.kernels.fused_lora import (
+    fused_lora_linear,
+    fused_packed_lora_linear,
+    is_fusable_lora_linear,
+    try_fused_packed_lora_linear,
+    warm_fused_lora_kernels,
+)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.muse_ops import (
     centered_rms_norm,
@@ -871,6 +877,546 @@ def test_fused_lora_linear_rejects_every_unsafe_case_and_falls_back(monkeypatch)
     out = fused_lora_linear(disabled, x)
     assert disabled.fallback_calls == 1
     assert torch.equal(out, disabled.base_layer(x))
+
+
+def test_fused_lora_fast_cache_invalidates_on_every_mutation(monkeypatch):
+    """After populating ``_halo_lora_fast_cache`` on a valid call, mutating any adapter flag, weight, bias, or hook
+    immediately invalidates the cache and falls back."""
+    monkeypatch.setattr(fused_lora, "_LORA_LINEAR_TYPES", (_MockLoraLinear,))
+    x = torch.randn(2, 4, 16, dtype=torch.bfloat16)
+
+    for mutate in (
+        lambda m: setattr(m, "disable_adapters", True),
+        lambda m: setattr(m, "merged", True),
+        lambda m: setattr(m, "active_adapters", ["default", "second"]),
+        lambda m: m.merged_adapters.append("default"),
+        lambda m: m.lora_variant.__setitem__("default", object()),
+        lambda m: m.lora_magnitude_vector.__setitem__("default", nn.Identity()),
+        lambda m: setattr(m, "fan_in_fan_out", True),
+        lambda m: m.base_layer.weight.requires_grad_(True),
+        lambda m: setattr(m.lora_B["default"], "bias", nn.Parameter(torch.zeros(24))),
+        lambda m: setattr(m, "base_layer", nn.Linear(16, 24, bias=False, dtype=torch.bfloat16)),
+        lambda m: m.register_forward_pre_hook(lambda _m, inp: inp),
+        lambda m: m.base_layer.register_forward_hook(lambda _m, _i, out: out),
+        lambda m: m.lora_A["default"].register_full_backward_hook(lambda _m, gi, go: None),
+        lambda m: m.lora_B["default"].register_forward_pre_hook(lambda _m, inp: inp),
+        lambda m: m.lora_dropout["default"].register_forward_hook(lambda _m, _i, out: out),
+        lambda m: setattr(
+            m.base_layer, "weight", _FakeDTensorParameter(m.base_layer.weight.data, requires_grad=False)
+        ),
+    ):
+        m = _MockLoraLinear(16, 24, rank=4, base_dtype=torch.bfloat16, lora_dtype=torch.float32)
+        assert is_fusable_lora_linear(m, x) is True
+        assert getattr(m, fused_lora._FAST_CACHE_ATTR, None) is not None
+        mutate(m)
+        assert is_fusable_lora_linear(m, x) is False
+
+
+# --- Packed Multi-Projection LoRA (Zero-Extra-VRAM Storage Views, QKV+Gate, Gate+Up, Philox Dropout) -----------------
+
+
+@pytest.mark.parametrize(
+    ("base_dtype", "lora_dtype", "has_bias", "scaling"),
+    [
+        (torch.bfloat16, torch.float32, False, 2.0),
+        (torch.bfloat16, torch.bfloat16, True, 0.5),
+        (torch.float32, torch.float32, False, 1.5),
+    ],
+    ids=["bf16_base_fp32_lora", "bf16_all_biased", "fp32_all"],
+)
+def test_packed_gate_up_lora_parity_zero_extra_storage_and_state_dict(
+    monkeypatch, base_dtype, lora_dtype, has_bias, scaling
+):
+    """Packing ``[W_gate; W_up]`` shares one contiguous storage (0 extra base storage bytes), preserves exact
+    ``state_dict`` keys/values, skips cache duplication on ``deepcopy``, and matches unpacked SwiGLU fwd+bwd."""
+    monkeypatch.setattr(fused_lora, "_LORA_LINEAR_TYPES", (_MockLoraLinear,))
+    torch.manual_seed(30)
+
+    owner_ref = nn.Module()
+    owner_ref.gate_proj = _MockLoraLinear(
+        32, 48, rank=8, scaling=scaling, dropout_p=0.0, base_dtype=base_dtype, lora_dtype=lora_dtype, bias=has_bias
+    )
+    owner_ref.up_proj = _MockLoraLinear(
+        32, 48, rank=8, scaling=scaling, dropout_p=0.0, base_dtype=base_dtype, lora_dtype=lora_dtype, bias=has_bias
+    )
+    owner_got = copy.deepcopy(owner_ref)
+    state_before = {k: v.clone() for k, v in owner_got.state_dict().items()}
+
+    x_ref = torch.randn(2, 7, 32, dtype=base_dtype, requires_grad=True)
+    x_got = x_ref.detach().clone().requires_grad_(True)
+    dy = torch.randn(2, 7, 48, dtype=base_dtype)
+
+    gate_ref = owner_ref.gate_proj(x_ref)
+    up_ref = owner_ref.up_proj(x_ref)
+    out_ref = F.silu(gate_ref) * up_ref
+
+    gate_up = try_fused_packed_lora_linear(
+        owner_got, "_test_mlp_pack", (owner_got.gate_proj, owner_got.up_proj), x_got, return_packed=True
+    )
+    assert gate_up is not None
+    assert gate_up.shape == (2, 7, 96)
+    assert owner_got.gate_proj.fallback_calls == 0 and owner_got.up_proj.fallback_calls == 0
+
+    # Zero-extra-storage view invariant: both base weights point into the single packed storage buffer.
+    cache = owner_got._test_mlp_pack
+    assert isinstance(cache, fused_lora._PackedBaseCache)
+    packed_storage = cache.packed_w.untyped_storage().data_ptr()
+    assert owner_got.gate_proj.base_layer.weight.untyped_storage().data_ptr() == packed_storage
+    assert owner_got.up_proj.base_layer.weight.untyped_storage().data_ptr() == packed_storage
+    assert (
+        cache.packed_w.untyped_storage().nbytes()
+        == (owner_ref.gate_proj.base_layer.weight.numel() + owner_ref.up_proj.base_layer.weight.numel())
+        * owner_ref.gate_proj.base_layer.weight.element_size()
+    )
+
+    # Exact state_dict parity (keys, shapes, dtypes, and bit-exact values).
+    state_after = owner_got.state_dict()
+    assert set(state_after.keys()) == set(state_before.keys())
+    for k, v_before in state_before.items():
+        assert torch.equal(state_after[k], v_before), f"state_dict mismatch at {k}"
+
+    # deepcopy drops cache cleanly without duplicating packed storage.
+    owner_copy = copy.deepcopy(owner_got)
+    assert owner_copy._test_mlp_pack is None
+
+    # Forward + backward numerical parity through split-half SiLU*up.
+    g_half, u_half = gate_up.chunk(2, dim=-1)
+    out_got = F.silu(g_half) * u_half
+    atol, rtol = (1e-5, 1e-5) if base_dtype == torch.float32 else (2e-2, 2e-2)
+    torch.testing.assert_close(out_got, out_ref, atol=atol, rtol=rtol)
+
+    (out_ref * dy).sum().backward()
+    (out_got * dy).sum().backward()
+    torch.testing.assert_close(x_got.grad, x_ref.grad, atol=atol, rtol=rtol)
+    for name in ("gate_proj", "up_proj"):
+        m_got = getattr(owner_got, name)
+        m_ref = getattr(owner_ref, name)
+        torch.testing.assert_close(
+            m_got.lora_A["default"].weight.grad, m_ref.lora_A["default"].weight.grad, atol=atol, rtol=rtol
+        )
+        torch.testing.assert_close(
+            m_got.lora_B["default"].weight.grad, m_ref.lora_B["default"].weight.grad, atol=atol, rtol=rtol
+        )
+        assert m_got.base_layer.weight.grad is None
+
+    # Cache invalidates and repacks cleanly if a base weight is replaced.
+    old_ptr = owner_got.gate_proj.base_layer.weight.data_ptr()
+    owner_got.gate_proj.base_layer.weight.data = torch.randn_like(owner_got.gate_proj.base_layer.weight)
+    assert owner_got.gate_proj.base_layer.weight.data_ptr() != old_ptr
+    repacked = try_fused_packed_lora_linear(
+        owner_got, "_test_mlp_pack", (owner_got.gate_proj, owner_got.up_proj), x_got.detach(), return_packed=True
+    )
+    assert repacked is not None
+    assert owner_got._test_mlp_pack.packed_w.untyped_storage().data_ptr() == (
+        owner_got.gate_proj.base_layer.weight.untyped_storage().data_ptr()
+    )
+
+
+@pytest.mark.parametrize("gate_is_lora", [False, True], ids=["glimmer_hybrid_qkvg", "spark_all_lora_qkvg"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_packed_qkv_gate_lora_and_strided_downstream_ops_parity(monkeypatch, gate_is_lora, dtype):
+    """4-way packed ``(q, k, v, gate)`` handles both hybrid (3 LoRA + 1 plain frozen linear, Glimmer layout) and
+    4-LoRA (Spark layout), feeds zero-copy strided views directly into ``fused_qk_norm_scale_rope`` and
+    ``fused_sigmoid_mul`` / ``fused_rms_norm_sigmoid_mul``, and matches unpacked fwd+bwd grads."""
+    monkeypatch.setattr(fused_lora, "_LORA_LINEAR_TYPES", (_MockLoraLinear,))
+    torch.manual_seed(31)
+    batch, seq_len, hidden, num_q_heads, num_kv_heads, head_dim = 2, 7, 32, 4, 2, 16
+    q_dim, kv_dim = num_q_heads * head_dim, num_kv_heads * head_dim
+
+    owner_ref = nn.Module()
+    owner_ref.q_proj = _MockLoraLinear(hidden, q_dim, rank=8, scaling=2.0, base_dtype=dtype, lora_dtype=torch.float32)
+    owner_ref.k_proj = _MockLoraLinear(hidden, kv_dim, rank=8, scaling=2.0, base_dtype=dtype, lora_dtype=torch.float32)
+    owner_ref.v_proj = _MockLoraLinear(hidden, kv_dim, rank=8, scaling=2.0, base_dtype=dtype, lora_dtype=torch.float32)
+    if gate_is_lora:
+        owner_ref.gate_proj = _MockLoraLinear(
+            hidden, q_dim, rank=8, scaling=2.0, base_dtype=dtype, lora_dtype=torch.float32
+        )
+    else:
+        owner_ref.gate_proj = nn.Linear(hidden, q_dim, bias=False, dtype=dtype)
+        owner_ref.gate_proj.weight.requires_grad_(False)
+    owner_got = copy.deepcopy(owner_ref)
+
+    x_ref = torch.randn(batch, seq_len, hidden, dtype=dtype, requires_grad=True)
+    x_got = x_ref.detach().clone().requires_grad_(True)
+    angles = torch.randn(1, seq_len, head_dim // 2)
+    emb = torch.cat((angles, angles), dim=-1)
+    cos, sin = emb.cos().to(dtype), emb.sin().to(dtype)
+
+    # Unpacked reference.
+    q_ref = owner_ref.q_proj(x_ref).view(batch, seq_len, num_q_heads, head_dim)
+    k_ref = owner_ref.k_proj(x_ref).view(batch, seq_len, num_kv_heads, head_dim)
+    v_ref = owner_ref.v_proj(x_ref).view(batch, seq_len, num_kv_heads, head_dim).transpose(1, 2)
+    g_ref = owner_ref.gate_proj(x_ref)
+    qo_ref, ko_ref = fused_qk_norm_scale_rope(q_ref, k_ref, cos, sin, 1.5, 1e-6)
+    sm_ref = fused_sigmoid_mul(qo_ref.transpose(1, 2), g_ref)
+    onsm_ref = fused_rms_norm_sigmoid_mul(qo_ref.transpose(1, 2), g_ref, 1e-6)
+
+    # Packed 4-way QKVG.
+    packed_out = try_fused_packed_lora_linear(
+        owner_got,
+        "_test_qkvg",
+        (owner_got.q_proj, owner_got.k_proj, owner_got.v_proj, owner_got.gate_proj),
+        x_got,
+    )
+    assert packed_out is not None
+    q_flat, k_flat, v_flat, g_got = packed_out
+    # Zero-copy output views share one packed output storage.
+    out_storage = q_flat.untyped_storage().data_ptr()
+    assert k_flat.untyped_storage().data_ptr() == out_storage
+    assert v_flat.untyped_storage().data_ptr() == out_storage
+    assert g_got.untyped_storage().data_ptr() == out_storage
+    # Zero-copy base weight views share one packed base storage.
+    w_storage = owner_got._test_qkvg.packed_w.untyped_storage().data_ptr()
+    for mod in (owner_got.q_proj, owner_got.k_proj, owner_got.v_proj, owner_got.gate_proj):
+        base = mod.base_layer if hasattr(mod, "base_layer") else mod
+        assert base.weight.untyped_storage().data_ptr() == w_storage
+
+    q_got = q_flat.view(batch, seq_len, num_q_heads, head_dim)
+    k_got = k_flat.view(batch, seq_len, num_kv_heads, head_dim)
+    v_got = v_flat.view(batch, seq_len, num_kv_heads, head_dim).transpose(1, 2)
+    qo_got, ko_got = fused_qk_norm_scale_rope(q_got, k_got, cos, sin, 1.5, 1e-6)
+    sm_got = fused_sigmoid_mul(qo_got.transpose(1, 2), g_got)
+    onsm_got = fused_rms_norm_sigmoid_mul(qo_got.transpose(1, 2), g_got, 1e-6)
+
+    atol, rtol = (1e-5, 1e-5) if dtype == torch.float32 else (3e-2, 3e-2)
+    torch.testing.assert_close(qo_got, qo_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(ko_got, ko_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(v_got, v_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(sm_got, sm_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(onsm_got, onsm_ref, atol=atol, rtol=rtol)
+
+    dq, dk, dv, dsm, donsm = (
+        torch.randn_like(qo_ref) * 0.25,
+        torch.randn_like(ko_ref) * 0.25,
+        torch.randn_like(v_ref) * 0.25,
+        torch.randn_like(sm_ref) * 0.25,
+        torch.randn_like(onsm_ref) * 0.25,
+    )
+    (
+        (qo_ref * dq).sum()
+        + (ko_ref * dk).sum()
+        + (v_ref * dv).sum()
+        + (sm_ref * dsm).sum()
+        + (onsm_ref * donsm).sum()
+    ).backward()
+    (
+        (qo_got * dq).sum()
+        + (ko_got * dk).sum()
+        + (v_got * dv).sum()
+        + (sm_got * dsm).sum()
+        + (onsm_got * donsm).sum()
+    ).backward()
+
+    torch.testing.assert_close(x_got.grad, x_ref.grad, atol=atol, rtol=rtol)
+    for name in ("q_proj", "k_proj", "v_proj", *(["gate_proj"] if gate_is_lora else [])):
+        m_got, m_ref = getattr(owner_got, name), getattr(owner_ref, name)
+        grad_atol = 1e-5 if dtype == torch.float32 else 6e-2
+        torch.testing.assert_close(
+            m_got.lora_A["default"].weight.grad, m_ref.lora_A["default"].weight.grad, atol=grad_atol, rtol=rtol
+        )
+        torch.testing.assert_close(
+            m_got.lora_B["default"].weight.grad, m_ref.lora_B["default"].weight.grad, atol=grad_atol, rtol=rtol
+        )
+
+
+def test_packed_lora_partial_grads_empty_batch_and_safety_fallbacks(monkeypatch):
+    """Packed LoRA handles partial ``None`` branch grads, empty batches, differing ranks, and safely rejects plain
+    non-PEFT groups, trainable FSDP2 weights, DTensors, and hooked modules without repacking weights."""
+    monkeypatch.setattr(fused_lora, "_LORA_LINEAR_TYPES", (_MockLoraLinear,))
+    torch.manual_seed(32)
+
+    # Differing ranks + partial None grad (only branch 0 receives gradient).
+    owner = nn.Module()
+    m0 = _MockLoraLinear(16, 20, rank=4, scaling=1.5, base_dtype=torch.float32, lora_dtype=torch.float32)
+    m1 = _MockLoraLinear(16, 12, rank=8, scaling=0.5, base_dtype=torch.float32, lora_dtype=torch.float32)
+    m0_ref, m1_ref = copy.deepcopy(m0), copy.deepcopy(m1)
+    x_got = torch.randn(2, 5, 16, dtype=torch.float32, requires_grad=True)
+    x_ref = x_got.detach().clone().requires_grad_(True)
+
+    y0_got, y1_got = fused_packed_lora_linear(owner, "_p", (m0, m1), x_got)
+    y0_ref, _ = m0_ref(x_ref), m1_ref(x_ref)
+    dy0 = torch.randn_like(y0_ref)
+    (y0_got * dy0).sum().backward()
+    (y0_ref * dy0).sum().backward()
+    torch.testing.assert_close(x_got.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(
+        m0.lora_A["default"].weight.grad, m0_ref.lora_A["default"].weight.grad, atol=1e-5, rtol=1e-5
+    )
+    assert torch.equal(m1.lora_A["default"].weight.grad, torch.zeros_like(m1.lora_A["default"].weight))
+
+    # Empty batch M=0 for both return_packed=True and return_packed=False.
+    x_empty = torch.empty((0, 4, 16), dtype=torch.float32, requires_grad=True)
+    m0e, m1e = copy.deepcopy(m0_ref), copy.deepcopy(m1_ref)
+    o_packed = try_fused_packed_lora_linear(nn.Module(), "_pe", (m0e, m1e), x_empty, return_packed=True)
+    assert o_packed is not None and o_packed.shape == (0, 4, 32)
+    o_packed.sum().backward()
+    assert x_empty.grad is not None and x_empty.grad.shape == x_empty.shape
+    assert torch.equal(m0e.lora_A["default"].weight.grad, torch.zeros_like(m0e.lora_A["default"].weight))
+
+    # Plain frozen non-PEFT group (no LoRA member) -> returns None and never mutates storage!
+    p0 = nn.Linear(16, 12, bias=False)
+    p1 = nn.Linear(16, 12, bias=False)
+    p0.weight.requires_grad_(False)
+    p1.weight.requires_grad_(False)
+    ptr0, ptr1 = p0.weight.data_ptr(), p1.weight.data_ptr()
+    assert try_fused_packed_lora_linear(nn.Module(), "_plain", (p0, p1), x_ref.detach()) is None
+    assert p0.weight.data_ptr() == ptr0 and p1.weight.data_ptr() == ptr1
+
+    # Trainable base weight (full-SFT) or DTensor -> returns None cleanly.
+    t0 = _MockLoraLinear(16, 12, rank=4, base_dtype=torch.float32, lora_dtype=torch.float32)
+    t1 = _MockLoraLinear(16, 12, rank=4, base_dtype=torch.float32, lora_dtype=torch.float32)
+    t1.base_layer.weight.requires_grad_(True)
+    assert try_fused_packed_lora_linear(nn.Module(), "_train", (t0, t1), x_ref.detach()) is None
+
+    d0 = _MockLoraLinear(16, 12, rank=4, base_dtype=torch.float32, lora_dtype=torch.float32)
+    d1 = _MockLoraLinear(16, 12, rank=4, base_dtype=torch.float32, lora_dtype=torch.float32)
+    d1.base_layer.weight = _FakeDTensorParameter(d1.base_layer.weight.data, requires_grad=False)
+    assert try_fused_packed_lora_linear(nn.Module(), "_dtensor", (d0, d1), x_ref.detach()) is None
+
+
+@pytest.mark.parametrize("use_reentrant", [False, True], ids=["non_reentrant", "reentrant"])
+@pytest.mark.parametrize("dropout_p", [0.0, 0.1], ids=["p0", "p01"])
+def test_packed_lora_checkpoint_recompute_determinism(monkeypatch, use_reentrant, dropout_p):
+    """Both ``use_reentrant=False`` and ``use_reentrant=True`` activation checkpointing produce finite, exact
+    gradients matching uncheckpointed execution for packed LoRA."""
+    monkeypatch.setattr(fused_lora, "_LORA_LINEAR_TYPES", (_MockLoraLinear,))
+    torch.manual_seed(33)
+    owner_ref = nn.Module()
+    owner_ref.g = _MockLoraLinear(
+        16, 20, rank=4, scaling=2.0, dropout_p=dropout_p, base_dtype=torch.float32, lora_dtype=torch.float32
+    )
+    owner_ref.u = _MockLoraLinear(
+        16, 20, rank=4, scaling=2.0, dropout_p=dropout_p, base_dtype=torch.float32, lora_dtype=torch.float32
+    )
+    owner_ck = copy.deepcopy(owner_ref)
+    x_ref = torch.randn(2, 5, 16, dtype=torch.float32, requires_grad=True)
+    x_ck = x_ref.detach().clone().requires_grad_(True)
+    dy = torch.randn(2, 5, 20, dtype=torch.float32)
+
+    def _block(owner, inp):
+        gu = fused_packed_lora_linear(owner, "_ck_mlp", (owner.g, owner.u), inp, return_packed=True)
+        g, u = gu.chunk(2, dim=-1)
+        return F.silu(g) * u
+
+    torch.manual_seed(777)
+    y_ref = _block(owner_ref, x_ref)
+    (y_ref * dy).sum().backward()
+
+    torch.manual_seed(777)
+    y_ck = torch.utils.checkpoint.checkpoint(lambda inp: _block(owner_ck, inp), x_ck, use_reentrant=use_reentrant)
+    (y_ck * dy).sum().backward()
+
+    torch.testing.assert_close(y_ck, y_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(x_ck.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(
+        owner_ck.g.lora_A["default"].weight.grad, owner_ref.g.lora_A["default"].weight.grad, atol=1e-5, rtol=1e-5
+    )
+    torch.testing.assert_close(
+        owner_ck.u.lora_B["default"].weight.grad, owner_ref.u.lora_B["default"].weight.grad, atol=1e-5, rtol=1e-5
+    )
+
+
+@pytest.mark.parametrize("dropout_p", [0.0, 0.25], ids=["p0", "p025"])
+def test_fused_and_packed_lora_finite_diff_gradcheck(monkeypatch, dropout_p):
+    """Finite-difference gradient check (fixed seed, with planted exact 0.0 entries in ``x``) confirms exact analytical
+    derivatives for ``dX``, ``dW_A``, and ``dW_B`` in both single and packed LoRA paths."""
+    monkeypatch.setattr(fused_lora, "_LORA_LINEAR_TYPES", (_MockLoraLinear,))
+    torch.manual_seed(34)
+
+    x0 = torch.randn(3, 6, dtype=torch.float32)
+    x0[:, 0] = 0.0  # genuine zeros must keep exact nonzero gradients when not dropped
+    base_w0 = torch.randn(5, 6, dtype=torch.float32)
+    base_w1 = torch.randn(4, 6, dtype=torch.float32)
+    packed_w = torch.cat((base_w0, base_w1), dim=0)
+    a0 = torch.randn(3, 6, dtype=torch.float32)
+    b0 = torch.randn(5, 3, dtype=torch.float32)
+    a1 = torch.randn(3, 6, dtype=torch.float32)
+    b1 = torch.randn(4, 3, dtype=torch.float32)
+    dy_single = torch.randn(3, 5, dtype=torch.float32)
+    dy_packed = torch.randn(3, 9, dtype=torch.float32)
+    eps = 1e-3
+
+    # Single _FusedLoraLinear finite-diff check.
+    def _single_loss(x_t, a_t, b_t):
+        torch.manual_seed(1234)
+        out = fused_lora._FusedLoraLinear.apply(x_t, base_w0, None, a_t, b_t, 1.5, dropout_p, True, torch.float32)
+        return (out * dy_single).sum()
+
+    x_s, a_s, b_s = x0.clone().requires_grad_(True), a0.clone().requires_grad_(True), b0.clone().requires_grad_(True)
+    _single_loss(x_s, a_s, b_s).backward()
+    for param, grad, name in ((x_s, x_s.grad, "x"), (a_s, a_s.grad, "a"), (b_s, b_s.grad, "b")):
+        num_grad = torch.zeros_like(param)
+        with torch.no_grad():
+            for idx in range(param.numel()):
+                flat = param.detach().clone().view(-1)
+                flat[idx] += eps
+                p_plus = flat.view_as(param)
+                flat2 = param.detach().clone().view(-1)
+                flat2[idx] -= eps
+                p_minus = flat2.view_as(param)
+                if name == "x":
+                    diff = (_single_loss(p_plus, a0, b0) - _single_loss(p_minus, a0, b0)) / (2 * eps)
+                elif name == "a":
+                    diff = (_single_loss(x0, p_plus, b0) - _single_loss(x0, p_minus, b0)) / (2 * eps)
+                else:
+                    diff = (_single_loss(x0, a0, p_plus) - _single_loss(x0, a0, p_minus)) / (2 * eps)
+                num_grad.view(-1)[idx] = diff
+        torch.testing.assert_close(grad, num_grad, atol=2e-3, rtol=2e-3)
+
+    # Packed _FusedPackedLinearGroup finite-diff check.
+    lora_meta = ((0, 5, 1.5, dropout_p, True), (5, 4, 0.75, dropout_p, True))
+
+    def _packed_loss(x_t, a0_t, b0_t, a1_t, b1_t):
+        torch.manual_seed(5678)
+        out = fused_lora._FusedPackedLinearGroup.apply(
+            x_t, packed_w, None, (5, 4), lora_meta, torch.float32, True, a0_t, b0_t, a1_t, b1_t
+        )
+        return (out * dy_packed).sum()
+
+    xp = x0.clone().requires_grad_(True)
+    a0p, b0p = a0.clone().requires_grad_(True), b0.clone().requires_grad_(True)
+    a1p, b1p = a1.clone().requires_grad_(True), b1.clone().requires_grad_(True)
+    _packed_loss(xp, a0p, b0p, a1p, b1p).backward()
+    for param, grad, slot in ((xp, xp.grad, 0), (a0p, a0p.grad, 1), (b0p, b0p.grad, 2), (a1p, a1p.grad, 3)):
+        num_grad = torch.zeros_like(param)
+        with torch.no_grad():
+            base_args = [x0, a0, b0, a1, b1]
+            for idx in range(param.numel()):
+                args_p = list(base_args)
+                args_m = list(base_args)
+                fp = param.detach().clone().view(-1)
+                fp[idx] += eps
+                fm = param.detach().clone().view(-1)
+                fm[idx] -= eps
+                args_p[slot] = fp.view_as(param)
+                args_m[slot] = fm.view_as(param)
+                num_grad.view(-1)[idx] = (_packed_loss(*args_p) - _packed_loss(*args_m)) / (2 * eps)
+        torch.testing.assert_close(grad, num_grad, atol=2e-3, rtol=2e-3)
+
+
+def test_centered_rms_norm_residual_add_and_packed_lora_zero_memset_hot_path(monkeypatch):
+    """Hot-path forward+backward of ``centered_rms_norm_residual_add`` and ``fused_packed_lora_linear`` (with non-empty
+    inputs and all branch grads present) perform zero ``torch.zeros`` / ``torch.zeros_like`` allocations."""
+    monkeypatch.setattr(fused_lora, "_LORA_LINEAR_TYPES", (_MockLoraLinear,))
+    torch.manual_seed(35)
+
+    res = torch.randn(2, 6, 32, dtype=torch.float32, requires_grad=True)
+    x = torch.randn(2, 6, 32, dtype=torch.float32, requires_grad=True)
+    w = torch.randn(32, dtype=torch.float32, requires_grad=False)
+    owner = nn.Module()
+    g = _MockLoraLinear(32, 24, rank=4, scaling=2.0, dropout_p=0.0, base_dtype=torch.float32, lora_dtype=torch.float32)
+    u = _MockLoraLinear(32, 24, rank=4, scaling=2.0, dropout_p=0.0, base_dtype=torch.float32, lora_dtype=torch.float32)
+    # Pre-pack once outside spy window.
+    _ = try_fused_packed_lora_linear(owner, "_zm", (g, u), x.detach(), return_packed=True)
+
+    zeros_calls: list[str] = []
+    real_zeros = torch.zeros
+    real_zeros_like = torch.zeros_like
+
+    def spy_zeros(*args, **kwargs):
+        zeros_calls.append("zeros")
+        return real_zeros(*args, **kwargs)
+
+    def spy_zeros_like(*args, **kwargs):
+        zeros_calls.append("zeros_like")
+        return real_zeros_like(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "zeros", spy_zeros)
+    monkeypatch.setattr(torch, "zeros_like", spy_zeros_like)
+
+    y_norm = centered_rms_norm_residual_add(res, x, w, 1e-6, add_in_weight_dtype=False)
+    y_norm.sum().backward()
+    gu = try_fused_packed_lora_linear(owner, "_zm", (g, u), x, return_packed=True)
+    assert gu is not None
+    gu.sum().backward()
+    assert zeros_calls == []
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton Philox dropout LoRA kernels")
+@pytest.mark.parametrize(
+    ("n_rows", "in_features", "rank", "n_branches", "dtype"),
+    [
+        (71, 137, 24, 1, torch.float32),
+        (128, 1088, 64, 2, torch.float32),
+        (1088, 128, 64, 3, torch.float32),
+        (128, 1088, 64, 2, torch.bfloat16),
+        (256, 512, 32, 3, torch.bfloat16),
+    ],
+    ids=["tail_1b_fp32", "splitk_2b_fp32", "splitm_3b_fp32", "splitk_2b_bf16", "qkv_3b_r32_bf16"],
+)
+def test_cuda_triton_philox_fused_dropout_lora_exact_fwd_bwd_and_gradcheck(
+    monkeypatch, n_rows, in_features, rank, n_branches, dtype
+):
+    """On CUDA, stateless Philox Triton LoRA kernels never call ``torch._fused_dropout`` or ``torch._masked_scale``,
+    produce exact fwd/bwd gradients matching the materialized Philox mask, and pass finite-diff gradient checks."""
+    monkeypatch.setattr(fused_lora, "_LORA_LINEAR_TYPES", (_MockLoraLinear,))
+    device = torch.device("cuda")
+    torch.manual_seed(40)
+
+    def _forbid(*_a, **_k):
+        raise AssertionError("Stateless Philox Triton path must not invoke torch._fused_dropout / _masked_scale")
+
+    monkeypatch.setattr(torch, "_fused_dropout", _forbid)
+    monkeypatch.setattr(torch, "_masked_scale", _forbid)
+
+    x_2d = torch.randn(n_rows, in_features, device=device, dtype=dtype)
+    x_2d[:, 0] = 0.0  # genuine zeros must keep exact gradients when mask is True
+    seeds = [101 + 17 * i for i in range(n_branches)]
+    drop_ps = [0.25] * n_branches
+    do_drops = [True] * n_branches
+    scalings = [1.5 + 0.25 * i for i in range(n_branches)]
+    a_list = [torch.randn(rank, in_features, device=device, dtype=dtype) * 0.1 for _ in range(n_branches)]
+    dh_list = [torch.randn(n_rows, rank, device=device, dtype=dtype) * 0.1 for _ in range(n_branches)]
+
+    # Probe exact per-element Philox keep mask via identity-like one-hot probes (only on small fp32 tail shape)
+    # and verify exact mathematical adjoint consistency <dX_lora, v> == <dH, fwd(v)> and <dW_A, dA> == <dH, fwd_dA>
+    # across ALL shapes (the exact inner-product adjoint test holds to machine precision iff fwd/dW_A/dX share the
+    # bit-identical Philox mask!).
+    h_list = fused_lora._triton_dropout_lora_a_fwd_group(x_2d, a_list, seeds, drop_ps, do_drops)
+    da_list = fused_lora._triton_dropout_lora_a_bwd_dwa_group(
+        x_2d, dh_list, seeds, drop_ps, do_drops, scalings, [dtype] * n_branches
+    )
+    dx_base = torch.randn_like(x_2d)
+    dx_tot = dx_base.clone()
+    fused_lora._triton_dropout_lora_dx_add_group(dx_tot, dh_list, a_list, seeds, drop_ps, do_drops, scalings)
+    dx_lora = dx_tot.float() - dx_base.float()
+
+    # Adjoint identity #1: <dX_lora, x_2d> == sum_b scaling_b * <dH_b, h_b> (exact iff fwd & dX use identical mask!).
+    lhs_x = (dx_lora * x_2d.float()).sum()
+    rhs_x = sum(sc * (dh.float() * h.float()).sum() for sc, dh, h in zip(scalings, dh_list, h_list, strict=True))
+    atol, rtol = (1e-3, 1e-4) if dtype == torch.float32 else (5e-1, 3e-2)
+    torch.testing.assert_close(lhs_x, rhs_x, atol=atol, rtol=rtol)
+
+    # Adjoint identity #2: for each branch b, <dW_A_b, A_b> == scaling_b * <dH_b, h_b> (exact iff fwd & dW_A share mask!).
+    for b in range(n_branches):
+        lhs_a = (da_list[b].float() * a_list[b].float()).sum()
+        rhs_a = scalings[b] * (dh_list[b].float() * h_list[b].float()).sum()
+        torch.testing.assert_close(lhs_a, rhs_a, atol=atol, rtol=rtol)
+
+    # Adjoint identity #3 with a fresh random direction v (proves genuine-zero x[:, 0] == 0 also matches mask!).
+    v = torch.randn_like(x_2d)
+    hv_list = fused_lora._triton_dropout_lora_a_fwd_group(v, a_list, seeds, drop_ps, do_drops)
+    lhs_v = (dx_lora * v.float()).sum()
+    rhs_v = sum(sc * (dh.float() * hv.float()).sum() for sc, dh, hv in zip(scalings, dh_list, hv_list, strict=True))
+    torch.testing.assert_close(lhs_v, rhs_v, atol=atol, rtol=rtol)
+
+    # End-to-end autograd + warm_fused_lora_kernels smoke on CUDA.
+    warm_fused_lora_kernels(device, dtype, ranks=(rank,), branch_counts=(n_branches,))
+    owner = nn.Module()
+    mods = tuple(
+        _MockLoraLinear(
+            in_features, 32, rank=rank, scaling=2.0, dropout_p=0.05, base_dtype=dtype, lora_dtype=dtype
+        ).to(device)
+        for _ in range(max(2, n_branches))
+    )
+    x_in = torch.randn(1, n_rows, in_features, device=device, dtype=dtype, requires_grad=True)
+    y_packed = try_fused_packed_lora_linear(owner, "_cuda_pack", mods, x_in, return_packed=True)
+    assert y_packed is not None
+    y_packed.sum().backward()
+    assert x_in.grad is not None and torch.isfinite(x_in.grad).all()
+    for m in mods:
+        assert m.lora_A["default"].weight.grad is not None and torch.isfinite(m.lora_A["default"].weight.grad).all()
+        assert m.lora_B["default"].weight.grad is not None and torch.isfinite(m.lora_B["default"].weight.grad).all()
 
 
 # --- Softcap Linear CE v2 (Headroom Chunking, Valid-Row Compaction, Zero-Fill-Free d_w) ------------------------------

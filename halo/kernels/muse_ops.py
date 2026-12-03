@@ -139,8 +139,9 @@ if triton is not None:
             start_row = part_id * rows_per_part
             end_row = tl.minimum(start_row + rows_per_part, n_rows)
             dw_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+            one_i64 = tl.full([], 1, tl.int64)
             for row in range(start_row, end_row):
-                row_i64 = row.to(tl.int64)
+                row_i64 = row * one_i64
                 row_off = row_i64 * hidden_size
                 dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
                 x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
@@ -172,8 +173,9 @@ if triton is not None:
             start_row = part_id * rows_per_part
             end_row = tl.minimum(start_row + rows_per_part, n_rows)
             dw_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+            one_i64 = tl.full([], 1, tl.int64)
             for row in range(start_row, end_row):
-                row_i64 = row.to(tl.int64)
+                row_i64 = row * one_i64
                 row_off = row_i64 * hidden_size
                 dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
                 x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
@@ -272,8 +274,9 @@ if triton is not None:
             start_row = part_id * rows_per_part
             end_row = tl.minimum(start_row + rows_per_part, n_rows)
             dw_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+            one_i64 = tl.full([], 1, tl.int64)
             for row in range(start_row, end_row):
-                row_i64 = row.to(tl.int64)
+                row_i64 = row * one_i64
                 row_off = row_i64 * hidden_size
                 dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
                 x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
@@ -311,8 +314,9 @@ if triton is not None:
             start_row = part_id * rows_per_part
             end_row = tl.minimum(start_row + rows_per_part, n_rows)
             dw_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+            one_i64 = tl.full([], 1, tl.int64)
             for row in range(start_row, end_row):
-                row_i64 = row.to(tl.int64)
+                row_i64 = row * one_i64
                 row_off = row_i64 * hidden_size
                 dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
                 x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
@@ -420,8 +424,9 @@ if triton is not None:
             end_row = tl.minimum(start_row + rows_per_part, n_rows)
             d_alpha = tl.zeros((BLOCK_H,), dtype=tl.float32)
             d_beta = tl.zeros((BLOCK_H,), dtype=tl.float32)
+            one_i64 = tl.full([], 1, tl.int64)
             for row in range(start_row, end_row):
-                off = row.to(tl.int64) * hidden_size + cols
+                off = (row * one_i64) * hidden_size + cols
                 dy = tl.load(dy_ptr + off, mask=col_mask, other=0.0).to(tl.float32)
                 res = tl.load(res_ptr + off, mask=col_mask, other=0.0).to(tl.float32)
                 hid = tl.load(hid_ptr + off, mask=col_mask, other=0.0).to(tl.float32)
@@ -1236,8 +1241,9 @@ if triton is not None:
             end_row = tl.minimum(start_row + rows_per_part, n_rows)
             d_alpha = tl.zeros((BLOCK_H,), dtype=tl.float32)
             d_beta = tl.zeros((BLOCK_H,), dtype=tl.float32)
+            one_i64 = tl.full([], 1, tl.int64)
             for row in range(start_row, end_row):
-                row_i64 = row.to(tl.int64)
+                row_i64 = row * one_i64
                 off = row_i64 * hidden_size + cols
                 dy = tl.load(dmid_tot_ptr + off, mask=col_mask, other=0.0).to(tl.float32)
                 res = tl.load(res_ptr + off, mask=col_mask, other=0.0).to(tl.float32)
@@ -1376,8 +1382,9 @@ if triton is not None:
             dw_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
             d_alpha = tl.zeros((BLOCK_H,), dtype=tl.float32)
             d_beta = tl.zeros((BLOCK_H,), dtype=tl.float32)
+            one_i64 = tl.full([], 1, tl.int64)
             for row in range(start_row, end_row):
-                row_i64 = row.to(tl.int64)
+                row_i64 = row * one_i64
                 off = row_i64 * hidden_size + cols
                 dy = tl.load(dy_ptr + off, mask=col_mask, other=0.0).to(tl.float32)
                 x_f32 = tl.load(x_ptr + off, mask=col_mask, other=0.0).to(tl.float32)
@@ -2087,6 +2094,21 @@ class _FusedRoPE(torch.autograd.Function):
         return dq, dk, None, None
 
 
+def _as_row_strided_2d(tensor: torch.Tensor) -> torch.Tensor:
+    """View a row-strided 2D/3D tensor (e.g. a column slice of a packed projection) as ``(n_rows, width)`` without
+    copying; fall back to ``.contiguous().reshape(-1, width)`` for arbitrary layouts."""
+    width = tensor.shape[-1]
+    if tensor.ndim == 2 and tensor.stride(-1) == 1:
+        return tensor
+    if (
+        tensor.ndim == 3
+        and tensor.stride(-1) == 1
+        and (tensor.shape[0] == 1 or tensor.stride(0) == tensor.shape[1] * tensor.stride(1))
+    ):
+        return tensor.view(-1, width)
+    return tensor.contiguous().reshape(-1, width)
+
+
 class _FusedSigmoidMul(torch.autograd.Function):
     @staticmethod
     def forward(ctx, attn_output: torch.Tensor, gate_logits: torch.Tensor) -> torch.Tensor:
@@ -2103,7 +2125,7 @@ class _FusedSigmoidMul(torch.autograd.Function):
             and attn_output.stride(-1) == 1
         )
         is_strided_4d = use_triton and attn_output.ndim == 4 and not attn_output.is_contiguous()
-        g_2d = gate_logits.contiguous().reshape(-1, width)
+        g_2d = _as_row_strided_2d(gate_logits)
         n_rows = g_2d.shape[0]
 
         if n_rows == 0:
@@ -2542,7 +2564,7 @@ class _FusedRMSNormSigmoidMul(torch.autograd.Function):
         width = out_shape[-1]
         a_shape = attn_output.shape
         eps_f = float(eps)
-        g_2d = gate_logits.contiguous().reshape(-1, width)
+        g_2d = _as_row_strided_2d(gate_logits)
         n_rows = g_2d.shape[0]
         use_triton = (
             triton is not None

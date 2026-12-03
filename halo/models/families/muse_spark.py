@@ -6,12 +6,18 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
 
 import torch
 import torch.nn as nn
 from transformers.models.muse_spark import modeling_muse_spark
 
-from halo.kernels.fused_lora import fused_lora_linear
+from halo.kernels.fused_lora import (
+    fused_lora_linear,
+    is_fusable_lora_linear,
+    try_fused_packed_lora_linear,
+    warm_fused_lora_kernels,
+)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.muse_ops import (
     centered_rms_norm,
@@ -50,6 +56,8 @@ logger = logging.getLogger(__name__)
 UPSTREAM_RESIDUAL_GATE_FORWARD = modeling_muse_spark.MuseSparkResidualGate.forward
 
 _PATCHED_ATTR = "_halo_muse_spark_fused"
+_PACKED_QKVG_ATTR = "_halo_packed_qkvg_base"
+_PACKED_QKV_ATTR = "_halo_packed_qkv_base"
 _FUSED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_QK_ROPE_DIM = 512
 
@@ -157,7 +165,7 @@ def _supports_fused_o_norm_sigmoid_mul(
         and attn_output.ndim == 4
         and attn_output.stride(-1) == 1
         and 0 < attn_output.shape[-1] <= _MAX_QK_ROPE_DIM
-        and attn_output.shape[0] * attn_output.shape[1] == gate_logits.reshape(-1, gate_logits.shape[-1]).shape[0]
+        and attn_output.shape[0] * attn_output.shape[1] == math.prod(gate_logits.shape[:-1])
         and attn_output.shape[2] * attn_output.shape[3] == gate_logits.shape[-1]
         and not hasattr(attn_output, "to_local")
         and not hasattr(gate_logits, "to_local")
@@ -313,9 +321,32 @@ def _build_attention_forward(upstream):
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
-        q_bshd = fused_lora_linear(self.q_proj, hidden_states).view(hidden_shape)
-        k_bshd = fused_lora_linear(self.k_proj, hidden_states).view(hidden_shape)
-        value_states = fused_lora_linear(self.v_proj, hidden_states).view(hidden_shape).transpose(1, 2)
+        packed_qkvg = try_fused_packed_lora_linear(
+            self, _PACKED_QKVG_ATTR, (self.q_proj, self.k_proj, self.v_proj, self.gate_proj), hidden_states
+        )
+        if packed_qkvg is not None:
+            q_flat, k_flat, v_flat, gate_logits = packed_qkvg
+            q_bshd = q_flat.view(hidden_shape)
+            k_bshd = k_flat.view(hidden_shape)
+            value_states = v_flat.view(hidden_shape).transpose(1, 2)
+        else:
+            packed_qkv = (
+                try_fused_packed_lora_linear(
+                    self, _PACKED_QKV_ATTR, (self.q_proj, self.k_proj, self.v_proj), hidden_states
+                )
+                if is_fusable_lora_linear(self.q_proj, hidden_states)
+                else None
+            )
+            if packed_qkv is not None:
+                q_flat, k_flat, v_flat = packed_qkv
+                q_bshd = q_flat.view(hidden_shape)
+                k_bshd = k_flat.view(hidden_shape)
+                value_states = v_flat.view(hidden_shape).transpose(1, 2)
+            else:
+                q_bshd = fused_lora_linear(self.q_proj, hidden_states).view(hidden_shape)
+                k_bshd = fused_lora_linear(self.k_proj, hidden_states).view(hidden_shape)
+                value_states = fused_lora_linear(self.v_proj, hidden_states).view(hidden_shape).transpose(1, 2)
+            gate_logits = None
 
         if _supports_fused_qk_norm_scale_rope(self, q_bshd, k_bshd, position_embeddings):
             cos, sin = position_embeddings if position_embeddings is not None else (None, None)
@@ -348,7 +379,8 @@ def _build_attention_forward(upstream):
             **kwargs,
         )
 
-        gate_logits = fused_lora_linear(self.gate_proj, hidden_states)
+        if gate_logits is None:
+            gate_logits = fused_lora_linear(self.gate_proj, hidden_states)
         if _supports_fused_o_norm_sigmoid_mul(self.o_norm, attn_output, gate_logits):
             attn_output = fused_rms_norm_sigmoid_mul(attn_output, gate_logits, self.o_norm.eps)
         else:
@@ -693,11 +725,15 @@ def warm_muse_spark_kernels(model: nn.Module) -> None:
                 warm_spark_decoder_layer_fused_kernels(
                     device, act_dtype, weight_dtype, gate_dt, hidden_size, post_eps, pre_eps, temperature, gate_eps
                 )
+    lora_warm_targets: set[tuple[torch.device, torch.dtype]] = set()
     for device, dtype, num_q_heads, num_kv_heads, head_dim, qk_scale, qk_eps, o_eps in sorted(attn_layouts, key=str):
         for act_dtype in sorted({dtype, torch.bfloat16}, key=str):
             warm_qk_norm_scale_rope_kernels(device, act_dtype, num_q_heads, num_kv_heads, head_dim, qk_scale, qk_eps)
             warm_rms_norm_sigmoid_mul_kernels(device, act_dtype, num_q_heads, head_dim, o_eps)
             warm_rope_and_sigmoid_mul_kernels(device, act_dtype, num_q_heads, num_kv_heads, head_dim)
+            lora_warm_targets.add((device, act_dtype))
+    for device, act_dtype in sorted(lora_warm_targets, key=str):
+        warm_fused_lora_kernels(device, act_dtype, ranks=(32, 64), branch_counts=(1, 2, 3))
     if head_layout is not None:
         device, dtype, vocab_size, logit_scale, softcap = head_layout
         for act_dtype in sorted({dtype, torch.bfloat16} & set(FUSED_CE_DTYPES), key=str):

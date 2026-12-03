@@ -13,7 +13,12 @@ import torch.nn.functional as F
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, is_silu_activation
-from halo.kernels.fused_lora import fused_lora_linear
+from halo.kernels.fused_lora import (
+    fused_lora_linear,
+    is_fusable_lora_linear,
+    try_fused_packed_lora_linear,
+    warm_fused_lora_kernels,
+)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.muse_ops import (
     centered_rms_norm,
@@ -43,6 +48,9 @@ logger = logging.getLogger(__name__)
 
 _PATCHED_ATTR = "_halo_muse_glimmer_fused"
 _SILU_ATTR = "_halo_muse_glimmer_is_silu"
+_PACKED_MLP_ATTR = "_halo_packed_mlp_base"
+_PACKED_QKVG_ATTR = "_halo_packed_qkvg_base"
+_PACKED_QKV_ATTR = "_halo_packed_qkv_base"
 _FUSED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_QK_ROPE_DIM = 512
 _SILU_COMBINE = GluCombine.silu()
@@ -179,6 +187,11 @@ def _build_mlp_forward(upstream):
             setattr(self, _SILU_ATTR, is_silu)
         if not is_silu:
             return upstream(self, x)
+        gate_up = try_fused_packed_lora_linear(
+            self, _PACKED_MLP_ATTR, (self.gate_proj, self.up_proj), x, return_packed=True
+        )
+        if gate_up is not None:
+            return fused_lora_linear(self.down_proj, _SILU_COMBINE.packed(gate_up))
         gate = fused_lora_linear(self.gate_proj, x)
         up = fused_lora_linear(self.up_proj, x)
         if hasattr(gate, "to_local") or hasattr(up, "to_local"):
@@ -253,9 +266,32 @@ def _build_attention_forward(upstream):
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
-        q_bshd = fused_lora_linear(self.q_proj, hidden_states).view(hidden_shape)
-        k_bshd = fused_lora_linear(self.k_proj, hidden_states).view(hidden_shape)
-        value_states = fused_lora_linear(self.v_proj, hidden_states).view(hidden_shape).transpose(1, 2)
+        packed_qkvg = try_fused_packed_lora_linear(
+            self, _PACKED_QKVG_ATTR, (self.q_proj, self.k_proj, self.v_proj, self.gate_proj), hidden_states
+        )
+        if packed_qkvg is not None:
+            q_flat, k_flat, v_flat, gate_logits = packed_qkvg
+            q_bshd = q_flat.view(hidden_shape)
+            k_bshd = k_flat.view(hidden_shape)
+            value_states = v_flat.view(hidden_shape).transpose(1, 2)
+        else:
+            packed_qkv = (
+                try_fused_packed_lora_linear(
+                    self, _PACKED_QKV_ATTR, (self.q_proj, self.k_proj, self.v_proj), hidden_states
+                )
+                if is_fusable_lora_linear(self.q_proj, hidden_states)
+                else None
+            )
+            if packed_qkv is not None:
+                q_flat, k_flat, v_flat = packed_qkv
+                q_bshd = q_flat.view(hidden_shape)
+                k_bshd = k_flat.view(hidden_shape)
+                value_states = v_flat.view(hidden_shape).transpose(1, 2)
+            else:
+                q_bshd = fused_lora_linear(self.q_proj, hidden_states).view(hidden_shape)
+                k_bshd = fused_lora_linear(self.k_proj, hidden_states).view(hidden_shape)
+                value_states = fused_lora_linear(self.v_proj, hidden_states).view(hidden_shape).transpose(1, 2)
+            gate_logits = None
 
         if _supports_fused_qk_norm_scale_rope(self, q_bshd, k_bshd, position_embeddings):
             cos, sin = position_embeddings if position_embeddings is not None else (None, None)
@@ -290,7 +326,8 @@ def _build_attention_forward(upstream):
             **kwargs,
         )
 
-        gate_logits = fused_lora_linear(self.gate_proj, hidden_states)
+        if gate_logits is None:
+            gate_logits = fused_lora_linear(self.gate_proj, hidden_states)
         if (
             attn_output.is_cuda
             and attn_output.dtype in _FUSED_DTYPES
@@ -574,15 +611,22 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
                 with_residual_add=True,
                 with_residual_add_and_norm=True,
             )
+    lora_warm_targets: set[tuple[torch.device, torch.dtype]] = set()
     for device, dtype, num_q_heads, num_kv_heads, head_dim, qk_scale, qk_eps in sorted(attn_layouts, key=str):
         warm_qk_norm_scale_rope_kernels(device, dtype, num_q_heads, num_kv_heads, head_dim, qk_scale, qk_eps)
         warm_rope_and_sigmoid_mul_kernels(device, dtype, num_q_heads, num_kv_heads, head_dim)
+        lora_warm_targets.add((device, dtype))
+    for device, dtype in sorted(lora_warm_targets, key=str):
+        warm_fused_lora_kernels(device, dtype, ranks=(32, 64), branch_counts=(1, 2, 3))
     if fused_glu_enabled():
         for device, dtype, width in sorted(mlp_layouts, key=str):
             g = torch.zeros((2, width), device=device, dtype=dtype, requires_grad=True)
             u = torch.zeros((2, width), device=device, dtype=dtype, requires_grad=True)
             out = _SILU_COMBINE(g, u)
             torch.autograd.grad(out, (g, u), torch.ones_like(out))
+            gu = torch.zeros((2, 2 * width), device=device, dtype=dtype, requires_grad=True)
+            out_p = _SILU_COMBINE.packed(gu)
+            torch.autograd.grad(out_p, (gu,), torch.ones_like(out_p))
 
     for module in model.modules():
         if isinstance(module, modeling_muse_glimmer.MuseGlimmerForConditionalGeneration):
