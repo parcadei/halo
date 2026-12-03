@@ -40,9 +40,11 @@ from halo.kernels.inkling2_relative_attn import (
     RelativePositionBiasFactors,
     _aligned_bias_geometry,
     _build_p_rev_pad,
+    _document_bounds,
     _eager_build_aligned_bias,
     _q_chunk_size,
     _reduce_dp_shifted_to_rev,
+    eager_inkling2_relative_attention,
     inkling2_relative_attention,
 )
 from halo.kernels.inkling2_residual import (
@@ -1936,19 +1938,23 @@ for case_name, window, with_mask, force_chunk in [
     ("sliding_packed", 32, False, False),
     ("full_packed_mask", None, True, False),
     ("full_multichunk", None, False, True),
+    ("full_multichunk_single_doc", None, False, True),
 ]:
     if force_chunk:
         ra._q_chunk_size = lambda *_a, **_kw: 32
     else:
         ra._q_chunk_size = orig_chunk
-    B, H_q, H_kv, S, D, E = 1, 2, 1, 70, 64, 32
+    B, H_q, H_kv, S, D, E = 1, 2, 1, (105 if case_name == "full_multichunk_single_doc" else 70), 64, 32
     q0 = torch.randn(B, H_q, S, D, dtype=torch.float32) * 0.2
     k0 = torch.randn(B, H_kv, S, D, dtype=torch.float32) * 0.2
     v0 = torch.randn(B, H_kv, S, D, dtype=torch.float32) * 0.2
     r0 = torch.randn(B, S, H_q, 16, dtype=torch.float32) * 0.2
     p0 = torch.randn(16, E, dtype=torch.float32) * 0.2
     s0 = torch.randn(B, H_q, S, 1, dtype=torch.float32) * 0.2
-    pos = torch.cat([torch.arange(20), torch.arange(15), torch.arange(35)]).unsqueeze(0)
+    if case_name == "full_multichunk_single_doc":
+        pos = torch.arange(S).unsqueeze(0)
+    else:
+        pos = torch.cat([torch.arange(20), torch.arange(15), torch.arange(35)]).unsqueeze(0)
     mask = torch.ones(B, S, dtype=torch.long) if with_mask else None
     if mask is not None:
         mask[0, 18:20] = 0
@@ -1989,6 +1995,216 @@ def test_relative_attn_triton_interpreted_parity_and_gradients():
     if spec is None or spec.loader is None:
         pytest.skip("Triton interpreter unavailable on this host")
     assert probe_findings(_REL_ATTN_INTERP_PROBE, _REL_ATTN_INTERP_MARKER) == []
+
+
+@pytest.mark.parametrize(
+    "case_name,seq_len,bm,extent,window,q_chunk,doc_lens,with_pad",
+    [
+        ("full_multichunk_packed", 70, 32, 32, None, 32, (20, 15, 35), False),
+        ("full_multichunk_single_doc", 140, 32, 32, None, 32, (140,), False),
+        ("sliding_multichunk_packed_pad", 140, 32, 32, 32, 32, (1, 18, 45, 76), True),
+        ("full_multichunk_bm64_odd", 197, 64, 64, None, 64, (1, 63, 70, 63), False),
+        ("full_multichunk_nonpow2_extent", 110, 32, 19, None, 32, (110,), False),
+    ],
+)
+def test_relative_attn_multichunk_dk_dv_schedule_and_exact_grads(
+    case_name, seq_len, bm, extent, window, q_chunk, doc_lens, with_pad
+):
+    """Exact pure-PyTorch mirror of ``_rel_attn_bwd_dk_dv_kernel``'s chunked tile schedule and ``B_aligned`` pointer
+    stepping reproduces eager ``dK`` and ``dV`` to fp64 precision across empty/partial chunks, packed-document restarts
+    with ``last_q < q_chunk_start``, distant unmasked tiles, and non-divisible sequence lengths and extents."""
+    torch.manual_seed(3030 + seq_len + extent)
+    b_size, h_q, h_kv, head_dim = 1, 2, 1, 16
+    groups = h_q // h_kv
+    bn = bm
+    e_base, e_pad = _aligned_bias_geometry(extent, bm)
+    scale = head_dim**-0.5
+    log2e = 1.0 / math.log(2.0)
+    scale_log2 = scale * log2e
+    has_distant = window is None or window > extent
+
+    q = (torch.randn(b_size, h_q, seq_len, head_dim, dtype=torch.float64) * 0.2).requires_grad_(True)
+    k = (torch.randn(b_size, h_kv, seq_len, head_dim, dtype=torch.float64) * 0.2).requires_grad_(True)
+    v = (torch.randn(b_size, h_kv, seq_len, head_dim, dtype=torch.float64) * 0.2).requires_grad_(True)
+    r = torch.randn(b_size, seq_len, h_q, 16, dtype=torch.float64) * 0.2
+    p = torch.randn(16, extent, dtype=torch.float64) * 0.2
+    sinks = torch.randn(b_size, h_q, seq_len, 1, dtype=torch.float64) * 0.2
+    pos = torch.cat([torch.arange(d) for d in doc_lens]).unsqueeze(0)
+    assert pos.shape == (1, seq_len)
+    mask = torch.ones(b_size, seq_len, dtype=torch.long) if with_pad else None
+    if mask is not None:
+        mask[0, 10:14] = 0
+        mask[0, -5:] = 0
+    cot = torch.randn(b_size, seq_len, h_q, head_dim, dtype=torch.float64) * 0.2
+
+    # Exact eager reference forward + gradients.
+    out_e = eager_inkling2_relative_attention(
+        q, k, v, r, p, sinks, scale, position_ids=pos, attention_mask=mask, sliding_window=window
+    )
+    dk_ref, dv_ref = torch.autograd.grad((out_e * cot).sum(), (k, v))
+
+    # Precompute exact lse and delta (matching forward + preprocess).
+    first_key, last_query = _document_bounds(pos, window, b_size, seq_len)
+    k_exp = (
+        k.detach()[:, :, None, :, :]
+        .expand(b_size, h_kv, groups, seq_len, head_dim)
+        .reshape(b_size, h_q, seq_len, head_dim)
+    )
+    scores = torch.matmul(q.detach(), k_exp.transpose(-1, -2)) * scale
+    rel_logits = torch.matmul(r, p).transpose(1, 2)
+    idx = torch.arange(seq_len)
+    dist = idx[:, None] - idx[None, :]
+    bias = rel_logits.gather(-1, dist.clamp(0, extent - 1)[None, None].expand(b_size, h_q, -1, -1)).masked_fill(
+        (dist < 0) | (dist >= extent), 0.0
+    )
+    valid_full = (idx[None, None, :] <= idx[None, :, None]) & (idx[None, None, :] >= first_key[:, :, None])
+    if mask is not None:
+        valid_full = valid_full & mask.bool()[:, None, :]
+    scores = (scores + bias).masked_fill(~valid_full[:, None, :, :], float("-inf"))
+    lse = torch.logsumexp(torch.cat([scores, sinks], dim=-1), dim=-1)  # [B, H_q, S]
+    delta = (out_e.detach() * cot).sum(dim=-1).transpose(1, 2)  # [B, H_q, S]
+
+    p_rev_pad_log2 = _build_p_rev_pad(p, e_base, bm, torch.float64, scale_log2=True)
+    dk_acc = torch.zeros(b_size, h_kv, seq_len, head_dim, dtype=torch.float64)
+    dv_acc = torch.zeros(b_size, h_kv, seq_len, head_dim, dtype=torch.float64)
+    visited = torch.zeros(h_kv, seq_len, seq_len, dtype=torch.int64)
+
+    for q_lo in range(0, seq_len, q_chunk):
+        q_hi = min(q_lo + q_chunk, seq_len)
+        b_aligned = _eager_build_aligned_bias(r, p_rev_pad_log2, q_lo, q_hi, bm, e_pad)
+        num_q_blks = b_aligned.shape[1]
+
+        for k_blk in range((seq_len + bn - 1) // bn):
+            k0 = k_blk * bn
+            k_offs = torch.arange(k0, k0 + bn)
+            k_mask = k_offs < seq_len
+            k_clamped = k_offs.clamp(max=seq_len - 1)
+            last_q = torch.where(k_mask, last_query[0, k_clamped], 0)
+            vk = (mask[0, k_clamped].bool() & k_mask) if with_pad else k_mask
+
+            # Exact mirror of _rel_attn_bwd_dk_dv_kernel schedule equations.
+            q_active_lo = min(max(k0, q_lo), q_hi)
+            q_active_hi = max(min(int(last_q.max().item()) + 1, q_hi), q_active_lo)
+            has_work = q_active_hi > q_active_lo
+            q_start = min(q_lo + (max(q_active_lo - q_lo, 0) // bm) * bm, q_active_hi) if has_work else q_active_hi
+            near_q_hi = min(q_active_hi, k0 + e_base + bm)
+            q_distant_start = (
+                min(max(q_lo + ((max(near_q_hi - q_lo, 0) + bm - 1) // bm) * bm, q_start), q_active_hi)
+                if has_work
+                else q_active_hi
+            )
+            if with_pad:
+                q_full_start = q_full_end = q_start
+                q_dist_full_end = q_distant_start
+            else:
+                min_last_q = int(last_q.min().item())
+                k_tile_full = k0 + bn <= seq_len
+                q_full_lo_raw = max(k0 + bn, q_start)
+                q_full_start_cand = q_lo + ((max(q_full_lo_raw - q_lo, 0) + bm - 1) // bm) * bm
+                q_full_hi_raw = min(min_last_q + 1, q_distant_start)
+                q_full_end_cand = q_lo + (max(q_full_hi_raw - q_lo, 0) // bm) * bm
+                can_unmask = has_work and k_tile_full and (q_full_end_cand > q_full_start_cand)
+                q_full_start = q_full_start_cand if can_unmask else q_start
+                q_full_end = q_full_end_cand if can_unmask else q_start
+                dist_hi_raw = min(min_last_q + 1, q_active_hi)
+                dist_full_cand = q_lo + (max(dist_hi_raw - q_lo, 0) // bm) * bm
+                can_dist_unmask = (
+                    has_work and k_tile_full and (q_distant_start >= k0 + bn) and (dist_full_cand > q_distant_start)
+                )
+                q_dist_full_end = dist_full_cand if can_dist_unmask else q_distant_start
+
+            # Invariant check: non-decreasing bounds inside [q_lo, q_hi], 0 iterations when not has_work.
+            assert (
+                q_lo
+                <= q_start
+                <= q_full_start
+                <= q_full_end
+                <= q_distant_start
+                <= q_dist_full_end
+                <= q_active_hi
+                <= q_hi
+            )
+            if not has_work:
+                assert q_start == q_full_start == q_full_end == q_distant_start == q_dist_full_end == q_active_hi
+
+            k_tile = torch.where(k_mask[:, None], k.detach()[0, 0, k_clamped], 0.0)
+            v_tile = torch.where(k_mask[:, None], v.detach()[0, 0, k_clamped], 0.0)
+            dk_tile = dk_acc[0, 0, k_clamped].clone()
+            dv_tile = dv_acc[0, 0, k_clamped].clone()
+
+            for g in range(groups):
+                q_blk_cur = (q_start - q_lo) // bm
+                c0_cur = e_base - q_start + k0
+
+                def _step(q0_val: int, *, use_bias: bool, masked: bool) -> None:
+                    nonlocal dk_tile, dv_tile, q_blk_cur, c0_cur
+                    q_offs = torch.arange(q0_val, q0_val + bm)
+                    q_mask = q_offs < q_hi
+                    q_clamped = q_offs.clamp(max=seq_len - 1)
+                    if not masked:
+                        assert bool(q_mask.all()) and bool(k_mask.all())
+                    q_t = torch.where(q_mask[:, None], q.detach()[0, g, q_clamped], 0.0)
+                    do_t = torch.where(q_mask[:, None], cot[0, q_clamped, g], 0.0)
+                    lse_t = torch.where(q_mask, lse[0, g, q_clamped], 0.0) * log2e
+                    delta_t = torch.where(q_mask, delta[0, g, q_clamped], 0.0)
+                    kt_q = (k_tile @ q_t.t()) * scale_log2
+                    if use_bias:
+                        assert 0 <= q_blk_cur < num_q_blks and c0_cur >= 0 and c0_cur + bn <= e_pad
+                        bias_t = b_aligned[g, q_blk_cur, :, c0_cur : c0_cur + bn].t()
+                        logits = kt_q + bias_t - lse_t[None, :]
+                        q_blk_cur += 1
+                        c0_cur -= bm
+                    else:
+                        logits = kt_q - lse_t[None, :]
+                    if masked:
+                        fk_q = torch.where(q_mask, first_key[0, q_clamped], seq_len)
+                        valid_t = (
+                            (k_offs[:, None] >= fk_q[None, :])
+                            & (k_offs[:, None] <= q_offs[None, :])
+                            & k_mask[:, None]
+                            & q_mask[None, :]
+                        )
+                        if with_pad:
+                            valid_t = valid_t & vk[:, None]
+                        p_t = torch.where(valid_t, torch.exp2(logits), 0.0)
+                        dp_t = v_tile @ do_t.t()
+                        ds_t = torch.where(valid_t, p_t * (dp_t - delta_t[None, :]), 0.0)
+                    else:
+                        # Unmasked invariant: every (k, q) pair in this tile MUST be valid in valid_full!
+                        assert bool(valid_full[0, q0_val : q0_val + bm, k0 : k0 + bn].all())
+                        p_t = torch.exp2(logits)
+                        dp_t = v_tile @ do_t.t()
+                        ds_t = p_t * (dp_t - delta_t[None, :])
+                    dv_tile = dv_tile + p_t @ do_t
+                    dk_tile = dk_tile + ds_t @ q_t
+                    if g == 0:
+                        k_valid = k_offs[k_mask]
+                        q_valid = q_offs[q_mask]
+                        visited[0, k_valid[:, None], q_valid[None, :]] += 1
+
+                for q0_val in range(q_start, q_full_start, bm):
+                    _step(q0_val, use_bias=True, masked=True)
+                if not with_pad:
+                    for q0_val in range(q_full_start, q_full_end, bm):
+                        _step(q0_val, use_bias=True, masked=False)
+                for q0_val in range(q_full_end, q_distant_start, bm):
+                    _step(q0_val, use_bias=True, masked=True)
+                if has_distant:
+                    if not with_pad:
+                        for q0_val in range(q_distant_start, q_dist_full_end, bm):
+                            _step(q0_val, use_bias=False, masked=False)
+                    for q0_val in range(q_dist_full_end, q_active_hi, bm):
+                        _step(q0_val, use_bias=False, masked=True)
+
+            if q_hi == seq_len:
+                dk_tile = dk_tile * scale
+            dk_acc[0, 0, k_offs[k_mask]] = dk_tile[k_mask]
+            dv_acc[0, 0, k_offs[k_mask]] = dv_tile[k_mask]
+
+    # Every valid (k, q) pair must be visited ONCE (never missed, never double-counted).
+    assert bool((visited[0][valid_full[0].t()] == 1).all()), f"{case_name}: invalid visit counts"
+    torch.testing.assert_close(dk_acc, dk_ref, rtol=1e-11, atol=1e-11)
+    torch.testing.assert_close(dv_acc, dv_ref, rtol=1e-11, atol=1e-11)
 
 
 def test_attn_res_routing_and_wide_m_fused_norm_parity():

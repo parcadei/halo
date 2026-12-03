@@ -1205,14 +1205,17 @@ if triton is not None:
             vk = k_mask
         last_q = tl.load(last_query_ptr + row_seq_base + k_offs.to(tl.int64), mask=k_mask, other=0)
 
-        q_active_lo = tl.maximum(k0, q_chunk_start)
-        q_active_hi = tl.minimum(tl.max(last_q, axis=0) + 1, q_chunk_end)
+        q_active_lo = tl.minimum(tl.maximum(k0, q_chunk_start), q_chunk_end)
+        q_active_hi = tl.maximum(tl.minimum(tl.max(last_q, axis=0) + 1, q_chunk_end), q_active_lo)
+        has_work = q_active_hi > q_active_lo
         q_start = q_chunk_start + (tl.maximum(q_active_lo - q_chunk_start, 0) // BM) * BM
-        q_start = tl.minimum(q_start, q_active_hi)
+        q_start = tl.where(has_work, tl.minimum(q_start, q_active_hi), q_active_hi)
 
         near_q_hi = tl.minimum(q_active_hi, k0 + E_BASE + BM)
         q_distant_start = q_chunk_start + tl.cdiv(tl.maximum(near_q_hi - q_chunk_start, 0), BM) * BM
-        q_distant_start = tl.minimum(tl.maximum(q_distant_start, q_start), q_active_hi)
+        q_distant_start = tl.where(
+            has_work, tl.minimum(tl.maximum(q_distant_start, q_start), q_active_hi), q_active_hi
+        )
 
         if HAS_PAD_MASK:
             q_full_start = q_start
@@ -1225,12 +1228,14 @@ if triton is not None:
             q_full_start_cand = q_chunk_start + tl.cdiv(tl.maximum(q_full_lo_raw - q_chunk_start, 0), BM) * BM
             q_full_hi_raw = tl.minimum(min_last_q + 1, q_distant_start)
             q_full_end_cand = q_chunk_start + (tl.maximum(q_full_hi_raw - q_chunk_start, 0) // BM) * BM
-            can_unmask = k_tile_full & (q_active_hi > q_chunk_start) & (q_full_end_cand > q_full_start_cand)
+            can_unmask = has_work & k_tile_full & (q_full_end_cand > q_full_start_cand)
             q_full_start = tl.where(can_unmask, q_full_start_cand, q_start)
             q_full_end = tl.where(can_unmask, q_full_end_cand, q_start)
             dist_hi_raw = tl.minimum(min_last_q + 1, q_active_hi)
             dist_full_cand = q_chunk_start + (tl.maximum(dist_hi_raw - q_chunk_start, 0) // BM) * BM
-            can_dist_unmask = k_tile_full & (q_distant_start >= k0 + BN) & (dist_full_cand > q_distant_start)
+            can_dist_unmask = (
+                has_work & k_tile_full & (q_distant_start >= k0 + BN) & (dist_full_cand > q_distant_start)
+            )
             q_dist_full_end = tl.where(can_dist_unmask, dist_full_cand, q_distant_start)
 
         if accum_in != 0:
