@@ -93,7 +93,9 @@ from halo.models.cuda_graph_blocks import (
     active_static_graph_runner,
     get_or_create_monolithic_graph_runner,
     get_or_create_static_graph_runner,
+    has_only_input_require_grads_hook,
     monolithic_cuda_graph_enabled,
+    monolithic_cuda_graph_max_tokens,
 )
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass, patch_layer_forward
 from halo.models.introspection.config_access import config_model_types, text_config
@@ -428,6 +430,14 @@ def _build_qwen3_5_moe_cg_forward(orig_forward):
     return forward
 
 
+def _log_monolithic_decline_once(model: nn.Module, reason: str) -> None:
+    if getattr(model, "_halo_monolithic_decline_logged", False):
+        return
+    model._halo_monolithic_decline_logged = True
+    if is_global_main_process():
+        logger.info(f"MonolithicFullIterGraphRunner declined for Qwen3: {reason}")
+
+
 def _try_run_monolithic_qwen3_step(
     model: nn.Module,
     *,
@@ -451,11 +461,20 @@ def _try_run_monolithic_qwen3_step(
     ``None`` to fall back seamlessly to chained layer graphs / eager."""
     if not monolithic_cuda_graph_enabled() or not model.training or not torch.is_grad_enabled():
         return None
+    runner = get_or_create_monolithic_graph_runner(model)
+    if runner._disabled or runner._failed:
+        return None
     if input_ids is None or inputs_embeds is not None or cache is not None or bool(use_cache):
         return None
     if not input_ids.is_cuda or input_ids.ndim != 2:
         return None
+    bsz, seq_len = int(input_ids.shape[0]), int(input_ids.shape[1])
+    if bsz <= 0 or seq_len <= 0 or (bsz * seq_len) > monolithic_cuda_graph_max_tokens():
+        return None
     if label_smoothing != 0.0 or use_token_scaling:
+        _log_monolithic_decline_once(
+            model, f"label_smoothing={label_smoothing}, use_token_scaling={use_token_scaling}"
+        )
         return None
     if call_kwargs.get("output_hidden_states", False) or call_kwargs.get("output_attentions", False):
         return None
@@ -471,36 +490,11 @@ def _try_run_monolithic_qwen3_step(
         return None
     layers = list(getattr(backbone, "layers", ()))
     if not layers or not _supports_qwen3_static_graphs(layers):
+        _log_monolithic_decline_once(model, "layers_not_static_graph_eligible")
         return None
 
-    embed_tokens = getattr(backbone, "embed_tokens", None)
-    rotary_emb = getattr(backbone, "rotary_emb", None)
-    final_norm = getattr(backbone, "norm", None)
-    lm_head = getattr(model, "lm_head", None)
-    if (
-        not isinstance(embed_tokens, nn.Embedding)
-        or embed_tokens.weight.requires_grad
-        or _has_any_hooks(embed_tokens)
-        or not isinstance(lm_head, nn.Linear)
-        or lm_head.bias is not None
-        or lm_head.weight.requires_grad
-        or _has_any_hooks(lm_head)
-        or rotary_emb is None
-        or final_norm is None
-        or _has_any_hooks(rotary_emb)
-        or _has_any_hooks(final_norm)
-    ):
-        return None
-
-    probe_t = embed_tokens.weight.new_empty((1,))
-    for ly in layers:
-        if not _can_use_direct_bshd_fa_for_qwen3(ly.self_attn, probe_t, None, call_kwargs):
-            return None
-
-    bsz, seq_len = int(input_ids.shape[0]), int(input_ids.shape[1])
-    if not _is_plain_uniform_causal_batch(layers, bsz, seq_len, attention_mask, position_ids, call_kwargs):
-        return None
-
+    # Check TapeSAC Tier-0 eligibility BEFORE any GPU sync (e.g. _is_plain_uniform_causal_batch) so Steps 1-2
+    # calibration and checkpointed regimes pay zero extra host-device syncs.
     ctrl = get_or_create_tape_sac_controller(backbone)
     if ctrl.calibrated:
         all_t0 = bool(
@@ -512,8 +506,53 @@ def _try_run_monolithic_qwen3_step(
         all_t0 = False
     else:
         all_t0 = True
+    if not all_t0:
+        if runner.is_captured:
+            runner.invalidate(abandon_current=True)
+        return None
 
-    runner = get_or_create_monolithic_graph_runner(model)
+    embed_tokens = getattr(backbone, "embed_tokens", None)
+    rotary_emb = getattr(backbone, "rotary_emb", None)
+    final_norm = getattr(backbone, "norm", None)
+    lm_head = getattr(model, "lm_head", None)
+    if (
+        not isinstance(embed_tokens, nn.Embedding)
+        or embed_tokens.weight.requires_grad
+        or not has_only_input_require_grads_hook(embed_tokens)
+        or not isinstance(lm_head, nn.Linear)
+        or lm_head.bias is not None
+        or lm_head.weight.requires_grad
+        or _has_any_hooks(lm_head)
+        or rotary_emb is None
+        or final_norm is None
+        or _has_any_hooks(rotary_emb)
+        or _has_any_hooks(final_norm)
+    ):
+        reasons = []
+        if not isinstance(embed_tokens, nn.Embedding) or embed_tokens.weight.requires_grad:
+            reasons.append("embed_trainable_or_non_embedding")
+        elif not has_only_input_require_grads_hook(embed_tokens):
+            reasons.append("embed_non_trivial_hooks")
+        if not isinstance(lm_head, nn.Linear) or lm_head.bias is not None or lm_head.weight.requires_grad:
+            reasons.append("lm_head_trainable_or_bias")
+        elif _has_any_hooks(lm_head):
+            reasons.append("lm_head_hooks")
+        if rotary_emb is None or final_norm is None or _has_any_hooks(rotary_emb) or _has_any_hooks(final_norm):
+            reasons.append("rotary_or_norm_hooks")
+        _log_monolithic_decline_once(model, ",".join(reasons) or "module_guard")
+        runner._disabled = True
+        return None
+
+    probe_t = embed_tokens.weight.new_empty((1,))
+    for ly in layers:
+        if not _can_use_direct_bshd_fa_for_qwen3(ly.self_attn, probe_t, None, call_kwargs):
+            _log_monolithic_decline_once(model, "attn_not_direct_bshd_fa")
+            return None
+
+    if not _is_plain_uniform_causal_batch(layers, bsz, seq_len, attention_mask, position_ids, call_kwargs):
+        _log_monolithic_decline_once(model, "batch_not_plain_uniform_causal")
+        return None
+
     out = runner.try_run_step(
         layers=layers,
         embed_tokens=embed_tokens,

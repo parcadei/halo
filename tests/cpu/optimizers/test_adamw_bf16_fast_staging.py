@@ -492,3 +492,144 @@ def test_adamw_captured_chunk_guard_and_zero_alloc_host_pack() -> None:
         for i, (p, g, ea, easq) in enumerate(zip(params, grads_new, eas, easqs, strict=True))
     ]
     assert not chunk.matches("bf16", ("k",), ("c", 0), updates_bad, None, None)
+
+
+def test_adamw_captured_graph_top_of_step_fast_replay_bit_exact_and_guards() -> None:
+    """Verify ``_CapturedAdamGraph`` top-of-step zero-alloc ctypes fast replay writes bit-exact BF16 SR seeds and
+    dynamic LR-scheduled hparams into ``dev_raw`` while bumping step counters, param versions, and guarding pointers."""
+    torch.manual_seed(88)
+    n_active = 12
+    params = [torch.nn.Parameter(torch.randn(32 + i * 8, dtype=torch.bfloat16)) for i in range(n_active)]
+    unused_p = torch.nn.Parameter(torch.randn(16, dtype=torch.bfloat16))
+    names = [f"layers.{i // 2}.lora_{'A' if i % 2 == 0 else 'B'}.weight" for i in range(n_active)]
+    for p in params:
+        p.grad = torch.randn_like(p)
+    unused_p.grad = None
+
+    groups = [
+        {
+            "params": params[:6] + [unused_p],
+            "param_names": names[:6] + ["unused.weight"],
+            "lr": 1e-4,
+            "betas": (0.9, 0.999),
+            "eps": 1e-8,
+            "weight_decay": 0.01,
+        },
+        {
+            "params": params[6:],
+            "param_names": names[6:],
+            "lr": 2e-4,
+            "betas": (0.9, 0.999),
+            "eps": 1e-8,
+            "weight_decay": 0.0,
+        },
+    ]
+    state_map: dict[torch.Tensor, dict] = {}
+    for p in [*params, unused_p]:
+        state_map[p] = {"step": 2, "exp_avg": torch.zeros_like(p), "exp_avg_sq": torch.zeros_like(p)}
+
+    def _build_ref_updates(step_num: int, lrs: tuple[float, float]) -> list[adamw_bf16._FusedUpdate]:
+        out: list[adamw_bf16._FusedUpdate] = []
+        mix = adamw_bf16._splitmix64(adamw_bf16._SR_KEY ^ step_num)
+        for idx_p, (p, nm) in enumerate(zip(params, names, strict=True)):
+            g_idx = 0 if idx_p < 6 else 1
+            lr = lrs[g_idx]
+            wd = 0.01 if g_idx == 0 else 0.0
+            b1, b2, eps = 0.9, 0.999, 1e-8
+            hp = (
+                b1,
+                b2,
+                lr / (1.0 - b1**step_num),
+                (1.0 - b2**step_num) ** 0.5,
+                eps,
+                1.0 - lr * wd,
+                1.0 - b1,
+                1.0 - b2,
+            )
+            seed = adamw_bf16._splitmix64(mix ^ adamw_bf16._cached_sr_param_index(nm)) & adamw_bf16._SR_SEED_MASK
+            st = state_map[p]
+            assert p.grad is not None
+            ts = (p, p.grad, st["exp_avg"], st["exp_avg_sq"])
+            out.append(adamw_bf16._FusedUpdate(p, ts, hp, seed, adamw_bf16._divisibility(ts)))
+        return out
+
+    init_updates = _build_ref_updates(2, (1e-4, 2e-4))
+    init_idx, init_hp, _ = adamw_bf16._launch_tables(init_updates)
+    replays = [0]
+
+    class _MockGraph:
+        def replay(self) -> None:
+            replays[0] += 1
+
+    scale_buf = torch.empty((), dtype=torch.float32)
+    skip_buf = torch.empty((), dtype=torch.bool)
+    chunk = adamw_bf16._CapturedAdamChunk(
+        kind="bf16",
+        launch_key=("k",),
+        cache_key=("c", 0),
+        updates=init_updates,
+        device=torch.device("cpu"),
+        eff_scale=scale_buf,
+        skip=skip_buf,
+        group_indices=tuple(0 if i < 6 else 1 for i in range(n_active)),
+        states=tuple(state_map[p] for p in params),
+        param_indices=tuple(adamw_bf16._cached_sr_param_index(nm) for nm in names),
+        shared_static_scale=scale_buf,
+        shared_static_skip=skip_buf,
+    )
+    chunk.stage_to_device(init_idx, init_hp, None, torch.tensor(1.0), torch.tensor(False))
+
+    ptr_guards = tuple(
+        (
+            u.param,
+            state_map[u.param],
+            u.tensors[2],
+            u.tensors[3],
+            u.tensors[0].data_ptr(),
+            u.tensors[1].data_ptr(),
+            u.tensors[2].data_ptr(),
+            u.tensors[3].data_ptr(),
+        )
+        for u in init_updates
+    )
+    cap_graph = adamw_bf16._CapturedAdamGraph(
+        device=torch.device("cpu"),
+        graph=_MockGraph(),
+        chunks=(chunk,),
+        all_params=list(params),
+        all_group_states=tuple(state_map[p] for p in [*params[:6], unused_p, *params[6:]]),
+        no_grad_params=(unused_p,),
+        ptr_guards=ptr_guards,
+        num_groups=2,
+        total_params=n_active + 1,
+        static_scale=scale_buf,
+        static_skip=skip_buf,
+    )
+
+    idx_bytes, hp_off, hp_end = adamw_bf16._staging_byte_layout(n_active)
+    for step_num, (lr0, lr1, scale_v) in ((3, (1.5e-4, 2.5e-4, 0.75)), (4, (0.8e-4, 1.2e-4, 1.0))):
+        groups[0]["lr"] = lr0
+        groups[1]["lr"] = lr1
+        g_scale = torch.tensor(scale_v, dtype=torch.float32)
+        g_skip = torch.tensor(False, dtype=torch.bool)
+        assert cap_graph.matches(groups, state_map, g_scale, g_skip)
+        v_before = [p._version for p in params]
+        cap_graph.fast_replay(groups, g_scale, g_skip)
+        assert replays[0] == step_num - 2
+        assert all(state_map[p]["step"] == step_num for p in [*params, unused_p])
+        assert all(p._version == vb + 1 for p, vb in zip(params, v_before, strict=True))
+        assert float(scale_buf.item()) == scale_v
+        ref_idx, ref_hp, _ = adamw_bf16._launch_tables(_build_ref_updates(step_num, (lr0, lr1)))
+        assert torch.equal(chunk.dev_raw[:idx_bytes].view(torch.int64).view(adamw_bf16._INDEX_ROWS, n_active), ref_idx)
+        assert torch.equal(
+            chunk.dev_raw[hp_off:hp_end].view(torch.float32).view(adamw_bf16._HPARAM_ROWS, n_active), ref_hp
+        )
+
+    # Guards MUST reject missing scale/skip, newly populated unused grad, or changed grad address!
+    assert not cap_graph.matches(groups, state_map, None, torch.tensor(False))
+    assert not cap_graph.matches(groups, state_map, torch.tensor(1.0), None)
+    unused_p.grad = torch.ones_like(unused_p)
+    assert not cap_graph.matches(groups, state_map, torch.tensor(1.0), torch.tensor(False))
+    unused_p.grad = None
+    params[0].grad = params[0].grad.clone()
+    assert not cap_graph.matches(groups, state_map, torch.tensor(1.0), torch.tensor(False))

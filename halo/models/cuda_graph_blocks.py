@@ -84,15 +84,37 @@ def _has_any_hooks(module: nn.Module) -> bool:
     )
 
 
-def _is_single_gpu_plain_model(layers: Sequence[nn.Module]) -> bool:
+def has_only_input_require_grads_hook(module: nn.Module) -> bool:
+    """True when ``module`` has no pre/backward hooks and at most HF's pure ``make_inputs_require_grads`` forward hook."""
+    if (
+        getattr(module, "_forward_pre_hooks", None)
+        or getattr(module, "_backward_hooks", None)
+        or getattr(module, "_backward_pre_hooks", None)
+    ):
+        return False
+    fwd_hooks = getattr(module, "_forward_hooks", None)
+    if not fwd_hooks:
+        return True
+    return all(
+        getattr(fn, "__name__", "") in ("make_inputs_require_grads", "make_inputs_require_grad")
+        for fn in fwd_hooks.values()
+    )
+
+
+def _is_single_gpu_plain_model(
+    layers: Sequence[nn.Module],
+    *,
+    allow_input_grad_hook_modules: Sequence[nn.Module] = (),
+) -> bool:
     """Strictly restrict static CUDA Graphs to single-GPU non-FSDP2/non-EP/non-DTensor/hook-free models."""
     if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
         return False
+    allowed_ids = {id(m) for m in allow_input_grad_hook_modules}
     for layer in layers:
         if getattr(layer, "_is_fsdp_managed_module", False) or getattr(layer, "_fsdp_state", None) is not None:
             return False
         for sub in layer.modules():
-            if _has_any_hooks(sub):
+            if _has_any_hooks(sub) and (id(sub) not in allowed_ids or not has_only_input_require_grads_hook(sub)):
                 return False
             if getattr(sub, "_is_fsdp_managed_module", False) or getattr(sub, "ep_size", 1) > 1:
                 return False
@@ -1135,9 +1157,16 @@ class _MonolithicFwdCEFn(torch.autograd.Function):
     gradients directly into fixed ``param.grad`` buffers so ``AccumulateGrad`` overhead drops to O(1)."""
 
     @staticmethod
-    def forward(ctx, runner: MonolithicFullIterGraphRunner, state: _MonolithicGraphState, _anchor: torch.Tensor):
+    def forward(
+        ctx,
+        runner: MonolithicFullIterGraphRunner,
+        state: _MonolithicGraphState,
+        replay_token: int,
+        _anchor: torch.Tensor,
+    ):
         ctx.runner = runner
         ctx.state = state
+        ctx.replay_token = replay_token
         state.fwd_graph.replay()
         loss_out = state.static_loss.clone()
         acc_out = state.static_token_accuracy.clone()
@@ -1149,6 +1178,7 @@ class _MonolithicFwdCEFn(torch.autograd.Function):
     def backward(ctx, grad_loss: torch.Tensor | None, _grad_acc):
         runner: MonolithicFullIterGraphRunner = ctx.runner
         state: _MonolithicGraphState = ctx.state
+        replay_token: int = ctx.replay_token
         try:
             if grad_loss is None:
                 state.static_grad_loss.fill_(1.0)
@@ -1185,8 +1215,8 @@ class _MonolithicFwdCEFn(torch.autograd.Function):
                         prev.add_(g_buf)
                         param.grad = prev
         finally:
-            runner._mark_replay_complete()
-        return None, None, None
+            runner._mark_replay_complete(replay_token)
+        return None, None, None, None
 
 
 def _params_have_grad_hooks(params: Sequence[nn.Parameter]) -> bool:
@@ -1208,14 +1238,18 @@ class MonolithicFullIterGraphRunner:
         self._param_guards: tuple[tuple[nn.Parameter, int, bool], ...] = ()
         self._anchor: torch.Tensor | None = None
         self._in_flight_replay: bool = False
+        self._replay_gen: int = 0
+        self._in_flight_token: int = 0
         self._seen_uncalibrated_steps: int = 0
 
     @property
     def is_captured(self) -> bool:
         return self._state is not None
 
-    def _mark_replay_complete(self) -> None:
-        self._in_flight_replay = False
+    def _mark_replay_complete(self, token: int | None = None) -> None:
+        if token is None or token == self._in_flight_token:
+            self._in_flight_token = 0
+            self._in_flight_replay = False
 
     def invalidate(self, *, abandon_current: bool = False) -> None:
         if abandon_current and self._captured_sig is not None:
@@ -1224,6 +1258,7 @@ class MonolithicFullIterGraphRunner:
         self._captured_sig = None
         self._param_guards = ()
         self._anchor = None
+        self._in_flight_token = 0
         self._in_flight_replay = False
 
     def _has_sufficient_vram(self, device: torch.device) -> bool:
@@ -1249,16 +1284,29 @@ class MonolithicFullIterGraphRunner:
     ) -> bool:
         if not self._has_sufficient_vram(sig.device):
             self._disabled = True
+            if is_global_main_process():
+                logger.info("MonolithicFullIterGraphRunner skipped: insufficient free VRAM headroom (<16 GiB)")
             return False
 
         all_modules = [*layers, embed_tokens, final_norm, lm_head]
-        if not self._allow_cpu_for_test and not _is_single_gpu_plain_model(all_modules):
+        if not self._allow_cpu_for_test and not _is_single_gpu_plain_model(
+            all_modules, allow_input_grad_hook_modules=(embed_tokens,)
+        ):
             self._disabled = True
+            if is_global_main_process():
+                logger.info(
+                    "MonolithicFullIterGraphRunner skipped: model has distributed wrappers or non-trivial hooks"
+                )
             return False
 
         trainable_params = _unique_trainable_params([*layers, final_norm])
         if not trainable_params or _params_have_grad_hooks(trainable_params):
             self._disabled = True
+            if is_global_main_process():
+                logger.info(
+                    "MonolithicFullIterGraphRunner skipped: "
+                    f"{'no trainable params' if not trainable_params else 'trainable params have grad hooks'}"
+                )
             return False
 
         t0 = time.perf_counter()
@@ -1419,10 +1467,13 @@ class MonolithicFullIterGraphRunner:
             state.static_denom.fill_(float(num_items_in_batch))
 
         state.gpu_step_seed.add_(1)
+        self._replay_gen += 1
+        token = self._replay_gen
+        self._in_flight_token = token
         self._in_flight_replay = True
         assert self._anchor is not None
-        loss, tok_acc = _MonolithicFwdCEFn.apply(self, state, self._anchor)
-        weakref.finalize(loss, self._mark_replay_complete)
+        loss, tok_acc = _MonolithicFwdCEFn.apply(self, state, token, self._anchor)
+        weakref.finalize(loss, self._mark_replay_complete, token)
         return loss, (tok_acc if return_token_accuracy else None)
 
     def try_run_step(

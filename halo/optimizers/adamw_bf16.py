@@ -2,6 +2,7 @@
 and the non-negative second moment stay unbiased. The fused step bumps ``_version`` itself, as its Triton stores are
 invisible to ATen and the low-precision weight cache keys on the counter."""
 
+import ctypes
 import functools
 import logging
 import math
@@ -83,8 +84,8 @@ _PLAIN_TENSOR_TYPES = (torch.Tensor, torch.nn.Parameter)
 _FP32_FUSED_GRAD_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 _PACK_F32 = struct.Struct("=f").pack
 # Reusable per-device ring of pinned+device staging buffers eliminating per-step cudaHostAlloc/cudaFreeHost stalls.
-# Sized to 96 so step-boundary layer-pipelined expert updates (up to 40+ layers in flight) never wrap and stall.
-_STAGING_POOL_SLOTS = 96
+# Sized to 128 so step-boundary layer-pipelined expert updates (up to 40+ layers × 2+ steps) never wrap and stall.
+_STAGING_POOL_SLOTS = 128
 _STAGING_ALIGN_BYTES = 16
 _PIPE_MIN_FREE_VRAM_BYTES = 20 * (1 << 30)
 _inv_divisor_scalars: dict[tuple[torch.device, float], Tensor] = {}
@@ -241,6 +242,7 @@ def _stage_launch_tables(
     else:
         slot.pinned_raw[:idx_bytes].view(torch.int64).view(_INDEX_ROWS, k).copy_(index)
         slot.pinned_raw[hp_off:hp_end].view(torch.float32).view(_HPARAM_ROWS, k).copy_(hparams)
+    slot.dev_raw.record_stream(torch.cuda.current_stream(device))
     slot.dev_raw[:hp_end].copy_(slot.pinned_raw[:hp_end], non_blocking=True)
     dev_index = slot.dev_raw[:idx_bytes].view(torch.int64).view(_INDEX_ROWS, k)
     dev_hparams = slot.dev_raw[hp_off:hp_end].view(torch.float32).view(_HPARAM_ROWS, k)
@@ -909,24 +911,40 @@ _CAPTURED_PINNED_RING = 4
 
 
 class _CapturedAdamChunk:
-    """Dedicated pinned host ring + device table buffers and pointer guards for one chunk inside a captured AdamW CUDA Graph."""
+    """Dedicated pinned host ring + device table buffers and zero-alloc ctypes packers for one chunk inside a
+    captured AdamW CUDA Graph."""
 
     __slots__ = (
         "cache_key",
+        "dev_hp_bytes",
         "dev_raw",
+        "dev_seed_bytes",
         "device",
         "grad_ptrs",
+        "group_indices",
         "has_scale",
         "has_skip",
+        "hp_bytes",
         "hp_end",
+        "hp_off",
+        "hp_row_bytes",
+        "is_bf16",
         "kind",
         "launch_key",
+        "n_tensors",
+        "pack_seeds",
         "param_ids",
+        "param_indices",
+        "pinned_bufs",
         "pinned_events",
         "pinned_ring",
         "ring_idx",
+        "seed_byte_off",
+        "seed_bytes",
+        "states",
         "static_scale",
         "static_skip",
+        "uniform_group",
     )
 
     def __init__(
@@ -939,27 +957,59 @@ class _CapturedAdamChunk:
         device: torch.device,
         eff_scale: Tensor | None,
         skip: Tensor | None,
+        group_indices: tuple[int, ...] = (),
+        states: tuple[dict[str, Any], ...] = (),
+        param_indices: tuple[int, ...] = (),
+        shared_static_scale: Tensor | None = None,
+        shared_static_skip: Tensor | None = None,
     ) -> None:
         n_tensors = len(updates)
-        _, _, hp_end = _staging_byte_layout(n_tensors)
+        idx_bytes, hp_off, hp_end = _staging_byte_layout(n_tensors)
         use_pin = device.type == "cuda"
         self.kind = kind
+        self.is_bf16 = kind == "bf16"
         self.launch_key = launch_key
         self.cache_key = cache_key
         self.device = device
+        self.n_tensors = n_tensors
+        self.hp_off = hp_off
         self.hp_end = hp_end
+        self.hp_bytes = hp_end - hp_off
+        self.hp_row_bytes = n_tensors * 4
+        self.seed_byte_off = _ROW_SEED.value * n_tensors * 8
+        self.seed_bytes = n_tensors * 8
+        self.pack_seeds = struct.Struct(f"={n_tensors}q").pack_into
         self.pinned_ring = tuple(
             torch.empty(hp_end, dtype=torch.uint8, pin_memory=use_pin) for _ in range(_CAPTURED_PINNED_RING)
         )
+        buf_type = ctypes.c_char * hp_end
+        self.pinned_bufs = tuple(memoryview(buf_type.from_address(t.data_ptr())).cast("B") for t in self.pinned_ring)
         self.pinned_events: list[Any] = [None] * _CAPTURED_PINNED_RING
         self.ring_idx = 0
         self.dev_raw = torch.empty(hp_end, dtype=torch.uint8, device=device)
+        self.dev_seed_bytes = self.dev_raw[self.seed_byte_off : self.seed_byte_off + self.seed_bytes]
+        self.dev_hp_bytes = self.dev_raw[hp_off:hp_end]
         self.param_ids = tuple(id(u.param) for u in updates)
         self.grad_ptrs = tuple(u.tensors[1].data_ptr() for u in updates)
+        self.group_indices = group_indices
+        self.uniform_group = (
+            group_indices[0] if (group_indices and all(g == group_indices[0] for g in group_indices)) else -1
+        )
+        self.states = states
+        self.param_indices = param_indices
         self.has_scale = eff_scale is not None
         self.has_skip = skip is not None
-        self.static_scale = torch.empty((), device=device, dtype=torch.float32) if eff_scale is not None else None
-        self.static_skip = torch.empty((), device=device, dtype=torch.bool) if skip is not None else None
+        self.static_scale = (
+            shared_static_scale
+            if shared_static_scale is not None
+            else (torch.empty((), device=device, dtype=torch.float32) if eff_scale is not None else None)
+        )
+        self.static_skip = (
+            shared_static_skip
+            if shared_static_skip is not None
+            else (torch.empty((), device=device, dtype=torch.bool) if skip is not None else None)
+        )
+        del idx_bytes
 
     def matches(
         self,
@@ -992,12 +1042,11 @@ class _CapturedAdamChunk:
         eff_scale: Tensor | None,
         skip: Tensor | None,
     ) -> Tensor:
-        """Copy updated launch tables into the next free pinned-ring slot (synchronizing only if CPU outruns GPU by
-        ``_CAPTURED_PINNED_RING`` steps) and issue the async H2D copy into the graph-captured ``dev_raw`` buffer."""
+        """Copy full launch tables into the next free pinned-ring slot and issue the async H2D copy into ``dev_raw``."""
         slot = self.ring_idx % _CAPTURED_PINNED_RING
         self.ring_idx += 1
         prev_ev = self.pinned_events[slot]
-        if prev_ev is not None:
+        if prev_ev is not None and not prev_ev.query():
             prev_ev.synchronize()
         pinned = self.pinned_ring[slot]
         hp_end = self.hp_end
@@ -1016,25 +1065,257 @@ class _CapturedAdamChunk:
         else:
             self.dev_raw[:hp_end].copy_(pinned[:hp_end])
         if self.static_scale is not None and eff_scale is not None:
-            self.static_scale.copy_(eff_scale)
+            self.static_scale.copy_(eff_scale, non_blocking=True)
         if self.static_skip is not None and skip is not None:
-            self.static_skip.copy_(skip)
+            self.static_skip.copy_(skip, non_blocking=True)
         return pinned
+
+    def fast_pack_dynamic_to_device(
+        self,
+        slot: int,
+        group_scalars: list[tuple[float, float, float, float, float, float, float]],
+        hp_cache: dict[tuple[bool, int, int], tuple[float, float, float, float, float, float, float, float]],
+        step_mix_cache: dict[int, int],
+    ) -> None:
+        """Zero-allocation direct write of only dynamic hparams (8 KB) and BF16 SR seeds (2 KB) into pinned host RAM,
+        followed by narrow async H2D slices (leaving the 6 static pointer-offset/numel index rows untouched on GPU)."""
+        n_t = self.n_tensors
+        buf = self.pinned_bufs[slot]
+        pinned = self.pinned_ring[slot]
+        sts = self.states
+        is_bf16 = self.is_bf16
+        step0 = sts[0]["step"]
+        uniform_step = all(sts[i]["step"] == step0 for i in range(1, n_t))
+        h_off = self.hp_off
+        row_bytes = self.hp_row_bytes
+        pack_f32 = _PACK_F32
+
+        if self.uniform_group >= 0 and uniform_step:
+            g0 = self.uniform_group
+            ck = (is_bf16, g0, step0)
+            hp0 = hp_cache.get(ck)
+            if hp0 is None:
+                b1, b2, lr, eps, wd_f, omb1, omb2 = group_scalars[g0]
+                bc2_s = math.sqrt(1.0 - b2**step0)
+                hp0 = (
+                    b1,
+                    b2,
+                    lr / (1.0 - b1**step0),
+                    bc2_s if is_bf16 else (1.0 / bc2_s),
+                    eps,
+                    wd_f,
+                    omb1,
+                    omb2,
+                )
+                hp_cache[ck] = hp0
+            for r, val in enumerate(hp0):
+                b = h_off + r * row_bytes
+                buf[b : b + row_bytes] = pack_f32(val) * n_t
+        else:
+            g_ids = self.group_indices
+            rows_packed: list[list[bytes]] = [[] for _ in range(_HPARAM_ROWS)]
+            for i in range(n_t):
+                gi = g_ids[i]
+                sti = sts[i]["step"]
+                ck = (is_bf16, gi, sti)
+                hpi = hp_cache.get(ck)
+                if hpi is None:
+                    b1, b2, lr, eps, wd_f, omb1, omb2 = group_scalars[gi]
+                    bc2_s = math.sqrt(1.0 - b2**sti)
+                    hpi = (
+                        b1,
+                        b2,
+                        lr / (1.0 - b1**sti),
+                        bc2_s if is_bf16 else (1.0 / bc2_s),
+                        eps,
+                        wd_f,
+                        omb1,
+                        omb2,
+                    )
+                    hp_cache[ck] = hpi
+                for r in range(_HPARAM_ROWS):
+                    rows_packed[r].append(pack_f32(hpi[r]))
+            for r in range(_HPARAM_ROWS):
+                b = h_off + r * row_bytes
+                buf[b : b + row_bytes] = b"".join(rows_packed[r])
+
+        if self.device.type == "cuda":
+            self.dev_hp_bytes.copy_(pinned[h_off : self.hp_end], non_blocking=True)
+        else:
+            self.dev_hp_bytes.copy_(pinned[h_off : self.hp_end])
+
+        if is_bf16:
+            splitmix_fn = _splitmix64
+            seed_mask = _SR_SEED_MASK
+            p_idxs = self.param_indices
+            m64 = 0xFFFFFFFFFFFFFFFF
+            c1 = 0xBF58476D1CE4E5B9
+            c2 = 0x94D049BB133111EB
+            if uniform_step:
+                mix = step_mix_cache.get(step0)
+                if mix is None:
+                    mix = splitmix_fn(_SR_KEY ^ step0)
+                    step_mix_cache[step0] = mix
+                seeds = [0] * n_t
+                for i, pidx in enumerate(p_idxs):
+                    z = ((mix ^ pidx) + 0x9E3779B97F4A7C15) & m64
+                    z = ((z ^ (z >> 30)) * c1) & m64
+                    z = ((z ^ (z >> 27)) * c2) & m64
+                    seeds[i] = (z ^ (z >> 31)) & seed_mask
+            else:
+                seeds = [0] * n_t
+                for i in range(n_t):
+                    sti = sts[i]["step"]
+                    mix = step_mix_cache.get(sti)
+                    if mix is None:
+                        mix = splitmix_fn(_SR_KEY ^ sti)
+                        step_mix_cache[sti] = mix
+                    z = ((mix ^ p_idxs[i]) + 0x9E3779B97F4A7C15) & m64
+                    z = ((z ^ (z >> 30)) * c1) & m64
+                    z = ((z ^ (z >> 27)) * c2) & m64
+                    seeds[i] = (z ^ (z >> 31)) & seed_mask
+            s_off = self.seed_byte_off
+            self.pack_seeds(buf, s_off, *seeds)
+            if self.device.type == "cuda":
+                self.dev_seed_bytes.copy_(pinned[s_off : s_off + self.seed_bytes], non_blocking=True)
+            else:
+                self.dev_seed_bytes.copy_(pinned[s_off : s_off + self.seed_bytes])
 
 
 class _CapturedAdamGraph:
-    """Single CUDA Graph replaying all fused AdamWBF16 Triton launches for a static-grad-address single-GPU step."""
+    """Single CUDA Graph replaying all fused AdamWBF16 Triton launches with a top-of-``step()`` zero-allocation fast
+    path (bypassing per-parameter metadata rebuilds and copying only dynamic hparams + BF16 seeds)."""
 
-    __slots__ = ("chunks", "device", "graph", "param_ids_flat", "p_ptrs_flat", "ea_ptrs_flat", "easq_ptrs_flat")
+    __slots__ = (
+        "all_group_states",
+        "all_params",
+        "chunks",
+        "device",
+        "graph",
+        "has_scale",
+        "has_skip",
+        "no_grad_params",
+        "num_groups",
+        "ptr_guards",
+        "ring_events",
+        "ring_idx",
+        "static_scale",
+        "static_skip",
+        "total_params",
+    )
 
-    def __init__(self, device: torch.device, graph, chunks: tuple[_CapturedAdamChunk, ...], updates_all) -> None:
+    def __init__(
+        self,
+        *,
+        device: torch.device,
+        graph: Any,
+        chunks: tuple[_CapturedAdamChunk, ...],
+        all_params: list[Tensor],
+        all_group_states: tuple[dict[str, Any], ...],
+        no_grad_params: tuple[Tensor, ...],
+        ptr_guards: tuple[tuple[Tensor, dict[str, Any], Tensor, Tensor, int, int, int, int], ...],
+        num_groups: int,
+        total_params: int,
+        static_scale: Tensor | None,
+        static_skip: Tensor | None,
+    ) -> None:
         self.device = device
         self.graph = graph
         self.chunks = chunks
-        self.param_ids_flat = tuple(id(u.param) for u in updates_all)
-        self.p_ptrs_flat = tuple(u.tensors[0].data_ptr() for u in updates_all)
-        self.ea_ptrs_flat = tuple(u.tensors[2].data_ptr() for u in updates_all)
-        self.easq_ptrs_flat = tuple(u.tensors[3].data_ptr() for u in updates_all)
+        self.all_params = all_params
+        self.all_group_states = all_group_states
+        self.no_grad_params = no_grad_params
+        self.ptr_guards = ptr_guards
+        self.num_groups = num_groups
+        self.total_params = total_params
+        self.static_scale = static_scale
+        self.static_skip = static_skip
+        self.has_scale = static_scale is not None
+        self.has_skip = static_skip is not None
+        self.ring_events: list[Any] = [None] * _CAPTURED_PINNED_RING
+        self.ring_idx = 0
+
+    def matches(
+        self,
+        param_groups: list[dict],
+        state_map: dict[Tensor, dict[str, Any]],
+        grad_scale: Tensor | None,
+        skip: Tensor | None,
+    ) -> bool:
+        if (
+            len(param_groups) != self.num_groups
+            or (grad_scale is not None) != self.has_scale
+            or (skip is not None) != self.has_skip
+        ):
+            return False
+        if sum(len(g["params"]) for g in param_groups) != self.total_params:
+            return False
+        for p in self.no_grad_params:
+            if p.grad is not None:
+                return False
+        for p, st, ea, easq, p_ptr, g_ptr, ea_ptr, easq_ptr in self.ptr_guards:
+            g = p.grad
+            if (
+                g is None
+                or state_map.get(p) is not st
+                or p.data_ptr() != p_ptr
+                or g.data_ptr() != g_ptr
+                or ea.data_ptr() != ea_ptr
+                or easq.data_ptr() != easq_ptr
+            ):
+                return False
+        return True
+
+    def fast_replay(
+        self,
+        param_groups: list[dict],
+        grad_scale: Tensor | None,
+        skip: Tensor | None,
+    ) -> None:
+        """Increment step counters, pack only dynamic hparams/seeds directly into pinned RAM, replay graph, and bump
+        parameter version counters."""
+        for st in self.all_group_states:
+            st["step"] += 1
+
+        slot = self.ring_idx % _CAPTURED_PINNED_RING
+        self.ring_idx += 1
+        prev_ev = self.ring_events[slot]
+        if prev_ev is not None and not prev_ev.query():
+            prev_ev.synchronize()
+
+        group_scalars = [
+            (
+                grp["betas"][0],
+                grp["betas"][1],
+                float(grp["lr"]),
+                grp["eps"],
+                1.0 - float(grp["lr"]) * grp["weight_decay"],
+                1.0 - grp["betas"][0],
+                1.0 - grp["betas"][1],
+            )
+            for grp in param_groups
+        ]
+        hp_cache: dict[tuple[bool, int, int], tuple[float, float, float, float, float, float, float, float]] = {}
+        step_mix_cache: dict[int, int] = {}
+
+        for chunk in self.chunks:
+            chunk.fast_pack_dynamic_to_device(slot, group_scalars, hp_cache, step_mix_cache)
+
+        if (
+            self.static_scale is not None
+            and grad_scale is not None
+            and self.static_scale.data_ptr() != grad_scale.data_ptr()
+        ):
+            self.static_scale.copy_(grad_scale, non_blocking=True)
+        if self.static_skip is not None and skip is not None and self.static_skip.data_ptr() != skip.data_ptr():
+            self.static_skip.copy_(skip, non_blocking=True)
+
+        self.graph.replay()
+        if self.device.type == "cuda":
+            ev = prev_ev if prev_ev is not None else torch.cuda.Event()
+            ev.record(torch.cuda.current_stream(self.device))
+            self.ring_events[slot] = ev
+        torch.autograd.graph.increment_version(self.all_params)
 
 
 def _flush_weak_opt(opt_ref: weakref.ref) -> None:
@@ -1204,12 +1485,16 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     def _try_run_captured_adam_graph(
         self,
         chunks: list[tuple[str, tuple, tuple, list[_FusedUpdate], Tensor | None]],
+        grad_scale: Tensor | None,
         skip: Tensor | None,
+        has_divisors: bool,
     ) -> bool:
-        """Capture (after 2 steady-state steps) and replay all fused Triton AdamW launches inside one CUDA Graph
-        with zero kernel changes, validating every weight/moment/grad address before replay."""
+        """Capture (after 2 steady-state steps) all fused Triton AdamW launches inside one CUDA Graph with zero kernel
+        changes; subsequent steps replay via the top-of-``step()`` fast path."""
         if (
             self._adam_graph_failed
+            or self._adam_graph is not None
+            or has_divisors
             or not chunks
             or not adamw_cuda_graph_enabled()
             or not torch.cuda.is_available()
@@ -1226,37 +1511,6 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             for u in updates:
                 if u.tensors[0].device != device or type(u.param) is DTensor:
                     return False
-
-        layout_cache = self._static_chunk_layouts
-        resolved_tables: list[tuple[Tensor, Tensor, int, Tensor | None]] = []
-        for _, _, cache_key, updates, _ in chunks:
-            resolved_tables.append(_resolve_chunk_tables_packed(updates, layout_cache, cache_key, device))
-
-        captured = self._adam_graph
-        if captured is not None and captured.device == device and len(captured.chunks) == len(chunks):
-            matched = True
-            for c_slot, (kind, launch_key, cache_key, updates, eff_scale) in zip(captured.chunks, chunks, strict=True):
-                if not c_slot.matches(kind, launch_key, cache_key, updates, eff_scale, skip):
-                    matched = False
-                    break
-            if matched:
-                updates_flat = [u for _, _, _, updates, _ in chunks for u in updates]
-                for i, u in enumerate(updates_flat):
-                    if (
-                        u.tensors[0].data_ptr() != captured.p_ptrs_flat[i]
-                        or u.tensors[2].data_ptr() != captured.ea_ptrs_flat[i]
-                        or u.tensors[3].data_ptr() != captured.easq_ptrs_flat[i]
-                    ):
-                        matched = False
-                        break
-            if matched:
-                for c_slot, (index, hparams, _np, packed), (_, _, _, _u, eff_scale) in zip(
-                    captured.chunks, resolved_tables, chunks, strict=True
-                ):
-                    c_slot.stage_to_device(index, hparams, packed, eff_scale, skip)
-                captured.graph.replay()
-                return True
-            return False
 
         # Track steady-state signature across 2 consecutive steps before capturing (Step 3+ after Triton/graph warmup).
         sig = tuple(
@@ -1279,7 +1533,39 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         if self._adam_graph_steady_hits < 2:
             return False
 
+        layout_cache = self._static_chunk_layouts
+        resolved_tables: list[tuple[Tensor, Tensor, int, Tensor | None]] = []
+        for _, _, cache_key, updates, _ in chunks:
+            resolved_tables.append(_resolve_chunk_tables_packed(updates, layout_cache, cache_key, device))
+
         try:
+            # Map each param id -> (group_idx, param_name_sr_idx) for zero-alloc top-of-step replay.
+            param_to_group: dict[int, int] = {}
+            param_to_sr_idx: dict[int, int] = {}
+            all_group_states: list[dict[str, Any]] = []
+            no_grad_params: list[Tensor] = []
+            active_pids = {id(u.param) for _, _, _, updates, _ in chunks for u in updates}
+            total_group_params = 0
+            for g_idx, grp in enumerate(self.param_groups):
+                for p, name in zip(grp["params"], grp["param_names"], strict=True):
+                    total_group_params += 1
+                    pid = id(p)
+                    param_to_group[pid] = g_idx
+                    if p.dtype == torch.bfloat16:
+                        param_to_sr_idx[pid] = _cached_sr_param_index(name)
+                    all_group_states.append(self.state[p])
+                    if pid not in active_pids:
+                        if p.grad is not None:
+                            return False
+                        no_grad_params.append(p)
+
+            shared_scale = torch.empty((), device=device, dtype=torch.float32) if grad_scale is not None else None
+            shared_skip = torch.empty((), device=device, dtype=torch.bool) if skip is not None else None
+            if shared_scale is not None and grad_scale is not None:
+                shared_scale.copy_(grad_scale, non_blocking=True)
+            if shared_skip is not None and skip is not None:
+                shared_skip.copy_(skip, non_blocking=True)
+
             cap_chunks: list[_CapturedAdamChunk] = []
             for (kind, launch_key, cache_key, updates, eff_scale), (index, hparams, _np, packed) in zip(
                 chunks, resolved_tables, strict=True
@@ -1292,6 +1578,11 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     device=device,
                     eff_scale=eff_scale,
                     skip=skip,
+                    group_indices=tuple(param_to_group[id(u.param)] for u in updates),
+                    states=tuple(self.state[u.param] for u in updates),
+                    param_indices=tuple(param_to_sr_idx.get(id(u.param), 0) for u in updates),
+                    shared_static_scale=shared_scale,
+                    shared_static_skip=shared_skip,
                 )
                 c_slot.stage_to_device(index, hparams, packed, eff_scale, skip)
                 cap_chunks.append(c_slot)
@@ -1330,7 +1621,32 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         )
             torch.cuda.synchronize(device)
             updates_flat = [u for _, _, _, updates, _ in chunks for u in updates]
-            self._adam_graph = _CapturedAdamGraph(device, opt_graph, tuple(cap_chunks), updates_flat)
+            ptr_guards = tuple(
+                (
+                    u.param,
+                    self.state[u.param],
+                    u.tensors[2],
+                    u.tensors[3],
+                    u.tensors[0].data_ptr(),
+                    u.tensors[1].data_ptr(),
+                    u.tensors[2].data_ptr(),
+                    u.tensors[3].data_ptr(),
+                )
+                for u in updates_flat
+            )
+            self._adam_graph = _CapturedAdamGraph(
+                device=device,
+                graph=opt_graph,
+                chunks=tuple(cap_chunks),
+                all_params=[u.param for u in updates_flat],
+                all_group_states=tuple(all_group_states),
+                no_grad_params=tuple(no_grad_params),
+                ptr_guards=ptr_guards,
+                num_groups=len(self.param_groups),
+                total_params=total_group_params,
+                static_scale=shared_scale,
+                static_skip=shared_skip,
+            )
             # Capture records without executing; replay once now to apply the current step's exact update.
             opt_graph.replay()
             if is_global_main_process():
@@ -1356,6 +1672,19 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         grad_scale, self._grad_scale = self._grad_scale, None
         grad_divisors, self._grad_divisors = self._grad_divisors, {}
         skip = self._take_step_skip(self.param_groups)
+
+        # Zero-allocation top-of-step fast path for captured single-GPU static-pointer AdamW CUDA Graph.
+        captured = self._adam_graph
+        if (
+            captured is not None
+            and not grad_divisors
+            and not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+        ):
+            if captured.matches(self.param_groups, self.state, grad_scale, skip):
+                captured.fast_replay(self.param_groups, grad_scale, skip)
+                return loss
+            self._invalidate_adam_graph()
+
         scale_cache: dict[tuple[torch.device, float], Tensor | None] = {}
 
         def resolve_scale(device: torch.device, divisor: float) -> Tensor | None:
@@ -1385,6 +1714,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         pipe_bf16: dict[int, dict[tuple, list[_FusedUpdate]]] = defaultdict(lambda: defaultdict(list))
         pipe_fp32: dict[int, dict[tuple, list[_FusedUpdate]]] = defaultdict(lambda: defaultdict(list))
         pipe_eager: dict[int, list[Callable[[], None]]] = defaultdict(list)
+        any_pipe_cuda_uninit = False
 
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
@@ -1423,6 +1753,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 # A param with no grad counts too, so replicas whose grad presence differs agree on its seed's step.
                 state = state_map[p]
                 if not state:
+                    if use_pipeline and p.is_cuda and pipe_map.get(id(p), 0) > 0:
+                        any_pipe_cuda_uninit = True
                     state["step"] = 0
                     state["exp_avg"] = torch.zeros_like(p)
                     state["exp_avg_sq"] = torch.zeros_like(p)
@@ -1754,7 +2086,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     _fused_adam_fp32_step(launch, eff_s, skip, layout_cache=layout_cache, cache_key=(ord_key, ord_idx))
 
         if deferred_graph_chunks:
-            ran_graph = (not has_eager_step) and self._try_run_captured_adam_graph(deferred_graph_chunks, skip)
+            ran_graph = (not has_eager_step) and self._try_run_captured_adam_graph(
+                deferred_graph_chunks, grad_scale, skip, has_divisors
+            )
             if not ran_graph:
                 for kind, _lk, cache_key, launch, eff_s in deferred_graph_chunks:
                     if kind == "bf16":
@@ -1763,9 +2097,19 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         _fused_adam_fp32_step(launch, eff_s, skip, layout_cache=layout_cache, cache_key=cache_key)
 
         # Launch pipelined expert stages (L1..L-1) asynchronously on low-priority opt_stream overlapped with
-        # Step t+1 Forward (or overflow synchronously onto default_stream when free VRAM is tight at 16K/32K).
+        # Step t+1 Forward (or synchronously on Step 1 when moments just initialized, or when free VRAM is tight).
         if use_pipeline and (pipe_bf16 or pipe_fp32 or pipe_eager):
             all_stages = sorted(set(pipe_bf16.keys()) | set(pipe_fp32.keys()) | set(pipe_eager.keys()))
+            # Pre-resolve every stage scale on default_stream BEFORE recording ready_evt so opt_stream allocates zero
+            # scalar tensors and reads fully-completed scales.
+            if not any_pipe_cuda_uninit:
+                for stage_idx in all_stages:
+                    for bucket in (pipe_bf16.get(stage_idx), pipe_fp32.get(stage_idx)):
+                        if not bucket:
+                            continue
+                        for lk, updates in bucket.items():
+                            if updates:
+                                resolve_scale(updates[0].tensors[0].device, lk[1])
             ready_recorded: set[int] = set()
             budget_left_by_dev: dict[int, int] = {}
             for stage_idx in all_stages:
@@ -1789,7 +2133,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         budget_left_by_dev[dev_idx] = max(0, free_est - _PIPE_MIN_FREE_VRAM_BYTES)
                     stage_grad_bytes = sum(u.tensors[1].numel() * u.tensors[1].element_size() for u in cuda_updates)
 
-                    if stage_grad_bytes <= budget_left_by_dev[dev_idx]:
+                    if not any_pipe_cuda_uninit and stage_grad_bytes <= budget_left_by_dev[dev_idx]:
                         budget_left_by_dev[dev_idx] -= stage_grad_bytes
                         opt_stream = _get_pipelined_opt_stream(dev)
                         if dev_idx not in ready_recorded:
@@ -1817,6 +2161,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                                         for t in u.tensors:
                                             t.record_stream(opt_stream)
                                         keep_refs.append(u.tensors[1])
+                                        if u.param.grad is not None and u.param.grad is not u.tensors[1]:
+                                            u.param.grad.record_stream(opt_stream)
+                                            keep_refs.append(u.param.grad)
                                     cap = launch_caps.get(dev) or _tensors_per_launch(dev)
                                     for c_i in range(0, len(updates), cap):
                                         sub = updates[c_i : c_i + cap]
@@ -1837,6 +2184,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                                         for t in u.tensors:
                                             t.record_stream(opt_stream)
                                         keep_refs.append(u.tensors[1])
+                                        if u.param.grad is not None and u.param.grad is not u.tensors[1]:
+                                            u.param.grad.record_stream(opt_stream)
+                                            keep_refs.append(u.param.grad)
                                     cap = launch_caps.get(dev) or _tensors_per_launch(dev)
                                     for c_i in range(0, len(updates), cap):
                                         sub = updates[c_i : c_i + cap]

@@ -867,3 +867,27 @@ def test_monolithic_full_iter_graph_runner_grad_accum_guards_and_parity(monkeypa
     out3[0].backward()
     for ly_m, ly_e in zip(m_mono.layers, m_eager.layers, strict=True):
         torch.testing.assert_close(ly_m.weight.grad, ly_e.weight.grad)
+
+
+def test_has_only_input_require_grads_hook_allows_hf_embed_hook_and_rejects_others() -> None:
+    """Verify HF's ``make_inputs_require_grads`` embedding hook does not block monolithic CUDA Graph capture,
+    while any arbitrary forward/pre/backward hook still safely disables capture."""
+    emb = nn.Embedding(16, 8)
+    assert cgb.has_only_input_require_grads_hook(emb) is True
+
+    def make_inputs_require_grads(_module, _inp, output):
+        output.requires_grad_(True)
+
+    h1 = emb.register_forward_hook(make_inputs_require_grads)
+    assert cgb.has_only_input_require_grads_hook(emb) is True
+
+    h2 = emb.register_forward_hook(lambda _m, _i, o: o)
+    assert cgb.has_only_input_require_grads_hook(emb) is False
+    h2.remove()
+    assert cgb.has_only_input_require_grads_hook(emb) is True
+
+    h3 = emb.register_forward_pre_hook(lambda _m, i: i)
+    assert cgb.has_only_input_require_grads_hook(emb) is False
+    h3.remove()
+    h1.remove()
+    assert cgb.has_only_input_require_grads_hook(emb) is True

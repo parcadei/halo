@@ -470,17 +470,27 @@ def _build_sm90_cutedsl_kernels(
             tiled_mma,
         ).launch(grid=(n_active, num_v * nv, 1), block=(128, 1, 1), stream=stream)
 
-    # Compile once against dynamic-layout representative tensors.
-    n_tok_ex = bt * 2
+    # Compile once against dynamic-layout representative tensors with every dynamic dim > 1 so CuTeDSL
+    # mark_layout_dynamic never specializes a size-1 leading/batch mode into a static broadcast stride.
+    n_tok_ex = bt * 4
     ex_k = torch.zeros((n_tok_ex, num_k, k_dim), device=device, dtype=dtype)
     ex_q = torch.zeros((n_tok_ex, num_k, k_dim), device=device, dtype=dtype)
     ex_w = torch.zeros((n_tok_ex, num_v, k_dim), device=device, dtype=dtype)
     ex_u = torch.zeros((n_tok_ex, num_v, v_dim), device=device, dtype=dtype)
     ex_g = torch.zeros((n_tok_ex, num_v), device=device, dtype=torch.float32)
-    ex_h = torch.zeros((2, num_v, k_dim, v_dim), device=device, dtype=dtype)
+    ex_h = torch.zeros((4, num_v, k_dim, v_dim), device=device, dtype=dtype)
     ex_vn = torch.zeros((n_tok_ex, num_v, v_dim), device=device, dtype=dtype)
-    ex_meta = torch.tensor([[0, 0, n_tok_ex, 0, 2, 0, 0]], device=device, dtype=torch.int64)
-    ex_ids = torch.tensor([0], device=device, dtype=torch.int64)
+    ex_meta = torch.tensor(
+        [
+            [0, 0, bt, 0, 1, 0, 0],
+            [0, bt, 2 * bt, 1, 1, 0, 0],
+            [0, 2 * bt, 3 * bt, 2, 1, 0, 0],
+            [0, 3 * bt, 4 * bt, 3, 1, 0, 0],
+        ],
+        device=device,
+        dtype=torch.int64,
+    )
+    ex_ids = torch.arange(4, device=device, dtype=torch.int64)
     ex_stream = _make_cu_stream(device, cu_stream_cls)
 
     compiled_fwd = cute.compile(
@@ -493,7 +503,7 @@ def _build_sm90_cutedsl_kernels(
         _wrap_dlpack(ex_vn, from_dlpack_fn),
         _wrap_dlpack(ex_meta, from_dlpack_fn, assumed_align=8),
         _wrap_dlpack(ex_ids, from_dlpack_fn, assumed_align=8),
-        cutlass.Int32(1),
+        cutlass.Int32(4),
         ex_stream,
     )
     compiled_bwd = cute.compile(
@@ -509,7 +519,7 @@ def _build_sm90_cutedsl_kernels(
         _wrap_dlpack(ex_meta, from_dlpack_fn, assumed_align=8),
         _wrap_dlpack(ex_ids, from_dlpack_fn, assumed_align=8),
         cutlass.Float32(k_dim**-0.5),
-        cutlass.Int32(1),
+        cutlass.Int32(4),
         ex_stream,
     )
 
