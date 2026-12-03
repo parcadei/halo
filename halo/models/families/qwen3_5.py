@@ -4,6 +4,7 @@ partial-RoPE and gated attention output, and zero-cast bf16 LoRA linear projecti
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 import logging
@@ -23,14 +24,17 @@ from fla.ops.gated_delta_rule import gate as fla_gdn_gate
 from fla.ops.utils import index as fla_index
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 from liger_kernel.transformers.model.loss_utils import unpack_cross_entropy_result
+from torch.autograd.function import once_differentiable
 from transformers.modeling_outputs import CausalLMOutputWithPast, MoeCausalLMOutputWithPast
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.kernels.compacted_ce import compacted_linear_cross_entropy, warm_compacted_ce_kernels
 from halo.kernels.fla_launch import (
     patch_fla_l2norm_nb,
     uses_fla_l2norm_fixed_nb,
     warm_fla_l2norm_layout,
 )
+from halo.kernels.fp32_matmul import mm_fp32
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.partial_rope import gated_attn_output, partial_rope
 from halo.kernels.zero_centered_rmsnorm import zero_centered_rmsnorm
@@ -138,12 +142,14 @@ def _compute_compacted_flce(
     use_token_scaling: bool,
     label_smoothing: float,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Run Liger fused linear cross-entropy on compacted valid hidden rows only, preserving exact
-    ``num_items_in_batch`` / mean loss normalization and dtype alignment."""
+    """Run big-chunk compacted linear cross-entropy on valid hidden rows only (<= 512 MiB transient logits, skipping
+    weight grads when ``lm_head_weight`` is frozen), delegating DFT ``use_token_scaling=True`` to Liger FLCE."""
     hidden_flat = hidden_states.reshape(-1, hidden_states.shape[-1])
-    lm_weight = lm_head_weight if lm_head_weight.dtype == hidden_flat.dtype else lm_head_weight.to(hidden_flat.dtype)
 
     if valid_idx.numel() == 0:
+        lm_weight = (
+            lm_head_weight if lm_head_weight.dtype == hidden_flat.dtype else lm_head_weight.to(hidden_flat.dtype)
+        )
         zero_loss = (hidden_flat[:1] @ lm_weight[:1].t()).sum().float() * 0.0
         zero_acc = torch.zeros((), device=hidden_flat.device, dtype=torch.float32) if return_token_accuracy else None
         return zero_loss, zero_acc
@@ -154,30 +160,45 @@ def _compute_compacted_flce(
         if valid_targets.device == hidden_flat.device and valid_targets.dtype == torch.long
         else valid_targets.to(device=hidden_flat.device, dtype=torch.long)
     )
-    valid_hidden = hidden_flat.index_select(0, idx)
-    ce_result = liger_fused_linear_cross_entropy(
+    valid_hidden = hidden_flat if valid_idx.numel() == hidden_flat.shape[0] else hidden_flat.index_select(0, idx)
+
+    if use_token_scaling:
+        lm_weight = (
+            lm_head_weight if lm_head_weight.dtype == hidden_flat.dtype else lm_head_weight.to(hidden_flat.dtype)
+        )
+        ce_result = liger_fused_linear_cross_entropy(
+            valid_hidden,
+            lm_weight,
+            targets,
+            bias=None,
+            ignore_index=ignore_index,
+            label_smoothing=label_smoothing,
+            reduction="sum",
+            accum_dtype=torch.float32,
+            use_token_scaling=True,
+            return_token_accuracy=return_token_accuracy,
+        )
+        loss_sum, _, token_accuracy, _ = unpack_cross_entropy_result(ce_result)
+        if num_items_in_batch is not None:
+            denom = (
+                num_items_in_batch.to(device=loss_sum.device, dtype=loss_sum.dtype)
+                if torch.is_tensor(num_items_in_batch)
+                else num_items_in_batch
+            )
+            loss = loss_sum / denom
+        else:
+            loss = loss_sum / targets.numel()
+        return loss, token_accuracy
+
+    return compacted_linear_cross_entropy(
         valid_hidden,
-        lm_weight,
+        lm_head_weight,
         targets,
-        bias=None,
         ignore_index=ignore_index,
+        num_items_in_batch=num_items_in_batch,
         label_smoothing=label_smoothing,
-        reduction="sum",
-        accum_dtype=torch.float32,
-        use_token_scaling=use_token_scaling,
         return_token_accuracy=return_token_accuracy,
     )
-    loss_sum, _, token_accuracy, _ = unpack_cross_entropy_result(ce_result)
-    if num_items_in_batch is not None:
-        denom = (
-            num_items_in_batch.to(device=loss_sum.device, dtype=loss_sum.dtype)
-            if torch.is_tensor(num_items_in_batch)
-            else num_items_in_batch
-        )
-        loss = loss_sum / denom
-    else:
-        loss = loss_sum / targets.numel()
-    return loss, token_accuracy
 
 
 def _output_cache_kwargs(output_cls: type, outputs) -> dict[str, object]:
@@ -699,119 +720,163 @@ def _build_fused_qwen3_5_attn_forward(modeling_module: ModuleType, orig_forward)
 
 
 class _FusedLoraLinearFunction(torch.autograd.Function):
-    """Zero-cast low-precision LoRA linear: runs both low-rank matmuls in the activation dtype (casting tiny adapter
-    weights instead of large activations) and fuses ``base_out + scaling * (h @ W_B^T)`` in place via ``addmm``."""
+    """Zero-cast low-precision LoRA linear: runs low-rank matmuls and dropout in the activation dtype, reuses the cast
+    adapter weights in backward, writes fp32 adapter gradients via ``mm_fp32``, and folds ``dx_base + dx_lora`` into a
+    single cuBLAS ``addmm`` epilogue."""
 
     @staticmethod
     def forward(
         ctx,
         x: torch.Tensor,
-        x_drop: torch.Tensor | None,
         base_w: torch.Tensor,
         base_bias: torch.Tensor | None,
         w_a: torch.Tensor,
         w_b: torch.Tensor,
         scaling: float,
+        dropout_p: float,
+        training: bool,
     ) -> torch.Tensor:
         orig_shape = x.shape
-        x_2d = x.reshape(-1, orig_shape[-1])
+        in_features = orig_shape[-1]
         out_features = base_w.shape[0]
-        if x_2d.shape[0] == 0:
-            ctx.empty = True
-            ctx.orig_shape = orig_shape
-            ctx.has_dropout = x_drop is not None
-            ctx.has_bias = base_bias is not None
-            ctx.bias_dtype = None if base_bias is None else base_bias.dtype
-            ctx.save_for_backward(base_w, w_a, w_b)
-            return torch.empty((*orig_shape[:-1], out_features), device=x.device, dtype=x.dtype)
+        n_rows = x.numel() // in_features if in_features else 0
 
-        xd_2d = x_2d if x_drop is None else x_drop.reshape(-1, orig_shape[-1])
-        w_a_c = w_a if w_a.dtype == x_2d.dtype else w_a.to(x_2d.dtype)
-        w_b_c = w_b if w_b.dtype == x_2d.dtype else w_b.to(x_2d.dtype)
-        if base_bias is None:
-            out = torch.mm(x_2d, base_w.t())
-        else:
-            bias_c = base_bias if base_bias.dtype == x_2d.dtype else base_bias.to(x_2d.dtype)
-            out = torch.addmm(bias_c, x_2d, base_w.t())
-        h = torch.mm(xd_2d, w_a_c.t())
-        torch.addmm(out, h, w_b_c.t(), beta=1.0, alpha=scaling, out=out)
-
-        ctx.empty = False
         ctx.orig_shape = orig_shape
+        ctx.x_dtype = x.dtype
         ctx.scaling = scaling
-        ctx.has_dropout = x_drop is not None
+        ctx.dropout_p = dropout_p
         ctx.has_bias = base_bias is not None
         ctx.bias_dtype = None if base_bias is None else base_bias.dtype
-        ctx.save_for_backward(x_2d if ctx.needs_input_grad[2] else None, xd_2d, h, base_w, w_a, w_b)
+        ctx.wa_dtype = w_a.dtype
+        ctx.wb_dtype = w_b.dtype
+        ctx.wa_shape = w_a.shape
+        ctx.wb_shape = w_b.shape
+        ctx.empty = n_rows == 0
+
+        if n_rows == 0:
+            ctx.save_for_backward(None, None, None, None, base_w, None, None)
+            return torch.empty((*orig_shape[:-1], out_features), device=x.device, dtype=x.dtype)
+
+        device_type = x.device.type
+        autocast_ctx = (
+            torch.autocast(device_type=device_type, enabled=False)
+            if device_type in ("cuda", "cpu")
+            else contextlib.nullcontext()
+        )
+        with autocast_ctx:
+            x_2d = x.reshape(n_rows, in_features)
+            if not x_2d.is_contiguous():
+                x_2d = x_2d.contiguous()
+            w_a_c = w_a if w_a.dtype == x_2d.dtype else w_a.to(x_2d.dtype)
+            w_b_c = w_b if w_b.dtype == x_2d.dtype else w_b.to(x_2d.dtype)
+            if base_bias is None:
+                out = torch.mm(x_2d, base_w.t())
+            else:
+                bias_c = base_bias if base_bias.dtype == x_2d.dtype else base_bias.to(x_2d.dtype)
+                out = torch.addmm(bias_c, x_2d, base_w.t())
+
+            use_dropout = training and dropout_p > 0.0
+            drop_mask: torch.Tensor | None = None
+            if use_dropout:
+                if x_2d.is_cuda:
+                    x_drop, drop_mask = torch._fused_dropout(x_2d, 1.0 - dropout_p)
+                else:
+                    x_drop, drop_mask = torch.native_dropout(x_2d, dropout_p, True)
+            else:
+                x_drop = x_2d
+
+            h = torch.mm(x_drop, w_a_c.t())
+            torch.addmm(out, h, w_b_c.t(), beta=1.0, alpha=scaling, out=out)
+
+        need_x, need_bw, _, need_wa, need_wb = ctx.needs_input_grad[:5]
+        save_x = x_2d if need_bw else None
+        save_xd = x_drop if need_wa else None
+        save_h = h if need_wb else None
+        save_mask = drop_mask if (use_dropout and need_x) else None
+        save_wa_c = w_a_c if need_x else None
+        save_wb_c = w_b_c if (need_wa or need_x) else None
+        ctx.save_for_backward(save_x, save_xd, save_h, save_mask, base_w, save_wa_c, save_wb_c)
         return out.view(*orig_shape[:-1], out_features)
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        need_x, need_xdrop, need_bw, need_bb, need_wa, need_wb, _ = ctx.needs_input_grad
+        need_x, need_bw, need_bb, need_wa, need_wb = ctx.needs_input_grad[:5]
+        x_2d, xd_2d, h, drop_mask, base_w, w_a_c, w_b_c = ctx.saved_tensors
         if ctx.empty:
-            base_w, w_a, w_b = ctx.saved_tensors
-            grad_x = torch.zeros(ctx.orig_shape, device=grad_out.device, dtype=grad_out.dtype) if need_x else None
-            grad_xd = (
-                torch.zeros(ctx.orig_shape, device=grad_out.device, dtype=grad_out.dtype)
-                if (ctx.has_dropout and need_xdrop)
-                else None
-            )
+            grad_x = torch.zeros(ctx.orig_shape, device=grad_out.device, dtype=ctx.x_dtype) if need_x else None
             grad_bw = torch.zeros_like(base_w) if need_bw else None
             grad_bb = (
                 torch.zeros((base_w.shape[0],), device=grad_out.device, dtype=ctx.bias_dtype)
                 if (ctx.has_bias and need_bb)
                 else None
             )
-            grad_wa = torch.zeros_like(w_a) if need_wa else None
-            grad_wb = torch.zeros_like(w_b) if need_wb else None
-            return grad_x, grad_xd, grad_bw, grad_bb, grad_wa, grad_wb, None
+            grad_wa = torch.zeros(ctx.wa_shape, device=grad_out.device, dtype=ctx.wa_dtype) if need_wa else None
+            grad_wb = torch.zeros(ctx.wb_shape, device=grad_out.device, dtype=ctx.wb_dtype) if need_wb else None
+            return grad_x, grad_bw, grad_bb, grad_wa, grad_wb, None, None, None
 
-        x_2d, xd_2d, h, base_w, w_a, w_b = ctx.saved_tensors
-        dy = grad_out.reshape(-1, base_w.shape[0])
-        if dy.dtype != base_w.dtype:
-            dy = dy.to(base_w.dtype)
-        w_a_c = w_a if w_a.dtype == dy.dtype else w_a.to(dy.dtype)
-        w_b_c = w_b if w_b.dtype == dy.dtype else w_b.to(dy.dtype)
+        device_type = grad_out.device.type
+        autocast_ctx = (
+            torch.autocast(device_type=device_type, enabled=False)
+            if device_type in ("cuda", "cpu")
+            else contextlib.nullcontext()
+        )
+        with autocast_ctx:
+            dy = grad_out.reshape(-1, base_w.shape[0])
+            if dy.dtype != base_w.dtype:
+                dy = dy.to(base_w.dtype)
+            if not dy.is_contiguous():
+                dy = dy.contiguous()
 
-        dh = torch.mm(dy, w_b_c)
-        if ctx.scaling != 1.0:
-            dh = dh * ctx.scaling
+            scaling = ctx.scaling
+            grad_wb: torch.Tensor | None = None
+            if need_wb:
+                if ctx.wb_dtype == torch.float32 and dy.dtype != torch.float32:
+                    gwb = mm_fp32(dy.t(), h)
+                else:
+                    gwb = torch.mm(dy.t(), h)
+                if scaling != 1.0:
+                    gwb.mul_(scaling)
+                grad_wb = gwb if gwb.dtype == ctx.wb_dtype else gwb.to(ctx.wb_dtype)
 
-        grad_wb = None
-        if need_wb:
-            gwb = torch.mm(dy.t(), h)
-            if ctx.scaling != 1.0:
-                gwb = gwb * ctx.scaling
-            grad_wb = gwb if gwb.dtype == w_b.dtype else gwb.to(w_b.dtype)
+            dh = torch.mm(dy, w_b_c) if (need_wa or need_x) else None
 
-        grad_wa = None
-        if need_wa:
-            gwa = torch.mm(dh.t(), xd_2d)
-            grad_wa = gwa if gwa.dtype == w_a.dtype else gwa.to(w_a.dtype)
+            grad_wa: torch.Tensor | None = None
+            if need_wa:
+                if ctx.wa_dtype == torch.float32 and dy.dtype != torch.float32:
+                    gwa = mm_fp32(dh.t(), xd_2d)
+                else:
+                    gwa = torch.mm(dh.t(), xd_2d)
+                if scaling != 1.0:
+                    gwa.mul_(scaling)
+                grad_wa = gwa if gwa.dtype == ctx.wa_dtype else gwa.to(ctx.wa_dtype)
 
-        grad_x = None
-        grad_xdrop = None
-        if ctx.has_dropout:
+            grad_x: torch.Tensor | None = None
             if need_x:
-                grad_x = torch.mm(dy, base_w).view(ctx.orig_shape)
-            if need_xdrop:
-                grad_xdrop = torch.mm(dh, w_a_c).view(ctx.orig_shape)
-        elif need_x:
-            dx = torch.mm(dy, base_w)
-            torch.addmm(dx, dh, w_a_c, beta=1.0, alpha=1.0, out=dx)
-            grad_x = dx.view(ctx.orig_shape)
+                if drop_mask is not None:
+                    d_x_lora = torch.mm(dh, w_a_c)
+                    scale = scaling / (1.0 - ctx.dropout_p)
+                    if dy.is_cuda:
+                        d_x_2d = torch._masked_scale(d_x_lora, drop_mask, scale)
+                    else:
+                        d_x_2d = (d_x_lora.float() * drop_mask.to(torch.float32) * scale).to(dy.dtype)
+                    torch.addmm(d_x_2d, dy, base_w, beta=1.0, alpha=1.0, out=d_x_2d)
+                else:
+                    d_x_2d = torch.mm(dy, base_w)
+                    torch.addmm(d_x_2d, dh, w_a_c, beta=1.0, alpha=scaling, out=d_x_2d)
+                grad_x = (d_x_2d if d_x_2d.dtype == ctx.x_dtype else d_x_2d.to(ctx.x_dtype)).view(ctx.orig_shape)
 
-        grad_bw = None
-        if need_bw:
-            gbw = torch.mm(dy.t(), x_2d)
-            grad_bw = gbw if gbw.dtype == base_w.dtype else gbw.to(base_w.dtype)
+            grad_bw: torch.Tensor | None = None
+            if need_bw:
+                gbw = torch.mm(dy.t(), x_2d)
+                grad_bw = gbw if gbw.dtype == base_w.dtype else gbw.to(base_w.dtype)
 
-        grad_bb = None
-        if ctx.has_bias and need_bb:
-            gbb = dy.sum(dim=0)
-            grad_bb = gbb if gbb.dtype == ctx.bias_dtype else gbb.to(ctx.bias_dtype)
+            grad_bb: torch.Tensor | None = None
+            if ctx.has_bias and need_bb:
+                gbb = dy.sum(dim=0)
+                grad_bb = gbb if gbb.dtype == ctx.bias_dtype else gbb.to(ctx.bias_dtype)
 
-        return grad_x, grad_xdrop, grad_bw, grad_bb, grad_wa, grad_wb, None
+        return grad_x, grad_bw, grad_bb, grad_wa, grad_wb, None, None, None
 
 
 def fused_lora_linear(
@@ -824,69 +889,104 @@ def fused_lora_linear(
     dropout_p: float = 0.0,
     training: bool = False,
 ) -> torch.Tensor:
-    """Zero-cast bf16/fp16 LoRA linear: applies bf16 dropout when ``training`` and ``dropout_p > 0`` and fuses
-    ``base_out + scaling * (x_drop @ A^T @ B^T)`` in place via ``torch.addmm(..., out=base_out)``."""
-    x_drop = F.dropout(x, p=dropout_p, training=True) if (training and dropout_p > 0.0) else None
+    """Zero-cast bf16/fp16 LoRA linear: runs fused dropout inside autograd when ``training`` and ``dropout_p > 0``
+    and fuses ``base_out + scaling * (x_drop @ A^T @ B^T)`` and backward ``dx_base + dx_lora`` in place via
+    ``torch.addmm``."""
+    if not 0.0 <= dropout_p < 1.0:
+        raise ValueError(f"fused_lora_linear requires dropout_p in [0, 1), got {dropout_p}")
     return _FusedLoraLinearFunction.apply(
         x,
-        x_drop,
         base_weight,
         base_bias,
         lora_a_weight,
         lora_b_weight,
         float(scaling),
+        float(dropout_p),
+        bool(training),
     )
 
 
-def _supports_fused_peft_linear(layer: nn.Module, x: torch.Tensor, args: tuple, kwargs: dict) -> bool:
+def _has_any_hooks(module: nn.Module) -> bool:
+    return bool(
+        getattr(module, "_forward_hooks", None)
+        or getattr(module, "_forward_pre_hooks", None)
+        or getattr(module, "_backward_hooks", None)
+        or getattr(module, "_backward_pre_hooks", None)
+    )
+
+
+def _resolve_fused_peft_linear(
+    layer: nn.Module, x: torch.Tensor, args: tuple, kwargs: dict
+) -> tuple[nn.Linear, nn.Linear, nn.Linear, float, float] | None:
     if not x.is_cuda or x.dtype not in _LORA_FAST_DTYPES or args or kwargs:
-        return False
+        return None
     if getattr(layer, "disable_adapters", False) or getattr(layer, "merged", False):
-        return False
-    if getattr(layer, "fan_in_fan_out", False):
-        return False
+        return None
+    if getattr(layer, "fan_in_fan_out", False) or _has_any_hooks(layer):
+        return None
     active = getattr(layer, "active_adapters", ())
     if len(active) != 1:
-        return False
+        return None
     adapter = active[0]
-    if adapter not in layer.lora_A or adapter not in layer.lora_B:
-        return False
-    if adapter in getattr(layer, "lora_variant", ()):
-        return False
+    lora_a_map = getattr(layer, "lora_A", None)
+    lora_b_map = getattr(layer, "lora_B", None)
+    if not lora_a_map or not lora_b_map or adapter not in lora_a_map or adapter not in lora_b_map:
+        return None
+    lora_variant = getattr(layer, "lora_variant", None)
+    if lora_variant and adapter in lora_variant:
+        return None
+    lora_mag = getattr(layer, "lora_magnitude_vector", None)
+    if lora_mag and adapter in lora_mag:
+        return None
     base = layer.get_base_layer()
     if not isinstance(base, nn.Linear) or type(base).forward is not nn.Linear.forward:
-        return False
+        return None
     if not base.weight.is_cuda or base.weight.dtype != x.dtype or _is_dtensor(base.weight):
-        return False
-    lora_a = layer.lora_A[adapter]
-    lora_b = layer.lora_B[adapter]
+        return None
+    lora_a = lora_a_map[adapter]
+    lora_b = lora_b_map[adapter]
     if not isinstance(lora_a, nn.Linear) or not isinstance(lora_b, nn.Linear):
-        return False
+        return None
     if lora_a.bias is not None or lora_b.bias is not None:
-        return False
+        return None
     if _is_dtensor(lora_a.weight) or _is_dtensor(lora_b.weight):
-        return False
-    return not (_has_forward_hooks(base) or _has_forward_hooks(lora_a) or _has_forward_hooks(lora_b))
+        return None
+    if _has_any_hooks(base) or _has_any_hooks(lora_a) or _has_any_hooks(lora_b):
+        return None
+    dropout = layer.lora_dropout[adapter]
+    if isinstance(dropout, nn.Identity):
+        dropout_p = 0.0
+    elif isinstance(dropout, nn.Dropout):
+        dropout_p = float(dropout.p)
+        if not 0.0 <= dropout_p < 1.0:
+            return None
+    else:
+        return None
+    if _has_any_hooks(dropout):
+        return None
+    return base, lora_a, lora_b, float(layer.scaling[adapter]), dropout_p
+
+
+def _supports_fused_peft_linear(layer: nn.Module, x: torch.Tensor, args: tuple, kwargs: dict) -> bool:
+    return _resolve_fused_peft_linear(layer, x, args, kwargs) is not None
 
 
 def _build_fused_peft_lora_forward(orig_forward):
     @functools.wraps(orig_forward)
     def forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
-        if not _supports_fused_peft_linear(self, x, args, kwargs):
+        resolved = _resolve_fused_peft_linear(self, x, args, kwargs)
+        if resolved is None:
             return orig_forward(self, x, *args, **kwargs)
-        adapter = self.active_adapters[0]
-        base = self.get_base_layer()
-        dropout = self.lora_dropout[adapter]
-        dropout_p = 0.0 if isinstance(dropout, nn.Identity) else float(getattr(dropout, "p", 0.0))
-        return fused_lora_linear(
+        base, lora_a, lora_b, scaling, dropout_p = resolved
+        return _FusedLoraLinearFunction.apply(
             x,
             base.weight,
             base.bias,
-            self.lora_A[adapter].weight,
-            self.lora_B[adapter].weight,
-            float(self.scaling[adapter]),
-            dropout_p=dropout_p,
-            training=self.training,
+            lora_a.weight,
+            lora_b.weight,
+            scaling,
+            dropout_p,
+            bool(self.training),
         )
 
     return forward
@@ -925,9 +1025,15 @@ def _is_zero_centered_norm_instance(module: nn.Module) -> bool:
 
 
 def _is_qwen3_llama_norm_instance(module: nn.Module) -> bool:
-    # Only rebind eager HF Qwen3RMSNorm; preserve already-fused LigerRMSNorm so gradient_checkpointing=False
-    # runs never lose single-pass norm fusion.
-    return type(module).__name__ in _QWEN3_LLAMA_NORM_NAMES
+    name = type(module).__name__
+    if name in _QWEN3_LLAMA_NORM_NAMES:
+        return True
+    return (
+        name == "LigerRMSNorm"
+        and getattr(module, "offset", 0.0) == 0.0
+        and getattr(module, "casting_mode", None) == "llama"
+        and getattr(module, "elementwise_affine", True)
+    )
 
 
 def _is_rebindable_norm(module: nn.Module) -> bool:
@@ -952,8 +1058,8 @@ def _ensure_post_liger_compacted_flce(model: nn.Module) -> None:
 
 def rebind_qwen3_5_and_qwen3_norms(model: nn.Module) -> tuple[int, int]:
     """Post-load norm rebinding running after Liger and ``from_pretrained``: rebinds Qwen3.5 zero-centered RMSNorms
-    to single-pass Triton :func:`zero_centered_rmsnorm`, rebinds eager Qwen3 RMSNorms to single-pass ``F.rms_norm``
-    (preserving already-fused ``LigerRMSNorm``), and restores compacted FLCE if Liger overwrote ``forward``.
+    to single-pass Triton :func:`zero_centered_rmsnorm`, rebinds Qwen3 / Qwen3.5 llama-mode RMSNorms (both HF and
+    ``LigerRMSNorm``) to single-pass C++ ``F.rms_norm``, and restores compacted FLCE if Liger overwrote ``forward``.
     Returns ``(zero_centered_count, native_llama_count)``."""
     _ensure_post_liger_compacted_flce(model)
     model_types = set(config_model_types(getattr(model, "config", None)))
@@ -969,7 +1075,7 @@ def rebind_qwen3_5_and_qwen3_norms(model: nn.Module) -> tuple[int, int]:
         ):
             module.forward = functools.partial(_zero_centered_rmsnorm_forward, module)
             zero_centered += 1
-        elif is_qwen3 and _is_qwen3_llama_norm_instance(module):
+        elif (is_qwen3 or is_qwen3_5) and _is_qwen3_llama_norm_instance(module):
             module.forward = functools.partial(_native_llama_rmsnorm_forward, module)
             native_llama += 1
     if (zero_centered or native_llama) and is_global_main_process():
@@ -1085,6 +1191,17 @@ def warm_qwen3_5_kernels(model: nn.Module) -> None:
 
     for head_dim, rotary_dim, dtype, device in sorted(attn_layouts, key=str):
         _warm_partial_rope_and_gate(head_dim, rotary_dim, dtype, device)
+
+    model_types = set(config_model_types(getattr(model, "config", None)))
+    if "qwen3" in model_types or any(mt.startswith("qwen3_5") for mt in model_types):
+        lm_head = getattr(model, "lm_head", None)
+        w = getattr(lm_head, "weight", None)
+        if isinstance(lm_head, nn.Linear) and isinstance(w, torch.Tensor) and w.is_cuda and not _is_dtensor(w):
+            ce_dtypes = {torch.bfloat16} if w.dtype == torch.float32 else {w.dtype}
+            if w.dtype == torch.float32:
+                ce_dtypes.add(torch.float32)
+            for ce_dtype in sorted(ce_dtypes, key=str):
+                warm_compacted_ce_kernels(w.device, ce_dtype, vocab_size=int(w.shape[0]))
 
 
 def apply_qwen3_5_patches() -> None:

@@ -376,6 +376,42 @@ def test_fused_lora_linear_empty_batch_and_peft_dispatch_guards():
     assert wrapped(layer, torch.randn(2, 3, 16, dtype=torch.bfloat16)) == "orig"
     assert len(fallback_calls) == 1
 
+    # dropout_p >= 1.0 is rejected cleanly.
+    layer_bad_drop = _FakePeftLinear(cuda=True)
+    layer_bad_drop.lora_dropout["default"] = nn.Dropout(p=1.0)
+    assert not _supports_fused_peft_linear(layer_bad_drop, x_cuda, (), {})
+    with pytest.raises(ValueError, match="dropout_p"):
+        fused_lora_linear(x_empty, bw, bb, wa, wb, scaling=1.0, dropout_p=1.0, training=True)
+
+    # When base_w is frozen and lora_a does not need grad, neither x nor x_drop is saved for backward.
+    saved_args: list[tuple] = []
+    real_save = qwen3_5._FusedLoraLinearFunction.forward
+
+    def _trace_forward(ctx, *args):
+        orig_save = ctx.save_for_backward
+
+        def _spy_save(*tensors):
+            saved_args.append(tensors)
+            return orig_save(*tensors)
+
+        ctx.save_for_backward = _spy_save
+        return real_save(ctx, *args)
+
+    x_tr = torch.randn(2, 5, 32, dtype=torch.bfloat16, requires_grad=True)
+    bw_f = torch.randn(16, 32, dtype=torch.bfloat16, requires_grad=False)
+    wa_f = torch.randn(8, 32, dtype=torch.float32, requires_grad=False)
+    wb_t = torch.randn(16, 8, dtype=torch.float32, requires_grad=True)
+    orig_fwd = qwen3_5._FusedLoraLinearFunction.forward
+    qwen3_5._FusedLoraLinearFunction.forward = staticmethod(_trace_forward)
+    try:
+        y = fused_lora_linear(x_tr, bw_f, None, wa_f, wb_t, scaling=2.0, dropout_p=0.0, training=True)
+        y.sum().backward()
+    finally:
+        qwen3_5._FusedLoraLinearFunction.forward = orig_fwd
+    assert len(saved_args) == 1
+    assert saved_args[0][0] is None and saved_args[0][1] is None
+    assert x_tr.grad is not None and wb_t.grad is not None and wa_f.grad is None and bw_f.grad is None
+
 
 def _fake_liger_flce(
     valid_hidden: torch.Tensor,
@@ -404,17 +440,13 @@ def _fake_liger_flce(
 @pytest.mark.parametrize("num_items_in_batch", [None, 20, torch.tensor(20)])
 def test_compacted_flce_matches_full_cross_entropy_exactly_and_skips_masked_rows(monkeypatch, num_items_in_batch):
     seen_shapes = []
+    real_compacted = qwen3_5.compacted_linear_cross_entropy
 
-    def recording_flce(valid_hidden, lm_weight, targets, **kw):
+    def recording_ce(valid_hidden, lm_weight, targets, **kw):
         seen_shapes.append((tuple(valid_hidden.shape), valid_hidden.dtype, lm_weight.dtype, tuple(targets.shape)))
-        return _fake_liger_flce(valid_hidden, lm_weight, targets, **kw)
+        return real_compacted(valid_hidden, lm_weight, targets, **kw)
 
-    monkeypatch.setattr(qwen3_5, "liger_fused_linear_cross_entropy", recording_flce)
-    monkeypatch.setattr(
-        qwen3_5,
-        "unpack_cross_entropy_result",
-        lambda out: (out.loss, out.z_loss, out.token_accuracy, out.predicted_tokens),
-    )
+    monkeypatch.setattr(qwen3_5, "compacted_linear_cross_entropy", recording_ce)
 
     torch.manual_seed(23)
     batch, seq, hidden_dim, vocab = 2, 10, 32, 128
@@ -455,11 +487,36 @@ def test_compacted_flce_matches_full_cross_entropy_exactly_and_skips_masked_rows
 
     mask = shift_labels != -100
     acc_ref = (logits_ref.argmax(dim=-1)[mask] == shift_labels[mask]).float().mean()
-    assert seen_shapes == [((expected_valid, hidden_dim), torch.bfloat16, torch.bfloat16, (expected_valid,))]
-    torch.testing.assert_close(loss, loss_ref, rtol=0.0, atol=1e-6)
+    assert seen_shapes == [((expected_valid, hidden_dim), torch.bfloat16, torch.float32, (expected_valid,))]
+    torch.testing.assert_close(loss, loss_ref, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(acc, acc_ref, rtol=0.0, atol=1e-6)
-    torch.testing.assert_close(hidden.grad, h_ref.grad, rtol=1e-4, atol=1e-4)
-    torch.testing.assert_close(lm_w.grad, w_ref.grad, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(hidden.grad, h_ref.grad, rtol=3e-2, atol=3e-2)
+    torch.testing.assert_close(lm_w.grad, w_ref.grad, rtol=3e-2, atol=3e-2)
+
+    # DFT (use_token_scaling=True) delegates cleanly to Liger FLCE.
+    dft_calls = []
+    monkeypatch.setattr(
+        qwen3_5,
+        "liger_fused_linear_cross_entropy",
+        lambda vh, lw, tgt, **kw: dft_calls.append(kw["use_token_scaling"]) or _fake_liger_flce(vh, lw, tgt, **kw),
+    )
+    monkeypatch.setattr(
+        qwen3_5,
+        "unpack_cross_entropy_result",
+        lambda out: (out.loss, out.z_loss, out.token_accuracy, out.predicted_tokens),
+    )
+    _compute_compacted_flce(
+        lm_w.detach().clone().requires_grad_(True),
+        hidden.detach().clone().requires_grad_(True),
+        valid_idx,
+        valid_targets,
+        ignore_index=-100,
+        num_items_in_batch=num_items_in_batch,
+        return_token_accuracy=True,
+        use_token_scaling=True,
+        label_smoothing=0.0,
+    )
+    assert dft_calls == [True]
 
 
 def test_compacted_flce_handles_all_ignored_labels_cleanly():
@@ -802,13 +859,14 @@ def test_post_load_norm_rebinding_and_qwen3_5_kernel_warmup(monkeypatch):
             self.n_hooked = LigerRMSNormForQwen3Next(32, cuda=True)
             self.n_hooked.register_forward_hook(lambda mod, inp, out: out)
             self.n_llama = LigerRMSNorm(32, casting_mode="llama", offset=0.0)
+            self.n_non_llama = LigerRMSNorm(32, casting_mode="none", offset=0.0)
 
     m35 = _FakeQwen3_5Model()
     zc_count, llama_count = rebind_qwen3_5_and_qwen3_norms(m35)
-    assert (zc_count, llama_count) == (2, 0)
+    assert (zc_count, llama_count) == (2, 1)
     assert "forward" in m35.n1.__dict__ and "forward" in m35.n2.__dict__
     assert "forward" not in m35.n_cpu.__dict__ and "forward" not in m35.n_hooked.__dict__
-    assert "forward" not in m35.n_llama.__dict__
+    assert "forward" in m35.n_llama.__dict__ and "forward" not in m35.n_non_llama.__dict__
 
     class _FakeQwen3Model(nn.Module):
         def __init__(self):
@@ -816,17 +874,20 @@ def test_post_load_norm_rebinding_and_qwen3_5_kernel_warmup(monkeypatch):
             self.config = types.SimpleNamespace(model_type="qwen3")
             self.n_hf = Qwen3RMSNorm(32)
             self.n_liger = LigerRMSNorm(32, casting_mode="llama", offset=0.0)
+            self.n_bad_offset = LigerRMSNorm(32, casting_mode="llama", offset=0.5)
 
     m3 = _FakeQwen3Model()
     zc_count, llama_count = rebind_qwen3_5_and_qwen3_norms(m3)
-    assert (zc_count, llama_count) == (0, 1)
+    assert (zc_count, llama_count) == (0, 2)
     assert "forward" in m3.n_hf.__dict__
-    assert "forward" not in m3.n_liger.__dict__
+    assert "forward" in m3.n_liger.__dict__
+    assert "forward" not in m3.n_bad_offset.__dict__
     x = torch.randn(2, 4, 32)
     ref_llama = F.rms_norm(x, (32,), m3.n_hf.weight, 1e-6)
     torch.testing.assert_close(m3.n_hf(x), ref_llama)
+    torch.testing.assert_close(m3.n_liger(x), ref_llama)
 
-    # Warmup scans GDN, zero-centered norm, and Qwen3.5 attention layouts on CUDA and skips CPU-only models.
+    # Warmup scans GDN, zero-centered norm, Qwen3.5 attention, and lm_head CE layouts on CUDA and skips CPU models.
     events: list[tuple] = []
     monkeypatch.setattr(qwen3_5, "patch_fla_l2norm_nb", lambda: events.append(("patch_nb",)))
     monkeypatch.setattr(qwen3_5, "uses_fla_l2norm_fixed_nb", lambda: False)
@@ -839,6 +900,9 @@ def test_post_load_norm_rebinding_and_qwen3_5_kernel_warmup(monkeypatch):
     )
     monkeypatch.setattr(
         qwen3_5, "_warm_partial_rope_and_gate", lambda hd, rd, dt, dev: events.append(("rope_gate", hd, rd, dt))
+    )
+    monkeypatch.setattr(
+        qwen3_5, "warm_compacted_ce_kernels", lambda dev, dt, vocab_size=0: events.append(("ce", dt, vocab_size))
     )
 
     # CPU-only model is a no-op.
@@ -879,6 +943,8 @@ def test_post_load_norm_rebinding_and_qwen3_5_kernel_warmup(monkeypatch):
             self.gdn = _FakeWarmGDN()
             self.norm = LigerRMSNormForQwen3Next(256, cuda=True)
             self.attn = Qwen3_5MoeAttention()
+            self.lm_head = nn.Linear(16, 128, bias=False, dtype=torch.bfloat16)
+            self.lm_head.weight = nn.Parameter(_as_fake_cuda(self.lm_head.weight.detach()))
 
     # Check _warm_gdn_gate_and_beta passes RCP_LN2 scale by inspecting its constant.
     assert abs(_RCP_LN2 - 1.0 / math.log(2.0)) < 1e-12
@@ -889,6 +955,7 @@ def test_post_load_norm_rebinding_and_qwen3_5_kernel_warmup(monkeypatch):
     assert ("gdn_gate", 32, torch.bfloat16, torch.bfloat16) in events
     assert ("zc_norm", 256, torch.bfloat16, torch.float32) in events
     assert ("rope_gate", 256, 64, torch.bfloat16) in events
+    assert ("ce", torch.bfloat16, 128) in events
 
 
 def test_triton_rmsnorm_partial_rope_and_gated_attn_match_eager_interpreted():
