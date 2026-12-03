@@ -1805,7 +1805,8 @@ def test_run_dataset_preparation_deferred_parity_and_session_cleanup_on_error(tm
         )
     assert len(created_sessions) == 1
     assert created_sessions[0]._closed is True
-    assert created_sessions[0]._proc is None
+    assert getattr(created_sessions[0], "_proc", None) is None
+    assert getattr(created_sessions[0], "_pid", -1) <= 0
 
 
 def test_plan_bfd_batch_flat_and_preallocated_pack_parity(monkeypatch):
@@ -1852,6 +1853,401 @@ def test_plan_bfd_batch_flat_and_preallocated_pack_parity(monkeypatch):
     )
     assert eos_only["input_ids"].to_pylist() == [[9, 9, 9, 9]]
     assert eos_only["seq_lengths"].to_pylist() == [[1, 1, 1, 1]]
+
+
+# ---------------- Wave 3: Forked MAP_SHARED Parquet, Forked HF Parity, Forked BFD Pool, Parallel IPC ----------------
+
+
+@pytest.mark.parametrize("compression", ["SNAPPY", "ZSTD", "GZIP", "NONE"])
+@pytest.mark.parametrize("use_dictionary", [True, False], ids=["dict", "plain"])
+def test_forked_parquet_load_session_codecs_dict_prefix_abort_and_fallback(
+    tmp_path, monkeypatch, compression, use_dictionary
+):
+    if not hasattr(os, "fork"):
+        pytest.skip("os.fork() unavailable on this platform")
+    if compression != "NONE":
+        codec_name = loading._PARQUET_CODEC_MAP.get(compression)
+        if codec_name is not None and not pa.Codec.is_available(codec_name):
+            pytest.skip(f"pyarrow codec {codec_name!r} unavailable")
+
+    rng = random.Random(29)
+    repeated = [f"dict-prefix-{i % 4} " + ("alpha beta " * 10) for i in range(400)]
+    unique = [f"plain-row-{i}-" + " ".join(rng.choice(_WORDS) for _ in range(28)) for i in range(1600)]
+    texts = repeated + unique
+    ids = [f"id-{i}" for i in range(len(texts))]
+    schema = pa.schema(
+        [
+            pa.field("id", pa.string(), nullable=True),
+            pa.field("text", pa.string(), nullable=True),
+            pa.field("large_text", pa.large_string(), nullable=False),
+        ],
+        metadata={b"source": b"unit-test"},
+    )
+    table = pa.table({"id": ids, "text": texts, "large_text": texts}, schema=schema)
+    path = tmp_path / f"fork_{compression}_{use_dictionary}.parquet"
+    pq.write_table(
+        table,
+        path,
+        compression=compression,
+        use_dictionary=use_dictionary,
+        data_page_size=8192,
+        dictionary_pagesize_limit=4096,
+        write_batch_size=256,
+        data_page_version="1.0",
+    )
+
+    monkeypatch.setattr(loading, "_ALLOW_FORKED_PARQUET_LOAD", True)
+    monkeypatch.setattr(loading, "_MIN_PARALLEL_PARQUET_COL_BYTES", 1024)
+    monkeypatch.setattr(loading, "available_cpu_count", lambda: 8)
+
+    ref_table = pq.read_table(path)
+    expected_fp = loading._parquet_content_fingerprint(str(path))
+
+    sess = loading.start_overlapped_local_parquet_load(str(path))
+    assert isinstance(sess, loading._ForkedParquetLoadSession)
+    try:
+        res = sess.finish_table()
+    finally:
+        sess.close()
+    assert res is not None
+    got_tbl, got_fp = res
+    assert got_tbl.equals(ref_table)
+    assert got_tbl.schema == ref_table.schema
+    assert got_tbl.column("text").num_chunks == 1
+    assert got_fp == expected_fp
+
+    # Synchronous _load_local_parquet also takes the forked path cleanly.
+    sync_dd = loading._load_local_parquet(str(path))
+    assert sync_dd["train"].to_dict() == ref_table.to_pydict()
+    assert sync_dd["train"].data.table.column("text").num_chunks == 1
+    assert sync_dd["train"]._fingerprint == expected_fp
+
+
+def test_forked_parquet_load_session_large_string_dict_overflow_and_abort(tmp_path, monkeypatch):
+    if not hasattr(os, "fork"):
+        pytest.skip("os.fork() unavailable on this platform")
+
+    rng = random.Random(31)
+    repeated = [f"dict-prefix-{i % 4} " + ("gamma delta " * 14) for i in range(500)]
+    unique = [f"plain-row-{i}-" + " ".join(rng.choice(_WORDS) for _ in range(30)) for i in range(1500)]
+    texts = repeated + unique
+    path = tmp_path / "large_dict.parquet"
+    pq.write_table(
+        pa.table({"large_text": pa.array(texts, type=pa.large_string())}),
+        path,
+        compression="SNAPPY",
+        use_dictionary=True,
+        data_page_size=8192,
+        dictionary_pagesize_limit=4096,
+        write_batch_size=256,
+        data_page_version="1.0",
+    )
+
+    monkeypatch.setattr(loading, "_ALLOW_FORKED_PARQUET_LOAD", True)
+    monkeypatch.setattr(loading, "_MIN_PARALLEL_PARQUET_COL_BYTES", 1024)
+    monkeypatch.setattr(loading, "available_cpu_count", lambda: 8)
+    ref_table = pq.read_table(path)
+
+    # 1. large_string (int64 offsets) decodes into 1 contiguous chunk.
+    sess = loading.start_overlapped_local_parquet_load(str(path))
+    assert sess is not None
+    ds = sess.finish_dataset_dict()
+    sess.close()
+    assert ds is not None
+    assert ds["train"].data.table.equals(ref_table)
+    assert ds["train"].data.table.column("large_text").num_chunks == 1
+
+    # 2. Mid-flight abort terminates coordinator & workers cleanly with zero leaks.
+    abort_sess = loading.start_overlapped_local_parquet_load(str(path))
+    assert abort_sess is not None
+    abort_sess.close()
+    assert abort_sess._closed is True
+    assert abort_sess._coord_pid == -1
+    assert abort_sess.finish_table() is None
+
+    # 3. Tight dict slack forces Pass 1 capacity guard -> returns None, and _load_local_parquet falls back cleanly.
+    monkeypatch.setattr(loading, "_FORK_PQ_DICT_SLACK_BYTES", 1)
+    tight_sess = loading.start_overlapped_local_parquet_load(str(path))
+    if tight_sess is not None:
+        try:
+            assert tight_sess.finish_dataset_dict() is None
+        finally:
+            tight_sess.close()
+    fallback_dd = loading._load_local_parquet(str(path))
+    assert fallback_dd["train"].data.table.equals(ref_table)
+
+    # 4. Ineligible inputs (non-parquet, nulls) return None from start_overlapped_local_parquet_load.
+    null_path = tmp_path / "nulls.parquet"
+    pq.write_table(pa.table({"text": [None, *texts[:500]]}), null_path, data_page_size=4096)
+    assert loading.start_overlapped_local_parquet_load(str(null_path)) is None
+    assert loading.start_overlapped_local_parquet_load(str(tmp_path / "missing.json")) is None
+
+
+def test_forked_hf_parity_session_one_shot_two_phase_rejects_and_close(tmp_path, bpe_tokenizer, monkeypatch):
+    if not hasattr(os, "fork"):
+        pytest.skip("os.fork() unavailable on this platform")
+
+    monkeypatch.setattr(text_batch, "_ALLOW_FORKED_HF_PARITY", True)
+    tok_path = tmp_path / "tokenizer.json"
+    bpe_tokenizer.backend_tokenizer.save(str(tok_path))
+    probes = ["alpha beta gamma", f" {_EOS} ", "x" + _SPECIAL + "y"]
+    expected = [bpe_tokenizer.backend_tokenizer.encode(p, add_special_tokens=False).ids for p in probes]
+
+    # 1. One-shot mode passes request_payload via COW memory without creating a request pipe.
+    sess_one = text_batch.start_hf_parity_session(
+        str(tok_path),
+        request_payload={"eos_token": _EOS, "specials": [_EOS, _SPECIAL], "probes": probes},
+    )
+    assert isinstance(sess_one, text_batch._ForkedHfParitySession)
+    assert sess_one._req_w == -1
+    res_one = sess_one.finish()
+    assert res_one is not None
+    assert res_one["ok"] is True
+    assert res_one["vocab_size"] == len(bpe_tokenizer)
+    assert res_one["eos_id"] == bpe_tokenizer.eos_token_id
+    assert res_one["probe_ids"] == expected
+    assert sess_one._closed is True and sess_one._pid == -1
+
+    # 2. Two-phase mode sends length-prefixed probes on finish().
+    sess_two = text_batch.start_hf_parity_session(str(tok_path))
+    assert isinstance(sess_two, text_batch._ForkedHfParitySession)
+    res_two = sess_two.finish(eos_token=_EOS, specials=[_EOS, _SPECIAL], probes=probes)
+    assert res_two == res_one
+
+    # 3. Missing special token rejected cleanly with ok=False.
+    sess_miss = text_batch.start_hf_parity_session(str(tok_path))
+    res_miss = sess_miss.finish(eos_token=_EOS, specials=["<|not_in_file|>"], probes=probes)
+    assert res_miss is not None and res_miss["ok"] is False
+
+    # 4. single_word=True added token rejected cleanly with ok=False.
+    sw_tok = _fresh_tokenizer(bpe_tokenizer)
+    sw_tok.backend_tokenizer.add_special_tokens([AddedToken("alpha", single_word=True, special=True)])
+    sw_path = tmp_path / "sw_tokenizer.json"
+    sw_tok.backend_tokenizer.save(str(sw_path))
+    sess_sw = text_batch.start_hf_parity_session(str(sw_path))
+    res_sw = sess_sw.finish(eos_token=_EOS, specials=[_EOS], probes=probes)
+    assert res_sw is not None and res_sw["ok"] is False
+
+    # 5. Early close() before finish() reaps the child cleanly.
+    sess_close = text_batch.start_hf_parity_session(str(tok_path))
+    assert isinstance(sess_close, text_batch._ForkedHfParitySession)
+    sess_close.close()
+    assert sess_close._closed is True and sess_close._pid == -1
+    assert sess_close.finish() is None
+
+
+def test_forked_bfd_planner_pool_and_overlapped_run_dataset_preparation(tmp_path, bpe_tokenizer, monkeypatch):
+    if not hasattr(os, "fork"):
+        pytest.skip("os.fork() unavailable on this platform")
+
+    monkeypatch.setattr(text_batch, "_ALLOW_FORKED_BFD_PLANNER", True)
+    rng = np.random.default_rng(123)
+    seq_length = 64
+    trunc_all = rng.integers(1, seq_length + 1, size=22_350, dtype=np.int64)
+
+    pool = text_batch.start_bfd_planner_pool(8)
+    assert isinstance(pool, text_batch._ForkedBfdPlannerPool)
+    try:
+        # 1. Exact parity across 23 batches (>= _MIN_BFD_BATCHES_FOR_POOL).
+        pooled = pool.plan_all(trunc_all, seq_length)
+        assert pooled is not None and len(pooled) == 23
+        for idx in range(23):
+            s = idx * coordinated_map_module._PACK_BATCH_ROWS
+            e = min(s + coordinated_map_module._PACK_BATCH_ROWS, len(trunc_all))
+            ref_f, ref_c, ref_l = coordinated_map_module.plan_bfd_batch_flat(trunc_all[s:e], seq_length)
+            got_f, got_c, got_l = pooled[idx]
+            assert np.array_equal(got_f, ref_f)
+            assert np.array_equal(got_c, ref_c)
+            assert np.array_equal(got_l, ref_l)
+
+        # 2. Pool is reusable across multiple splits (e.g. train + test) and skips small inputs cleanly.
+        assert pool.plan_all(trunc_all[:1500], seq_length) is None
+        pooled_again = pool.plan_all(trunc_all[:17_000], seq_length)
+        assert pooled_again is not None and len(pooled_again) == 17
+
+        # 3. _pack_bfd_from_flat using pool matches serial _pack_bfd_from_flat bit-for-bit.
+        raw_lens = np.maximum(1, trunc_all[:17_000] - 1)
+        offs = np.zeros(len(raw_lens) + 1, dtype=np.int64)
+        np.cumsum(raw_lens, out=offs[1:])
+        vals = rng.integers(3, 500, size=int(offs[-1]), dtype=np.uint32)
+        tbl_serial = text_batch._pack_bfd_from_flat(
+            offs, vals, seq_length=seq_length, eos_id=2, add_eos=True, use_int32=True, num_proc=4
+        )
+        tbl_pooled = text_batch._pack_bfd_from_flat(
+            offs,
+            vals,
+            seq_length=seq_length,
+            eos_id=2,
+            add_eos=True,
+            use_int32=True,
+            num_proc=4,
+            bfd_planner_pool=pool,
+        )
+        assert tbl_pooled.equals(tbl_serial)
+    finally:
+        pool.close()
+    assert pool._closed is True and pool._pids == []
+
+    # 4. Closing an unused pool exits cleanly without hanging.
+    unused_pool = text_batch.start_bfd_planner_pool(4)
+    assert isinstance(unused_pool, text_batch._ForkedBfdPlannerPool)
+    unused_pool.close()
+    assert unused_pool._closed is True and unused_pool._pids == []
+
+    # 5. Full run_dataset_preparation with all 3 Linux fork paths active matches stock reference & cleans up on error.
+    if prepare_dataset_tool._DEFERRED_LOCAL_TOKENIZER_CLS is None or text_batch.gigatoken is None:
+        return
+    monkeypatch.setattr(loading, "_ALLOW_FORKED_PARQUET_LOAD", True)
+    monkeypatch.setattr(loading, "_MIN_PARALLEL_PARQUET_COL_BYTES", 1024)
+    monkeypatch.setattr(loading, "available_cpu_count", lambda: 8)
+    monkeypatch.setattr(text_batch, "_ALLOW_FORKED_HF_PARITY", True)
+
+    model_dir = _write_clean_local_tokenizer_dir(tmp_path, bpe_tokenizer, "prep_w3_fork")
+    py_rng = random.Random(303)
+    rows = [f"doc-{i}-" + " ".join(py_rng.choice(_WORDS) for _ in range(28)) for i in range(1_600)]
+    pq_path = tmp_path / "w3_input.parquet"
+    pq.write_table(
+        pa.table({"id": [str(i) for i in range(len(rows))], "text": rows}),
+        pq_path,
+        compression="SNAPPY",
+        use_dictionary=False,
+        data_page_size=8192,
+        write_batch_size=256,
+        data_page_version="1.0",
+    )
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache_w3"))
+    monkeypatch.setattr(prepare_dataset_tool, "PartialState", lambda: types.SimpleNamespace(num_processes=1))
+    monkeypatch.setattr(
+        prepare_dataset_tool.AutoConfig,
+        "from_pretrained",
+        staticmethod(lambda *a, **kw: types.SimpleNamespace(model_type="llama")),
+    )
+    monkeypatch.setattr(prepare_dataset_tool, "reject_unpackable_family", lambda *a, **kw: None)
+
+    out_dir = tmp_path / "baked_w3"
+    cfg = PreprocessingConfig(
+        model_name_or_path=str(model_dir),
+        mode="text",
+        text_field="text",
+        max_length=48,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        append_eos=True,
+        num_proc=4,
+    )
+    prepare_dataset_tool.run_dataset_preparation(
+        PrepareDatasetArguments(input=str(pq_path), output=str(out_dir), overwrite=True), cfg
+    )
+    baked = load_from_disk(str(out_dir))["train"]
+    ref_tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+    ref_tokenized = Dataset.from_list(_stock_tokenize_rows(rows, ref_tok, cfg)).remove_columns(["attention_mask"])
+    ref_packed = pack_dataset(ref_tokenized, seq_length=cfg.max_length, strategy="bfd")
+    assert baked["input_ids"] == ref_packed["input_ids"]
+    assert baked["seq_lengths"] == ref_packed["seq_lengths"]
+
+    # On bake failure, all 3 forked helpers (bfd_pool, hf_parity_session, parquet_session) are closed & reaped.
+    tracked: dict[str, list[object]] = {"bfd": [], "hf": [], "pq": []}
+    real_bfd = prepare_dataset_tool.start_bfd_planner_pool
+    real_hf = prepare_dataset_tool.start_hf_parity_session
+    real_pq = prepare_dataset_tool.start_overlapped_local_parquet_load
+
+    def _track_bfd(*a, **kw):
+        obj = real_bfd(*a, **kw)
+        if obj is not None:
+            tracked["bfd"].append(obj)
+        return obj
+
+    def _track_hf(*a, **kw):
+        obj = real_hf(*a, **kw)
+        if obj is not None:
+            tracked["hf"].append(obj)
+        return obj
+
+    def _track_pq(*a, **kw):
+        obj = real_pq(*a, **kw)
+        if obj is not None:
+            tracked["pq"].append(obj)
+        return obj
+
+    monkeypatch.setattr(prepare_dataset_tool, "start_bfd_planner_pool", _track_bfd)
+    monkeypatch.setattr(prepare_dataset_tool, "start_hf_parity_session", _track_hf)
+    monkeypatch.setattr(prepare_dataset_tool, "start_overlapped_local_parquet_load", _track_pq)
+    monkeypatch.setattr(prepare_dataset_tool, "bake", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("w3-boom")))
+    with pytest.raises(RuntimeError, match="w3-boom"):
+        prepare_dataset_tool.run_dataset_preparation(
+            PrepareDatasetArguments(input=str(pq_path), output=str(tmp_path / "baked_w3_err"), overwrite=True), cfg
+        )
+    assert len(tracked["bfd"]) == 1 and tracked["bfd"][0]._closed is True
+    assert len(tracked["hf"]) == 1 and tracked["hf"][0]._closed is True
+    assert len(tracked["pq"]) == 1 and tracked["pq"][0]._closed is True
+
+
+def test_parallel_ipc_write_in_memory_dataset_dict_parity_and_fallbacks(tmp_path, monkeypatch):
+    # Multi-batch in-memory Arrow tables matching _pack_bfd_from_flat's exact multi-chunk structure.
+    chunks = [
+        pa.table(
+            {
+                "input_ids": pa.array(
+                    [[i * 10 + j for j in range(8)] for i in range(b * 32, (b + 1) * 32)], type=pa.list_(pa.int32())
+                ),
+                "seq_lengths": pa.array([[4, 4] for _ in range(32)], type=pa.list_(pa.int32())),
+            }
+        )
+        for b in range(6)
+    ]
+    train_ds = Dataset(InMemoryTable(pa.concat_tables(chunks)), fingerprint="1111222233334444")
+    test_ds = Dataset(InMemoryTable(chunks[0]), fingerprint="5555666677778888")
+    splits = {"train": train_ds, "test": test_ds}
+
+    ref_dir = tmp_path / "ref_save"
+    DatasetDict(splits).save_to_disk(str(ref_dir))
+    ref_loaded = load_from_disk(str(ref_dir))
+
+    # 1. Small dataset (< _PARALLEL_IPC_MIN_BYTES) writes 1 Arrow IPC file per split with exact roundtrip parity.
+    single_dir = tmp_path / "fast_single"
+    assert preparation._try_write_in_memory_dataset_dict(splits, str(single_dir)) is True
+    assert sorted(p.name for p in (single_dir / "train").glob("*.arrow")) == ["data-00000-of-00001.arrow"]
+    single_loaded = load_from_disk(str(single_dir))
+    assert list(single_loaded.keys()) == ["train", "test"]
+    for name in ("train", "test"):
+        assert single_loaded[name].features == ref_loaded[name].features
+        assert single_loaded[name][:] == ref_loaded[name][:]
+        assert json.loads((single_dir / name / "state.json").read_text())["_fingerprint"] == splits[name]._fingerprint
+
+    # 2. Large table (>= _PARALLEL_IPC_MIN_BYTES) streams across multiple Arrow IPC files in parallel in exact order.
+    monkeypatch.setattr(preparation, "_PARALLEL_IPC_MIN_BYTES", 1024)
+    monkeypatch.setattr(preparation, "available_cpu_count", lambda: 4)
+    multi_dir = tmp_path / "fast_multi"
+    assert preparation._try_write_in_memory_dataset_dict(splits, str(multi_dir)) is True
+    train_arrows = sorted(p.name for p in (multi_dir / "train").glob("*.arrow"))
+    assert len(train_arrows) == 4
+    multi_loaded = load_from_disk(str(multi_dir))
+    for name in ("train", "test"):
+        assert multi_loaded[name].features == ref_loaded[name].features
+        assert multi_loaded[name][:] == ref_loaded[name][:]
+
+    # 3. Guarded fallbacks return False without touching output_dir.
+    assert preparation._try_write_in_memory_dataset_dict(splits, "s3://bucket/prefix") is False
+    assert (
+        preparation._try_write_in_memory_dataset_dict({"train": train_ds.select([5, 0])}, str(tmp_path / "idx"))
+        is False
+    )
+    assert (
+        preparation._try_write_in_memory_dataset_dict({"train": train_ds.with_format("numpy")}, str(tmp_path / "fmt"))
+        is False
+    )
+    assert (
+        preparation._try_write_in_memory_dataset_dict(
+            {"train": Dataset.from_dict({"text": ["hello"]})}, str(tmp_path / "str")
+        )
+        is False
+    )
+    assert (
+        preparation._try_write_in_memory_dataset_dict(
+            {"train": Dataset(InMemoryTable(chunks[0].slice(0, 0)))}, str(tmp_path / "empty")
+        )
+        is False
+    )
 
 
 if __name__ == "__main__":

@@ -1,11 +1,16 @@
 """Offline dataset preparation: tokenize, optionally pack, then save or shard the artifact beside its stamp."""
 
+import json
 import logging
 import os
+import shutil
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from typing import Any
 
+import pyarrow as pa
 from datasets import Dataset, DatasetDict
+from datasets.table import InMemoryTable
 
 from halo.data.chat_render import resolve_final_turn_closers
 from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
@@ -15,12 +20,16 @@ from halo.data.preprocessed.text_batch import fast_tokenize_and_pack_text_datase
 from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tokenize_dataset, tokenize_vlm_dataset
 from halo.data.sources.paths import METADATA_FILE, eval_split_name
 from halo.data.vlm_detection import carried_image_columns
+from halo.hardware import available_cpu_count
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 
 logger = logging.getLogger(__name__)
 # Preserves test monkeypatching of ``tokenize_dataset`` or ``coordinated_pack`` on this module.
 _DEFAULT_TOKENIZE_DATASET = tokenize_dataset
 _DEFAULT_COORDINATED_PACK = coordinated_pack
+# Parallel Arrow IPC split threshold: small tables stay 1 file; large in-memory tables stream across <=8 IPC files.
+_PARALLEL_IPC_MIN_BYTES = 32 << 20
+_MAX_PARALLEL_IPC_FILES = 8
 
 
 def shard_dataset(
@@ -179,6 +188,112 @@ def _has_pixel_values(tokenized: dict[str, Dataset], config: PreprocessingConfig
     return has_pixels
 
 
+def _is_plain_integer_schema(schema: pa.Schema) -> bool:
+    """Whether every column is an integer or list-of-integers (excludes embeddable media columns)."""
+    for field in schema:
+        dtype = field.type
+        if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+            if not pa.types.is_integer(dtype.value_type):
+                return False
+        elif not pa.types.is_integer(dtype):
+            return False
+    return len(schema) > 0
+
+
+def _write_ipc_batches(fpath: str, schema: pa.Schema, batches: list[pa.RecordBatch]) -> None:
+    """Write ``batches`` as one Arrow IPC stream file with ``schema``."""
+    with pa.OSFile(fpath, "wb") as sink, pa.ipc.new_stream(sink, schema) as writer:
+        for batch in batches:
+            writer.write_batch(batch)
+
+
+def _try_write_in_memory_dataset_dict(splits: dict[str, Dataset], output_dir: str) -> bool:
+    """Stream clean in-memory integer-list splits directly to HF ``save_to_disk`` Arrow IPC files in parallel."""
+    if not splits or not isinstance(output_dir, str) or "://" in output_dir:
+        return False
+    for ds in splits.values():
+        if (
+            not isinstance(ds, Dataset)
+            or not isinstance(ds._data, InMemoryTable)
+            or ds._indices is not None
+            or ds._format_type is not None
+            or len(ds) == 0
+        ):
+            return False
+        schema = ds._data.table.schema
+        if not schema.metadata or b"huggingface" not in schema.metadata or not _is_plain_integer_schema(schema):
+            return False
+
+    written_split_dirs: list[str] = []
+    dict_json_path = os.path.join(output_dir, "dataset_dict.json")
+    try:
+        cpus = max(1, available_cpu_count())
+        for split_name, ds in splits.items():
+            split_dir = os.path.join(output_dir, split_name)
+            os.makedirs(split_dir, exist_ok=True)
+            written_split_dirs.append(split_dir)
+
+            table = ds._data.table
+            schema = table.schema
+            batches = table.to_batches()
+            if not batches:
+                raise ValueError("in-memory dataset produced zero record batches")
+
+            if table.nbytes >= _PARALLEL_IPC_MIN_BYTES and len(batches) > 1 and cpus > 1:
+                n_files = min(_MAX_PARALLEL_IPC_FILES, cpus, len(batches))
+            else:
+                n_files = 1
+
+            # Partition batches contiguously into n_files groups, preserving exact row order.
+            groups: list[tuple[str, list[pa.RecordBatch]]] = []
+            for idx in range(n_files):
+                b0 = idx * len(batches) // n_files
+                b1 = (idx + 1) * len(batches) // n_files
+                if b0 < b1:
+                    fname = f"data-{len(groups):05d}-of-{n_files:05d}.arrow"
+                    groups.append((fname, batches[b0:b1]))
+            if len(groups) != n_files:
+                n_files = len(groups)
+                groups = [
+                    (f"data-{idx:05d}-of-{n_files:05d}.arrow", grp_batches)
+                    for idx, (_, grp_batches) in enumerate(groups)
+                ]
+
+            if len(groups) == 1:
+                _write_ipc_batches(os.path.join(split_dir, groups[0][0]), schema, groups[0][1])
+            else:
+                with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+                    futures = [
+                        pool.submit(_write_ipc_batches, os.path.join(split_dir, fname), schema, grp_batches)
+                        for fname, grp_batches in groups
+                    ]
+                    for fut in futures:
+                        fut.result()
+
+            state = {
+                "_data_files": [{"filename": fname} for fname, _ in groups],
+                "_fingerprint": ds._fingerprint,
+                "_format_columns": ds._format_columns,
+                "_format_kwargs": ds._format_kwargs,
+                "_format_type": ds._format_type,
+                "_output_all_columns": ds._output_all_columns,
+                "_split": str(ds.split) if ds.split is not None else ds.split,
+            }
+            with open(os.path.join(split_dir, "state.json"), "w", encoding="utf-8") as state_fh:
+                json.dump(state, state_fh, indent=2, sort_keys=True)
+            ds._info.write_to_directory(split_dir)
+
+        with open(dict_json_path, "w", encoding="utf-8") as dict_fh:
+            json.dump({"splits": list(splits)}, dict_fh)
+        return True
+    except Exception:
+        for split_dir in written_split_dirs:
+            shutil.rmtree(split_dir, ignore_errors=True)
+        if os.path.exists(dict_json_path):
+            os.remove(dict_json_path)
+        return False
+
+
 def _write_artifact(
     splits: dict[str, Dataset], metadata: PreprocessedDatasetMetadata, config: PreprocessingConfig, output_dir: str
 ) -> dict[str, ShardIndex] | None:
@@ -195,7 +310,8 @@ def _write_artifact(
         _warn_on_shard_count_ceiling(shard_indices, config.num_shards)
     else:
         # No shard index: every rank loads the whole dataset and its DataLoader splits by DP rank, at any DP size.
-        DatasetDict(splits).save_to_disk(output_dir)
+        if config.is_vlm or not _try_write_in_memory_dataset_dict(splits, output_dir):
+            DatasetDict(splits).save_to_disk(output_dir)
 
     write_stamped_sidecar(os.path.join(output_dir, METADATA_FILE), metadata)
     logger.info(f"Saved metadata to {os.path.join(output_dir, METADATA_FILE)}")

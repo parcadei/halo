@@ -27,12 +27,17 @@ except ImportError:
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
-from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
+from halo.data.pipeline.coordinated_map import (
+    dataset_num_proc_override,
+    ensure_cache_dir,
+    resolve_map_num_proc,
+    scratch_dataset_maps,
+)
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
-from halo.data.preprocessed.text_batch import _get_awkward, start_hf_parity_session
+from halo.data.preprocessed.text_batch import _get_awkward, start_bfd_planner_pool, start_hf_parity_session
 from halo.data.render_columns import reject_missing_render_column
-from halo.data.sources.loading import load_dataset_from_source, split_train_test
+from halo.data.sources.loading import load_dataset_from_source, split_train_test, start_overlapped_local_parquet_load
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
@@ -155,6 +160,7 @@ if _TOKENIZERS_BACKEND is not None:
             gt_tok = self.__dict__.get("_halo_gigatoken")
             gt_source_path = self.__dict__.get("_halo_gigatoken_source_path")
             hf_session = self.__dict__.get("_halo_hf_parity_session")
+            bfd_pool = self.__dict__.get("_halo_bfd_planner_pool")
             object.__setattr__(self, "_halo_deferred", False)
             try:
                 _TOKENIZERS_BACKEND.__init__(self, tokenizer_file=tok_json_path, **init_kwargs)
@@ -170,6 +176,8 @@ if _TOKENIZERS_BACKEND is not None:
                 object.__setattr__(self, "_halo_gigatoken_backend_id", id(backend))
             if hf_session is not None:
                 object.__setattr__(self, "_halo_hf_parity_session", hf_session)
+            if bfd_pool is not None:
+                object.__setattr__(self, "_halo_bfd_planner_pool", bfd_pool)
 
         @property
         def backend_tokenizer(self):
@@ -211,6 +219,7 @@ if _TOKENIZERS_BACKEND is not None:
             state = self.__dict__.copy()
             for transient in (
                 "_halo_hf_parity_session",
+                "_halo_bfd_planner_pool",
                 "_halo_gigatoken",
                 "_halo_gigatoken_source_path",
                 "_halo_gigatoken_backend_id",
@@ -457,6 +466,9 @@ def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     return dataset
 
 
+_DEFAULT_LOAD_INPUT_DATASET = load_input_dataset
+
+
 def require_declared_columns(dataset: DatasetDict, config: PreprocessingConfig, source: str) -> None:
     """Refuse a column knob naming no column of the baked splits, before a map worker dies on a bare ``KeyError`` or an
     optional column is silently left out."""
@@ -670,17 +682,65 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             and not config.bos_token
             and not config.chat_template
         )
-        hf_parity_session = start_hf_parity_session(prefetch_gt_path) if launch_hf_parity else None
+        launch_bfd_pool = (
+            not getattr(config, "is_vlm", False)
+            and getattr(config, "mode", None) == "text"
+            and getattr(config, "pack_sequences", False)
+            and getattr(config, "packing_strategy", None) == "bfd"
+            and not getattr(config, "train_on_completions_only", False)
+            and getattr(config, "tokenizer_backend", "hf") == "hf"
+        )
+        launch_overlapped_parquet = (
+            prefetch_gt_path is not None
+            and load_model is _DEFAULT_LOAD_TOKENIZER
+            and load_input_dataset is _DEFAULT_LOAD_INPUT_DATASET
+            and AutoTokenizer is _DEFAULT_AUTO_TOKENIZER
+            and args.test_size is None
+        )
+        bfd_pool = None
+        hf_parity_session = None
+        parquet_session = None
+        tokenizer_or_processor = None
         try:
-            with ThreadPoolExecutor(max_workers=3 if prefetch_gt_path else 2) as pool:
-                # Submit dataset load first so its GIL-free Parquet decompression starts immediately beside gigatoken.
-                dataset_future = pool.submit(load_input_dataset, args)
-                model_future = pool.submit(load_model, config)
-                gt_future = pool.submit(_try_load_gigatoken_from_json, prefetch_gt_path) if prefetch_gt_path else None
-                tokenizer_or_processor = model_future.result()
-                dataset = dataset_future.result()
-                if gt_future is not None:
-                    _attach_prefetched_gigatoken(tokenizer_or_processor, gt_future.result(), prefetch_gt_path)
+            # Fork on the single-threaded main thread before any worker threads or Rayon pools exist:
+            # BFD planner first (minimal mmap footprint), then HF parity, then Parquet coordinator.
+            if launch_bfd_pool:
+                bfd_pool = start_bfd_planner_pool(resolve_map_num_proc(config.num_proc))
+            if launch_hf_parity:
+                hf_parity_session = start_hf_parity_session(prefetch_gt_path)
+            if launch_overlapped_parquet:
+                parquet_session = start_overlapped_local_parquet_load(args.input)
+
+            if parquet_session is not None:
+                # Parquet coordinator + HF parity child run with independent GILs while parent builds gigatoken.
+                tokenizer_or_processor = load_model(config)
+                gt_tok = _try_load_gigatoken_from_json(prefetch_gt_path)
+                _attach_prefetched_gigatoken(tokenizer_or_processor, gt_tok, prefetch_gt_path)
+                dataset = parquet_session.finish_dataset_dict()
+                parquet_session.close()
+                parquet_session = None
+                if dataset is None:
+                    dataset = load_input_dataset(args)
+                else:
+                    logger.info(f"Loading dataset from {args.input}")
+                    logger.info("No test split, using entire dataset as train")
+                    for split, ds in dataset.items():
+                        logger.info(f"  {split}: {len(ds)} examples")
+                        if ds.column_names:
+                            logger.info(f"    columns: {ds.column_names}")
+            else:
+                with ThreadPoolExecutor(max_workers=3 if prefetch_gt_path else 2) as pool:
+                    # Submit dataset load first so its GIL-free Parquet decompression starts immediately beside gigatoken.
+                    dataset_future = pool.submit(load_input_dataset, args)
+                    model_future = pool.submit(load_model, config)
+                    gt_future = (
+                        pool.submit(_try_load_gigatoken_from_json, prefetch_gt_path) if prefetch_gt_path else None
+                    )
+                    tokenizer_or_processor = model_future.result()
+                    dataset = dataset_future.result()
+                    if gt_future is not None:
+                        _attach_prefetched_gigatoken(tokenizer_or_processor, gt_future.result(), prefetch_gt_path)
+
             if hf_parity_session is not None:
                 if (
                     is_deferred_local_tokenizer(tokenizer_or_processor)
@@ -690,6 +750,9 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
                 else:
                     hf_parity_session.close()
                     hf_parity_session = None
+            if bfd_pool is not None:
+                with contextlib.suppress(AttributeError, TypeError):
+                    tokenizer_or_processor._halo_bfd_planner_pool = bfd_pool
             require_declared_columns(dataset, config, args.input)
             try:
                 bake(dataset, tokenizer_or_processor, config, staged, scratch)
@@ -699,8 +762,15 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
                 shutil.rmtree(staged, ignore_errors=True)
                 raise
         finally:
+            if parquet_session is not None:
+                parquet_session.close()
             if hf_parity_session is not None:
                 hf_parity_session.close()
+            if bfd_pool is not None:
+                if tokenizer_or_processor is not None:
+                    with contextlib.suppress(AttributeError, TypeError):
+                        tokenizer_or_processor.__dict__.pop("_halo_bfd_planner_pool", None)
+                bfd_pool.close()
         if output_type != "local":
             publish_remote_output(staged, output_type, output_key, args)
 

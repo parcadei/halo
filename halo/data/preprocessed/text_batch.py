@@ -12,6 +12,8 @@ import signal
 import struct
 import subprocess
 import sys
+import threading
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -137,9 +139,389 @@ _HF_PARITY_WORKER_CODE = (
 )
 
 
+# Linux COW-forked HF parity child and BFD planner pool (avoids fresh Python interpreter boot + serial BFD planning).
+_ALLOW_FORKED_HF_PARITY = sys.platform.startswith("linux")
+_ALLOW_FORKED_BFD_PLANNER = sys.platform.startswith("linux")
+_HF_PARITY_LEN_STRUCT = struct.Struct("<I")
+_MAX_BFD_PLANNER_WORKERS = 8
+_MIN_BFD_BATCHES_FOR_POOL = 16
+_BFD_REQ_HDR = struct.Struct("<iii")
+_BFD_RES_HDR = struct.Struct("<ii")
+_BFD_BATCH_HDR = struct.Struct("<ii")
+
+
 def _is_deferred_local_tokenizer(tokenizer: Any) -> bool:
     """Whether ``tokenizer`` is a deferred clean local ``TokenizersBackend`` awaiting first HF backend access."""
     return bool(getattr(tokenizer, "__dict__", {}).get("_halo_deferred", False))
+
+
+class _ForkedHfParitySession:
+    """Single ``os.fork()`` HF ``tokenizers`` parity verifier avoiding subprocess Python interpreter startup."""
+
+    def __init__(self, tok_json_path: str, request_payload: dict[str, Any] | None = None) -> None:
+        self._req_w = -1
+        self._res_r = -1
+        self._pid = -1
+        self._closed = False
+        self._sent_request = request_payload is not None
+
+        has_req_pipe = request_payload is None
+        req_r = -1
+        req_w = -1
+        if has_req_pipe:
+            req_r, req_w = os.pipe()
+        try:
+            res_r, res_w = os.pipe()
+        except BaseException:
+            if has_req_pipe:
+                with contextlib.suppress(OSError):
+                    os.close(req_r)
+                with contextlib.suppress(OSError):
+                    os.close(req_w)
+            raise
+
+        prev_sigmask = (
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM}) if hasattr(signal, "pthread_sigmask") else None
+        )
+        try:
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", DeprecationWarning)
+                    pid = os.fork()
+            except BaseException:
+                for fd in (req_r, req_w, res_r, res_w):
+                    if fd >= 0:
+                        with contextlib.suppress(OSError):
+                            os.close(fd)
+                raise
+            if pid == 0:
+                try:
+                    with contextlib.suppress(ValueError):
+                        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                        signal.signal(signal.SIGINT, signal.SIG_DFL)
+                    if hasattr(signal, "pthread_sigmask"):
+                        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+                    if req_w >= 0:
+                        os.close(req_w)
+                    os.close(res_r)
+                    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+                    tok = Tokenizer.from_file(tok_json_path)
+                    tok.no_truncation()
+                    tok.no_padding()
+                    vocab_size = tok.get_vocab_size(with_added_tokens=True)
+                    added = tok.get_added_tokens_decoder()
+                    has_single_word = any(t.single_word for t in added.values())
+                    added_contents = {t.content for t in added.values()}
+                    if request_payload is not None:
+                        req = request_payload
+                    else:
+                        hdr_bytes = _read_exact(req_r, _HF_PARITY_LEN_STRUCT.size)
+                        if not hdr_bytes:
+                            os.close(req_r)
+                            os.close(res_w)
+                            os._exit(0)
+                        (req_len,) = _HF_PARITY_LEN_STRUCT.unpack(hdr_bytes)
+                        if req_len == 0:
+                            os.close(req_r)
+                            os.close(res_w)
+                            os._exit(0)
+                        raw_req = _read_exact(req_r, req_len)
+                        if len(raw_req) != req_len:
+                            os._exit(1)
+                        req = json.loads(raw_req.decode("utf-8"))
+                    eos_token = req.get("eos_token")
+                    eos_id = tok.token_to_id(eos_token) if isinstance(eos_token, str) else None
+                    missing_specials = [s for s in req.get("specials", ()) if s not in added_contents]
+                    ok = (not has_single_word) and (not missing_specials) and (eos_token is None or eos_id is not None)
+                    probe_ids = (
+                        [tok.encode(p, add_special_tokens=False).ids for p in req.get("probes", ())] if ok else []
+                    )
+                    out = json.dumps(
+                        {"ok": ok, "vocab_size": vocab_size, "eos_id": eos_id, "probe_ids": probe_ids}
+                    ).encode("utf-8")
+                    _write_all(res_w, _HF_PARITY_LEN_STRUCT.pack(len(out)))
+                    _write_all(res_w, out)
+                    if req_r >= 0:
+                        os.close(req_r)
+                    os.close(res_w)
+                    os._exit(0)
+                except BaseException:
+                    if req_r >= 0:
+                        with contextlib.suppress(OSError):
+                            os.close(req_r)
+                    with contextlib.suppress(OSError):
+                        os.close(res_w)
+                    os._exit(1)
+        finally:
+            if prev_sigmask is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, prev_sigmask)
+
+        if req_r >= 0:
+            os.close(req_r)
+        os.close(res_w)
+        self._req_w = req_w
+        self._res_r = res_r
+        self._pid = pid
+
+    def _send_bytes(self, data: bytes) -> None:
+        if self._req_w < 0 or self._sent_request:
+            return
+        self._sent_request = True
+        try:
+            _write_all(self._req_w, _HF_PARITY_LEN_STRUCT.pack(len(data)))
+            if data:
+                _write_all(self._req_w, data)
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(self._req_w)
+            self._req_w = -1
+
+    def finish(
+        self,
+        *,
+        eos_token: str | None = None,
+        specials: list[str] = (),
+        probes: list[str] = (),
+    ) -> dict[str, Any] | None:
+        """Send parity probes (if not pre-sent), collect the HF verification result, and always reap the child."""
+        if self._closed or self._pid <= 0:
+            return None
+        try:
+            if not self._sent_request:
+                payload = {"eos_token": eos_token, "specials": list(specials), "probes": list(probes)}
+                self._send_bytes(json.dumps(payload).encode("utf-8"))
+            hdr_bytes = _read_exact(self._res_r, _HF_PARITY_LEN_STRUCT.size)
+            if not hdr_bytes:
+                return None
+            (out_len,) = _HF_PARITY_LEN_STRUCT.unpack(hdr_bytes)
+            raw_out = _read_exact(self._res_r, out_len) if out_len else b""
+            if len(raw_out) != out_len:
+                return None
+            failures = _reap_workers([self._pid], terminate=False)
+            self._pid = -1
+            if failures or not raw_out:
+                return None
+            parsed = json.loads(raw_out.decode("utf-8"))
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        """Close pipes and reap the forked child idempotently so no orphan process ever outlives the call."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._req_w >= 0:
+            if not self._sent_request:
+                with contextlib.suppress(OSError):
+                    _write_all(self._req_w, _HF_PARITY_LEN_STRUCT.pack(0))
+            with contextlib.suppress(OSError):
+                os.close(self._req_w)
+            self._req_w = -1
+        if self._res_r >= 0:
+            with contextlib.suppress(OSError):
+                os.close(self._res_r)
+            self._res_r = -1
+        if self._pid > 0:
+            _reap_workers([self._pid], terminate=True)
+            self._pid = -1
+
+
+def _run_bfd_planner_worker(req_r: int, res_w: int) -> None:
+    """Forked worker loop running ``plan_bfd_batch_flat`` on length-prefixed ``int32`` document-length slices."""
+    try:
+        while True:
+            hdr = _read_exact(req_r, _BFD_REQ_HDR.size)
+            if not hdr:
+                break
+            n_batches, seq_length, total_docs = _BFD_REQ_HDR.unpack(hdr)
+            if n_batches < 0:
+                break
+            raw_lens = _read_exact(req_r, total_docs * 4) if total_docs else b""
+            if len(raw_lens) != total_docs * 4:
+                raise EOFError("truncated BFD planner request payload")
+            trunc_i32 = np.frombuffer(raw_lens, dtype=np.int32)
+            out = bytearray()
+            pos = 0
+            for _ in range(n_batches):
+                end = min(pos + _PACK_BATCH_ROWS, total_docs)
+                flat_idx, bin_counts, bins_len = plan_bfd_batch_flat(trunc_i32[pos:end], seq_length)
+                out.extend(_BFD_BATCH_HDR.pack(len(flat_idx), len(bins_len)))
+                out.extend(np.ascontiguousarray(flat_idx, dtype=np.int32).tobytes())
+                out.extend(np.ascontiguousarray(bin_counts, dtype=np.int32).tobytes())
+                out.extend(np.ascontiguousarray(bins_len, dtype=np.int32).tobytes())
+                pos = end
+            _write_all(res_w, _BFD_RES_HDR.pack(0, len(out)))
+            if out:
+                _write_all(res_w, out)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            _write_all(res_w, _BFD_RES_HDR.pack(-1, 0))
+        with contextlib.suppress(OSError):
+            os.close(req_r)
+        with contextlib.suppress(OSError):
+            os.close(res_w)
+        os._exit(1)
+    with contextlib.suppress(OSError):
+        os.close(req_r)
+    with contextlib.suppress(OSError):
+        os.close(res_w)
+    os._exit(0)
+
+
+class _ForkedBfdPlannerPool:
+    """Reusable COW-forked worker pool executing ``plan_bfd_batch_flat`` in parallel across CPU cores."""
+
+    def __init__(self, num_workers: int) -> None:
+        self._pipes: list[tuple[int, int]] = []
+        self._pids: list[int] = []
+        self._closed = False
+        prev_sigmask = (
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM}) if hasattr(signal, "pthread_sigmask") else None
+        )
+        try:
+            for _ in range(num_workers):
+                req_r, req_w = os.pipe()
+                try:
+                    res_r, res_w = os.pipe()
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.close(req_r)
+                    with contextlib.suppress(OSError):
+                        os.close(req_w)
+                    raise
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", DeprecationWarning)
+                        pid = os.fork()
+                except BaseException:
+                    for fd in (req_r, req_w, res_r, res_w):
+                        with contextlib.suppress(OSError):
+                            os.close(fd)
+                    raise
+                if pid == 0:
+                    try:
+                        with contextlib.suppress(ValueError):
+                            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                            signal.signal(signal.SIGINT, signal.SIG_DFL)
+                        if hasattr(signal, "pthread_sigmask"):
+                            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+                        os.close(req_w)
+                        os.close(res_r)
+                        for pr, pw in self._pipes:
+                            with contextlib.suppress(OSError):
+                                os.close(pr)
+                            with contextlib.suppress(OSError):
+                                os.close(pw)
+                        _run_bfd_planner_worker(req_r, res_w)
+                    finally:
+                        os._exit(1)
+                os.close(req_r)
+                os.close(res_w)
+                self._pipes.append((res_r, req_w))
+                self._pids.append(pid)
+        except BaseException:
+            self.close(abort=True)
+            raise
+        finally:
+            if prev_sigmask is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, prev_sigmask)
+
+    def plan_all(
+        self,
+        trunc_all: np.ndarray,
+        seq_length: int,
+        batch_rows: int = _PACK_BATCH_ROWS,
+    ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]] | None:
+        """Plan all BFD batches across forked workers; returns ``None`` to fall back inline on small inputs or errors."""
+        if self._closed or not self._pipes or batch_rows != _PACK_BATCH_ROWS:
+            return None
+        n_docs = len(trunc_all)
+        num_batches = (n_docs + batch_rows - 1) // batch_rows
+        if num_batches < _MIN_BFD_BATCHES_FOR_POOL:
+            return None
+        trunc_i32 = np.ascontiguousarray(trunc_all, dtype=np.int32)
+        n_workers = min(len(self._pipes), num_batches)
+        assignments: list[tuple[int, int, int, int, int]] = []
+        for idx in range(n_workers):
+            b0 = idx * num_batches // n_workers
+            b1 = (idx + 1) * num_batches // n_workers
+            if b0 < b1:
+                d0 = b0 * batch_rows
+                d1 = min(b1 * batch_rows, n_docs)
+                assignments.append((idx, b0, b1, d0, d1))
+        try:
+            for idx, b0, b1, d0, d1 in assignments:
+                _, req_w = self._pipes[idx]
+                _write_all(req_w, _BFD_REQ_HDR.pack(b1 - b0, seq_length, d1 - d0))
+                if d1 > d0:
+                    _write_all(req_w, memoryview(trunc_i32[d0:d1]))
+            out: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+            for idx, b0, b1, _, _ in assignments:
+                res_r, _ = self._pipes[idx]
+                status, payload_len = _BFD_RES_HDR.unpack(_read_exact(res_r, _BFD_RES_HDR.size))
+                if status != 0:
+                    raise RuntimeError("BFD planner worker failed")
+                payload = _read_exact(res_r, payload_len) if payload_len else b""
+                if len(payload) != payload_len:
+                    raise EOFError("truncated BFD planner response payload")
+                pos = 0
+                for _ in range(b1 - b0):
+                    count, n_bins = _BFD_BATCH_HDR.unpack_from(payload, pos)
+                    pos += _BFD_BATCH_HDR.size
+                    flat_idx = np.frombuffer(payload, dtype=np.int32, count=count, offset=pos)
+                    pos += count * 4
+                    bin_counts = np.frombuffer(payload, dtype=np.int32, count=n_bins, offset=pos)
+                    pos += n_bins * 4
+                    bins_len = np.frombuffer(payload, dtype=np.int32, count=n_bins, offset=pos)
+                    pos += n_bins * 4
+                    out.append((flat_idx, bin_counts, bins_len))
+                if pos != payload_len:
+                    raise RuntimeError("BFD planner response trailing bytes")
+            return out if len(out) == num_batches else None
+        except Exception:
+            self.close(abort=True)
+            return None
+
+    def close(self, *, abort: bool = False) -> None:
+        """Idempotently shut down and reap every forked BFD planner worker."""
+        if self._closed:
+            return
+        self._closed = True
+        for res_r, req_w in self._pipes:
+            if not abort:
+                with contextlib.suppress(OSError):
+                    _write_all(req_w, _BFD_REQ_HDR.pack(-1, 0, 0))
+            with contextlib.suppress(OSError):
+                os.close(req_w)
+            with contextlib.suppress(OSError):
+                os.close(res_r)
+        self._pipes = []
+        if self._pids:
+            _reap_workers(self._pids, terminate=abort)
+            self._pids = []
+
+
+def start_bfd_planner_pool(num_proc: int) -> _ForkedBfdPlannerPool | None:
+    """Start a small Linux COW-forked BFD planner pool on the single-threaded main thread before Rayon init."""
+    in_worker = gigatoken_parallel is not None and gigatoken_parallel.in_worker_process()
+    if (
+        not _ALLOW_FORKED_BFD_PLANNER
+        or not hasattr(os, "fork")
+        or threading.current_thread() is not threading.main_thread()
+        or in_worker
+        or num_proc < 4
+        or is_multi_rank_run()
+    ):
+        return None
+    try:
+        return _ForkedBfdPlannerPool(min(_MAX_BFD_PLANNER_WORKERS, max(2, num_proc // 2)))
+    except Exception:
+        return None
 
 
 class _SubprocessHfParitySession:
@@ -226,8 +608,19 @@ class _SubprocessHfParitySession:
 
 def start_hf_parity_session(
     tok_json_path: str, request_payload: dict[str, Any] | None = None
-) -> _SubprocessHfParitySession | None:
-    """Best-effort launch of an isolated HF ``tokenizers`` parity child; returns ``None`` on spawn error."""
+) -> _ForkedHfParitySession | _SubprocessHfParitySession | None:
+    """Best-effort launch of an isolated HF ``tokenizers`` parity child (fork on Linux, else subprocess)."""
+    in_worker = gigatoken_parallel is not None and gigatoken_parallel.in_worker_process()
+    if (
+        _ALLOW_FORKED_HF_PARITY
+        and hasattr(os, "fork")
+        and threading.current_thread() is threading.main_thread()
+        and not in_worker
+    ):
+        try:
+            return _ForkedHfParitySession(tok_json_path, request_payload=request_payload)
+        except Exception:
+            pass
     try:
         return _SubprocessHfParitySession(tok_json_path, request_payload=request_payload)
     except Exception:
@@ -1335,6 +1728,7 @@ def _pack_bfd_from_flat(
     add_eos: bool,
     use_int32: bool,
     num_proc: int,
+    bfd_planner_pool: _ForkedBfdPlannerPool | None = None,
 ) -> pa.Table:
     """Fused bit-exact TRL BFD packing directly from flat ``(int64 offsets, uint32 values)`` without intermediate IPC."""
     n_docs = len(offs_all) - 1
@@ -1351,15 +1745,24 @@ def _pack_bfd_from_flat(
     eos_val = val_dtype(eos_id) if add_eos else val_dtype(0)
 
     num_batches = (n_docs + _PACK_BATCH_ROWS - 1) // _PACK_BATCH_ROWS
+    raw_all = np.diff(offs_all)
+    trunc_all = np.minimum(raw_all + (1 if add_eos else 0), seq_length)
+    pooled_plans = (
+        bfd_planner_pool.plan_all(trunc_all, seq_length, _PACK_BATCH_ROWS)
+        if bfd_planner_pool is not None and num_batches >= _MIN_BFD_BATCHES_FOR_POOL
+        else None
+    )
     plans: list[tuple[int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
     batch_toks: list[int] = []
     for batch_idx in range(num_batches):
         start = batch_idx * _PACK_BATCH_ROWS
         end = min(start + _PACK_BATCH_ROWS, n_docs)
-        raw_lens = np.diff(offs_all[start : end + 1])
-        doc_lens = raw_lens + (1 if add_eos else 0)
-        trunc_lens = np.minimum(doc_lens, seq_length)
-        flat_idx, bin_counts, bins_len = plan_bfd_batch_flat(trunc_lens, seq_length)
+        raw_lens = raw_all[start:end]
+        trunc_lens = trunc_all[start:end]
+        if pooled_plans is not None:
+            flat_idx, bin_counts, bins_len = pooled_plans[batch_idx]
+        else:
+            flat_idx, bin_counts, bins_len = plan_bfd_batch_flat(trunc_lens, seq_length)
         plans.append((start, end, raw_lens, flat_idx, bin_counts, bins_len, trunc_lens))
         batch_toks.append(int(trunc_lens.sum()))
 
@@ -1659,6 +2062,7 @@ def fast_tokenize_and_pack_text_dataset(
     def _run() -> Dataset:
         raw_col = dataset.data.column(config.text_field)
         indices = dataset._indices.column(0) if dataset._indices is not None else None
+        bfd_pool = getattr(tokenizer, "__dict__", {}).get("_halo_bfd_planner_pool")
         deferred_res = (
             _try_resolve_deferred_gigatoken(
                 tokenizer,
@@ -1697,6 +2101,7 @@ def fast_tokenize_and_pack_text_dataset(
                 add_eos=add_eos,
                 use_int32=use_int32,
                 num_proc=num_proc,
+                bfd_planner_pool=bfd_pool,
             )
         else:
             if _is_deferred_local_tokenizer(tokenizer):
@@ -1749,6 +2154,7 @@ def fast_tokenize_and_pack_text_dataset(
                     add_eos=add_eos,
                     use_int32=use_int32,
                     num_proc=num_proc,
+                    bfd_planner_pool=bfd_pool,
                 )
             else:
                 backend_hash = _compute_backend_hash(shared_tok, canonical_json)
