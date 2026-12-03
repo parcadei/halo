@@ -504,7 +504,7 @@ def test_varlen_chunk_indices_always_passes_output_size_for_zero_sync(monkeypatc
 
 def test_kernel_source_uses_explicit_pointers_ieee_precision_and_block_tril_32x32():
     """Static pin on Hopper safety invariants: zero ``make_block_ptr``, ``input_precision='ieee'`` on every
-    ``tl.dot``, and block-lower-triangular ``BM=32 (< 64), BK=64, BV=32, num_warps=8, num_stages=1``."""
+    ``tl.dot``, and block-lower-triangular ``BM=32 (< 64), BK=32, BV=32, num_warps=4, num_stages=1``."""
     source = inspect.getsource(_hopper_safe_chunk_bwd_dqkwg_kernel.fn)
     tree = ast.parse(source)
     block_ptr_refs = [
@@ -523,8 +523,8 @@ def test_kernel_source_uses_explicit_pointers_ieee_precision_and_block_tril_32x3
     for call in dot_calls:
         prec = next((kw.value for kw in call.keywords if kw.arg == "input_precision"), None)
         assert isinstance(prec, ast.Constant) and prec.value == "ieee", "every tl.dot must pin input_precision='ieee'"
-    assert (_HOPPER_BT, _HOPPER_BM, _HOPPER_BK, _HOPPER_BV) == (64, 32, 64, 32)
-    assert _HOPPER_NUM_WARPS == 8 and _HOPPER_NUM_STAGES == 1
+    assert (_HOPPER_BT, _HOPPER_BM, _HOPPER_BK, _HOPPER_BV) == (64, 32, 32, 32)
+    assert _HOPPER_NUM_WARPS == 4 and _HOPPER_NUM_STAGES == 1
 
 
 def test_dispatch_routes_cuda_64_token_calls_to_hopper_triton_and_falls_back_otherwise(monkeypatch):
@@ -659,7 +659,7 @@ def test_warmup_scans_model_layouts_and_warms_both_dense_and_varlen(monkeypatch)
 @pytest.mark.parametrize("use_dw", [False, True], ids=["no_dw", "with_dw"])
 @pytest.mark.parametrize("dtype", ["bf16", "fp32"])
 def test_sm90_compiled_ptx_has_zero_wgmma_and_zero_local_spills(is_varlen, use_dw, dtype):
-    """On SM90, block-lower-triangular ``BM=32 (< 64), BK=64, BV=32, num_warps=8, num_stages=1`` must emit zero
+    """On SM90, block-lower-triangular ``BM=32 (< 64), BK=32, BV=32, num_warps=4, num_stages=1`` must emit zero
     ``wgmma.`` instructions and zero ``st.local`` / ``ld.local`` or ``ptxas -v`` register spills."""
     ptr_ty = f"*{dtype}"
     idx_ty = "*i64" if is_varlen else ptr_ty

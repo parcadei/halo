@@ -409,7 +409,8 @@ def gated_attn_output_eager(attn_output: torch.Tensor, gate: torch.Tensor) -> to
     """Reference gated attention output: flatten ``[B, S, H, D]`` to ``[B, S, H * D]`` and multiply by
     ``sigmoid(gate)``."""
     lead_shape = gate.shape[:-2]
-    return attn_output.reshape(*lead_shape, -1) * torch.sigmoid(gate.reshape(*lead_shape, -1))
+    flat_dim = attn_output.shape[-2] * attn_output.shape[-1]
+    return attn_output.reshape(*lead_shape, flat_dim) * torch.sigmoid(gate.reshape(*lead_shape, flat_dim))
 
 
 def _supports_triton_gated_attn(attn_output: torch.Tensor, gate: torch.Tensor) -> bool:
