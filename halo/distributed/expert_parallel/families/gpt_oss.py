@@ -167,7 +167,11 @@ class EPGptOssMoELayer(EPMoELayerBase):
                         f"update EPGptOssMoELayer."
                     )
                 logits, weights, experts = router_out
-                experts, weights = self._replay_router_choice(logits, experts.long(), weights.float())
+                if experts.dtype is not torch.long:
+                    experts = experts.long()
+                if weights.dtype is not torch.float32:
+                    weights = weights.float()
+                experts, weights = self._replay_router_choice(logits, experts, weights)
 
         result = self._dispatch_compute_combine(flat, experts, weights, input_dtype)
         logits_out = logits if logits.dtype == input_dtype else logits.to(input_dtype)
@@ -257,7 +261,11 @@ class EPGptOssMoELayer(EPMoELayerBase):
         super()._warm_expert_kernels(device, dtype, hidden, top_k)
         if already_warmed or not self._use_grouped_mm:
             return
-        wire_hidden = self.dispatcher.wire_hidden if self.dispatcher.needs_wire_pad else hidden
+        wire_hidden = (
+            getattr(self.dispatcher, "wire_hidden", hidden)
+            if getattr(self.dispatcher, "needs_wire_pad", False)
+            else hidden
+        )
         packed = hasattr(self, "gate_up_proj_gmm")
         bias_param = (
             getattr(self, "gate_up_proj_gmm_bias", None)

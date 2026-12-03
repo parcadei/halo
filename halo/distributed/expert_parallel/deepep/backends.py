@@ -254,6 +254,17 @@ class DeepEPBackend(ABC):
         """Dispatch → ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts)``; ``recv_counts`` is the
         host-side (token, expert) slots per local expert, exact at DeepEP's default ``expert_alignment`` of 1."""
 
+    def dispatch_forward_async(self, x, topk_idx, topk_weights, *, keep_wire_width: bool = False):
+        """Launch a dispatch forward asynchronously when supported, returning
+        ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts, event, keepalive)``.
+
+        Default synchronous fallback returns ``event=None, keepalive=()`` so backends without overlap remain compatible.
+        """
+        recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatch_forward(
+            x, topk_idx, topk_weights, keep_wire_width=keep_wire_width
+        )
+        return recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts, None, ()
+
     @abstractmethod
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
         """A dispatch's backward, a combine → ``(grad_x, grad_topk_weights)``."""
@@ -269,6 +280,14 @@ class DeepEPBackend(ABC):
     @abstractmethod
     def combine_forward(self, x, topk_weights, handle):
         """Combine → ``combined_x``."""
+
+    def combine_forward_async(self, x, topk_weights, handle):
+        """Launch a combine forward asynchronously when supported, returning ``(combined_x, event, keepalive)``.
+
+        Default synchronous fallback returns ``event=None, keepalive=()`` so backends without overlap remain compatible.
+        """
+        combined_x = self.combine_forward(x, topk_weights, handle)
+        return combined_x, None, ()
 
     @abstractmethod
     def combine_backward(self, grad_combined_x, handle, *, keep_wire_width: bool = False):
@@ -417,6 +436,43 @@ class _ElasticBackend(DeepEPBackend):
             recv_counts,
         )
 
+    def dispatch_forward_async(self, x, topk_idx, topk_weights, *, keep_wire_width: bool = False):
+        """Launch DeepEP V2 ``dispatch`` on its communication stream so Wave 1 dispatch overlaps Wave 0 expert
+        compute on ``default_stream`` (strictly 2 streams, zero extra compute streams)."""
+        if (
+            os.environ.get("HALO_EP_ASYNC_FORWARD", "1").strip().lower() in ("0", "false", "no", "off")
+            or torch.are_deterministic_algorithms_enabled()
+        ):
+            recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatch_forward(
+                x, topk_idx, topk_weights, keep_wire_width=keep_wire_width
+            )
+            return recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts, None, ()
+        # Pad BEFORE buffer.capture() so comm_stream waits for _pad_last_dim_zero_kernel to finish before reading.
+        padded_x = self._pad(x)
+        prev_evt = self.buffer.capture()
+        recv_x, recv_topk_idx, recv_topk_weights, handle, evt = self.buffer.dispatch(
+            padded_x,
+            topk_idx=topk_idx,
+            topk_weights=topk_weights,
+            num_experts=self._d.num_experts,
+            num_max_tokens_per_rank=self._arena.capacity,
+            num_sms=self._resolved_num_sms,
+            num_qps=DEEPEP_NUM_QPS,
+            previous_event=prev_evt,
+            async_with_compute_stream=True,
+            allocate_on_comm_stream=True,
+        )
+        recv_counts = tuple(handle.num_recv_tokens_per_expert_list)
+        return (
+            (recv_x if keep_wire_width else self._slice(recv_x)),
+            recv_topk_idx,
+            recv_topk_weights,
+            handle,
+            recv_counts,
+            evt,
+            (x, padded_x, topk_idx, topk_weights),
+        )
+
     # ``num_qps`` is passed on the combines too: a combine inherits only ``num_sms`` from the handle and
     # recomputes the QP count, so without it the knob would cover only the dispatch half.
 
@@ -435,9 +491,10 @@ class _ElasticBackend(DeepEPBackend):
         ):
             grad_x, grad_w = self.dispatch_backward(grad_recv_x, grad_recv_topk_weights, handle)
             return grad_x, grad_w, None
+        padded_grad = self._pad(grad_recv_x)
         prev_evt = self.buffer.capture()
         grad_x, grad_w, evt = self.buffer.combine(
-            self._pad(grad_recv_x),
+            padded_grad,
             handle=handle,
             topk_weights=grad_recv_topk_weights,
             num_qps=DEEPEP_NUM_QPS,
@@ -453,6 +510,27 @@ class _ElasticBackend(DeepEPBackend):
         )
         return self._slice(combined_x)
 
+    def combine_forward_async(self, x, topk_weights, handle):
+        """Launch DeepEP V2 ``combine`` on its communication stream so Wave 0 combine overlaps Wave 1 expert
+        compute on ``default_stream`` (strictly 2 streams, zero extra compute streams)."""
+        if (
+            os.environ.get("HALO_EP_ASYNC_FORWARD", "1").strip().lower() in ("0", "false", "no", "off")
+            or torch.are_deterministic_algorithms_enabled()
+        ):
+            return self.combine_forward(x, topk_weights, handle), None, ()
+        padded_x = self._pad(x)
+        prev_evt = self.buffer.capture()
+        combined_x, _, evt = self.buffer.combine(
+            padded_x,
+            handle=handle,
+            topk_weights=topk_weights,
+            num_qps=DEEPEP_NUM_QPS,
+            previous_event=prev_evt,
+            async_with_compute_stream=True,
+            allocate_on_comm_stream=True,
+        )
+        return self._slice(combined_x), evt, (x, padded_x, topk_weights)
+
     def combine_backward(self, grad_combined_x, handle, *, keep_wire_width: bool = False):
         # num_sms must be explicit here: a handle-reuse dispatch resolves it too late, so 0 raises NoneType % int.
         grad_x, _, _, _, _ = self.buffer.dispatch(
@@ -467,9 +545,11 @@ class _ElasticBackend(DeepEPBackend):
             or torch.are_deterministic_algorithms_enabled()
         ):
             return self.combine_backward(grad_combined_x, handle, keep_wire_width=keep_wire_width), None
+        # Pad BEFORE buffer.capture() so comm_stream waits for padding completion before reading.
+        padded_grad = self._pad(grad_combined_x)
         prev_evt = self.buffer.capture()
         grad_x, _, _, _, evt = self.buffer.dispatch(
-            self._pad(grad_combined_x),
+            padded_grad,
             handle=handle,
             num_sms=self._resolved_num_sms,
             num_qps=DEEPEP_NUM_QPS,

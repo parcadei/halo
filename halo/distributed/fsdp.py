@@ -48,40 +48,9 @@ logger = logging.getLogger(__name__)
 LAYERS_PER_UNIT = 2
 # On EP MoE models under ZeRO-2, FSDP2 manages only attention/norm parameters while experts stay outside FSDP2;
 # packing up to EP_LAYERS_PER_UNIT layers (capped by EP_UNIT_MAX_BYTES) reduces NCCL AllGather/ReduceScatter/chunk_cat
-# counts and post-backward hook overhead ~4x (24L -> 3 units) while bounding transient reduce buffers.
-EP_LAYERS_PER_UNIT = 8
-EP_UNIT_MAX_BYTES = 512 * 1024 * 1024
-
-
-def _pin_zero2_ep_unsharded_storage(modules: Sequence[nn.Module]) -> int:
-    """Keep ZeRO-2 EP trunk unsharded ``all_gather_outputs`` storage allocated across ``reshard()`` cycles so
-    each FSDP2 parameter's unsharded ``data_ptr()`` stays permanently invariant across steps (enabling zero-copy
-    static subgraph CUDA Graphs while preserving ``to_sharded()`` attribute rebinding for state dicts and syncs)."""
-    if os.environ.get("HALO_FSDP2_PIN_EP_UNSHARDED_SLAB", "1").strip().lower() in ("0", "false", "no", "off"):
-        return 0
-    pinned = 0
-    seen_groups: set[int] = set()
-    for mod in modules:
-        if not isinstance(mod, FSDPModule):
-            continue
-        state = mod._get_fsdp_state()
-        group = state._fsdp_param_group
-        if group is None or id(group) in seen_groups:
-            continue
-        seen_groups.add(id(group))
-        for fsdp_param in group.fsdp_params:
-            sharded_inner = getattr(fsdp_param, "_sharded_local_tensor", None)
-            if sharded_inner is not None and hasattr(sharded_inner, "fsdp_post_all_gather"):
-                continue
-            if hasattr(fsdp_param, "keep_unsharded_storage"):
-                fsdp_param.keep_unsharded_storage = True
-                pinned += 1
-            elif hasattr(fsdp_param, "free_unsharded_param"):
-                # PyTorch 2.11 compat: skip freeing all_gather_outputs on reshard() while still rebinding
-                # sharded_param on the module; alloc_storage() is a no-op when storage.size() == expected.
-                fsdp_param.free_unsharded_param = lambda: None
-                pinned += 1
-    return pinned
+# counts ~2x while bounding transient fp32 reduce-scatter buffers (~426 MiB) and keeping allocator reserved memory flat.
+EP_LAYERS_PER_UNIT = 6
+EP_UNIT_MAX_BYTES = 256 * 1024 * 1024
 
 
 class IdentityParamSet:
@@ -441,8 +410,6 @@ def apply_fsdp2_per_layer(
         if head is not None:
             units.append([len(trunk)])
         trunk_prefetch_targets: list[list[nn.Module]] = []
-        pinned_ep_params = 0
-        pin_ep_slab = not reshard_after_forward and has_ignored and torch.cuda.is_available()
         for unit_idx, unit in enumerate(units):
             unit_layers = [layers[index] for index in unit]
             unit_splits: list[nn.Module] = []
@@ -459,14 +426,7 @@ def apply_fsdp2_per_layer(
                     _unshard_with_layer(layers[index], splits[index])
             if unit_idx < num_trunk_units:
                 trunk_prefetch_targets.append([unit_layers[0], *unit_splits])
-                if pin_ep_slab:
-                    pinned_ep_params += _pin_zero2_ep_unsharded_storage([unit_layers[0], *unit_splits])
             sharded += 1 + sum(len(splits[index]) for index in unit)
-        if pinned_ep_params and is_global_main_process():
-            logger.info(
-                f"    - Pinned ZeRO-2 EP unsharded weight storage for {pinned_ep_params} trunk parameter(s) "
-                "(static parameter addresses across steps)"
-            )
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
         if split_off and is_global_main_process():

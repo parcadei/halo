@@ -42,6 +42,7 @@ except ImportError:
     _launch_tables = None
     _StaticChunkLayout = None
 
+from halo.callbacks import gradient_checkpointing_plan as gc_plan_cb
 from halo.callbacks.gradient_checkpointing_plan import AutoTapeSACCallback, MemoryReader
 from halo.callbacks.model_flops import _is_expert_param
 from halo.callbacks.moe_metrics import MoEMetricsCallback
@@ -61,7 +62,6 @@ from halo.distributed.fsdp import (
     IdentityParamSet,
     _configure_zero2_forward_prefetch,
     _layer_units,
-    _pin_zero2_ep_unsharded_storage,
     layers_per_shard_group,
 )
 from halo.distributed.tensor_parallel import local_linears, parallelize_attention
@@ -2105,7 +2105,7 @@ def test_sort_routing_by_expert_sonic_parity_and_dtypes():
     )
 
     assert tok.dtype is torch.int32
-    assert dest.dtype is torch.long
+    assert dest.dtype is torch.int32
     assert cu_offs.dtype is torch.int32
     assert lpt_perm.dtype is torch.int32
     assert torch.equal(tok.long(), ref_tok)
@@ -2113,9 +2113,16 @@ def test_sort_routing_by_expert_sonic_parity_and_dtypes():
     assert torch.equal(eid, ref_e)
     assert torch.equal(offs, ref_offs)
     assert torch.equal(inv_map, ref_inv)
-    assert torch.equal(dest, ref_dest.long())
+    assert torch.equal(dest, ref_dest.to(torch.int32))
     assert cu_offs[0].item() == 0 and torch.equal(cu_offs[1:], offs)
     assert lpt_perm.tolist() == [2, 3, 0, 4, 1, 5]
+
+    # Verify _pack_grad_recv_weights matches F.pad(...).gather(...) with int32 dest & non-local -1 slots.
+    grad_sw = torch.randn_like(w)
+    got_gw = gptoss_sonic_moe._pack_grad_recv_weights(grad_sw, dest, weights.shape)
+    ref_gw = F.pad(grad_sw, (0, 1)).gather(0, ref_dest.long()).view(weights.shape)
+    assert got_gw is not None and got_gw.dtype is torch.float32
+    torch.testing.assert_close(got_gw, ref_gw, rtol=0.0, atol=0.0)
 
     # Verify the Triton _scan_kernel signed-int64 LPT packing identity across edge cases (ties, >65536, E=1, padding).
     for totals_list, e_pad in (
@@ -2321,7 +2328,12 @@ def test_quack_varlen_k_zeros_empty_and_add_to_output_probes():
     assert out_fast.shape == (3, 8, 8)
 
 
-def test_moe_scratch_arena_256_row_bucketing():
+def test_moe_scratch_arena_256_row_bucketing(monkeypatch):
+    # Off by default so multi-hundred-MB scratch slabs never pin/fragment PyTorch's caching allocator under DeepEP.
+    monkeypatch.delenv("HALO_GPTOSS_SCRATCH_ARENA", raising=False)
+    assert gptoss_sonic_moe._scratch_arena_enabled() is False
+    monkeypatch.setenv("HALO_GPTOSS_SCRATCH_ARENA", "1")
+    assert gptoss_sonic_moe._scratch_arena_enabled() is True
     assert gptoss_sonic_moe._bucket_rows(0) == 0
     assert gptoss_sonic_moe._bucket_rows(1) == 256
     assert gptoss_sonic_moe._bucket_rows(256) == 256
@@ -2333,37 +2345,76 @@ def test_moe_scratch_arena_256_row_bucketing():
     assert empty_buf.shape == (0, 16)
 
 
-def test_two_wave_backward_gating_and_exact_parity(monkeypatch):
+def test_two_wave_dual_chunk_overlap_gating_and_exact_parity(monkeypatch):
+    class _FakeEvt:
+        def __init__(self, log: list[str], tag: str) -> None:
+            self._log = log
+            self._tag = tag
+
+        def current_stream_wait(self, *, release_handle: bool = True) -> None:
+            assert release_handle is True
+            self._log.append(f"wait:{self._tag}")
+
     class _FakeBackend:
         def __init__(self, num_experts: int) -> None:
             self.num_experts = num_experts
-            self.combine_async_calls = 0
-            self.dispatch_async_calls = 0
+            self.events: list[str] = []
+            self.dispatch_fwd_async_calls = 0
+            self.combine_fwd_async_calls = 0
+            self.combine_bwd_async_calls = 0
+            self.dispatch_bwd_async_calls = 0
 
         def dispatch_forward(self, x, topk_idx, topk_weights, *, keep_wire_width=False):
             del keep_wire_width
+            self.events.append("dispatch_fwd")
             counts = tuple(int((topk_idx == e).sum().item()) for e in range(self.num_experts))
             return x.clone(), topk_idx.clone(), topk_weights.clone(), ("h", x.shape[0]), counts
 
+        def dispatch_forward_async(self, x, topk_idx, topk_weights, *, keep_wire_width=False):
+            del keep_wire_width
+            self.dispatch_fwd_async_calls += 1
+            self.events.append("dispatch_fwd_async")
+            counts = tuple(int((topk_idx == e).sum().item()) for e in range(self.num_experts))
+            return (
+                x.clone(),
+                topk_idx.clone(),
+                topk_weights.clone(),
+                ("h_async", x.shape[0]),
+                counts,
+                _FakeEvt(self.events, "d1"),
+                (x, topk_idx, topk_weights),
+            )
+
         def combine_forward(self, x, topk_weights, handle):
             del topk_weights, handle
+            self.events.append("combine_fwd")
             return x.clone()
+
+        def combine_forward_async(self, x, topk_weights, handle):
+            del topk_weights, handle
+            self.combine_fwd_async_calls += 1
+            self.events.append("combine_fwd_async")
+            return x.clone(), _FakeEvt(self.events, "c0"), (x,)
 
         def combine_backward(self, grad_combined_x, handle, *, keep_wire_width=False):
             del handle, keep_wire_width
+            self.events.append("combine_bwd")
             return grad_combined_x.clone()
 
         def combine_backward_async(self, grad_combined_x, handle, *, keep_wire_width=False):
-            self.combine_async_calls += 1
-            return self.combine_backward(grad_combined_x, handle, keep_wire_width=keep_wire_width), None
+            del handle, keep_wire_width
+            self.combine_bwd_async_calls += 1
+            self.events.append("combine_bwd_async")
+            return grad_combined_x.clone(), _FakeEvt(self.events, "cb1")
 
         def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
             del handle
-            self.dispatch_async_calls += 1
+            self.dispatch_bwd_async_calls += 1
+            self.events.append("dispatch_bwd_async")
             return (
                 grad_recv_x.clone(),
                 (None if grad_recv_topk_weights is None else grad_recv_topk_weights.clone()),
-                None,
+                _FakeEvt(self.events, f"db{self.dispatch_bwd_async_calls}"),
             )
 
     class _FakeDispatcher:
@@ -2397,20 +2448,24 @@ def test_two_wave_backward_gating_and_exact_parity(monkeypatch):
         def _require_recv_counts(self, counts):
             return counts
 
-    # Verify gating thresholds (EP2 4k -> False, EP2 8k -> True, EP8 1k -> True).
+    # Verify gating thresholds: EP2 1k stays 1-wave (0 launch overhead), EP2 >=2k (incl. 4k/8k) & EP8 >=512 run 2-wave.
     monkeypatch.setenv("HALO_GPTOSS_TWO_WAVE_BWD", "1")
     d_ep2 = _FakeDispatcher(16)
-    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 4096, 4, 16, 2, torch.device("cpu")) is False
+    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 1024, 4, 16, 2, torch.device("cpu")) is False
+    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 2048, 4, 16, 2, torch.device("cpu")) is True
+    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 4096, 4, 16, 2, torch.device("cpu")) is True
     assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 8192, 4, 16, 2, torch.device("cpu")) is True
+    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 256, 4, 4, 8, torch.device("cpu")) is False
+    assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 512, 4, 4, 8, torch.device("cpu")) is True
     assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 1024, 4, 4, 8, torch.device("cpu")) is True
     monkeypatch.setenv("HALO_GPTOSS_TWO_WAVE_BWD", "0")
     assert gptoss_sonic_moe._resolve_two_wave_backward(d_ep2, 8192, 4, 16, 2, torch.device("cpu")) is False
 
-    # Verify exact forward + backward numerical parity between 1-wave and 2-wave (with empty expert in Wave 1!).
+    # Verify exact forward + backward numerical parity AND 4/4 async ordering between 1-wave and 2-wave (with empty
+    # experts in Wave 1!).
     torch.manual_seed(13)
     num_tokens, top_k, num_experts, hidden, inter = 16, 2, 4, 16, 12
     x0 = torch.randn(num_tokens, hidden, dtype=torch.float32)
-    # Wave 0 uses experts {0, 1, 2, 3}; Wave 1 uses ONLY {0, 2} (experts 1 and 3 empty in Wave 1!).
     experts_w0 = torch.tensor([[0, 1], [2, 3], [0, 2], [1, 3], [0, 1], [2, 3], [1, 2], [0, 3]], dtype=torch.long)
     experts_w1 = torch.tensor([[0, 2]] * 8, dtype=torch.long)
     experts = torch.cat((experts_w0, experts_w1), dim=0)
@@ -2438,86 +2493,81 @@ def test_two_wave_backward_gating_and_exact_parity(monkeypatch):
 
     out_1w, grads_1w, be_1w = _run_mode("0")
     out_2w, grads_2w, be_2w = _run_mode("force")
-    assert be_1w.combine_async_calls == 0 and be_1w.dispatch_async_calls == 1
-    assert be_2w.combine_async_calls == 1 and be_2w.dispatch_async_calls == 2
+    assert be_1w.dispatch_fwd_async_calls == 0 and be_1w.combine_fwd_async_calls == 0
+    assert be_1w.combine_bwd_async_calls == 0 and be_1w.dispatch_bwd_async_calls == 1
+    assert be_2w.dispatch_fwd_async_calls == 1 and be_2w.combine_fwd_async_calls == 1
+    assert be_2w.combine_bwd_async_calls == 1 and be_2w.dispatch_bwd_async_calls == 2
+    assert be_2w.events == [
+        "dispatch_fwd",
+        "dispatch_fwd_async",
+        "wait:d1",
+        "combine_fwd_async",
+        "wait:c0",
+        "combine_fwd",
+        "combine_bwd",
+        "combine_bwd_async",
+        "wait:cb1",
+        "dispatch_bwd_async",
+        "wait:db1",
+        "dispatch_bwd_async",
+        "wait:db2",
+    ]
     torch.testing.assert_close(out_2w, out_1w, rtol=1e-5, atol=1e-5)
     for g2, g1 in zip(grads_2w, grads_1w, strict=True):
         torch.testing.assert_close(g2, g1, rtol=1e-5, atol=1e-5)
 
 
-def test_fsdp2_ep_8_layer_units_slab_pinning_and_deepep_ep2_sms(monkeypatch):
-    assert EP_LAYERS_PER_UNIT == 8
-    assert EP_UNIT_MAX_BYTES == 512 * 1024 * 1024
+def test_fsdp2_ep_6_layer_units_and_deepep_async_ops(monkeypatch):
+    assert EP_LAYERS_PER_UNIT == 6
+    assert EP_UNIT_MAX_BYTES == 256 * 1024 * 1024
 
-    # 24 layers of 53 MiB each fit in 3 units of 8 under 512 MiB byte cap!
+    # 24 layers fit cleanly in 4 units of 6 (or 6 units of 4 under 256 MiB cap on 53 MiB/layer GPT-OSS-20B).
     layers = [nn.Linear(64, 64, bias=False) for _ in range(24)]
     splits = [[] for _ in layers]
     left_out = [IdentityParamSet() for _ in layers]
-    units = _layer_units(layers, splits, left_out, EP_LAYERS_PER_UNIT, max_unit_bytes=64 * 64 * 4 * 8)
-    assert units == [list(range(0, 8)), list(range(8, 16)), list(range(16, 24))]
+    units = _layer_units(layers, splits, left_out, EP_LAYERS_PER_UNIT, max_unit_bytes=64 * 64 * 4 * 6)
+    assert units == [list(range(0, 6)), list(range(6, 12)), list(range(12, 18)), list(range(18, 24))]
 
-    # _pin_zero2_ep_unsharded_storage pins both native keep_unsharded_storage and PyTorch 2.11 free_unsharded_param,
-    # skipping fsdp_post_all_gather params and respecting HALO_FSDP2_PIN_EP_UNSHARDED_SLAB=0.
-    freed = []
+    # _ElasticBackend._resolve_num_sms caps intranode EP2 at 12, keeps EP8 & cross-domain uncapped, and
+    # pads BEFORE buffer.capture() across all 4 async DeepEP ops with input keepalive.
+    class _StubHandle:
+        num_recv_tokens_per_expert_list = [2, 2]
 
-    class _NativeParam:
-        def __init__(self):
-            self._sharded_local_tensor = torch.zeros(4)
-            self.keep_unsharded_storage = False
-
-    class _LegacyParam:
-        def __init__(self):
-            self._sharded_local_tensor = torch.zeros(4)
-
-        def free_unsharded_param(self):
-            freed.append(1)
-
-    class _PostAGTensor:
-        def fsdp_post_all_gather(self):
-            pass
-
-    class _QuantParam:
-        def __init__(self):
-            self._sharded_local_tensor = _PostAGTensor()
-            self.keep_unsharded_storage = False
-
-    p_native, p_legacy, p_quant = _NativeParam(), _LegacyParam(), _QuantParam()
-    fake_group = SimpleNamespace(fsdp_params=[p_native, p_legacy, p_quant])
-
-    class _FakeFSDP(nn.Module, FSDPModule):
-        def _get_fsdp_state(self):
-            return SimpleNamespace(_fsdp_param_group=fake_group)
-
-    fake_mod = object.__new__(_FakeFSDP)
-    monkeypatch.setenv("HALO_FSDP2_PIN_EP_UNSHARDED_SLAB", "0")
-    assert _pin_zero2_ep_unsharded_storage([fake_mod]) == 0
-    monkeypatch.setenv("HALO_FSDP2_PIN_EP_UNSHARDED_SLAB", "1")
-    assert _pin_zero2_ep_unsharded_storage([fake_mod]) == 2
-    assert p_native.keep_unsharded_storage is True
-    assert p_quant.keep_unsharded_storage is False
-    p_legacy.free_unsharded_param()
-    assert freed == []
-
-    # _ElasticBackend._resolve_num_sms caps intranode EP2 at 12, keeps EP8 & cross-domain uncapped.
     class _StubBuf:
         def __init__(self):
+            self.order = []
             self.dispatch_calls = []
+            self.combine_calls = []
 
         def get_theoretical_num_sms(self, _e, _k):
             return 22
 
         def capture(self):
+            self.order.append("capture")
             return "prev_evt"
 
         def dispatch(self, x, **kwargs):
+            self.order.append("dispatch")
             self.dispatch_calls.append(kwargs)
-            return x, None, None, None, "done_evt"
+            return x, kwargs.get("topk_idx"), kwargs.get("topk_weights"), _StubHandle(), "done_evt"
+
+        def combine(self, x, **kwargs):
+            self.order.append("combine")
+            self.combine_calls.append(kwargs)
+            return x, kwargs.get("topk_weights"), "done_evt"
 
     def _make_be(ep_size: int, spans_domains: bool):
         disp = SimpleNamespace(hidden_dim=2880, num_experts=32, ep_size=ep_size, spans_domains=spans_domains)
         be = _ElasticBackend(disp)
-        be._arena = SimpleNamespace(buffer=_StubBuf())
+        be._arena = SimpleNamespace(buffer=_StubBuf(), capacity=128)
         be._resolved_num_sms = be._resolve_num_sms(4)
+        orig_pad = be._pad
+
+        def _tracked_pad(t):
+            be.buffer.order.append("pad")
+            return orig_pad(t)
+
+        be._pad = _tracked_pad
         return be
 
     be_ep2_intra = _make_be(ep_size=2, spans_domains=False)
@@ -2527,14 +2577,42 @@ def test_fsdp2_ep_8_layer_units_slab_pinning_and_deepep_ep2_sms(monkeypatch):
     assert be_ep2_inter._resolved_num_sms == 22
     assert be_ep8_intra._resolved_num_sms == 22
 
-    # combine_backward_async passes async flags and falls back to sync under HALO_EP_ASYNC_BACKWARD=0.
+    # Forward async dispatch & combine: pad MUST run BEFORE capture(), keepalive preserves padded_x, and killswitch works.
+    monkeypatch.setenv("HALO_EP_ASYNC_FORWARD", "1")
+    x_in = torch.zeros(4, 2880)
+    idx_in = torch.zeros(4, 4, dtype=torch.long)
+    w_in = torch.ones(4, 4, dtype=torch.float32)
+    be_ep2_intra.buffer.order.clear()
+    rx, _, _, h, rcnt, d_evt, d_keep = be_ep2_intra.dispatch_forward_async(x_in, idx_in, w_in, keep_wire_width=True)
+    assert rx.shape == (4, 3072) and rcnt == (2, 2) and d_evt == "done_evt" and len(d_keep) == 4
+    assert d_keep[1].shape == (4, 3072)
+    assert be_ep2_intra.buffer.order == ["pad", "capture", "dispatch"]
+    assert be_ep2_intra.buffer.dispatch_calls[-1]["async_with_compute_stream"] is True
+    assert be_ep2_intra.buffer.dispatch_calls[-1]["allocate_on_comm_stream"] is True
+
+    be_ep2_intra.buffer.order.clear()
+    cx, c_evt, c_keep = be_ep2_intra.combine_forward_async(rx, w_in, h)
+    assert cx.shape == (4, 2880) and c_evt == "done_evt" and len(c_keep) == 3
+    assert be_ep2_intra.buffer.order == ["pad", "capture", "combine"]
+    assert be_ep2_intra.buffer.combine_calls[-1]["async_with_compute_stream"] is True
+    assert be_ep2_intra.buffer.combine_calls[-1]["allocate_on_comm_stream"] is True
+
+    monkeypatch.setenv("HALO_EP_ASYNC_FORWARD", "0")
+    _, _, _, _, _, d_evt_sync, d_keep_sync = be_ep2_intra.dispatch_forward_async(x_in, idx_in, w_in)
+    _, c_evt_sync, c_keep_sync = be_ep2_intra.combine_forward_async(rx, w_in, h)
+    assert d_evt_sync is None and d_keep_sync == ()
+    assert c_evt_sync is None and c_keep_sync == ()
+
+    # Backward async combine_backward & dispatch_backward: pad runs BEFORE capture() and respects killswitch.
     monkeypatch.setenv("HALO_EP_ASYNC_BACKWARD", "1")
-    g_out, evt = be_ep2_intra.combine_backward_async(torch.zeros(4, 2880), "handle")
+    be_ep2_intra.buffer.order.clear()
+    g_out, evt = be_ep2_intra.combine_backward_async(torch.zeros(4, 2880), h)
     assert g_out.shape == (4, 2880) and evt == "done_evt"
+    assert be_ep2_intra.buffer.order == ["pad", "capture", "dispatch"]
     assert be_ep2_intra.buffer.dispatch_calls[-1]["async_with_compute_stream"] is True
     assert be_ep2_intra.buffer.dispatch_calls[-1]["allocate_on_comm_stream"] is True
     monkeypatch.setenv("HALO_EP_ASYNC_BACKWARD", "0")
-    _, evt_sync = be_ep2_intra.combine_backward_async(torch.zeros(4, 2880), "handle")
+    _, evt_sync = be_ep2_intra.combine_backward_async(torch.zeros(4, 2880), h)
     assert evt_sync is None
 
 
@@ -2613,6 +2691,67 @@ def test_static_block_graph_runner_guards_and_gpt_oss_patching(monkeypatch):
     ) as r2:
         assert r2 is runner and runner.is_observing is True
     assert runner.is_observing is False
+
+    # FSDP2-wrapped layers are immediately rejected and disable StaticBlockGraphRunner without ever entering capture.
+    fsdp_layer = nn.Linear(8, 8)
+    fsdp_layer.__class__ = type("FSDPLinear", (FSDPModule, nn.Linear), {"_get_fsdp_state": lambda self: None})
+    assert cuda_graph_blocks._is_single_gpu_plain_model([fsdp_layer], allow_cpu=True) is False
+    fsdp_runner = cuda_graph_blocks.StaticBlockGraphRunner(allow_cpu_for_test=True, warmup_steps=0)
+    with fsdp_runner.step_scope(
+        [fsdp_layer], batch_size=1, seq_len=4, device=torch.device("cpu"), all_tier_0=True, build_layer_fns=_builder
+    ) as r_fsdp:
+        assert r_fsdp is None
+    assert fsdp_runner._disabled is True and fsdp_runner.is_observing is False
+
+    # Multi-stream PCIe offload stays off on EP runs by default (strict 2-stream allocator law), opt-in via force.
+    class _StubGcLayer(gc_plan.GradientCheckpointingLayer):
+        def __init__(self):
+            super().__init__()
+            self.mlp = nn.Linear(4, 4)
+
+        def forward(self, x):
+            return self.mlp(x)
+
+    stub_model = nn.Module()
+    stub_model.config = SimpleNamespace(model_type="gpt_oss", output_router_logits=False)
+    stub_model.layers = nn.ModuleList([_StubGcLayer()])
+    stub_cfg = SimpleNamespace(
+        gradient_checkpointing=True,
+        gradient_checkpointing_kwargs={},
+        torch_compile=False,
+        auto_find_batch_size=False,
+        per_device_train_batch_size=1,
+    )
+    stub_par_ep = SimpleNamespace(
+        has_ep_group=True,
+        is_cp_mode=False,
+        needs_ep_layers=True,
+        pp_size=1,
+        ep_group_size=2,
+        fsdp_reshard_after_forward=False,
+    )
+    stub_par_cp = SimpleNamespace(
+        has_ep_group=False,
+        is_cp_mode=True,
+        needs_ep_layers=False,
+        pp_size=1,
+        ep_group_size=1,
+        fsdp_reshard_after_forward=False,
+    )
+    stub_trainer = SimpleNamespace(SYNCS_TO_EXTERNAL_GENERATOR=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: SimpleNamespace(total_memory=140 * 2**30))
+    monkeypatch.setattr(gc_plan_cb, "rank_min", lambda vals: vals)
+    monkeypatch.delenv("HALO_TAPESAC_OFFLOAD", raising=False)
+    cb_ep = gc_plan_cb.maybe_build_auto_tapesac_callback(stub_cfg, stub_model, stub_par_ep, stub_trainer)
+    cb_cp = gc_plan_cb.maybe_build_auto_tapesac_callback(stub_cfg, stub_model, stub_par_cp, stub_trainer)
+    assert cb_ep is not None and cb_ep.allow_offload is False
+    assert cb_cp is not None and cb_cp.allow_offload is True
+    monkeypatch.setenv("HALO_TAPESAC_OFFLOAD", "force")
+    cb_ep_force = gc_plan_cb.maybe_build_auto_tapesac_callback(stub_cfg, stub_model, stub_par_ep, stub_trainer)
+    assert cb_ep_force is not None and cb_ep_force.allow_offload is True
+    monkeypatch.delenv("HALO_TAPESAC_OFFLOAD", raising=False)
 
     # apply_gpt_oss_patches installs model + decoder layer + attention patches idempotently.
     monkeypatch.setattr(

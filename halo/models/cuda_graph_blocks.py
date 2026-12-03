@@ -1,16 +1,18 @@
 """OOM-proof static-shape Tier-0 CUDA Graph runner for dense decoder-layer subgraphs outside variable-length
 FlashAttention and dynamic-routing MoE/DeepEP collectives.
 
-Supports both single-GPU plain models and FSDP2 ZeRO-2 EP models whose trunk unsharded weight storage stays
-pinned across steps (invariant ``data_ptr()``). Observes exact shapes/dtypes on step 2 (after step-1 JIT warmup
-and lazy optimizer state allocation), validates VRAM headroom and world-uniform consensus, captures all layers'
-Subgraph A (pre-attention RMSNorm + QKV + RoPE) and Subgraph B (o_proj + residual + post-attention RMSNorm) in a
-single lifetime-isomorphic 2-phase pass over one shared ``graph_pool_handle``, and enforces per-layer parameter
-identity/pointer guards on every replay with seamless eager fallback on any shape, dtype, GC, or address change."""
+Restricted strictly to single-GPU plain non-FSDP2 models (zero ``FSDPModule`` wrappers, zero module hooks, world
+size 1) so FSDP2/DeepEP runs never spawn an extra capture stream, never trigger ``AccumulateGrad`` stream-mismatch
+capture aborts, and never allocate private CUDA Graph pools while ``expandable_segments:True`` is off for DeepEP.
+Observes exact shapes/dtypes on step 2 (after step-1 JIT warmup and lazy optimizer state allocation), validates VRAM
+headroom, captures all layers' Subgraph A (pre-attention RMSNorm + QKV + RoPE) and Subgraph B (o_proj + residual +
+post-attention RMSNorm) in a single lifetime-isomorphic 2-phase pass over one shared ``graph_pool_handle``, and
+enforces per-layer parameter identity/pointer guards on every replay with seamless eager fallback."""
 
 from __future__ import annotations
 
 import contextlib
+import gc
 import logging
 import os
 import threading
@@ -22,6 +24,7 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from torch.distributed.fsdp import FSDPModule
 
 from halo.runtime.ranks import is_global_main_process
 
@@ -70,12 +73,39 @@ def _unique_params(modules: Sequence[nn.Module], *, trainable_only: bool = False
     return tuple(params)
 
 
+def _is_fsdp_wrapped(module: nn.Module) -> bool:
+    return isinstance(module, FSDPModule) or hasattr(module, "_get_fsdp_state")
+
+
+def _is_single_gpu_plain_model(layers: Sequence[nn.Module], *, allow_cpu: bool = False) -> bool:
+    """True only for single-GPU plain models (world_size <= 1, zero FSDP2 wrappers, zero module hooks, and zero
+    DTensor parameters/buffers). FSDP2/EP models stay strictly eager so no extra capture stream or private CUDA
+    Graph pool can ever be allocated alongside DeepEP."""
+    if not layers:
+        return False
+    if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+        return False
+    for layer in layers:
+        for sub in layer.modules():
+            if _is_fsdp_wrapped(sub) or _has_any_hooks(sub):
+                return False
+        for p in layer.parameters():
+            if _is_dtensor(p):
+                return False
+            if not allow_cpu and not p.is_cuda:
+                return False
+        for buf in layer.buffers():
+            if _is_dtensor(buf):
+                return False
+    return True
+
+
 def _leaf_modules_graph_eligible(modules: Sequence[nn.Module], *, allow_cpu: bool = False) -> bool:
     """True when every leaf module in a captured subgraph has zero hooks and holds only plain CUDA (or CPU in
     test mode) non-DTensor parameters and non-grad buffers."""
     for mod in modules:
         for sub in mod.modules():
-            if _has_any_hooks(sub):
+            if _is_fsdp_wrapped(sub) or _has_any_hooks(sub):
                 return False
         for p in mod.parameters():
             if _is_dtensor(p):
@@ -287,77 +317,92 @@ def _capture_slots_two_phase(
 
     torch.cuda.synchronize(device)
     capture_stream = torch.cuda.Stream(device=device)
-
-    with torch.cuda.stream(capture_stream), ac_ctx:
-        for fn, user_inputs, trainable_params, _ in specs:
-            surface = user_inputs + trainable_params
-            req_inputs = tuple(t for t in surface if t.requires_grad)
-            for _ in range(num_warmup_iters):
-                raw_out = fn(*user_inputs)
-                flat_out = (raw_out,) if isinstance(raw_out, torch.Tensor) else tuple(raw_out)
-                out_req = tuple(o for o in flat_out if o.requires_grad)
-                if out_req and req_inputs:
-                    g_in = torch.autograd.grad(
-                        outputs=out_req,
-                        inputs=req_inputs,
-                        grad_outputs=tuple(torch.zeros_like(o) for o in out_req),
-                        only_inputs=True,
-                        allow_unused=True,
-                    )
-                    del g_in
-                del raw_out, flat_out, out_req
-
-    torch.cuda.synchronize(device)
-
     live_fwd_outputs: list[tuple[torch.Tensor, ...] | None] = [None] * n_slots
     detached_outputs: list[tuple[torch.Tensor, ...]] = []
-    with ac_ctx:
-        for idx, (fn, user_inputs, _, _) in enumerate(specs):
-            with torch.cuda.graph(fwd_graphs[idx], stream=capture_stream, pool=mempool):
-                raw_out = fn(*user_inputs)
-            flat_out = (raw_out,) if isinstance(raw_out, torch.Tensor) else tuple(raw_out)
-            live_fwd_outputs[idx] = flat_out
-            detached_outputs.append(tuple(o.detach() for o in flat_out))
-
     static_grad_outputs_list: list[tuple[torch.Tensor | None, ...]] = [()] * n_slots
     static_grad_inputs_list: list[tuple[torch.Tensor | None, ...]] = [()] * n_slots
-    with ac_ctx:
-        for idx in range(n_slots - 1, -1, -1):
-            _, user_inputs, trainable_params, _ = specs[idx]
-            flat_out = live_fwd_outputs[idx]
-            assert flat_out is not None
-            surface = user_inputs + trainable_params
-            static_go = tuple(torch.zeros_like(o) if o.requires_grad else None for o in flat_out)
-            out_req = tuple(o for o in flat_out if o.requires_grad)
-            go_req = tuple(g for g in static_go if g is not None)
-            req_inputs = tuple(t for t in surface if t.requires_grad)
 
-            raw_grads: tuple[torch.Tensor | None, ...] | None = None
-            if out_req and req_inputs:
-                with torch.cuda.graph(bwd_graphs[idx], stream=capture_stream, pool=mempool):
-                    raw_grads = torch.autograd.grad(
-                        outputs=out_req,
-                        inputs=req_inputs,
-                        grad_outputs=go_req,
-                        only_inputs=True,
-                        allow_unused=True,
-                    )
+    try:
+        with torch.cuda.stream(capture_stream), ac_ctx:
+            for fn, user_inputs, trainable_params, _ in specs:
+                surface = user_inputs + trainable_params
+                req_inputs = tuple(t for t in surface if t.requires_grad)
+                for _ in range(num_warmup_iters):
+                    raw_out = fn(*user_inputs)
+                    flat_out = (raw_out,) if isinstance(raw_out, torch.Tensor) else tuple(raw_out)
+                    out_req = tuple(o for o in flat_out if o.requires_grad)
+                    if out_req and req_inputs:
+                        g_in = torch.autograd.grad(
+                            outputs=out_req,
+                            inputs=req_inputs,
+                            grad_outputs=tuple(torch.zeros_like(o) for o in out_req),
+                            only_inputs=True,
+                            allow_unused=True,
+                        )
+                        del g_in
+                    del raw_out, flat_out, out_req
 
-            padded_gi: list[torch.Tensor | None] = []
-            gi_pos = 0
-            for t in surface:
-                if t.requires_grad and raw_grads is not None:
-                    g_val = raw_grads[gi_pos]
-                    padded_gi.append(g_val.detach() if g_val is not None else None)
-                    gi_pos += 1
-                else:
-                    padded_gi.append(None)
+        torch.cuda.synchronize(device)
 
-            static_grad_outputs_list[idx] = static_go
-            static_grad_inputs_list[idx] = tuple(padded_gi)
-            live_fwd_outputs[idx] = None
+        with ac_ctx:
+            for idx, (fn, user_inputs, _, _) in enumerate(specs):
+                with torch.cuda.graph(fwd_graphs[idx], stream=capture_stream, pool=mempool):
+                    raw_out = fn(*user_inputs)
+                flat_out = (raw_out,) if isinstance(raw_out, torch.Tensor) else tuple(raw_out)
+                live_fwd_outputs[idx] = flat_out
+                detached_outputs.append(tuple(o.detach() for o in flat_out))
 
-    torch.cuda.synchronize(device)
+        with ac_ctx:
+            for idx in range(n_slots - 1, -1, -1):
+                _, user_inputs, trainable_params, _ = specs[idx]
+                flat_out = live_fwd_outputs[idx]
+                assert flat_out is not None
+                surface = user_inputs + trainable_params
+                static_go = tuple(torch.zeros_like(o) if o.requires_grad else None for o in flat_out)
+                out_req = tuple(o for o in flat_out if o.requires_grad)
+                go_req = tuple(g for g in static_go if g is not None)
+                req_inputs = tuple(t for t in surface if t.requires_grad)
+
+                raw_grads: tuple[torch.Tensor | None, ...] | None = None
+                if out_req and req_inputs:
+                    with torch.cuda.graph(bwd_graphs[idx], stream=capture_stream, pool=mempool):
+                        raw_grads = torch.autograd.grad(
+                            outputs=out_req,
+                            inputs=req_inputs,
+                            grad_outputs=go_req,
+                            only_inputs=True,
+                            allow_unused=True,
+                        )
+
+                padded_gi: list[torch.Tensor | None] = []
+                gi_pos = 0
+                for t in surface:
+                    if t.requires_grad and raw_grads is not None:
+                        g_val = raw_grads[gi_pos]
+                        padded_gi.append(g_val.detach() if g_val is not None else None)
+                        gi_pos += 1
+                    else:
+                        padded_gi.append(None)
+
+                static_grad_outputs_list[idx] = static_go
+                static_grad_inputs_list[idx] = tuple(padded_gi)
+                live_fwd_outputs[idx] = None
+
+        torch.cuda.synchronize(device)
+    except BaseException:
+        # Release every capture-time graph, tensor, stream, and private pool handle before propagating so a failed
+        # capture can never strand private CUDA Graph pool memory.
+        live_fwd_outputs.clear()
+        detached_outputs.clear()
+        static_grad_outputs_list.clear()
+        static_grad_inputs_list.clear()
+        fwd_graphs.clear()
+        bwd_graphs.clear()
+        del mempool, capture_stream
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        raise
 
     slots: list[_StaticGraphSlot] = []
     for idx, (_, user_inputs, trainable_params, single_output) in enumerate(specs):
@@ -435,7 +480,14 @@ class StaticBlockGraphRunner:
         return self._observing_step
 
     def invalidate(self) -> None:
-        """Drop all captured CUDA graphs and static buffers cleanly."""
+        """Drop all captured CUDA graphs and static buffers cleanly and release cached private pool blocks."""
+        had_state = (
+            self._captured
+            or bool(self._slots_a)
+            or bool(self._slots_b)
+            or self._shared_cos is not None
+            or self._shared_sin is not None
+        )
         self._captured = False
         self._replaying_step = False
         self._in_flight_replay = False
@@ -447,6 +499,12 @@ class StaticBlockGraphRunner:
         self._slots_b = ()
         self._shared_cos = None
         self._shared_sin = None
+        self._observed_layers.clear()
+        self._copied_cos_ref = None
+        self._copied_sin_ref = None
+        if had_state and torch.cuda.is_available():
+            gc.collect()
+            torch.cuda.empty_cache()
 
     def layer_index(self, layer: nn.Module) -> int | None:
         return self._step_layer_idx_by_id.get(id(layer))
@@ -538,6 +596,9 @@ class StaticBlockGraphRunner:
         """Capture all layers' Subgraphs A and B at the end of Step 2 forward, when ZeRO-2 FSDP2 trunk units are
         all simultaneously unsharded at their pinned addresses."""
         t0 = time.perf_counter()
+        if not _is_single_gpu_plain_model(layers, allow_cpu=self._allow_cpu_for_test):
+            self._disabled = True
+            return False
         built = [build_layer_fns(layer) for layer in layers]
         local_eligible = all(
             _leaf_modules_graph_eligible((*mods_a, *mods_b), allow_cpu=self._allow_cpu_for_test)
@@ -608,6 +669,9 @@ class StaticBlockGraphRunner:
         except Exception as exc:
             self.invalidate()
             self._failed = True
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             if is_global_main_process():
                 logger.warning(
                     f"StaticBlockGraphRunner disabled after capture error ({type(exc).__name__}: {exc}); "
@@ -651,6 +715,11 @@ class StaticBlockGraphRunner:
             or not layers
             or (not self._allow_cpu_for_test and (device.type != "cuda" or not torch.cuda.is_available()))
         ):
+            yield None
+            return
+
+        if not self._captured and not _is_single_gpu_plain_model(layers, allow_cpu=self._allow_cpu_for_test):
+            self._disabled = True
             yield None
             return
 

@@ -173,13 +173,26 @@ def _counting_sort_raw(
     e_pad = triton.next_power_of_2(num_local_experts)
     n_blocks = triton.cdiv(n_rows, rows)
     n_valid = n_rows * top_k if counts is None else sum(counts)
-    experts, weights = experts.contiguous(), weights.contiguous()
-    hist = torch.empty((n_blocks, e_pad), dtype=torch.int32, device=device)
-    shift = torch.empty_like(hist)
-    offs = torch.empty(num_local_experts, dtype=torch.int32, device=device)
-    ok = torch.empty(1, dtype=torch.int32, device=device)
-    cu_offs = torch.empty(num_local_experts + 1, dtype=torch.int32, device=device) if write_sonic_meta else offs
-    lpt_perm = torch.empty(num_local_experts, dtype=torch.int32, device=device) if write_sonic_meta else offs
+    experts = experts if experts.is_contiguous() else experts.contiguous()
+    weights = weights if weights.is_contiguous() else weights.contiguous()
+    # Pack transient (hist, shift) into one slab and small int32 metadata into one 256B-aligned slab to cut
+    # per-layer aten::empty overhead without compromising QuACK 16B/256B alignment requirements.
+    scratch = torch.empty((2, n_blocks, e_pad), dtype=torch.int32, device=device)
+    hist = scratch[0]
+    shift = scratch[1]
+    if write_sonic_meta:
+        meta_stride = ((num_local_experts + 1 + 63) // 64) * 64
+        meta = torch.empty((3, meta_stride), dtype=torch.int32, device=device)
+        offs = meta[0, :num_local_experts]
+        ok = meta[0, num_local_experts : num_local_experts + 1]
+        cu_offs = meta[1, : num_local_experts + 1]
+        lpt_perm = meta[2, :num_local_experts]
+    else:
+        meta = torch.empty(num_local_experts + 1, dtype=torch.int32, device=device)
+        offs = meta[:num_local_experts]
+        ok = meta[num_local_experts:]
+        cu_offs = offs
+        lpt_perm = offs
     dest = torch.empty(n_rows * top_k, dtype=dest_dtype, device=device)
     sorted_token_idx = torch.empty(n_valid, dtype=token_idx_dtype, device=device)
     sorted_weights = torch.empty(n_valid, dtype=weights.dtype, device=device)
@@ -319,8 +332,8 @@ def sort_routing_by_expert_sonic(
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
     """SonicMoE / QuACK fused routing sort emitting ``(sorted_token_idx_i32, sorted_weights, sorted_expert_ids,
-    offs_i32, cu_offs_i32, lpt_perm_i32, inv_map, dest_i64)`` in the exact same 3 Triton launches on CUDA — zero
-    ``F.pad``, zero ``argsort``, zero ``sorted_token_idx.to(int32)``, and zero ``dest.long()``."""
+    offs_i32, cu_offs_i32, lpt_perm_i32, inv_map, dest_i32)`` in the exact same 3 Triton launches on CUDA — zero
+    ``F.pad``, zero ``argsort``, zero ``sorted_token_idx.to(int32)``, and compact int32 ``dest``."""
     if counts is not None and len(counts) != num_local_experts:
         raise ValueError(f"{len(counts)} receive counts for {num_local_experts} local experts")
     if experts.is_cuda:
@@ -330,7 +343,7 @@ def sort_routing_by_expert_sonic(
             num_local_experts,
             counts,
             token_idx_dtype=torch.int32,
-            dest_dtype=torch.long,
+            dest_dtype=torch.int32,
             write_sonic_meta=True,
         )
     sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest = _argsort_routing_with_dest(
@@ -347,7 +360,7 @@ def sort_routing_by_expert_sonic(
         cu_offs,
         lpt_perm,
         inv_map,
-        dest.to(torch.long),
+        dest.to(torch.int32),
     )
 
 

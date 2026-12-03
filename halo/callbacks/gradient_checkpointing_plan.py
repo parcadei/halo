@@ -662,10 +662,15 @@ def maybe_build_auto_tapesac_callback(
         and not output_router_logits
         and all(getattr(layer, "mlp", None) is not None for layer in layers)
     )
+    # Enforce the strict 2-stream allocator law under DeepEP (where expandable_segments:True is off): extra PCIe
+    # offload streams are disabled on EP runs unless explicitly forced via HALO_TAPESAC_OFFLOAD=force.
+    offload_env = os.environ.get("HALO_TAPESAC_OFFLOAD", "1").strip().lower()
+    allow_offload = offload_env == "force" if parallelism_config.ep_group_size > 1 else tapesac_offload_enabled()
     return AutoTapeSACCallback(
         num_layers=len(layers),
         total_device_bytes=total_device_bytes,
         ep_group_size=parallelism_config.ep_group_size,
         max_micro_tokens=max_micro_tokens,
         allow_moe_only=allow_moe_only,
+        allow_offload=allow_offload,
     )
