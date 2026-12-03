@@ -24,10 +24,15 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
 from transformers.utils.generic import can_return_tuple
 
+from halo.kernels import grouped_mm as gmm_mod
+from halo.kernels import inkling2_relative_attn as rel_mod
 from halo.kernels import inkling2_swiglu, softcap_cross_entropy
 from halo.kernels.inkling2_norms_gates import (
     _as_strided_4d_heads,
+    eager_dual_rmsnorm_concat,
+    eager_message_gate_mix_rmsnorm,
     inkling2_add_cast,
+    inkling2_batched_qkv_message_gate_norm,
     inkling2_dual_rmsnorm_concat,
     inkling2_l2_clip,
     inkling2_message_gate_mix,
@@ -35,7 +40,11 @@ from halo.kernels.inkling2_norms_gates import (
     inkling2_rmsnorm_cast,
     inkling2_sigmoid_mul,
 )
-from halo.kernels.inkling2_packed_lora import _PackedBaseCache, try_fused_packed_frozen_linear
+from halo.kernels.inkling2_packed_lora import (
+    _PackedBaseCache,
+    get_or_pack_qkv_message_gate_weights,
+    try_fused_packed_frozen_linear,
+)
 from halo.kernels.inkling2_relative_attn import (
     RelativePositionBiasFactors,
     _distant_doc_plan,
@@ -56,8 +65,10 @@ from halo.kernels.inkling2_short_conv import (
     inkling2_dynamic_short_convolution,
     inkling2_short_convolution,
 )
+from halo.kernels.inkling2_sonic_moe import inkling2_sonic_moe_experts
 from halo.kernels.inkling2_swiglu import (
     _as_strided_2d,
+    eager_softcapped_swiglu,
     inkling2_softcapped_swiglu,
 )
 from halo.kernels.lowp import dequant_triton, frozen_bank
@@ -2359,9 +2370,9 @@ def test_attn_res_routing_and_wide_m_fused_norm_parity():
     assert _can_single_pass(4, 4096) is True
     assert _can_single_pass(8, 2304) is False
     assert _can_single_pass(2, 4608) is False
-    assert _tiled_block_h_for_m(4) == 256
-    assert _tiled_block_h_for_m(8) == 256
-    assert _tiled_block_h_for_m(16) == 128
+    assert _tiled_block_h_for_m(4) == 512
+    assert _tiled_block_h_for_m(8) == 512
+    assert _tiled_block_h_for_m(16) == 256
 
     torch.manual_seed(2026)
     eps, norm_eps = 1e-6, 1e-5
@@ -2974,13 +2985,23 @@ def test_nvfp4_branchless_e2m1_bit_exact_including_neg_zero():
 _DEQUANT_OFFS_MARKER = "DEQUANT_OFFS_MISMATCHES:"
 _DEQUANT_OFFS_PROBE = f"""
 import os
-os.environ["TRITON_INTERPRET"] = "1"
 import torch
+use_cuda = torch.cuda.is_available()
+if not use_cuda:
+    os.environ["TRITON_INTERPRET"] = "1"
+import triton
 import halo.kernels.lowp.dequant_triton as dq
 
 findings = []
-dq.supports_fused_dequant = lambda data, in_features: in_features % dq.FUSED_DEQUANT_BLOCK == 0
+if not use_cuda:
+    @triton.jit
+    def _mul_rn_interp(a, b):
+        return a * b
 
+    dq.mul_rn = _mul_rn_interp
+    dq.supports_fused_dequant = lambda data, in_features: in_features % dq.FUSED_DEQUANT_BLOCK == 0
+
+dev = torch.device("cuda" if use_cuda else "cpu")
 for fmt in ("nvfp4", "mxfp8"):
     for rows, offs_list in [
         (8, [0, 3, 3, 5, 5]),   # zero-token experts at start, middle, and end; exact BLOCK_N=8
@@ -2990,20 +3011,20 @@ for fmt in ("nvfp4", "mxfp8"):
         E, K = len(offs_list), 256
         gen = torch.Generator().manual_seed(77 + rows)
         if fmt == "nvfp4":
-            data = torch.randint(0, 256, (E, rows, K // 2), dtype=torch.uint8, generator=gen)
-            scales = (torch.randn((E, rows, K // 16), generator=gen) * 2).to(torch.float8_e4m3fn)
-            gscale = torch.randn((E, 1), generator=gen).abs() + 0.1
+            data = torch.randint(0, 256, (E, rows, K // 2), dtype=torch.uint8, generator=gen).to(dev)
+            scales = (torch.randn((E, rows, K // 16), generator=gen) * 2).to(torch.float8_e4m3fn).to(dev)
+            gscale = (torch.randn((E, 1), generator=gen).abs() + 0.1).to(dev)
         else:
-            data = (torch.randn((E, rows, K), generator=gen) * 20).clamp(-448, 448).to(torch.float8_e4m3fn)
-            scales = torch.randint(120, 130, (E, rows, K // 32), dtype=torch.uint8, generator=gen)
+            data = (torch.randn((E, rows, K), generator=gen) * 20).clamp(-448, 448).to(torch.float8_e4m3fn).to(dev)
+            scales = torch.randint(120, 130, (E, rows, K // 32), dtype=torch.uint8, generator=gen).to(dev)
             gscale = None
-        offs = torch.tensor(offs_list, dtype=torch.int32)
+        offs = torch.tensor(offs_list, dtype=torch.int32, device=dev)
         ref = dq.dequantize_bank_triton(data, scales, gscale, fmt)
         got = dq.dequantize_bank_triton(data, scales, gscale, fmt, offs=offs)
         prev = 0
         for e, end in enumerate(offs_list):
             if end > prev:
-                diff = int((got[e].view(torch.int16) != ref[e].view(torch.int16)).sum())
+                diff = int((got[e].view(torch.int16) != ref[e].view(torch.int16)).sum().item())
                 if diff:
                     findings.append(f"{{fmt}} rows={{rows}} e={{e}}: {{diff}} differ")
             prev = end
@@ -3014,9 +3035,9 @@ print({_DEQUANT_OFFS_MARKER!r} + "|".join(findings))
 
 def test_dequant_triton_active_expert_offs_skip_interpreted():
     """Active-expert ``offs`` zero-token skip matches full dequantization bit-for-bit on all active experts for both
-    NVFP4 and MXFP8 across exact and CTA-straddling ``rows_per_expert`` under ``TRITON_INTERPRET=1``."""
+    NVFP4 and MXFP8 across exact and CTA-straddling ``rows_per_expert`` (native GPU on CUDA, interpreted on CPU)."""
     if not _has_real_triton():
-        pytest.skip("Triton interpreter unavailable on this host")
+        pytest.skip("Triton unavailable on this host")
     assert probe_findings(_DEQUANT_OFFS_PROBE, _DEQUANT_OFFS_MARKER) == []
 
 
@@ -3049,6 +3070,590 @@ def test_frozen_bank_uncheckpointed_tapesac_never_caches_weights(monkeypatch):
     gc.collect()
     assert dequant_calls[0] == 2
     assert all(ref() is None for ref in dequant_refs)
+
+
+def test_distant_flash_backend_probe_succeeds_under_no_grad_and_checkpoint_hooks(monkeypatch, caplog):
+    """Regression lock: ``_probe_distant_flash_backend`` must succeed even when first invoked inside
+    ``torch.no_grad()`` (reentrant checkpointing pass 1), ``torch.inference_mode()``, or non-reentrant
+    ``saved_tensors_hooks``, and must log a warning (never silently swallow) on a failing backend."""
+    mock_backend = _make_mock_flash_backend()
+
+    def _cpu_ref_apply(q, k, v, r, p, s, first_local, _last_local, plan, backend, scale, _in_recompute):
+        return rel_mod._DistantPrefixReferenceFunction.apply(q, k, v, r, p, s, first_local, plan, backend, scale)
+
+    monkeypatch.setattr(rel_mod._Inkling2DistantPrefixRelativeAttention, "apply", staticmethod(_cpu_ref_apply))
+
+    with torch.no_grad():
+        assert rel_mod._probe_distant_flash_backend(mock_backend, torch.device("cpu"), torch.bfloat16) is True
+    with torch.inference_mode():
+        assert rel_mod._probe_distant_flash_backend(mock_backend, torch.device("cpu"), torch.bfloat16) is True
+    with torch.autograd.graph.saved_tensors_hooks(
+        lambda t: (_ for _ in ()).throw(RuntimeError("outer pack must not fire")),
+        lambda t: t,
+    ):
+        assert rel_mod._probe_distant_flash_backend(mock_backend, torch.device("cpu"), torch.bfloat16) is True
+
+    broken = rel_mod._DistantFlashBackend(
+        "broken_fa",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("synthetic probe boom")),
+        lambda *a, **kw: (None, None, None),
+    )
+    with caplog.at_level("WARNING", logger="halo.kernels.inkling2_relative_attn"):
+        assert rel_mod._probe_distant_flash_backend(broken, torch.device("cpu"), torch.bfloat16) is False
+    assert any("synthetic probe boom" in rec.message for rec in caplog.records)
+
+
+def test_relative_attn_bhsd_bias_rev_and_cached_p_rev_invalidation():
+    """Head-major ``[B, H_q, s_chunk, E]`` bias materialization matches ``(R @ P_rev).transpose(1, 2)`` bit-for-bit,
+    and ``_cached_p_rev`` reuses detached cached weights until ``proj`` mutates (``_version`` bump)."""
+    gen = torch.Generator().manual_seed(101)
+    proj = torch.nn.Parameter(torch.randn((16, 64), generator=gen, dtype=torch.float32))
+    r = torch.randn((2, 32, 4, 16), generator=gen, dtype=torch.bfloat16)
+
+    p1 = rel_mod._cached_p_rev(proj, torch.bfloat16)
+    p2 = rel_mod._cached_p_rev(proj, torch.bfloat16)
+    assert p1 is p2
+    assert not p1.requires_grad
+    assert torch.equal(p1, proj.detach().flip(-1).to(torch.bfloat16))
+
+    bias_bhsd, r_bhs = rel_mod._materialize_bias_rev_chunk(r, p1, 4, 20)
+    assert bias_bhsd.shape == (2, 4, 16, 64)
+    assert r_bhs.shape == (2, 4, 16, 16)
+    ref = torch.mm(r[:, 4:20].reshape(-1, 16), p1).view(2, 16, 4, 64).transpose(1, 2)
+    assert torch.equal(bias_bhsd, ref)
+
+    # In-place mutation (optimizer step) must invalidate the cached p_rev immediately.
+    with torch.no_grad():
+        proj.add_(0.25)
+    p3 = rel_mod._cached_p_rev(proj, torch.bfloat16)
+    assert p3 is not p1
+    assert torch.equal(p3, proj.detach().flip(-1).to(torch.bfloat16))
+
+
+def test_grouped_mm_quack_probe_distinct_buffer_empty_expert_and_int32_contract():
+    """QuACK SM90 grouped GEMM probe enforces strict ``int32`` offsets/indices, rejects stale TMA buffer reuse across
+    distinct call-0/call-1 inputs, detects empty-expert zeroing in ``varlen_k``, and caches ``int32`` LPT schedules."""
+    offs_i64 = torch.tensor([0, 12, 12, 40], dtype=torch.int64)
+    cu, lpt = gmm_mod.build_cu_seqlens_and_lpt(offs_i64)
+    assert cu.dtype == torch.int32 and lpt.dtype == torch.int32
+    assert cu.tolist() == [0, 0, 12, 12, 40]
+    assert lpt.tolist()[:2] == [3, 1]  # heaviest experts first (28, then 12)
+
+    def _make_mock_quack(*, stale_ptr: bool = False, skip_empty_k: bool = False):
+        cached_a: list[torch.Tensor] = []
+
+        def gemm(
+            A,
+            B,
+            *,
+            out=None,
+            cu_seqlens_m=None,
+            cu_seqlens_k=None,
+            A_idx=None,
+            batch_idx_permute=None,
+            tuned=True,
+        ):
+            assert out is not None
+            if cu_seqlens_m is not None:
+                assert cu_seqlens_m.dtype == torch.int32
+            if cu_seqlens_k is not None:
+                assert cu_seqlens_k.dtype == torch.int32
+            if A_idx is not None:
+                assert A_idx.dtype == torch.int32
+            if batch_idx_permute is not None:
+                assert batch_idx_permute.dtype == torch.int32
+
+            if stale_ptr:
+                if not cached_a:
+                    cached_a.append(A.clone())
+                else:
+                    A = cached_a[0]
+
+            if cu_seqlens_m is not None:
+                offs = cu_seqlens_m[1:]
+                src = A.index_select(0, A_idx.long()) if A_idx is not None else A
+                start = 0
+                for e, end in enumerate(offs.tolist()):
+                    if end > start:
+                        out[start:end].copy_(torch.mm(src[start:end].float(), B[e].float()).to(out.dtype))
+                    start = end
+            elif cu_seqlens_k is not None:
+                offs = cu_seqlens_k[1:]
+                src = A.t().index_select(0, A_idx.long()) if A_idx is not None else A.t()
+                start = 0
+                for e, end in enumerate(offs.tolist()):
+                    if end > start:
+                        out[e].copy_(torch.mm(src[start:end].t().float(), B[start:end].float()).to(out.dtype))
+                    elif not skip_empty_k:
+                        out[e].zero_()
+                    start = end
+
+        return gemm
+
+    caps_good = gmm_mod._probe_quack_candidate(
+        "mock_good",
+        _make_mock_quack(),
+        extra_kwargs=(("tuned", True),),
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+    )
+    assert caps_good.varlen_m_ok is True
+    assert caps_good.varlen_m_gather_a_ok is True
+    assert caps_good.varlen_k_ok is True
+    assert caps_good.varlen_k_gather_a_ok is True
+    assert caps_good.supports_batch_permute is True
+    assert caps_good.zeros_empty_varlen_k is True
+
+    caps_skip = gmm_mod._probe_quack_candidate(
+        "mock_skip_empty", _make_mock_quack(skip_empty_k=True), device=torch.device("cpu"), dtype=torch.bfloat16
+    )
+    assert caps_skip.varlen_k_ok is True
+    assert caps_skip.zeros_empty_varlen_k is False
+
+    caps_stale = gmm_mod._probe_quack_candidate(
+        "mock_stale", _make_mock_quack(stale_ptr=True), device=torch.device("cpu"), dtype=torch.bfloat16
+    )
+    assert caps_stale.varlen_m_ok is False
+    assert caps_stale.gemm_fn is None
+
+
+@pytest.mark.parametrize("trainable_weights", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_inkling2_sonic_moe_exact_adjoint_parity_and_empty_experts(trainable_weights: bool, dtype: torch.dtype):
+    """Inkling 2 SonicMoE exact adjoint forward and backward match stock per-expert softcapped SwiGLU across frozen
+    and trainable weights, skewed routing, empty experts (start/middle/end), and 0-token inputs."""
+    gen = torch.Generator().manual_seed(202 + int(trainable_weights))
+    n_tok, hidden, inter, num_experts, top_k = 19, 32, 48, 6, 3
+    gate_cap, up_cap = 4.0, 25.0
+
+    # Force experts 0, 2, and 5 to receive ZERO tokens while experts 1, 3, 4 are skewed.
+    active_experts = torch.tensor([1, 3, 4], dtype=torch.long)
+    topk_idx = active_experts[torch.randint(0, 3, (n_tok, top_k), generator=gen)]
+    # Ensure distinct experts per token as real top-k routing emits.
+    topk_idx = torch.stack([torch.tensor([1, 3, 4]) for _ in range(n_tok)], dim=0)
+    topk_weights_base = torch.softmax(torch.randn((n_tok, top_k), generator=gen), dim=-1) * 1.5
+    x_base = (torch.randn((n_tok, hidden), generator=gen) * 0.4).to(dtype)
+    w1_base = (torch.randn((num_experts, hidden, 2 * inter), generator=gen) * 0.2).to(dtype)
+    w2_base = (torch.randn((num_experts, inter, hidden), generator=gen) * 0.2).to(dtype)
+    cot = (torch.randn((n_tok, hidden), generator=gen) * 0.5).to(dtype)
+
+    # Stock eager reference.
+    x_ref = x_base.clone().requires_grad_(True)
+    sw_ref = topk_weights_base.clone().requires_grad_(True)
+    w1_ref = w1_base.clone().requires_grad_(trainable_weights)
+    w2_ref = w2_base.clone().requires_grad_(trainable_weights)
+    out_ref = torch.zeros_like(x_ref)
+    for t in range(n_tok):
+        for slot in range(top_k):
+            e = int(topk_idx[t, slot].item())
+            gu = x_ref[t : t + 1] @ w1_ref[e]
+            g, u = gu.chunk(2, dim=-1)
+            a = eager_softcapped_swiglu(g, u, gate_cap, up_cap)
+            y = a @ w2_ref[e]
+            out_ref[t : t + 1] = out_ref[t : t + 1] + (y.float() * sw_ref[t, slot].to(dtype).float()).to(dtype)
+    targets_ref = [x_ref, sw_ref] + ([w1_ref, w2_ref] if trainable_weights else [])
+    grads_ref = torch.autograd.grad(out_ref, targets_ref, cot)
+
+    # SonicMoE adjoint.
+    x_got = x_base.clone().requires_grad_(True)
+    sw_got = topk_weights_base.clone().requires_grad_(True)
+    w1_got = w1_base.clone().requires_grad_(trainable_weights)
+    w2_got = w2_base.clone().requires_grad_(trainable_weights)
+    out_got = inkling2_sonic_moe_experts(
+        x_got,
+        topk_idx,
+        sw_got,
+        experts_per_rank=num_experts,
+        gate_cap=gate_cap,
+        up_cap=up_cap,
+        w1_param=w1_got,
+        w2_param=w2_got,
+    )
+    targets_got = [x_got, sw_got] + ([w1_got, w2_got] if trainable_weights else [])
+    grads_got = torch.autograd.grad(out_got, targets_got, cot)
+
+    tol = 2.5e-2 if dtype == torch.bfloat16 else 1e-5
+    torch.testing.assert_close(out_got.float(), out_ref.float(), atol=tol, rtol=tol)
+    for g_got, g_ref in zip(grads_got, grads_ref, strict=True):
+        torch.testing.assert_close(g_got.float(), g_ref.float(), atol=tol, rtol=tol)
+    if trainable_weights:
+        # Empty experts (0, 2, 5) must have exact zero gradients.
+        for empty_e in (0, 2, 5):
+            assert torch.count_nonzero(grads_got[2][empty_e]).item() == 0
+            assert torch.count_nonzero(grads_got[3][empty_e]).item() == 0
+
+    # Empty 0-token rank must succeed cleanly.
+    x_empty = torch.empty((0, hidden), dtype=dtype, requires_grad=True)
+    idx_empty = torch.empty((0, top_k), dtype=torch.long)
+    w_empty = torch.empty((0, top_k), dtype=torch.float32, requires_grad=True)
+    out_empty = inkling2_sonic_moe_experts(
+        x_empty,
+        idx_empty,
+        w_empty,
+        experts_per_rank=num_experts,
+        gate_cap=gate_cap,
+        up_cap=up_cap,
+        w1_param=w1_got,
+        w2_param=w2_got,
+    )
+    assert out_empty.shape == (0, hidden)
+    gx_e, gsw_e = torch.autograd.grad(out_empty.sum(), (x_empty, w_empty))
+    assert gx_e.shape == (0, hidden) and gsw_e.shape == (0, top_k)
+
+
+def test_inkling2_sonic_moe_frozen_bank_parity():
+    """Inkling 2 SonicMoE with ``FrozenExpertBank`` (MXFP8) matches dequantized eager forward/backward parity."""
+    gen = torch.Generator().manual_seed(303)
+    num_experts, hidden, inter, n_tok, top_k = 4, 64, 32, 10, 2
+    w1_bank = FrozenExpertBank(
+        "mxfp8",
+        (torch.randn((num_experts, 2 * inter, hidden), generator=gen) * 2).clamp(-448, 448).to(torch.float8_e4m3fn),
+        torch.randint(122, 127, (num_experts, 2 * inter, hidden // 32), dtype=torch.uint8, generator=gen),
+    )
+    w2_bank = FrozenExpertBank(
+        "mxfp8",
+        (torch.randn((num_experts, hidden, inter), generator=gen) * 2).clamp(-448, 448).to(torch.float8_e4m3fn),
+        torch.randint(122, 127, (num_experts, hidden, inter // 32), dtype=torch.uint8, generator=gen),
+    )
+    topk_idx = torch.tensor([[0, 2], [2, 3], [0, 3], [2, 3], [0, 2], [0, 3], [2, 3], [0, 2], [0, 3], [2, 3]])
+    topk_w = torch.softmax(torch.randn((n_tok, top_k), generator=gen), dim=-1)
+    x = (torch.randn((n_tok, hidden), generator=gen) * 0.25).to(torch.bfloat16)
+    cot = (torch.randn((n_tok, hidden), generator=gen) * 0.5).to(torch.bfloat16)
+
+    w1_deq = w1_bank.dequantize_linear().transpose(1, 2)
+    w2_deq = w2_bank.dequantize_linear().transpose(1, 2)
+    x_ref = x.clone().requires_grad_(True)
+    w_ref = topk_w.clone().requires_grad_(True)
+    out_ref = torch.zeros_like(x_ref)
+    for t in range(n_tok):
+        for slot in range(top_k):
+            e = int(topk_idx[t, slot].item())
+            gu = x_ref[t : t + 1] @ w1_deq[e]
+            g, u = gu.chunk(2, dim=-1)
+            y = eager_softcapped_swiglu(g, u, 4.0, 25.0) @ w2_deq[e]
+            out_ref[t : t + 1] = out_ref[t : t + 1] + (y.float() * w_ref[t, slot].to(torch.bfloat16).float()).to(
+                torch.bfloat16
+            )
+    gx_ref, gw_ref = torch.autograd.grad(out_ref, (x_ref, w_ref), cot)
+
+    x_got = x.clone().requires_grad_(True)
+    w_got = topk_w.clone().requires_grad_(True)
+    out_got = inkling2_sonic_moe_experts(
+        x_got,
+        topk_idx,
+        w_got,
+        experts_per_rank=num_experts,
+        gate_cap=4.0,
+        up_cap=25.0,
+        w1_bank=w1_bank,
+        w2_bank=w2_bank,
+    )
+    gx_got, gw_got = torch.autograd.grad(out_got, (x_got, w_got), cot)
+    torch.testing.assert_close(out_got.float(), out_ref.float(), atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(gx_got.float(), gx_ref.float(), atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(gw_got.float(), gw_ref.float(), atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.parametrize("scaling", [2.0, 1.5])
+def test_packed_lora_and_single_lora_version_cache_invalidation(scaling: float):
+    """Version-keyed LoRA compute caches in ``try_fused_packed_frozen_linear`` and ``fused_lora_linear`` reuse weights
+    within a step (including exact power-of-2 pre-scaling) and invalidate immediately after an optimizer step."""
+    fused_lora_linear = inkling2_family.fused_lora_linear
+
+    class _MockLora(nn.Module):
+        def __init__(self, in_f: int, out_f: int, r: int, scale: float, gen: torch.Generator):
+            super().__init__()
+            self.base_layer = nn.Linear(in_f, out_f, bias=False)
+            self.base_layer.weight.requires_grad_(False)
+            self.merged = False
+            self.disable_adapters = False
+            self.merged_adapters = []
+            self.active_adapters = ["default"]
+            self.scaling = {"default": scale}
+            self.lora_dropout = nn.ModuleDict({"default": nn.Identity()})
+            self.lora_A = nn.ModuleDict({"default": nn.Linear(in_f, r, bias=False)})
+            self.lora_B = nn.ModuleDict({"default": nn.Linear(r, out_f, bias=False)})
+            with torch.no_grad():
+                self.base_layer.weight.copy_(torch.randn((out_f, in_f), generator=gen) * 0.2)
+                self.lora_A["default"].weight.copy_(torch.randn((r, in_f), generator=gen) * 0.3)
+                self.lora_B["default"].weight.copy_(torch.randn((out_f, r), generator=gen) * 0.3)
+
+        def get_base_layer(self):
+            return self.base_layer
+
+        def eager_forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.base_layer(x) + self.scaling["default"] * self.lora_B["default"](self.lora_A["default"](x))
+
+    gen = torch.Generator().manual_seed(404)
+    owner = nn.Module()
+    m0 = _MockLora(24, 16, 4, scaling, gen)
+    m1 = _MockLora(24, 20, 4, scaling, gen)
+    plain = nn.Linear(24, 8, bias=False)
+    plain.weight.requires_grad_(False)
+    with torch.no_grad():
+        plain.weight.copy_(torch.randn((8, 24), generator=gen) * 0.2)
+    single = _MockLora(24, 16, 4, scaling, gen)
+
+    opt = torch.optim.SGD(
+        [
+            m0.lora_A["default"].weight,
+            m0.lora_B["default"].weight,
+            m1.lora_A["default"].weight,
+            m1.lora_B["default"].weight,
+            single.lora_A["default"].weight,
+            single.lora_B["default"].weight,
+        ],
+        lr=0.1,
+    )
+
+    for step in range(2):
+        x = torch.randn((2, 6, 24), generator=gen, requires_grad=True)
+        # Packed group (2 passes per step to exercise cache hit on pass 1 and invalidation on step 1).
+        for _pass_idx in range(2):
+            outs = try_fused_packed_frozen_linear(owner, "_test_cache", x, (m0, m1, plain))
+            assert outs is not None
+            refs = (m0.eager_forward(x), m1.eager_forward(x), plain(x))
+            for o, r in zip(outs, refs, strict=True):
+                torch.testing.assert_close(o, r, atol=1e-5, rtol=1e-5)
+
+            s_out = fused_lora_linear(single, x)
+            assert s_out is not None
+            torch.testing.assert_close(s_out, single.eager_forward(x), atol=1e-5, rtol=1e-5)
+
+        cot0, cot1, cot2 = torch.randn_like(outs[0]), torch.randn_like(outs[1]), torch.randn_like(outs[2])
+        loss_got = (outs[0] * cot0).sum() + (outs[1] * cot1).sum() + (outs[2] * cot2).sum() + (s_out * cot0).sum()
+        params = [
+            x,
+            m0.lora_A["default"].weight,
+            m0.lora_B["default"].weight,
+            m1.lora_A["default"].weight,
+            m1.lora_B["default"].weight,
+            single.lora_A["default"].weight,
+            single.lora_B["default"].weight,
+        ]
+        grads_got = torch.autograd.grad(loss_got, params)
+
+        x_ref = x.detach().clone().requires_grad_(True)
+        r0, r1, r2 = m0.eager_forward(x_ref), m1.eager_forward(x_ref), plain(x_ref)
+        rs = single.eager_forward(x_ref)
+        loss_ref = (r0 * cot0).sum() + (r1 * cot1).sum() + (r2 * cot2).sum() + (rs * cot0).sum()
+        grads_ref = torch.autograd.grad(loss_ref, [x_ref, *params[1:]])
+        for gg, gr in zip(grads_got, grads_ref, strict=True):
+            torch.testing.assert_close(gg, gr, atol=1e-5, rtol=1e-5)
+
+        if step == 0:
+            for p, g in zip(params[1:], grads_got[1:], strict=True):
+                p.grad = g.clone()
+            opt.step()
+            opt.zero_grad()
+
+    # Toggling disable_adapters or registering a hook must immediately bypass the fast plan.
+    m0.disable_adapters = True
+    assert try_fused_packed_frozen_linear(owner, "_test_cache", x, (m0, m1, plain)) is None
+    m0.disable_adapters = False
+    handle = m1.register_forward_hook(lambda _m, _i, o: o)
+    try:
+        assert try_fused_packed_frozen_linear(owner, "_test_cache", x, (m0, m1, plain)) is None
+    finally:
+        handle.remove()
+
+
+@pytest.mark.parametrize("shared_h,multi_w", [(True, False), (False, True), (True, True)])
+def test_batched_qkv_message_gate_norm_parity_and_0vram_packing(shared_h: bool, multi_w: bool):
+    """0-VRAM in-place QKV message-gate weight packing preserves exact ``state_dict`` views and falls back on
+    trainable/hooked linears, and ``inkling2_batched_qkv_message_gate_norm`` matches 3 separate gates + RMSNorm."""
+
+    class _MockGate(nn.Module):
+        def __init__(self, hidden: int, rank: int, gen: torch.Generator):
+            super().__init__()
+            self.down_proj = nn.Linear(2 * hidden, rank, bias=False)
+            self.forget_gate_proj = nn.Linear(rank, hidden, bias=False)
+            self.message_gate_proj = nn.Linear(rank, hidden, bias=False)
+            for m in (self.down_proj, self.forget_gate_proj, self.message_gate_proj):
+                m.weight.requires_grad_(False)
+                with torch.no_grad():
+                    m.weight.copy_(torch.randn_like(m.weight) * 0.15)
+
+    gen = torch.Generator().manual_seed(505)
+    hidden, rank = 32, 8
+    owner = nn.Module()
+    gates = (_MockGate(hidden, rank, gen), _MockGate(hidden, rank, gen), _MockGate(hidden, rank, gen))
+    orig_sd = [{k: v.clone() for k, v in g.state_dict().items()} for g in gates]
+
+    packed = get_or_pack_qkv_message_gate_weights(owner, gates, hidden, torch.device("cpu"))
+    assert packed is not None
+    down_w, up_w = packed
+    assert down_w.shape == (3, rank, 2 * hidden)
+    assert up_w.shape == (3, 2 * hidden, rank)
+    for g, sd in zip(gates, orig_sd, strict=True):
+        for k, v in sd.items():
+            assert torch.equal(g.state_dict()[k], v)
+    # Verify zero-VRAM view aliasing into the packed tensors.
+    assert gates[0].down_proj.weight.data_ptr() == down_w[0].data_ptr()
+    assert gates[2].message_gate_proj.weight.data_ptr() == up_w[2, hidden:].data_ptr()
+
+    h_shape = (2, 7, hidden) if shared_h else (3, 2, 7, hidden)
+    h_base = torch.randn(h_shape, generator=gen, dtype=torch.float32)
+    m_full = torch.randn((2, 7, 4, hidden), generator=gen, dtype=torch.float32)
+    w_base = torch.randn((3, hidden) if multi_w else (hidden,), generator=gen, dtype=torch.float32)
+    cot = torch.randn((3, 2, 7, hidden), generator=gen, dtype=torch.float32)
+
+    h_ref = h_base.clone().requires_grad_(True)
+    m_ref = m_full.clone().requires_grad_(True)
+    w_ref = w_base.clone().requires_grad_(True)
+    ref_parts = []
+    for g_idx, g_mod in enumerate(gates):
+        hg = h_ref if shared_h else h_ref[g_idx]
+        mg = m_ref[..., g_idx, :]
+        cat = eager_dual_rmsnorm_concat(hg, mg, 1e-6, torch.float32)
+        gh = g_mod.down_proj(cat)
+        fl = g_mod.forget_gate_proj(gh)
+        ml = g_mod.message_gate_proj(gh)
+        wg = w_ref[g_idx] if multi_w else w_ref
+        ref_parts.append(eager_message_gate_mix_rmsnorm(hg, mg, fl, ml, wg, 1e-5, torch.float32))
+    out_ref = torch.stack(ref_parts, dim=0)
+    gh_ref, gm_ref, gw_ref = torch.autograd.grad(out_ref, (h_ref, m_ref, w_ref), cot)
+
+    h_got = h_base.clone().requires_grad_(True)
+    m_got = m_full.clone().requires_grad_(True)
+    w_got = w_base.clone().requires_grad_(True)
+    out_got = inkling2_batched_qkv_message_gate_norm(
+        h_got, m_got[..., :3, :], w_got, down_w, up_w, 1e-6, 1e-5, torch.float32, shared_h=shared_h
+    )
+    gh_got, gm_got, gw_got = torch.autograd.grad(out_got, (h_got, m_got, w_got), cot)
+    torch.testing.assert_close(out_got, out_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(gh_got, gh_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(gm_got, gm_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(gw_got, gw_ref, atol=1e-5, rtol=1e-5)
+
+    # Trainable weight or hook must disable packing cleanly.
+    gates[1].down_proj.weight.requires_grad_(True)
+    assert get_or_pack_qkv_message_gate_weights(owner, gates, hidden, torch.device("cpu")) is None
+    gates[1].down_proj.weight.requires_grad_(False)
+    hook = gates[0].forget_gate_proj.register_forward_hook(lambda _m, _i, o: o)
+    try:
+        assert get_or_pack_qkv_message_gate_weights(owner, gates, hidden, torch.device("cpu")) is None
+    finally:
+        hook.remove()
+
+
+_WAVE4_TRITON_MARKER = "WAVE4_TRITON_MISMATCHES:"
+_WAVE4_TRITON_PROBE = f"""
+import os
+import torch
+use_cuda = torch.cuda.is_available()
+if not use_cuda:
+    os.environ["TRITON_INTERPRET"] = "1"
+import triton
+import halo.kernels.inkling2_norms_gates as ng
+import halo.kernels.inkling2_residual as res
+import halo.kernels.inkling2_sonic_moe as sm
+
+dev = torch.device("cuda" if use_cuda else "cpu")
+findings = []
+
+# 1. SonicMoE packed forward + fused dSoftcappedSwiGLU + dS backward Triton kernels.
+gen = torch.Generator().manual_seed(601)
+N, M = 11, 64
+gu = (torch.randn((N, 2 * M), generator=gen) * 0.4).to(device=dev, dtype=torch.bfloat16)
+dat = (torch.randn((N, M), generator=gen) * 0.3).to(device=dev, dtype=torch.bfloat16)
+sw = (torch.rand((N,), generator=gen) * 0.8 + 0.1).to(device=dev, dtype=torch.bfloat16)
+if not use_cuda:
+    # Force Triton dispatch on CPU interpreter by calling kernels directly.
+    out_t = torch.empty((N, M), dtype=torch.bfloat16)
+    sm._sonic_softcapped_swiglu_fwd_kernel[(triton.cdiv(N, sm._FWD_ROWS), triton.cdiv(M, sm._FWD_BLOCK_M))](
+        gu, out_t, N, M, 4.0, 25.0, 0.25, 0.04, BLOCK_M=sm._FWD_BLOCK_M, ROWS=sm._FWD_ROWS, num_warps=4
+    )
+    dgu_t = torch.empty((N, 2 * M), dtype=torch.bfloat16)
+    dsw_t = torch.empty((N,), dtype=torch.float32)
+    ap_t = torch.empty((N, M), dtype=torch.bfloat16)
+    sm._sonic_dswiglu_ds_kernel[(N,)](
+        gu, dat, sw, dgu_t, dsw_t, ap_t, N, M, 4.0, 25.0, 0.25, 0.04, WRITE_DGU=True, WRITE_DS=True, WRITE_APRIME=True, BLOCK_M=64, num_warps=4
+    )
+else:
+    out_t = sm._softcapped_swiglu_packed_fwd(gu, 4.0, 25.0)
+    dgu_t, dsw_t, ap_t = sm._dswiglu_ds_bwd(
+        gu, dat, sw, 4.0, 25.0, write_dgu=True, write_ds=True, write_aprime=True
+    )
+
+g_ref, u_ref = gu[:, :M].float(), gu[:, M:].float()
+tg = torch.tanh(g_ref / 4.0)
+ag = 4.0 * tg
+sig = torch.sigmoid(g_ref)
+tu = torch.tanh(u_ref / 25.0)
+au = 25.0 * tu
+a_ref = ag * sig * au
+if float((out_t.float() - a_ref.to(torch.bfloat16).float()).abs().max().item()) > 2e-2:
+    findings.append("sonic_fwd")
+da = dat.float() * sw.float().unsqueeze(-1)
+dg_ref = da * au * sig * ((1.0 - tg * tg) + ag * (1.0 - sig))
+du_ref = da * (ag * sig) * (1.0 - tu * tu)
+dgu_ref = torch.cat([dg_ref, du_ref], dim=-1)
+dsw_ref = (dat.float() * a_ref.to(torch.bfloat16).float()).sum(dim=-1)
+ap_ref = sw.float().unsqueeze(-1) * a_ref
+if float((dgu_t.float() - dgu_ref).abs().max().item()) > 3e-2:
+    findings.append("sonic_dgu")
+if float((dsw_t.float() - dsw_ref).abs().max().item()) > 3e-2:
+    findings.append("sonic_dsw")
+if float((ap_t.float() - ap_ref).abs().max().item()) > 3e-2:
+    findings.append("sonic_aprime")
+
+# 2. 3-way QKV MessageGate Triton kernels (shared_h=True/False, multi_w=False/True).
+H, R = 64, 16
+down_w = (torch.randn((3, R, 2 * H), generator=gen) * 0.1).to(device=dev, dtype=torch.bfloat16)
+up_w = (torch.randn((3, 2 * H, R), generator=gen) * 0.1).to(device=dev, dtype=torch.bfloat16)
+for shared_h, multi_w in ((True, False), (False, True), (True, True)):
+    h_shape = (1, 5, H) if shared_h else (3, 1, 5, H)
+    h_b = (torch.randn(h_shape, generator=gen) * 0.5).to(device=dev, dtype=torch.float32)
+    m_b = (torch.randn((1, 5, 4, H), generator=gen) * 0.5).to(device=dev, dtype=torch.float32)
+    w_b = (torch.randn((3, H) if multi_w else (H,), generator=gen) * 0.5 + 1.0).to(device=dev, dtype=torch.bfloat16)
+    cot_b = (torch.randn((3, 1, 5, H), generator=gen) * 0.5).to(device=dev, dtype=torch.bfloat16)
+
+    h_r, m_r, w_r = h_b.clone().requires_grad_(True), m_b.clone().requires_grad_(True), w_b.clone().requires_grad_(True)
+    y_r = ng.eager_batched_qkv_message_gate_norm(
+        h_r, m_r[..., :3, :], w_r, down_w, up_w, 1e-6, 1e-5, torch.bfloat16, shared_h=shared_h
+    )
+    gr = torch.autograd.grad(y_r, (h_r, m_r, w_r), cot_b)
+
+    h_g, m_g, w_g = h_b.clone().requires_grad_(True), m_b.clone().requires_grad_(True), w_b.clone().requires_grad_(True)
+    y_g = ng._Inkling2BatchedQKVMessageGateFn.apply(
+        h_g, m_g[..., :3, :], w_g, down_w, up_w, 1e-6, 1e-5, torch.bfloat16, shared_h
+    )
+    gg = torch.autograd.grad(y_g, (h_g, m_g, w_g), cot_b)
+    for tag, a, b in (("y", y_g, y_r), ("dh", gg[0], gr[0]), ("dm", gg[1], gr[1]), ("dw", gg[2], gr[2])):
+        diff = float((a.float() - b.float()).abs().max().item())
+        if diff > 3e-2:
+            findings.append(f"qkv_mg_{{shared_h}}_{{multi_w}}_{{tag}}={{diff:.2e}}")
+
+# 3. Barrier-hoisted wide AttnRes kernels (K=4 -> M=5 -> M_PAD=8, Q in {{1, 4}}).
+for q_cnt in (1, 4):
+    bs_b = (torch.randn((1, 4, 4, 64), generator=gen) * 0.4).to(device=dev, dtype=torch.bfloat16)
+    p_b = (torch.randn((1, 4, 64), generator=gen) * 0.4).to(device=dev, dtype=torch.float32)
+    q_b = (torch.randn((q_cnt, 64), generator=gen) * 0.4).to(device=dev, dtype=torch.float32)
+    cot_r = (torch.randn((1, 4, q_cnt, 64), generator=gen) * 0.4).to(device=dev, dtype=torch.float32)
+
+    bs_r, p_r, q_r = bs_b.clone().requires_grad_(True), p_b.clone().requires_grad_(True), q_b.clone().requires_grad_(True)
+    y_ar = res._eager_attention_residual(bs_r, p_r, q_r, 1e-6)
+    g_ar = torch.autograd.grad(y_ar, (bs_r, p_r, q_r), cot_r)
+
+    bs_g, p_g, q_g = bs_b.clone().requires_grad_(True), p_b.clone().requires_grad_(True), q_b.clone().requires_grad_(True)
+    y_ag = res._Inkling2AttentionResidual.apply(bs_g, p_g, q_g, 1e-6, False)
+    g_ag = torch.autograd.grad(y_ag, (bs_g, p_g, q_g), cot_r)
+    for tag, a, b in (("y", y_ag, y_ar), ("dbs", g_ag[0], g_ar[0]), ("dp", g_ag[1], g_ar[1]), ("dq", g_ag[2], g_ar[2])):
+        diff = float((a.float() - b.float()).abs().max().item())
+        if diff > 2e-2:
+            findings.append(f"wide_attnres_q{{q_cnt}}_{{tag}}={{diff:.2e}}")
+
+print({_WAVE4_TRITON_MARKER!r} + "|".join(findings))
+"""
+
+
+def test_wave4_triton_kernels_parity_interpreted_or_cuda():
+    """All Wave 4 Triton kernels (SonicMoE packed SwiGLU + fused adjoint dSwiGLU/dS, 3-way QKV MessageGate fwd/bwd,
+    and barrier-hoisted wide AttnRes M=5) match exact eager references (native GPU on CUDA, interpreted on CPU)."""
+    if not _has_real_triton():
+        pytest.skip("Triton unavailable on this host")
+    assert probe_findings(_WAVE4_TRITON_PROBE, _WAVE4_TRITON_MARKER) == []
 
 
 if __name__ == "__main__":

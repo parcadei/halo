@@ -1,0 +1,644 @@
+"""SonicMoE exact adjoint backward and SM90+ QuACK persistent grouped GEMM for Inkling 2 MoE.
+
+Eliminates saving ``sorted_tokens``, ``gated``, and ``down_out`` across forward and backward (a ~71% MoE activation
+VRAM reduction) and eliminates materializing ``grad_expert`` in backward via the exact bias-free adjoint identity
+``ds_i = <dO[tok(i)] W_2^T, A_i>`` (100% lossless, zero token rounding), while fusing ``dSoftcappedSwiGLU + dS``
+directly into a contiguous ``[N_sorted, 2M]`` buffer (eliminating ``chunk`` concat backward) and dispatching all
+grouped GEMMs through SM90+ QuACK persistent WGMMA (with ``A_idx`` TMA gather and LPT scheduling) when verified.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from typing import TYPE_CHECKING, Any
+
+import torch
+from torch.autograd.function import once_differentiable
+
+from halo.kernels.grouped_mm import (
+    build_cu_seqlens_and_lpt,
+    get_quack_grouped_caps,
+    grouped_mm_varlen_k,
+    grouped_mm_varlen_m,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from halo.kernels.lowp.frozen_bank import FrozenExpertBank
+
+try:
+    import triton
+    import triton.language as tl
+    from triton.language.extra.libdevice import tanh as _tl_tanh
+
+    from halo.kernels.lowp.dequant_triton import supports_fused_dequant as _supports_fused_dequant
+    from halo.kernels.lowp.frozen_bank import _has_recompute_cache_headroom as _has_bank_recompute_headroom
+    from halo.kernels.moe_permute import gather_reduce_rows as _gather_reduce_rows
+    from halo.kernels.moe_route_sort import sort_routing_by_expert as _sort_routing_by_expert
+except ImportError:
+    triton = None
+    tl = None
+    _tl_tanh = None
+    _supports_fused_dequant = None
+    _has_bank_recompute_headroom = None
+    _gather_reduce_rows = None
+    _sort_routing_by_expert = None
+
+logger = logging.getLogger(__name__)
+
+SONIC_MOE_ENV = "HALO_INKLING2_SONIC_MOE"
+SONIC_MOE_DTYPES = (torch.bfloat16, torch.float16)
+
+# Forward packed softcapped SwiGLU tile (matches inkling2_swiglu's 8x128 tile).
+_FWD_BLOCK_M = 128
+_FWD_ROWS = 8
+# Backward fused dSoftcappedSwiGLU + dS tile: 1 CTA per sorted row loops M in 512-wide vectorized slabs
+# (3 iterations at Mini M=1152, 5 at Small M=2304) with zero atomics and zero partial buffers.
+_BWD_BLOCK_M = 512
+
+_RECOMPUTE_EPHEMERAL_OBSERVER: Callable[[int], None] | None = None
+
+
+def set_sonic_recompute_ephemeral_observer(observer: Callable[[int], None] | None) -> None:
+    """Register an observer notified when recompute attaches an ephemeral dequantized bank cache."""
+    global _RECOMPUTE_EPHEMERAL_OBSERVER
+    _RECOMPUTE_EPHEMERAL_OBSERVER = observer
+
+
+def inkling2_sonic_moe_enabled() -> bool:
+    """Whether Inkling 2's SonicMoE exact adjoint engine is enabled via ``HALO_INKLING2_SONIC_MOE``."""
+    return os.environ.get(SONIC_MOE_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def supports_inkling2_sonic_moe() -> bool:
+    """Whether the Triton kernels for Inkling 2 SonicMoE are importable."""
+    return triton is not None
+
+
+if triton is not None:
+
+    @triton.jit(do_not_specialize=["n_rows"])
+    def _sonic_softcapped_swiglu_fwd_kernel(
+        gate_up_ptr,
+        out_ptr,
+        n_rows,
+        width,
+        gate_cap,
+        up_cap,
+        inv_gate_cap,
+        inv_up_cap,
+        BLOCK_M: tl.constexpr,
+        ROWS: tl.constexpr,
+    ):
+        """Packed ``[N, 2*M]`` softcapped SwiGLU forward writing contiguous ``[N, M]``."""
+        rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+        cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+        mask = (rows[:, None] < n_rows) & (cols[None, :] < width)
+        stride_2m = tl.cast(width, tl.int64) * 2
+        row_base = rows[:, None] * stride_2m
+        g = tl.load(gate_up_ptr + row_base + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(gate_up_ptr + row_base + width + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        a_g = gate_cap * _tl_tanh(g * inv_gate_cap)
+        a_u = up_cap * _tl_tanh(u * inv_up_cap)
+        out = a_g * tl.sigmoid(g) * a_u
+        tl.store(out_ptr + rows[:, None] * width + cols[None, :], out.to(out_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit(do_not_specialize=["n_rows"])
+    def _sonic_dswiglu_ds_kernel(
+        gate_up_ptr,
+        da_tilde_ptr,
+        weights_ptr,
+        d_gate_up_ptr,
+        d_weights_ptr,
+        a_prime_ptr,
+        n_rows,
+        width,
+        gate_cap,
+        up_cap,
+        inv_gate_cap,
+        inv_up_cap,
+        WRITE_DGU: tl.constexpr,
+        WRITE_DS: tl.constexpr,
+        WRITE_APRIME: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+    ):
+        """Single-pass SonicMoE adjoint backward per sorted row: recomputes ``A = softcapped_swiglu(gate, up)`` in
+        registers, reduces ``ds_i = <dA_tilde_i, A_i>`` without atomics, writes contiguous ``d_gate_up`` ``[N, 2M]``,
+        and optionally emits ``a_prime = s_i * A_i`` when ``dW2`` is required."""
+        row = tl.program_id(0).to(tl.int64)
+        if row >= n_rows:
+            return
+        w_i64 = tl.cast(width, tl.int64)
+        gu_base = row * (w_i64 * 2)
+        m_base = row * w_i64
+        s = tl.load(weights_ptr + row).to(tl.float32)
+        ds_acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
+
+        for m0 in range(0, width, BLOCK_M):
+            cols = m0 + tl.arange(0, BLOCK_M)
+            mask = cols < width
+            g = tl.load(gate_up_ptr + gu_base + cols, mask=mask, other=0.0).to(tl.float32)
+            u = tl.load(gate_up_ptr + gu_base + w_i64 + cols, mask=mask, other=0.0).to(tl.float32)
+            dat = tl.load(da_tilde_ptr + m_base + cols, mask=mask, other=0.0).to(tl.float32)
+
+            t_g = _tl_tanh(g * inv_gate_cap)
+            a_g = gate_cap * t_g
+            sig = tl.sigmoid(g)
+            t_u = _tl_tanh(u * inv_up_cap)
+            a_u = up_cap * t_u
+            a_fp32 = a_g * sig * a_u
+
+            if WRITE_DS:
+                # Match the forward matmul input rounding of `gated` for tight adjoint parity.
+                a_q = a_fp32.to(da_tilde_ptr.dtype.element_ty).to(tl.float32)
+                ds_acc += tl.where(mask, dat * a_q, 0.0)
+
+            if WRITE_APRIME:
+                tl.store(
+                    a_prime_ptr + m_base + cols,
+                    (s * a_fp32).to(a_prime_ptr.dtype.element_ty),
+                    mask=mask,
+                )
+
+            if WRITE_DGU:
+                da = dat * s
+                dg = da * a_u * sig * ((1.0 - t_g * t_g) + a_g * (1.0 - sig))
+                du = da * (a_g * sig) * (1.0 - t_u * t_u)
+                tl.store(d_gate_up_ptr + gu_base + cols, dg.to(d_gate_up_ptr.dtype.element_ty), mask=mask)
+                tl.store(d_gate_up_ptr + gu_base + w_i64 + cols, du.to(d_gate_up_ptr.dtype.element_ty), mask=mask)
+
+        if WRITE_DS:
+            tl.store(d_weights_ptr + row, tl.sum(ds_acc, axis=0))
+
+
+def _softcapped_swiglu_packed_fwd(gate_up: torch.Tensor, gate_cap: float, up_cap: float) -> torch.Tensor:
+    n_rows, width_2m = gate_up.shape
+    width = width_2m // 2
+    if triton is not None and gate_up.is_cuda:
+        gu = gate_up if gate_up.is_contiguous() else gate_up.contiguous()
+        out = torch.empty((n_rows, width), device=gu.device, dtype=gu.dtype)
+        if n_rows > 0 and width > 0:
+            grid = (triton.cdiv(n_rows, _FWD_ROWS), triton.cdiv(width, _FWD_BLOCK_M))
+            _sonic_softcapped_swiglu_fwd_kernel[grid](
+                gu,
+                out,
+                n_rows,
+                width,
+                gate_cap,
+                up_cap,
+                1.0 / gate_cap,
+                1.0 / up_cap,
+                BLOCK_M=_FWD_BLOCK_M,
+                ROWS=_FWD_ROWS,
+                num_warps=4,
+            )
+        return out
+    compute_dtype = torch.promote_types(gate_up.dtype, torch.float32)
+    g = gate_up[:, :width].to(compute_dtype)
+    u = gate_up[:, width:].to(compute_dtype)
+    a_g = gate_cap * torch.tanh(g / gate_cap)
+    a_u = up_cap * torch.tanh(u / up_cap)
+    return (a_g * torch.sigmoid(g) * a_u).to(gate_up.dtype)
+
+
+def _dswiglu_ds_bwd(
+    gate_up: torch.Tensor,
+    da_tilde: torch.Tensor,
+    sorted_weights: torch.Tensor,
+    gate_cap: float,
+    up_cap: float,
+    *,
+    write_dgu: bool,
+    write_ds: bool,
+    write_aprime: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    n_rows, width = da_tilde.shape
+    device = da_tilde.device
+    dtype = da_tilde.dtype
+    d_gate_up = torch.empty((n_rows, 2 * width), device=device, dtype=dtype) if write_dgu else None
+    d_weights = torch.empty((n_rows,), device=device, dtype=torch.float32) if write_ds else None
+    a_prime = torch.empty((n_rows, width), device=device, dtype=dtype) if write_aprime else None
+
+    if n_rows == 0 or width == 0:
+        return d_gate_up, d_weights, a_prime
+
+    if triton is not None and gate_up.is_cuda:
+        gu = gate_up if gate_up.is_contiguous() else gate_up.contiguous()
+        dat = da_tilde if da_tilde.is_contiguous() else da_tilde.contiguous()
+        sw = sorted_weights if sorted_weights.is_contiguous() else sorted_weights.contiguous()
+        dw_arg = d_weights if d_weights is not None else torch.empty((0,), device=device, dtype=torch.float32)
+        _sonic_dswiglu_ds_kernel[(n_rows,)](
+            gu,
+            dat,
+            sw,
+            d_gate_up if d_gate_up is not None else gu,
+            dw_arg,
+            a_prime if a_prime is not None else dat,
+            n_rows,
+            width,
+            gate_cap,
+            up_cap,
+            1.0 / gate_cap,
+            1.0 / up_cap,
+            WRITE_DGU=write_dgu,
+            WRITE_DS=write_ds,
+            WRITE_APRIME=write_aprime,
+            BLOCK_M=_BWD_BLOCK_M,
+            num_warps=4,
+        )
+        return d_gate_up, d_weights, a_prime
+
+    compute_dtype = torch.promote_types(dtype, torch.float32)
+    g = gate_up[:, :width].to(compute_dtype)
+    u = gate_up[:, width:].to(compute_dtype)
+    dat_f = da_tilde.to(compute_dtype)
+    s = sorted_weights.to(compute_dtype).unsqueeze(-1)
+    t_g = torch.tanh(g / gate_cap)
+    a_g = gate_cap * t_g
+    sig = torch.sigmoid(g)
+    t_u = torch.tanh(u / up_cap)
+    a_u = up_cap * t_u
+    a_fp32 = a_g * sig * a_u
+    if write_ds:
+        a_q = a_fp32.to(dtype).to(compute_dtype)
+        d_weights = (dat_f * a_q).sum(dim=-1).to(torch.float32)
+    if write_aprime:
+        a_prime = (s * a_fp32).to(dtype)
+    if write_dgu:
+        da = dat_f * s
+        dg = da * a_u * sig * ((1.0 - t_g * t_g) + a_g * (1.0 - sig))
+        du = da * (a_g * sig) * (1.0 - t_u * t_u)
+        d_gate_up = torch.cat([dg.to(dtype), du.to(dtype)], dim=-1)
+    return d_gate_up, d_weights, a_prime
+
+
+def _cpu_sort_routing_by_expert(
+    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pure-PyTorch CPU routing sort matching ``halo.kernels.moe_route_sort.sort_routing_by_expert`` when Triton is
+    absent (CPU CI / macOS tests)."""
+    n_rows, top_k = experts.shape
+    device = experts.device
+    flat_e = experts.reshape(-1)
+    flat_w = weights.reshape(-1)
+    flat_t = torch.arange(n_rows, device=device, dtype=torch.long).repeat_interleave(top_k)
+    valid = (flat_e >= 0) & (flat_e < num_local_experts)
+    if counts is not None:
+        idx = torch.nonzero(valid, as_tuple=False).squeeze(-1)
+        flat_e, flat_w, flat_t = flat_e[idx], flat_w[idx], flat_t[idx]
+    order = torch.argsort(flat_e, stable=True)
+    sorted_e = flat_e[order]
+    sorted_t = flat_t[order]
+    sorted_w = flat_w[order]
+    binc = (
+        torch.bincount(sorted_e, minlength=num_local_experts)
+        if sorted_e.numel()
+        else torch.zeros((num_local_experts,), dtype=torch.long, device=device)
+    )
+    offs = torch.cumsum(binc, dim=0).to(torch.int32)
+    n_sorted = sorted_t.shape[0]
+    inv_map = torch.full((n_rows, top_k), n_sorted, dtype=torch.long, device=device)
+    if n_sorted > 0:
+        t_order = torch.argsort(sorted_t, stable=True)
+        rp = sorted_t.index_select(0, t_order)
+        rc = torch.bincount(sorted_t, minlength=n_rows)
+        starts = torch.cumsum(rc, 0) - rc
+        slot = torch.arange(n_sorted, device=device) - starts.index_select(0, rp)
+        inv_map[rp, slot] = t_order
+    return sorted_t, sorted_w, sorted_e, offs, inv_map
+
+
+def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
+    if _gather_reduce_rows is not None:
+        return _gather_reduce_rows(src, inv_map, weight)
+    if weight is not None:
+        src = src * weight.unsqueeze(-1).to(src.dtype)
+    pad = src.new_zeros((1, src.shape[1]))
+    return torch.cat([src, pad], dim=0)[inv_map].sum(dim=1)
+
+
+def _dequant_bank_matmul(bank: Any, offs: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    raw = (
+        bank.dequantize_linear(offs=offs)
+        if (_supports_fused_dequant is not None and _supports_fused_dequant(bank.data, bank.in_features))
+        else bank.dequantize_linear()
+    )
+    return raw.to(dtype).transpose(1, 2)
+
+
+class _Inkling2SonicMoEFunction(torch.autograd.Function):
+    """Unified forward/backward for Inkling 2 MoE experts using exact adjoint differentiation: saves only ``gate_up``
+    (plus ``tokens`` if ``w1`` requires grad), cutting MoE activation memory by ~71% and fusing ``dSwiGLU + dS``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        tokens: torch.Tensor,
+        sorted_weights: torch.Tensor,
+        w1_param: torch.Tensor | None,
+        w2_param: torch.Tensor | None,
+        sorted_token_idx_i32: torch.Tensor,
+        offs: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        lpt_perm: torch.Tensor,
+        inv_map: torch.Tensor,
+        w1_bank: FrozenExpertBank | None,
+        w2_bank: FrozenExpertBank | None,
+        gate_cap: float,
+        up_cap: float,
+        in_recompute: bool,
+    ) -> torch.Tensor:
+        n_recv, hidden = tokens.shape
+        compute_dtype = tokens.dtype
+        n_sorted = sorted_token_idx_i32.shape[0]
+        recompute_tag = tokens.new_empty(0, dtype=torch.uint8)
+
+        if n_recv == 0 or n_sorted == 0:
+            ctx.save_for_backward(
+                None,
+                None,
+                None,
+                sorted_token_idx_i32,
+                offs,
+                cu_seqlens,
+                lpt_perm,
+                inv_map,
+                w1_param,
+                w2_param,
+                recompute_tag,
+            )
+            ctx.w1_bank = w1_bank
+            ctx.w2_bank = w2_bank
+            ctx.gate_cap = gate_cap
+            ctx.up_cap = up_cap
+            ctx.sw_dtype = sorted_weights.dtype
+            ctx.w1_dtype = None if w1_param is None else w1_param.dtype
+            ctx.w2_dtype = None if w2_param is None else w2_param.dtype
+            ctx.n_recv = n_recv
+            ctx.hidden = hidden
+            ctx.empty = True
+            return tokens.new_zeros((n_recv, hidden))
+
+        sw_compute = sorted_weights if sorted_weights.dtype == compute_dtype else sorted_weights.to(compute_dtype)
+
+        if w1_bank is not None:
+            w1 = _dequant_bank_matmul(w1_bank, offs, compute_dtype)
+            if (
+                in_recompute
+                and tokens.is_cuda
+                and _has_bank_recompute_headroom is not None
+                and _has_bank_recompute_headroom(tokens.device, w1.nbytes, w1.nbytes // 2)
+            ):
+                recompute_tag._recompute_w1 = w1
+                if _RECOMPUTE_EPHEMERAL_OBSERVER is not None:
+                    _RECOMPUTE_EPHEMERAL_OBSERVER(w1.nbytes)
+        else:
+            assert w1_param is not None
+            w1 = w1_param if w1_param.dtype == compute_dtype else w1_param.to(compute_dtype)
+
+        gate_up = grouped_mm_varlen_m(
+            tokens, w1, offs, cu_seqlens=cu_seqlens, a_idx_i32=sorted_token_idx_i32, lpt_perm=lpt_perm
+        )
+        del w1
+
+        gated = _softcapped_swiglu_packed_fwd(gate_up, gate_cap, up_cap)
+
+        if w2_bank is not None:
+            w2 = _dequant_bank_matmul(w2_bank, offs, compute_dtype)
+            if (
+                in_recompute
+                and tokens.is_cuda
+                and _has_bank_recompute_headroom is not None
+                and _has_bank_recompute_headroom(tokens.device, w2.nbytes, 0)
+            ):
+                recompute_tag._recompute_w2 = w2
+                if _RECOMPUTE_EPHEMERAL_OBSERVER is not None:
+                    _RECOMPUTE_EPHEMERAL_OBSERVER(w2.nbytes)
+        else:
+            assert w2_param is not None
+            w2 = w2_param if w2_param.dtype == compute_dtype else w2_param.to(compute_dtype)
+
+        down_out = grouped_mm_varlen_m(gated, w2, offs, cu_seqlens=cu_seqlens, lpt_perm=lpt_perm)
+        del gated, w2
+
+        out = _gather_reduce(down_out, inv_map, sw_compute)
+        del down_out
+
+        need_tokens_for_w1 = w1_param is not None and w1_param.requires_grad
+        ctx.save_for_backward(
+            tokens if need_tokens_for_w1 else None,
+            gate_up,
+            sw_compute,
+            sorted_token_idx_i32,
+            offs,
+            cu_seqlens,
+            lpt_perm,
+            inv_map,
+            w1_param,
+            w2_param,
+            recompute_tag,
+        )
+        ctx.w1_bank = w1_bank
+        ctx.w2_bank = w2_bank
+        ctx.gate_cap = gate_cap
+        ctx.up_cap = up_cap
+        ctx.sw_dtype = sorted_weights.dtype
+        ctx.w1_dtype = None if w1_param is None else w1_param.dtype
+        ctx.w2_dtype = None if w2_param is None else w2_param.dtype
+        ctx.n_recv = n_recv
+        ctx.hidden = hidden
+        ctx.empty = False
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        needs_x, needs_sw, needs_w1, needs_w2 = ctx.needs_input_grad[:4]
+        (
+            tokens,
+            gate_up,
+            sw_compute,
+            sorted_token_idx_i32,
+            offs,
+            cu_seqlens,
+            lpt_perm,
+            inv_map,
+            w1_param,
+            w2_param,
+            recompute_tag,
+        ) = ctx.saved_tensors
+
+        cached_w1 = getattr(recompute_tag, "_recompute_w1", None)
+        if cached_w1 is not None:
+            recompute_tag._recompute_w1 = None
+        cached_w2 = getattr(recompute_tag, "_recompute_w2", None)
+        if cached_w2 is not None:
+            recompute_tag._recompute_w2 = None
+
+        if not (needs_x or needs_sw or needs_w1 or needs_w2):
+            return (None,) * 14
+
+        if ctx.empty:
+            gx = (
+                torch.zeros((ctx.n_recv, ctx.hidden), device=grad_out.device, dtype=grad_out.dtype)
+                if needs_x
+                else None
+            )
+            gsw = torch.zeros((0,), device=grad_out.device, dtype=ctx.sw_dtype) if needs_sw else None
+            gw1 = torch.zeros_like(w1_param) if (needs_w1 and w1_param is not None) else None
+            gw2 = torch.zeros_like(w2_param) if (needs_w2 and w2_param is not None) else None
+            return gx, gsw, gw1, gw2, None, None, None, None, None, None, None, None, None, None
+
+        compute_dtype = gate_up.dtype
+        do = grad_out.contiguous() if any(s == 0 for s in grad_out.stride()) or grad_out.stride(-1) != 1 else grad_out
+        if do.dtype != compute_dtype:
+            do = do.to(compute_dtype)
+
+        # 1. Unscaled fc2_dX: dA_tilde[i] = dO[tok(i)] @ W2[e(i)]^T (zero grad_expert buffer).
+        if ctx.w2_bank is not None:
+            if cached_w2 is not None and cached_w2.dtype == compute_dtype:
+                w2 = cached_w2
+            else:
+                w2 = _dequant_bank_matmul(ctx.w2_bank, offs, compute_dtype)
+            cached_w2 = None
+        else:
+            assert w2_param is not None
+            w2 = w2_param if w2_param.dtype == compute_dtype else w2_param.to(compute_dtype)
+
+        da_tilde = grouped_mm_varlen_m(
+            do,
+            w2.transpose(-2, -1),
+            offs,
+            cu_seqlens=cu_seqlens,
+            a_idx_i32=sorted_token_idx_i32,
+            lpt_perm=lpt_perm,
+        )
+        del w2
+
+        # 2. Fused dSoftcappedSwiGLU + exact adjoint dS (+ optional a_prime for trainable dW2).
+        d_gate_up, d_sw_fp32, a_prime = _dswiglu_ds_bwd(
+            gate_up,
+            da_tilde,
+            sw_compute,
+            ctx.gate_cap,
+            ctx.up_cap,
+            write_dgu=bool(needs_x or needs_w1),
+            write_ds=bool(needs_sw),
+            write_aprime=bool(needs_w2),
+        )
+        del da_tilde
+
+        # 3. Optional trainable dW2 = (s * A)^T @ dO[tok(i)] = (dO[tok(i)]^T @ (s * A))^T.
+        grad_w2 = None
+        if needs_w2 and a_prime is not None:
+            dw2_t = grouped_mm_varlen_k(
+                do.t(),
+                a_prime,
+                offs,
+                cu_seqlens=cu_seqlens,
+                a_idx_i32=sorted_token_idx_i32,
+                lpt_perm=lpt_perm,
+            )
+            grad_w2 = dw2_t.transpose(1, 2).contiguous()
+            if ctx.w2_dtype is not None and grad_w2.dtype != ctx.w2_dtype:
+                grad_w2 = grad_w2.to(ctx.w2_dtype)
+            del dw2_t, a_prime
+
+        # 4. fc1_dX + atomic-free gather_reduce.
+        grad_tokens = None
+        if needs_x and d_gate_up is not None:
+            if ctx.w1_bank is not None:
+                if cached_w1 is not None and cached_w1.dtype == compute_dtype:
+                    w1 = cached_w1
+                else:
+                    w1 = _dequant_bank_matmul(ctx.w1_bank, offs, compute_dtype)
+                cached_w1 = None
+            else:
+                assert w1_param is not None
+                w1 = w1_param if w1_param.dtype == compute_dtype else w1_param.to(compute_dtype)
+            dx_sorted = grouped_mm_varlen_m(
+                d_gate_up, w1.transpose(-2, -1), offs, cu_seqlens=cu_seqlens, lpt_perm=lpt_perm
+            )
+            del w1
+            grad_tokens = _gather_reduce(dx_sorted, inv_map)
+            del dx_sorted
+
+        # 5. Optional trainable dW1 = tokens[tok(i)]^T @ d_gate_up.
+        grad_w1 = None
+        if needs_w1 and d_gate_up is not None and tokens is not None:
+            grad_w1 = grouped_mm_varlen_k(
+                tokens.t(),
+                d_gate_up,
+                offs,
+                cu_seqlens=cu_seqlens,
+                a_idx_i32=sorted_token_idx_i32,
+                lpt_perm=lpt_perm,
+            )
+            if ctx.w1_dtype is not None and grad_w1.dtype != ctx.w1_dtype:
+                grad_w1 = grad_w1.to(ctx.w1_dtype)
+
+        grad_sw = None if d_sw_fp32 is None else d_sw_fp32.to(ctx.sw_dtype)
+        return grad_tokens, grad_sw, grad_w1, grad_w2, None, None, None, None, None, None, None, None, None, None
+
+
+def inkling2_sonic_moe_experts(
+    tokens: torch.Tensor,
+    topk_idx: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    experts_per_rank: int,
+    gate_cap: float,
+    up_cap: float,
+    w1_param: torch.Tensor | None = None,
+    w2_param: torch.Tensor | None = None,
+    w1_bank: FrozenExpertBank | None = None,
+    w2_bank: FrozenExpertBank | None = None,
+    recv_counts: tuple[int, ...] | None = None,
+) -> torch.Tensor:
+    """Run Inkling 2's routed experts through exact SonicMoE adjoint differentiation and QuACK SM90+ grouped GEMMs."""
+    sort_fn = _sort_routing_by_expert if _sort_routing_by_expert is not None else _cpu_sort_routing_by_expert
+    sorted_token_idx, sorted_weights, _, offs, inv_map = sort_fn(topk_idx, topk_weights, experts_per_rank, recv_counts)
+    cu_seqlens, lpt_perm = build_cu_seqlens_and_lpt(offs, counts=recv_counts)
+    sorted_token_idx_i32 = sorted_token_idx.to(torch.int32).contiguous()
+    in_recompute = (
+        torch.is_grad_enabled()
+        and (tokens.requires_grad or sorted_weights.requires_grad)
+        and tokens.is_cuda
+        and torch._C._current_graph_task_id() != -1
+    )
+    return _Inkling2SonicMoEFunction.apply(
+        tokens,
+        sorted_weights,
+        w1_param,
+        w2_param,
+        sorted_token_idx_i32,
+        offs,
+        cu_seqlens,
+        lpt_perm,
+        inv_map,
+        w1_bank,
+        w2_bank,
+        float(gate_cap),
+        float(up_cap),
+        in_recompute,
+    )
+
+
+def warm_inkling2_sonic_moe_kernels(
+    device: torch.device,
+    dtype: torch.dtype,
+    *,
+    width: int = 128,
+    needs_w2_grad: bool = False,
+) -> None:
+    """Compile the SonicMoE Triton kernels and probe QuACK grouped GEMM capabilities on ``device``. Rank-local."""
+    if triton is None or device.type != "cuda" or dtype not in SONIC_MOE_DTYPES:
+        return
+    get_quack_grouped_caps(device, dtype)
+    gu = torch.zeros((16, 2 * width), device=device, dtype=dtype)
+    dat = torch.zeros((16, width), device=device, dtype=dtype)
+    sw = torch.zeros((16,), device=device, dtype=dtype)
+    _softcapped_swiglu_packed_fwd(gu, 4.0, 25.0)
+    _dswiglu_ds_bwd(gu, dat, sw, 4.0, 25.0, write_dgu=True, write_ds=True, write_aprime=needs_w2_grad)

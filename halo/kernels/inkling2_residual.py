@@ -137,8 +137,14 @@ def _normalize_strided_layout(
     )
 
 
+def _tiled_tile_config_for_m(m_pad: int) -> tuple[int, int]:
+    """Return ``(BLOCK_H, num_warps)`` keeping per-thread fp32 register footprint at 16 floats per ``[M_PAD, BLOCK_H]``
+    accumulator tile (zero spills across ``M_PAD in {8, 16}``) while cutting ``H`` loop iterations in half."""
+    return (512, 8) if m_pad <= 8 else (256, 8)
+
+
 def _tiled_block_h_for_m(m_pad: int) -> int:
-    return 256 if m_pad <= 8 else 128
+    return _tiled_tile_config_for_m(m_pad)[0]
 
 
 if triton is not None:
@@ -557,8 +563,8 @@ if triton is not None:
         is_p = m_idx == K
 
         if Q_PAD == 1:
-            sq_sum = tl.zeros((M_PAD,), dtype=tl.float32)
-            dot_qx = tl.zeros((M_PAD,), dtype=tl.float32)
+            sq_acc = tl.zeros((M_PAD, BLOCK_H), dtype=tl.float32)
+            dot_qx_acc = tl.zeros((M_PAD, BLOCK_H), dtype=tl.float32)
             for h0 in range(0, H, BLOCK_H):
                 h_offs = h0 + tl.arange(0, BLOCK_H)
                 h_mask = h_offs < H
@@ -571,9 +577,11 @@ if triton is not None:
                 x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
                 x = tl.where(is_p[:, None], x_p[None, :], x_bs)
                 q_row = tl.load(q_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
-                sq_sum += tl.sum(x * x, axis=1)
-                dot_qx += tl.sum(x * q_row[None, :], axis=1)
+                sq_acc += x * x
+                dot_qx_acc += x * q_row[None, :]
 
+            sq_sum = tl.sum(sq_acc, axis=1)
+            dot_qx = tl.sum(dot_qx_acc, axis=1)
             rstd = tl.where(m_valid, tl.rsqrt(sq_sum / H + eps), 0.0)
             tl.store(rstd_ptr + n * m_total + m_idx, rstd, mask=m_valid)
 
@@ -599,7 +607,7 @@ if triton is not None:
                 tl.store(out_ptr + n * H + h_offs, y, mask=h_mask)
         else:
             q_idx = tl.arange(0, Q_PAD)
-            sq_sum = tl.zeros((M_PAD,), dtype=tl.float32)
+            sq_acc = tl.zeros((M_PAD, BLOCK_H), dtype=tl.float32)
             dot_qx = tl.zeros((M_PAD, Q_PAD), dtype=tl.float32)
             for h0 in range(0, H, BLOCK_H):
                 h_offs = h0 + tl.arange(0, BLOCK_H)
@@ -612,12 +620,13 @@ if triton is not None:
                 ).to(tl.float32)
                 x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
                 x = tl.where(is_p[:, None], x_p[None, :], x_bs)
-                sq_sum += tl.sum(x * x, axis=1)
+                sq_acc += x * x
                 for qi in tl.static_range(Q_PAD):
                     q_row = tl.load(q_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
                     d_qi = tl.sum(x * q_row[None, :], axis=1)
                     dot_qx += tl.where(q_idx[None, :] == qi, d_qi[:, None], 0.0)
 
+            sq_sum = tl.sum(sq_acc, axis=1)
             rstd = tl.where(m_valid, tl.rsqrt(sq_sum / H + eps), 0.0)
             tl.store(rstd_ptr + n * m_total + m_idx, rstd, mask=m_valid)
 
@@ -627,6 +636,7 @@ if triton is not None:
             w = exp_l / tl.sum(exp_l, axis=0)[None, :]
             w_mask = m_valid[:, None] & (q_idx[None, :] < Q)
             tl.store(weights_ptr + n * m_total * Q + m_idx[:, None] * Q + q_idx[None, :], w, mask=w_mask)
+            wr = w * rstd[:, None]
 
             for h0 in range(0, H, BLOCK_H):
                 h_offs = h0 + tl.arange(0, BLOCK_H)
@@ -638,10 +648,10 @@ if triton is not None:
                     other=0.0,
                 ).to(tl.float32)
                 x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
-                u = tl.where(is_p[:, None], x_p[None, :], x_bs) * rstd[:, None]
+                x = tl.where(is_p[:, None], x_p[None, :], x_bs)
                 for qi in tl.static_range(Q_PAD):
-                    w_qi = tl.sum(tl.where(q_idx[None, :] == qi, w, 0.0), axis=1)
-                    y_qi = tl.sum(u * w_qi[:, None], axis=0)
+                    wr_qi = tl.sum(tl.where(q_idx[None, :] == qi, wr, 0.0), axis=1)
+                    y_qi = tl.sum(x * wr_qi[:, None], axis=0)
                     tl.store(
                         out_ptr + n * out_sn + qi * tl.cast(out_sq, tl.int64) + h_offs, y_qi, mask=(qi < Q) & h_mask
                     )
@@ -694,8 +704,8 @@ if triton is not None:
 
         if Q_PAD == 1:
             w = tl.load(weights_ptr + n * m_total + m_idx, mask=m_valid, other=0.0)
-            dot_gx = tl.zeros((M_PAD,), dtype=tl.float32)
-            dot_qx = tl.zeros((M_PAD,), dtype=tl.float32)
+            dot_gx_acc = tl.zeros((M_PAD, BLOCK_H), dtype=tl.float32)
+            dot_qx_acc = tl.zeros((M_PAD, BLOCK_H), dtype=tl.float32)
             for h0 in range(0, H, BLOCK_H):
                 h_offs = h0 + tl.arange(0, BLOCK_H)
                 h_mask = h_offs < H
@@ -709,8 +719,11 @@ if triton is not None:
                 x = tl.where(is_p[:, None], x_p[None, :], x_bs)
                 g_row = tl.load(grad_out_ptr + n * H + h_offs, mask=h_mask, other=0.0).to(tl.float32)
                 q_row = tl.load(q_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
-                dot_gx += tl.sum(x * g_row[None, :], axis=1)
-                dot_qx += tl.sum(x * q_row[None, :], axis=1)
+                dot_gx_acc += x * g_row[None, :]
+                dot_qx_acc += x * q_row[None, :]
+
+            dot_gx = tl.sum(dot_gx_acc, axis=1)
+            dot_qx = tl.sum(dot_qx_acc, axis=1)
 
             dw = dot_gx * rstd
             c = tl.sum(w * dw, axis=0)
@@ -1060,7 +1073,7 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
                 num_warps=num_warps,
             )
         else:
-            block_h = _tiled_block_h_for_m(m_pad)
+            block_h, num_warps = _tiled_tile_config_for_m(m_pad)
             _attn_res_fwd_kernel[(n_rows,)](
                 bs,
                 partial,
@@ -1084,7 +1097,7 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
                 M_PAD=m_pad,
                 Q_PAD=q_pad,
                 BLOCK_H=block_h,
-                num_warps=4,
+                num_warps=num_warps,
             )
         ctx.save_for_backward(bs, partial, queries, rstd, weights)
         return out
@@ -1190,7 +1203,7 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
                 num_warps=num_warps,
             )
         else:
-            block_h = _tiled_block_h_for_m(m_pad)
+            block_h, num_warps = _tiled_tile_config_for_m(m_pad)
             _attn_res_bwd_dx_kernel[(n_rows,)](
                 bs,
                 partial,
@@ -1219,7 +1232,7 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
                 M_PAD=m_pad,
                 Q_PAD=q_pad,
                 BLOCK_H=block_h,
-                num_warps=4,
+                num_warps=num_warps,
             )
 
         d_q = (

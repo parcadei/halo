@@ -107,9 +107,16 @@ def _distant_doc_plan(
         return cached
 
     device = position_ids.device
+    # Reuse cached restart flag set by inkling2's short-convolution planner to avoid a second host sync.
+    if getattr(position_ids, "_inkling2_restarts", None) is False:
+        plan = _DistantDocPlan("dense", None, None, None, seq_len - extent, batch * (seq_len - extent))
+        cache[key] = plan
+        return plan
     pos = position_ids.expand(batch, seq_len)
     reset_mask = pos[:, 1:] == 0
     if not bool(reset_mask.any().item()):
+        with contextlib.suppress(AttributeError, RuntimeError):
+            position_ids._inkling2_restarts = False
         plan = _DistantDocPlan("dense", None, None, None, seq_len - extent, batch * (seq_len - extent))
         cache[key] = plan
         return plan
@@ -428,48 +435,88 @@ def _probe_distant_flash_backend(
         (1, 96, torch.cat([torch.arange(16), torch.arange(48), torch.arange(32)]).unsqueeze(0)),
     )
     try:
-        for b_size, seq_len, pos_cpu in cases:
-            q_cpu = torch.randn((b_size, h_q, seq_len, head_dim), generator=gen, dtype=torch.float32) * 0.4
-            k_cpu = torch.randn((b_size, h_kv, seq_len, head_dim), generator=gen, dtype=torch.float32) * 0.4
-            v_cpu = torch.randn((b_size, h_kv, seq_len, head_dim), generator=gen, dtype=torch.float32) * 0.4
-            r_cpu = torch.randn((b_size, seq_len, h_q, REL_BIAS_DIM), generator=gen, dtype=torch.float32) * 0.25
-            p_cpu = torch.randn((REL_BIAS_DIM, extent), generator=gen, dtype=torch.float32) * 0.25
-            s_cpu = torch.randn((b_size, h_q, seq_len, 1), generator=gen, dtype=torch.float32) * 0.3
-            do_cpu = torch.randn((b_size, seq_len, h_q, head_dim), generator=gen, dtype=torch.float32) * 0.5
+        # First invocation may happen inside reentrant checkpointing (no_grad) or non-reentrant saved_tensors_hooks;
+        # enable grad with identity saved-tensor hooks so the live autograd parity probe runs cleanly in all contexts.
+        with (
+            torch.inference_mode(False),
+            torch.enable_grad(),
+            torch.amp.autocast("cuda", enabled=False),
+            torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
+        ):
+            for case_idx, (b_size, seq_len, pos_cpu) in enumerate(cases):
+                q_cpu = torch.randn((b_size, h_q, seq_len, head_dim), generator=gen, dtype=torch.float32) * 0.4
+                k_cpu = torch.randn((b_size, h_kv, seq_len, head_dim), generator=gen, dtype=torch.float32) * 0.4
+                v_cpu = torch.randn((b_size, h_kv, seq_len, head_dim), generator=gen, dtype=torch.float32) * 0.4
+                r_cpu = torch.randn((b_size, seq_len, h_q, REL_BIAS_DIM), generator=gen, dtype=torch.float32) * 0.25
+                p_cpu = torch.randn((REL_BIAS_DIM, extent), generator=gen, dtype=torch.float32) * 0.25
+                s_cpu = torch.randn((b_size, h_q, seq_len, 1), generator=gen, dtype=torch.float32) * 0.3
+                do_cpu = torch.randn((b_size, seq_len, h_q, head_dim), generator=gen, dtype=torch.float32) * 0.5
 
-            q_ref = q_cpu.to(device=device, dtype=dtype).float().requires_grad_(True)
-            k_ref = k_cpu.to(device=device, dtype=dtype).float().requires_grad_(True)
-            v_ref = v_cpu.to(device=device, dtype=dtype).float().requires_grad_(True)
-            r_ref = r_cpu.to(device=device, dtype=dtype).float().requires_grad_(True)
-            p_ref = p_cpu.to(device=device, dtype=dtype).float().requires_grad_(True)
-            s_ref = s_cpu.to(device=device, dtype=dtype).float().requires_grad_(True)
-            pos = pos_cpu.to(device=device)
-            out_ref = eager_inkling2_relative_attention(
-                q_ref, k_ref, v_ref, r_ref, p_ref, s_ref, scale, position_ids=pos
-            )
-            grads_ref = torch.autograd.grad(
-                out_ref, (q_ref, k_ref, v_ref, r_ref, p_ref, s_ref), do_cpu.to(device=device, dtype=dtype).float()
-            )
+                q_ref = q_cpu.to(device=device, dtype=dtype).float().requires_grad_(True)
+                k_ref = k_cpu.to(device=device, dtype=dtype).float().requires_grad_(True)
+                v_ref = v_cpu.to(device=device, dtype=dtype).float().requires_grad_(True)
+                r_ref = r_cpu.to(device=device, dtype=dtype).float().requires_grad_(True)
+                p_ref = p_cpu.to(device=device, dtype=dtype).float().requires_grad_(True)
+                s_ref = s_cpu.to(device=device, dtype=dtype).float().requires_grad_(True)
+                pos = pos_cpu.to(device=device)
+                out_ref = eager_inkling2_relative_attention(
+                    q_ref, k_ref, v_ref, r_ref, p_ref, s_ref, scale, position_ids=pos
+                )
+                grads_ref = torch.autograd.grad(
+                    out_ref, (q_ref, k_ref, v_ref, r_ref, p_ref, s_ref), do_cpu.to(device=device, dtype=dtype).float()
+                )
 
-            q = q_cpu.to(device=device, dtype=dtype).transpose(1, 2).contiguous().transpose(1, 2).requires_grad_(True)
-            k = k_cpu.to(device=device, dtype=dtype).transpose(1, 2).contiguous().transpose(1, 2).requires_grad_(True)
-            v = v_cpu.to(device=device, dtype=dtype).transpose(1, 2).contiguous().transpose(1, 2).requires_grad_(True)
-            r = r_cpu.to(device=device, dtype=dtype).requires_grad_(True)
-            p = p_cpu.to(device=device, dtype=dtype).requires_grad_(True)
-            s = s_cpu.to(device=device, dtype=dtype).requires_grad_(True)
-            plan = _distant_doc_plan(pos, extent, b_size, seq_len)
-            first_local, last_local = _document_bounds(pos, extent, b_size, seq_len)
-            out_got = _Inkling2DistantPrefixRelativeAttention.apply(
-                q, k, v, r, p, s, first_local, last_local, plan, backend, scale, False
-            )
-            grads_got = torch.autograd.grad(out_got, (q, k, v, r, p, s), do_cpu.to(device=device, dtype=dtype))
-            for got, ref in zip((out_got, *grads_got), (out_ref, *grads_ref), strict=True):
-                if not torch.isfinite(got).all():
-                    return False
-                if float((got.float() - ref.float()).abs().max().item()) > tol:
-                    return False
+                q = (
+                    q_cpu.to(device=device, dtype=dtype)
+                    .transpose(1, 2)
+                    .contiguous()
+                    .transpose(1, 2)
+                    .requires_grad_(True)
+                )
+                k = (
+                    k_cpu.to(device=device, dtype=dtype)
+                    .transpose(1, 2)
+                    .contiguous()
+                    .transpose(1, 2)
+                    .requires_grad_(True)
+                )
+                v = (
+                    v_cpu.to(device=device, dtype=dtype)
+                    .transpose(1, 2)
+                    .contiguous()
+                    .transpose(1, 2)
+                    .requires_grad_(True)
+                )
+                r = r_cpu.to(device=device, dtype=dtype).requires_grad_(True)
+                p = p_cpu.to(device=device, dtype=dtype).requires_grad_(True)
+                s = s_cpu.to(device=device, dtype=dtype).requires_grad_(True)
+                plan = _distant_doc_plan(pos, extent, b_size, seq_len)
+                first_local, last_local = _document_bounds(pos, extent, b_size, seq_len)
+                out_got = _Inkling2DistantPrefixRelativeAttention.apply(
+                    q, k, v, r, p, s, first_local, last_local, plan, backend, scale, False
+                )
+                grads_got = torch.autograd.grad(out_got, (q, k, v, r, p, s), do_cpu.to(device=device, dtype=dtype))
+                names = ("out", "dq", "dk", "dv", "dr", "dp", "dsink")
+                for name, got, ref in zip(names, (out_got, *grads_got), (out_ref, *grads_ref), strict=True):
+                    if not torch.isfinite(got).all():
+                        logger.warning(
+                            f"Inkling 2 distant-prefix probe rejected {backend.name} on ({device}, {dtype}) "
+                            f"case={case_idx}: non-finite {name}."
+                        )
+                        return False
+                    diff = float((got.float() - ref.float()).abs().max().item())
+                    if diff > tol:
+                        logger.warning(
+                            f"Inkling 2 distant-prefix probe rejected {backend.name} on ({device}, {dtype}) "
+                            f"case={case_idx}: {name} max_abs_diff={diff:.4e} > tol={tol:.4e}."
+                        )
+                        return False
         return True
-    except Exception:
+    except Exception as exc:
+        logger.warning(
+            f"Inkling 2 distant-prefix probe failed for {backend.name} on ({device}, {dtype}): "
+            f"{type(exc).__name__}: {exc}"
+        )
         return False
 
 
@@ -670,21 +717,41 @@ def _ensure_unit_last_stride(tensor: torch.Tensor) -> torch.Tensor:
     return tensor if tensor.stride(-1) == 1 else tensor.contiguous()
 
 
+_P_REV_CACHE_ATTR = "_inkling2_p_rev_cache"
+
+
+def _cached_p_rev(proj: torch.Tensor, bias_dtype: torch.dtype) -> torch.Tensor:
+    """Return detached contiguous reversed ``proj.flip(-1).to(bias_dtype)``, cached on ``proj`` keyed by
+    ``(bias_dtype, device, data_ptr, _version, shape)`` so frozen or same-step weights skip flip+cast launches."""
+    key = (bias_dtype, proj.device, proj.data_ptr(), proj._version, proj.shape)
+    cached = getattr(proj, _P_REV_CACHE_ATTR, None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    with torch.no_grad():
+        p_rev = proj.detach().flip(-1).to(bias_dtype).contiguous()
+    with contextlib.suppress(AttributeError, RuntimeError):
+        setattr(proj, _P_REV_CACHE_ATTR, (key, p_rev))
+    return p_rev
+
+
 def _materialize_bias_rev_chunk(
     relative_states: torch.Tensor,
     p_rev: torch.Tensor,
     q_lo: int,
     q_hi: int,
-) -> torch.Tensor:
-    """Compute contiguous ``[B, q_hi - q_lo, H_q, E]`` reversed-distance relative bias for ``Q`` slice ``[q_lo, q_hi)``."""
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute contiguous head-major ``[B, H_q, q_hi - q_lo, E]`` reversed-distance relative bias and its matching
+    contiguous ``[B, H_q, q_hi - q_lo, 16]`` ``relative_states`` view so every Q tile accesses contiguous 2 KiB rows
+    rather than 48 KiB head-interleaved strides."""
     b_size, _, h_q, d_rel = relative_states.shape
     extent = p_rev.shape[1]
-    r_slice = relative_states[:, q_lo:q_hi, :, :]
-    if not r_slice.is_contiguous():
-        r_slice = r_slice.contiguous()
-    if r_slice.dtype != p_rev.dtype:
-        r_slice = r_slice.to(p_rev.dtype)
-    return torch.mm(r_slice.reshape(-1, d_rel), p_rev).view(b_size, q_hi - q_lo, h_q, extent)
+    r_bhs = relative_states[:, q_lo:q_hi, :, :].transpose(1, 2)
+    if r_bhs.dtype != p_rev.dtype:
+        r_bhs = r_bhs.to(p_rev.dtype)
+    if not r_bhs.is_contiguous():
+        r_bhs = r_bhs.contiguous()
+    bias_rev = torch.mm(r_bhs.reshape(-1, d_rel), p_rev).view(b_size, h_q, q_hi - q_lo, extent)
+    return bias_rev, r_bhs
 
 
 def eager_inkling2_relative_attention(
@@ -2069,7 +2136,7 @@ def _launch_local_fwd(
     for q_lo in range(0, seq_len, q_chunk):
         q_hi = min(q_lo + q_chunk, seq_len)
         s_chunk = q_hi - q_lo
-        bias_rev = _materialize_bias_rev_chunk(relative_states, p_rev, q_lo, q_hi)
+        bias_rev, _ = _materialize_bias_rev_chunk(relative_states, p_rev, q_lo, q_hi)
         grid = (triton.cdiv(s_chunk, bm), b_size * h_q)
         _rel_attn_fwd_kernel[grid](
             query,
@@ -2096,8 +2163,8 @@ def _launch_local_fwd(
             value.stride(1),
             value.stride(2),
             bias_rev.stride(0),
-            bias_rev.stride(1),
             bias_rev.stride(2),
+            bias_rev.stride(1),
             sinks_3d.stride(0),
             sinks_3d.stride(1),
             sinks_3d.stride(2),
@@ -2173,15 +2240,16 @@ def _launch_local_bwd(
         is_first = q_lo == 0
         is_last = q_hi == seq_len
 
+        r_bhs: torch.Tensor | None = None
         if not multi_chunk and cached_bias_rev is not None:
             bias_rev = cached_bias_rev
             cached_bias_rev = None
         else:
-            bias_rev = _materialize_bias_rev_chunk(relative_states, p_rev, q_lo, q_hi)
+            bias_rev, r_bhs = _materialize_bias_rev_chunk(relative_states, p_rev, q_lo, q_hi)
 
         if needs_q or needs_dbias:
             dbias_rev = (
-                torch.zeros((b_size, s_chunk, h_q, extent), device=device, dtype=p_rev.dtype) if needs_dbias else None
+                torch.zeros((b_size, h_q, s_chunk, extent), device=device, dtype=p_rev.dtype) if needs_dbias else None
             )
             dq_arg = dq_buf if dq_buf is not None else grad_out
             dbias_arg = dbias_rev if dbias_rev is not None else bias_rev
@@ -2215,8 +2283,8 @@ def _launch_local_bwd(
                 grad_out.stride(1),
                 grad_out.stride(2),
                 bias_rev.stride(0),
-                bias_rev.stride(1),
                 bias_rev.stride(2),
+                bias_rev.stride(1),
                 dq_arg.stride(0),
                 dq_arg.stride(1),
                 dq_arg.stride(2),
@@ -2238,14 +2306,17 @@ def _launch_local_bwd(
                 dbias_2d = dbias_rev.view(-1, extent)
                 if needs_r:
                     assert dr is not None and p_rev_t is not None
-                    dr_chunk = torch.mm(dbias_2d, p_rev_t).view(b_size, s_chunk, h_q, REL_BIAS_DIM)
+                    dr_chunk = torch.mm(dbias_2d, p_rev_t).view(b_size, h_q, s_chunk, REL_BIAS_DIM).transpose(1, 2)
                     dr[:, q_lo:q_hi] = dr_chunk.to(dr.dtype) if dr_chunk.dtype != dr.dtype else dr_chunk
                 if needs_p:
                     assert dp_rev_fp32 is not None
-                    r_slice = relative_states[:, q_lo:q_hi, :, :]
-                    if not r_slice.is_contiguous():
-                        r_slice = r_slice.contiguous()
-                    r_t = r_slice.reshape(-1, REL_BIAS_DIM).t()
+                    if r_bhs is None:
+                        r_bhs = relative_states[:, q_lo:q_hi, :, :].transpose(1, 2)
+                        if r_bhs.dtype != p_rev.dtype:
+                            r_bhs = r_bhs.to(p_rev.dtype)
+                        if not r_bhs.is_contiguous():
+                            r_bhs = r_bhs.contiguous()
+                    r_t = r_bhs.reshape(-1, REL_BIAS_DIM).t()
                     if multi_chunk:
                         dp_rev_fp32.add_(mm_fp32(r_t, dbias_2d))
                     else:
@@ -2296,8 +2367,8 @@ def _launch_local_bwd(
                 grad_out.stride(1),
                 grad_out.stride(2),
                 bias_rev.stride(0),
-                bias_rev.stride(1),
                 bias_rev.stride(2),
+                bias_rev.stride(1),
                 dk_s0,
                 dk_s1,
                 dk_s2,
@@ -2372,7 +2443,7 @@ class _Inkling2RelativeAttention(torch.autograd.Function):
         value = _ensure_unit_last_stride(value)
         relative_states = _ensure_unit_last_stride(relative_states)
         sinks_3d = sinks.squeeze(-1)
-        p_rev = proj.flip(-1).to(relative_states.dtype).contiguous()
+        p_rev = _cached_p_rev(proj, relative_states.dtype)
 
         out = torch.empty((b_size, seq_len, h_q, head_dim), device=device, dtype=query.dtype)
         lse = torch.empty((b_size * h_q, seq_len), device=device, dtype=torch.float32)
@@ -2597,7 +2668,7 @@ class _Inkling2DistantPrefixRelativeAttention(torch.autograd.Function):
         value = _ensure_unit_last_stride(value)
         relative_states = _ensure_unit_last_stride(relative_states)
         sinks_3d = sinks.squeeze(-1)
-        p_rev = proj.flip(-1).to(relative_states.dtype).contiguous()
+        p_rev = _cached_p_rev(proj, relative_states.dtype)
 
         out = torch.empty((b_size, seq_len, h_q, head_dim), device=device, dtype=query.dtype)
         lse = torch.empty((b_size * h_q, seq_len), device=device, dtype=torch.float32)

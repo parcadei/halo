@@ -16,7 +16,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.autograd import Function
 
-from halo.kernels.grouped_mm import grouped_mm_grads
+from halo.kernels.grouped_mm import grouped_mm_grads, grouped_mm_varlen_m
 from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
 from halo.kernels.lowp.spec import QuantFormat
@@ -238,6 +238,8 @@ class _FrozenBankGroupedMM(Function):
             if _RECOMPUTE_EPHEMERAL_OBSERVER is not None:
                 _RECOMPUTE_EPHEMERAL_OBSERVER(weight.nbytes)
         ctx.save_for_backward(offs, recompute_tag)
+        if offs is not None and mat_a.ndim == 2 and weight.ndim == 3:
+            return grouped_mm_varlen_m(mat_a, weight, offs)
         return F.grouped_mm(mat_a, weight, offs=offs)
 
     @staticmethod

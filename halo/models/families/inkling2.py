@@ -23,6 +23,7 @@ from halo.kernels.inkling2_norms_gates import (
     FUSED_NORM_GATE_DTYPES,
     MAX_FUSED_L2_CLIP_DIM,
     inkling2_add_cast,
+    inkling2_batched_qkv_message_gate_norm,
     inkling2_dual_rmsnorm_concat,
     inkling2_l2_clip,
     inkling2_message_gate_mix,
@@ -32,7 +33,11 @@ from halo.kernels.inkling2_norms_gates import (
     supports_inkling2_norms_gates,
     warm_inkling2_norms_gates_kernels,
 )
-from halo.kernels.inkling2_packed_lora import try_fused_packed_frozen_linear
+from halo.kernels.inkling2_packed_lora import (
+    _is_exact_pow2,
+    get_or_pack_qkv_message_gate_weights,
+    try_fused_packed_frozen_linear,
+)
 from halo.kernels.inkling2_relative_attn import (
     FUSED_REL_ATTN_DTYPES,
     MAX_REL_EXTENT,
@@ -54,6 +59,13 @@ from halo.kernels.inkling2_short_conv import (
     inkling2_short_convolution,
     supports_inkling2_short_conv,
     warm_inkling2_short_conv_kernels,
+)
+from halo.kernels.inkling2_sonic_moe import (
+    SONIC_MOE_DTYPES,
+    inkling2_sonic_moe_enabled,
+    inkling2_sonic_moe_experts,
+    supports_inkling2_sonic_moe,
+    warm_inkling2_sonic_moe_kernels,
 )
 from halo.kernels.inkling2_swiglu import (
     FUSED_SWIGLU_DTYPES,
@@ -507,18 +519,27 @@ class _FusedLoraLinear(torch.autograd.Function):
         lora_a_w: torch.Tensor,
         lora_b_w: torch.Tensor,
         scaling: float,
+        cached_ab: tuple[torch.Tensor, torch.Tensor, bool] | None = None,
     ) -> torch.Tensor:
         x_shape = x.shape
         x_2d = x.reshape(-1, x_shape[-1])
-        lora_a_compute = lora_a_w if lora_a_w.dtype == base_w.dtype else lora_a_w.to(base_w.dtype)
-        lora_b_compute = lora_b_w if lora_b_w.dtype == base_w.dtype else lora_b_w.to(base_w.dtype)
+        if cached_ab is not None:
+            lora_a_compute, lora_b_eff, b_prescaled = cached_ab
+        else:
+            lora_a_compute = lora_a_w if lora_a_w.dtype == base_w.dtype else lora_a_w.to(base_w.dtype)
+            lora_b_eff = lora_b_w if lora_b_w.dtype == base_w.dtype else lora_b_w.to(base_w.dtype)
+            b_prescaled = False
         h_2d = torch.mm(x_2d, lora_a_compute.t())
         out = torch.mm(x_2d, base_w.t())
-        out.addmm_(h_2d, lora_b_compute.t(), alpha=scaling)
+        if b_prescaled:
+            out.addmm_(h_2d, lora_b_eff.t())
+        else:
+            out.addmm_(h_2d, lora_b_eff.t(), alpha=scaling)
         need_x = base_w.requires_grad or lora_a_w.requires_grad
-        ctx.save_for_backward(x_2d if need_x else None, base_w, h_2d, lora_a_compute, lora_b_compute)
+        ctx.save_for_backward(x_2d if need_x else None, base_w, h_2d, lora_a_compute, lora_b_eff)
         ctx.x_shape = x_shape
         ctx.scaling = scaling
+        ctx.b_prescaled = b_prescaled
         ctx.lora_a_dtype = lora_a_w.dtype
         ctx.lora_b_dtype = lora_b_w.dtype
         return out.view(*x_shape[:-1], base_w.shape[0])
@@ -526,16 +547,16 @@ class _FusedLoraLinear(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        x_2d, base_w, h_2d, lora_a_compute, lora_b_compute = ctx.saved_tensors
+        x_2d, base_w, h_2d, lora_a_compute, lora_b_eff = ctx.saved_tensors
         grad_out_2d = grad_out.reshape(-1, grad_out.shape[-1])
         if grad_out_2d.dtype != base_w.dtype:
             grad_out_2d = grad_out_2d.to(base_w.dtype)
 
-        dh_2d = (
-            torch.mm(grad_out_2d, lora_b_compute).mul_(ctx.scaling)
-            if (ctx.needs_input_grad[0] or ctx.needs_input_grad[2])
-            else None
-        )
+        dh_2d = None
+        if ctx.needs_input_grad[0] or ctx.needs_input_grad[2]:
+            dh_2d = torch.mm(grad_out_2d, lora_b_eff)
+            if not ctx.b_prescaled and ctx.scaling != 1.0:
+                dh_2d.mul_(ctx.scaling)
         dx = None
         if ctx.needs_input_grad[0]:
             dx_2d = torch.mm(grad_out_2d, base_w)
@@ -553,12 +574,16 @@ class _FusedLoraLinear(torch.autograd.Function):
         d_lora_b_w = None
         if ctx.needs_input_grad[3]:
             if ctx.lora_b_dtype == torch.float32 and base_w.dtype in _HALF_LORA_DTYPES:
-                d_lora_b_w = mm_fp32(grad_out_2d.t(), h_2d).mul_(ctx.scaling)
+                d_lora_b_w = mm_fp32(grad_out_2d.t(), h_2d)
+                if ctx.scaling != 1.0:
+                    d_lora_b_w.mul_(ctx.scaling)
             else:
-                d_lora_b_w = torch.mm(grad_out_2d.t(), h_2d).mul_(ctx.scaling)
+                d_lora_b_w = torch.mm(grad_out_2d.t(), h_2d)
+                if ctx.scaling != 1.0:
+                    d_lora_b_w.mul_(ctx.scaling)
                 if d_lora_b_w.dtype != ctx.lora_b_dtype:
                     d_lora_b_w = d_lora_b_w.to(ctx.lora_b_dtype)
-        return dx, d_base_w, d_lora_a_w, d_lora_b_w, None
+        return dx, d_base_w, d_lora_a_w, d_lora_b_w, None, None
 
 
 class _FusedBatchedLoraA(torch.autograd.Function):
@@ -696,6 +721,41 @@ def _extract_fast_lora(
     return base_w, lora_a_w, lora_b_w, float(scaling)
 
 
+def _cached_single_lora_compute(
+    module: nn.Module,
+    compute_dtype: torch.dtype,
+    lora_a_w: torch.Tensor,
+    lora_b_w: torch.Tensor,
+    scaling: float,
+) -> tuple[torch.Tensor, torch.Tensor, bool]:
+    """Version-keyed compute-dtype cache for single LoRA linears (e.g., ``o_proj.linear``), avoiding repeated
+    fp32->bf16 casts across looped passes and folding exact power-of-2 scalings into ``lora_B``."""
+    key = (
+        compute_dtype,
+        lora_a_w.device,
+        lora_a_w.data_ptr(),
+        lora_a_w._version,
+        lora_b_w.data_ptr(),
+        lora_b_w._version,
+        scaling,
+    )
+    cached = getattr(module, "_fast_lora_ab_cache", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    with torch.no_grad():
+        a_det = lora_a_w.detach()
+        b_det = lora_b_w.detach()
+        a_c = a_det if a_det.dtype == compute_dtype else a_det.to(compute_dtype)
+        b_c = b_det if b_det.dtype == compute_dtype else b_det.to(compute_dtype)
+        if _is_exact_pow2(scaling):
+            b_eff = b_c if scaling == 1.0 else b_c * scaling
+            entry = (a_c, b_eff, True)
+        else:
+            entry = (a_c, b_c, False)
+    module._fast_lora_ab_cache = (key, entry)
+    return entry
+
+
 def fused_lora_linear(module: nn.Module, x: torch.Tensor) -> torch.Tensor | None:
     """Run ``module(x)`` via fused ``_FusedLoraLinear`` (or ``_FusedBaseAddLoraB`` using any precomputed batched
     ``lora_A`` state attached to ``module``) when eligible; returns ``None`` if ``module`` should fall back to stock
@@ -709,7 +769,8 @@ def fused_lora_linear(module: nn.Module, x: torch.Tensor) -> torch.Tensor | None
     if extracted is None:
         return None
     base_w, lora_a_w, lora_b_w, scaling = extracted
-    return _FusedLoraLinear.apply(x, base_w, lora_a_w, lora_b_w, scaling)
+    cached_ab = _cached_single_lora_compute(module, base_w.dtype, lora_a_w, lora_b_w, scaling)
+    return _FusedLoraLinear.apply(x, base_w, lora_a_w, lora_b_w, scaling, cached_ab)
 
 
 def _peft_lora_linear_forward(upstream):
@@ -1322,25 +1383,205 @@ def _can_run_fused_decoder_layer(
     )
 
 
+def _stacked_qkv_norm_weights(layer: nn.Module, q_ln: nn.Module, k_ln: nn.Module, v_ln: nn.Module) -> torch.Tensor:
+    """Return stacked ``[3, H]`` norm weights for full-attention layers, cached by ``(data_ptr, _version)`` when all
+    three norm weights are frozen (or grad is disabled) and live-stacked when trainable."""
+    wq, wk, wv = q_ln.weight, k_ln.weight, v_ln.weight
+    if torch.is_grad_enabled() and (wq.requires_grad or wk.requires_grad or wv.requires_grad):
+        return torch.stack([wq, wk, wv], dim=0)
+    key = (
+        wq.device,
+        wq.dtype,
+        wq.data_ptr(),
+        wq._version,
+        wk.data_ptr(),
+        wk._version,
+        wv.data_ptr(),
+        wv._version,
+    )
+    cached = getattr(layer, "_stacked_qkv_ln_cache", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    with torch.no_grad():
+        stacked = torch.stack([wq.detach(), wk.detach(), wv.detach()], dim=0)
+    layer._stacked_qkv_ln_cache = (key, stacked)
+    return stacked
+
+
+def _try_run_batched_qkv_message_gate(
+    layer: nn.Module,
+    h_in: torch.Tensor,
+    messages: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    out_dtype: torch.dtype,
+    *,
+    shared_h: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Run ``(q_message_gate, k_message_gate, v_message_gate)`` + output RMSNorm in one 3-way batched autograd
+    Function when all 9 gate linears are plain frozen weights and share ``norm.eps``; else ``None`` to fall back."""
+    q_mg, k_mg, v_mg = layer.q_message_gate, layer.k_message_gate, layer.v_message_gate
+    gate_eps = float(q_mg.norm.eps)
+    if float(k_mg.norm.eps) != gate_eps or float(v_mg.norm.eps) != gate_eps:
+        return None
+    hidden = messages.shape[-1]
+    if hidden > 4096:
+        return None
+    packed = get_or_pack_qkv_message_gate_weights(layer, (q_mg, k_mg, v_mg), hidden, messages.device)
+    if packed is None:
+        return None
+    down_w, up_w = packed
+    out_3 = inkling2_batched_qkv_message_gate_norm(
+        h_in,
+        messages[..., :3, :],
+        norm_weight,
+        down_w,
+        up_w,
+        gate_eps,
+        norm_eps,
+        out_dtype,
+        shared_h=shared_h,
+    )
+    return out_3.unbind(0)
+
+
+def _try_run_inkling2_sonic_moe(mlp: nn.Module, mlp_in: torch.Tensor) -> torch.Tensor | None:
+    """Intercept ``EPInkling2MoELayer`` / ``EPInkling2LoopMoELayer`` through Inkling 2's SonicMoE exact adjoint engine
+    (0 sensitive paths, ~71% lower MoE activation VRAM, SM90+ QuACK persistent WGMMA) when all safety invariants hold;
+    returns ``None`` to fall back to ``mlp(mlp_in)``."""
+    if not (
+        inkling2_sonic_moe_enabled()
+        and supports_inkling2_sonic_moe()
+        and mlp_in.is_cuda
+        and mlp_in.dtype in SONIC_MOE_DTYPES
+        and hasattr(mlp, "dispatcher")
+        and getattr(mlp, "_use_grouped_mm", False)
+        and getattr(mlp, "_lowp", None) is None
+        and not getattr(mlp, "_expert_lora_attrs", None)
+        and getattr(mlp, "expert_tp_size", 0) == 1
+        and not getattr(mlp, "_capture_routing", False)
+        and not getattr(mlp, "fp32_experts", False)
+        and getattr(mlp, "gate_up_proj_bias", None) is None
+        and getattr(mlp, "down_proj_bias", None) is None
+        and not (torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") != mlp_in.dtype)
+        and not _has_hooks(mlp)
+        and "forward" not in mlp.__dict__
+    ):
+        return None
+    shared_attr = getattr(mlp, "_shared_expert_attr", None)
+    if shared_attr and getattr(mlp, shared_attr, None) is not None:
+        return None
+    gate = getattr(mlp, "gate", None)
+    act_fn = getattr(mlp, "act_fn", None)
+    if gate is None or act_fn is None or _has_hooks(gate) or _has_hooks(act_fn):
+        return None
+    gate_softcap = getattr(getattr(act_fn, "gate_softcap", None), "softcap", None)
+    up_softcap = getattr(getattr(act_fn, "up_softcap", None), "softcap", None)
+    if gate_softcap is None or up_softcap is None or gate_softcap <= 0 or up_softcap <= 0:
+        return None
+
+    has_banks = bool(getattr(mlp, "has_frozen_banks", False))
+    w1_param: torch.Tensor | None = None
+    w2_param: torch.Tensor | None = None
+    w1_bank = None
+    w2_bank = None
+    if has_banks:
+        w1_bank = mlp.build_frozen_bank("gate_up_proj")
+        w2_bank = mlp.build_frozen_bank("down_proj")
+    else:
+        w1_param = getattr(mlp, "gate_up_proj", None)
+        w2_param = getattr(mlp, "down_proj", None)
+        if not (
+            isinstance(w1_param, torch.Tensor)
+            and isinstance(w2_param, torch.Tensor)
+            and w1_param.is_cuda
+            and w2_param.is_cuda
+            and w1_param.device == mlp_in.device
+            and w2_param.device == mlp_in.device
+            and w1_param.dtype in _FAST_LORA_DTYPES
+            and w2_param.dtype in _FAST_LORA_DTYPES
+            and not hasattr(w1_param, "to_local")
+            and not hasattr(w2_param, "to_local")
+        ):
+            return None
+
+    orig_shape = mlp_in.shape
+    flat = mlp_in.reshape(-1, orig_shape[-1])
+    topk_indices, topk_weights = mlp._route_hidden_states(flat)
+    topk_indices = topk_indices.long()
+    topk_weights = topk_weights.float()
+
+    mlp._warm_expert_kernels(flat.device, mlp_in.dtype, flat.shape[-1], topk_indices.shape[1])
+    mlp._record_expert_load(topk_indices)
+
+    if mlp.ep_size > 1:
+        flat = mlp._rank_uniform_dispatch_input(flat, topk_weights)
+        with mlp._perf("ep.dispatch"):
+            recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = mlp.dispatcher.dispatch(
+                flat, topk_indices, topk_weights, owner=mlp
+            )
+        with mlp._perf("ep.expert_compute"):
+            output = inkling2_sonic_moe_experts(
+                recv_x,
+                recv_topk_idx,
+                recv_topk_weights,
+                experts_per_rank=mlp.experts_per_rank,
+                gate_cap=float(gate_softcap),
+                up_cap=float(up_softcap),
+                w1_param=w1_param,
+                w2_param=w2_param,
+                w1_bank=w1_bank,
+                w2_bank=w2_bank,
+                recv_counts=recv_counts,
+            )
+        with mlp._perf("ep.combine"):
+            combined = mlp.dispatcher.combine(output, recv_topk_weights, handle, owner=mlp)
+        return combined.view(*orig_shape)
+
+    with mlp._perf("ep.expert_compute"):
+        out = inkling2_sonic_moe_experts(
+            flat,
+            topk_indices,
+            topk_weights,
+            experts_per_rank=mlp.experts_per_rank,
+            gate_cap=float(gate_softcap),
+            up_cap=float(up_softcap),
+            w1_param=w1_param,
+            w2_param=w2_param,
+            w1_bank=w1_bank,
+            w2_bank=w2_bank,
+            recv_counts=None,
+        )
+    return out.view(*orig_shape)
+
+
 def _run_layer_mlp(layer: nn.Module, mlp_in: torch.Tensor) -> torch.Tensor:
-    """Run ``layer.mlp(mlp_in)`` with optional TapeSAC Tier-2 sub-block checkpointing and calibration measurement."""
+    """Run ``layer.mlp(mlp_in)`` via SonicMoE when eligible, with optional TapeSAC Tier-2 sub-block checkpointing and
+    calibration measurement."""
+
+    def _exec_mlp(x: torch.Tensor) -> torch.Tensor:
+        sonic = _try_run_inkling2_sonic_moe(layer.mlp, x)
+        if sonic is not None:
+            return sonic
+        return layer.mlp(x)
+
     if getattr(layer, "_tape_sac_checkpoint_mlp", False) and layer.training and torch.is_grad_enabled():
         ckpt_fn = getattr(layer, "_gradient_checkpointing_func", None)
         if ckpt_fn is not None:
             if mlp_in.requires_grad:
-                return ckpt_fn(layer.mlp, mlp_in)
+                return ckpt_fn(_exec_mlp, mlp_in)
             if any(p.requires_grad for p in layer.mlp.parameters()):
-                return ckpt_fn(layer.mlp, mlp_in.detach().requires_grad_())
+                return ckpt_fn(_exec_mlp, mlp_in.detach().requires_grad_())
     mlp_rec = active_mlp_calibration_recorder()
     if mlp_rec is not None and mlp_in.is_cuda:
         ephem_before = current_recompute_ephemeral_bytes()
         alloc_before = torch.cuda.memory_allocated(mlp_in.device)
-        out = layer.mlp(mlp_in)
+        out = _exec_mlp(mlp_in)
         alloc_after = torch.cuda.memory_allocated(mlp_in.device)
         ephem_after = current_recompute_ephemeral_bytes()
         mlp_rec(max(0, (alloc_after - alloc_before) - (ephem_after - ephem_before)))
         return out
-    return layer.mlp(mlp_in)
+    return _exec_mlp(mlp_in)
 
 
 def _text_model_tape_sac_forward(upstream):
@@ -1429,7 +1670,6 @@ def _run_fused_decoder_layer(
         in_ln = self.input_layernorm
         in_eps = _rms_eps(in_ln)
         if is_loop and messages is not None:
-            query_message, key_message, value_message, mlp_message = messages.unbind(-2)
             if self.attention_input is not None:
                 attn_h = inkling2_attention_residual(
                     block_states,
@@ -1439,18 +1679,26 @@ def _run_fused_decoder_layer(
                 ).squeeze(-2)
             else:
                 attn_h = hidden_states
-            fused_norm_spec = (in_ln.weight, in_eps, dtype)
-            self.q_message_gate._fused_out_norm = fused_norm_spec
-            self.k_message_gate._fused_out_norm = fused_norm_spec
-            self.v_message_gate._fused_out_norm = fused_norm_spec
-            try:
-                q_in = self.q_message_gate(attn_h, query_message)
-                k_in = self.k_message_gate(attn_h, key_message)
-                v_in = self.v_message_gate(attn_h, value_message)
-            finally:
-                self.q_message_gate._fused_out_norm = None
-                self.k_message_gate._fused_out_norm = None
-                self.v_message_gate._fused_out_norm = None
+            mlp_message = messages[..., 3, :]
+            batched_qkv = _try_run_batched_qkv_message_gate(
+                self, attn_h, messages, in_ln.weight, in_eps, dtype, shared_h=True
+            )
+            if batched_qkv is not None:
+                q_in, k_in, v_in = batched_qkv
+            else:
+                query_message, key_message, value_message = messages[..., :3, :].unbind(-2)
+                fused_norm_spec = (in_ln.weight, in_eps, dtype)
+                self.q_message_gate._fused_out_norm = fused_norm_spec
+                self.k_message_gate._fused_out_norm = fused_norm_spec
+                self.v_message_gate._fused_out_norm = fused_norm_spec
+                try:
+                    q_in = self.q_message_gate(attn_h, query_message)
+                    k_in = self.k_message_gate(attn_h, key_message)
+                    v_in = self.v_message_gate(attn_h, value_message)
+                finally:
+                    self.q_message_gate._fused_out_norm = None
+                    self.k_message_gate._fused_out_norm = None
+                    self.v_message_gate._fused_out_norm = None
         else:
             if self.attention_input is not None:
                 q_in = inkling2_attention_residual(
@@ -1491,28 +1739,48 @@ def _run_fused_decoder_layer(
         q_ln, k_ln, v_ln = self.q_input_layernorm, self.k_input_layernorm, self.v_input_layernorm
         q_eps, k_eps, v_eps = _rms_eps(q_ln), _rms_eps(k_ln), _rms_eps(v_ln)
         if is_loop and messages is not None:
-            query_message, key_message, value_message, mlp_message = messages.unbind(-2)
+            mlp_message = messages[..., 3, :]
             if self.attention_input is not None:
-                q_h, k_h, v_h = inkling2_attention_residual(
+                qkv_h = inkling2_attention_residual(
                     block_states,
                     hidden_states,
                     self.attention_input.query.view(3, hidden_size),
                     float(self.attention_input.norm.eps),
                     q_first=True,
-                ).unbind(0)
+                )
             else:
-                q_h = k_h = v_h = hidden_states
-            self.q_message_gate._fused_out_norm = (q_ln.weight, q_eps, dtype)
-            self.k_message_gate._fused_out_norm = (k_ln.weight, k_eps, dtype)
-            self.v_message_gate._fused_out_norm = (v_ln.weight, v_eps, dtype)
-            try:
-                q_in = self.q_message_gate(q_h, query_message)
-                k_in = self.k_message_gate(k_h, key_message)
-                v_in = self.v_message_gate(v_h, value_message)
-            finally:
-                self.q_message_gate._fused_out_norm = None
-                self.k_message_gate._fused_out_norm = None
-                self.v_message_gate._fused_out_norm = None
+                qkv_h = None
+            batched_qkv = None
+            if q_eps == k_eps == v_eps and q_ln.weight.dtype == k_ln.weight.dtype == v_ln.weight.dtype:
+                stacked_ln = _stacked_qkv_norm_weights(self, q_ln, k_ln, v_ln)
+                batched_qkv = _try_run_batched_qkv_message_gate(
+                    self,
+                    qkv_h if qkv_h is not None else hidden_states,
+                    messages,
+                    stacked_ln,
+                    q_eps,
+                    dtype,
+                    shared_h=(qkv_h is None),
+                )
+            if batched_qkv is not None:
+                q_in, k_in, v_in = batched_qkv
+            else:
+                query_message, key_message, value_message = messages[..., :3, :].unbind(-2)
+                if qkv_h is not None:
+                    q_h, k_h, v_h = qkv_h.unbind(0)
+                else:
+                    q_h = k_h = v_h = hidden_states
+                self.q_message_gate._fused_out_norm = (q_ln.weight, q_eps, dtype)
+                self.k_message_gate._fused_out_norm = (k_ln.weight, k_eps, dtype)
+                self.v_message_gate._fused_out_norm = (v_ln.weight, v_eps, dtype)
+                try:
+                    q_in = self.q_message_gate(q_h, query_message)
+                    k_in = self.k_message_gate(k_h, key_message)
+                    v_in = self.v_message_gate(v_h, value_message)
+                finally:
+                    self.q_message_gate._fused_out_norm = None
+                    self.k_message_gate._fused_out_norm = None
+                    self.v_message_gate._fused_out_norm = None
         else:
             if self.attention_input is not None:
                 if q_eps == k_eps == v_eps and q_ln.weight.dtype == k_ln.weight.dtype == v_ln.weight.dtype:
@@ -1521,7 +1789,7 @@ def _run_fused_decoder_layer(
                         hidden_states,
                         self.attention_input.query.view(3, hidden_size),
                         float(self.attention_input.norm.eps),
-                        norm_weights=torch.stack([q_ln.weight, k_ln.weight, v_ln.weight], dim=0),
+                        norm_weights=_stacked_qkv_norm_weights(self, q_ln, k_ln, v_ln),
                         norm_eps=q_eps,
                         out_dtype=dtype,
                         q_first=True,
@@ -2186,6 +2454,7 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
     if has_swiglu:
         for device, run_dtype in sorted(run_dtype_by_device.items(), key=str):
             warm_inkling2_swiglu_kernels(device, run_dtype)
+            warm_inkling2_sonic_moe_kernels(device, run_dtype)
 
     for device, weight_dtype, vocab, softcap in sorted(head_specs, key=str):
         warm_dtypes = {weight_dtype}

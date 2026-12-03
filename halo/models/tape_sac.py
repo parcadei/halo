@@ -95,6 +95,9 @@ def _install_ephemeral_observers() -> None:
     with contextlib.suppress(ImportError):
         fb = importlib.import_module("halo.kernels.lowp.frozen_bank")
         fb.set_recompute_ephemeral_observer(note_recompute_ephemeral_bytes)
+    with contextlib.suppress(ImportError):
+        sm = importlib.import_module("halo.kernels.inkling2_sonic_moe")
+        sm.set_sonic_recompute_ephemeral_observer(note_recompute_ephemeral_bytes)
 
 
 def _is_standard_checkpoint_func(ckpt_fn: Callable | None) -> bool:

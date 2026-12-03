@@ -1,9 +1,22 @@
-"""``torch.nn.functional.grouped_mm`` with a backward that materializes the broadcast (zero-stride) grads SM100+
-rejects (``"Invalid strides/sizes, got [0, 0, 0]"``) and offsets cast to the int32 the kernel requires."""
+"""``torch.nn.functional.grouped_mm`` with SM90+ QuACK persistent WGMMA acceleration, a backward that materializes the
+broadcast (zero-stride) grads SM100+ rejects (``"Invalid strides/sizes, got [0, 0, 0]"``), and explicit ``int32``
+offsets and cumulative sequence lengths."""
+
+from __future__ import annotations
+
+import contextlib
+import inspect
+import logging
+import os
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
 
 import torch
 import torch.nn.functional as F
 from torch.autograd import Function
+
+logger = logging.getLogger(__name__)
 
 # torch's grouped GEMM reads every operand's trailing stride as a multiple of this; a rank or width below it is refused
 # with a stride error at the first matmul, not at construction.
@@ -11,6 +24,574 @@ GROUPED_MM_STRIDE_ALIGNMENT_BYTES = 16
 # torch's bf16 grouped GEMM (GroupMM.cu, SM 9.x and 10.x) takes a small CUTLASS tile where the rows per group (for the
 # weight gradient, the weight's input width) or the output width is at most this, else a large one: two per layout.
 GROUPED_MM_SMALL_TILE_DIM = 128
+
+QUACK_GROUPED_MM_ENV = "HALO_QUACK_GROUPED_MM"
+_QUACK_DTYPES = (torch.bfloat16, torch.float16)
+_QUACK_PROBE_ATOL = 5e-2
+_QUACK_OFFS_META_ATTR = "_halo_quack_offs_meta"
+
+
+@dataclass(frozen=True)
+class QuackGroupedCaps:
+    """Live-probed capability record for ``quack.gemm_interface`` grouped GEMMs on a ``(device, dtype)`` pair."""
+
+    name: str
+    gemm_fn: Callable[..., Any] | None
+    out_as_kw: bool
+    extra_kwargs: tuple[tuple[str, Any], ...]
+    varlen_m_ok: bool
+    varlen_m_gather_a_ok: bool
+    varlen_k_ok: bool
+    varlen_k_gather_a_ok: bool
+    supports_batch_permute: bool
+    zeros_empty_varlen_k: bool
+
+
+_DISABLED_QUACK_CAPS = QuackGroupedCaps(
+    name="grouped_mm",
+    gemm_fn=None,
+    out_as_kw=True,
+    extra_kwargs=(),
+    varlen_m_ok=False,
+    varlen_m_gather_a_ok=False,
+    varlen_k_ok=False,
+    varlen_k_gather_a_ok=False,
+    supports_batch_permute=False,
+    zeros_empty_varlen_k=False,
+)
+
+_quack_caps_cache: dict[tuple[int, torch.dtype], QuackGroupedCaps] = {}
+_quack_logged: set[tuple[int, torch.dtype]] = set()
+
+
+def quack_grouped_mm_enabled() -> bool:
+    """Whether SM90+ QuACK persistent grouped GEMM dispatch is enabled via ``HALO_QUACK_GROUPED_MM``."""
+    return os.environ.get(QUACK_GROUPED_MM_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _ensure_offs_i32(offs: torch.Tensor) -> torch.Tensor:
+    return offs if (offs.dtype == torch.int32 and offs.is_contiguous()) else offs.to(torch.int32).contiguous()
+
+
+def build_cu_seqlens_and_lpt(
+    offs: torch.Tensor,
+    counts: tuple[int, ...] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return ``(cu_seqlens_i32, lpt_perm_i32)`` cached on ``offs`` so repeated grouped GEMMs in one MoE layer build
+    the ``[E + 1]`` int32 prefix sums and Longest-Processing-Time-First expert order only once."""
+    offs_i32 = _ensure_offs_i32(offs)
+    cache_key = (offs_i32.data_ptr(), offs_i32._version, counts is not None)
+    cached = getattr(offs_i32, _QUACK_OFFS_META_ATTR, None)
+    if cached is not None and cached[0] == cache_key:
+        return cached[1], cached[2]
+
+    cu_seqlens = F.pad(offs_i32, (1, 0)).to(torch.int32).contiguous()
+    if counts is not None:
+        order = sorted(range(len(counts)), key=lambda e: -counts[e])
+        lpt_perm = torch.tensor(order, dtype=torch.int32, device=offs_i32.device)
+    else:
+        seg_counts = cu_seqlens[1:] - cu_seqlens[:-1]
+        lpt_perm = torch.argsort(seg_counts, descending=True).to(torch.int32).contiguous()
+    with contextlib.suppress(AttributeError, RuntimeError):
+        setattr(offs_i32, _QUACK_OFFS_META_ATTR, (cache_key, cu_seqlens, lpt_perm))
+    return cu_seqlens, lpt_perm
+
+
+def _ref_varlen_m(
+    a: torch.Tensor, b: torch.Tensor, offs_i32: torch.Tensor, a_idx_i32: torch.Tensor | None = None
+) -> torch.Tensor:
+    src = a.index_select(0, a_idx_i32.long()) if a_idx_i32 is not None else a
+    n_rows = src.shape[0]
+    out_n = b.shape[-1]
+    if n_rows == 0:
+        return src.new_empty((0, out_n))
+    if src.is_cuda and hasattr(F, "grouped_mm"):
+        return F.grouped_mm(src, b, offs=offs_i32)
+    offs_list = offs_i32.tolist()
+    out = src.new_empty((n_rows, out_n))
+    start = 0
+    for e, end in enumerate(offs_list):
+        if end > start:
+            torch.mm(src[start:end], b[e], out=out[start:end])
+        start = end
+    return out
+
+
+def _ref_varlen_k(
+    a_t: torch.Tensor, b: torch.Tensor, offs_i32: torch.Tensor, a_idx_i32: torch.Tensor | None = None
+) -> torch.Tensor:
+    num_experts = offs_i32.shape[0]
+    k_dim = a_t.shape[0]
+    n_dim = b.shape[1]
+    if b.shape[0] == 0:
+        return b.new_zeros((num_experts, k_dim, n_dim))
+    src = a_t.t().index_select(0, a_idx_i32.long()) if a_idx_i32 is not None else a_t.t()
+    if src.is_cuda and hasattr(F, "grouped_mm"):
+        return F.grouped_mm(src.t(), b, offs=offs_i32)
+    offs_list = offs_i32.tolist()
+    out = b.new_zeros((num_experts, k_dim, n_dim))
+    start = 0
+    for e, end in enumerate(offs_list):
+        if end > start:
+            torch.mm(src[start:end].t(), b[start:end], out=out[e])
+        start = end
+    return out
+
+
+def _invoke_quack(
+    gemm_fn: Callable[..., Any],
+    a: torch.Tensor,
+    b: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    out_as_kw: bool,
+    extra_kwargs: tuple[tuple[str, Any], ...],
+    cu_seqlens_m: torch.Tensor | None = None,
+    cu_seqlens_k: torch.Tensor | None = None,
+    a_idx_i32: torch.Tensor | None = None,
+    batch_idx_permute: torch.Tensor | None = None,
+) -> torch.Tensor:
+    kw: dict[str, Any] = dict(extra_kwargs)
+    if cu_seqlens_m is not None:
+        kw["cu_seqlens_m"] = cu_seqlens_m
+    if cu_seqlens_k is not None:
+        kw["cu_seqlens_k"] = cu_seqlens_k
+    if a_idx_i32 is not None:
+        kw["A_idx"] = a_idx_i32
+    if batch_idx_permute is not None:
+        kw["batch_idx_permute"] = batch_idx_permute
+    if out_as_kw:
+        kw["out"] = out
+        res = gemm_fn(a, b, **kw)
+    else:
+        res = gemm_fn(a, b, out, **kw)
+    return res if isinstance(res, torch.Tensor) else out
+
+
+def _probe_quack_candidate(
+    name: str,
+    gemm_fn: Callable[..., Any],
+    *,
+    extra_kwargs: tuple[tuple[str, Any], ...] = (),
+    device: torch.device,
+    dtype: torch.dtype,
+) -> QuackGroupedCaps:
+    """Live 2-call distinct-buffer + empty-expert numerical parity probe for a QuACK grouped GEMM callable.
+
+    Runs strictly under ``torch.no_grad()`` and constructs every offset/index tensor explicitly as ``torch.int32`` so
+    TVM-FFI signatures never see ``int64`` promotions. Distinct buffers on call 0 and call 1 catch stale TMA descriptor
+    pointer reuse across identical shapes."""
+    try:
+        sig = inspect.signature(gemm_fn)
+        params = sig.parameters
+    except (TypeError, ValueError):
+        return _DISABLED_QUACK_CAPS
+
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if not has_var_kw and "cu_seqlens_m" not in params:
+        return _DISABLED_QUACK_CAPS
+    out_as_kw = "out" in params or has_var_kw
+    has_a_idx = "A_idx" in params or has_var_kw
+    has_bperm = "batch_idx_permute" in params or has_var_kw
+    has_varlen_k = "cu_seqlens_k" in params or has_var_kw
+
+    num_experts = 4
+    n_tokens = 24
+    k_dim = 64
+    n_dim = 64
+    # Two empty experts (0 and 2) plus non-multiple-of-16 non-empty experts (1: 13 tokens, 3: 34 tokens, total 47).
+    total_m = 47
+    offs = torch.tensor([0, 13, 13, total_m], device=device, dtype=torch.int32)
+    cu = torch.tensor([0, 0, 13, 13, total_m], device=device, dtype=torch.int32)
+    lpt = torch.tensor([3, 1, 0, 2], device=device, dtype=torch.int32)
+    tok_idx = ((torch.arange(total_m, device=device, dtype=torch.int32) * 5) % n_tokens).to(torch.int32).contiguous()
+
+    gen = torch.Generator(device="cpu").manual_seed(17)
+    last_err: list[str] = []
+
+    with torch.no_grad(), torch.amp.autocast("cuda", enabled=False):
+        a_seq = [
+            torch.randn((total_m, k_dim), generator=gen, dtype=torch.float32).to(device=device, dtype=dtype) * 0.1
+            for _ in range(2)
+        ]
+        a_tok = [
+            torch.randn((n_tokens, k_dim), generator=gen, dtype=torch.float32).to(device=device, dtype=dtype) * 0.1
+            for _ in range(2)
+        ]
+        b_std = [
+            torch.randn((num_experts, k_dim, n_dim), generator=gen, dtype=torch.float32).to(device=device, dtype=dtype)
+            * 0.1
+            for _ in range(2)
+        ]
+        b_t_base = [
+            torch.randn((num_experts, n_dim, k_dim), generator=gen, dtype=torch.float32).to(device=device, dtype=dtype)
+            * 0.1
+            for _ in range(2)
+        ]
+        b_k = [
+            torch.randn((total_m, n_dim), generator=gen, dtype=torch.float32).to(device=device, dtype=dtype) * 0.1
+            for _ in range(2)
+        ]
+
+        def _pair_check(label: str, fn: Callable[[int], tuple[torch.Tensor, torch.Tensor]]) -> bool:
+            try:
+                for call_id in (0, 1):
+                    got, ref = fn(call_id)
+                    if not torch.isfinite(got).all():
+                        last_err.append(f"{label}[{call_id}]: non-finite")
+                        return False
+                    diff = float((got.float() - ref.float()).abs().max().item())
+                    if diff > _QUACK_PROBE_ATOL:
+                        last_err.append(f"{label}[{call_id}]: max_abs_diff={diff:.3e}")
+                        return False
+                return True
+            except Exception as exc:
+                last_err.append(f"{label}: {type(exc).__name__}: {exc}")
+                return False
+
+        def _run_m(
+            a: torch.Tensor, b: torch.Tensor, a_idx: torch.Tensor | None, perm: torch.Tensor | None
+        ) -> torch.Tensor:
+            m_out = a_idx.shape[0] if a_idx is not None else a.shape[0]
+            out = torch.empty((m_out, b.shape[-1]), device=device, dtype=dtype)
+            return _invoke_quack(
+                gemm_fn,
+                a,
+                b,
+                out,
+                out_as_kw=out_as_kw,
+                extra_kwargs=extra_kwargs,
+                cu_seqlens_m=cu,
+                a_idx_i32=a_idx,
+                batch_idx_permute=perm,
+            )
+
+        supports_bperm = False
+        if has_bperm:
+            supports_bperm = _pair_check(
+                "varlen_m+lpt",
+                lambda i: (_run_m(a_seq[i], b_std[i], None, lpt), _ref_varlen_m(a_seq[i], b_std[i], offs)),
+            ) and _pair_check(
+                "varlen_m+lpt+bT",
+                lambda i: (
+                    _run_m(a_seq[i], b_t_base[i].transpose(1, 2), None, lpt),
+                    _ref_varlen_m(a_seq[i], b_t_base[i].transpose(1, 2), offs),
+                ),
+            )
+        perm_arg = lpt if supports_bperm else None
+
+        varlen_m_ok = supports_bperm or (
+            _pair_check(
+                "varlen_m",
+                lambda i: (_run_m(a_seq[i], b_std[i], None, None), _ref_varlen_m(a_seq[i], b_std[i], offs)),
+            )
+            and _pair_check(
+                "varlen_m+bT",
+                lambda i: (
+                    _run_m(a_seq[i], b_t_base[i].transpose(1, 2), None, None),
+                    _ref_varlen_m(a_seq[i], b_t_base[i].transpose(1, 2), offs),
+                ),
+            )
+        )
+
+        varlen_m_gather_a_ok = False
+        if varlen_m_ok and has_a_idx:
+            varlen_m_gather_a_ok = _pair_check(
+                "varlen_m+A_idx",
+                lambda i: (
+                    _run_m(a_tok[i], b_std[i], tok_idx, perm_arg),
+                    _ref_varlen_m(a_tok[i], b_std[i], offs, tok_idx),
+                ),
+            ) and _pair_check(
+                "varlen_m+A_idx+bT",
+                lambda i: (
+                    _run_m(a_tok[i], b_t_base[i].transpose(1, 2), tok_idx, perm_arg),
+                    _ref_varlen_m(a_tok[i], b_t_base[i].transpose(1, 2), offs, tok_idx),
+                ),
+            )
+
+        varlen_k_ok = False
+        varlen_k_gather_a_ok = False
+        zeros_empty_varlen_k = False
+        if has_varlen_k:
+
+            def _run_k(
+                a_t: torch.Tensor, b: torch.Tensor, a_idx: torch.Tensor | None, *, prefill_zero: bool
+            ) -> torch.Tensor:
+                out = (
+                    torch.zeros((num_experts, k_dim, n_dim), device=device, dtype=dtype)
+                    if prefill_zero
+                    else torch.full((num_experts, k_dim, n_dim), 99.0, device=device, dtype=dtype)
+                )
+                return _invoke_quack(
+                    gemm_fn,
+                    a_t,
+                    b,
+                    out,
+                    out_as_kw=out_as_kw,
+                    extra_kwargs=extra_kwargs,
+                    cu_seqlens_k=cu,
+                    a_idx_i32=a_idx,
+                    batch_idx_permute=perm_arg,
+                )
+
+            if _pair_check(
+                "varlen_k_nofill",
+                lambda i: (
+                    _run_k(a_seq[i].t(), b_k[i], None, prefill_zero=False),
+                    _ref_varlen_k(a_seq[i].t(), b_k[i], offs),
+                ),
+            ):
+                varlen_k_ok = True
+                zeros_empty_varlen_k = True
+            elif _pair_check(
+                "varlen_k_zeroed",
+                lambda i: (
+                    _run_k(a_seq[i].t(), b_k[i], None, prefill_zero=True),
+                    _ref_varlen_k(a_seq[i].t(), b_k[i], offs),
+                ),
+            ):
+                varlen_k_ok = True
+                zeros_empty_varlen_k = False
+
+            if (
+                varlen_k_ok
+                and has_a_idx
+                and _pair_check(
+                    "varlen_k+A_idx",
+                    lambda i: (
+                        _run_k(a_tok[i].t(), b_k[i], tok_idx, prefill_zero=not zeros_empty_varlen_k),
+                        _ref_varlen_k(a_tok[i].t(), b_k[i], offs, tok_idx),
+                    ),
+                )
+            ):
+                varlen_k_gather_a_ok = True
+
+    if not (varlen_m_ok or varlen_k_ok):
+        if last_err:
+            logger.warning(
+                f"QuACK grouped GEMM probe ({name}) fell back on ({device}, {dtype}): {'; '.join(last_err[:3])}"
+            )
+        return _DISABLED_QUACK_CAPS
+    return QuackGroupedCaps(
+        name=name,
+        gemm_fn=gemm_fn,
+        out_as_kw=out_as_kw,
+        extra_kwargs=extra_kwargs,
+        varlen_m_ok=varlen_m_ok,
+        varlen_m_gather_a_ok=varlen_m_gather_a_ok,
+        varlen_k_ok=varlen_k_ok,
+        varlen_k_gather_a_ok=varlen_k_gather_a_ok,
+        supports_batch_permute=supports_bperm,
+        zeros_empty_varlen_k=zeros_empty_varlen_k,
+    )
+
+
+def _load_quack_candidates() -> list[tuple[str, Callable[..., Any], tuple[tuple[str, Any], ...]]]:
+    try:
+        import quack.gemm_interface as qi  # noqa: PLC0415 - optional SM90+ kernel dependency
+    except Exception:
+        return []
+    candidates: list[tuple[str, Callable[..., Any], tuple[tuple[str, Any], ...]]] = []
+    gemm_tuned = getattr(qi, "gemm_tuned", None)
+    if callable(gemm_tuned):
+        candidates.append(("quack.gemm_tuned", gemm_tuned, ()))
+    gemm_plain = getattr(qi, "gemm", None)
+    if callable(gemm_plain):
+        try:
+            params = inspect.signature(gemm_plain).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "tuned" in params:
+            candidates.append(("quack.gemm(tuned=True)", gemm_plain, (("tuned", True),)))
+            candidates.append(("quack.gemm(tuned=False)", gemm_plain, (("tuned", False),)))
+        else:
+            candidates.append(("quack.gemm", gemm_plain, ()))
+    return candidates
+
+
+def get_quack_grouped_caps(device: torch.device, dtype: torch.dtype) -> QuackGroupedCaps:
+    """Resolve and cache verified QuACK grouped GEMM capabilities on ``(device, dtype)`` (SM90+ CUDA only)."""
+    if not quack_grouped_mm_enabled() or device.type != "cuda" or dtype not in _QUACK_DTYPES:
+        return _DISABLED_QUACK_CAPS
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (idx, dtype)
+    cached = _quack_caps_cache.get(key)
+    if cached is not None:
+        return cached
+    try:
+        major, _ = torch.cuda.get_device_capability(idx)
+    except Exception:
+        _quack_caps_cache[key] = _DISABLED_QUACK_CAPS
+        return _DISABLED_QUACK_CAPS
+    if major < 9:
+        _quack_caps_cache[key] = _DISABLED_QUACK_CAPS
+        return _DISABLED_QUACK_CAPS
+
+    chosen = _DISABLED_QUACK_CAPS
+    for name, fn, extra in _load_quack_candidates():
+        cand = _probe_quack_candidate(name, fn, extra_kwargs=extra, device=device, dtype=dtype)
+        if cand.varlen_m_ok:
+            chosen = cand
+            if cand.varlen_m_gather_a_ok:
+                break
+    _quack_caps_cache[key] = chosen
+    if key not in _quack_logged:
+        _quack_logged.add(key)
+        if chosen.gemm_fn is not None:
+            logger.info(
+                f"Grouped GEMM SM90+ QuACK enabled via {chosen.name} on (cuda:{idx}, {dtype}): "
+                f"varlen_m={chosen.varlen_m_ok}, gather_a={chosen.varlen_m_gather_a_ok}, "
+                f"varlen_k={chosen.varlen_k_ok}, lpt={chosen.supports_batch_permute}."
+            )
+        else:
+            logger.info(f"Grouped GEMM SM90+ QuACK unavailable on (cuda:{idx}, {dtype}); using F.grouped_mm.")
+    return chosen
+
+
+def _is_quack_weight_layout(mat_b: torch.Tensor) -> bool:
+    """Whether 3D ``[E, K, N]`` weight ``mat_b`` is contiguous in either K-major or N-major layout per expert."""
+    if mat_b.ndim != 3:
+        return False
+    e_cnt, k_dim, n_dim = mat_b.shape
+    if e_cnt <= 0 or k_dim <= 0 or n_dim <= 0 or k_dim % 16 != 0 or n_dim % 16 != 0:
+        return False
+    s0, s1, s2 = mat_b.stride()
+    k_major = s2 == 1 and (k_dim == 1 or s1 == n_dim) and (e_cnt == 1 or s0 == k_dim * n_dim)
+    n_major = s1 == 1 and (n_dim == 1 or s2 == k_dim) and (e_cnt == 1 or s0 == k_dim * n_dim)
+    return k_major or n_major
+
+
+def grouped_mm_varlen_m(
+    mat_a: torch.Tensor,
+    mat_b: torch.Tensor,
+    offs: torch.Tensor,
+    *,
+    cu_seqlens: torch.Tensor | None = None,
+    a_idx_i32: torch.Tensor | None = None,
+    lpt_perm: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Grouped GEMM ``(A_eff) @ B`` for 2D ``mat_a`` and 3D ``[E, K, N]`` ``mat_b``, using verified SM90+ QuACK
+    persistent WGMMA (with optional TMA ``A_idx`` gather and LPT scheduling) and falling back cleanly to
+    ``F.grouped_mm``."""
+    offs_i32 = _ensure_offs_i32(offs)
+    total_m = a_idx_i32.shape[0] if a_idx_i32 is not None else mat_a.shape[0]
+    if total_m == 0:
+        return mat_a.new_empty((0, mat_b.shape[-1]))
+
+    if (
+        mat_a.is_cuda
+        and mat_a.ndim == 2
+        and mat_b.ndim == 3
+        and mat_a.dtype == mat_b.dtype
+        and _is_quack_weight_layout(mat_b)
+    ):
+        caps = get_quack_grouped_caps(mat_a.device, mat_a.dtype)
+        use_quack = caps.gemm_fn is not None and (
+            caps.varlen_m_gather_a_ok if a_idx_i32 is not None else caps.varlen_m_ok
+        )
+        if use_quack:
+            if cu_seqlens is None or (lpt_perm is None and caps.supports_batch_permute):
+                cu_cached, lpt_cached = build_cu_seqlens_and_lpt(offs_i32)
+                if cu_seqlens is None:
+                    cu_seqlens = cu_cached
+                if lpt_perm is None:
+                    lpt_perm = lpt_cached
+            a_c = (
+                mat_a
+                if (mat_a.stride(-1) == 1 and mat_a.stride(0) > 0 and mat_a.stride(0) % 8 == 0)
+                else mat_a.contiguous()
+            )
+            out = torch.empty((total_m, mat_b.shape[-1]), device=mat_a.device, dtype=mat_a.dtype)
+            return _invoke_quack(
+                caps.gemm_fn,  # type: ignore[arg-type]
+                a_c,
+                mat_b,
+                out,
+                out_as_kw=caps.out_as_kw,
+                extra_kwargs=caps.extra_kwargs,
+                cu_seqlens_m=cu_seqlens,
+                a_idx_i32=a_idx_i32,
+                batch_idx_permute=lpt_perm if caps.supports_batch_permute else None,
+            )
+
+    src = mat_a.index_select(0, a_idx_i32.long()) if a_idx_i32 is not None else mat_a
+    if src.is_cuda:
+        return F.grouped_mm(src, mat_b, offs=offs_i32)
+    return _ref_varlen_m(src, mat_b, offs_i32)
+
+
+def grouped_mm_varlen_k(
+    mat_a_t: torch.Tensor,
+    mat_b: torch.Tensor,
+    offs: torch.Tensor,
+    *,
+    cu_seqlens: torch.Tensor | None = None,
+    a_idx_i32: torch.Tensor | None = None,
+    lpt_perm: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Grouped outer product ``A_eff^T @ B`` returning ``[E, K, N]`` (``mat_a_t`` has shape ``[K, M_src]``), using
+    verified SM90+ QuACK ``varlen_k`` with empty-expert zeroing safety and clean ``F.grouped_mm`` fallback."""
+    offs_i32 = _ensure_offs_i32(offs)
+    num_experts = offs_i32.shape[0]
+    k_dim = mat_a_t.shape[0]
+    n_dim = mat_b.shape[1]
+    if mat_b.shape[0] == 0:
+        return mat_b.new_zeros((num_experts, k_dim, n_dim))
+
+    if (
+        mat_a_t.is_cuda
+        and mat_a_t.ndim == 2
+        and mat_b.ndim == 2
+        and mat_a_t.dtype == mat_b.dtype
+        and k_dim > 0
+        and n_dim > 0
+        and k_dim % 16 == 0
+        and n_dim % 16 == 0
+    ):
+        caps = get_quack_grouped_caps(mat_a_t.device, mat_a_t.dtype)
+        use_quack = caps.gemm_fn is not None and (
+            caps.varlen_k_gather_a_ok if a_idx_i32 is not None else caps.varlen_k_ok
+        )
+        if use_quack:
+            if cu_seqlens is None or (lpt_perm is None and caps.supports_batch_permute):
+                cu_cached, lpt_cached = build_cu_seqlens_and_lpt(offs_i32)
+                if cu_seqlens is None:
+                    cu_seqlens = cu_cached
+                if lpt_perm is None:
+                    lpt_perm = lpt_cached
+            a_t_c = (
+                mat_a_t
+                if (mat_a_t.stride(0) == 1 and mat_a_t.stride(1) > 0 and mat_a_t.stride(1) % 8 == 0)
+                else mat_a_t.t().contiguous().t()
+            )
+            b_c = (
+                mat_b
+                if (mat_b.stride(1) == 1 and mat_b.stride(0) > 0 and mat_b.stride(0) % 8 == 0)
+                else mat_b.contiguous()
+            )
+            out = (
+                torch.empty((num_experts, k_dim, n_dim), device=mat_a_t.device, dtype=mat_a_t.dtype)
+                if caps.zeros_empty_varlen_k
+                else torch.zeros((num_experts, k_dim, n_dim), device=mat_a_t.device, dtype=mat_a_t.dtype)
+            )
+            return _invoke_quack(
+                caps.gemm_fn,  # type: ignore[arg-type]
+                a_t_c,
+                b_c,
+                out,
+                out_as_kw=caps.out_as_kw,
+                extra_kwargs=caps.extra_kwargs,
+                cu_seqlens_k=cu_seqlens,
+                a_idx_i32=a_idx_i32,
+                batch_idx_permute=lpt_perm if caps.supports_batch_permute else None,
+            )
+
+    if a_idx_i32 is not None:
+        mat_a_t = mat_a_t.t().index_select(0, a_idx_i32.long()).t()
+    if mat_a_t.is_cuda:
+        return F.grouped_mm(mat_a_t, mat_b, offs=offs_i32)
+    return _ref_varlen_k(mat_a_t, mat_b, offs_i32)
 
 
 def grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a: bool, needs_b: bool):
@@ -22,8 +603,14 @@ def grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a: bool, needs_b: bo
             grad_output = torch.empty(grad_output.shape, dtype=grad_output.dtype, device=grad_output.device)
         else:
             grad_output = grad_output.contiguous()
-    grad_a = F.grouped_mm(grad_output, mat_b.transpose(-2, -1), offs=offs) if needs_a else None
-    grad_b = F.grouped_mm(mat_a.transpose(-2, -1), grad_output, offs=offs) if needs_b else None
+    if offs is not None and grad_output.ndim == 2 and mat_b is not None and mat_b.ndim == 3:
+        grad_a = grouped_mm_varlen_m(grad_output, mat_b.transpose(-2, -1), offs) if needs_a else None
+    else:
+        grad_a = F.grouped_mm(grad_output, mat_b.transpose(-2, -1), offs=offs) if needs_a else None
+    if offs is not None and needs_b and mat_a is not None and mat_a.ndim == 2 and grad_output.ndim == 2:
+        grad_b = grouped_mm_varlen_k(mat_a.transpose(-2, -1), grad_output, offs)
+    else:
+        grad_b = F.grouped_mm(mat_a.transpose(-2, -1), grad_output, offs=offs) if needs_b else None
     return grad_a, grad_b
 
 
@@ -34,8 +621,10 @@ class _GroupedMMFunction(Function):
     @staticmethod
     def forward(ctx, mat_a, mat_b, offs):
         if offs is not None:
-            offs = offs.to(torch.int32)
+            offs = _ensure_offs_i32(offs)
         ctx.save_for_backward(mat_a, mat_b, offs)
+        if offs is not None and mat_a.ndim == 2 and mat_b.ndim == 3:
+            return grouped_mm_varlen_m(mat_a, mat_b, offs)
         return F.grouped_mm(mat_a, mat_b, offs=offs)
 
     @staticmethod
