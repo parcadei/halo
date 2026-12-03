@@ -16,6 +16,7 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 from torch.autograd.function import once_differentiable
 from transformers.modeling_outputs import CausalLMOutputWithPast
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.kernels.fp32_matmul import mm_fp32
 from halo.kernels.inkling2_norms_gates import (
@@ -31,6 +32,7 @@ from halo.kernels.inkling2_norms_gates import (
     supports_inkling2_norms_gates,
     warm_inkling2_norms_gates_kernels,
 )
+from halo.kernels.inkling2_packed_lora import try_fused_packed_frozen_linear
 from halo.kernels.inkling2_relative_attn import (
     FUSED_REL_ATTN_DTYPES,
     MAX_REL_EXTENT,
@@ -95,6 +97,24 @@ _FAST_LORA_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _RMS_NORM_CLASSES = (
     inkling2_modeling.Inkling2RMSNorm,
     inkling2_loop_modeling.Inkling2LoopRMSNorm,
+)
+_ATTENTION_CLASSES = (
+    inkling2_modeling.Inkling2SlidingAttention,
+    inkling2_modeling.Inkling2FullAttention,
+    inkling2_loop_modeling.Inkling2LoopSlidingAttention,
+    inkling2_loop_modeling.Inkling2LoopFullAttention,
+)
+_NAMED_ATTN_KWARGS = frozenset(
+    {
+        "hidden_states",
+        "key_hidden_states",
+        "value_hidden_states",
+        "attention_mask",
+        "relative_distance",
+        "conv_mask",
+        "cache",
+        "cache_offset",
+    }
 )
 
 
@@ -203,8 +223,17 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
         m_dtype = self.message_gate_proj.weight.dtype
         if f_dtype == m_dtype:
             gate_up_in = gate_hidden_states if gate_hidden_states.dtype == f_dtype else gate_hidden_states.to(f_dtype)
-            forget_logits = self.forget_gate_proj(gate_up_in)
-            message_logits = self.message_gate_proj(gate_up_in)
+            packed = try_fused_packed_frozen_linear(
+                self,
+                "_packed_gate_up_cache",
+                gate_up_in,
+                (self.forget_gate_proj, self.message_gate_proj),
+            )
+            if packed is not None:
+                forget_logits, message_logits = packed
+            else:
+                forget_logits = self.forget_gate_proj(gate_up_in)
+                message_logits = self.message_gate_proj(gate_up_in)
         else:
             forget_logits = self.forget_gate_proj(gate_hidden_states.to(f_dtype))
             message_logits = self.message_gate_proj(gate_hidden_states.to(m_dtype))
@@ -696,15 +725,208 @@ def _patch_peft_lora_linear() -> None:
     patch_layer_forward(_PeftLoraLinear, _peft_lora_linear_forward(_PeftLoraLinear.forward))
 
 
+def _can_run_packed_attention(
+    module: nn.Module,
+    relative_distance: torch.Tensor | None,
+    cache,
+    extra_kwargs: dict,
+) -> bool:
+    if (
+        not isinstance(module, _ATTENTION_CLASSES)
+        or cache is not None
+        or relative_distance is None
+        or "position_ids" not in extra_kwargs
+    ):
+        return False
+    for sub in (
+        module.q_proj,
+        module.k_proj,
+        module.v_proj,
+        module.o_proj,
+        module.relative_position_bias,
+        module.sink_proj,
+        module.o_proj.gate_proj,
+    ):
+        if _has_hooks(sub) or "forward" in sub.__dict__:
+            return False
+    return True
+
+
+def _project_kv_packed(
+    proj: nn.Module,
+    kv_in: torch.Tensor,
+    cache_attr: str,
+    conv_mask: torch.Tensor | None,
+    cache_offset: int,
+    extra_kwargs: dict,
+) -> torch.Tensor:
+    """Run ``KeyValueProjection`` uncached, packing ``(linear, sconv.weight_proj)`` into one 0-VRAM GEMM when
+    ``sconv`` is a ``DynamicShortConvolution`` with eligible frozen base weights."""
+    sconv = proj.sconv
+    if (
+        isinstance(sconv, _DYNAMIC_SHORT_CONV_CLASSES)
+        and not _has_hooks(sconv)
+        and "forward" not in sconv.__dict__
+        and not _has_hooks(sconv.weight_proj)
+    ):
+        packed_kv = try_fused_packed_frozen_linear(proj, cache_attr, kv_in, (proj.linear, sconv.weight_proj))
+        if packed_kv is not None:
+            kv_raw, dyn_w = packed_kv
+            sconv._precomputed_dynamic_weights = (kv_in, dyn_w)
+            try:
+                kv_conv = sconv(
+                    kv_raw, kv_in, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
+                )
+            finally:
+                sconv._precomputed_dynamic_weights = None
+            return proj.norm(kv_conv.view(*kv_in.shape[:-1], -1, proj.head_dim)).transpose(1, 2)
+    return proj(kv_in, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs)
+
+
+def _run_packed_attention_forward(
+    self: nn.Module,
+    hidden_states: torch.Tensor,
+    key_hidden: torch.Tensor | None,
+    value_hidden: torch.Tensor | None,
+    attention_mask: torch.Tensor | None,
+    relative_distance: torch.Tensor,
+    conv_mask: torch.Tensor | None,
+    cache_offset: int,
+    extra_kwargs: dict,
+    *,
+    is_sliding: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+    """0-VRAM packed frozen-base attention forward: fuses ``(gate, q, r, sink[, k, v])`` sharing ``hidden_states``
+    into one wide base GEMM + batched LoRA with zero-copy strided slices feeding ``L2Clip``, ``ShortConv``,
+    ``SigmoidMul``, and ``RelativeAttention``; returns ``None`` to fall back when any weight is ineligible."""
+    key_in = hidden_states if (is_sliding and key_hidden is None) else key_hidden
+    val_in = hidden_states if (is_sliding and value_hidden is None) else value_hidden
+    if key_in is None or val_in is None:
+        return None
+    share_kv = (key_in is hidden_states) and (val_in is hidden_states)
+
+    q_prefix: tuple[nn.Module, ...] = (
+        self.o_proj.gate_proj,
+        self.q_proj.linear,
+        self.relative_position_bias.linear,
+        self.sink_proj,
+    )
+    if is_sliding:
+        pack_all = (*q_prefix, self.k_proj.linear, self.v_proj.linear)
+        active = pack_all if share_kv else q_prefix
+        packed = try_fused_packed_frozen_linear(
+            self, "_packed_attn_q_cache", hidden_states, active, pack_modules=pack_all
+        )
+    else:
+        packed = try_fused_packed_frozen_linear(self, "_packed_attn_q_cache", hidden_states, q_prefix)
+    if packed is None:
+        return None
+
+    if is_sliding and share_kv:
+        gate_raw, q_raw, r_raw, sink_raw, k_raw, v_raw = packed
+    else:
+        gate_raw, q_raw, r_raw, sink_raw = packed
+        k_raw = v_raw = None
+
+    position_ids = extra_kwargs["position_ids"]
+    input_shape = hidden_states.shape[:-1]
+
+    query_states = self.q_proj.norm(q_raw.view(*input_shape, -1, self.q_proj.head_dim), position_ids).transpose(1, 2)
+
+    if k_raw is not None and v_raw is not None:
+        k_conv = self.k_proj.sconv(
+            k_raw, key_in, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
+        )
+        key_states = self.k_proj.norm(k_conv.view(*input_shape, -1, self.k_proj.head_dim)).transpose(1, 2)
+        v_conv = self.v_proj.sconv(
+            v_raw, val_in, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
+        )
+        value_states = self.v_proj.norm(v_conv.view(*input_shape, -1, self.v_proj.head_dim)).transpose(1, 2)
+    else:
+        key_states = _project_kv_packed(self.k_proj, key_in, "_packed_kv_cache", conv_mask, cache_offset, extra_kwargs)
+        value_states = _project_kv_packed(
+            self.v_proj, val_in, "_packed_kv_cache", conv_mask, cache_offset, extra_kwargs
+        )
+
+    rpb = self.relative_position_bias
+    r_states = rpb.norm(r_raw.view(*input_shape, rpb.num_heads, -1), position_ids)
+    q_len, kv_len = relative_distance.shape[-2:]
+    if getattr(rpb, "emits_compact_logits", False) and q_len == kv_len:
+        if (
+            supports_inkling2_relative_attn()
+            and r_states.is_cuda
+            and rpb.proj.is_cuda
+            and r_states.device == rpb.proj.device
+            and r_states.dtype in FUSED_REL_ATTN_DTYPES
+            and rpb.proj.dtype in FUSED_REL_ATTN_DTYPES
+            and r_states.ndim == 4
+            and r_states.shape[-1] == REL_BIAS_DIM
+            and not hasattr(rpb.proj, "to_local")
+            and rpb.proj.shape == (REL_BIAS_DIM, rpb.rel_extent)
+            and 1 <= rpb.rel_extent <= MAX_REL_EXTENT
+        ):
+            position_bias = RelativePositionBiasFactors(relative_states=r_states, proj=rpb.proj)
+        else:
+            position_bias = (r_states @ rpb.proj).transpose(1, 2)
+    else:
+        rel_dist = relative_distance
+        if rel_dist.stride() == (0, 0):
+            positions = torch.arange(q_len, device=rel_dist.device)
+            rel_dist = positions[:, None] - positions[None, :]
+        rel_logits = (r_states @ rpb.proj).transpose(1, 2)
+        gather_index = rel_dist.clamp(0, rpb.rel_extent - 1).expand(*rel_logits.shape[:2], -1, -1)
+        position_bias = rel_logits.gather(-1, gather_index).masked_fill(
+            (rel_dist < 0) | (rel_dist >= rpb.rel_extent), 0.0
+        )
+
+    sinks = sink_raw.transpose(1, 2).unsqueeze(-1)
+    attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
+        self.config._attn_implementation, inkling2_modeling.eager_attention_forward
+    )
+    attn_output, attn_weights = attention_interface(
+        self,
+        query_states,
+        key_states,
+        value_states,
+        attention_mask,
+        dropout=0.0 if not self.training else self.attention_dropout,
+        scaling=self.scaling,
+        sliding_window=self.sliding_window,
+        position_bias=position_bias,
+        sinks=sinks,
+        **extra_kwargs,
+    )
+
+    attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+    if (
+        supports_inkling2_norms_gates()
+        and attn_output.is_cuda
+        and gate_raw.is_cuda
+        and attn_output.device == gate_raw.device
+        and attn_output.dtype in FUSED_NORM_GATE_DTYPES
+        and gate_raw.dtype in FUSED_NORM_GATE_DTYPES
+        and gate_raw.shape == attn_output.shape
+    ):
+        gated = inkling2_sigmoid_mul(attn_output, gate_raw)
+    else:
+        gated = (attn_output.float() * torch.sigmoid(gate_raw.float())).to(attn_output.dtype)
+    return self.o_proj.linear(gated), attn_weights
+
+
 def _batched_attention_lora_forward(upstream, *, is_sliding: bool):
-    """Stack eligible ``lora_A`` weights of attention projections reading the same ``hidden_states`` (all four
-    ``q/k/v/r.linear`` on sliding layers when ``key/value_hidden_states`` match ``hidden_states``; ``q/r.linear``
-    otherwise) into a single batched ``[T, H] @ [H, sum(r_i)]`` GEMM."""
+    """Uncached attention fast path: packs sibling frozen-base projections sharing ``hidden_states`` (and ``k/v``
+    with dynamic short-conv ``weight_proj`` on full layers) into 0-VRAM wide GEMMs + batched LoRA, falling back to
+    batched ``lora_A`` + ``upstream`` whenever any base weight is trainable, hooked, DTensor, or cached."""
     signature = inspect.signature(upstream)
     param_names = tuple(name for name in signature.parameters if name != "self")
     hidden_idx = param_names.index("hidden_states")
     key_idx = param_names.index("key_hidden_states")
     value_idx = param_names.index("value_hidden_states")
+    attn_mask_idx = param_names.index("attention_mask")
+    rel_dist_idx = param_names.index("relative_distance")
+    conv_mask_idx = param_names.index("conv_mask")
+    cache_idx = param_names.index("cache")
+    cache_offset_idx = param_names.index("cache_offset")
 
     @takes_legacy_cache_names
     @functools.wraps(upstream)
@@ -714,6 +936,31 @@ def _batched_attention_lora_forward(upstream, *, is_sliding: bool):
             return upstream(self, *args, **kwargs)
         key_hidden = args[key_idx] if len(args) > key_idx else kwargs.get("key_hidden_states")
         value_hidden = args[value_idx] if len(args) > value_idx else kwargs.get("value_hidden_states")
+        cache = args[cache_idx] if len(args) > cache_idx else kwargs.get("cache")
+        relative_distance = args[rel_dist_idx] if len(args) > rel_dist_idx else kwargs.get("relative_distance")
+
+        if cache is None and relative_distance is not None and "position_ids" in kwargs:
+            extra_kwargs = {k: v for k, v in kwargs.items() if k not in _NAMED_ATTN_KWARGS}
+            if _can_run_packed_attention(self, relative_distance, cache, extra_kwargs):
+                attention_mask = args[attn_mask_idx] if len(args) > attn_mask_idx else kwargs.get("attention_mask")
+                conv_mask = args[conv_mask_idx] if len(args) > conv_mask_idx else kwargs.get("conv_mask")
+                cache_offset = (
+                    args[cache_offset_idx] if len(args) > cache_offset_idx else kwargs.get("cache_offset", 0)
+                )
+                packed_result = _run_packed_attention_forward(
+                    self,
+                    hidden_states,
+                    key_hidden,
+                    value_hidden,
+                    attention_mask,
+                    relative_distance,
+                    conv_mask,
+                    cache_offset,
+                    extra_kwargs,
+                    is_sliding=is_sliding,
+                )
+                if packed_result is not None:
+                    return packed_result
 
         candidates: list[nn.Module] = [self.q_proj.linear, self.relative_position_bias.linear]
         if (is_sliding and key_hidden is None) or key_hidden is hidden_states:
@@ -1531,6 +1778,11 @@ def _dynamic_short_convolution_forward(upstream):
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
+        precomputed = getattr(self, "_precomputed_dynamic_weights", None)
+        precomputed_w: torch.Tensor | None = None
+        if precomputed is not None and precomputed[0] is dynamic_input:
+            self._precomputed_dynamic_weights = None
+            precomputed_w = precomputed[1]
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if (
             cache is None
@@ -1546,13 +1798,13 @@ def _dynamic_short_convolution_forward(upstream):
             and not hasattr(self.static_weight, "to_local")
             and 1 <= self.conv_kernel_size <= MAX_FUSED_CONV_KERNEL
         ):
-            dynamic_weights = self.weight_proj(dynamic_input)
+            dynamic_weights = precomputed_w if precomputed_w is not None else self.weight_proj(dynamic_input)
             if dynamic_weights.is_cuda and dynamic_weights.dtype in FUSED_SHORT_CONV_DTYPES:
                 pos = self.document_positions if taps else None
                 return inkling2_dynamic_short_convolution(
                     hidden_states, self.static_weight, dynamic_weights, conv_mask=conv_mask, position_ids=pos
                 )
-        if not taps:
+        if not taps and precomputed_w is None:
             return upstream(
                 self,
                 hidden_states,
@@ -1565,19 +1817,25 @@ def _dynamic_short_convolution_forward(upstream):
         kernel_size = self.conv_kernel_size
         input_dtype = hidden_states.dtype
         batch_size, seq_len, hidden_size = hidden_states.shape
-        dynamic_weights = self.weight_proj(dynamic_input).float()
+        dynamic_weights = (precomputed_w if precomputed_w is not None else self.weight_proj(dynamic_input)).float()
         dynamic_weights = dynamic_weights.view(batch_size, seq_len, self.num_heads, 1, kernel_size)
         weights = self.static_weight.float().T.view(self.num_heads, -1, kernel_size) + dynamic_weights
-        # The tap at lag l reads the token l back, which is in this token's document only while l <= its position.
-        positions = self.document_positions[0]
-        reach = positions[:, None] >= torch.arange(kernel_size, device=positions.device)
-        weights = weights * reach[None, :, None, None, :]
+        if taps:
+            # The tap at lag l reads the token l back, which is in this token's document only while l <= its position.
+            positions = self.document_positions[0]
+            reach = positions[:, None] >= torch.arange(kernel_size, device=positions.device)
+            weights = weights * reach[None, :, None, None, :]
 
         residual = hidden_states.float()
         context = inkling2_modeling.apply_mask_to_padding_states(residual, conv_mask).transpose(1, 2)
         context = F.pad(context, (kernel_size - 1, 0))
         windows = context.unfold(-1, kernel_size, 1).flip(-1).transpose(1, 2)
         windows = windows.reshape(batch_size, seq_len, self.num_heads, -1, kernel_size)
+        if (seq_idx := kwargs.get("seq_idx")) is not None:
+            seq_idx = seq_idx.to(windows.device)
+            context_seq_idx = torch.cat([seq_idx[:, :1].expand(-1, kernel_size - 1), seq_idx], dim=1)
+            window_seq_idx = context_seq_idx.unfold(-1, kernel_size, 1).flip(-1)
+            windows = windows * (window_seq_idx == seq_idx[..., None])[:, :, None, None, :]
         out = (windows * weights).sum(-1).reshape(batch_size, seq_len, hidden_size)
         return ((out + residual) / math.sqrt(2 * kernel_size + 1)).to(input_dtype)
 

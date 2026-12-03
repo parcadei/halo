@@ -78,6 +78,26 @@ def _as_strided_2d(tensor: torch.Tensor) -> tuple[torch.Tensor, int]:
     return t.view(n_rows, width), width
 
 
+def _as_strided_4d_heads(tensor: torch.Tensor) -> tuple[torch.Tensor, int]:
+    """Return ``(x, st_x)`` where ``x`` has shape ``[B, S, H, D]`` and element ``(b, s, h, d)`` lies at flat offset
+    ``(b * S + s) * st_x + h * D + d``, avoiding copies for slices of packed ``[B, S, N]`` projections."""
+    b_size, seq_len, num_heads, head_dim = tensor.shape
+    dense_st = num_heads * head_dim
+    if tensor.is_contiguous():
+        return tensor, dense_st
+    if tensor.stride(3) == 1 and (num_heads <= 1 or tensor.stride(2) == head_dim):
+        if seq_len > 1:
+            st_x = tensor.stride(1)
+            if b_size <= 1 or tensor.stride(0) == seq_len * st_x:
+                return tensor, st_x
+        elif b_size > 1:
+            return tensor, tensor.stride(0)
+        else:
+            return tensor, dense_st
+    t = tensor.contiguous()
+    return t, dense_st
+
+
 def eager_l2_clip(
     hidden_states: torch.Tensor,
     threshold: float,
@@ -188,7 +208,7 @@ def eager_rmsnorm_cast(
 if triton is not None:
 
     @triton.jit(
-        do_not_specialize=["n_rows", "S", "H", "sp_b"],
+        do_not_specialize=["n_rows", "S", "H", "st_x", "sp_b"],
     )
     def _l2_clip_fwd_kernel(
         x_ptr,
@@ -199,6 +219,7 @@ if triton is not None:
         S,
         H,
         D,
+        st_x,
         sp_b,
         threshold,
         alpha,
@@ -208,7 +229,8 @@ if triton is not None:
         BLOCK_D: tl.constexpr,
         ROWS: tl.constexpr,
     ):
-        """Fused ``L2Clip`` / ``ScaledL2Clip`` / ``LogScaledL2Clip`` forward in fp32 registers."""
+        """Fused ``L2Clip`` / ``ScaledL2Clip`` / ``LogScaledL2Clip`` forward in fp32 registers (supports strided
+        packed-projection token stride ``st_x`` with zero copy)."""
         row0 = tl.program_id(0).to(tl.int64) * ROWS
         rows = row0 + tl.arange(0, ROWS)
         r_mask = rows < n_rows
@@ -216,9 +238,12 @@ if triton is not None:
         d_mask = d_offs < D
         mask = r_mask[:, None] & d_mask[None, :]
 
-        x = tl.load(x_ptr + rows[:, None] * D + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
+        tok = rows // H
+        h_idx = rows % H
+        x = tl.load(x_ptr + tok[:, None] * st_x + h_idx[:, None] * D + d_offs[None, :], mask=mask, other=0.0).to(
+            tl.float32
+        )
         if HAS_SCALE:
-            h_idx = rows % H
             s_vec = tl.load(scale_ptr + h_idx[:, None] * D + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
             z = x * s_vec
         else:
@@ -228,9 +253,8 @@ if triton is not None:
         factor = tl.minimum(threshold / (norm + 1e-6), 1.0)
 
         if HAS_LOG_SCALE:
-            bs = rows // H
-            b_idx = bs // S
-            s_idx = bs % S
+            b_idx = tok // S
+            s_idx = tok % S
             pos = tl.load(pos_ptr + b_idx * sp_b + s_idx, mask=r_mask, other=0).to(tl.float32)
             ratio = tl.maximum((pos + 1.0) * inv_n_floor, 1.0)
             tau = 1.0 + alpha * tl.log(ratio)
@@ -240,7 +264,7 @@ if triton is not None:
         tl.store(out_ptr + rows[:, None] * D + d_offs[None, :], out.to(out_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit(
-        do_not_specialize=["n_rows", "S", "H", "sp_b", "write_dx", "write_dz"],
+        do_not_specialize=["n_rows", "S", "H", "st_x", "sp_b", "write_dx", "write_dz"],
     )
     def _l2_clip_bwd_dx_kernel(
         x_ptr,
@@ -253,6 +277,7 @@ if triton is not None:
         S,
         H,
         D,
+        st_x,
         sp_b,
         threshold,
         alpha,
@@ -273,20 +298,22 @@ if triton is not None:
         d_mask = d_offs < D
         mask = r_mask[:, None] & d_mask[None, :]
 
-        x = tl.load(x_ptr + rows[:, None] * D + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
+        tok = rows // H
+        h_idx = rows % H
+        x = tl.load(x_ptr + tok[:, None] * st_x + h_idx[:, None] * D + d_offs[None, :], mask=mask, other=0.0).to(
+            tl.float32
+        )
         dy = tl.load(dy_ptr + rows[:, None] * D + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
 
         if HAS_SCALE:
-            h_idx = rows % H
             s_vec = tl.load(scale_ptr + h_idx[:, None] * D + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
             z = x * s_vec
         else:
             z = x
 
         if HAS_LOG_SCALE:
-            bs = rows // H
-            b_idx = bs // S
-            s_idx = bs % S
+            b_idx = tok // S
+            s_idx = tok % S
             pos = tl.load(pos_ptr + b_idx * sp_b + s_idx, mask=r_mask, other=0).to(tl.float32)
             ratio = tl.maximum((pos + 1.0) * inv_n_floor, 1.0)
             tau = 1.0 + alpha * tl.log(ratio)
@@ -312,7 +339,7 @@ if triton is not None:
             tl.store(dx_ptr + rows[:, None] * D + d_offs[None, :], dx.to(dx_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit(
-        do_not_specialize=["n_tokens", "H", "rows_per_tile"],
+        do_not_specialize=["n_tokens", "H", "st_x", "rows_per_tile"],
     )
     def _l2_clip_bwd_dscale_partial_kernel(
         x_ptr,
@@ -321,6 +348,7 @@ if triton is not None:
         n_tokens,
         H,
         D,
+        st_x,
         rows_per_tile,
         BLOCK_D: tl.constexpr,
     ):
@@ -335,9 +363,9 @@ if triton is not None:
         acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
 
         for t_i in range(t_start, t_end):
-            row = tl.cast(t_i, tl.int64) * H + h
-            x = tl.load(x_ptr + row * D + d_offs, mask=d_mask, other=0.0).to(tl.float32)
-            dz = tl.load(dz_ptr + row * D + d_offs, mask=d_mask, other=0.0)
+            t64 = tl.cast(t_i, tl.int64)
+            x = tl.load(x_ptr + t64 * st_x + h * D + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+            dz = tl.load(dz_ptr + (t64 * H + h) * D + d_offs, mask=d_mask, other=0.0)
             acc += dz * x
 
         tl.store(ds_partial_ptr + (tid * H + h) * D + d_offs, acc, mask=d_mask)
@@ -1018,11 +1046,11 @@ class _Inkling2L2ClipFn(torch.autograd.Function):
         n_floor: float,
         sp_b: int,
     ) -> torch.Tensor:
-        x = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
+        x, st_x = _as_strided_4d_heads(hidden_states)
         s = None if scale is None else scale.contiguous()
         b_size, seq_len, num_heads, head_dim = x.shape
         n_rows = b_size * seq_len * num_heads
-        out = torch.empty_like(x)
+        out = torch.empty((b_size, seq_len, num_heads, head_dim), device=x.device, dtype=x.dtype)
 
         if n_rows > 0 and head_dim > 0:
             block_d = max(16, triton.next_power_of_2(head_dim))
@@ -1040,6 +1068,7 @@ class _Inkling2L2ClipFn(torch.autograd.Function):
                 seq_len,
                 num_heads,
                 head_dim,
+                st_x,
                 sp_b,
                 float(threshold),
                 float(alpha),
@@ -1055,6 +1084,7 @@ class _Inkling2L2ClipFn(torch.autograd.Function):
         ctx.threshold = float(threshold)
         ctx.alpha = float(alpha)
         ctx.n_floor = float(n_floor)
+        ctx.st_x = st_x
         ctx.sp_b = sp_b
         ctx.scale_dtype = None if scale is None else scale.dtype
         return out
@@ -1071,7 +1101,7 @@ class _Inkling2L2ClipFn(torch.autograd.Function):
         n_rows = b_size * seq_len * num_heads
         device = x.device
 
-        dx = torch.empty_like(x) if needs_x else None
+        dx = torch.empty((b_size, seq_len, num_heads, head_dim), device=device, dtype=x.dtype) if needs_x else None
         ds = None
         if n_rows == 0 or head_dim == 0:
             if needs_s and s is not None:
@@ -1101,6 +1131,7 @@ class _Inkling2L2ClipFn(torch.autograd.Function):
             seq_len,
             num_heads,
             head_dim,
+            ctx.st_x,
             ctx.sp_b,
             ctx.threshold,
             ctx.alpha,
@@ -1126,6 +1157,7 @@ class _Inkling2L2ClipFn(torch.autograd.Function):
                 n_tokens,
                 num_heads,
                 head_dim,
+                ctx.st_x,
                 rows_per_tile,
                 BLOCK_D=block_d,
                 num_warps=4,

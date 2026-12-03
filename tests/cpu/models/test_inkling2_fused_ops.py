@@ -4,7 +4,9 @@ strided attention residuals, softcapped SwiGLU, compacted softcapped LM head, an
 
 from __future__ import annotations
 
+import copy
 import gc
+import importlib.util
 import math
 import weakref
 from types import SimpleNamespace
@@ -15,6 +17,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
+from peft import LoraConfig
+from peft.tuners.lora.layer import Linear as PeftLoraLinear
 from torch.nn.attention.flex_attention import flex_attention
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
@@ -22,6 +26,7 @@ from transformers.utils.generic import can_return_tuple
 
 from halo.kernels import inkling2_swiglu, softcap_cross_entropy
 from halo.kernels.inkling2_norms_gates import (
+    _as_strided_4d_heads,
     inkling2_add_cast,
     inkling2_dual_rmsnorm_concat,
     inkling2_l2_clip,
@@ -30,13 +35,20 @@ from halo.kernels.inkling2_norms_gates import (
     inkling2_rmsnorm_cast,
     inkling2_sigmoid_mul,
 )
+from halo.kernels.inkling2_packed_lora import _PackedBaseCache, try_fused_packed_frozen_linear
 from halo.kernels.inkling2_relative_attn import (
     RelativePositionBiasFactors,
+    _aligned_bias_geometry,
+    _build_p_rev_pad,
+    _eager_build_aligned_bias,
     _q_chunk_size,
+    _reduce_dp_shifted_to_rev,
     inkling2_relative_attention,
 )
 from halo.kernels.inkling2_residual import (
+    _can_single_pass,
     _normalize_strided_layout,
+    _tiled_block_h_for_m,
     inkling2_attention_residual,
 )
 from halo.kernels.inkling2_short_conv import (
@@ -1793,6 +1805,623 @@ def test_decoder_layer_fused_path_parity_and_shared_pass1_input(monkeypatch, is_
     assert not inkling2_family._can_run_fused_decoder_layer(
         layer, h_cuda, bs_cuda, None, is_full=is_full, is_loop=True
     )
+
+
+@pytest.mark.parametrize("bm", [32, 64])
+@pytest.mark.parametrize("extent", [1, 13, 16, 64, 73, 128, 1024])
+def test_relative_attn_aligned_bias_algebra_and_diagonal_dp_fold(bm, extent):
+    """CTA-contiguous aligned bias packing, ``scale_log2`` folding, and zero-copy diagonal ``dP`` reduction match
+    naive ``R @ proj`` forward and exact autograd backward across non-divisible extents and chunk offsets."""
+    torch.manual_seed(1100 + bm * 13 + extent)
+    e_base, e_pad = _aligned_bias_geometry(extent, bm)
+    assert e_base >= extent and e_base % bm == 0 and e_pad == e_base + bm
+    if bm == 64 and extent == 1024:
+        assert (e_base, e_pad) == (1024, 1088)
+
+    b_size, h_q = 2, 3
+    seq_len = min(bm * 2 + 9, max(bm + 7, extent + 5)) if extent <= 128 else bm * 2 + 11
+    q_lo = bm if seq_len > bm + 3 else 0
+    q_hi = seq_len
+    s_chunk = q_hi - q_lo
+    num_q_blks = (s_chunk + bm - 1) // bm
+
+    rel_states = torch.randn(b_size, seq_len, h_q, 16, dtype=torch.float64, requires_grad=True)
+    proj = torch.randn(16, extent, dtype=torch.float64, requires_grad=True)
+
+    # Forward check (both unscaled and log2-scaled).
+    for scale_log2 in (False, True):
+        p_rev_pad = _build_p_rev_pad(proj.detach(), e_base, bm, torch.float64, scale_log2=scale_log2)
+        assert p_rev_pad.shape == (16, e_base + 2 * bm)
+        b_aligned = _eager_build_aligned_bias(rel_states.detach(), p_rev_pad, q_lo, q_hi, bm, e_pad)
+        assert b_aligned.shape == (b_size * h_q, num_q_blks, bm, e_pad)
+
+        # Reference naive logits [B, H_q, S, E]
+        naive_logits = (rel_states.detach() @ proj.detach()).permute(0, 2, 1, 3)
+        if scale_log2:
+            naive_logits = naive_logits * (1.0 / math.log(2.0))
+
+        for b in range(b_size):
+            for h in range(h_q):
+                bh = b * h_q + h
+                for q_blk in range(num_q_blks):
+                    q0 = q_lo + q_blk * bm
+                    for i in range(bm):
+                        q = q0 + i
+                        row = b_aligned[bh, q_blk, i]
+                        if q >= q_hi:
+                            torch.testing.assert_close(row, torch.zeros_like(row), rtol=0, atol=1e-12)
+                            continue
+                        # Aligned column c maps to distance d = e_base + i - c.
+                        cols = torch.arange(e_pad)
+                        dists = e_base + i - cols
+                        valid_d = (dists >= 0) & (dists < extent)
+                        expected = torch.zeros(e_pad, dtype=torch.float64)
+                        expected[valid_d] = naive_logits[b, h, q, dists[valid_d]]
+                        torch.testing.assert_close(row, expected, rtol=1e-11, atol=1e-11)
+
+    # Exact backward adjoint check: random cotangent dB_aligned (zero on padded Q rows and out-of-range distances).
+    db_aligned = torch.randn(b_size * h_q, num_q_blks, bm, e_pad, dtype=torch.float64)
+    p_rev_unscaled = _build_p_rev_pad(proj.detach(), e_base, bm, torch.float64, scale_log2=False)
+
+    # Zero padded Q rows in dB_aligned as the attention backward kernel guarantees.
+    for q_blk in range(num_q_blks):
+        q0 = q_lo + q_blk * bm
+        if q0 + bm > q_hi:
+            db_aligned[:, q_blk, q_hi - q0 :, :] = 0.0
+
+    # Compute exact reference loss = <B_aligned(rel_states, proj), db_aligned> via autograd on naive matmul.
+    naive_b = torch.zeros(b_size * h_q, num_q_blks, bm, e_pad, dtype=torch.float64)
+    naive_all = (rel_states @ proj).permute(0, 2, 1, 3)  # [B, H_q, S, E]
+    for q_blk in range(num_q_blks):
+        q0 = q_lo + q_blk * bm
+        for i in range(bm):
+            q = q0 + i
+            if q >= q_hi:
+                continue
+            cols = torch.arange(e_pad)
+            dists = e_base + i - cols
+            valid_d = (dists >= 0) & (dists < extent)
+            naive_b[:, q_blk, i, valid_d] = naive_all[:, :, q, dists[valid_d]].reshape(b_size * h_q, -1)
+    loss = (naive_b * db_aligned).sum()
+    dr_ref, dp_ref = torch.autograd.grad(loss, (rel_states, proj))
+
+    # Kernel adjoint for dR: per row_i, dB[:, :, i, :] @ P_rev_pad[:, shift:shift+e_pad]^T.
+    dr_got = torch.zeros_like(rel_states)
+    db_bh_blk = db_aligned.view(b_size, h_q, num_q_blks, bm, e_pad)
+    for i in range(bm):
+        shift = bm - 1 - i
+        p_slice = p_rev_unscaled[:, shift : shift + e_pad]  # [16, e_pad]
+        dr_i = db_bh_blk[:, :, :, i, :] @ p_slice.t()  # [B, H_q, num_q_blks, 16]
+        for q_blk in range(num_q_blks):
+            q = q_lo + q_blk * bm + i
+            if q < q_hi:
+                dr_got[:, q, :, :] = dr_i[:, :, q_blk, :]
+    torch.testing.assert_close(dr_got, dr_ref, rtol=1e-11, atol=1e-11)
+
+    # Kernel adjoint for dP: dp_shifted[i] = R[i]^T @ dB[i], then zero-copy diagonal fold + flip(-1).
+    r_slice = rel_states.detach()[:, q_lo:q_hi, :, :]
+    if num_q_blks * bm > s_chunk:
+        r_slice = torch.cat(
+            [r_slice, torch.zeros(b_size, num_q_blks * bm - s_chunk, h_q, 16, dtype=torch.float64)], dim=1
+        )
+    r_blk = r_slice.view(b_size, num_q_blks, bm, h_q, 16).permute(0, 3, 1, 2, 4).reshape(-1, bm, 16)
+    db_flat = db_aligned.reshape(-1, bm, e_pad)
+    dp_shifted = torch.einsum("mir,mic->irc", r_blk, db_flat)
+    dp_got = _reduce_dp_shifted_to_rev(dp_shifted, e_base, extent).flip(-1)
+    torch.testing.assert_close(dp_got, dp_ref, rtol=1e-11, atol=1e-11)
+
+    # Verify OOM-safe chunking with aligned e_pad=1088 across 4k..64k contexts.
+    if bm == 64 and extent == 1024:
+        for seq_ctx in (4096, 16384, 32768, 65536):
+            chunk = _q_chunk_size(1, seq_ctx, 24, e_pad, 2, bm)
+            assert 0 < chunk <= seq_ctx
+            if chunk < seq_ctx:
+                assert chunk % bm == 0
+                assert chunk * 24 * e_pad * 2 <= 512 * 1024 * 1024
+
+
+_REL_ATTN_INTERP_MARKER = "REL_ATTN_INTERP_MISMATCHES:"
+_REL_ATTN_INTERP_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+import halo.kernels.inkling2_relative_attn as ra
+
+findings = []
+torch.manual_seed(1234)
+# Exercise non-divisible S=70, BM=BN=32 (fp32), sliding (HAS_DISTANT=False) + full (HAS_DISTANT=True),
+# packed doc restarts, padding mask, and forced multi-chunking (q_chunk=32 < 70).
+orig_chunk = ra._q_chunk_size
+for case_name, window, with_mask, force_chunk in [
+    ("sliding_packed", 32, False, False),
+    ("full_packed_mask", None, True, False),
+    ("full_multichunk", None, False, True),
+]:
+    if force_chunk:
+        ra._q_chunk_size = lambda *_a, **_kw: 32
+    else:
+        ra._q_chunk_size = orig_chunk
+    B, H_q, H_kv, S, D, E = 1, 2, 1, 70, 64, 32
+    q0 = torch.randn(B, H_q, S, D, dtype=torch.float32) * 0.2
+    k0 = torch.randn(B, H_kv, S, D, dtype=torch.float32) * 0.2
+    v0 = torch.randn(B, H_kv, S, D, dtype=torch.float32) * 0.2
+    r0 = torch.randn(B, S, H_q, 16, dtype=torch.float32) * 0.2
+    p0 = torch.randn(16, E, dtype=torch.float32) * 0.2
+    s0 = torch.randn(B, H_q, S, 1, dtype=torch.float32) * 0.2
+    pos = torch.cat([torch.arange(20), torch.arange(15), torch.arange(35)]).unsqueeze(0)
+    mask = torch.ones(B, S, dtype=torch.long) if with_mask else None
+    if mask is not None:
+        mask[0, 18:20] = 0
+        mask[0, 65:] = 0
+    cot = torch.randn(B, S, H_q, D, dtype=torch.float32) * 0.2
+    scale = D ** -0.5
+
+    q_e, k_e, v_e, r_e, p_e, s_e = [t.clone().requires_grad_(True) for t in (q0, k0, v0, r0, p0, s0)]
+    out_e = ra.eager_inkling2_relative_attention(
+        q_e, k_e, v_e, r_e, p_e, s_e, scale, position_ids=pos, attention_mask=mask, sliding_window=window
+    )
+    grads_e = torch.autograd.grad((out_e * cot).sum(), (q_e, k_e, v_e, r_e, p_e, s_e))
+
+    # Run Triton kernels on CPU via TRITON_INTERPRET=1 directly through _Inkling2RelativeAttention.
+    q_t, k_t, v_t, r_t, p_t, s_t = [t.clone().requires_grad_(True) for t in (q0, k0, v0, r0, p0, s0)]
+    fk, lq = ra._document_bounds(pos, window, B, S)
+    vk = ra._cached_valid_k(mask, q_t.device)
+    has_dist = window is None or window > E
+    out_t = ra._Inkling2RelativeAttention.apply(q_t, k_t, v_t, r_t, p_t, s_t, fk, lq, vk, scale, has_dist, False)
+    grads_t = torch.autograd.grad((out_t * cot).sum(), (q_t, k_t, v_t, r_t, p_t, s_t))
+
+    out_diff = (out_t.detach() - out_e.detach()).abs().max().item()
+    if out_diff > 1e-4:
+        findings.append(f"{{case_name}} out_diff={{out_diff:.2e}}")
+    for gname, gt, ge in zip(("dq", "dk", "dv", "dr", "dp", "ds"), grads_t, grads_e):
+        diff = (gt - ge).abs().max().item()
+        if diff > 5e-4:
+            findings.append(f"{{case_name}} {{gname}}={{diff:.2e}}")
+
+print({_REL_ATTN_INTERP_MARKER!r} + "|".join(findings))
+"""
+
+
+def test_relative_attn_triton_interpreted_parity_and_gradients():
+    """All 7 aligned-bias Triton kernels match eager forward and exact backward gradients under ``TRITON_INTERPRET=1``
+    across sliding/full, non-divisible ``S``, packed doc restarts, padding masks, and forced multi-chunking."""
+    spec = importlib.util.find_spec("triton")
+    if spec is None or spec.loader is None:
+        pytest.skip("Triton interpreter unavailable on this host")
+    assert probe_findings(_REL_ATTN_INTERP_PROBE, _REL_ATTN_INTERP_MARKER) == []
+
+
+def test_attn_res_routing_and_wide_m_fused_norm_parity():
+    """``_can_single_pass`` caps register-resident single-pass at 8192 floats (routing ``M_PAD >= 4`` at ``H=2304``
+    and ``H=4608`` to zero-spill ``BLOCK_H=256`` tiled kernels), and fused-norm AttnRes + its exact 2-pass backward
+    identity match fp64 autograd across ``M=5..16``, ``Q=1,3``, ``q_first``, and empty ``S=0``."""
+    # Routing contract: zero spills at Inkling-2-Mini (H=2304) and Inkling-2-Small (H=4608).
+    assert _can_single_pass(2, 2304) is True
+    assert _can_single_pass(4, 2304) is False
+    assert _can_single_pass(8, 2304) is False
+    assert _can_single_pass(4, 2048) is True
+    assert _can_single_pass(2, 4096) is True
+    assert _can_single_pass(2, 4608) is False
+    assert _tiled_block_h_for_m(4) == 256
+    assert _tiled_block_h_for_m(8) == 256
+    assert _tiled_block_h_for_m(16) == 128
+
+    torch.manual_seed(2026)
+    eps, norm_eps = 1e-6, 1e-5
+
+    # Parity + gradcheck for wide K=4,5,8,15 (M=5,6,9,16) and non-power-of-2 H=36.
+    for k_blocks, q_count, q_first in ((4, 1, False), (5, 3, True), (8, 1, False), (15, 3, False)):
+        bs = torch.randn(1, 3, k_blocks, 12, dtype=torch.float64, requires_grad=True)
+        partial = torch.randn(1, 3, 12, dtype=torch.float64, requires_grad=True)
+        queries = torch.randn(q_count, 12, dtype=torch.float64, requires_grad=True)
+        norm_w = (torch.randn(q_count, 12, dtype=torch.float64) * 0.2 + 1.0).requires_grad_(True)
+
+        assert torch.autograd.gradcheck(
+            lambda b, p, q, nw: inkling2_attention_residual(
+                b, p, q, eps, norm_weights=nw, norm_eps=norm_eps, out_dtype=torch.float64, q_first=q_first
+            ),
+            (bs, partial, queries, norm_w),
+            eps=1e-6,
+        )
+
+        # Explicitly verify the exact 2-pass tiled backward algebra (dw = rstd_out*<u,gw> - coeff_out*<u,y>).
+        out = inkling2_attention_residual(
+            bs, partial, queries, eps, norm_weights=norm_w, norm_eps=norm_eps, out_dtype=torch.float64, q_first=q_first
+        )
+        cot = torch.randn_like(out)
+        dbs_ref, dp_ref, dq_ref, dnw_ref = torch.autograd.grad((out * cot).sum(), (bs, partial, queries, norm_w))
+
+        stacked = torch.cat([bs.detach(), partial.detach().unsqueeze(-2)], dim=-2)  # [1, 3, M, H]
+        h_dim = stacked.shape[-1]
+        rstd = torch.rsqrt(stacked.pow(2).mean(dim=-1, keepdim=True) + eps)
+        u = stacked * rstd  # [1, 3, M, H]
+        w = (u @ queries.detach().t() * h_dim**-0.5).softmax(dim=-2)  # [1, 3, M, Q]
+        y = w.transpose(-1, -2) @ u  # [1, 3, Q, H]
+        rstd_out = torch.rsqrt(y.pow(2).mean(dim=-1, keepdim=True) + norm_eps)  # [1, 3, Q, 1]
+        go = cot.movedim(0, -2) if q_first else cot  # [1, 3, Q, H]
+        gw = go * norm_w.detach()
+        dot_u_gw = torch.einsum("bsmh,bsqh->bsmq", u, gw)
+        dot_u_y = torch.einsum("bsmh,bsqh->bsmq", u, y)
+        dot_gw_y = (gw * y).sum(dim=-1, keepdim=True)  # [1, 3, Q, 1]
+        coeff_out = rstd_out.pow(3) * (dot_gw_y / h_dim)  # [1, 3, Q, 1]
+        dw = rstd_out.squeeze(-1).unsqueeze(-2) * dot_u_gw - coeff_out.squeeze(-1).unsqueeze(-2) * dot_u_y
+        c_q = (w * dw).sum(dim=-2, keepdim=True)
+        d_scores_scaled = w * (dw - c_q) * (h_dim**-0.5)
+        dot_uq = torch.einsum("bsmh,qh->bsmq", u, queries.detach())
+        dot_du_u = (w * dw + d_scores_scaled * dot_uq).sum(dim=-1, keepdim=True)
+        dy = gw * rstd_out - coeff_out * y
+        du = torch.einsum("bsmq,bsqh->bsmh", w, dy) + torch.einsum("bsmq,qh->bsmh", d_scores_scaled, queries.detach())
+        dx = rstd * (du - (dot_du_u / h_dim) * u)
+        dq_got = torch.einsum("bsmq,bsmh->qh", d_scores_scaled * rstd, stacked)
+        dnw_got = (go * y * rstd_out).sum(dim=(0, 1))
+
+        torch.testing.assert_close(dx[..., :-1, :], dbs_ref, rtol=1e-10, atol=1e-10)
+        torch.testing.assert_close(dx[..., -1, :], dp_ref, rtol=1e-10, atol=1e-10)
+        torch.testing.assert_close(dq_got, dq_ref, rtol=1e-10, atol=1e-10)
+        torch.testing.assert_close(dnw_got, dnw_ref, rtol=1e-10, atol=1e-10)
+
+    # Empty S=0 with K=5, fused norm.
+    bs_e = torch.empty(1, 0, 5, 36, dtype=torch.bfloat16, requires_grad=True)
+    p_e = torch.empty(1, 0, 36, dtype=torch.bfloat16, requires_grad=True)
+    q_e = torch.randn(3, 36, dtype=torch.float32, requires_grad=True)
+    nw_e = torch.ones(3, 36, dtype=torch.bfloat16, requires_grad=True)
+    out_e = inkling2_attention_residual(
+        bs_e, p_e, q_e, eps, norm_weights=nw_e, norm_eps=norm_eps, out_dtype=torch.bfloat16, q_first=True
+    )
+    assert out_e.shape == (3, 1, 0, 36) and out_e.dtype == torch.bfloat16
+    out_e.sum().backward()
+    assert bs_e.grad.shape == bs_e.shape and p_e.grad.shape == p_e.shape
+    assert torch.equal(q_e.grad, torch.zeros_like(q_e)) and torch.equal(nw_e.grad, torch.zeros_like(nw_e))
+
+
+def test_l2_clip_strided_packed_layout_and_parity():
+    """``_as_strided_4d_heads`` preserves zero-copy strided views from packed ``[B, S, N]`` projections (and copies
+    non-uniform layouts), and ``inkling2_l2_clip`` matches dense inputs across unscaled, scaled, and log-scaled."""
+    torch.manual_seed(2027)
+    for b_size, seq_len, h_q, head_dim, extra in ((1, 1, 4, 8, 24), (2, 1, 4, 8, 24), (2, 5, 4, 8, 32)):
+        packed = torch.randn(b_size, seq_len, h_q * head_dim + extra, dtype=torch.float64)
+        strided = packed[..., extra : extra + h_q * head_dim].view(b_size, seq_len, h_q, head_dim)
+        x_view, st_x = _as_strided_4d_heads(strided)
+        assert x_view.data_ptr() == strided.data_ptr()
+        if seq_len > 1 or b_size > 1:
+            assert st_x == h_q * head_dim + extra
+        # Verify flat offset indexing matches element (b, s, h, d).
+        flat = packed.reshape(-1)
+        base_off = extra
+        for b in range(b_size):
+            for s in range(seq_len):
+                for h in range(h_q):
+                    tok = b * seq_len + s
+                    got = flat[base_off + tok * st_x + h * head_dim : base_off + tok * st_x + (h + 1) * head_dim]
+                    torch.testing.assert_close(got, strided[b, s, h], rtol=0, atol=0)
+
+    # Transposed layout cannot use a single token stride -> safely copies to contiguous.
+    t_nonuniform = torch.randn(2, 4, 5, 8).transpose(1, 2)
+    x_copy, st_copy = _as_strided_4d_heads(t_nonuniform)
+    assert x_copy.is_contiguous() and st_copy == 4 * 8
+
+    # End-to-end gradient parity on strided LogScaledL2Clip slice.
+    packed_in = torch.randn(2, 5, 64, dtype=torch.float64, requires_grad=True)
+    scale = (torch.randn(4, 8, dtype=torch.float64) * 0.2 + 1.0).requires_grad_(True)
+    pos = torch.arange(5).unsqueeze(0).expand(2, -1)
+    assert torch.autograd.gradcheck(
+        lambda p, sc: inkling2_l2_clip(
+            p[..., 16:48].view(2, 5, 4, 8),
+            1.5,
+            scale=sc,
+            position_ids=pos,
+            log_scaling_alpha=0.15,
+            log_scaling_n_floor=2.0,
+        ),
+        (packed_in, scale),
+        eps=1e-6,
+    )
+
+
+def test_packed_frozen_linear_group_zero_vram_prefix_and_exact_grads():
+    """``try_fused_packed_frozen_linear`` packs frozen base weights in-place with zero extra storage, shares one
+    6-way buffer across 6-way and 4-way prefix calls, matches eager forward/backward (including partial grads,
+    frozen ``x``, wide zero-cat ``mm/addmm_``, and fp64 gradcheck), and cleanly handles ``deepcopy``,
+    ``load_state_dict(assign=True)``, hooks, trainable bases, and DTensor guards."""
+    torch.manual_seed(2028)
+    in_dim = 12
+    # Layout mirrors Inkling-2 sliding attention: [wide gate=16, wide q=16, narrow r=6, narrow sink=4, narrow k=8, v=8].
+    gate = nn.Linear(in_dim, 16, bias=False)
+    q = _StubLoraLinear(in_dim, 16, rank=4, alpha=8.0)
+    r = _StubLoraLinear(in_dim, 6, rank=4, alpha=8.0)
+    sink = nn.Linear(in_dim, 4, bias=False)
+    k = _StubLoraLinear(in_dim, 8, rank=4, alpha=8.0)
+    v = _StubLoraLinear(in_dim, 8, rank=4, alpha=8.0)
+    for mod in (gate, sink):
+        mod.weight.requires_grad_(False)
+    for mod in (q, r, k, v):
+        mod.base_layer.weight.requires_grad_(False)
+        nn.init.normal_(mod.lora_B["default"].weight, std=0.2)
+
+    owner = nn.Module()
+    owner.gate, owner.q, owner.r, owner.sink, owner.k, owner.v = gate, q, r, sink, k, v
+    pack_all = (gate, q, r, sink, k, v)
+    prefix_4 = (gate, q, r, sink)
+
+    # Snapshot initial state_dict values before in-place packing.
+    orig_sd = {name: val.clone() for name, val in owner.state_dict().items()}
+    total_base_bytes = sum((m.weight if isinstance(m, nn.Linear) else m.base_layer.weight).nbytes for m in pack_all)
+
+    def _eager_all(x, mods):
+        return tuple(m(x) if isinstance(m, nn.Linear) else m.eager_forward(x) for m in mods)
+
+    # 1. Start with 4-way prefix call first (exercises out-of-order prefix pack), then 6-way call on SAME storage.
+    x_4 = torch.randn(2, 5, in_dim, requires_grad=True)
+    outs_4 = try_fused_packed_frozen_linear(owner, "_cache", x_4, prefix_4, pack_modules=pack_all)
+    assert outs_4 is not None and len(outs_4) == 4
+    cache = owner._cache
+    assert isinstance(cache, _PackedBaseCache)
+    assert cache.packed_w.untyped_storage().nbytes() == total_base_bytes
+    # Every base parameter points into the exact same contiguous storage (zero extra VRAM) with exact state_dict.
+    base_params = [m.weight if isinstance(m, nn.Linear) else m.base_layer.weight for m in pack_all]
+    assert len({p.untyped_storage().data_ptr() for p in base_params}) == 1
+    assert base_params[0].untyped_storage().data_ptr() == cache.packed_w.untyped_storage().data_ptr()
+    for name, orig_val in orig_sd.items():
+        torch.testing.assert_close(owner.state_dict()[name], orig_val, rtol=0, atol=0)
+
+    cots_4 = [torch.randn_like(o) for o in outs_4]
+    sum((o * c).sum() for o, c in zip(outs_4, cots_4, strict=True)).backward()
+    dx4_got = x_4.grad.clone()
+    grads4_got = {n: p.grad.clone() for n, p in owner.named_parameters() if p.grad is not None}
+    owner.zero_grad()
+
+    x_4e = x_4.detach().clone().requires_grad_(True)
+    outs_4e = _eager_all(x_4e, prefix_4)
+    sum((o * c).sum() for o, c in zip(outs_4e, cots_4, strict=True)).backward()
+    for o_g, o_e in zip(outs_4, outs_4e, strict=True):
+        torch.testing.assert_close(o_g.detach(), o_e.detach(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(dx4_got, x_4e.grad, rtol=1e-5, atol=1e-5)
+    for n, g_g in grads4_got.items():
+        torch.testing.assert_close(g_g, dict(owner.named_parameters())[n].grad, rtol=1e-5, atol=1e-5)
+    owner.zero_grad()
+
+    # 2. 6-way call reuses the exact same _PackedBaseCache without reallocating.
+    x_6 = torch.randn(2, 5, in_dim, requires_grad=True)
+    outs_6 = try_fused_packed_frozen_linear(owner, "_cache", x_6, pack_all, pack_modules=pack_all)
+    assert outs_6 is not None and len(outs_6) == 6
+    assert owner._cache is cache
+    cots_6 = [torch.randn_like(o) for o in outs_6]
+    # Exercise partial upstream grads (drop sink and k grads).
+    (
+        (outs_6[0] * cots_6[0]).sum()
+        + (outs_6[1] * cots_6[1]).sum()
+        + (outs_6[2] * cots_6[2]).sum()
+        + (outs_6[5] * cots_6[5]).sum()
+    ).backward()
+    dx6_got = x_6.grad.clone()
+    grads6_got = {n: p.grad.clone() for n, p in owner.named_parameters() if p.grad is not None}
+    owner.zero_grad()
+
+    x_6e = x_6.detach().clone().requires_grad_(True)
+    outs_6e = _eager_all(x_6e, pack_all)
+    (
+        (outs_6e[0] * cots_6[0]).sum()
+        + (outs_6e[1] * cots_6[1]).sum()
+        + (outs_6e[2] * cots_6[2]).sum()
+        + (outs_6e[5] * cots_6[5]).sum()
+    ).backward()
+    for o_g, o_e in zip(outs_6, outs_6e, strict=True):
+        torch.testing.assert_close(o_g.detach(), o_e.detach(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(dx6_got, x_6e.grad, rtol=1e-5, atol=1e-5)
+    assert set(grads6_got) == {n for n, p in owner.named_parameters() if p.grad is not None}
+    for n, g_g in grads6_got.items():
+        torch.testing.assert_close(g_g, dict(owner.named_parameters())[n].grad, rtol=1e-5, atol=1e-5)
+    owner.zero_grad()
+
+    # 3. Frozen x (layer-0 embeddings) and all-plain wide sibling pair (MessageGate pattern: N0=N1=24 >= K=8).
+    x_frozen = torch.randn(2, 4, in_dim, requires_grad=False)
+    outs_fr = try_fused_packed_frozen_linear(owner, "_cache", x_frozen, pack_all, pack_modules=pack_all)
+    assert outs_fr is not None
+    sum(o.sum() for o in outs_fr).backward()
+    assert q.lora_A["default"].weight.grad is not None and q.lora_B["default"].weight.grad is not None
+    owner.zero_grad()
+
+    mg_owner = nn.Module()
+    mg_owner.f_proj = nn.Linear(8, 24, bias=False)
+    mg_owner.m_proj = nn.Linear(8, 24, bias=False)
+    mg_owner.f_proj.weight.requires_grad_(False)
+    mg_owner.m_proj.weight.requires_grad_(False)
+    x_mg = torch.randn(2, 5, 8, requires_grad=True)
+    f_out, m_out = try_fused_packed_frozen_linear(mg_owner, "_mg_cache", x_mg, (mg_owner.f_proj, mg_owner.m_proj))
+    cf, cm = torch.randn_like(f_out), torch.randn_like(m_out)
+    ((f_out * cf).sum() + (m_out * cm).sum()).backward()
+    dx_mg_ref = cf @ mg_owner.f_proj.weight + cm @ mg_owner.m_proj.weight
+    torch.testing.assert_close(x_mg.grad, dx_mg_ref, rtol=1e-5, atol=1e-5)
+
+    # 4. deepcopy resets cache cleanly (no aliased storage); load_state_dict(assign=True) invalidates and repacks.
+    copied = copy.deepcopy(owner)
+    assert copied._cache is None
+    assert copied.gate.weight.untyped_storage().data_ptr() != owner.gate.weight.untyped_storage().data_ptr()
+    new_sd = {n: t.clone() * 0.5 for n, t in owner.state_dict().items()}
+    owner.load_state_dict(new_sd, assign=True)
+    outs_repacked = try_fused_packed_frozen_linear(owner, "_cache", x_6.detach(), pack_all, pack_modules=pack_all)
+    assert outs_repacked is not None and owner._cache is not cache
+    for o_g, o_e in zip(outs_repacked, _eager_all(x_6.detach(), pack_all), strict=True):
+        torch.testing.assert_close(o_g, o_e, rtol=1e-5, atol=1e-5)
+
+    # 5. Safety fallbacks: trainable base, forward hook, bias, DTensor-like input.
+    gate.weight.requires_grad_(True)
+    assert try_fused_packed_frozen_linear(owner, "_cache", x_6.detach(), prefix_4) is None
+    gate.weight.requires_grad_(False)
+    hook = gate.register_forward_hook(lambda *_a: None)
+    try:
+        assert try_fused_packed_frozen_linear(owner, "_cache", x_6.detach(), prefix_4) is None
+    finally:
+        hook.remove()
+
+    class _FakeDTensor(torch.Tensor):
+        def to_local(self):
+            return self
+
+    assert try_fused_packed_frozen_linear(owner, "_cache", x_6.detach().as_subclass(_FakeDTensor), prefix_4) is None
+
+
+@pytest.mark.parametrize("is_sliding,share_kv", [(True, True), (True, False), (False, False)])
+def test_packed_attention_and_message_gate_end_to_end_parity(is_sliding, share_kv):
+    """End-to-end packed frozen-base attention (6-way sliding, 4-way split sliding reusing the same buffer, and
+    full attention with packed dynamic-conv ``weight_proj``) matches unmodified upstream outputs and gradients."""
+    torch.manual_seed(2029 + int(is_sliding) * 5 + int(share_kv))
+    cfg = Inkling2LoopTextConfig(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=16,
+        moe_intermediate_size=16,
+        num_hidden_layers=6,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        swa_num_attention_heads=4,
+        swa_num_key_value_heads=2,
+        head_dim=8,
+        swa_head_dim=8,
+        d_rel=16,
+        rel_extent=8,
+        sliding_window_size=8,
+        num_local_experts=2,
+        num_experts_per_tok=1,
+        loop_layer_index_start=2,
+        loop_layer_index_end=4,
+        loop_num_passes=2,
+        loop_gate_rank=8,
+        n_layers_per_attn_res_block=2,
+        conv_kernel_size=2,
+        layer_types=[
+            "hybrid_sliding",
+            "hybrid_sliding",
+            "hybrid_sliding",
+            "full_attention",
+            "hybrid_sliding",
+            "hybrid_sliding",
+        ],
+    )
+    cfg._attn_implementation = "eager"
+    attn_cls = (
+        inkling2_loop_modeling.Inkling2LoopSlidingAttention
+        if is_sliding
+        else inkling2_loop_modeling.Inkling2LoopFullAttention
+    )
+    attn = attn_cls(cfg, layer_idx=0 if is_sliding else 3)
+    with torch.no_grad():
+        for p in attn.parameters():
+            p.normal_(0.0, 0.2)
+    # Freeze all base weights and wrap q/k/v/r/o linears with real PEFT LoraLinear (exact LoRA training setup).
+    for p in attn.parameters():
+        p.requires_grad_(False)
+    lora_cfg = LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0)
+    for parent in (attn.q_proj, attn.k_proj, attn.v_proj, attn.relative_position_bias, attn.o_proj):
+        lora_mod = PeftLoraLinear(parent.linear, "default", config=lora_cfg, r=4, lora_alpha=8, lora_dropout=0.0)
+        with torch.no_grad():
+            lora_mod.lora_A["default"].weight.normal_(0.0, 0.2)
+            lora_mod.lora_B["default"].weight.normal_(0.0, 0.2)
+        parent.linear = lora_mod
+
+    bsz, seq = 2, 6
+    q_base = torch.randn(bsz, seq, cfg.hidden_size)
+    k_base = q_base if share_kv else torch.randn(bsz, seq, cfg.hidden_size)
+    v_base = q_base if share_kv else torch.randn(bsz, seq, cfg.hidden_size)
+    pos_ids = torch.arange(seq).unsqueeze(0).expand(bsz, -1)
+    rel_dist = pos_ids[0, :, None] - pos_ids[0, None, :]
+    cot = torch.randn(bsz, seq, cfg.hidden_size)
+
+    upstream_fwd = getattr(attn_cls.forward, "__wrapped__", attn_cls.forward)
+    patched_fwd = inkling2_family._batched_attention_lora_forward(upstream_fwd, is_sliding=is_sliding)
+
+    # Reference: unmodified upstream forward.
+    q_ref = q_base.clone().requires_grad_(True)
+    k_ref = q_ref if share_kv else k_base.clone().requires_grad_(True)
+    v_ref = q_ref if share_kv else v_base.clone().requires_grad_(True)
+    if is_sliding:
+        out_ref, _ = upstream_fwd(
+            attn,
+            hidden_states=q_ref,
+            attention_mask=None,
+            relative_distance=rel_dist,
+            key_hidden_states=None if share_kv else k_ref,
+            value_hidden_states=None if share_kv else v_ref,
+            position_ids=pos_ids,
+        )
+    else:
+        out_ref, _ = upstream_fwd(
+            attn,
+            hidden_states=q_ref,
+            key_hidden_states=k_ref,
+            value_hidden_states=v_ref,
+            attention_mask=None,
+            relative_distance=rel_dist,
+            position_ids=pos_ids,
+        )
+    out_ref.backward(cot)
+    dq_ref = q_ref.grad.clone()
+    dk_ref = None if share_kv else k_ref.grad.clone()
+    dv_ref = None if share_kv else v_ref.grad.clone()
+    ref_param_grads = {n: p.grad.clone() for n, p in attn.named_parameters() if p.grad is not None}
+    attn.zero_grad()
+
+    # Patched: 0-VRAM packed frozen-base attention.
+    q_got = q_base.clone().requires_grad_(True)
+    k_got = q_got if share_kv else k_base.clone().requires_grad_(True)
+    v_got = q_got if share_kv else v_base.clone().requires_grad_(True)
+    if is_sliding:
+        out_got, _ = patched_fwd(
+            attn,
+            hidden_states=q_got,
+            attention_mask=None,
+            relative_distance=rel_dist,
+            key_hidden_states=None if share_kv else k_got,
+            value_hidden_states=None if share_kv else v_got,
+            position_ids=pos_ids,
+        )
+    else:
+        out_got, _ = patched_fwd(
+            attn,
+            hidden_states=q_got,
+            key_hidden_states=k_got,
+            value_hidden_states=v_got,
+            attention_mask=None,
+            relative_distance=rel_dist,
+            position_ids=pos_ids,
+        )
+    out_got.backward(cot)
+
+    # Verify packing actually engaged with exact group arities.
+    q_cache = getattr(attn, "_packed_attn_q_cache", None)
+    assert isinstance(q_cache, _PackedBaseCache)
+    assert len(q_cache.base_ids) == (6 if is_sliding else 4)
+    if not is_sliding:
+        assert isinstance(getattr(attn.k_proj, "_packed_kv_cache", None), _PackedBaseCache)
+        assert isinstance(getattr(attn.v_proj, "_packed_kv_cache", None), _PackedBaseCache)
+        assert len(attn.k_proj._packed_kv_cache.base_ids) == 2
+        assert len(attn.v_proj._packed_kv_cache.base_ids) == 2
+
+    torch.testing.assert_close(out_got.detach(), out_ref.detach(), rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(q_got.grad, dq_ref, rtol=1e-4, atol=1e-4)
+    if not share_kv:
+        torch.testing.assert_close(k_got.grad, dk_ref, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(v_got.grad, dv_ref, rtol=1e-4, atol=1e-4)
+    got_param_grads = {n: p.grad.clone() for n, p in attn.named_parameters() if p.grad is not None}
+    assert set(got_param_grads) == set(ref_param_grads)
+    for n, ref_g in ref_param_grads.items():
+        torch.testing.assert_close(got_param_grads[n], ref_g, rtol=1e-4, atol=1e-4)
+
+    # On sliding layers, calling the opposite mode (split after shared, or shared after split) reuses the SAME buffer.
+    if is_sliding:
+        attn.zero_grad()
+        other_k = None if not share_kv else torch.randn(bsz, seq, cfg.hidden_size)
+        other_v = None if not share_kv else torch.randn(bsz, seq, cfg.hidden_size)
+        patched_fwd(
+            attn,
+            hidden_states=q_base.clone(),
+            attention_mask=None,
+            relative_distance=rel_dist,
+            key_hidden_states=other_k,
+            value_hidden_states=other_v,
+            position_ids=pos_ids,
+        )
+        assert attn._packed_attn_q_cache is q_cache
 
 
 if __name__ == "__main__":
