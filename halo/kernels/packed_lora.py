@@ -74,8 +74,9 @@ _graph_seed_tls = threading.local()
 
 
 def sc_lora_enabled() -> bool:
-    """Whether Sparse-Complement LoRA (SC-LoRA) is enabled for low-dropout LoRA branches (default on)."""
-    return os.environ.get("HALO_SC_LORA", "1").strip().lower() not in ("0", "false", "no", "off")
+    """Whether Sparse-Complement LoRA (SC-LoRA) is enabled for low-dropout LoRA branches (opt-in via
+    ``HALO_SC_LORA=1``; defaults off because vectorized 1-bit dropout achieves higher GPU throughput)."""
+    return os.environ.get("HALO_SC_LORA", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _sc_lora_max_p() -> float:

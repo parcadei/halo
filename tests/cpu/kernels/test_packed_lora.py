@@ -580,7 +580,8 @@ def test_sc_lora_geometric_skip_rate_exact_complement_parity_and_guards(monkeypa
 
     torch.testing.assert_close(dx_sc, dx_explicit, rtol=1e-4, atol=1e-4)
 
-    # 3. Guard checks: high p (0.50), rank > 128, and HALO_SC_LORA=0 MUST reject SC-LoRA (falling back to 1-bit!).
+    # 3. Guard checks: default (unset HALO_SC_LORA) MUST be disabled so fast 1-bit dropout runs by default;
+    #    opt-in HALO_SC_LORA=1 enables low-p / rank<=128 while high p (0.50), rank>128, and HALO_SC_LORA=0 reject it.
     class _FakeCudaTensor:
         is_cuda = True
         device = torch.device("cuda", 0)
@@ -589,8 +590,12 @@ def test_sc_lora_geometric_skip_rate_exact_complement_parity_and_guards(monkeypa
 
     fake_x = _FakeCudaTensor()
     monkeypatch.setattr(pl, "triton", object())
-    monkeypatch.setenv("HALO_SC_LORA", "1")
+    monkeypatch.delenv("HALO_SC_LORA", raising=False)
     monkeypatch.delenv("HALO_SC_LORA_MAX_P", raising=False)
+    assert pl.sc_lora_enabled() is False
+    assert pl._can_use_sc_lora(fake_x, [0.05, 0.05, 0.05], 16) is False  # type: ignore[arg-type]
+    monkeypatch.setenv("HALO_SC_LORA", "1")
+    assert pl.sc_lora_enabled() is True
     assert pl._can_use_sc_lora(fake_x, [0.05, 0.05, 0.05], 16) is True  # type: ignore[arg-type]
     assert pl._can_use_sc_lora(fake_x, [0.15], 128) is True  # type: ignore[arg-type]
     assert pl._can_use_sc_lora(fake_x, [0.50], 16) is False  # type: ignore[arg-type]
