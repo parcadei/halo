@@ -23,6 +23,8 @@ except ImportError:  # CPU-only environments without Triton use the eager chunke
 _LOGITS_BUDGET_BYTES = 512 * 1024 * 1024
 _MIN_CHUNK_ROWS = 256
 _MAX_CHUNK_ROWS = 2048
+_CHUNK_ROW_ALIGNMENT = 64
+_CE_GEMM_ROW_BUCKETS = (256, 512, 1024)
 _MIN_BLOCK_V = 128
 _MAX_BLOCK_V = 4096
 # Tensors larger than 16M elements (~32 MiB bf16, e.g. [V, H] lm_head grads) scale in-place in backward to avoid
@@ -50,9 +52,21 @@ def _block_v(vocab_size: int) -> int:
 
 
 def compacted_ce_chunk_rows(vocab_size: int, dtype: torch.dtype = torch.bfloat16) -> int:
-    """Row chunk size capping transient logits at <= 512 MiB (e.g. 1766 rows at V=151936 bf16)."""
+    """64-row WGMMA-aligned chunk size capping transient logits at <= 512 MiB (e.g. 1728 rows at V=151936 bf16,
+    1024 rows at V=248320 bf16)."""
     elem_bytes = max(2, dtype.itemsize)
-    return max(_MIN_CHUNK_ROWS, min(_MAX_CHUNK_ROWS, _LOGITS_BUDGET_BYTES // max(1, vocab_size * elem_bytes)))
+    raw = _LOGITS_BUDGET_BYTES // max(1, vocab_size * elem_bytes)
+    aligned = (raw // _CHUNK_ROW_ALIGNMENT) * _CHUNK_ROW_ALIGNMENT
+    return max(_MIN_CHUNK_ROWS, min(_MAX_CHUNK_ROWS, aligned))
+
+
+def _bucket_ce_gemm_rows(c_len: int, max_chunk: int) -> int:
+    """Round dynamic CUDA CE chunk row counts up to a fixed small bucket set ``{256, 512, 1024, max_chunk}`` so
+    cuBLASLt never triggers per-step heuristic search or lazy cubin decompression on unseen ``M`` sizes."""
+    for bucket in _CE_GEMM_ROW_BUCKETS:
+        if c_len <= bucket <= max_chunk:
+            return bucket
+    return max_chunk
 
 
 if triton is not None:
@@ -305,7 +319,10 @@ def _run_compacted_ce(
 
     max_chunk = min(n_rows, chunk_size)
     n_chunks = (n_rows + chunk_size - 1) // chunk_size
-    logits_buf = torch.empty((max_chunk, v_pad), device=device, dtype=compute_dtype)
+    # Bucket CUDA bf16/fp16 GEMM row counts to <=4 static shapes so cuBLASLt never lazy-loads kernels on dynamic M.
+    use_bucket_pad = device.type == "cuda" and compute_dtype in (torch.bfloat16, torch.float16)
+    max_pad = _bucket_ce_gemm_rows(max_chunk, chunk_size) if use_bucket_pad else max_chunk
+    logits_buf = torch.empty((max_pad, v_pad), device=device, dtype=compute_dtype)
     chunk_losses = torch.empty((max_chunk,), device=device, dtype=torch.float32) if use_triton else None
     chunk_correct = (
         torch.empty((max_chunk,), device=device, dtype=torch.int32) if (use_triton and return_token_accuracy) else None
@@ -326,6 +343,8 @@ def _run_compacted_ce(
     )
     # Allocated on chunk 0 by a write-only GEMM (beta=0), skipping zero-fill + RMW read.
     d_w_acc: torch.Tensor | None = None
+    h_pad_buf: torch.Tensor | None = None
+    dh_pad_buf: torch.Tensor | None = None
 
     loss_sum = torch.zeros((), device=device, dtype=wide)
     correct_sum = torch.zeros((), device=device, dtype=wide)
@@ -341,8 +360,22 @@ def _run_compacted_ce(
         if not h_chunk.is_contiguous():
             h_chunk = h_chunk.contiguous()
         t_chunk = targets[start:end].contiguous()
-        logits_view = logits_buf[:c_len]
-        torch.mm(h_chunk, w_padded_t, out=logits_view)
+
+        pad_m = _bucket_ce_gemm_rows(c_len, chunk_size) if use_bucket_pad else c_len
+        if pad_m > c_len:
+            if h_pad_buf is None or h_pad_buf.shape[0] < pad_m:
+                h_pad_buf = torch.empty((pad_m, hidden.shape[1]), device=device, dtype=compute_dtype)
+            h_gemm = h_pad_buf[:pad_m]
+            h_gemm[:c_len].copy_(h_chunk)
+            h_gemm[c_len:].zero_()
+            logits_pad = logits_buf[:pad_m]
+            torch.mm(h_gemm, w_padded_t, out=logits_pad)
+            logits_view = logits_pad[:c_len]
+        else:
+            h_gemm = h_chunk
+            logits_pad = logits_buf[:c_len]
+            logits_view = logits_pad
+            torch.mm(h_chunk, w_padded_t, out=logits_view)
 
         if use_triton:
             _compacted_ce_chunk_kernel[(c_len,)](
@@ -383,7 +416,14 @@ def _run_compacted_ce(
 
         if d_hidden is not None:
             if direct_bf16_dh:
-                torch.mm(logits_view, w_padded, out=d_hidden[start:end])
+                if pad_m > c_len:
+                    if dh_pad_buf is None or dh_pad_buf.shape[0] < pad_m:
+                        dh_pad_buf = torch.empty((pad_m, hidden.shape[1]), device=device, dtype=hidden.dtype)
+                    dh_gemm = dh_pad_buf[:pad_m]
+                    torch.mm(logits_pad, w_padded, out=dh_gemm)
+                    d_hidden[start:end].copy_(dh_gemm[:c_len])
+                else:
+                    torch.mm(logits_view, w_padded, out=d_hidden[start:end])
             else:
                 d_h_wide = (
                     mm_fp32(logits_view, w_padded)
@@ -394,19 +434,21 @@ def _run_compacted_ce(
                     d_h_wide = d_h_wide * inv_denom
                 d_hidden[start:end] = d_h_wide.to(hidden.dtype)
         if need_weight_grad:
+            if pad_m > c_len:
+                logits_pad[c_len:].zero_()
             if direct_bf16_dw:
-                d_w_acc = torch.mm(logits_view.t(), h_chunk)
+                d_w_acc = torch.mm(logits_pad.t(), h_gemm)
             elif d_w_acc is None:
                 if wide == torch.float32:
-                    d_w_acc = mm_fp32(logits_view.t(), h_chunk)
+                    d_w_acc = mm_fp32(logits_pad.t(), h_gemm)
                 else:
                     d_w_acc = logits_view.t().to(wide) @ h_chunk.to(wide)
             elif wide == torch.float32:
-                mm_fp32(logits_view.t(), h_chunk, out=d_w_acc)
+                mm_fp32(logits_pad.t(), h_gemm, out=d_w_acc)
             else:
                 d_w_acc.add_(logits_view.t().to(wide) @ h_chunk.to(wide))
 
-    del logits_buf, w_padded, w_padded_t, w_compute
+    del logits_buf, h_pad_buf, dh_pad_buf, w_padded, w_padded_t, w_compute
 
     d_weight = None
     if d_w_acc is not None:

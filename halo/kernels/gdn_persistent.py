@@ -40,8 +40,9 @@ except Exception:  # pragma: no cover - hosts without fla Triton kernels
 from halo.models.attention.tensor_memo import TensorMemo
 
 _GDN_BT = 64
-_GDN_BM = 32
+_GDN_BM = 16
 _GDN_BV = 32
+_GDN_RECOMP_BV = 16
 _GDN_SCAN_BV = 16
 _GDN_BWD_BV = 16
 _GDN_BK_M = 32
@@ -775,25 +776,28 @@ if triton is not None:
         b_g = tl.load(g_ptr + (bos + o_t_full) * HV + i_h, mask=m_full, other=0.0).to(tl.float32)
         b_bg = b_beta * tl.exp2(b_g)
 
+        # Fold beta*exp2(g) and beta onto the small [BM, BT] A-tile (A @ diag(s) @ X == (A * s[None, :]) @ X)
+        # so K and V stay in compact input dtype without large FP32 intermediates (SM90 0-spill).
         a_base = a_mat_ptr + (bos * HV + i_h) * BT
-        b_A = tl.load(
+        b_A_f = tl.load(
             a_base + o_r[:, None] * (HV * BT) + o_col[None, :],
             mask=m_r[:, None] & m_full[None, :],
             other=0.0,
-        ).to(k_ptr.dtype.element_ty)
+        ).to(tl.float32)
+        b_A_bg = (b_A_f * b_bg[None, :]).to(k_ptr.dtype.element_ty)
+        b_A_beta = (b_A_f * b_beta[None, :]).to(v_ptr.dtype.element_ty)
 
         o_k0 = tl.arange(0, 64)
         m_k0 = o_k0 < K
         k_base = k_ptr + (bos * H + i_hk) * K
         w_base = w_ptr + (bos * HV + i_h) * K
 
-        # Sequential K-half w computation: b_kbg0 dies immediately before b_kbg1 loads (0 register spills).
         b_k0 = tl.load(
             k_base + o_t_full[:, None] * (H * K) + o_k0[None, :],
             mask=m_full[:, None] & m_k0[None, :],
             other=0.0,
-        ).to(tl.float32)
-        b_w0 = tl.dot(b_A, (b_k0 * b_bg[:, None]).to(k_ptr.dtype.element_ty)).to(w_ptr.dtype.element_ty)
+        )
+        b_w0 = tl.dot(b_A_bg, b_k0, allow_tf32=False).to(w_ptr.dtype.element_ty)
         tl.store(
             w_base + o_r[:, None] * (HV * K) + o_k0[None, :],
             b_w0,
@@ -807,8 +811,8 @@ if triton is not None:
                 k_base + o_t_full[:, None] * (H * K) + o_k1[None, :],
                 mask=m_full[:, None] & m_k1[None, :],
                 other=0.0,
-            ).to(tl.float32)
-            b_w1 = tl.dot(b_A, (b_k1 * b_bg[:, None]).to(k_ptr.dtype.element_ty)).to(w_ptr.dtype.element_ty)
+            )
+            b_w1 = tl.dot(b_A_bg, b_k1, allow_tf32=False).to(w_ptr.dtype.element_ty)
             tl.store(
                 w_base + o_r[:, None] * (HV * K) + o_k1[None, :],
                 b_w1,
@@ -826,22 +830,21 @@ if triton is not None:
                 v_base + o_t_full[:, None] * (HV * V) + o_v[None, :],
                 mask=m_full[:, None] & m_v[None, :],
                 other=0.0,
-            ).to(tl.float32)
-            b_vb = (b_v * b_beta[:, None]).to(v_ptr.dtype.element_ty)
-            b_u = tl.dot(b_A, b_vb, allow_tf32=False)
+            )
+            b_u = tl.dot(b_A_beta, b_v, allow_tf32=False)
             b_h0 = tl.load(
                 h_base + o_k0[:, None] * V + o_v[None, :],
                 mask=m_k0[:, None] & m_v[None, :],
                 other=0.0,
             ).to(w_ptr.dtype.element_ty)
-            b_wh = tl.dot(b_w0, b_h0)
+            b_wh = tl.dot(b_w0, b_h0, allow_tf32=False)
             if K > 64:
                 b_h1 = tl.load(
                     h_base + o_k1[:, None] * V + o_v[None, :],
                     mask=m_k1[:, None] & m_v[None, :],
                     other=0.0,
                 ).to(w_ptr.dtype.element_ty)
-                b_wh = tl.dot(b_w1, b_h1, b_wh)
+                b_wh = tl.dot(b_w1, b_h1, b_wh, allow_tf32=False)
             b_vn = b_u - b_wh
             tl.store(
                 vn_base + o_r[:, None] * (HV * V) + o_v[None, :],
@@ -2351,7 +2354,7 @@ class _PersistentGatedDeltaRuleFunction(torch.autograd.Function):
                         V=head_v_dim,
                         BT=_GDN_BT,
                         BM=_GDN_BM,
-                        BV=_GDN_BV,
+                        BV=_GDN_RECOMP_BV,
                         IS_VARLEN=is_varlen,
                         num_warps=4,
                         num_stages=1,

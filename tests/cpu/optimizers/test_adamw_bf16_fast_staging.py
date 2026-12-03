@@ -98,6 +98,47 @@ def test_launch_staging_pool_reuses_bounded_slots_and_syncs_in_flight(
     assert sync_calls == 1
 
 
+def test_launch_staging_pool_reuses_completed_slots_before_allocating(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pin_allocs = 0
+
+    class _DoneEvent:
+        def record(self, _stream=None) -> None:
+            pass
+
+        def query(self) -> bool:
+            return True
+
+        def synchronize(self) -> None:
+            raise AssertionError("completed slot must never synchronize")
+
+    real_empty = torch.empty
+
+    def _counting_empty(*args, **kwargs):
+        nonlocal pin_allocs
+        if kwargs.pop("pin_memory", False):
+            pin_allocs += 1
+        kwargs["device"] = torch.device("cpu")
+        return real_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", _counting_empty)
+    monkeypatch.setattr(torch.cuda, "Event", _DoneEvent)
+
+    pool = adamw_bf16._LaunchStagingPool(torch.device("cpu"))
+    first = pool.acquire(256)
+    first.used = True
+    assert pin_allocs == 1
+
+    # Steps 2..20: finished slot must be reused immediately with ZERO additional pin_memory allocations.
+    for _ in range(19):
+        slot = pool.acquire(256)
+        assert slot is first
+        slot.used = True
+    assert len(pool._slots) == 1
+    assert pin_allocs == 1
+
+
 def test_adamw_bf16_step_uses_cached_group_hparams_across_steps() -> None:
     torch.manual_seed(7)
     lin_bf16 = nn.Linear(16, 16, bias=False, dtype=torch.bfloat16)

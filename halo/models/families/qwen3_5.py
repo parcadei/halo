@@ -1309,6 +1309,9 @@ def _is_plain_uniform_causal_batch(
         ):
             return False
 
+    # Collect device-side boolean checks so CUDA batches pay at most ONE 1-byte sync instead of up to 5.
+    device_checks: list[torch.Tensor] = []
+
     if attention_mask is not None:
         if (
             not isinstance(attention_mask, torch.Tensor)
@@ -1316,25 +1319,35 @@ def _is_plain_uniform_causal_batch(
             or attention_mask.shape != (batch_size, seq_len)
         ):
             return False
-        if not bool((attention_mask != 0).all().item()):
-            return False
+        device_checks.append((attention_mask != 0).all())
 
     cu_q = kwargs.get("cu_seq_lens_q")
     cu_k = kwargs.get("cu_seq_lens_k")
     if cu_q is not None or cu_k is not None:
-        if cu_q is None or (cu_k is not None and cu_k is not cu_q):
+        if cu_q is None:
             return False
         if not isinstance(cu_q, torch.Tensor) or cu_q.ndim != 1 or cu_q.numel() != batch_size + 1:
             return False
-        max_q = kwargs.get("max_length_q")
-        max_k = kwargs.get("max_length_k")
-        if max_q is not None and int(max_q) != seq_len:
+        if cu_k is not None and (
+            not isinstance(cu_k, torch.Tensor) or cu_k.ndim != 1 or cu_k.numel() != batch_size + 1
+        ):
             return False
-        if max_k is not None and int(max_k) != seq_len:
-            return False
+        for m_val in (kwargs.get("max_length_q"), kwargs.get("max_length_k")):
+            if m_val is None:
+                continue
+            if isinstance(m_val, torch.Tensor):
+                device_checks.append((m_val == seq_len).all())
+            elif int(m_val) != seq_len:
+                return False
         expected = torch.arange(0, (batch_size + 1) * seq_len, seq_len, device=cu_q.device, dtype=cu_q.dtype)
-        if not bool(torch.equal(cu_q, expected)):
-            return False
+        device_checks.append((cu_q == expected).all())
+        if cu_k is not None and cu_k is not cu_q:
+            expected_k = (
+                expected
+                if (cu_k.device == expected.device and cu_k.dtype == expected.dtype)
+                else torch.arange(0, (batch_size + 1) * seq_len, seq_len, device=cu_k.device, dtype=cu_k.dtype)
+            )
+            device_checks.append((cu_k == expected_k).all())
 
     if position_ids is not None:
         if (
@@ -1344,10 +1357,18 @@ def _is_plain_uniform_causal_batch(
             or position_ids.shape[0] not in (1, batch_size)
         ):
             return False
-        if not bool((position_ids[:, 0] == 0).all().item()):
-            return False
-        if seq_len > 1 and not bool((position_ids[:, 1:] == position_ids[:, :-1] + 1).all().item()):
-            return False
+        device_checks.append((position_ids[:, 0] == 0).all())
+        if seq_len > 1:
+            device_checks.append((position_ids[:, 1:] == position_ids[:, :-1] + 1).all())
+
+    if device_checks:
+        by_device: dict[torch.device, list[torch.Tensor]] = {}
+        for chk in device_checks:
+            by_device.setdefault(chk.device, []).append(chk.reshape(()))
+        for chks in by_device.values():
+            combined = chks[0] if len(chks) == 1 else torch.stack(chks).all()
+            if not bool(combined.item()):
+                return False
 
     return True
 
@@ -2624,7 +2645,7 @@ def _build_qwen3_decoder_layer_forward(orig_forward):
                     if layer_idx is not None:
                         if (
                             runner.is_full_layer_replaying
-                            and attention_mask is None
+                            and (attention_mask is None or attention_mask.ndim == 2)
                             and runner.can_replay_full_layer(layer_idx, hidden_states, cos, sin)
                         ):
                             return runner.replay_full_layer(layer_idx, hidden_states, cos, sin)

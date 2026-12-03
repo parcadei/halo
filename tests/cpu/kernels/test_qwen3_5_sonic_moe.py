@@ -255,6 +255,132 @@ def test_quack_probe_verifies_capabilities_catches_stale_tma_and_empty_99_sentin
     assert (dw[3] == 0.0).all()
 
 
+def test_quack_direct_gemm_plan_replay_transposes_b_caches_dynamic_shapes_and_exports_alias() -> None:
+    sonic._reset_quack_caches()
+    assert sonic._get_quack_caps is sonic.probe_quack_capabilities
+    dev = torch.device("cpu")
+
+    def _make_mock_direct(*, fail_dynamic_replay: bool = False):
+        compile_calls = 0
+        replay_calls = 0
+
+        def _execute(a, b_nk, out, cu_seqlens_m, cu_seqlens_k, a_idx):
+            b = b_nk.mT
+            if cu_seqlens_m is not None:
+                ref = sonic._ref_varlen_m_fp32(a, b, cu_seqlens_m, a_idx=a_idx).to(out.dtype)
+                out.copy_(ref)
+            elif cu_seqlens_k is not None:
+                ref = sonic._ref_varlen_k_fp32(a.t(), b, cu_seqlens_k, a_idx=a_idx).to(out.dtype)
+                out.copy_(ref)
+            else:
+                raise ValueError("missing cu_seqlens")
+
+        def _raw_gemm(
+            a,
+            b_nk,
+            out,
+            c,
+            d,
+            tile_m,
+            tile_n,
+            cluster_m,
+            cluster_n,
+            cluster_k,
+            *,
+            pingpong,
+            persistent,
+            is_dynamic_persistent,
+            max_swizzle_size,
+            cu_seqlens_m=None,
+            cu_seqlens_k=None,
+            A_idx=None,
+            batch_idx_permute=None,
+            use_tma_gather=False,
+        ):
+            nonlocal compile_calls
+            compile_calls += 1
+            assert c is None and d is None and cluster_k == 1
+            assert persistent is True and is_dynamic_persistent is False and cluster_n == 1
+            assert tile_m in (128, 256) and tile_n in (128, 160, 192, 256)
+            assert max_swizzle_size == 8 and use_tma_gather is False
+            if cu_seqlens_k is not None:
+                assert pingpong is False
+            _execute(a, b_nk, out, cu_seqlens_m, cu_seqlens_k, A_idx)
+            return ("plan", compile_calls, tuple(a.shape), tuple(out.shape))
+
+        def _run_plan(
+            plan,
+            a,
+            b_nk,
+            out,
+            c,
+            *,
+            cu_seqlens_m=None,
+            cu_seqlens_k=None,
+            A_idx=None,
+            batch_idx_permute=None,
+        ):
+            nonlocal replay_calls
+            replay_calls += 1
+            assert c is None and plan[0] == "plan"
+            if fail_dynamic_replay and tuple(out.shape) != plan[3]:
+                out.zero_()
+                return
+            _execute(a, b_nk, out, cu_seqlens_m, cu_seqlens_k, A_idx)
+
+        return _raw_gemm, _run_plan, lambda: (compile_calls, replay_calls)
+
+    raw_gemm, run_plan, stats = _make_mock_direct()
+    caps = sonic.probe_quack_capabilities(
+        dev, torch.bfloat16, direct_override=(raw_gemm, run_plan), require_hopper=False
+    )
+    assert caps.available and caps.direct_fns == (raw_gemm, run_plan)
+    assert caps.supports_varlen_m_a_idx is True
+    assert caps.supports_varlen_m_lpt is True
+    assert caps.supports_varlen_k_a_idx is True
+    assert caps.zeros_empty_varlen_k is True
+    assert isinstance(caps.default_varlen_m_cfg, sonic._QuackTileConfig)
+    assert isinstance(caps.default_varlen_k_cfg, sonic._QuackTileConfig)
+    assert caps.default_varlen_k_cfg.pingpong is False
+
+    # Dynamic N_recv / total_M calls must hit symbolic plan cache (0 extra raw_gemm compilations!).
+    compiles_after_probe, replays_after_probe = stats()
+    assert replays_after_probe >= 2
+    for n_recv, counts in ((28, (8, 0, 12, 4)), (64, (20, 4, 16, 12))):
+        total_m = sum(counts)
+        cu = torch.tensor([0, counts[0], sum(counts[:2]), sum(counts[:3]), total_m], dtype=torch.int32)
+        a_m = torch.randn((n_recv, 128), dtype=torch.bfloat16) * 0.25
+        b_m = torch.randn((4, 128, 128), dtype=torch.bfloat16) * 0.25
+        a_idx = torch.randint(0, n_recv, (total_m,), dtype=torch.int32)
+        lpt = torch.argsort(cu[1:] - cu[:-1], descending=True).to(torch.int32)
+        out_m = torch.empty((total_m, 128), dtype=torch.bfloat16)
+        sonic._call_quack_varlen_m(
+            None,
+            a_m,
+            b_m,
+            out_m,
+            cu,
+            a_idx=a_idx,
+            config=caps.default_varlen_m_cfg,
+            direct_fns=caps.direct_fns,
+            batch_idx_permute=lpt,
+        )
+        torch.testing.assert_close(
+            out_m.float(), sonic._ref_varlen_m_fp32(a_m, b_m, cu, a_idx=a_idx), atol=5e-2, rtol=5e-2
+        )
+    compiles_after_dyn, replays_after_dyn = stats()
+    assert compiles_after_dyn == compiles_after_probe
+    assert replays_after_dyn == replays_after_probe + 2
+
+    # A broken symbolic replay that fails on changing dynamic shapes MUST be rejected by the 3-call probe.
+    sonic._reset_quack_caches()
+    bad_raw, bad_run, _ = _make_mock_direct(fail_dynamic_replay=True)
+    bad_caps = sonic.probe_quack_capabilities(
+        dev, torch.bfloat16, direct_override=(bad_raw, bad_run), require_hopper=False
+    )
+    assert not bad_caps.available
+
+
 def test_supports_qwen3_5_sonic_moe_guard_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
     class _FakeCudaTensor(torch.Tensor):
         @property
@@ -301,8 +427,8 @@ def test_supports_qwen3_5_sonic_moe_guard_matrix(monkeypatch: pytest.MonkeyPatch
 
 
 def test_sm90_sonic_moe_triton_kernels_ptx_zero_spills() -> None:
-    if sonic.triton is None:
-        pytest.skip("Triton not installed in this CPU environment")
+    if sonic.triton is None or not hasattr(sonic.triton, "compile"):
+        pytest.skip("Triton compiler not installed in this CPU environment")
     try:
         gpu_target_cls = importlib.import_module("triton.backends.compiler").GPUTarget
         ast_source_cls = importlib.import_module("triton.compiler").ASTSource

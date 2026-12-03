@@ -543,3 +543,54 @@ def test_full_layer_chained_cuda_graphs_zero_copy_and_piecewise_fallback(
         prev_out_ptr = fb_runner._slots_b[i - 1].static_outputs[0].data_ptr()
         assert fb_runner._slots_a[i].static_user_inputs[0].data_ptr() == prev_out_ptr
         assert fb_runner._slots_b[i].static_user_inputs[0].data_ptr() == prev_out_ptr
+
+
+def test_static_graph_runner_hysteresis_latch_and_fsdp_ep_exclusion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    _install_mock_two_phase_capture(monkeypatch, events)
+    torch.manual_seed(53)
+
+    model = _ToyBackbone(num_layers=2, hidden=16)
+    runner = StaticBlockGraphRunner(allow_cpu_for_test=True)
+    x = torch.randn(2, 6, 16)
+    cos = torch.randn(1, 6, 8)
+    sin = torch.randn(1, 6, 8)
+
+    # Observe (step 1) + capture (step 2).
+    for _ in range(2):
+        y = model.forward_with_runner(runner, x, cos, sin, all_tier_0=True)
+        y.sum().backward()
+    assert runner.is_captured
+    cap_count = sum(1 for e in events if e.startswith("cap_fwd:"))
+
+    # TapeSAC downgrade (all_tier_0=False) MUST invalidate graphs AND latch the regime (no recapture ping-pong!).
+    y_down = model.forward_with_runner(runner, x, cos, sin, all_tier_0=False)
+    y_down.sum().backward()
+    assert not runner.is_captured
+    assert len(runner._abandoned_sigs) == 1
+
+    # Even if all_tier_0 flips back to True on later steps, the 1-way latch prevents recapture ping-pong.
+    for _ in range(3):
+        y_back = model.forward_with_runner(runner, x, cos, sin, all_tier_0=True)
+        y_back.sum().backward()
+    assert not runner.is_captured
+    assert sum(1 for e in events if e.startswith("cap_fwd:")) == cap_count
+
+    # _is_single_gpu_plain_model rejects FSDP2-managed and EP layers even on fake CUDA params.
+    class _FakeCudaParam(nn.Parameter):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    plain = nn.ModuleList([nn.Linear(4, 4, bias=False)])
+    plain[0].weight = _FakeCudaParam(torch.randn(4, 4))
+    assert _is_single_gpu_plain_model(list(plain))
+
+    plain[0]._is_fsdp_managed_module = True
+    assert not _is_single_gpu_plain_model(list(plain))
+    delattr(plain[0], "_is_fsdp_managed_module")
+
+    plain[0].ep_size = 8
+    assert not _is_single_gpu_plain_model(list(plain))

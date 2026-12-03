@@ -59,17 +59,25 @@ def _reference_ce(
 
 def test_compacted_ce_chunk_rows_caps_logits_at_512_mib():
     assert set(FUSED_CE_DTYPES) == {torch.bfloat16, torch.float16, torch.float32}
-    # Qwen3 V=151936 bf16 -> 1766 rows (typical 1700 compacted SFT tokens run in 1 single GEMM).
-    assert compacted_ce_chunk_rows(151936, torch.bfloat16) == 1766
-    assert 1766 * 151936 * 2 <= 512 * 1024 * 1024
-    # Qwen3.5 V=248320 bf16 -> 1081 rows <= 512 MiB.
-    assert compacted_ce_chunk_rows(248320, torch.bfloat16) == 1081
-    assert 1081 * 248320 * 2 <= 512 * 1024 * 1024
+    # Qwen3 V=151936 bf16 -> 1728 rows (64-row WGMMA aligned, <= 512 MiB).
+    assert compacted_ce_chunk_rows(151936, torch.bfloat16) == 1728
+    assert 1728 % 64 == 0 and 1728 * 151936 * 2 <= 512 * 1024 * 1024
+    # Qwen3.5 V=248320 bf16 -> 1024 rows (exact power-of-2 WGMMA aligned, <= 512 MiB).
+    assert compacted_ce_chunk_rows(248320, torch.bfloat16) == 1024
+    assert 1024 % 64 == 0 and 1024 * 248320 * 2 <= 512 * 1024 * 1024
     # Small vocab clamps to 2048; huge vocab clamps to 256; fp32 halves rows to stay <= 512 MiB.
     assert compacted_ce_chunk_rows(32000, torch.bfloat16) == 2048
     assert compacted_ce_chunk_rows(2_000_000, torch.bfloat16) == 256
-    assert compacted_ce_chunk_rows(151936, torch.float32) == 883
-    assert 883 * 151936 * 4 <= 512 * 1024 * 1024
+    assert compacted_ce_chunk_rows(151936, torch.float32) == 832
+    assert 832 % 64 == 0 and 832 * 151936 * 4 <= 512 * 1024 * 1024
+    # Bucket helper maps dynamic CUDA chunk rows to at most 4 static GEMM shapes <= max_chunk.
+    assert ce_mod._bucket_ce_gemm_rows(1, 1728) == 256
+    assert ce_mod._bucket_ce_gemm_rows(256, 1728) == 256
+    assert ce_mod._bucket_ce_gemm_rows(400, 1728) == 512
+    assert ce_mod._bucket_ce_gemm_rows(900, 1728) == 1024
+    assert ce_mod._bucket_ce_gemm_rows(1481, 1728) == 1728
+    assert ce_mod._bucket_ce_gemm_rows(1728, 1728) == 1728
+    assert ce_mod._bucket_ce_gemm_rows(5, 7) == 7
 
 
 @pytest.mark.parametrize("vocab_size", [64, 37])

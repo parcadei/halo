@@ -109,13 +109,26 @@ class _LaunchStagingPool:
 
     def acquire(self, num_tensors: int) -> _LaunchStagingSlot:
         needed = max(_MAX_TENSORS_PER_LAUNCH, num_tensors)
-        if len(self._slots) < _STAGING_POOL_SLOTS:
+        # Reuse any already-completed slot BEFORE growing the pool so pin_memory() (cudaHostAlloc)
+        # never stalls the CUDA context on Steps 2..N while backward drains on GPU.
+        n_slots = len(self._slots)
+        for offset in range(n_slots):
+            idx = (self._cursor + offset) % n_slots
+            slot = self._slots[idx]
+            if not slot.used or slot.event.query():
+                self._cursor = (idx + 1) % n_slots
+                if slot.capacity < needed:
+                    slot = _LaunchStagingSlot(self._device, needed)
+                    self._slots[idx] = slot
+                return slot
+        if n_slots < _STAGING_POOL_SLOTS:
             slot = _LaunchStagingSlot(self._device, needed)
             self._slots.append(slot)
+            self._cursor = 0
             return slot
         idx = self._cursor
         slot = self._slots[idx]
-        self._cursor = (idx + 1) % _STAGING_POOL_SLOTS
+        self._cursor = (idx + 1) % n_slots
         if slot.used and not slot.event.query():
             slot.event.synchronize()
         if slot.capacity < needed:

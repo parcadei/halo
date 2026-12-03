@@ -330,7 +330,7 @@ def test_sm90_persistent_gdn_kernels_ptx_zero_wgmma_and_zero_local_spills():
                 "chunk_indices_ptr": "*i64",
                 "T": "i32",
             },
-            {"H": 16, "HV": 32, "K": 128, "V": 128, "BT": 64, "BM": 32, "BV": 32, "IS_VARLEN": True},
+            {"H": 16, "HV": 32, "K": 128, "V": 128, "BT": 64, "BM": 16, "BV": 16, "IS_VARLEN": True},
         ),
         (
             "fwd_h_partition",

@@ -60,12 +60,16 @@ def _has_any_hooks(module: nn.Module) -> bool:
 
 
 def _is_single_gpu_plain_model(layers: Sequence[nn.Module]) -> bool:
-    """Strictly restrict static CUDA Graphs to single-GPU non-FSDP2/non-DTensor/hook-free models."""
+    """Strictly restrict static CUDA Graphs to single-GPU non-FSDP2/non-EP/non-DTensor/hook-free models."""
     if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
         return False
     for layer in layers:
+        if getattr(layer, "_is_fsdp_managed_module", False) or getattr(layer, "_fsdp_state", None) is not None:
+            return False
         for sub in layer.modules():
             if _has_any_hooks(sub):
+                return False
+            if getattr(sub, "_is_fsdp_managed_module", False) or getattr(sub, "ep_size", 1) > 1:
                 return False
         for param in layer.parameters():
             if _is_dtensor(param) or not param.is_cuda:
@@ -425,6 +429,10 @@ class StaticBlockGraphRunner:
         self._observing_full_layer: bool = False
 
         self._captured_sig: CaptureSignature | None = None
+        # 1-way hysteresis latches preventing recapture ping-pong if a captured signature is ever invalidated
+        # post-capture (e.g. parameter storage swap or TapeSAC downgrading from all-Tier-0 under tight VRAM).
+        self._abandoned_sigs: set[CaptureSignature] = set()
+        self._abandoned_regimes: set[tuple[int, int, int, torch.device, bool, torch.dtype | None]] = set()
         self._param_guards: tuple[tuple[nn.Parameter, int, bool], ...] = ()
         self._slots_a: tuple[_StaticGraphSlot, ...] = ()
         self._slots_b: tuple[_StaticGraphSlot, ...] = ()
@@ -455,8 +463,18 @@ class StaticBlockGraphRunner:
     def is_observing(self) -> bool:
         return self._observing_step
 
-    def invalidate(self) -> None:
-        """Drop all captured CUDA graphs and static buffers cleanly."""
+    def invalidate(self, *, abandon_current: bool = False) -> None:
+        """Drop all captured CUDA graphs and static buffers cleanly. When ``abandon_current=True``, latch the
+        current signature permanently in ``_abandoned_sigs`` so this regime never recapture-ping-pongs."""
+        if abandon_current and self._captured_sig is not None:
+            sig = self._captured_sig
+            self._abandoned_sigs.add(sig)
+            self._abandoned_regimes.add(
+                (sig.num_layers, sig.batch_size, sig.seq_len, sig.device, sig.autocast_enabled, sig.autocast_dtype)
+            )
+            self._observed_sig = None
+            self._observed_layers.clear()
+            self._observing_step = False
         self._captured = False
         self._replaying_step = False
         self._in_flight_replay = False
@@ -782,10 +800,14 @@ class StaticBlockGraphRunner:
         | None = None,
     ):
         """Per-backbone-forward context activating observation, 1-time 2-phase capture, or zero-overhead replay."""
+        if not all_tier_0:
+            if self._captured:
+                self.invalidate(abandon_current=True)
+            yield None
+            return
         if (
             self._disabled
             or self._failed
-            or not all_tier_0
             or not layers
             or (not self._allow_cpu_for_test and (device.type != "cuda" or not torch.cuda.is_available()))
         ):
@@ -797,6 +819,7 @@ class StaticBlockGraphRunner:
         want_full_layer = bool(
             full_layer_eligible and build_full_layer_fn is not None and static_cuda_graphs_full_layer_enabled()
         )
+        regime_key = (len(layers), batch_size, seq_len, device, ac_enabled, ac_dtype)
 
         if self._captured:
             if self._in_flight_replay:
@@ -831,7 +854,11 @@ class StaticBlockGraphRunner:
                     self._copied_sin_ref = None
                 return
             if not _validate_param_guards(self._param_guards):
-                self.invalidate()
+                self.invalidate(abandon_current=True)
+            yield None
+            return
+
+        if regime_key in self._abandoned_regimes:
             yield None
             return
 
@@ -868,6 +895,9 @@ class StaticBlockGraphRunner:
                 device=obs_sig.device,
                 full_layer=bool(obs_sig.full_layer and want_full_layer),
             )
+            if capture_sig in self._abandoned_sigs:
+                yield None
+                return
             if self._try_capture(layers, capture_sig, build_layer_fns, build_full_layer_fn=build_full_layer_fn):
                 if self._gpu_step_seed is not None:
                     self._gpu_step_seed.add_(1)

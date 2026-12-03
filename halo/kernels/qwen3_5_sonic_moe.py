@@ -1,10 +1,11 @@
-"""Hopper SM90 2-warpgroup ping-pong QuACK grouped GEMM + SonicMoE exact-adjoint SwiGLU MoE compute for Qwen3.5 MoE.
+"""Hopper SM90 2-warpgroup ping-pong QuACK persistent grouped GEMM + SonicMoE exact-adjoint SwiGLU MoE compute for Qwen3.5 MoE.
 
 Key properties (0 sensitive paths, 100% lossless BF16/FP16 math):
-- Uses ``quack.gemm_interface.gemm`` with explicit 2-warpgroup SM90 ``GemmConfig`` presets (ping-pong for ``varlen_m``,
-  cooperative for ``varlen_k``) selected by a lean 4-preset warmup micro-benchmark with mandatory 2-call distinct-buffer
-  and empty-expert ``torch.full(..., 99.0)`` parity probes (never ``inspect.signature(gemm_tuned)``, never default
-  1-warpgroup ``config=None``).
+- Prefers direct ``quack.gemm.gemm`` + ``quack.gemm.run_gemm_plan`` with explicit SM90 2-warpgroup tile configs
+  (ping-pong for ``varlen_m``, cooperative for ``varlen_k``), symbolic-layout ``_GemmPlan`` caching across dynamic
+  DeepEP ``N_recv``/``total_M`` sizes, LPT ``batch_idx_permute`` skew scheduling, and mandatory 3-call distinct-buffer +
+  dynamic-shape + empty-expert ``99.0`` sentinel parity probes (falling back cleanly to ``quack.gemm_interface.gemm`` or
+  ``torch.nn.functional.grouped_mm`` whenever direct QuACK is absent or fails any check).
 - Applies the SonicMoE exact-adjoint identity ``ds_j = <dO[tok[j]] @ W2^T, A_j>`` inside a single-pass roofline Triton
   kernel (``BLOCK_W = 512, num_warps = 4``, 0 SM90 register spills), cutting MoE saved activations by >5x (dropping
   ``sorted_x``, ``act``, and ``expert_out`` from ``ctx.saved_tensors``) and eliminating ``MoEGatherPermute`` /
@@ -19,7 +20,9 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import torch
 import torch.nn as nn
@@ -45,14 +48,48 @@ _PARITY_TOL = 6e-2
 _SCRATCH_BUCKET_ROWS = 256
 _MAX_SCRATCH_SLOT_BYTES = 128 * (1 << 20)  # Cap persistent scratch per slot at 128 MiB so 32k*max stays lean.
 
-# Pruned SM90 2-warpgroup presets: (tile_m, tile_n, cluster_m, cluster_n, pingpong).
+
+class _QuackTileConfig(NamedTuple):
+    """Explicit SM90+ tile/cluster configuration for direct ``quack.gemm`` plan dispatch."""
+
+    name: str
+    tile_m: int
+    tile_n: int
+    cluster_m: int
+    cluster_n: int
+    pingpong: bool
+    is_dynamic_persistent: bool = False
+    use_tma_gather: bool = False
+    max_swizzle_size: int = 8
+
+
+# Valid SM90 gather_A-legal 2-warpgroup configs (cluster_n=1, is_dynamic_persistent=False, tile_n != 208).
+# 128x256_pp / 128x128_pp divide Qwen3.5 MoE dims (2048, 1024, 512) with zero N-tile remainder;
+# 128x192_pp and 256x{192,160,128}_coop cover general MoE widths.
+_VARLEN_M_TILE_CONFIGS: tuple[_QuackTileConfig, ...] = (
+    _QuackTileConfig("128x256_pp", 128, 256, 2, 1, True),
+    _QuackTileConfig("128x192_pp", 128, 192, 2, 1, True),
+    _QuackTileConfig("128x128_pp", 128, 128, 2, 1, True),
+    _QuackTileConfig("256x192_coop", 256, 192, 2, 1, False),
+    _QuackTileConfig("256x160_coop", 256, 160, 2, 1, False),
+    _QuackTileConfig("256x128_coop", 256, 128, 2, 1, False),
+)
+# Cooperative 2-warpgroup configs for varlen_k weight-gradient GEMMs (pingpong=False avoids Hopper varlen_k limits).
+_VARLEN_K_TILE_CONFIGS: tuple[_QuackTileConfig, ...] = (
+    _QuackTileConfig("256x128_coop", 256, 128, 2, 1, False),
+    _QuackTileConfig("256x192_coop", 256, 192, 2, 1, False),
+    _QuackTileConfig("256x160_coop", 256, 160, 2, 1, False),
+    _QuackTileConfig("128x256_coop", 128, 256, 2, 1, False),
+    _QuackTileConfig("128x128_coop", 128, 128, 2, 1, False),
+)
+
+# Legacy GemmConfig fallback tuples used only when direct quack.gemm plan API is unavailable.
 _VARLEN_M_PRESETS: tuple[tuple[int, int, int, int, bool], ...] = (
     (128, 256, 2, 1, True),
     (128, 128, 2, 1, True),
     (128, 128, 1, 2, True),
     (256, 128, 2, 1, False),
 )
-# Cooperative presets for varlen_k weight-gradient GEMMs (pingpong=False avoids Hopper varlen_k restrictions).
 _VARLEN_K_PRESETS: tuple[tuple[int, int, int, int, bool], ...] = (
     (256, 128, 2, 1, False),
     (128, 256, 2, 1, False),
@@ -71,6 +108,17 @@ def _is_dtensor(tensor: torch.Tensor | None) -> bool:
     return tensor is not None and (
         hasattr(tensor, "_local_tensor") or hasattr(tensor, "to_local") or type(tensor).__name__ == "DTensor"
     )
+
+
+def _load_quack_direct() -> tuple[Callable, Callable] | None:
+    """Import ``(quack.gemm.gemm, quack.gemm.run_gemm_plan)`` for zero-miss symbolic plan replay."""
+    try:
+        from quack.gemm import gemm as quack_raw_gemm  # noqa: PLC0415
+        from quack.gemm import run_gemm_plan as quack_run_gemm_plan  # noqa: PLC0415
+
+        return quack_raw_gemm, quack_run_gemm_plan
+    except Exception:
+        return None
 
 
 def _load_quack_api():
@@ -114,10 +162,12 @@ class QuackCapabilities:
     """Empirically probed Hopper SM90 QuACK capabilities and verified 2-WG configs for one ``(device, dtype)``."""
 
     available: bool = False
+    direct_fns: tuple[Callable, Callable] | None = None
     gemm_fn: object | None = None
     gemm_gated_fn: object | None = None
     cfg_cls: object | None = None
     supports_varlen_m_a_idx: bool = False
+    supports_varlen_m_lpt: bool = False
     supports_varlen_k_a_idx: bool = False
     zeros_empty_varlen_k: bool = False
     supports_gemm_gated_swiglu: bool = False
@@ -128,12 +178,16 @@ class QuackCapabilities:
 _DISABLED_CAPS = QuackCapabilities()
 _QUACK_CAPS_CACHE: dict[tuple[int, torch.dtype], QuackCapabilities] = {}
 _QUACK_BEST_CFG_CACHE: dict[tuple[int, torch.dtype, str, int, int], object] = {}
+# Symbolic-layout plan cache bypassing QuACK's shape-keyed _gemm_plan_cache (which misses on dynamic DeepEP N_recv).
+# Keyed strictly on layout metadata + _QuackTileConfig, never dynamic row counts.
+_QUACK_DIRECT_PLAN_CACHE: dict[tuple, object] = {}
 
 
 def _reset_quack_caches() -> None:
-    """Test helper clearing probed capabilities, preset cache, and scratch arena."""
+    """Test helper clearing probed capabilities, preset cache, symbolic direct plans, and scratch arena."""
     _QUACK_CAPS_CACHE.clear()
     _QUACK_BEST_CFG_CACHE.clear()
+    _QUACK_DIRECT_PLAN_CACHE.clear()
     _MOE_SCRATCH_ARENA.clear()
 
 
@@ -176,6 +230,81 @@ def _ref_varlen_k_fp32(
     return out
 
 
+def _run_quack_direct_cached(
+    direct_fns: tuple[Callable, Callable],
+    cfg: _QuackTileConfig,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    cu_seqlens_m: torch.Tensor | None = None,
+    cu_seqlens_k: torch.Tensor | None = None,
+    a_idx: torch.Tensor | None = None,
+    batch_idx_permute: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Launch ``quack.gemm.gemm`` via a symbolic-layout-cached ``_GemmPlan`` (``run_gemm_plan``), passing explicit
+    2-warpgroup SM90 tile/cluster configs and eliminating dynamic-shape plan cache misses across DeepEP steps."""
+    raw_gemm, run_plan = direct_fns
+    # quack.gemm.gemm expects B in (E, N, K) / (N, total_K) layout (transposed relative to gemm_interface).
+    b_nk = b.mT
+    varlen_kind = "m" if cu_seqlens_m is not None else "k"
+    a_major = "k" if a.stride(-1) == 1 else "m"
+    b_major = "k" if b_nk.stride(-1) == 1 else "n"
+    d_major = "n" if out.stride(-1) == 1 else "m"
+    dev_idx = a.device.index if a.device.index is not None else -1
+    sym_key = (
+        id(raw_gemm),
+        dev_idx,
+        a.dtype,
+        b_nk.dtype,
+        out.dtype,
+        varlen_kind,
+        a_major,
+        b_major,
+        d_major,
+        a_idx is not None,
+        batch_idx_permute is not None,
+        cfg,
+    )
+    plan = _QUACK_DIRECT_PLAN_CACHE.get(sym_key)
+    if plan is None:
+        plan = raw_gemm(
+            a,
+            b_nk,
+            out,
+            None,
+            None,
+            cfg.tile_m,
+            cfg.tile_n,
+            cfg.cluster_m,
+            cfg.cluster_n,
+            1,
+            pingpong=cfg.pingpong,
+            persistent=True,
+            is_dynamic_persistent=cfg.is_dynamic_persistent,
+            max_swizzle_size=cfg.max_swizzle_size,
+            cu_seqlens_m=cu_seqlens_m,
+            cu_seqlens_k=cu_seqlens_k,
+            A_idx=a_idx,
+            batch_idx_permute=batch_idx_permute,
+            use_tma_gather=cfg.use_tma_gather,
+        )
+        _QUACK_DIRECT_PLAN_CACHE[sym_key] = plan
+        return out
+    run_plan(
+        plan,
+        a,
+        b_nk,
+        out,
+        None,
+        cu_seqlens_m=cu_seqlens_m,
+        cu_seqlens_k=cu_seqlens_k,
+        A_idx=a_idx,
+        batch_idx_permute=batch_idx_permute,
+    )
+    return out
+
+
 def _call_quack_varlen_m(
     gemm_fn,
     a: torch.Tensor,
@@ -185,8 +314,21 @@ def _call_quack_varlen_m(
     *,
     a_idx: torch.Tensor | None,
     config,
+    direct_fns: tuple[Callable, Callable] | None = None,
+    batch_idx_permute: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Invoke ``quack.gemm_interface.gemm`` for ``varlen_m`` with explicit ``config`` (never ``config=None``)."""
+    """Invoke direct ``quack.gemm`` plan replay or fallback ``gemm_interface.gemm`` for ``varlen_m``."""
+    if direct_fns is not None and isinstance(config, _QuackTileConfig):
+        return _run_quack_direct_cached(
+            direct_fns,
+            config,
+            a,
+            b,
+            out,
+            cu_seqlens_m=cu_seqlens_m,
+            a_idx=a_idx,
+            batch_idx_permute=batch_idx_permute,
+        )
     kwargs: dict[str, object] = {
         "out": out,
         "cu_seqlens_m": cu_seqlens_m,
@@ -195,6 +337,8 @@ def _call_quack_varlen_m(
     }
     if a_idx is not None:
         kwargs["A_idx"] = a_idx
+    if batch_idx_permute is not None:
+        kwargs["batch_idx_permute"] = batch_idx_permute
     res = gemm_fn(a, b, **kwargs)
     return out if res is None else res
 
@@ -208,9 +352,20 @@ def _call_quack_varlen_k(
     *,
     a_idx: torch.Tensor | None,
     config,
+    direct_fns: tuple[Callable, Callable] | None = None,
 ) -> torch.Tensor:
-    """Invoke ``quack.gemm_interface.gemm`` for ``varlen_k`` (``a_t: [K_a, M_total]``, ``b: [M_total, K_b]`` ->
-    ``out: [E, K_a, K_b]``) with explicit cooperative ``config``."""
+    """Invoke direct ``quack.gemm`` plan replay or fallback ``gemm_interface.gemm`` for ``varlen_k``
+    (``a_t: [K_a, M_total]``, ``b: [M_total, K_b]`` -> ``out: [E, K_a, K_b]``)."""
+    if direct_fns is not None and isinstance(config, _QuackTileConfig):
+        return _run_quack_direct_cached(
+            direct_fns,
+            config,
+            a_t,
+            b,
+            out,
+            cu_seqlens_k=cu_seqlens_k,
+            a_idx=a_idx,
+        )
     kwargs: dict[str, object] = {
         "out": out,
         "cu_seqlens_k": cu_seqlens_k,
@@ -230,25 +385,36 @@ def _probe_varlen_m_config(
     dtype: torch.dtype,
     *,
     use_a_idx: bool,
+    direct_fns: tuple[Callable, Callable] | None = None,
+    use_lpt: bool = False,
 ) -> bool:
-    """Mandatory 2-call distinct-buffer parity probe (catches stale TMA descriptors and ABI mismatches)."""
+    """Mandatory 3-call distinct-buffer + dynamic-shape parity probe (catches stale TMA descriptors, symbolic plan
+    replay failures across changing DeepEP ``N_recv``/``total_M``, strided wire slices, and ABI mismatches)."""
     num_experts = 4
-    k_dim, n_dim = 128, 128
-    counts = (32, 0, 48, 16)
-    total_m = sum(counts)
-    n_recv = 40
-    cu_vals = [0]
-    for c in counts:
-        cu_vals.append(cu_vals[-1] + c)
+    k_dim, wire_k, n_dim = 128, 144, 128
+    # Call 0 & 1 share exact shape on distinct buffers (catches stale TMA descriptors);
+    # Call 2 changes dynamic N_recv & total_M (proves symbolic _GemmPlan replay across steps).
+    cases = (
+        (40, (32, 0, 48, 16)),
+        (40, (32, 0, 48, 16)),
+        (52, (24, 0, 32, 56)),
+    )
+    lpt = torch.tensor([2, 0, 3, 1], device=device, dtype=torch.int32) if use_lpt else None
 
     try:
         gen = torch.Generator(device="cpu").manual_seed(17 if use_a_idx else 7)
-        for call_idx in range(2):
+        for call_idx, (n_recv, counts) in enumerate(cases):
+            total_m = sum(counts)
+            cu_vals = [0]
+            for c in counts:
+                cu_vals.append(cu_vals[-1] + c)
             cu = torch.tensor(cu_vals, device=device, dtype=torch.int32)
             a_rows = n_recv if use_a_idx else total_m
-            a = (torch.randn((a_rows, k_dim), generator=gen, dtype=torch.float32) * (0.25 + 0.1 * call_idx)).to(
+            # Include padded wire stride on call 1 matching DeepEP padded wire buffers.
+            a_cols = wire_k if call_idx == 1 else k_dim
+            a = (torch.randn((a_rows, a_cols), generator=gen, dtype=torch.float32) * (0.25 + 0.1 * call_idx)).to(
                 device=device, dtype=dtype
-            )
+            )[:, :k_dim]
             b = (torch.randn((num_experts, k_dim, n_dim), generator=gen, dtype=torch.float32) * 0.25).to(
                 device=device, dtype=dtype
             )
@@ -261,7 +427,17 @@ def _probe_varlen_m_config(
                 else None
             )
             out = torch.full((total_m, n_dim), 77.0, device=device, dtype=dtype)
-            res = _call_quack_varlen_m(gemm_fn, a, b, out, cu, a_idx=a_idx, config=config)
+            res = _call_quack_varlen_m(
+                gemm_fn,
+                a,
+                b,
+                out,
+                cu,
+                a_idx=a_idx,
+                config=config,
+                direct_fns=direct_fns,
+                batch_idx_permute=lpt,
+            )
             ref = _ref_varlen_m_fp32(a, b, cu, a_idx=a_idx)
             if not torch.isfinite(res).all().item():
                 return False
@@ -279,27 +455,32 @@ def _probe_varlen_k_config(
     dtype: torch.dtype,
     *,
     use_a_idx: bool,
+    direct_fns: tuple[Callable, Callable] | None = None,
 ) -> tuple[bool, bool]:
-    """2-call distinct-buffer + empty-expert ``torch.full(..., 99.0)`` probe for ``varlen_k``.
+    """3-call distinct-buffer + dynamic-shape + empty-expert ``torch.full(..., 99.0)`` probe for ``varlen_k``.
     Returns ``(ok, zeros_empty_experts)``."""
     num_experts = 4
-    ka_dim, kb_dim = 128, 128
-    counts = (32, 0, 48, 16)
-    total_m = sum(counts)
-    n_recv = 40
-    cu_vals = [0]
-    for c in counts:
-        cu_vals.append(cu_vals[-1] + c)
+    ka_dim, wire_ka, kb_dim = 128, 144, 128
+    cases = (
+        (40, (32, 0, 48, 16)),
+        (40, (32, 0, 48, 16)),
+        (52, (24, 0, 32, 56)),
+    )
 
     zeros_empty = True
     try:
         gen = torch.Generator(device="cpu").manual_seed(31 if use_a_idx else 23)
-        for call_idx in range(2):
+        for call_idx, (n_recv, counts) in enumerate(cases):
+            total_m = sum(counts)
+            cu_vals = [0]
+            for c in counts:
+                cu_vals.append(cu_vals[-1] + c)
             cu = torch.tensor(cu_vals, device=device, dtype=torch.int32)
             a_rows = n_recv if use_a_idx else total_m
-            a = (torch.randn((a_rows, ka_dim), generator=gen, dtype=torch.float32) * (0.25 + 0.1 * call_idx)).to(
+            a_cols = wire_ka if call_idx == 1 else ka_dim
+            a = (torch.randn((a_rows, a_cols), generator=gen, dtype=torch.float32) * (0.25 + 0.1 * call_idx)).to(
                 device=device, dtype=dtype
-            )
+            )[:, :ka_dim]
             b = (torch.randn((total_m, kb_dim), generator=gen, dtype=torch.float32) * 0.25).to(
                 device=device, dtype=dtype
             )
@@ -309,7 +490,7 @@ def _probe_varlen_k_config(
                 else None
             )
             out = torch.full((num_experts, ka_dim, kb_dim), 99.0, device=device, dtype=dtype)
-            res = _call_quack_varlen_k(gemm_fn, a.t(), b, out, cu, a_idx=a_idx, config=config)
+            res = _call_quack_varlen_k(gemm_fn, a.t(), b, out, cu, a_idx=a_idx, config=config, direct_fns=direct_fns)
             ref = _ref_varlen_k_fp32(a, b, cu, a_idx=a_idx)
             # Check non-empty experts (0, 2, 3) first.
             for e in (0, 2, 3):
@@ -397,14 +578,18 @@ def probe_quack_capabilities(
     dtype: torch.dtype,
     *,
     api_override: tuple[object, object | None, object] | None = None,
+    direct_override: tuple[Callable, Callable] | None = None,
     require_hopper: bool = True,
 ) -> QuackCapabilities:
-    """Probe and cache Hopper SM90 2-warpgroup QuACK capabilities once per ``(device, dtype)``."""
-    if device.type != "cuda" and api_override is None:
+    """Probe and cache Hopper SM90 2-warpgroup QuACK capabilities once per ``(device, dtype)``.
+    Prefers direct ``quack.gemm.gemm`` + ``run_gemm_plan`` (explicit 2-WG configs + symbolic plan caching across
+    dynamic DeepEP token counts), falling back to ``quack.gemm_interface.gemm`` if direct plans are unavailable."""
+    has_override = api_override is not None or direct_override is not None
+    if device.type != "cuda" and not has_override:
         return _DISABLED_CAPS
     if dtype not in _FAST_DTYPES:
         return _DISABLED_CAPS
-    if require_hopper and api_override is None and not is_hopper_gpu():
+    if require_hopper and not has_override and not is_hopper_gpu():
         return _DISABLED_CAPS
     if os.environ.get("HALO_QWEN3_5_QUACK", "1").strip().lower() in {"0", "false", "off", "no"}:
         return _DISABLED_CAPS
@@ -413,37 +598,103 @@ def probe_quack_capabilities(
         device.index if device.index is not None else (torch.cuda.current_device() if device.type == "cuda" else -1)
     )
     key = (int(dev_idx), dtype)
-    if api_override is None and key in _QUACK_CAPS_CACHE:
+    if not has_override and key in _QUACK_CAPS_CACHE:
         return _QUACK_CAPS_CACHE[key]
 
+    # 1. Preferred path: direct quack.gemm.gemm + run_gemm_plan with explicit 2-WG SM90 _QuackTileConfig presets.
+    direct_fns = (
+        direct_override
+        if direct_override is not None
+        else (None if api_override is not None else _load_quack_direct())
+    )
+    if direct_fns is not None:
+        best_m_cfg: _QuackTileConfig | None = None
+        supports_m_a_idx = False
+        supports_m_lpt = False
+        for use_a_idx, use_lpt in ((True, True), (True, False), (False, True), (False, False)):
+            for cfg in _VARLEN_M_TILE_CONFIGS:
+                if _probe_varlen_m_config(
+                    None, cfg, device, dtype, use_a_idx=use_a_idx, direct_fns=direct_fns, use_lpt=use_lpt
+                ):
+                    best_m_cfg = cfg
+                    supports_m_a_idx = use_a_idx
+                    supports_m_lpt = use_lpt
+                    break
+            if best_m_cfg is not None:
+                break
+
+        best_k_cfg: _QuackTileConfig | None = None
+        supports_k_a_idx = False
+        zeros_empty_k = False
+        for use_a_idx in (True, False):
+            for cfg in _VARLEN_K_TILE_CONFIGS:
+                ok, z_empty = _probe_varlen_k_config(
+                    None, cfg, device, dtype, use_a_idx=use_a_idx, direct_fns=direct_fns
+                )
+                if ok:
+                    best_k_cfg = cfg
+                    supports_k_a_idx = use_a_idx
+                    zeros_empty_k = z_empty
+                    break
+            if best_k_cfg is not None:
+                break
+
+        if best_m_cfg is not None and best_k_cfg is not None:
+            caps = QuackCapabilities(
+                available=True,
+                direct_fns=direct_fns,
+                gemm_fn=direct_fns[0],
+                gemm_gated_fn=None,
+                cfg_cls=_QuackTileConfig,
+                supports_varlen_m_a_idx=supports_m_a_idx,
+                supports_varlen_m_lpt=supports_m_lpt,
+                supports_varlen_k_a_idx=supports_k_a_idx,
+                zeros_empty_varlen_k=zeros_empty_k,
+                supports_gemm_gated_swiglu=False,
+                default_varlen_m_cfg=best_m_cfg,
+                default_varlen_k_cfg=best_k_cfg,
+            )
+            if not has_override:
+                _QUACK_CAPS_CACHE[key] = caps
+                if is_global_main_process():
+                    logger.info(
+                        f"Qwen3.5 SonicMoE verified direct SM90 2-WG QuACK plan replay ({dtype}): "
+                        f"varlen_m={best_m_cfg.name} (a_idx={supports_m_a_idx}, lpt={supports_m_lpt}), "
+                        f"varlen_k={best_k_cfg.name} (a_idx={supports_k_a_idx}, zeros_empty={zeros_empty_k})"
+                    )
+            return caps
+        if direct_override is not None:
+            return _DISABLED_CAPS
+
+    # 2. Fallback path: quack.gemm_interface.gemm + GemmConfig (for older builds or unit-test api_override).
     loaded = api_override if api_override is not None else _load_quack_api()
     if loaded is None:
-        if api_override is None:
+        if not has_override:
             _QUACK_CAPS_CACHE[key] = _DISABLED_CAPS
         return _DISABLED_CAPS
 
     gemm_fn, gemm_gated_fn, cfg_cls = loaded
 
-    best_m_cfg = None
+    best_m_cfg_fb = None
     supports_m_a_idx = False
     for tm, tn, cm, cn, pp in _VARLEN_M_PRESETS:
         cfg = _build_gemm_config(cfg_cls, tm, tn, cm, cn, pp)
         if cfg is None:
             continue
         if _probe_varlen_m_config(gemm_fn, cfg, device, dtype, use_a_idx=True):
-            best_m_cfg = cfg
+            best_m_cfg_fb = cfg
             supports_m_a_idx = True
             break
-    if best_m_cfg is None:
+    if best_m_cfg_fb is None:
         for tm, tn, cm, cn, pp in _VARLEN_M_PRESETS:
             cfg = _build_gemm_config(cfg_cls, tm, tn, cm, cn, pp)
             if cfg is None:
                 continue
             if _probe_varlen_m_config(gemm_fn, cfg, device, dtype, use_a_idx=False):
-                best_m_cfg = cfg
+                best_m_cfg_fb = cfg
                 break
 
-    best_k_cfg = None
+    best_k_cfg_fb = None
     supports_k_a_idx = False
     zeros_empty_k = False
     for tm, tn, cm, cn, pp in _VARLEN_K_PRESETS:
@@ -452,41 +703,43 @@ def probe_quack_capabilities(
             continue
         ok, z_empty = _probe_varlen_k_config(gemm_fn, cfg, device, dtype, use_a_idx=True)
         if ok:
-            best_k_cfg = cfg
+            best_k_cfg_fb = cfg
             supports_k_a_idx = True
             zeros_empty_k = z_empty
             break
-    if best_k_cfg is None:
+    if best_k_cfg_fb is None:
         for tm, tn, cm, cn, pp in _VARLEN_K_PRESETS:
             cfg = _build_gemm_config(cfg_cls, tm, tn, cm, cn, pp)
             if cfg is None:
                 continue
             ok, z_empty = _probe_varlen_k_config(gemm_fn, cfg, device, dtype, use_a_idx=False)
             if ok:
-                best_k_cfg = cfg
+                best_k_cfg_fb = cfg
                 zeros_empty_k = z_empty
                 break
 
-    if best_m_cfg is None or best_k_cfg is None:
-        if api_override is None:
+    if best_m_cfg_fb is None or best_k_cfg_fb is None:
+        if not has_override:
             _QUACK_CAPS_CACHE[key] = _DISABLED_CAPS
         return _DISABLED_CAPS
 
-    supports_gated = _probe_gemm_gated_swiglu(gemm_gated_fn, best_m_cfg, device, dtype, use_a_idx=supports_m_a_idx)
+    supports_gated = _probe_gemm_gated_swiglu(gemm_gated_fn, best_m_cfg_fb, device, dtype, use_a_idx=supports_m_a_idx)
 
     caps = QuackCapabilities(
         available=True,
+        direct_fns=None,
         gemm_fn=gemm_fn,
         gemm_gated_fn=gemm_gated_fn,
         cfg_cls=cfg_cls,
         supports_varlen_m_a_idx=supports_m_a_idx,
+        supports_varlen_m_lpt=False,
         supports_varlen_k_a_idx=supports_k_a_idx,
         zeros_empty_varlen_k=zeros_empty_k,
         supports_gemm_gated_swiglu=supports_gated,
-        default_varlen_m_cfg=best_m_cfg,
-        default_varlen_k_cfg=best_k_cfg,
+        default_varlen_m_cfg=best_m_cfg_fb,
+        default_varlen_k_cfg=best_k_cfg_fb,
     )
-    if api_override is None:
+    if not has_override:
         _QUACK_CAPS_CACHE[key] = caps
         if is_global_main_process():
             logger.info(
@@ -495,6 +748,10 @@ def probe_quack_capabilities(
                 f"zeros_empty_varlen_k={zeros_empty_k}, gemm_gated_swiglu={supports_gated}"
             )
     return caps
+
+
+# Stable diagnostic alias expected by startup health probes.
+_get_quack_caps = probe_quack_capabilities
 
 
 def _select_best_preset(
@@ -507,7 +764,7 @@ def _select_best_preset(
     device: torch.device,
     dtype: torch.dtype,
 ) -> object:
-    """Micro-benchmark the 4 pruned SM90 2-WG presets ONCE per ``(device, dtype, op_kind, dim_1, dim_2)`` (~4 ms)
+    """Micro-benchmark the pruned SM90 2-WG presets ONCE per ``(device, dtype, op_kind, dim_1, dim_2)`` (~10 ms)
     instead of running QuACK's 60+ config online autotuner."""
     dev_idx = (
         device.index if device.index is not None else (torch.cuda.current_device() if device.type == "cuda" else -1)
@@ -519,37 +776,63 @@ def _select_best_preset(
 
     is_varlen_k = op_kind == "varlen_k"
     fallback_cfg = caps.default_varlen_k_cfg if is_varlen_k else caps.default_varlen_m_cfg
-    if not caps.available or caps.cfg_cls is None or caps.gemm_fn is None or device.type != "cuda":
+    if (
+        not caps.available
+        or (caps.direct_fns is None and (caps.cfg_cls is None or caps.gemm_fn is None))
+        or device.type != "cuda"
+    ):
         _QUACK_BEST_CFG_CACHE[key] = fallback_cfg
         return fallback_cfg
 
-    presets = _VARLEN_K_PRESETS if is_varlen_k else _VARLEN_M_PRESETS
     valid_cfgs: list[object] = []
-    for tm, tn, cm, cn, pp in presets:
-        cfg = _build_gemm_config(caps.cfg_cls, tm, tn, cm, cn, pp)
-        if cfg is None:
-            continue
-        if is_varlen_k:
-            ok, z_empty = _probe_varlen_k_config(
-                caps.gemm_fn, cfg, device, dtype, use_a_idx=caps.supports_varlen_k_a_idx
-            )
-            if ok and (z_empty or not caps.zeros_empty_varlen_k):
-                valid_cfgs.append(cfg)
-        else:
-            if _probe_varlen_m_config(caps.gemm_fn, cfg, device, dtype, use_a_idx=caps.supports_varlen_m_a_idx):
-                valid_cfgs.append(cfg)
+    if caps.direct_fns is not None:
+        tile_candidates = _VARLEN_K_TILE_CONFIGS if is_varlen_k else _VARLEN_M_TILE_CONFIGS
+        for cfg in tile_candidates:
+            if is_varlen_k:
+                ok, z_empty = _probe_varlen_k_config(
+                    None, cfg, device, dtype, use_a_idx=caps.supports_varlen_k_a_idx, direct_fns=caps.direct_fns
+                )
+                if ok and (z_empty or not caps.zeros_empty_varlen_k):
+                    valid_cfgs.append(cfg)
+            else:
+                if _probe_varlen_m_config(
+                    None,
+                    cfg,
+                    device,
+                    dtype,
+                    use_a_idx=caps.supports_varlen_m_a_idx,
+                    direct_fns=caps.direct_fns,
+                    use_lpt=caps.supports_varlen_m_lpt,
+                ):
+                    valid_cfgs.append(cfg)
+    else:
+        presets = _VARLEN_K_PRESETS if is_varlen_k else _VARLEN_M_PRESETS
+        for tm, tn, cm, cn, pp in presets:
+            cfg = _build_gemm_config(caps.cfg_cls, tm, tn, cm, cn, pp)
+            if cfg is None:
+                continue
+            if is_varlen_k:
+                ok, z_empty = _probe_varlen_k_config(
+                    caps.gemm_fn, cfg, device, dtype, use_a_idx=caps.supports_varlen_k_a_idx
+                )
+                if ok and (z_empty or not caps.zeros_empty_varlen_k):
+                    valid_cfgs.append(cfg)
+            else:
+                if _probe_varlen_m_config(caps.gemm_fn, cfg, device, dtype, use_a_idx=caps.supports_varlen_m_a_idx):
+                    valid_cfgs.append(cfg)
 
     if len(valid_cfgs) <= 1:
         chosen = valid_cfgs[0] if valid_cfgs else fallback_cfg
         _QUACK_BEST_CFG_CACHE[key] = chosen
         return chosen
 
-    # Representative EP8 token load (~256 tokens/expert) for fast 4-preset timing (~10 ms total).
+    # Representative EP8 token load (~256 tokens/expert) for fast preset timing (~10 ms total).
     e_bench = max(1, min(int(num_experts), 32))
     rows_per_e = 256
     total_rows = e_bench * rows_per_e
     cu = torch.arange(0, total_rows + 1, rows_per_e, device=device, dtype=torch.int32)
     a_idx = torch.arange(total_rows, device=device, dtype=torch.int32)
+    lpt = torch.arange(e_bench, device=device, dtype=torch.int32) if caps.supports_varlen_m_lpt else None
     best_cfg = valid_cfgs[0]
     best_ms = float("inf")
 
@@ -562,12 +845,30 @@ def _select_best_preset(
                 use_idx = a_idx if caps.supports_varlen_k_a_idx else None
                 for cfg in valid_cfgs:
                     for _ in range(2):
-                        _call_quack_varlen_k(caps.gemm_fn, a_mat.t(), b_mat, out, cu, a_idx=use_idx, config=cfg)
+                        _call_quack_varlen_k(
+                            caps.gemm_fn,
+                            a_mat.t(),
+                            b_mat,
+                            out,
+                            cu,
+                            a_idx=use_idx,
+                            config=cfg,
+                            direct_fns=caps.direct_fns,
+                        )
                     start_evt = torch.cuda.Event(enable_timing=True)
                     end_evt = torch.cuda.Event(enable_timing=True)
                     start_evt.record()
                     for _ in range(4):
-                        _call_quack_varlen_k(caps.gemm_fn, a_mat.t(), b_mat, out, cu, a_idx=use_idx, config=cfg)
+                        _call_quack_varlen_k(
+                            caps.gemm_fn,
+                            a_mat.t(),
+                            b_mat,
+                            out,
+                            cu,
+                            a_idx=use_idx,
+                            config=cfg,
+                            direct_fns=caps.direct_fns,
+                        )
                     end_evt.record()
                     end_evt.synchronize()
                     ms = start_evt.elapsed_time(end_evt)
@@ -581,12 +882,32 @@ def _select_best_preset(
                 use_idx = a_idx if caps.supports_varlen_m_a_idx else None
                 for cfg in valid_cfgs:
                     for _ in range(2):
-                        _call_quack_varlen_m(caps.gemm_fn, a_mat, b_mat, out, cu, a_idx=use_idx, config=cfg)
+                        _call_quack_varlen_m(
+                            caps.gemm_fn,
+                            a_mat,
+                            b_mat,
+                            out,
+                            cu,
+                            a_idx=use_idx,
+                            config=cfg,
+                            direct_fns=caps.direct_fns,
+                            batch_idx_permute=lpt,
+                        )
                     start_evt = torch.cuda.Event(enable_timing=True)
                     end_evt = torch.cuda.Event(enable_timing=True)
                     start_evt.record()
                     for _ in range(4):
-                        _call_quack_varlen_m(caps.gemm_fn, a_mat, b_mat, out, cu, a_idx=use_idx, config=cfg)
+                        _call_quack_varlen_m(
+                            caps.gemm_fn,
+                            a_mat,
+                            b_mat,
+                            out,
+                            cu,
+                            a_idx=use_idx,
+                            config=cfg,
+                            direct_fns=caps.direct_fns,
+                            batch_idx_permute=lpt,
+                        )
                     end_evt.record()
                     end_evt.synchronize()
                     ms = start_evt.elapsed_time(end_evt)
@@ -923,7 +1244,7 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
         ctx.n_recv = n_recv
 
         if n_recv == 0 or n_sorted == 0:
-            ctx.save_for_backward(None, None, None, None, None, None, gate_up_proj, down_proj)
+            ctx.save_for_backward(None, None, None, None, None, None, None, gate_up_proj, down_proj)
             return torch.zeros((n_recv, hidden_dim), device=device, dtype=compute_dtype)
 
         with torch.amp.autocast(device_type=device.type, enabled=False):
@@ -935,9 +1256,15 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
             offs_i32 = offs.to(torch.int32)
             cu_m = F.pad(offs_i32, (1, 0))
             caps = probe_quack_capabilities(device, compute_dtype)
-            a_idx_i32 = sorted_token_idx.to(torch.int32) if (caps.available and caps.supports_varlen_m_a_idx) else None
+            has_quack = caps.available and (caps.direct_fns is not None or caps.gemm_fn is not None)
+            a_idx_i32 = sorted_token_idx.to(torch.int32) if (has_quack and caps.supports_varlen_m_a_idx) else None
+            lpt_perm = (
+                torch.argsort(cu_m[1:] - cu_m[:-1], descending=True).to(torch.int32)
+                if (has_quack and caps.supports_varlen_m_lpt and num_experts > 1)
+                else None
+            )
 
-            if caps.available and caps.gemm_fn is not None:
+            if has_quack:
                 cfg_fc1 = _select_best_preset(
                     caps,
                     op_kind="varlen_m",
@@ -947,7 +1274,7 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
                     device=device,
                     dtype=compute_dtype,
                 )
-                if caps.supports_gemm_gated_swiglu and caps.gemm_gated_fn is not None:
+                if caps.direct_fns is None and caps.supports_gemm_gated_swiglu and caps.gemm_gated_fn is not None:
                     kwargs_gated: dict[str, object] = {
                         "activation": "swiglu",
                         "cu_seqlens_m": cu_m,
@@ -963,7 +1290,17 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
                 else:
                     gate_up = torch.empty((n_sorted, 2 * mid_dim), device=device, dtype=compute_dtype)
                     if a_idx_i32 is not None:
-                        _call_quack_varlen_m(caps.gemm_fn, rx, w1, gate_up, cu_m, a_idx=a_idx_i32, config=cfg_fc1)
+                        _call_quack_varlen_m(
+                            caps.gemm_fn,
+                            rx,
+                            w1,
+                            gate_up,
+                            cu_m,
+                            a_idx=a_idx_i32,
+                            config=cfg_fc1,
+                            direct_fns=caps.direct_fns,
+                            batch_idx_permute=lpt_perm,
+                        )
                     else:
                         _call_quack_varlen_m(
                             caps.gemm_fn,
@@ -973,6 +1310,8 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
                             cu_m,
                             a_idx=None,
                             config=cfg_fc1,
+                            direct_fns=caps.direct_fns,
+                            batch_idx_permute=lpt_perm,
                         )
                     act = _sonic_swiglu_fwd(gate_up)
 
@@ -986,7 +1325,17 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
                     dtype=compute_dtype,
                 )
                 expert_out = torch.empty((n_sorted, hidden_dim), device=device, dtype=compute_dtype)
-                _call_quack_varlen_m(caps.gemm_fn, act, w2, expert_out, cu_m, a_idx=None, config=cfg_fc2)
+                _call_quack_varlen_m(
+                    caps.gemm_fn,
+                    act,
+                    w2,
+                    expert_out,
+                    cu_m,
+                    a_idx=None,
+                    config=cfg_fc2,
+                    direct_fns=caps.direct_fns,
+                    batch_idx_permute=lpt_perm,
+                )
             else:
                 gate_up = _grouped_mm_varlen_m_fallback(rx, w1, offs_i32, a_idx_long=sorted_token_idx)
                 act = _sonic_swiglu_fwd(gate_up)
@@ -1002,6 +1351,7 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
             sorted_token_idx,
             offs_i32,
             inv_map,
+            lpt_perm,
             gate_up_proj,
             down_proj,
         )
@@ -1009,7 +1359,17 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        rx, gate_up, sorted_weights, sorted_token_idx, offs_i32, inv_map, gate_up_proj, down_proj = ctx.saved_tensors
+        (
+            rx,
+            gate_up,
+            sorted_weights,
+            sorted_token_idx,
+            offs_i32,
+            inv_map,
+            lpt_perm,
+            gate_up_proj,
+            down_proj,
+        ) = ctx.saved_tensors
         needs_x, needs_w1, needs_w2, needs_s = ctx.needs_input_grad[:4]
 
         if ctx.n_recv == 0 or ctx.n_sorted == 0 or rx is None:
@@ -1042,10 +1402,11 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
             w2 = down_proj if down_proj.dtype == compute_dtype else down_proj.to(compute_dtype)
             cu_m = F.pad(offs_i32, (1, 0))
             caps = probe_quack_capabilities(device, compute_dtype)
+            has_quack = caps.available and (caps.direct_fns is not None or caps.gemm_fn is not None)
 
             # 1. Exact adjoint: da_tilde = dO[tok] @ W2^T [N_sorted, M] (zero gather of dO when A_idx verified).
             da_tilde = _MOE_SCRATCH_ARENA.get(device, compute_dtype, "da_tilde", n_sorted, mid_dim)
-            if caps.available and caps.gemm_fn is not None:
+            if has_quack:
                 cfg_fc2_dx = _select_best_preset(
                     caps,
                     op_kind="varlen_m",
@@ -1058,7 +1419,15 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
                 if caps.supports_varlen_m_a_idx:
                     a_idx_i32 = sorted_token_idx.to(torch.int32)
                     _call_quack_varlen_m(
-                        caps.gemm_fn, do, w2.transpose(-2, -1), da_tilde, cu_m, a_idx=a_idx_i32, config=cfg_fc2_dx
+                        caps.gemm_fn,
+                        do,
+                        w2.transpose(-2, -1),
+                        da_tilde,
+                        cu_m,
+                        a_idx=a_idx_i32,
+                        config=cfg_fc2_dx,
+                        direct_fns=caps.direct_fns,
+                        batch_idx_permute=lpt_perm,
                     )
                 else:
                     a_idx_i32 = None
@@ -1070,6 +1439,8 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
                         cu_m,
                         a_idx=None,
                         config=cfg_fc2_dx,
+                        direct_fns=caps.direct_fns,
+                        batch_idx_permute=lpt_perm,
                     )
             else:
                 a_idx_i32 = None
@@ -1085,7 +1456,7 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
             # 3. dW2 = (a_prime)^T @ dO[tok] -> [E, M, H].
             grad_w2 = None
             if needs_w2:
-                if caps.available and caps.gemm_fn is not None:
+                if has_quack:
                     cfg_dw2 = _select_best_preset(
                         caps,
                         op_kind="varlen_k",
@@ -1101,7 +1472,14 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
                         # Compute (dO[tok])^T @ a_prime -> [E, H, M], then transpose to [E, M, H] (zero gather of dO!).
                         dw2_t = torch.empty((num_experts, hidden_dim, mid_dim), device=device, dtype=compute_dtype)
                         _call_quack_varlen_k(
-                            caps.gemm_fn, do.t(), a_prime, dw2_t, cu_m, a_idx=a_idx_i32, config=cfg_dw2
+                            caps.gemm_fn,
+                            do.t(),
+                            a_prime,
+                            dw2_t,
+                            cu_m,
+                            a_idx=a_idx_i32,
+                            config=cfg_dw2,
+                            direct_fns=caps.direct_fns,
                         )
                         if not caps.zeros_empty_varlen_k:
                             _zero_empty_expert_slices(dw2_t, cu_m)
@@ -1110,7 +1488,14 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
                         dw2_c = torch.empty((num_experts, mid_dim, hidden_dim), device=device, dtype=compute_dtype)
                         do_sorted = do.index_select(0, sorted_token_idx)
                         _call_quack_varlen_k(
-                            caps.gemm_fn, a_prime.t(), do_sorted, dw2_c, cu_m, a_idx=None, config=cfg_dw2
+                            caps.gemm_fn,
+                            a_prime.t(),
+                            do_sorted,
+                            dw2_c,
+                            cu_m,
+                            a_idx=None,
+                            config=cfg_dw2,
+                            direct_fns=caps.direct_fns,
                         )
                         if not caps.zeros_empty_varlen_k:
                             _zero_empty_expert_slices(dw2_c, cu_m)
@@ -1122,7 +1507,7 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
             # 4. dW1 = (recv_x[tok])^T @ dh -> [E, H, 2M].
             grad_w1 = None
             if needs_w1:
-                if caps.available and caps.gemm_fn is not None:
+                if has_quack:
                     cfg_dw1 = _select_best_preset(
                         caps,
                         op_kind="varlen_k",
@@ -1136,10 +1521,28 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
                     if caps.supports_varlen_k_a_idx:
                         if a_idx_i32 is None:
                             a_idx_i32 = sorted_token_idx.to(torch.int32)
-                        _call_quack_varlen_k(caps.gemm_fn, rx.t(), dh, dw1_c, cu_m, a_idx=a_idx_i32, config=cfg_dw1)
+                        _call_quack_varlen_k(
+                            caps.gemm_fn,
+                            rx.t(),
+                            dh,
+                            dw1_c,
+                            cu_m,
+                            a_idx=a_idx_i32,
+                            config=cfg_dw1,
+                            direct_fns=caps.direct_fns,
+                        )
                     else:
                         rx_sorted = rx.index_select(0, sorted_token_idx)
-                        _call_quack_varlen_k(caps.gemm_fn, rx_sorted.t(), dh, dw1_c, cu_m, a_idx=None, config=cfg_dw1)
+                        _call_quack_varlen_k(
+                            caps.gemm_fn,
+                            rx_sorted.t(),
+                            dh,
+                            dw1_c,
+                            cu_m,
+                            a_idx=None,
+                            config=cfg_dw1,
+                            direct_fns=caps.direct_fns,
+                        )
                     if not caps.zeros_empty_varlen_k:
                         _zero_empty_expert_slices(dw1_c, cu_m)
                 else:
@@ -1150,7 +1553,7 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
             grad_x = None
             if needs_x:
                 dx_sorted = _MOE_SCRATCH_ARENA.get(device, compute_dtype, "dx_sorted", n_sorted, hidden_dim)
-                if caps.available and caps.gemm_fn is not None:
+                if has_quack:
                     cfg_fc1_dx = _select_best_preset(
                         caps,
                         op_kind="varlen_m",
@@ -1161,7 +1564,15 @@ class _Qwen3_5SonicMoEFunction(torch.autograd.Function):
                         dtype=compute_dtype,
                     )
                     _call_quack_varlen_m(
-                        caps.gemm_fn, dh, w1.transpose(-2, -1), dx_sorted, cu_m, a_idx=None, config=cfg_fc1_dx
+                        caps.gemm_fn,
+                        dh,
+                        w1.transpose(-2, -1),
+                        dx_sorted,
+                        cu_m,
+                        a_idx=None,
+                        config=cfg_fc1_dx,
+                        direct_fns=caps.direct_fns,
+                        batch_idx_permute=lpt_perm,
                     )
                 else:
                     _grouped_mm_varlen_m_fallback(dh, w1.transpose(-2, -1), offs_i32, out_buf=dx_sorted)

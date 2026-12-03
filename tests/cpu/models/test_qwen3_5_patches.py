@@ -1319,6 +1319,35 @@ def test_is_plain_uniform_causal_batch_and_split_sandwich_shared_expert_parity()
     assert qwen3_5._is_plain_uniform_causal_batch(
         layers, 2, 8, None, mono_pos, {"cu_seq_lens_q": cu_uniform, "max_length_q": 8}
     )
+    # Distinct cloned cu_seq_lens_q / cu_seq_lens_k (produced by Trainer._prepare_inputs .to(device) per key) + 2D ones.
+    cu_q_1 = torch.tensor([0, 8], dtype=torch.int32)
+    cu_k_1 = cu_q_1.clone()
+    assert cu_q_1 is not cu_k_1
+    assert qwen3_5._is_plain_uniform_causal_batch(
+        layers,
+        1,
+        8,
+        torch.ones((1, 8), dtype=torch.long),
+        None,
+        {"cu_seq_lens_q": cu_q_1, "cu_seq_lens_k": cu_k_1, "max_length_q": 8, "max_length_k": torch.tensor(8)},
+    )
+    # Rejects distinct cu_seq_lens_k with mismatched boundaries or mismatched tensor max_length_k.
+    assert not qwen3_5._is_plain_uniform_causal_batch(
+        layers,
+        1,
+        8,
+        None,
+        None,
+        {"cu_seq_lens_q": cu_q_1, "cu_seq_lens_k": torch.tensor([0, 7], dtype=torch.int32), "max_length_q": 8},
+    )
+    assert not qwen3_5._is_plain_uniform_causal_batch(
+        layers,
+        1,
+        8,
+        None,
+        None,
+        {"cu_seq_lens_q": cu_q_1, "cu_seq_lens_k": cu_k_1, "max_length_k": torch.tensor(7)},
+    )
 
     # Rejects padding zeros, packed doc resets, non-uniform cu_seq_lens_q, tree attention, sliding window, dropout.
     padded_mask = torch.ones((2, 8), dtype=torch.long)
