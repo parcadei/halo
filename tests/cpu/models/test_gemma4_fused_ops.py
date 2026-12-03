@@ -19,6 +19,7 @@ from transformers.models.gemma4 import modeling_gemma4 as upstream_gemma4
 
 from halo.kernels import causal_wide_attention as cwa_mod
 from halo.kernels import gemma4_ops as gemma4_ops_mod
+from halo.kernels import gemma4_sonic_moe as sonic_moe_mod
 from halo.kernels import softcap_cross_entropy as sce_mod
 from halo.kernels.causal_wide_attention import CAUSAL_WIDE_DTYPES, causal_wide_attention, select_q_tile
 from halo.kernels.fp32_matmul import GEMM_ALIGNMENT
@@ -2016,6 +2017,441 @@ def test_softcap_ce_fast_exp2_tanh_and_log2_causal_softmax_numerics():
     p_log2 = torch.where(allowed, torch.exp2(s_log2 - lse_log2), torch.zeros_like(scores))
     p_ref = torch.softmax((scores * scale).masked_fill(~allowed, float("-inf")), dim=-1)
     torch.testing.assert_close(p_log2, p_ref, rtol=1e-5, atol=1e-6)
+
+
+def _reference_gemma4_moe_eager(
+    x: torch.Tensor,
+    topk_idx: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+) -> torch.Tensor:
+    """Exact unfused mathematical reference for Gemma 4 GeGLU-tanh routed experts."""
+    n_tok, hidden = x.shape
+    e_local = w1.shape[0]
+    acc_dtype = torch.promote_types(x.dtype, torch.float32)
+    out = torch.zeros((n_tok, hidden), device=x.device, dtype=acc_dtype)
+    for e in range(e_local):
+        rows, slots = torch.where(topk_idx == e)
+        if rows.numel() == 0:
+            continue
+        gu = x[rows] @ w1[e]
+        gate, up = gu.chunk(2, dim=-1)
+        act = (F.gelu(gate.to(acc_dtype), approximate="tanh") * up.to(acc_dtype)).to(x.dtype)
+        ye = act @ w2[e]
+        we = topk_weights[rows, slots].to(acc_dtype).unsqueeze(-1)
+        out.index_add_(0, rows, ye.to(acc_dtype) * we)
+    return out.to(x.dtype)
+
+
+def test_gemma4_sonic_moe_exact_adjoint_gradcheck_and_parity():
+    """SonicMoE exact-adjoint forward/backward passes fp64 gradcheck and matches eager reference in fp32/bf16
+    across empty experts, heavy skew, duplicate experts, and partial requires_grad masks."""
+    gen = torch.Generator().manual_seed(2026)
+
+    # 1. Exact fp64 gradcheck with an empty expert (expert 1 receives zero tokens).
+    x64 = (torch.randn(5, 8, dtype=torch.float64, generator=gen) * 0.2).requires_grad_(True)
+    idx64 = torch.tensor([[0, 2], [2, 3], [0, 3], [3, 0], [2, 0]], dtype=torch.long)
+    w64 = (torch.rand(5, 2, dtype=torch.float64, generator=gen) + 0.1).requires_grad_(True)
+    w1_64 = (torch.randn(4, 8, 12, dtype=torch.float64, generator=gen) * 0.2).requires_grad_(True)
+    w2_64 = (torch.randn(4, 6, 8, dtype=torch.float64, generator=gen) * 0.2).requires_grad_(True)
+    assert torch.autograd.gradcheck(
+        lambda a, b, c, d: sonic_moe_mod.gemma4_sonic_moe_local(a, idx64, b, c, d),
+        (x64, w64, w1_64, w2_64),
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )
+
+    # 2. fp32 & bf16 parity under empty experts, heavy skew, and duplicate expert ids per token.
+    routing_cases = [
+        torch.tensor([[0, 2, 4, 5], [5, 0, 2, 7], [2, 4, 7, 0], [7, 5, 2, 4], [0, 7, 4, 2], [2, 0, 5, 7]]),
+        torch.tensor([[3, 0, 1, 2], [3, 0, 1, 4], [3, 0, 1, 5], [3, 0, 2, 4], [3, 0, 2, 5], [3, 1, 2, 4]]),
+        torch.tensor([[2, 2, 0, 2], [1, 1, 1, 0], [0, 3, 3, 2], [4, 4, 4, 4], [0, 1, 2, 3], [2, 0, 2, 0]]),
+    ]
+    for dtype, atol in ((torch.float32, 1e-5), (torch.bfloat16, 3e-2)):
+        for idx in routing_cases:
+            x_a = (torch.randn(6, 32, dtype=dtype, generator=gen) * 0.25).requires_grad_(True)
+            w_a = torch.softmax(torch.randn(6, 4, generator=gen), dim=-1).requires_grad_(True)
+            w1_a = (torch.randn(8, 32, 32, dtype=dtype, generator=gen) * 0.2).requires_grad_(True)
+            w2_a = (torch.randn(8, 16, 32, dtype=dtype, generator=gen) * 0.2).requires_grad_(True)
+
+            x_b = x_a.detach().clone().requires_grad_(True)
+            w_b = w_a.detach().clone().requires_grad_(True)
+            w1_b = w1_a.detach().clone().requires_grad_(True)
+            w2_b = w2_a.detach().clone().requires_grad_(True)
+
+            g_out = torch.randn(6, 32, dtype=dtype, generator=gen) * 0.5
+            out_s = sonic_moe_mod.gemma4_sonic_moe_local(x_a, idx, w_a, w1_a, w2_a)
+            out_r = _reference_gemma4_moe_eager(x_b, idx, w_b, w1_b, w2_b)
+            out_s.backward(g_out)
+            out_r.backward(g_out)
+
+            for a, b in (
+                (out_s, out_r),
+                (x_a.grad, x_b.grad),
+                (w_a.grad, w_b.grad),
+                (w1_a.grad, w1_b.grad),
+                (w2_a.grad, w2_b.grad),
+            ):
+                assert (a.float() - b.float()).abs().max().item() <= atol
+
+    # 3. Partial requires_grad combinations.
+    idx_p = torch.tensor([[0, 1], [1, 2], [2, 3], [3, 0]])
+    for req_x, req_w, req_w1, req_w2 in (
+        (False, True, True, True),
+        (True, False, True, True),
+        (True, True, False, True),
+        (True, True, True, False),
+        (False, False, False, True),
+    ):
+        x_p = torch.randn(4, 16, dtype=torch.float32, requires_grad=req_x)
+        w_p = torch.rand(4, 2, dtype=torch.float32, requires_grad=req_w)
+        w1_p = torch.randn(4, 16, 16, dtype=torch.float32, requires_grad=req_w1)
+        w2_p = torch.randn(4, 8, 16, dtype=torch.float32, requires_grad=req_w2)
+        sonic_moe_mod.gemma4_sonic_moe_local(x_p, idx_p, w_p, w1_p, w2_p).sum().backward()
+        assert (x_p.grad is not None) == req_x
+        assert (w_p.grad is not None) == req_w
+        assert (w1_p.grad is not None) == req_w1
+        assert (w2_p.grad is not None) == req_w2
+
+
+def test_gemma4_sonic_moe_zero_token_and_all_masked_ep_receive():
+    """EP ranks receiving zero tokens or all -1 padded expert slots still enter dispatch/combine collectives and
+    emit exact zero gradients."""
+    for n_tok in (0, 4):
+        calls = []
+
+        class _Backend:
+            def dispatch_forward(self, x, idx, w):
+                calls.append("dispatch_fwd")
+                return x, idx, w, "h", (0, 0, 0, 0)
+
+            def combine_forward(self, x, w, h):
+                calls.append("combine_fwd")
+                return x
+
+            def combine_backward(self, g, h):
+                calls.append("combine_bwd")
+                return g
+
+            def dispatch_backward(self, gx, gw, h):
+                calls.append("dispatch_bwd")
+                return gx, gw
+
+        disp = types.SimpleNamespace(_noop=False, backend=_Backend())
+        x0 = torch.randn(n_tok, 16, dtype=torch.bfloat16, requires_grad=True)
+        idx0 = torch.full((n_tok, 2), -1, dtype=torch.long)
+        w0 = torch.rand(n_tok, 2, dtype=torch.float32, requires_grad=True)
+        w1_0 = torch.randn(4, 16, 16, dtype=torch.bfloat16, requires_grad=True)
+        w2_0 = torch.randn(4, 8, 16, dtype=torch.bfloat16, requires_grad=True)
+
+        out0 = sonic_moe_mod._Gemma4SonicMoEFunction.apply(x0, idx0, w0, w1_0, w2_0, disp, 4, None, False, None)
+        assert out0.shape == (n_tok, 16) and (out0 == 0).all()
+        out0.backward(torch.randn_like(out0))
+        assert (x0.grad == 0).all() and (w0.grad == 0).all() and (w1_0.grad == 0).all() and (w2_0.grad == 0).all()
+        assert calls == ["dispatch_fwd", "combine_fwd", "combine_bwd", "dispatch_bwd"]
+
+
+def test_gemma4_sonic_moe_quack_two_call_stale_pointer_and_empty_expert_probe():
+    """QuACK runtime probe verifies 2-call distinct-buffer parity (catching TVM-FFI stale TMA pointer reuse),
+    empty-expert zeroing, and transposed dW2 output handling."""
+
+    def _make_mock_quack(*, stale_ptr: bool = False, skip_empty_k: bool = False, reject_noncontig_out: bool = False):
+        cached_a = {}
+
+        def mock_gemm_tuned(A, B, out, cu_seqlens_m=None, cu_seqlens_k=None, A_idx=None, batch_idx_permute=None):
+            if reject_noncontig_out and not out.is_contiguous():
+                raise RuntimeError("non-contiguous out rejected")
+            key = (
+                tuple(A.shape),
+                tuple(B.shape),
+                cu_seqlens_m is not None,
+                cu_seqlens_k is not None,
+                A_idx is not None,
+            )
+            if stale_ptr:
+                if key in cached_a:
+                    A = cached_a[key]
+                else:
+                    cached_a[key] = A.clone()
+            if cu_seqlens_m is not None:
+                a_eff = A.index_select(0, A_idx.long()) if A_idx is not None else A
+                order = (
+                    batch_idx_permute.tolist() if batch_idx_permute is not None else list(range(len(cu_seqlens_m) - 1))
+                )
+                for g in order:
+                    s, e = int(cu_seqlens_m[g].item()), int(cu_seqlens_m[g + 1].item())
+                    if e > s:
+                        out[s:e] = a_eff[s:e] @ B[g]
+            elif cu_seqlens_k is not None:
+                a_eff = A[:, A_idx.long()] if A_idx is not None else A
+                order = (
+                    batch_idx_permute.tolist() if batch_idx_permute is not None else list(range(len(cu_seqlens_k) - 1))
+                )
+                for g in order:
+                    s, e = int(cu_seqlens_k[g].item()), int(cu_seqlens_k[g + 1].item())
+                    if e > s:
+                        out[g] = a_eff[:, s:e] @ B[s:e, :]
+                    elif not skip_empty_k:
+                        out[g].zero_()
+
+        return mock_gemm_tuned
+
+    caps_good = sonic_moe_mod._probe_quack_fn(_make_mock_quack(), device=torch.device("cpu"), dtype=torch.bfloat16)
+    assert caps_good.varlen_m_ok and caps_good.varlen_m_gather_a_ok and caps_good.varlen_k_gather_a_ok
+    assert caps_good.varlen_k_dw2_view_ok and caps_good.supports_batch_permute and caps_good.zeros_empty_varlen_k
+
+    caps_skip = sonic_moe_mod._probe_quack_fn(
+        _make_mock_quack(skip_empty_k=True), device=torch.device("cpu"), dtype=torch.bfloat16
+    )
+    assert caps_skip.varlen_k_gather_a_ok and not caps_skip.zeros_empty_varlen_k
+
+    caps_tbuf = sonic_moe_mod._probe_quack_fn(
+        _make_mock_quack(reject_noncontig_out=True), device=torch.device("cpu"), dtype=torch.bfloat16
+    )
+    assert caps_tbuf.varlen_k_gather_a_ok and not caps_tbuf.varlen_k_dw2_view_ok and caps_tbuf.varlen_k_dw2_tbuf_ok
+
+    # Stale-pointer bug must disable QuACK completely so F.grouped_mm fallback takes over safely.
+    caps_stale = sonic_moe_mod._probe_quack_fn(
+        _make_mock_quack(stale_ptr=True), device=torch.device("cpu"), dtype=torch.bfloat16
+    )
+    assert caps_stale == sonic_moe_mod._DISABLED_QUACK_CAPS
+
+
+def test_gemma4_sonic_moe_deepep_dispatch_first_and_deferred_dw_overlap(monkeypatch):
+    """Both ElasticBuffer and LegacyBuffer async paths launch dispatch_fwd BEFORE mlp@side in forward and
+    launch dispatch_bwd BEFORE fc2_dW/fc1_dW (Zero-Chunk Deferred-dW) in backward with exact numerical parity."""
+    orig_dw2 = sonic_moe_mod._varlen_k_dw2
+    orig_dw1 = sonic_moe_mod._varlen_k_dw1
+    for backend_kind in ("elastic", "legacy"):
+        events = []
+
+        class _Evt:
+            def __init__(self, tag: str):
+                self.tag = tag
+                self.event = True
+
+            def current_stream_wait(self):
+                events.append(f"wait({self.tag})")
+
+        if backend_kind == "elastic":
+
+            class _MockElasticBuf:
+                def capture(self):
+                    events.append("capture")
+                    return _Evt("prev")
+
+                def dispatch(
+                    self,
+                    x,
+                    topk_idx=None,
+                    topk_weights=None,
+                    num_experts=None,
+                    num_max_tokens_per_rank=None,
+                    num_sms=None,
+                    num_qps=None,
+                    handle=None,
+                    previous_event=None,
+                    async_with_compute_stream=False,
+                ):
+                    assert async_with_compute_stream is True and previous_event is not None
+                    if handle is None:
+                        events.append("dispatch_fwd_async")
+                        counts = [int((topk_idx == e).sum().item()) for e in range(4)]
+                        h = types.SimpleNamespace(num_recv_tokens_per_expert_list=counts, _in_bwd=False)
+                        return x, topk_idx, topk_weights, h, _Evt("disp_fwd")
+                    events.append("combine_bwd_async")
+                    return x, None, None, None, _Evt("comb_bwd")
+
+                def combine(
+                    self,
+                    x,
+                    handle=None,
+                    topk_weights=None,
+                    num_qps=None,
+                    previous_event=None,
+                    async_with_compute_stream=False,
+                ):
+                    assert async_with_compute_stream is True and previous_event is not None
+                    if handle._in_bwd:
+                        events.append("dispatch_bwd_async")
+                        return x, topk_weights, _Evt("disp_bwd")
+                    events.append("combine_fwd_async")
+                    handle._in_bwd = True
+                    return x, None, _Evt("comb_fwd")
+
+            backend = types.SimpleNamespace(
+                buffer=_MockElasticBuf(),
+                _arena=types.SimpleNamespace(capacity=16),
+                _resolved_num_sms=22,
+                _d=types.SimpleNamespace(num_experts=4),
+                _pad=lambda t: t,
+                _slice=lambda t: t,
+            )
+        else:
+
+            class _MockLegacyBuf:
+                def capture(self):
+                    events.append("capture")
+                    return _Evt("prev")
+
+                def get_dispatch_layout(self, topk_idx, num_experts, previous_event=None, async_finish=False):
+                    events.append("layout_async")
+                    counts = [int((topk_idx == e).sum().item()) for e in range(num_experts)]
+                    return counts, counts, counts, None, _Evt("layout")
+
+                def dispatch(
+                    self,
+                    x,
+                    topk_idx=None,
+                    topk_weights=None,
+                    num_tokens_per_rank=None,
+                    num_tokens_per_rdma_rank=None,
+                    is_token_in_rank=None,
+                    num_tokens_per_expert=None,
+                    handle=None,
+                    previous_event=None,
+                    async_finish=False,
+                ):
+                    assert async_finish is True and previous_event is not None
+                    if handle is None:
+                        events.append("dispatch_fwd_async")
+                        h = types.SimpleNamespace(_in_bwd=False)
+                        return x, topk_idx, topk_weights, num_tokens_per_expert, h, _Evt("disp_fwd")
+                    events.append("combine_bwd_async")
+                    return x, None, None, None, None, _Evt("comb_bwd")
+
+                def combine(self, x, handle=None, topk_weights=None, previous_event=None, async_finish=False):
+                    assert async_finish is True and previous_event is not None
+                    if handle._in_bwd:
+                        events.append("dispatch_bwd_async")
+                        return x, topk_weights, _Evt("disp_bwd")
+                    events.append("combine_fwd_async")
+                    handle._in_bwd = True
+                    return x, None, _Evt("comb_fwd")
+
+            backend = types.SimpleNamespace(buffer=_MockLegacyBuf(), _d=types.SimpleNamespace(num_experts=4))
+
+        monkeypatch.setattr(
+            sonic_moe_mod,
+            "_varlen_k_dw2",
+            lambda *a, _ev=events, _fn=orig_dw2, **kw: (_ev.append("fc2_dW"), _fn(*a, **kw))[1],
+        )
+        monkeypatch.setattr(
+            sonic_moe_mod,
+            "_varlen_k_dw1",
+            lambda *a, _ev=events, _fn=orig_dw1, **kw: (_ev.append("fc1_dW"), _fn(*a, **kw))[1],
+        )
+
+        gen = torch.Generator().manual_seed(99)
+        disp = types.SimpleNamespace(_noop=False, backend=backend, _ensure_buffer=lambda n, k: None)
+        x_a = (torch.randn(4, 16, dtype=torch.bfloat16, generator=gen) * 0.2).requires_grad_(True)
+        idx = torch.tensor([[0, 2], [2, 3], [0, 3], [3, 0]])
+        w_a = torch.softmax(torch.randn(4, 2, generator=gen), dim=-1).requires_grad_(True)
+        w1_a = (torch.randn(4, 16, 16, dtype=torch.bfloat16, generator=gen) * 0.2).requires_grad_(True)
+        w2_a = (torch.randn(4, 8, 16, dtype=torch.bfloat16, generator=gen) * 0.2).requires_grad_(True)
+        x_b, w_b, w1_b, w2_b = (t.detach().clone().requires_grad_(True) for t in (x_a, w_a, w1_a, w2_a))
+        g_out = torch.randn(4, 16, dtype=torch.bfloat16, generator=gen) * 0.5
+
+        pre = sonic_moe_mod._deepep_dispatch_async(disp, x_a, idx, w_a, allow_async=True)
+        events.append("mlp@side")
+        out_a = sonic_moe_mod._Gemma4SonicMoEFunction.apply(x_a, idx, w_a, w1_a, w2_a, disp, 4, pre, True, None)
+        out_a.backward(g_out)
+
+        out_b = sonic_moe_mod.gemma4_sonic_moe_local(x_b, idx, w_b, w1_b, w2_b)
+        out_b.backward(g_out)
+
+        order = [
+            "dispatch_fwd_async",
+            "mlp@side",
+            "wait(disp_fwd)",
+            "combine_fwd_async",
+            "wait(comb_fwd)",
+            "combine_bwd_async",
+            "wait(comb_bwd)",
+            "dispatch_bwd_async",
+            "fc2_dW",
+            "fc1_dW",
+            "wait(disp_bwd)",
+        ]
+        positions = [events.index(tok) for tok in order]
+        assert positions == sorted(positions), f"{backend_kind} wrong overlap order: {events}"
+        for a, b in (
+            (out_a, out_b),
+            (x_a.grad, x_b.grad),
+            (w_a.grad, w_b.grad),
+            (w1_a.grad, w1_b.grad),
+            (w2_a.grad, w2_b.grad),
+        ):
+            assert torch.equal(a, b)
+
+
+def test_gemma4_sonic_moe_eligibility_and_input_layernorm_fastpath():
+    """Verify every negative guard on _is_sonic_ep_moe_eligible, warmup shape collection, and direct F.rms_norm
+    parity + fallback on plain Gemma4RMSNorm."""
+    cfg = _tiny_moe_gemma4_text_config()
+    norm = upstream_gemma4.Gemma4RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps).to(torch.bfloat16)
+    x = torch.randn(2, 4, cfg.hidden_size, dtype=torch.bfloat16, requires_grad=True)
+    y_fast = gemma4_family._apply_plain_gemma4_rms_norm(norm, x)
+    y_ref = norm(x)
+    assert (y_fast.float() - y_ref.float()).abs().max().item() <= 1e-2
+
+    # Forward hooks and monkeypatched forward must bypass direct F.rms_norm.
+    hook_hits = []
+    handle = norm.register_forward_hook(lambda m, i, o: hook_hits.append(True))
+    gemma4_family._apply_plain_gemma4_rms_norm(norm, x)
+    handle.remove()
+    assert hook_hits == [True]
+
+    monkey_hits = []
+    norm.forward = lambda t: (monkey_hits.append(True), y_ref)[1]
+    gemma4_family._apply_plain_gemma4_rms_norm(norm, x)
+    assert monkey_hits == [True]
+
+    # Build a structural EP MoE mock matching EPGemma4MoELayer.
+    class _FakeEPMoE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self._use_grouped_mm = True
+            self._lowp = None
+            self._expert_lora_attrs = frozenset()
+            self.expert_tp_size = 1
+            self._capture_routing = False
+            self._forced_topk_indices = None
+            self.dispatcher = types.SimpleNamespace(_noop=True)
+            self.experts_per_rank = 4
+            self.ep_size = 1
+            self.top_k = 2
+            self.act_fn = lambda t: F.gelu(t, approximate="tanh")
+            self.gate_up_proj = nn.Parameter(torch.randn(4, cfg.hidden_size, 32, dtype=torch.bfloat16) * 0.1)
+            self.down_proj = nn.Parameter(torch.randn(4, 16, cfg.hidden_size, dtype=torch.bfloat16) * 0.1)
+
+    ep = _FakeEPMoE()
+    assert gemma4_family._is_sonic_ep_moe_eligible(ep, x) is True
+    assert gemma4_family._is_sonic_ep_moe_eligible(ep, x.float()) is False
+    for attr, bad_val in (
+        ("_use_grouped_mm", False),
+        ("_lowp", object()),
+        ("_expert_lora_attrs", frozenset({"gate_up_proj"})),
+        ("expert_tp_size", 2),
+        ("_capture_routing", True),
+        ("_forced_topk_indices", torch.zeros(1)),
+        ("dispatcher", None),
+    ):
+        old = getattr(ep, attr)
+        setattr(ep, attr, bad_val)
+        assert gemma4_family._is_sonic_ep_moe_eligible(ep, x) is False
+        setattr(ep, attr, old)
+    assert gemma4_family._is_sonic_ep_moe_eligible(ep, x) is True
+
+    ep_silu = _FakeEPMoE()
+    ep_silu.act_fn = F.silu
+    assert gemma4_family._is_sonic_ep_moe_eligible(ep_silu, x) is False
+
+    wrapper = nn.Module()
+    wrapper.ep = ep
+    assert gemma4_family._collect_gemma4_sonic_moe_shapes(wrapper) == ((cfg.hidden_size, 16, 4, 2),)
 
 
 if __name__ == "__main__":

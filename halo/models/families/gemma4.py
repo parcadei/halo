@@ -8,6 +8,7 @@ import logging
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.kernels.gemma4_ops import (
@@ -18,6 +19,13 @@ from halo.kernels.gemma4_ops import (
     gemma4_router_topk_softmax_scale,
     warm_gemma4_op_kernels,
 )
+from halo.kernels.gemma4_sonic_moe import (
+    SONIC_MOE_DTYPES,
+    gemma4_sonic_ep_moe_forward,
+    is_gelu_tanh_activation,
+    sonic_moe_enabled,
+    warm_gemma4_sonic_moe_kernels,
+)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.softcap_cross_entropy import (
     FUSED_CE_DTYPES,
@@ -25,7 +33,7 @@ from halo.kernels.softcap_cross_entropy import (
     warm_softcap_cross_entropy_kernels,
 )
 from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING, prefers_fa3_bshd_sliding
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass, patch_layer_forward
 from halo.models.introspection.config_access import get_config_field, model_type_matches
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -197,6 +205,68 @@ def _is_plain_gemma4_rms_norm(module: nn.Module | None, *, with_scale: bool) -> 
         if weight is None or hasattr(weight, "to_local"):
             return False
     return True
+
+
+def _apply_plain_gemma4_rms_norm(norm: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Call native ``F.rms_norm`` directly on plain Gemma 4 scaled RMSNorm modules, bypassing Python module dispatch
+    and matching ``native_rms_norm_forward`` (Gemma fp32 normalize + fp32 weight multiply, zero offset)."""
+    if _is_plain_gemma4_rms_norm(norm, with_scale=True) and "forward" not in norm.__dict__:
+        weight = norm.weight
+        shape = (hidden_states.shape[-1],)
+        if weight.dtype == hidden_states.dtype:
+            return F.rms_norm(hidden_states, shape, weight, norm.eps)
+        return F.rms_norm(hidden_states.float(), shape, weight.float(), norm.eps).type_as(hidden_states)
+    return norm(hidden_states)
+
+
+def _is_sonic_ep_moe_eligible(experts: nn.Module | None, hidden_states: torch.Tensor) -> bool:
+    """Check whether ``experts`` is a plain bf16 grouped-GEMM ``EPGemma4MoELayer`` eligible for SonicMoE exact-adjoint
+    compute and async DeepEP overlap (no LoRA, no lowp, no ETP, no routing capture/replay, no GC recompute scope)."""
+    if (
+        not sonic_moe_enabled()
+        or experts is None
+        or hidden_states.dtype not in SONIC_MOE_DTYPES
+        or "forward" in experts.__dict__
+        or not _has_no_hooks(experts)
+        or not getattr(experts, "_use_grouped_mm", False)
+        or getattr(experts, "_lowp", None) is not None
+        or bool(getattr(experts, "_expert_lora_attrs", ()))
+        or getattr(experts, "expert_tp_size", 1) != 1
+        or bool(getattr(experts, "_capture_routing", False))
+        or getattr(experts, "_forced_topk_indices", None) is not None
+        or getattr(experts, "dispatcher", None) is None
+    ):
+        return False
+    if active_recompute_scope() is not None:
+        return False
+    if getattr(experts, "training", False) and getattr(experts, "ep_size", 1) > 1 and in_backward_pass():
+        return False
+    num_local = getattr(experts, "experts_per_rank", None)
+    gate_up = getattr(experts, "gate_up_proj", None)
+    down = getattr(experts, "down_proj", None)
+    if (
+        not isinstance(num_local, int)
+        or num_local <= 0
+        or not isinstance(gate_up, torch.Tensor)
+        or not isinstance(down, torch.Tensor)
+        or gate_up.ndim != 3
+        or down.ndim != 3
+        or gate_up.dtype != hidden_states.dtype
+        or down.dtype != hidden_states.dtype
+        or hasattr(gate_up, "to_local")
+        or hasattr(down, "to_local")
+        or gate_up.shape[0] != num_local
+        or down.shape[0] != num_local
+        or gate_up.shape[1] != hidden_states.shape[-1]
+        or down.shape[2] != hidden_states.shape[-1]
+        or gate_up.shape[2] != 2 * down.shape[1]
+    ):
+        return False
+    is_gelu = getattr(experts, "_halo_sonic_gelu_tanh", None)
+    if is_gelu is None:
+        is_gelu = is_gelu_tanh_activation(getattr(experts, "act_fn", None))
+        experts._halo_sonic_gelu_tanh = is_gelu
+    return bool(is_gelu)
 
 
 def _is_fused_fork_eligible(layer: nn.Module, hidden_states: torch.Tensor) -> bool:
@@ -611,7 +681,7 @@ def _patch_decoder_layer(cls: type) -> bool:
             )
 
         residual = hidden_states
-        attn_in = self.input_layernorm(hidden_states)
+        attn_in = _apply_plain_gemma4_rms_norm(self.input_layernorm, hidden_states)
         attn_out, _ = self.self_attn(
             hidden_states=attn_in,
             position_embeddings=position_embeddings,
@@ -641,7 +711,7 @@ def _patch_decoder_layer(cls: type) -> bool:
             ffn2_in = None
             router_in = None
 
-        def _run_moe_branch() -> torch.Tensor:
+        def _prepare_moe_inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             if use_fused_fork and router_in is not None and ffn2_in is not None:
                 router_flat = router_in.view(-1, router_in.shape[-1])
                 expert_scores = self.router.proj(router_flat)
@@ -655,32 +725,67 @@ def _patch_decoder_layer(cls: type) -> bool:
                 flat = res_mid.reshape(-1, res_mid.shape[-1])
                 _, top_k_weights, top_k_index = self.router(flat)
                 experts_in = self.pre_feedforward_layernorm_2(flat)
-            return self.experts(experts_in, top_k_index, top_k_weights).reshape(res_mid.shape)
+            return experts_in, top_k_index, top_k_weights
 
-        if _uses_mlp_ep_side_stream(self, res_mid):
+        def _make_mlp_side_launcher(current: torch.cuda.Stream, side: torch.cuda.Stream):
+            def _launch_mlp_on_side() -> torch.Tensor:
+                side.wait_stream(current)
+                ffn1_in.record_stream(side)
+                for param in self.mlp.parameters():
+                    if param.is_cuda:
+                        param.record_stream(side)
+                if torch.is_grad_enabled():
+                    # Ensure all MLP backward ops (including weight-grad accumulation) on side complete before
+                    # layer backward exits into FSDP2 post-backward reduce-scatter / reshard on current.
+                    hook_target = residual if residual.requires_grad else (res_mid if res_mid.requires_grad else None)
+                    if hook_target is not None:
+
+                        def _sync_side_after_layer_bwd(
+                            grad: torch.Tensor, _side: torch.cuda.Stream = side
+                        ) -> torch.Tensor:
+                            torch.cuda.current_stream(grad.device).wait_stream(_side)
+                            return grad
+
+                        hook_target.register_hook(_sync_side_after_layer_bwd)
+                with torch.cuda.stream(side):
+                    return self.mlp(ffn1_in)
+
+            return _launch_mlp_on_side
+
+        use_side_stream = _uses_mlp_ep_side_stream(self, res_mid)
+        if _is_sonic_ep_moe_eligible(getattr(self, "experts", None), res_mid):
+            experts_in, top_k_index, top_k_weights = _prepare_moe_inputs()
+            if use_side_stream:
+                # Launch 22-SM DeepEP dispatch FIRST (async) and 110-SM dense MLP SECOND on side stream so
+                # Hopper's single HW FIFO under CUDA_DEVICE_MAX_CONNECTIONS=1 co-schedules both concurrently.
+                current = torch.cuda.current_stream(res_mid.device)
+                side = _mlp_side_stream_for(res_mid.device)
+                moe_flat, mlp_out = gemma4_sonic_ep_moe_forward(
+                    self.experts,
+                    experts_in,
+                    top_k_index,
+                    top_k_weights,
+                    overlap_mlp_fn=_make_mlp_side_launcher(current, side),
+                )
+                moe_out = moe_flat.reshape(res_mid.shape)
+                current.wait_stream(side)
+                mlp_out.record_stream(current)
+            else:
+                mlp_out = self.mlp(ffn1_in)
+                moe_flat, _ = gemma4_sonic_ep_moe_forward(self.experts, experts_in, top_k_index, top_k_weights)
+                moe_out = moe_flat.reshape(res_mid.shape)
+        elif use_side_stream:
             current = torch.cuda.current_stream(res_mid.device)
             side = _mlp_side_stream_for(res_mid.device)
-            side.wait_stream(current)
-            ffn1_in.record_stream(side)
-            for param in self.mlp.parameters():
-                if param.is_cuda:
-                    param.record_stream(side)
-            if torch.is_grad_enabled() and residual.requires_grad:
-                # Ensure all MLP backward ops (including weight-grad accumulation) on side complete before
-                # layer backward exits into FSDP2 post-backward reduce-scatter / reshard on current.
-                def _sync_side_after_layer_bwd(grad: torch.Tensor, _side: torch.cuda.Stream = side) -> torch.Tensor:
-                    torch.cuda.current_stream(grad.device).wait_stream(_side)
-                    return grad
-
-                residual.register_hook(_sync_side_after_layer_bwd)
-            with torch.cuda.stream(side):
-                mlp_out = self.mlp(ffn1_in)
-            moe_out = _run_moe_branch()
+            mlp_out = _make_mlp_side_launcher(current, side)()
+            experts_in, top_k_index, top_k_weights = _prepare_moe_inputs()
+            moe_out = self.experts(experts_in, top_k_index, top_k_weights).reshape(res_mid.shape)
             current.wait_stream(side)
             mlp_out.record_stream(current)
         else:
             mlp_out = self.mlp(ffn1_in)
-            moe_out = _run_moe_branch()
+            experts_in, top_k_index, top_k_weights = _prepare_moe_inputs()
+            moe_out = self.experts(experts_in, top_k_index, top_k_weights).reshape(res_mid.shape)
 
         if (
             mlp_out.dtype == res_mid.dtype
@@ -845,6 +950,29 @@ def _collect_gemma4_head_dims(model: nn.Module) -> tuple[int, ...]:
     return tuple(dims) if dims else _DEFAULT_HEAD_DIMS
 
 
+def _collect_gemma4_sonic_moe_shapes(model: nn.Module) -> tuple[tuple[int, int, int, int], ...]:
+    """Collect distinct ``(hidden_size, intermediate_size, num_local_experts, top_k)`` tuples for EP MoE modules."""
+    config = getattr(model, "config", None)
+    default_top_k = get_config_field(config, "top_k_experts", 8)
+    shapes: set[tuple[int, int, int, int]] = set()
+    for module in model.modules():
+        if (
+            getattr(module, "dispatcher", None) is None
+            or not getattr(module, "_use_grouped_mm", False)
+            or not hasattr(module, "gate_up_proj")
+            or not hasattr(module, "down_proj")
+        ):
+            continue
+        down = module.down_proj
+        num_local = getattr(module, "experts_per_rank", None)
+        if not isinstance(down, torch.Tensor) or down.ndim != 3 or not isinstance(num_local, int) or num_local <= 0:
+            continue
+        top_k = getattr(module, "top_k", default_top_k)
+        if isinstance(top_k, int) and top_k > 0:
+            shapes.add((int(down.shape[2]), int(down.shape[1]), int(num_local), int(top_k)))
+    return tuple(sorted(shapes))
+
+
 def warm_gemma4_kernels(model: nn.Module) -> None:
     """Rank-local Triton warm-up on CUDA bf16 (plus head weight dtype if fp32), even while weights sit on CPU."""
     if not _is_gemma4_model(model) or not torch.cuda.is_available():
@@ -873,6 +1001,15 @@ def warm_gemma4_kernels(model: nn.Module) -> None:
     for dtype in dtypes:
         warm_softcap_cross_entropy_kernels(device, dtype, vocab_size=vocab_size, softcap=softcap)
         warm_gemma4_op_kernels(device, dtype, hidden_size=hidden_size, head_dims=head_dims)
+    for moe_h, moe_m, moe_e, moe_k in _collect_gemma4_sonic_moe_shapes(model):
+        warm_gemma4_sonic_moe_kernels(
+            device,
+            torch.bfloat16,
+            hidden_size=moe_h,
+            intermediate_size=moe_m,
+            num_local_experts=moe_e,
+            top_k=moe_k,
+        )
 
 
 def apply_gemma4_patches() -> None:
