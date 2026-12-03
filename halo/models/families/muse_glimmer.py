@@ -39,6 +39,10 @@ from halo.kernels.softcap_cross_entropy import (
     shift_causal_labels,
     warm_softcap_cross_entropy_kernels,
 )
+from halo.models.cuda_graph_blocks import (
+    active_static_graph_runner,
+    get_or_create_static_graph_runner,
+)
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.tape_sac import (
@@ -202,14 +206,20 @@ def _build_mlp_forward(upstream):
             self, _PACKED_MLP_ATTR, (self.gate_proj, self.up_proj), x, return_packed=True
         )
         if gate_up is not None:
-            down_in = _SILU_COMBINE.packed(gate_up)
             region = active_tape_sac_region()
+            if region is not None:
+                region.register_offload(gate_up)
+            down_in = _SILU_COMBINE.packed(gate_up)
             if region is not None:
                 if region.dry_run:
                     region.register(down_in, None)
                 else:
-                    gu_ref = gate_up.detach()
-                    region.register(down_in, lambda g=gu_ref: _SILU_COMBINE.packed(g))
+                    gu_handle = region.capture(gate_up)
+                    region.register(
+                        down_in,
+                        lambda gh=gu_handle: _SILU_COMBINE.packed(gh.materialize()),
+                        deps=(gu_handle,),
+                    )
             return fused_lora_linear(self.down_proj, down_in)
         gate = fused_lora_linear(self.gate_proj, x)
         up = fused_lora_linear(self.up_proj, x)
@@ -442,6 +452,204 @@ def _run_glimmer_mlp_subblock(layer: nn.Module, residual: torch.Tensor) -> torch
     return residual + post_ffn_norm(hidden_states)
 
 
+def _can_use_glimmer_graph_split(
+    layer: nn.Module,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+    cache,
+    kwargs: dict,
+) -> bool:
+    if (
+        cache is not None
+        or kwargs.get("output_attentions", False)
+        or not layer.training
+        or not torch.is_grad_enabled()
+        or not hidden_states.is_cuda
+        or hidden_states.dtype not in _FUSED_DTYPES
+        or hasattr(hidden_states, "to_local")
+        or _has_hooks(layer)
+        or _has_hooks(layer.self_attn)
+        or _has_hooks(layer.mlp)
+        or "forward" in layer.self_attn.__dict__
+        or not getattr(type(layer.self_attn).forward, _PATCHED_ATTR, False)
+    ):
+        return False
+    attn = layer.self_attn
+    qk_norm = getattr(attn, "qk_norm", None)
+    if (
+        not isinstance(qk_norm, modeling_muse_glimmer.MuseGlimmerRMSNorm)
+        or qk_norm.with_scale
+        or "forward" in qk_norm.__dict__
+        or _has_hooks(qk_norm)
+        or attn.head_dim <= 0
+        or attn.head_dim > _MAX_QK_ROPE_DIM
+        or attn.head_dim % 2 != 0
+    ):
+        return False
+    if position_embeddings is None:
+        return True
+    cos, sin = position_embeddings
+    return (
+        cos.is_cuda
+        and sin.is_cuda
+        and cos.device == hidden_states.device
+        and sin.device == hidden_states.device
+        and cos.dtype in _FUSED_DTYPES
+        and sin.dtype in _FUSED_DTYPES
+        and cos.ndim == 3
+        and sin.ndim == 3
+        and cos.shape[0] in (1, hidden_states.shape[0])
+        and sin.shape[0] in (1, hidden_states.shape[0])
+        and cos.shape[1] in (1, hidden_states.shape[1])
+        and sin.shape[1] in (1, hidden_states.shape[1])
+        and cos.shape[2] == attn.head_dim
+        and sin.shape[2] == attn.head_dim
+        and not cos.requires_grad
+        and not sin.requires_grad
+        and not hasattr(cos, "to_local")
+        and not hasattr(sin, "to_local")
+    )
+
+
+def _run_glimmer_attn_pre(
+    layer: nn.Module,
+    hidden_states: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Static-shape Subgraph A: ``input_layernorm -> packed QKVG-LoRA -> fused QK-norm/scale/(RoPE|NoPE)``."""
+    x_norm = layer.input_layernorm(hidden_states)
+    attn = layer.self_attn
+    input_shape = x_norm.shape[:-1]
+    hidden_shape = (*input_shape, -1, attn.head_dim)
+    packed_qkvg = try_fused_packed_lora_linear(
+        attn, _PACKED_QKVG_ATTR, (attn.q_proj, attn.k_proj, attn.v_proj, attn.gate_proj), x_norm
+    )
+    if packed_qkvg is not None:
+        q_flat, k_flat, v_flat, gate_logits = packed_qkvg
+    else:
+        packed_qkv = (
+            try_fused_packed_lora_linear(attn, _PACKED_QKV_ATTR, (attn.q_proj, attn.k_proj, attn.v_proj), x_norm)
+            if is_fusable_lora_linear(attn.q_proj, x_norm)
+            else None
+        )
+        if packed_qkv is not None:
+            q_flat, k_flat, v_flat = packed_qkv
+        else:
+            q_flat = fused_lora_linear(attn.q_proj, x_norm)
+            k_flat = fused_lora_linear(attn.k_proj, x_norm)
+            v_flat = fused_lora_linear(attn.v_proj, x_norm)
+        gate_logits = fused_lora_linear(attn.gate_proj, x_norm)
+    q_bshd = q_flat.view(hidden_shape)
+    k_bshd = k_flat.view(hidden_shape)
+    value_states = v_flat.view(hidden_shape).transpose(1, 2)
+    query_states, key_states = fused_qk_norm_scale_rope(
+        q_bshd, k_bshd, cos, sin, attn.qk_scale_factor, attn.qk_norm.eps
+    )
+    return query_states, key_states, value_states, gate_logits
+
+
+def _run_glimmer_attention_core(
+    attn: nn.Module,
+    query_states: torch.Tensor,
+    key_states: torch.Tensor,
+    value_states: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    **kwargs,
+) -> torch.Tensor:
+    """Dynamic FlashAttention seam outside static CUDA Graphs (preserves variable per-batch ``cu_seqlens``)."""
+    attention_interface = modeling_muse_glimmer.ALL_ATTENTION_FUNCTIONS.get_interface(
+        attn.config._attn_implementation, modeling_muse_glimmer.eager_attention_forward
+    )
+    attn_output, _ = attention_interface(
+        attn,
+        query_states,
+        key_states,
+        value_states,
+        attention_mask,
+        dropout=attn.attention_dropout if attn.training else 0.0,
+        scaling=attn.scaling,
+        sliding_window=attn.sliding_window,
+        **kwargs,
+    )
+    return attn_output
+
+
+def _run_glimmer_post_attn_mlp(
+    layer: nn.Module,
+    residual: torch.Tensor,
+    attn_output: torch.Tensor,
+    gate_logits: torch.Tensor,
+) -> torch.Tensor:
+    """Static-shape Subgraph B: ``sigmoid_gate -> o_proj -> res_add_norm -> MLP -> res_add_norm``."""
+    attn = layer.self_attn
+    if (
+        attn_output.is_cuda
+        and attn_output.dtype in _FUSED_DTYPES
+        and gate_logits.dtype == attn_output.dtype
+        and not hasattr(attn_output, "to_local")
+        and not hasattr(gate_logits, "to_local")
+    ):
+        attn_gated = fused_sigmoid_mul(attn_output, gate_logits)
+    else:
+        attn_gated = attn_output.reshape(*residual.shape[:-1], -1).contiguous() * torch.sigmoid(gate_logits)
+    hidden_states = fused_lora_linear(attn.o_proj, attn_gated)
+    post_attn_norm = layer.post_attention_layernorm
+    pre_ffn_norm = layer.pre_feedforward_layernorm
+    if _supports_centered_norm_add_and_norm(post_attn_norm, pre_ffn_norm, residual, hidden_states):
+        residual, hidden_states = centered_rms_norm_residual_add_and_norm(
+            residual,
+            hidden_states,
+            post_attn_norm.weight,
+            post_attn_norm.eps,
+            pre_ffn_norm.weight,
+            pre_ffn_norm.eps,
+            add_in_weight_dtype=False,
+        )
+    else:
+        if _supports_centered_norm_add(post_attn_norm, residual, hidden_states):
+            hidden_states = centered_rms_norm_residual_add(
+                residual, hidden_states, post_attn_norm.weight, post_attn_norm.eps, add_in_weight_dtype=False
+            )
+        else:
+            hidden_states = residual + post_attn_norm(hidden_states)
+        residual = hidden_states
+        hidden_states = pre_ffn_norm(hidden_states)
+
+    hidden_states = layer.mlp(hidden_states)
+    post_ffn_norm = layer.post_feedforward_layernorm
+    if _supports_centered_norm_add(post_ffn_norm, residual, hidden_states):
+        return centered_rms_norm_residual_add(
+            residual, hidden_states, post_ffn_norm.weight, post_ffn_norm.eps, add_in_weight_dtype=False
+        )
+    return residual + post_ffn_norm(hidden_states)
+
+
+def _build_glimmer_graph_layer_fns(layer: nn.Module, has_rope: bool):
+    attn = layer.self_attn
+    if has_rope:
+
+        def _fn_a(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
+            return _run_glimmer_attn_pre(layer, x, cos, sin)
+    else:
+
+        def _fn_a(x: torch.Tensor):
+            return _run_glimmer_attn_pre(layer, x, None, None)
+
+    def _fn_b(residual: torch.Tensor, attn_out: torch.Tensor, gate_logits: torch.Tensor):
+        return _run_glimmer_post_attn_mlp(layer, residual, attn_out, gate_logits)
+
+    mods_a = (layer.input_layernorm, attn.q_proj, attn.k_proj, attn.v_proj, attn.gate_proj)
+    mods_b = (
+        attn.o_proj,
+        layer.post_attention_layernorm,
+        layer.pre_feedforward_layernorm,
+        layer.mlp,
+        layer.post_feedforward_layernorm,
+    )
+    return _fn_a, mods_a, _fn_b, mods_b
+
+
 def _build_decoder_layer_forward(upstream):
     @takes_legacy_cache_names
     @functools.wraps(upstream)
@@ -498,12 +706,12 @@ def _build_decoder_layer_forward(upstream):
                 return self._gradient_checkpointing_func(functools.partial(_run_glimmer_mlp_subblock, self), residual)
             return _run_glimmer_mlp_subblock(self, residual)
 
-        # Tier-1 (active eviction) or Step 2 dry-run calibration probe.
+        # Tier-1 / Tier-1-Offload (active eviction + optional async gate_up offload) or Step 2 dry-run calibration.
         region_ctx: TapeSACRegion | None = None
         if cal_ctx is not None:
             region_ctx = cal_ctx.region
-        elif tier == LayerTier.TIER_1 and self.training and torch.is_grad_enabled():
-            region_ctx = TapeSACRegion(dry_run=False)
+        elif tier in (LayerTier.TIER_1, LayerTier.TIER_1_OFFLOAD) and self.training and torch.is_grad_enabled():
+            region_ctx = ctrl.open_layer_region(self) if ctrl is not None else TapeSACRegion(dry_run=False)
 
         if region_ctx is not None:
             with region_ctx as region:
@@ -558,7 +766,43 @@ def _build_decoder_layer_forward(upstream):
                     )
                 else:
                     hidden_states = residual + post_ffn_norm(hidden_states)
-                return hidden_states
+            if ctrl is not None and cal_ctx is None:
+                ctrl.attach_offload_backward_hook(self, hidden_states)
+            return hidden_states
+
+        # Tier-0 static-shape CUDA Graph path (Subgraph A -> eager FlashAttention -> Subgraph B).
+        runner = active_static_graph_runner()
+        if (
+            runner is not None
+            and tier == LayerTier.TIER_0
+            and cal_ctx is None
+            and _can_use_glimmer_graph_split(self, hidden_states, position_embeddings, cache, kwargs)
+        ):
+            cos, sin = position_embeddings if position_embeddings is not None else (None, None)
+            fa_kwargs = dict(kwargs)
+            if position_ids is not None and "position_ids" not in fa_kwargs:
+                fa_kwargs["position_ids"] = position_ids
+            layer_idx = runner.layer_index(self)
+            if (
+                runner.is_replaying
+                and layer_idx is not None
+                and runner.can_replay_layer(layer_idx, hidden_states, cos, sin)
+            ):
+                q, k, v, gate_logits = runner.replay_subgraph_a(layer_idx, hidden_states, cos, sin)
+                attn_out = _run_glimmer_attention_core(self.self_attn, q, k, v, attention_mask, **fa_kwargs)
+                return runner.replay_subgraph_b(layer_idx, hidden_states, attn_out, gate_logits)
+            if runner.is_observing and layer_idx is not None:
+                q, k, v, gate_logits = _run_glimmer_attn_pre(self, hidden_states, cos, sin)
+                attn_out = _run_glimmer_attention_core(self.self_attn, q, k, v, attention_mask, **fa_kwargs)
+                runner.record_observation(
+                    layer_idx,
+                    hidden_states=hidden_states,
+                    cos=cos,
+                    sin=sin,
+                    attn_out=attn_out,
+                    gate_logits=gate_logits,
+                )
+                return _run_glimmer_post_attn_mlp(self, hidden_states, attn_out, gate_logits)
 
         # Tier-0 (plain uncheckpointed) or Tier-F (outer GradientCheckpointingLayer checkpoints whole layer).
         residual = hidden_states
@@ -601,6 +845,8 @@ def _build_decoder_layer_forward(upstream):
             )
         else:
             hidden_states = residual + post_ffn_norm(hidden_states)
+        if ctrl is not None and cal_ctx is None:
+            ctrl.attach_offload_backward_hook(self, hidden_states)
         return hidden_states
 
     setattr(forward, _PATCHED_ATTR, True)
@@ -672,22 +918,70 @@ def _build_conditional_generation_forward(upstream):
             shift_labels = shift_causal_labels(labels, ignore_index=ignore_index)
         valid_idx = resolve_valid_label_indices(shift_labels, ignore_index=ignore_index)
 
-        with tape_sac.step_context(tokens=tokens, is_multimodal=is_multimodal):
-            outputs = self.model(
-                input_ids=input_ids,
-                pixel_values=pixel_values,
-                image_grid_thw=image_grid_thw,
-                pixel_values_videos=pixel_values_videos,
-                video_grid_thw=video_grid_thw,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                cache=cache,
-                inputs_embeds=inputs_embeds,
-                use_cache=use_cache,
-                mm_encoder_outputs=mm_encoder_outputs,
-                return_dict=True,
-                **model_kwargs,
+        with tape_sac.step_context(tokens=tokens, is_multimodal=is_multimodal) as step_plan:
+            active_layers = tape_sac.active_layers
+            all_tier_0 = bool(
+                step_plan is not None
+                and active_layers
+                and step_plan.counts[0] == len(active_layers)
+                and step_plan.n_offload == 0
             )
+            src = inputs_embeds if inputs_embeds is not None else input_ids
+            if (
+                all_tier_0
+                and not is_multimodal
+                and cache is None
+                and not use_cache
+                and src is not None
+                and src.ndim >= 2
+            ):
+                runner = get_or_create_static_graph_runner(self.model)
+                layer_dev = next((p.device for p in active_layers[0].parameters()), src.device)
+                with runner.step_scope(
+                    active_layers,
+                    batch_size=int(src.shape[0]),
+                    seq_len=int(src.shape[1]),
+                    device=layer_dev,
+                    all_tier_0=True,
+                    build_layer_fns=_build_glimmer_graph_layer_fns,
+                    predicted_peak_bytes=step_plan.predicted_peak_bytes if step_plan is not None else 0,
+                ) as active_runner:
+                    outputs = self.model(
+                        input_ids=input_ids,
+                        pixel_values=pixel_values,
+                        image_grid_thw=image_grid_thw,
+                        pixel_values_videos=pixel_values_videos,
+                        video_grid_thw=video_grid_thw,
+                        attention_mask=attention_mask,
+                        position_ids=position_ids,
+                        cache=cache,
+                        inputs_embeds=inputs_embeds,
+                        use_cache=use_cache,
+                        mm_encoder_outputs=mm_encoder_outputs,
+                        return_dict=True,
+                        **model_kwargs,
+                    )
+                    if active_runner is not None:
+                        active_runner.track_step_output(outputs.last_hidden_state)
+            else:
+                existing_runner = getattr(self.model, "_halo_static_graph_runner", None)
+                if existing_runner is not None and existing_runner.is_captured:
+                    existing_runner.invalidate()
+                outputs = self.model(
+                    input_ids=input_ids,
+                    pixel_values=pixel_values,
+                    image_grid_thw=image_grid_thw,
+                    pixel_values_videos=pixel_values_videos,
+                    video_grid_thw=video_grid_thw,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    cache=cache,
+                    inputs_embeds=inputs_embeds,
+                    use_cache=use_cache,
+                    mm_encoder_outputs=mm_encoder_outputs,
+                    return_dict=True,
+                    **model_kwargs,
+                )
 
         hidden_states = outputs.last_hidden_state
         text_cfg = self.config.text_config

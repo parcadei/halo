@@ -74,15 +74,23 @@ RESERVED_RATIO_SCALE = 10**6
 # Calibration runs on forward #2 after step 1 warmup and lazy optimizer state initialization.
 CALIBRATION_STEP = 2
 
-# Default Pareto work fractions per layer (used to construct the upper convex hull across Tier-F/2/1/0).
-# Dense FFN (H=6656, I=19968) puts ~24% of forward work in attention+FA and ~74% in MLP; Tier-1 replay costs ~3%.
+# Default Pareto work fractions per layer (used to construct the upper convex hull across Tier-F/2/Offload/1/0).
+# Dense FFN (H=6656, I=19968) puts ~24% of forward work in attention+FA and ~74% in MLP; Tier-1 replay costs ~3%,
+# and PCIe Gen5 slack-bounded gate_up offload costs ~3% extra slack margin so HBM Tier-1 is always preferred when fit.
 DEFAULT_DENSE_ATTN_WORK_FRAC = 0.24
 DEFAULT_EP_ATTN_WORK_FRAC = 0.35
 DEFAULT_TIER1_WORK_FRAC = 0.97
+DEFAULT_TIER1_OFFLOAD_WORK_FRAC = 0.94
+
+# Bounded host pinned offload slab policy: cap per-rank slab to <=35% of MemAvailable / local_world_size and <=96 GiB.
+HOST_OFFLOAD_MEM_FRACTION = 0.35
+MAX_HOST_OFFLOAD_BYTES_PER_RANK = 96 * 1024**3
 
 _ENV_VAR = "HALO_TAPE_SAC"
+_OFFLOAD_ENV_VAR = "HALO_TAPE_SAC_OFFLOAD"
 _CONTROLLER_ATTR = "_halo_tape_sac_controller"
 _TIER_ATTR = "_halo_tape_sac_tier"
+_OFFLOAD_SLOT_ATTR = "_halo_tape_sac_offload_slot"
 
 _tls = threading.local()
 
@@ -94,6 +102,34 @@ class LayerTier(IntEnum):
     TIER_1 = 1  # Uncheckpointed + saved_tensors_hooks eviction of <10 FLOP/B intermediates
     TIER_2 = 2  # Attention uncheckpointed (Tier-1) + MLP sub-block checkpointed
     TIER_F = 3  # Full whole-layer checkpointing (+0 extra VRAM)
+    TIER_1_OFFLOAD = 4  # Tier-1 + slack-bounded async PCIe pinned-host offload of large MLP tensor (e.g. gate_up)
+
+
+def _read_proc_mem_available_bytes() -> int:
+    """Read Linux ``/proc/meminfo`` ``MemAvailable`` in bytes (returns 0 on non-Linux hosts)."""
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) * 1024
+    except OSError:
+        return 0
+    return 0
+
+
+def _default_host_offload_budget_bytes() -> int:
+    """Conservative per-rank pinned host offload budget derived from live ``MemAvailable`` and ``LOCAL_WORLD_SIZE``."""
+    mem_avail = _read_proc_mem_available_bytes()
+    if mem_avail <= 0:
+        return 0
+    try:
+        local_ws = max(1, int(os.environ.get("LOCAL_WORLD_SIZE", "1")))
+    except ValueError:
+        local_ws = 1
+    per_rank = int(mem_avail * HOST_OFFLOAD_MEM_FRACTION) // local_ws
+    return max(0, min(per_rank, MAX_HOST_OFFLOAD_BYTES_PER_RANK))
 
 
 @dataclass(frozen=True)
@@ -106,6 +142,7 @@ class MemoryReader:
     reset_peak: Callable[[], None]
     non_torch: Callable[[], int]
     total_device_bytes: Callable[[], int]
+    host_offload_budget: Callable[[], int] = _default_host_offload_budget_bytes
 
 
 def _cuda_non_torch_bytes() -> int:
@@ -143,6 +180,8 @@ class CalibrationReading:
     base_alloc_bytes: int
     cal_tokens: int
     total_device_bytes: int
+    layer_offload_bytes: int = 0
+    host_offload_budget_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -154,11 +193,19 @@ class TapeSACPlan:
     budget_bytes: int
     extra_bytes: int
     counts: tuple[int, int, int, int]  # (n_tier0, n_tier1, n_tier2, n_tierF)
+    n_offload: int = 0
+    offload_slot_bytes: int = 0
 
 
 def tape_sac_env_enabled() -> bool:
     """Whether ``HALO_TAPE_SAC`` permits TapeSAC (enabled by default; set ``0``/``false``/``off`` to disable)."""
     raw = os.environ.get(_ENV_VAR, "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
+def tape_sac_offload_env_enabled() -> bool:
+    """Whether ``HALO_TAPE_SAC_OFFLOAD`` permits PCIe pinned-host ``TIER_1_OFFLOAD`` (enabled by default)."""
+    raw = os.environ.get(_OFFLOAD_ENV_VAR, "1").strip().lower()
     return raw not in ("0", "false", "off", "no")
 
 
@@ -184,12 +231,212 @@ def _tensor_storage_key(tensor: torch.Tensor) -> tuple[int, int, torch.dtype]:
     return (int(storage.data_ptr()), int(storage.nbytes()), tensor.dtype)
 
 
+class _PinnedHostOffloadPool:
+    """Pre-allocated bounded pinned host slab + 2-slot double-buffered GPU staging ring for ``TIER_1_OFFLOAD``.
+
+    Allocates ONE flat pinned uint8 slab once (zero per-step ``cudaHostAlloc`` / ``pin_memory()`` stalls during
+    training steps) and synchronizes D2H/H2D transfers strictly with non-blocking CUDA events on dedicated streams.
+    Works synchronously on CPU devices as well for deterministic unit tests."""
+
+    def __init__(self) -> None:
+        self._device: torch.device | None = None
+        self._slab: torch.Tensor | None = None
+        self._slab_bytes: int = 0
+        self._slot_bytes: int = 0
+        self._num_slots: int = 0
+        self._staging_gpu: list[torch.Tensor] = []
+        self._offload_stream: Any = None
+        self._prefetch_stream: Any = None
+        self._d2h_events: list[Any] = []
+        self._h2d_events: list[Any] = []
+        self._slot_free_events: list[Any] = []
+        self._records: dict[int, _OffloadedRecord] = {}
+
+    @property
+    def slab_alloc_count(self) -> int:
+        return getattr(self, "_alloc_count", 0)
+
+    def ensure_capacity(self, *, num_slots: int, slot_bytes: int, device: torch.device) -> None:
+        """Ensure pinned slab holds ``num_slots * slot_bytes`` and 2 GPU staging slots hold ``slot_bytes`` each."""
+        if num_slots <= 0 or slot_bytes <= 0:
+            self.release_staging()
+            return
+        total_bytes = num_slots * slot_bytes
+        is_cuda = device.type == "cuda" and torch.cuda.is_available()
+        if self._slab is None or self._slab_bytes < total_bytes or self._device != device:
+            self._slab = torch.empty(total_bytes, dtype=torch.uint8, pin_memory=is_cuda)
+            self._slab_bytes = total_bytes
+            self._alloc_count = getattr(self, "_alloc_count", 0) + 1
+        if (
+            len(self._staging_gpu) != 2
+            or self._staging_gpu[0].numel() < slot_bytes
+            or self._staging_gpu[0].device != device
+        ):
+            self._staging_gpu = [torch.empty(slot_bytes, dtype=torch.uint8, device=device) for _ in range(2)]
+        if is_cuda and (self._device != device or self._offload_stream is None):
+            with torch.cuda.device(device):
+                self._offload_stream = torch.cuda.Stream(device=device)
+                self._prefetch_stream = torch.cuda.Stream(device=device)
+                self._slot_free_events = [torch.cuda.Event(), torch.cuda.Event()]
+                self._d2h_events = []
+                self._h2d_events = []
+        if is_cuda and len(self._d2h_events) < num_slots:
+            with torch.cuda.device(device):
+                while len(self._d2h_events) < num_slots:
+                    self._d2h_events.append(torch.cuda.Event())
+                    self._h2d_events.append(torch.cuda.Event())
+        self._device = device
+        self._slot_bytes = slot_bytes
+        self._num_slots = num_slots
+
+    def release_staging(self) -> None:
+        """Drop transient GPU staging buffers when a step has zero offload layers."""
+        self._staging_gpu.clear()
+        self._records.clear()
+
+    def begin_step(self) -> None:
+        self._records.clear()
+        if self._device is not None and self._device.type == "cuda" and self._slot_free_events:
+            stream = torch.cuda.current_stream(self._device)
+            for evt in self._slot_free_events:
+                evt.record(stream)
+
+    def host_slice(self, slot_id: int, nbytes: int) -> torch.Tensor:
+        assert self._slab is not None and 0 <= slot_id < self._num_slots and nbytes <= self._slot_bytes
+        start = slot_id * self._slot_bytes
+        return self._slab[start : start + nbytes]
+
+    def launch_d2h(self, slot_id: int, tensor: torch.Tensor, expected_nbytes: int) -> torch.Tensor:
+        """Copy contiguous root GPU/CPU ``tensor`` asynchronously to pinned host slice ``slot_id``."""
+        nbytes = tensor.numel() * tensor.element_size()
+        if nbytes != expected_nbytes:
+            raise RuntimeError(
+                f"TapeSAC offload size mismatch for slot {slot_id}: tensor has {nbytes} B, expected {expected_nbytes} B."
+            )
+        host_dst = self.host_slice(slot_id, nbytes)
+        src_u8 = tensor.detach().contiguous().view(torch.uint8).reshape(-1)
+        if tensor.is_cuda and self._offload_stream is not None:
+            compute_stream = torch.cuda.current_stream(tensor.device)
+            ready_evt = torch.cuda.Event()
+            ready_evt.record(compute_stream)
+            offload_stream = self._offload_stream
+            offload_stream.wait_event(ready_evt)
+            with torch.cuda.stream(offload_stream):
+                host_dst.copy_(src_u8, non_blocking=True)
+                self._d2h_events[slot_id].record(offload_stream)
+            tensor.record_stream(offload_stream)
+        else:
+            host_dst.copy_(src_u8)
+        return host_dst
+
+    def register_record(self, slot_id: int, record: _OffloadedRecord) -> None:
+        self._records[slot_id] = record
+
+    def mark_ring_slot_free(self, ring_idx: int) -> None:
+        """Record on ``compute_stream`` that backward finished all reads of ``staging_gpu[ring_idx]``."""
+        if self._device is not None and self._device.type == "cuda" and self._slot_free_events:
+            self._slot_free_events[ring_idx & 1].record(torch.cuda.current_stream(self._device))
+
+    def prefetch_slot(self, slot_id: int) -> None:
+        """Launch non-blocking H2D prefetch for ``slot_id`` into ``staging_gpu[slot_id & 1]`` on ``prefetch_stream``."""
+        record = self._records.get(slot_id)
+        if record is None or record.prefetched or record.host_slice is None:
+            return
+        ring_idx = slot_id & 1
+        dst_u8 = self._staging_gpu[ring_idx][: record.nbytes]
+        if record.device.type == "cuda" and self._prefetch_stream is not None:
+            pf_stream = self._prefetch_stream
+            pf_stream.wait_event(self._d2h_events[slot_id])
+            pf_stream.wait_event(self._slot_free_events[ring_idx])
+            with torch.cuda.stream(pf_stream):
+                dst_u8.copy_(record.host_slice, non_blocking=True)
+                self._h2d_events[slot_id].record(pf_stream)
+        else:
+            dst_u8.copy_(record.host_slice)
+        record.gpu_view = dst_u8.view(record.dtype).as_strided(record.shape, record.stride, 0)
+        record.prefetched = True
+
+    def materialize_slot(self, record: _OffloadedRecord) -> torch.Tensor:
+        """Wait on the H2D event (0.0 ms when prefetched 1 layer ahead) and return the GPU view."""
+        if not record.prefetched:
+            self.prefetch_slot(record.slot_id)
+        assert record.gpu_view is not None
+        if record.device.type == "cuda" and self._prefetch_stream is not None:
+            torch.cuda.current_stream(record.device).wait_event(self._h2d_events[record.slot_id])
+        return record.gpu_view
+
+
+class _OffloadedRecord:
+    """Shared handle for one offloaded tensor (e.g. ``gate_up``) consumed by both ``SwiGLU`` and ``down_in`` replay."""
+
+    __slots__ = (
+        "pool",
+        "slot_id",
+        "shape",
+        "stride",
+        "dtype",
+        "nbytes",
+        "device",
+        "host_slice",
+        "gpu_view",
+        "prefetched",
+    )
+
+    def __init__(
+        self,
+        pool: _PinnedHostOffloadPool,
+        slot_id: int,
+        shape: tuple[int, ...],
+        stride: tuple[int, ...],
+        dtype: torch.dtype,
+        nbytes: int,
+        device: torch.device,
+    ) -> None:
+        self.pool = pool
+        self.slot_id = slot_id
+        self.shape = shape
+        self.stride = stride
+        self.dtype = dtype
+        self.nbytes = nbytes
+        self.device = device
+        self.host_slice: torch.Tensor | None = None
+        self.gpu_view: torch.Tensor | None = None
+        self.prefetched: bool = False
+
+    def ensure_d2h_launched(self, root_tensor: torch.Tensor) -> None:
+        if self.host_slice is None:
+            self.host_slice = self.pool.launch_d2h(self.slot_id, root_tensor, self.nbytes)
+            self.pool.register_record(self.slot_id, self)
+
+    def materialize(self) -> torch.Tensor:
+        return self.pool.materialize_slot(self)
+
+
+class _OffloadToken:
+    """Lightweight placeholder returned by ``TapeSACRegion._pack`` for an offloaded saved tensor."""
+
+    __slots__ = ("record", "shape", "stride", "offset")
+
+    def __init__(
+        self,
+        record: _OffloadedRecord,
+        shape: tuple[int, ...],
+        stride: tuple[int, ...],
+        offset: int,
+    ) -> None:
+        self.record = record
+        self.shape = shape
+        self.stride = stride
+        self.offset = offset
+
+
 class _TensorHandle:
-    """Reference to an input captured by a replay recipe: either a direct kept tensor or a chained parent recipe."""
+    """Reference to an input captured by a replay recipe: a kept tensor, a chained recipe, or an offloaded record."""
 
     __slots__ = (
         "_tensor",
         "_recipe",
+        "_offload_record",
         "_output_idx",
         "_shape",
         "_stride",
@@ -203,6 +450,7 @@ class _TensorHandle:
         *,
         tensor: torch.Tensor | None = None,
         recipe: _ReplayRecipe | None = None,
+        offload_record: _OffloadedRecord | None = None,
         output_idx: int = 0,
         shape: tuple[int, ...] = (),
         stride: tuple[int, ...] = (),
@@ -211,18 +459,22 @@ class _TensorHandle:
     ) -> None:
         self._tensor = tensor
         self._recipe = recipe
+        self._offload_record = offload_record
         self._output_idx = output_idx
         self._shape = shape
         self._stride = stride
         self._offset = offset
         self.is_recipe = recipe is not None
-        self.is_free_to_capture = is_free_to_capture or (recipe is not None)
+        self.is_free_to_capture = is_free_to_capture or (recipe is not None) or (offload_record is not None)
 
     def mark_packed(self) -> None:
         if self._recipe is not None:
             self._recipe.mark_packed()
 
     def materialize(self) -> torch.Tensor:
+        if self._offload_record is not None:
+            base = self._offload_record.materialize()
+            return _reapply_view(base, self._shape, self._stride, self._offset)
         if self._recipe is None:
             assert self._tensor is not None
             return self._tensor
@@ -345,14 +597,25 @@ class TapeSACRegion:
     while accumulating the unique byte size of all registered storages that would be evicted in Tier-1.
     """
 
-    def __init__(self, *, dry_run: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        dry_run: bool = False,
+        offload_pool: _PinnedHostOffloadPool | None = None,
+        offload_slot_id: int = -1,
+    ) -> None:
         self.dry_run = dry_run
         self.evict_enabled = not dry_run
+        self._offload_pool = offload_pool
+        self._offload_slot_id = offload_slot_id
         self._registry: dict[tuple[int, int, torch.dtype], tuple[_ReplayRecipe | None, int]] = {}
+        self._offload_registry: dict[tuple[int, int, torch.dtype], tuple[_OffloadedRecord, torch.Tensor]] = {}
         self._kept_keys: set[tuple[int, int, torch.dtype]] = set()
         self._live_refs: list[torch.Tensor] = []
         self._evicted_storages: set[int] = set()
+        self._offload_storages: set[int] = set()
         self.evictable_bytes: int = 0
+        self.offloadable_bytes: int = 0
         self.evicted_count: int = 0
         self._hooks: torch.autograd.graph.saved_tensors_hooks | None = None
 
@@ -363,11 +626,55 @@ class TapeSACRegion:
         self._kept_keys.add(_tensor_storage_key(tensor))
         self._live_refs.append(tensor)
 
+    def register_offload(self, tensor: torch.Tensor) -> None:
+        """Mark a large contiguous intermediate (e.g. MLP ``gate_up``) as eligible for PCIe pinned-host offload.
+        In ``dry_run`` (Step-2 calibration), records its byte size without offloading; in ``TIER_1_OFFLOAD``,
+        registers an :class:`_OffloadedRecord` so ``_pack`` offloads it asynchronously and ``capture`` chains onto it."""
+        if tensor.numel() == 0 or not tensor.is_contiguous() or tensor.storage_offset() != 0:
+            return
+        storage_nbytes = int(tensor.untyped_storage().nbytes())
+        if storage_nbytes != tensor.numel() * tensor.element_size():
+            return
+        key = (int(tensor.untyped_storage().data_ptr()), storage_nbytes, tensor.dtype)
+        if key in self._kept_keys:
+            return
+        if self.dry_run:
+            if key[0] not in self._offload_storages:
+                self._offload_storages.add(key[0])
+                self.offloadable_bytes += storage_nbytes
+            return
+        if self._offload_pool is None or self._offload_slot_id < 0 or self._offload_registry:
+            return
+        if storage_nbytes > self._offload_pool._slot_bytes:
+            return
+        record = _OffloadedRecord(
+            pool=self._offload_pool,
+            slot_id=self._offload_slot_id,
+            shape=tuple(tensor.shape),
+            stride=tensor.stride(),
+            dtype=tensor.dtype,
+            nbytes=storage_nbytes,
+            device=tensor.device,
+        )
+        self._offload_registry[key] = (record, tensor)
+        self._live_refs.append(tensor)
+
     def capture(self, tensor: torch.Tensor) -> _TensorHandle:
-        """Capture ``tensor`` for a downstream recipe: chains onto its registered recipe if one exists, otherwise
-        captures the raw tensor directly."""
+        """Capture ``tensor`` for a downstream recipe: chains onto its registered recipe or offload record if one
+        exists, otherwise captures the raw tensor directly."""
         if tensor.numel() > 0:
             key = _tensor_storage_key(tensor)
+            offload_entry = self._offload_registry.get(key)
+            if offload_entry is not None:
+                offload_rec, root_tensor = offload_entry
+                offload_rec.ensure_d2h_launched(root_tensor)
+                return _TensorHandle(
+                    offload_record=offload_rec,
+                    shape=tuple(tensor.shape),
+                    stride=tensor.stride(),
+                    offset=int(tensor.storage_offset()),
+                    is_free_to_capture=True,
+                )
             entry = self._registry.get(key)
             if entry is not None:
                 recipe, output_idx = entry
@@ -430,6 +737,16 @@ class TapeSACRegion:
         if tensor.numel() == 0:
             return tensor
         key = _tensor_storage_key(tensor)
+        offload_entry = self._offload_registry.get(key)
+        if offload_entry is not None:
+            offload_rec, root_tensor = offload_entry
+            offload_rec.ensure_d2h_launched(root_tensor)
+            return _OffloadToken(
+                record=offload_rec,
+                shape=tuple(tensor.shape),
+                stride=tensor.stride(),
+                offset=int(tensor.storage_offset()),
+            )
         entry = self._registry.get(key)
         if entry is None:
             return tensor
@@ -452,6 +769,9 @@ class TapeSACRegion:
 
     @staticmethod
     def _unpack(packed: Any) -> torch.Tensor:
+        if isinstance(packed, _OffloadToken):
+            base = packed.record.materialize()
+            return _reapply_view(base, packed.shape, packed.stride, packed.offset)
         if isinstance(packed, _PackedToken):
             base = packed.recipe.materialize(packed.output_idx)
             return _reapply_view(base, packed.shape, packed.stride, packed.offset)
@@ -499,9 +819,10 @@ class TapeSACRegion:
             stack = getattr(_tls, "region_stack", None)
             if stack and stack[-1] is self:
                 stack.pop()
-            # Release all live tensor pins and lookup tables immediately so evicted storages free now.
+            # Release all live tensor pins and lookup tables immediately so evicted/offloaded storages free now.
             self._live_refs.clear()
             self._registry.clear()
+            self._offload_registry.clear()
             self._kept_keys.clear()
         return False
 
@@ -564,6 +885,8 @@ def world_reduce_calibration(local: CalibrationReading) -> CalibrationReading:
             local.base_alloc_bytes,
             local.cal_tokens,
             -local.total_device_bytes,
+            local.layer_offload_bytes,
+            -local.host_offload_budget_bytes,
         ]
     )
     peak = reduced[0]
@@ -582,6 +905,8 @@ def world_reduce_calibration(local: CalibrationReading) -> CalibrationReading:
         base_alloc_bytes=reduced[9],
         cal_tokens=reduced[10],
         total_device_bytes=-reduced[11],
+        layer_offload_bytes=reduced[12],
+        host_offload_budget_bytes=-reduced[13],
     )
 
 
@@ -692,13 +1017,90 @@ def resolve_tape_sac_plan(
         predicted_peak = baseline_peak + extra_used
     # Place Tier-F on early layers (0..nf-1) and higher tiers on later layers (nf..num_layers-1).
     tiers = (LayerTier.TIER_F,) * nf + (LayerTier.TIER_2,) * n2 + (LayerTier.TIER_1,) * n1 + (LayerTier.TIER_0,) * n0
-    return TapeSACPlan(
+    hbm_plan = TapeSACPlan(
         tiers=tiers,
         predicted_peak_bytes=predicted_peak,
         budget_bytes=budget_bytes,
         extra_bytes=extra_used,
         counts=(n0, n1, n2, nf),
     )
+
+    # Slack-bounded PCIe Gen5 Tier-Offload: only considered when HBM alone cannot avoid recompute (nf > 0 or n2 > 0)
+    # and both host pinned budget and HBM staging headroom (2 * offload_bytes) exist.
+    offload_bytes = max(0, min(reading.layer_offload_bytes, delta_t1))
+    delta_t1_off = max(0, delta_t1 - offload_bytes)
+    staging_overhead = 2 * offload_bytes
+    if (
+        (nf > 0 or n2 > 0)
+        and tape_sac_offload_env_enabled()
+        and offload_bytes > 0
+        and delta_t1_off < delta_t1
+        and reading.host_offload_budget_bytes >= offload_bytes
+        and extra_budget > staging_overhead
+    ):
+        max_host_layers = reading.host_offload_budget_bytes // offload_bytes
+        rem_o = extra_budget - staging_overhead
+        n_off = (
+            min(num_layers, max_host_layers, rem_o // delta_t1_off)
+            if delta_t1_off > 0
+            else min(num_layers, max_host_layers)
+        )
+        rem_o -= n_off * delta_t1_off
+        nf_o = num_layers - n_off
+        n1_o = 0
+        n2_o = 0
+
+        # Fill any leftover layers not covered by host budget with HBM Tier-1 / Tier-2.
+        if nf_o > 0 and delta_t1 > 0 and rem_o >= delta_t1:
+            move_f1 = min(nf_o, rem_o // delta_t1)
+            nf_o -= move_f1
+            n1_o += move_f1
+            rem_o -= move_f1 * delta_t1
+        if allow_tier2 and nf_o > 0 and delta_t2 > 0 and delta_t2 < delta_t1 and rem_o >= delta_t2:
+            move_f2 = min(nf_o, rem_o // delta_t2)
+            nf_o -= move_f2
+            n2_o += move_f2
+            rem_o -= move_f2 * delta_t2
+        # If every layer avoids recompute (nf_o == n2_o == 0), upgrade Tier-Offload -> HBM Tier-1 with spare headroom.
+        if nf_o == 0 and n2_o == 0 and n_off > 0 and offload_bytes > 0:
+            zero_recomp_base = max(reading.head_phase_peak, reading.backward_peak - reading.layer_t0_bytes)
+            used_base = staging_overhead + n_off * delta_t1_off + n1_o * delta_t1
+            spare = max(0, budget_bytes - zero_recomp_base - used_base)
+            upgrade = min(n_off, spare // offload_bytes)
+            n_off -= upgrade
+            n1_o += upgrade
+
+        if n_off > 0:
+            v_off = DEFAULT_TIER1_OFFLOAD_WORK_FRAC
+            w_hbm = n0 * 1.0 + n1 * v_t1 + n2 * v_attn
+            w_off = n1_o * v_t1 + n_off * v_off + n2_o * v_attn
+            if w_off > w_hbm + 1e-6:
+                extra_o = staging_overhead + n1_o * delta_t1 + n_off * delta_t1_off + n2_o * delta_t2
+                if nf_o == 0 and n2_o == 0:
+                    pred_o = max(
+                        reading.head_phase_peak + extra_o,
+                        reading.backward_peak + extra_o - reading.layer_t0_bytes,
+                        reading.peak,
+                    )
+                else:
+                    pred_o = baseline_peak + extra_o
+                tiers_o = (
+                    (LayerTier.TIER_F,) * nf_o
+                    + (LayerTier.TIER_2,) * n2_o
+                    + (LayerTier.TIER_1_OFFLOAD,) * n_off
+                    + (LayerTier.TIER_1,) * n1_o
+                )
+                return TapeSACPlan(
+                    tiers=tiers_o,
+                    predicted_peak_bytes=pred_o,
+                    budget_bytes=budget_bytes,
+                    extra_bytes=extra_o,
+                    counts=(0, n1_o, n2_o, nf_o),
+                    n_offload=n_off,
+                    offload_slot_bytes=offload_bytes,
+                )
+
+    return hbm_plan
 
 
 def rescale_reading_for_step(
@@ -734,6 +1136,8 @@ def rescale_reading_for_step(
         base_alloc_bytes=cur_base_alloc,
         cal_tokens=cur_tokens,
         total_device_bytes=reading.total_device_bytes,
+        layer_offload_bytes=int(math.ceil(reading.layer_offload_bytes * token_ratio)),
+        host_offload_budget_bytes=reading.host_offload_budget_bytes,
     )
 
 
@@ -826,6 +1230,11 @@ def layer_tape_sac_tier(layer: nn.Module) -> LayerTier:
     return getattr(layer, _TIER_ATTR, LayerTier.TIER_F)
 
 
+def layer_tape_sac_offload_slot(layer: nn.Module) -> int:
+    """Return the pinned-host offload slot index for ``layer``, or ``-1`` when not offloading."""
+    return int(getattr(layer, _OFFLOAD_SLOT_ATTR, -1))
+
+
 def can_checkpoint_subblock(layer: nn.Module, tensor_arg: torch.Tensor) -> bool:
     """Whether ``layer._gradient_checkpointing_func`` can safely checkpoint a sub-block given ``tensor_arg``."""
     ckpt = getattr(layer, "_gradient_checkpointing_func", None)
@@ -872,11 +1281,58 @@ class TapeSACController:
         self._cal_t0_samples: list[int] = []
         self._cal_t1_samples: list[int] = []
         self._cal_t2_samples: list[int] = []
+        self._cal_offload_samples: list[int] = []
         self._cal_probed_mlp_types: set[type] = set()
 
-        # Single-GPU runtime emergency brake state for the current forward.
+        # Single-GPU runtime emergency brake and pinned-host offload coordinator state.
         self._active_layers: list[GradientCheckpointingLayer] = []
         self._emergency_triggered: bool = False
+        self._offload_pool = _PinnedHostOffloadPool()
+        self._offload_lead_layer_id: int = -1
+        self._offload_last_slot_id: int = -1
+
+    @property
+    def offload_pool(self) -> _PinnedHostOffloadPool:
+        return self._offload_pool
+
+    @property
+    def active_layers(self) -> list[GradientCheckpointingLayer]:
+        return self._active_layers
+
+    def open_layer_region(self, layer: nn.Module) -> TapeSACRegion:
+        """Create a :class:`TapeSACRegion` configured for ``layer``'s active tier (``TIER_1`` or ``TIER_1_OFFLOAD``)."""
+        slot_id = layer_tape_sac_offload_slot(layer)
+        if layer_tape_sac_tier(layer) == LayerTier.TIER_1_OFFLOAD and slot_id >= 0:
+            return TapeSACRegion(dry_run=False, offload_pool=self._offload_pool, offload_slot_id=slot_id)
+        return TapeSACRegion(dry_run=False)
+
+    def attach_offload_backward_hook(self, layer: nn.Module, output: torch.Tensor) -> None:
+        """Register a lightweight 1-layer-ahead backward prefetch hook on ``output`` when ``TIER_1_OFFLOAD`` is active."""
+        if not output.requires_grad or self._offload_last_slot_id < 0:
+            return
+        pool = self._offload_pool
+        slot_id = layer_tape_sac_offload_slot(layer)
+        if slot_id >= 0:
+            last_slot = self._offload_last_slot_id
+
+            def _on_offload_layer_bwd(_grad, _s=slot_id, _last=last_slot, _p=pool):
+                # Layer (_s + 1)'s backward has now completely enqueued on compute_stream -> release its ring slot.
+                if _s < _last:
+                    _p.mark_ring_slot_free((_s + 1) & 1)
+                _p.prefetch_slot(_s)
+                if _s > 0:
+                    _p.prefetch_slot(_s - 1)
+                return None
+
+            output.register_hook(_on_offload_layer_bwd)
+        elif id(layer) == self._offload_lead_layer_id:
+            last_slot = self._offload_last_slot_id
+
+            def _on_lead_layer_bwd(_grad, _last=last_slot, _p=pool):
+                _p.prefetch_slot(_last)
+                return None
+
+            output.register_hook(_on_lead_layer_bwd)
 
     @property
     def disabled_reason(self) -> str | None:
@@ -929,6 +1385,8 @@ class TapeSACController:
         layer_t0 = max(self._cal_t0_samples)
         layer_t1 = max(self._cal_t1_samples) if self._cal_t1_samples else layer_t0
         layer_t2 = max(self._cal_t2_samples) if self._cal_t2_samples else layer_t1
+        layer_offload = max(self._cal_offload_samples) if self._cal_offload_samples else 0
+        host_offload_budget = max(0, int(self._reader.host_offload_budget()))
         head_peak = self._cal_head_phase_peak if self._cal_head_phase_peak > 0 else peak
         bwd_peak = max(self._cal_backward_peak, head_peak) if self._cal_backward_peak > 0 else peak
 
@@ -945,6 +1403,8 @@ class TapeSACController:
             base_alloc_bytes=self._cal_base_alloc,
             cal_tokens=max(self._cal_tokens, 1),
             total_device_bytes=total_bytes,
+            layer_offload_bytes=layer_offload,
+            host_offload_budget_bytes=host_offload_budget,
         )
         world_reading = world_reduce_calibration(local_reading)
         self._cal_reading = world_reading
@@ -961,12 +1421,13 @@ class TapeSACController:
 
         if is_global_main_process():
             n0, n1, n2, nf = self._base_plan.counts
+            n_off = self._base_plan.n_offload
             gib = 1024.0**3
             mib = 1024.0**2
             logger.info(
                 "TapeSAC calibrated (%dL, ep=%s, tokens=%d): base_peak=%.2fGiB (res=%.2fGiB, non_torch=%.2fGiB) "
-                "budget=%.2fGiB | layer T0=%.1fMiB T1=%.1fMiB T2=%.1fMiB in=%.1fMiB | "
-                "plan T0=%d T1=%d T2=%d TF=%d (pred=%.2fGiB / %.1fGiB)",
+                "budget=%.2fGiB | layer T0=%.1fMiB T1=%.1fMiB T2=%.1fMiB off=%.1fMiB in=%.1fMiB | "
+                "plan T0=%d T1=%d TOff=%d T2=%d TF=%d (pred=%.2fGiB / %.1fGiB, host_cap=%.1fGiB)",
                 self._num_layers,
                 self._is_ep,
                 world_reading.cal_tokens,
@@ -977,13 +1438,16 @@ class TapeSACController:
                 world_reading.layer_t0_bytes / mib,
                 world_reading.layer_t1_bytes / mib,
                 world_reading.layer_t2_bytes / mib,
+                world_reading.layer_offload_bytes / mib,
                 world_reading.layer_input_bytes / mib,
                 n0,
                 n1,
+                n_off,
                 n2,
                 nf,
                 self._base_plan.predicted_peak_bytes / gib,
                 world_reading.total_device_bytes / gib,
+                world_reading.host_offload_budget_bytes / gib,
             )
 
     def _wrap_calibration_checkpoint(self, layer: GradientCheckpointingLayer, checkpoint: Callable) -> Callable:
@@ -1030,6 +1494,8 @@ class TapeSACController:
             self._cal_t0_samples.append(t0)
             self._cal_t1_samples.append(t1)
             self._cal_t2_samples.append(min(t2, t1))
+            if probe_ctx.region.offloadable_bytes > 0:
+                self._cal_offload_samples.append(probe_ctx.region.offloadable_bytes)
         else:
             output = function(*args, **kwargs)
             t0 = max(0, self._reader.allocated() - start)
@@ -1057,9 +1523,11 @@ class TapeSACController:
             if found:
                 layer.gradient_checkpointing = True
                 setattr(layer, _TIER_ATTR, LayerTier.TIER_F)
-        # Downgrade current layer: Tier-0 -> Tier-1 (or Tier-2 if allowed), Tier-1 -> Tier-2.
-        if self._allow_tier2 and cur_tier in (LayerTier.TIER_0, LayerTier.TIER_1):
+                setattr(layer, _OFFLOAD_SLOT_ATTR, -1)
+        # Downgrade current layer: Tier-0/1/1-Offload -> Tier-2 if allowed, else Tier-1.
+        if self._allow_tier2 and cur_tier in (LayerTier.TIER_0, LayerTier.TIER_1, LayerTier.TIER_1_OFFLOAD):
             setattr(current_layer, _TIER_ATTR, LayerTier.TIER_2)
+            setattr(current_layer, _OFFLOAD_SLOT_ATTR, -1)
             return LayerTier.TIER_2
         if cur_tier == LayerTier.TIER_0:
             setattr(current_layer, _TIER_ATTR, LayerTier.TIER_1)
@@ -1117,6 +1585,7 @@ class TapeSACController:
             self._cal_t0_samples.clear()
             self._cal_t1_samples.clear()
             self._cal_t2_samples.clear()
+            self._cal_offload_samples.clear()
             self._cal_probed_mlp_types.clear()
             self._reader.reset_peak()
 
@@ -1164,20 +1633,81 @@ class TapeSACController:
             )
 
         # Fast exit when the plan keeps every layer on Tier-F (e.g. tight 816B B300 or batch=max): zero mutation!
-        if step_plan.counts[3] == len(layers):
+        if step_plan.counts[3] == len(layers) and step_plan.n_offload == 0:
+            self._offload_pool.release_staging()
             yield step_plan
             return
 
         orig_flags = [layer.gradient_checkpointing for layer in layers]
         self._active_layers = layers
         self._emergency_triggered = False
+        self._offload_lead_layer_id = -1
+        self._offload_last_slot_id = -1
+
+        if step_plan.n_offload > 0 and step_plan.offload_slot_bytes > 0:
+            layer_dev = next((p.device for p in layers[0].parameters()), torch.device("cpu"))
+            try:
+                self._offload_pool.ensure_capacity(
+                    num_slots=step_plan.n_offload,
+                    slot_bytes=step_plan.offload_slot_bytes,
+                    device=layer_dev,
+                )
+                self._offload_pool.begin_step()
+            except Exception as exc:
+                self._offload_pool.release_staging()
+                if is_global_main_process():
+                    logger.warning(
+                        "TapeSAC pinned-host offload allocation failed (%s: %s); falling back to HBM-only plan.",
+                        type(exc).__name__,
+                        exc,
+                    )
+                self._cal_reading = CalibrationReading(
+                    **{**self._cal_reading.__dict__, "host_offload_budget_bytes": 0}
+                )
+                self._base_plan = resolve_tape_sac_plan(
+                    self._cal_reading,
+                    len(layers),
+                    is_ep=self._is_ep,
+                    allow_tier2=self._allow_tier2,
+                    attn_work_frac=self._attn_work_frac,
+                )
+                eff_fallback = rescale_reading_for_step(
+                    self._cal_reading,
+                    cur_tokens=world_tokens,
+                    cur_base_alloc=world_base_alloc,
+                )
+                step_plan = resolve_tape_sac_plan(
+                    eff_fallback,
+                    len(layers),
+                    is_ep=self._is_ep,
+                    allow_tier2=self._allow_tier2,
+                    attn_work_frac=self._attn_work_frac,
+                )
+                if step_plan.counts[3] == len(layers):
+                    self._active_layers = []
+                    yield step_plan
+                    return
+        else:
+            self._offload_pool.release_staging()
+
         prev_ctrl = getattr(_tls, "active_controller", None)
         _tls.active_controller = self
         try:
-            for layer, tier in zip(layers, step_plan.tiers, strict=True):
+            next_slot = 0
+            last_offload_idx = -1
+            for idx, (layer, tier) in enumerate(zip(layers, step_plan.tiers, strict=True)):
                 setattr(layer, _TIER_ATTR, tier)
-                # Tier-0/1/2 bypass outer whole-layer checkpointing; Tier-2 checkpoints its MLP sub-block internally.
+                if tier == LayerTier.TIER_1_OFFLOAD:
+                    setattr(layer, _OFFLOAD_SLOT_ATTR, next_slot)
+                    next_slot += 1
+                    last_offload_idx = idx
+                else:
+                    setattr(layer, _OFFLOAD_SLOT_ATTR, -1)
+                # Tier-0/1/1-Offload/2 bypass outer whole-layer checkpointing; Tier-2 checkpoints MLP internally.
                 layer.gradient_checkpointing = tier == LayerTier.TIER_F
+            self._offload_last_slot_id = next_slot - 1
+            if last_offload_idx >= 0 and last_offload_idx + 1 < len(layers):
+                self._offload_lead_layer_id = id(layers[last_offload_idx + 1])
             yield step_plan
         finally:
             _tls.active_controller = prev_ctrl
@@ -1185,6 +1715,7 @@ class TapeSACController:
             for layer, orig_flag in zip(layers, orig_flags, strict=True):
                 layer.gradient_checkpointing = orig_flag
                 setattr(layer, _TIER_ATTR, LayerTier.TIER_F)
+                setattr(layer, _OFFLOAD_SLOT_ATTR, -1)
 
 
 def get_tape_sac_controller(

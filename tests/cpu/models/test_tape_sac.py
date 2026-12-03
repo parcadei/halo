@@ -301,6 +301,12 @@ def test_dynamic_rescaling_handles_delayed_optimizer_state_allocation():
 def test_world_reduce_calibration_takes_conservative_extrema(monkeypatch):
     r0 = _make_glimmer_reading(peak_gib=58.0, reserved_gib=60.0, non_torch_gib=2.0, total_gib=141.0)
     r1 = _make_glimmer_reading(peak_gib=64.0, reserved_gib=70.0, non_torch_gib=4.0, total_gib=140.0)
+    r0 = CalibrationReading(
+        **{**r0.__dict__, "layer_offload_bytes": int(0.3 * GIB), "host_offload_budget_bytes": int(96 * GIB)}
+    )
+    r1 = CalibrationReading(
+        **{**r1.__dict__, "layer_offload_bytes": int(0.4 * GIB), "host_offload_budget_bytes": int(64 * GIB)}
+    )
 
     def _fake_rank_max(values: list[int], group=None) -> list[int]:
         # Simulate MAX across r0 (already in values) and r1.
@@ -318,6 +324,8 @@ def test_world_reduce_calibration_takes_conservative_extrema(monkeypatch):
             r1.base_alloc_bytes,
             r1.cal_tokens,
             -r1.total_device_bytes,
+            r1.layer_offload_bytes,
+            -r1.host_offload_budget_bytes,
         ]
         return [max(a, b) for a, b in zip(values, r1_vec, strict=True)]
 
@@ -327,6 +335,8 @@ def test_world_reduce_calibration_takes_conservative_extrema(monkeypatch):
     assert reduced.non_torch_bytes == r1.non_torch_bytes
     assert reduced.total_device_bytes == r1.total_device_bytes
     assert reduced.reserved_peak >= r1.reserved_peak
+    assert reduced.layer_offload_bytes == r1.layer_offload_bytes
+    assert reduced.host_offload_budget_bytes == r1.host_offload_budget_bytes
 
 
 # --- 3. TapeSACRegion Mechanics: Chained, Paired Refcount, Views, Anti-ABA -------------------------------------------
@@ -1113,3 +1123,140 @@ def test_controller_multi_rank_multimodal_consensus_and_step_memory_probe_opt_ou
     with ctrl_probe.step_context(tokens=4096) as plan2:
         assert plan2 is None
         assert ctrl_probe.disabled_reason is not None and "StepMemoryProbe" in ctrl_probe.disabled_reason
+
+
+def test_resolve_plan_tier1_offload_slack_budget_and_opt_out(monkeypatch):
+    """Slack-bounded PCIe Gen5 ``TIER_1_OFFLOAD`` skips offload when HBM already fits (4k), promotes all 52 layers
+    at 8k within strict HBM+host bounds, caps cleanly at 32k/tight-VRAM, and honors ``HALO_TAPE_SAC_OFFLOAD=0``."""
+    # 1. 4k Muse-Glimmer-30B: already fits 52/52 Tier-0 in HBM -> MUST NOT offload (n_offload == 0).
+    cal_4k = CalibrationReading(
+        peak=int(61.9 * GIB),
+        head_phase_peak=int(61.9 * GIB),
+        backward_peak=int(63.9 * GIB),
+        layer_t0_bytes=int(1090.0 * MIB),
+        layer_t1_bytes=int(640.0 * MIB),
+        layer_t2_bytes=int(310.0 * MIB),
+        layer_input_bytes=int(52.0 * MIB),
+        reserved_peak=int(64.0 * GIB),
+        non_torch_bytes=int(1.0 * GIB),
+        base_alloc_bytes=int(58.0 * GIB),
+        cal_tokens=4096,
+        total_device_bytes=int(139.8 * GIB),
+        layer_offload_bytes=int(312.0 * MIB),
+        host_offload_budget_bytes=int(64.0 * GIB),
+    )
+    plan_4k = resolve_tape_sac_plan(cal_4k, num_layers=52, is_ep=False)
+    assert plan_4k.n_offload == 0
+    assert plan_4k.counts == (52, 0, 0, 0)
+
+    # 2. 8k Muse-Glimmer-30B: HBM Tier-1 alone forces Tier-F recompute; offloading gate_up (624 MiB) lets all 52
+    # layers avoid recompute while staying strictly inside HBM budget (including 2*slot staging) and host RAM cap!
+    cal_8k = rescale_reading_for_step(cal_4k, cur_tokens=8192, cur_base_alloc=cal_4k.base_alloc_bytes)
+    assert cal_8k.layer_offload_bytes == int(624.0 * MIB)
+    assert cal_8k.host_offload_budget_bytes == int(64.0 * GIB)
+    plan_8k = resolve_tape_sac_plan(cal_8k, num_layers=52, is_ep=False)
+    assert plan_8k.n_offload > 0
+    assert plan_8k.counts[3] == 0 and plan_8k.counts[2] == 0
+    assert plan_8k.predicted_peak_bytes <= plan_8k.budget_bytes
+    assert plan_8k.n_offload * plan_8k.offload_slot_bytes <= cal_8k.host_offload_budget_bytes
+
+    # 3. 32k with tight host cap (16 GiB): respects host cap AND HBM budget simultaneously!
+    cal_32k_tight_host = CalibrationReading(
+        **{
+            **rescale_reading_for_step(cal_4k, cur_tokens=32768, cur_base_alloc=cal_4k.base_alloc_bytes).__dict__,
+            "host_offload_budget_bytes": int(16.0 * GIB),
+        }
+    )
+    plan_32k = resolve_tape_sac_plan(cal_32k_tight_host, num_layers=52, is_ep=False)
+    assert plan_32k.predicted_peak_bytes <= plan_32k.budget_bytes
+    assert plan_32k.n_offload * plan_32k.offload_slot_bytes <= int(16.0 * GIB)
+
+    # 4. Tight 816B EP8 B300 (<8 GiB free -> extra_budget == 0): MUST keep 0 offload and 100% Tier-F.
+    cal_spark = CalibrationReading(
+        peak=int(260.9 * GIB),
+        head_phase_peak=int(260.9 * GIB),
+        backward_peak=int(261.5 * GIB),
+        layer_t0_bytes=int(1800.0 * MIB),
+        layer_t1_bytes=int(1200.0 * MIB),
+        layer_t2_bytes=int(450.0 * MIB),
+        layer_input_bytes=int(64.0 * MIB),
+        reserved_peak=int(264.0 * GIB),
+        non_torch_bytes=int(2.0 * GIB),
+        base_alloc_bytes=int(255.0 * GIB),
+        cal_tokens=4096,
+        total_device_bytes=int(268.6 * GIB),
+        layer_offload_bytes=int(600.0 * MIB),
+        host_offload_budget_bytes=int(64.0 * GIB),
+    )
+    plan_spark = resolve_tape_sac_plan(cal_spark, num_layers=64, is_ep=True)
+    assert plan_spark.n_offload == 0
+    assert plan_spark.counts == (0, 0, 0, 64)
+
+    # 5. HALO_TAPE_SAC_OFFLOAD=0 disables Tier-Offload cleanly.
+    monkeypatch.setenv("HALO_TAPE_SAC_OFFLOAD", "0")
+    plan_8k_disabled = resolve_tape_sac_plan(cal_8k, num_layers=52, is_ep=False)
+    assert plan_8k_disabled.n_offload == 0
+    assert all(t != LayerTier.TIER_1_OFFLOAD for t in plan_8k_disabled.tiers)
+
+
+def test_tier1_offload_region_bitwise_parity_and_single_slab_reuse():
+    """End-to-end ``TIER_1_OFFLOAD`` forward+backward across 3 consecutive steps produces bitwise-identical outputs
+    and gradients to eager while reusing ONE pre-allocated host slab with zero per-step reallocation."""
+    torch.manual_seed(13)
+    w_gu = nn.Parameter(torch.randn(32, 16))
+    w_down = nn.Parameter(torch.randn(16, 16))
+
+    pool = tape_sac._PinnedHostOffloadPool()
+    slot_bytes = 2 * 6 * 32 * 4  # [B=2, S=6, 2*I=32] fp32
+    pool.ensure_capacity(num_slots=3, slot_bytes=slot_bytes, device=torch.device("cpu"))
+
+    for step in range(3):
+        x_ref = torch.randn(2, 6, 16, requires_grad=True)
+        x_off = x_ref.detach().clone().requires_grad_(True)
+        w_gu_ref = nn.Parameter(w_gu.detach().clone())
+        w_down_ref = nn.Parameter(w_down.detach().clone())
+        w_gu_off = nn.Parameter(w_gu.detach().clone())
+        w_down_off = nn.Parameter(w_down.detach().clone())
+
+        # Eager reference across 3 layers.
+        h_ref = x_ref
+        for _ in range(3):
+            gu = F.linear(h_ref, w_gu_ref)
+            g, u = gu.chunk(2, dim=-1)
+            h_ref = h_ref + F.linear(F.silu(g) * u, w_down_ref)
+        h_ref.pow(2).mean().backward()
+
+        # TIER_1_OFFLOAD path offloading gate_up AND chaining down_in replay onto gu_handle!
+        pool.begin_step()
+        h_off = x_off
+        for slot_id in range(3):
+            with TapeSACRegion(dry_run=False, offload_pool=pool, offload_slot_id=slot_id) as region:
+                gu = F.linear(h_off, w_gu_off)
+                region.register_offload(gu)
+                g, u = gu.chunk(2, dim=-1)
+                down_in = F.silu(g) * u
+                gu_handle = region.capture(gu)
+                region.register(
+                    down_in,
+                    lambda gh=gu_handle: F.silu(gh.materialize().chunk(2, dim=-1)[0])
+                    * gh.materialize().chunk(2, dim=-1)[1],
+                    deps=(gu_handle,),
+                )
+                h_off = h_off + F.linear(down_in, w_down_off)
+
+            def _bwd_hook(_grad, _s=slot_id):
+                pool.prefetch_slot(_s)
+                if _s > 0:
+                    pool.prefetch_slot(_s - 1)
+                return None
+
+            h_off.register_hook(_bwd_hook)
+        h_off.pow(2).mean().backward()
+
+        assert torch.equal(h_off, h_ref), f"step {step} output mismatch"
+        assert torch.equal(x_off.grad, x_ref.grad), f"step {step} dx mismatch"
+        assert torch.equal(w_gu_off.grad, w_gu_ref.grad), f"step {step} d_w_gu mismatch"
+        assert torch.equal(w_down_off.grad, w_down_ref.grad), f"step {step} d_w_down mismatch"
+
+    # Single slab allocation across all 3 steps (zero per-step host reallocation).
+    assert pool.slab_alloc_count == 1

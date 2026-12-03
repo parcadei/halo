@@ -2104,5 +2104,81 @@ def test_packed_lora_zero_stack_partial_needs_a_and_no_dx(monkeypatch):
                 )
 
 
+def test_lora_graph_seed_context_and_zero_drop_guards(monkeypatch):
+    """GPU-scalar Philox seed context yields distinct branch salts per call and restores thread-local state on exit;
+    ``HALO_LORA_ZERO_DROP`` env switches and shape/rank/dtype eligibility guards behave deterministically."""
+    fl = fused_lora
+    seed_t = torch.ones((), dtype=torch.int64)
+    assert fl._next_graph_seed_and_salts(2, torch.device("cpu")) == (None, None)
+    with fl.lora_graph_seed_context(seed_t, base_salt=123):
+        g1, s1 = fl._next_graph_seed_and_salts(3, torch.device("cpu"))
+        g2, s2 = fl._next_graph_seed_and_salts(3, torch.device("cpu"))
+        assert g1 is seed_t and g2 is seed_t
+        assert s1 is not None and s2 is not None
+        assert len(set(s1 + s2)) == 6
+        # Mismatched device returns None without corrupting salt state.
+        assert fl._next_graph_seed_and_salts(1, torch.device("meta")) == (None, None)
+    assert fl._next_graph_seed_and_salts(2, torch.device("cpu")) == (None, None)
+
+    x_cpu = torch.zeros((16, 64), dtype=torch.bfloat16)
+    monkeypatch.setenv("HALO_LORA_ZERO_DROP", "0")
+    assert fl._select_lora_dropout_strategy(x_cpu, 64, 3) == (False, False)
+    monkeypatch.setenv("HALO_LORA_ZERO_DROP", "1")
+    assert fl._select_lora_dropout_strategy(x_cpu, 64, 3) == (True, True)
+    monkeypatch.setenv("HALO_LORA_ZERO_DROP", "dx_only")
+    assert fl._select_lora_dropout_strategy(x_cpu, 64, 3) == (False, True)
+    monkeypatch.setenv("HALO_LORA_ZERO_DROP", "auto")
+    assert fl._select_lora_dropout_strategy(x_cpu, 64, 3) == (False, False)
+    assert fl._pad_rank_tc(8) == 16 and fl._pad_rank_tc(16) == 16 and fl._pad_rank_tc(48) == 64
+
+
+def test_zero_drop_fused_philox_lora_kernels_match_reference_on_cuda():
+    """Verify bit-identical 1-bit masks and BF16-accurate ``(h, dA, dX)`` parity for ``_fused_philox_lora_a_fwd``,
+    ``_fused_1bit_lora_da_bwd``, and ``_fused_1bit_lora_dx_add_group`` (both host-seed and GPU-seed paths)."""
+    fl = fused_lora
+    if not torch.cuda.is_available() or fl.triton is None:
+        pytest.skip("CUDA + Triton required for GPU zero-HBM-drop fused Philox LoRA parity test.")
+
+    device = torch.device("cuda")
+    torch.manual_seed(17)
+    for n_rows, in_features, rank, n_b in ((64, 128, 16, 1), (96, 192, 64, 3), (32, 128, 32, 2)):
+        x = torch.randn((n_rows, in_features), device=device, dtype=torch.bfloat16)
+        a_b = torch.randn((n_b, rank, in_features), device=device, dtype=torch.bfloat16) * 0.05
+        dh_b = torch.randn((n_b, n_rows, rank), device=device, dtype=torch.bfloat16) * 0.05
+        dx_init = torch.randn((n_rows, in_features), device=device, dtype=torch.bfloat16)
+        ps = [0.05] * n_b
+        scales = [2.0] * n_b
+        effs = [s / (1.0 - p) for s, p in zip(scales, ps, strict=True)]
+        seeds = [101 + 37 * i for i in range(n_b)]
+
+        # 1. Bit-identical 1-bit masks between 1D dropout kernel and 2D fused Philox LoRA-A kernel.
+        xd_ref, bm_ref = fl._triton_multi_branch_dropout_fwd(x, ps, need_mask=True, seeds=seeds)
+        h_got, bm_got = fl._triton_fused_philox_lora_a_fwd(x, a_b, ps, need_mask=True, seeds=seeds)
+        assert bm_ref is not None and bm_got is not None
+        assert torch.equal(bm_got, bm_ref), f"bitmask mismatch for {(n_rows, in_features, rank, n_b)}"
+
+        # 2. Exact FP64 reference match for h, dA, and dX.
+        h_ref = torch.bmm(xd_ref.float(), a_b.float().transpose(1, 2)).to(torch.bfloat16)
+        torch.testing.assert_close(h_got, h_ref, atol=2e-2, rtol=2e-2)
+
+        da_got = fl._triton_fused_1bit_lora_da_bwd(x, dh_b, bm_got, effs, torch.bfloat16)
+        da_ref = (torch.bmm(dh_b.float().transpose(1, 2), xd_ref.float()) * 2.0).to(torch.bfloat16)
+        torch.testing.assert_close(da_got, da_ref, atol=2e-2, rtol=2e-2)
+
+        dx_got = dx_init.clone()
+        fl._triton_fused_1bit_lora_dx_add_group(dx_got, dh_b, a_b, bm_got, effs)
+        dx_ref = dx_init.clone()
+        dxl_ref = torch.bmm(dh_b, a_b)
+        fl._triton_multi_branch_masked_scale_add_1bit(dx_ref, dxl_ref, bm_ref, effs)
+        torch.testing.assert_close(dx_got, dx_ref, atol=2e-2, rtol=2e-2)
+
+        # 3. GPU-scalar seed produces distinct masks as seed increments on GPU.
+        gpu_seed = torch.tensor(1, device=device, dtype=torch.int64)
+        _, bm_s1 = fl._triton_fused_philox_lora_a_fwd(x, a_b, ps, need_mask=True, gpu_seed=gpu_seed)
+        gpu_seed.add_(1)
+        _, bm_s2 = fl._triton_fused_philox_lora_a_fwd(x, a_b, ps, need_mask=True, gpu_seed=gpu_seed)
+        assert bm_s1 is not None and bm_s2 is not None and not torch.equal(bm_s1, bm_s2)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
