@@ -3780,7 +3780,158 @@ def test_quack_gemm_config_preset_introspection_and_untuned_default(monkeypatch)
     assert gmm_mod._m_avg_bucket(4096, 16) == 256
     assert gmm_mod._m_avg_bucket(16384, 16) == 1024
     presets_m = gmm_mod._quack_presets_for_op("m", 256)
+    presets_k = gmm_mod._quack_presets_for_op("k", 256)
     assert (128, 192, 2, 1, True) in presets_m
+    assert (128, 192, 2, 1, True) in presets_k
+    assert {cfg.name for cfg in gmm_mod._SM90_QUACK_CANDIDATES} == {
+        "128x192_pp",
+        "256x192_coop",
+        "256x160_coop",
+        "256x128_coop",
+        "128x128_pp",
+    }
+
+
+def test_quack_direct_gemm_plan_b_mt_symbolic_cache_and_probe():
+    """Direct ``quack.gemm.gemm`` + ``run_gemm_plan`` passes ``B.mT`` and explicit 2-WG tile arguments, caches symbolic
+    plans across varying ``total_M`` (zero recompile misses), and passes the live 2-call distinct-buffer parity probe."""
+    raw_calls: list[dict] = []
+    replay_calls: list[dict] = []
+
+    def _exec_direct(a, b_nk, out, *, cu_seqlens_m=None, cu_seqlens_k=None, A_idx=None, batch_idx_permute=None):
+        del batch_idx_permute
+        if cu_seqlens_m is not None:
+            assert b_nk.ndim == 3 and b_nk.shape[1] == out.shape[1] and b_nk.shape[2] == a.shape[1]
+            b_kn = b_nk.mT
+            offs = cu_seqlens_m[1:]
+            src = a.index_select(0, A_idx.long()) if A_idx is not None else a
+            start = 0
+            for e, end in enumerate(offs.tolist()):
+                if end > start:
+                    out[start:end].copy_(torch.mm(src[start:end].float(), b_kn[e].float()).to(out.dtype))
+                start = end
+        elif cu_seqlens_k is not None:
+            assert b_nk.ndim == 2 and b_nk.shape[0] == out.shape[2]
+            b_kn = b_nk.mT
+            offs = cu_seqlens_k[1:]
+            src = a.t().index_select(0, A_idx.long()) if A_idx is not None else a.t()
+            start = 0
+            for e, end in enumerate(offs.tolist()):
+                if end > start:
+                    out[e].copy_(torch.mm(src[start:end].t().float(), b_kn[start:end].float()).to(out.dtype))
+                else:
+                    out[e].zero_()
+                start = end
+
+    def _mock_raw_gemm(
+        a,
+        b_nk,
+        out,
+        c,
+        d,
+        tile_m,
+        tile_n,
+        cluster_m,
+        cluster_n,
+        cluster_k,
+        *,
+        pingpong=False,
+        persistent=True,
+        is_dynamic_persistent=False,
+        max_swizzle_size=8,
+        cu_seqlens_m=None,
+        cu_seqlens_k=None,
+        A_idx=None,
+        batch_idx_permute=None,
+        use_tma_gather=False,
+    ):
+        assert c is None and d is None and cluster_k == 1 and persistent is True
+        raw_calls.append(
+            {
+                "tile_m": tile_m,
+                "tile_n": tile_n,
+                "cluster_m": cluster_m,
+                "cluster_n": cluster_n,
+                "pingpong": pingpong,
+                "is_dynamic_persistent": is_dynamic_persistent,
+                "max_swizzle_size": max_swizzle_size,
+                "use_tma_gather": use_tma_gather,
+                "b_nk_shape": tuple(b_nk.shape),
+            }
+        )
+        _exec_direct(
+            a,
+            b_nk,
+            out,
+            cu_seqlens_m=cu_seqlens_m,
+            cu_seqlens_k=cu_seqlens_k,
+            A_idx=A_idx,
+            batch_idx_permute=batch_idx_permute,
+        )
+        return ("plan", len(raw_calls))
+
+    def _mock_run_plan(
+        plan,
+        a,
+        b_nk,
+        out,
+        c,
+        *,
+        cu_seqlens_m=None,
+        cu_seqlens_k=None,
+        A_idx=None,
+        batch_idx_permute=None,
+    ):
+        assert c is None and plan[0] == "plan"
+        replay_calls.append({"plan": plan, "b_nk_shape": tuple(b_nk.shape), "m": int(out.shape[0])})
+        _exec_direct(
+            a,
+            b_nk,
+            out,
+            cu_seqlens_m=cu_seqlens_m,
+            cu_seqlens_k=cu_seqlens_k,
+            A_idx=A_idx,
+            batch_idx_permute=batch_idx_permute,
+        )
+
+    cfg = gmm_mod._SM90_QUACK_BY_NAME["128x192_pp"]
+    direct_fns = (_mock_raw_gemm, _mock_run_plan)
+    runner = gmm_mod._make_direct_quack_runner(cfg, direct_fns=direct_fns)
+    caps = gmm_mod._probe_quack_candidate(
+        "quack_direct(128x192_pp)",
+        runner,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        direct_fns=direct_fns,
+        default_tile_cfg=cfg,
+    )
+    assert caps.varlen_m_ok is True
+    assert caps.varlen_m_gather_a_ok is True
+    assert caps.varlen_k_ok is True
+    assert caps.varlen_k_gather_a_ok is True
+    assert caps.supports_batch_permute is True
+    assert caps.zeros_empty_varlen_k is True
+    assert caps.direct_fns == direct_fns
+    assert caps.default_tile_cfg == cfg
+    assert all(c["tile_m"] == 128 and c["tile_n"] == 192 and c["pingpong"] is True for c in raw_calls)
+    # Distinct-buffer call-1 replays inside the probe MUST hit run_gemm_plan rather than recompiling.
+    assert len(replay_calls) >= len(raw_calls)
+
+    # Dynamic total_M change (17 -> 29 rows, same symbolic layout) must reuse the cached plan (0 new raw_gemm calls).
+    raw_before = len(raw_calls)
+    replays_before = len(replay_calls)
+    gen = torch.Generator().manual_seed(808)
+    for m_dyn in (17, 29):
+        a = (torch.randn((m_dyn, 64), generator=gen) * 0.2).to(torch.bfloat16)
+        b = (torch.randn((2, 64, 32), generator=gen) * 0.2).to(torch.bfloat16)
+        cu = torch.tensor([0, 5, m_dyn], dtype=torch.int32)
+        out = torch.empty((m_dyn, 32), dtype=torch.bfloat16)
+        gmm_mod._run_quack_direct_cached(cfg, a, b, out, direct_fns=direct_fns, cu_seqlens_m=cu)
+        ref = gmm_mod._ref_varlen_m(a, b, cu[1:])
+        torch.testing.assert_close(out.float(), ref.float(), atol=5e-2, rtol=5e-2)
+    # Only the first dynamic call (no lpt_perm -> new sym_key) invokes raw_gemm; the second hits run_gemm_plan!
+    assert len(raw_calls) == raw_before + 1
+    assert len(replay_calls) == replays_before + 1
 
 
 @pytest.mark.parametrize("norm_mode,norm_param", [(SHORT_CONV_NORM_L2_CLIP, 1.5), (SHORT_CONV_NORM_RMSNORM, 1e-6)])
@@ -4292,7 +4443,43 @@ def test_inkling2_static_graph_runner_looped_observation_replay_and_grad_accumul
         assert drifted is None
     assert runner.is_captured is True
 
-    # Mutating requires_grad invalidates captured graphs cleanly.
+    # 1-way hysteresis latch: tier downgrade (all_uncheckpointed=False) invalidates captured graphs and latches the
+    # signature into _abandoned_sigs so returning to all_uncheckpointed=True never re-captures in a loop.
+    capture_attempts = [0]
+
+    def _counting_build(*_a):
+        capture_attempts[0] += 1
+        return None
+
+    with runner.step_scope(
+        layers,
+        batch_size=bsz,
+        seq_len=seq,
+        device=torch.device("cpu"),
+        all_uncheckpointed=False,
+        build_call_pieces=_counting_build,
+    ) as downgraded:
+        assert downgraded is None
+    assert runner.is_captured is False
+    assert (bsz, seq, torch.device("cpu"), False, None) in runner._abandoned_sigs
+
+    with runner.step_scope(
+        layers,
+        batch_size=bsz,
+        seq_len=seq,
+        device=torch.device("cpu"),
+        all_uncheckpointed=True,
+        build_call_pieces=_counting_build,
+    ) as after_abandon:
+        assert after_abandon is None
+    assert capture_attempts[0] == 0
+    assert runner.is_observing is False
+
+    # Mutating requires_grad invalidates captured graphs cleanly on a fresh runner.
+    runner._abandoned_sigs.clear()
+    runner._captured = True
+    runner._captured_sig = sig
+    runner._param_guards = cuda_graph_blocks._all_layer_param_guards(layers)
     layers[0].w_a.requires_grad_(False)
     with runner.step_scope(
         layers,

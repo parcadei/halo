@@ -431,6 +431,7 @@ class Inkling2StaticGraphRunner:
         self._observing_bs_keepalive: list[torch.Tensor] = []
 
         self._captured_sig: Inkling2CaptureSignature | None = None
+        self._abandoned_sigs: set[tuple[int, int, torch.device, bool, torch.dtype | None]] = set()
         self._param_guards: tuple[tuple[nn.Parameter, int, bool], ...] = ()
         self._slots_a: tuple[_StaticGraphSlot, ...] = ()
         self._slots_b: tuple[_StaticGraphSlot, ...] = ()
@@ -460,8 +461,24 @@ class Inkling2StaticGraphRunner:
     def is_observing(self) -> bool:
         return self._observing_step and not self._observing_aborted
 
-    def invalidate(self) -> None:
-        """Drop all captured CUDA graphs and static buffers cleanly."""
+    def _sig_key(
+        self,
+        batch_size: int,
+        seq_len: int,
+        device: torch.device,
+        ac_enabled: bool,
+        ac_dtype: torch.dtype | None,
+    ) -> tuple[int, int, torch.device, bool, torch.dtype | None]:
+        return (batch_size, seq_len, device, ac_enabled, ac_dtype)
+
+    def invalidate(self, *, abandon: bool = False) -> None:
+        """Drop all captured CUDA graphs and static buffers cleanly. When ``abandon=True``, latches the abandoned
+        signature permanently (1-way hysteresis) so tier/VRAM downgrades never bounce into a re-capture loop."""
+        if abandon and self._captured_sig is not None:
+            sig = self._captured_sig
+            self._abandoned_sigs.add(
+                self._sig_key(sig.batch_size, sig.seq_len, sig.device, sig.autocast_enabled, sig.autocast_dtype)
+            )
         self._captured = False
         self._replaying_step = False
         self._in_flight_replay = False
@@ -799,10 +816,19 @@ class Inkling2StaticGraphRunner:
         ],
     ):
         """Per-backbone-forward context coordinating observation, one-time 2-phase capture, or zero-overhead replay."""
+        if not all_uncheckpointed:
+            # 1-way hysteresis: if TapeSAC downgraded tiers after capture, drop the graph pool immediately and latch
+            # the abandoned signature so the run never oscillates between capture and downgrade.
+            if self._captured:
+                self.invalidate(abandon=True)
+                if device.type == "cuda":
+                    with contextlib.suppress(Exception):
+                        torch.cuda.empty_cache()
+            yield None
+            return
         if (
             self._disabled
             or self._failed
-            or not all_uncheckpointed
             or not layers
             or (not self._allow_cpu_for_test and (device.type != "cuda" or not torch.cuda.is_available()))
         ):
@@ -811,6 +837,7 @@ class Inkling2StaticGraphRunner:
 
         ac_enabled = bool(torch.is_autocast_enabled("cuda")) if device.type == "cuda" else False
         ac_dtype = torch.get_autocast_dtype("cuda") if ac_enabled else None
+        cur_sig_key = self._sig_key(batch_size, seq_len, device, ac_enabled, ac_dtype)
 
         if self._captured:
             if self._in_flight_replay:
@@ -845,6 +872,10 @@ class Inkling2StaticGraphRunner:
             yield None
             return
 
+        if cur_sig_key in self._abandoned_sigs:
+            yield None
+            return
+
         if not _is_single_gpu_plain_model(layers) and not self._allow_cpu_for_test:
             self._disabled = True
             yield None
@@ -873,6 +904,8 @@ class Inkling2StaticGraphRunner:
                     self._copied_pos_ref = None
                     self._copied_bs_ref_by_group.clear()
                 return
+            # Headroom skip or capture failure: latch this signature so we do not retry every step.
+            self._abandoned_sigs.add(cur_sig_key)
             yield None
             return
 

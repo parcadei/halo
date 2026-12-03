@@ -54,6 +54,8 @@ EP_BUDGET_FRACTION = 0.72
 MIN_HEADROOM_BYTES = 8 << 30
 MIN_HEADROOM_FRACTION = 0.12
 EMERGENCY_BRAKE_FRACTION = 0.86
+# When static CUDA graphs are replaying, tolerate their small static buffer overhead as long as >= 12 GiB stays free.
+EMERGENCY_BRAKE_MIN_FREE_BYTES = 12 << 30
 FRAGMENTATION_SAFETY_FACTOR = 1.05
 # Trigger dynamic re-solve whenever a step's token count exceeds the calibrated step by more than 5%.
 TOKEN_GROWTH_TOLERANCE = 1.05
@@ -734,7 +736,10 @@ class TapeSACStepContext:
             and self._total_mem > 0
             and (
                 self.emergency_active
-                or torch.cuda.memory_allocated(self._device) > int(self._total_mem * EMERGENCY_BRAKE_FRACTION)
+                or (
+                    torch.cuda.memory_allocated(self._device) > int(self._total_mem * EMERGENCY_BRAKE_FRACTION)
+                    and (self._total_mem - torch.cuda.memory_allocated(self._device)) < EMERGENCY_BRAKE_MIN_FREE_BYTES
+                )
             )
         ):
             if not self.emergency_active:
