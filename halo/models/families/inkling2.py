@@ -73,6 +73,12 @@ from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
+from halo.models.tape_sac import (
+    active_mlp_calibration_recorder,
+    active_tape_sac_context,
+    current_recompute_ephemeral_bytes,
+    get_or_create_tape_sac_controller,
+)
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
 try:
@@ -1316,6 +1322,86 @@ def _can_run_fused_decoder_layer(
     )
 
 
+def _run_layer_mlp(layer: nn.Module, mlp_in: torch.Tensor) -> torch.Tensor:
+    """Run ``layer.mlp(mlp_in)`` with optional TapeSAC Tier-2 sub-block checkpointing and calibration measurement."""
+    if getattr(layer, "_tape_sac_checkpoint_mlp", False) and layer.training and torch.is_grad_enabled():
+        ckpt_fn = getattr(layer, "_gradient_checkpointing_func", None)
+        if ckpt_fn is not None:
+            if mlp_in.requires_grad:
+                return ckpt_fn(layer.mlp, mlp_in)
+            if any(p.requires_grad for p in layer.mlp.parameters()):
+                return ckpt_fn(layer.mlp, mlp_in.detach().requires_grad_())
+    mlp_rec = active_mlp_calibration_recorder()
+    if mlp_rec is not None and mlp_in.is_cuda:
+        ephem_before = current_recompute_ephemeral_bytes()
+        alloc_before = torch.cuda.memory_allocated(mlp_in.device)
+        out = layer.mlp(mlp_in)
+        alloc_after = torch.cuda.memory_allocated(mlp_in.device)
+        ephem_after = current_recompute_ephemeral_bytes()
+        mlp_rec(max(0, (alloc_after - alloc_before) - (ephem_after - ephem_before)))
+        return out
+    return layer.mlp(mlp_in)
+
+
+def _text_model_tape_sac_forward(upstream):
+    """Wrap ``Inkling2TextModel.forward`` / ``Inkling2LoopTextModel.forward`` with the per-backbone TapeSAC
+    context; forces ``use_cache=False`` only when TapeSAC is actively uncheckpointing a training forward."""
+    sig = inspect.signature(upstream)
+    param_names = tuple(name for name in sig.parameters if name != "self")
+    input_ids_idx = param_names.index("input_ids") if "input_ids" in param_names else -1
+    cache_idx = param_names.index("cache") if "cache" in param_names else -1
+    embeds_idx = param_names.index("inputs_embeds") if "inputs_embeds" in param_names else -1
+    use_cache_idx = param_names.index("use_cache") if "use_cache" in param_names else -1
+
+    @functools.wraps(upstream)
+    def forward(self, *args, **kwargs):
+        if not self.training or not torch.is_grad_enabled():
+            return upstream(self, *args, **kwargs)
+        cache = args[cache_idx] if (cache_idx >= 0 and len(args) > cache_idx) else kwargs.get("cache")
+        if cache is None:
+            cache = kwargs.get("past_key_values")
+        if cache is not None:
+            return upstream(self, *args, **kwargs)
+        inputs_embeds = (
+            args[embeds_idx] if (embeds_idx >= 0 and len(args) > embeds_idx) else kwargs.get("inputs_embeds")
+        )
+        input_ids = (
+            args[input_ids_idx] if (input_ids_idx >= 0 and len(args) > input_ids_idx) else kwargs.get("input_ids")
+        )
+        probe = inputs_embeds if isinstance(inputs_embeds, torch.Tensor) else input_ids
+        if not isinstance(probe, torch.Tensor):
+            return upstream(self, *args, **kwargs)
+        ctx = get_or_create_tape_sac_controller(self).begin_forward(self, probe, cache=cache)
+        if ctx is None:
+            return upstream(self, *args, **kwargs)
+        # Prevent DynamicCache allocation when TapeSAC temporarily disables layer.gradient_checkpointing.
+        if use_cache_idx >= 0 and len(args) > use_cache_idx:
+            args = (*args[:use_cache_idx], False, *args[use_cache_idx + 1 :])
+        else:
+            kwargs = {**kwargs, "use_cache": False}
+        with ctx:
+            return upstream(self, *args, **kwargs)
+
+    forward._halo_tape_sac_wrapped = True
+    return forward
+
+
+def _install_tape_sac_layer_call(layer_cls: type) -> None:
+    if getattr(layer_cls.__call__, "_halo_tape_sac_call", False):
+        return
+    parent_call = layer_cls.__call__
+
+    @functools.wraps(parent_call)
+    def _tape_sac_call(self, *args, **kwargs):
+        ctx = active_tape_sac_context()
+        if ctx is None or not self.training or not torch.is_grad_enabled():
+            return parent_call(self, *args, **kwargs)
+        return ctx.run_layer(self, parent_call, args, kwargs)
+
+    _tape_sac_call._halo_tape_sac_call = True
+    layer_cls.__call__ = _tape_sac_call
+
+
 def _run_fused_decoder_layer(
     self: nn.Module,
     hidden_states: torch.Tensor,
@@ -1518,7 +1604,7 @@ def _run_fused_decoder_layer(
             out_dtype=dtype,
         ).squeeze(-2)
 
-    hidden_states = self.mlp(mlp_in)
+    hidden_states = _run_layer_mlp(self, mlp_in)
     if is_loop:
         hidden_states = self.post_mlp_convolution(
             hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
@@ -1568,10 +1654,34 @@ def _decoder_layer_forward(upstream, *, is_full: bool, is_loop: bool):
             shared_norm_cache: dict[tuple[float, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
             for gate in shared_gates:
                 gate._shared_hidden_norm = shared_norm_cache
+        use_fused = cache is None and _can_run_fused_decoder_layer(
+            self, hidden_states, block_states, messages, is_full=is_full, is_loop=is_loop
+        )
+        # On the non-fused fallback path (e.g., CPU or fp64), honor TapeSAC Tier-2 by temporarily checkpointing self.mlp.
+        mlp_orig_call = None
+        mlp_mod = None
+        if (
+            not use_fused
+            and getattr(self, "_tape_sac_checkpoint_mlp", False)
+            and self.training
+            and torch.is_grad_enabled()
+        ):
+            ckpt_fn = getattr(self, "_gradient_checkpointing_func", None)
+            if ckpt_fn is not None and hasattr(self, "mlp"):
+                mlp_mod = self.mlp
+                mlp_orig_call = mlp_mod.__dict__.get("forward")
+                base_mlp_fwd = mlp_mod.forward
+
+                def _tier2_mlp_fwd(mlp_in, _ckpt=ckpt_fn, _base=base_mlp_fwd, _m=mlp_mod):
+                    if mlp_in.requires_grad:
+                        return _ckpt(_base, mlp_in)
+                    if any(p.requires_grad for p in _m.parameters()):
+                        return _ckpt(_base, mlp_in.detach().requires_grad_())
+                    return _base(mlp_in)
+
+                mlp_mod.__dict__["forward"] = _tier2_mlp_fwd
         try:
-            if cache is None and _can_run_fused_decoder_layer(
-                self, hidden_states, block_states, messages, is_full=is_full, is_loop=is_loop
-            ):
+            if use_fused:
                 return _run_fused_decoder_layer(
                     self,
                     hidden_states,
@@ -1610,6 +1720,11 @@ def _decoder_layer_forward(upstream, *, is_full: bool, is_loop: bool):
                 **extra_kwargs,
             )
         finally:
+            if mlp_mod is not None:
+                if mlp_orig_call is None:
+                    mlp_mod.__dict__.pop("forward", None)
+                else:
+                    mlp_mod.__dict__["forward"] = mlp_orig_call
             for convolution in convolutions:
                 convolution.document_positions = None
             for gate in shared_gates:
@@ -2179,6 +2294,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         cls("ForCausalLM"),
         _conditional_generation_forward(upstream["causal_lm"], output_cls),
     )
+    text_model_cls = cls("TextModel")
+    if not getattr(text_model_cls.forward, "_halo_tape_sac_wrapped", False):
+        patch_layer_forward(text_model_cls, _text_model_tape_sac_forward(text_model_cls.forward))
     for name in decoder_layers:
         layer = cls(name)
         is_full = "Full" in name
@@ -2186,6 +2304,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         expected_params = _LOOP_DECODER_LAYER_PARAMETERS if is_loop else _DECODER_LAYER_PARAMETERS
         verify_upstream_parameters(layer.forward, expected_params, f"_decoder_layer_forward({name})")
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward, is_full=is_full, is_loop=is_loop))
+        _install_tape_sac_layer_call(layer)
 
 
 def apply_inkling2_patches() -> None:

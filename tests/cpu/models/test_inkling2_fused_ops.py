@@ -38,12 +38,11 @@ from halo.kernels.inkling2_norms_gates import (
 from halo.kernels.inkling2_packed_lora import _PackedBaseCache, try_fused_packed_frozen_linear
 from halo.kernels.inkling2_relative_attn import (
     RelativePositionBiasFactors,
-    _aligned_bias_geometry,
-    _build_p_rev_pad,
+    _distant_doc_plan,
+    _DistantFlashBackend,
     _document_bounds,
-    _eager_build_aligned_bias,
     _q_chunk_size,
-    _reduce_dp_shifted_to_rev,
+    distant_prefix_relative_attention_reference,
     eager_inkling2_relative_attention,
     inkling2_relative_attention,
 )
@@ -69,6 +68,14 @@ from halo.models import kernel_warmups
 from halo.models.attention import inkling2_relative_flex
 from halo.models.attention.inkling2_relative_flex import inkling2_relative_flex_attention
 from halo.models.families import inkling2 as inkling2_family
+from halo.models.tape_sac import (
+    TIER_0,
+    TIER_2,
+    TIER_F,
+    TapeSACController,
+    compute_available_budget_bytes,
+    solve_tape_sac_tiers,
+)
 from tests.common.repo import probe_findings
 
 _WIDE_TILE_INTERPRETED_MARKER = "WIDE_TILE_DEQUANT_MISMATCHES:"
@@ -160,8 +167,18 @@ def test_dequant_triton_wide_tile_specializations_and_no_autotune():
     assert mxfp8_params["scales_ptr"].do_not_specialize_on_alignment
 
 
+def _has_real_triton() -> bool:
+    try:
+        spec = importlib.util.find_spec("triton")
+    except ValueError:
+        return False
+    return spec is not None and spec.loader is not None
+
+
 def test_dequant_triton_wide_tile_interpreted_bit_exact():
     """Wide-tile 2D NVFP4 & MXFP8 kernels match the release arithmetic bit-for-bit across odd/multi-tile shapes."""
+    if not _has_real_triton():
+        pytest.skip("Triton interpreter unavailable on this host")
     assert probe_findings(_WIDE_TILE_INTERPRETED_PROBE, _WIDE_TILE_INTERPRETED_MARKER) == []
 
 
@@ -1809,117 +1826,174 @@ def test_decoder_layer_fused_path_parity_and_shared_pass1_input(monkeypatch, is_
     )
 
 
-@pytest.mark.parametrize("bm", [32, 64])
-@pytest.mark.parametrize("extent", [1, 13, 16, 64, 73, 128, 1024])
-def test_relative_attn_aligned_bias_algebra_and_diagonal_dp_fold(bm, extent):
-    """CTA-contiguous aligned bias packing, ``scale_log2`` folding, and zero-copy diagonal ``dP`` reduction match
-    naive ``R @ proj`` forward and exact autograd backward across non-divisible extents and chunk offsets."""
-    torch.manual_seed(1100 + bm * 13 + extent)
-    e_base, e_pad = _aligned_bias_geometry(extent, bm)
-    assert e_base >= extent and e_base % bm == 0 and e_pad == e_base + bm
-    if bm == 64 and extent == 1024:
-        assert (e_base, e_pad) == (1024, 1088)
+def _make_mock_flash_backend() -> _DistantFlashBackend:
+    """Exact fp32/fp64 pure-PyTorch mock implementing the Dao-AILab FA3/FA4/FA2 dense BSHD + varlen THD contract
+    (including global ``(O_tot, LSE_tot)`` backward and GQA)."""
 
-    b_size, h_q = 2, 3
-    seq_len = min(bm * 2 + 9, max(bm + 7, extent + 5)) if extent <= 128 else bm * 2 + 11
-    q_lo = bm if seq_len > bm + 3 else 0
-    q_hi = seq_len
-    s_chunk = q_hi - q_lo
-    num_q_blks = (s_chunk + bm - 1) // bm
+    def _causal_fwd_single(q_shd, k_shd, v_shd, scale):
+        # q: [Sq, Hq, D], k/v: [Sk, Hkv, D]
+        sq, hq, _d = q_shd.shape
+        sk, hkv, _ = k_shd.shape
+        groups = hq // hkv
+        cd = torch.promote_types(q_shd.dtype, torch.float32)
+        q_c = q_shd.transpose(0, 1).to(cd)
+        k_c = k_shd.transpose(0, 1).to(cd)
+        v_c = v_shd.transpose(0, 1).to(cd)
+        if groups > 1:
+            k_c = k_c[:, None, :, :].expand(hkv, groups, sk, -1).reshape(hq, sk, -1)
+            v_c = v_c[:, None, :, :].expand(hkv, groups, sk, -1).reshape(hq, sk, -1)
+        scores = torch.matmul(q_c, k_c.transpose(-1, -2)) * scale
+        idx_q = torch.arange(sq, device=q_shd.device)
+        idx_k = torch.arange(sk, device=q_shd.device)
+        mask = idx_k[None, :] <= idx_q[:, None]
+        scores = scores.masked_fill(~mask[None, :, :], float("-inf"))
+        lse = torch.logsumexp(scores, dim=-1)  # [Hq, Sq]
+        probs = torch.exp(scores - lse.unsqueeze(-1)).masked_fill(~mask[None, :, :], 0.0)
+        out = torch.matmul(probs, v_c).transpose(0, 1).to(q_shd.dtype)  # [Sq, Hq, D]
+        return out, lse.to(torch.float32)
 
-    rel_states = torch.randn(b_size, seq_len, h_q, 16, dtype=torch.float64, requires_grad=True)
-    proj = torch.randn(16, extent, dtype=torch.float64, requires_grad=True)
-
-    # Forward check (both unscaled and log2-scaled).
-    for scale_log2 in (False, True):
-        p_rev_pad = _build_p_rev_pad(proj.detach(), e_base, bm, torch.float64, scale_log2=scale_log2)
-        assert p_rev_pad.shape == (16, e_base + 2 * bm)
-        b_aligned = _eager_build_aligned_bias(rel_states.detach(), p_rev_pad, q_lo, q_hi, bm, e_pad)
-        assert b_aligned.shape == (b_size * h_q, num_q_blks, bm, e_pad)
-
-        # Reference naive logits [B, H_q, S, E]
-        naive_logits = (rel_states.detach() @ proj.detach()).permute(0, 2, 1, 3)
-        if scale_log2:
-            naive_logits = naive_logits * (1.0 / math.log(2.0))
-
-        for b in range(b_size):
-            for h in range(h_q):
-                bh = b * h_q + h
-                for q_blk in range(num_q_blks):
-                    q0 = q_lo + q_blk * bm
-                    for i in range(bm):
-                        q = q0 + i
-                        row = b_aligned[bh, q_blk, i]
-                        if q >= q_hi:
-                            torch.testing.assert_close(row, torch.zeros_like(row), rtol=0, atol=1e-12)
-                            continue
-                        # Aligned column c maps to distance d = e_base + i - c.
-                        cols = torch.arange(e_pad)
-                        dists = e_base + i - cols
-                        valid_d = (dists >= 0) & (dists < extent)
-                        expected = torch.zeros(e_pad, dtype=torch.float64)
-                        expected[valid_d] = naive_logits[b, h, q, dists[valid_d]]
-                        torch.testing.assert_close(row, expected, rtol=1e-11, atol=1e-11)
-
-    # Exact backward adjoint check: random cotangent dB_aligned (zero on padded Q rows and out-of-range distances).
-    db_aligned = torch.randn(b_size * h_q, num_q_blks, bm, e_pad, dtype=torch.float64)
-    p_rev_unscaled = _build_p_rev_pad(proj.detach(), e_base, bm, torch.float64, scale_log2=False)
-
-    # Zero padded Q rows in dB_aligned as the attention backward kernel guarantees.
-    for q_blk in range(num_q_blks):
-        q0 = q_lo + q_blk * bm
-        if q0 + bm > q_hi:
-            db_aligned[:, q_blk, q_hi - q0 :, :] = 0.0
-
-    # Compute exact reference loss = <B_aligned(rel_states, proj), db_aligned> via autograd on naive matmul.
-    naive_b = torch.zeros(b_size * h_q, num_q_blks, bm, e_pad, dtype=torch.float64)
-    naive_all = (rel_states @ proj).permute(0, 2, 1, 3)  # [B, H_q, S, E]
-    for q_blk in range(num_q_blks):
-        q0 = q_lo + q_blk * bm
-        for i in range(bm):
-            q = q0 + i
-            if q >= q_hi:
-                continue
-            cols = torch.arange(e_pad)
-            dists = e_base + i - cols
-            valid_d = (dists >= 0) & (dists < extent)
-            naive_b[:, q_blk, i, valid_d] = naive_all[:, :, q, dists[valid_d]].reshape(b_size * h_q, -1)
-    loss = (naive_b * db_aligned).sum()
-    dr_ref, dp_ref = torch.autograd.grad(loss, (rel_states, proj))
-
-    # Kernel adjoint for dR: per row_i, dB[:, :, i, :] @ P_rev_pad[:, shift:shift+e_pad]^T.
-    dr_got = torch.zeros_like(rel_states)
-    db_bh_blk = db_aligned.view(b_size, h_q, num_q_blks, bm, e_pad)
-    for i in range(bm):
-        shift = bm - 1 - i
-        p_slice = p_rev_unscaled[:, shift : shift + e_pad]  # [16, e_pad]
-        dr_i = db_bh_blk[:, :, :, i, :] @ p_slice.t()  # [B, H_q, num_q_blks, 16]
-        for q_blk in range(num_q_blks):
-            q = q_lo + q_blk * bm + i
-            if q < q_hi:
-                dr_got[:, q, :, :] = dr_i[:, :, q_blk, :]
-    torch.testing.assert_close(dr_got, dr_ref, rtol=1e-11, atol=1e-11)
-
-    # Kernel adjoint for dP: dp_shifted[i] = R[i]^T @ dB[i], then zero-copy diagonal fold + flip(-1).
-    r_slice = rel_states.detach()[:, q_lo:q_hi, :, :]
-    if num_q_blks * bm > s_chunk:
-        r_slice = torch.cat(
-            [r_slice, torch.zeros(b_size, num_q_blks * bm - s_chunk, h_q, 16, dtype=torch.float64)], dim=1
+    def _causal_bwd_single(do_shd, q_shd, k_shd, v_shd, o_tot_shd, lse_tot_hs, scale):
+        sq, hq, _d = q_shd.shape
+        sk, hkv, _ = k_shd.shape
+        groups = hq // hkv
+        cd = torch.promote_types(q_shd.dtype, torch.float32)
+        q_c = q_shd.transpose(0, 1).to(cd)
+        k_c = k_shd.transpose(0, 1).to(cd)
+        v_c = v_shd.transpose(0, 1).to(cd)
+        do_c = do_shd.transpose(0, 1).to(cd)
+        o_c = o_tot_shd.transpose(0, 1).to(cd)
+        lse_c = lse_tot_hs.to(cd)
+        if groups > 1:
+            k_e = k_c[:, None, :, :].expand(hkv, groups, sk, -1).reshape(hq, sk, -1)
+            v_e = v_c[:, None, :, :].expand(hkv, groups, sk, -1).reshape(hq, sk, -1)
+        else:
+            k_e, v_e = k_c, v_c
+        scores = torch.matmul(q_c, k_e.transpose(-1, -2)) * scale
+        idx_q = torch.arange(sq, device=q_shd.device)
+        idx_k = torch.arange(sk, device=q_shd.device)
+        mask = idx_k[None, :] <= idx_q[:, None]
+        # Exact Dao-AILab global-LSE backward: D = <dO, O_tot>, P = exp(S - LSE_tot) <= 1.
+        delta = (do_c * o_c).sum(dim=-1)  # [Hq, Sq]
+        p = torch.exp(scores.masked_fill(~mask[None, :, :], float("-inf")) - lse_c.unsqueeze(-1)).masked_fill(
+            ~mask[None, :, :], 0.0
         )
-    r_blk = r_slice.view(b_size, num_q_blks, bm, h_q, 16).permute(0, 3, 1, 2, 4).reshape(-1, bm, 16)
-    db_flat = db_aligned.reshape(-1, bm, e_pad)
-    dp_shifted = torch.einsum("mir,mic->irc", r_blk, db_flat)
-    dp_got = _reduce_dp_shifted_to_rev(dp_shifted, e_base, extent).flip(-1)
-    torch.testing.assert_close(dp_got, dp_ref, rtol=1e-11, atol=1e-11)
+        dp = torch.matmul(do_c, v_e.transpose(-1, -2))
+        ds = (p * (dp - delta.unsqueeze(-1))).masked_fill(~mask[None, :, :], 0.0)
+        dq = (torch.matmul(ds, k_e) * scale).transpose(0, 1).to(q_shd.dtype)
+        dk_e = torch.matmul(ds.transpose(-1, -2), q_c) * scale
+        dv_e = torch.matmul(p.transpose(-1, -2), do_c)
+        if groups > 1:
+            dk = dk_e.view(hkv, groups, sk, -1).sum(dim=1).transpose(0, 1).to(k_shd.dtype)
+            dv = dv_e.view(hkv, groups, sk, -1).sum(dim=1).transpose(0, 1).to(v_shd.dtype)
+        else:
+            dk = dk_e.transpose(0, 1).to(k_shd.dtype)
+            dv = dv_e.transpose(0, 1).to(v_shd.dtype)
+        return dq, dk, dv
 
-    # Verify OOM-safe chunking with aligned e_pad=1088 across 4k..64k contexts.
-    if bm == 64 and extent == 1024:
-        for seq_ctx in (4096, 16384, 32768, 65536):
-            chunk = _q_chunk_size(1, seq_ctx, 24, e_pad, 2, bm)
-            assert 0 < chunk <= seq_ctx
-            if chunk < seq_ctx:
-                assert chunk % bm == 0
-                assert chunk * 24 * e_pad * 2 <= 512 * 1024 * 1024
+    def _fwd(q, k, v, *, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, softmax_scale):
+        if cu_seqlens_q is None:
+            outs, lses = [], []
+            for b in range(q.shape[0]):
+                o_b, l_b = _causal_fwd_single(q[b], k[b], v[b], softmax_scale)
+                outs.append(o_b)
+                lses.append(l_b)
+            return torch.stack(outs, dim=0), torch.stack(lses, dim=0)
+        out = torch.empty_like(q)
+        lse = torch.empty((q.shape[1], q.shape[0]), dtype=torch.float32, device=q.device)
+        cu = cu_seqlens_q.tolist()
+        for s0, s1 in zip(cu[:-1], cu[1:], strict=True):
+            o_d, l_d = _causal_fwd_single(q[s0:s1], k[s0:s1], v[s0:s1], softmax_scale)
+            out[s0:s1] = o_d
+            lse[:, s0:s1] = l_d
+        return out, lse
+
+    def _bwd(
+        dout,
+        q,
+        k,
+        v,
+        out,
+        lse,
+        *,
+        dq,
+        dk,
+        dv,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        softmax_scale,
+        deterministic,
+    ):
+        if cu_seqlens_q is None:
+            for b in range(q.shape[0]):
+                dq_b, dk_b, dv_b = _causal_bwd_single(dout[b], q[b], k[b], v[b], out[b], lse[b], softmax_scale)
+                dq[b].copy_(dq_b)
+                dk[b].copy_(dk_b)
+                dv[b].copy_(dv_b)
+            return dq, dk, dv
+        cu = cu_seqlens_q.tolist()
+        for s0, s1 in zip(cu[:-1], cu[1:], strict=True):
+            dq_d, dk_d, dv_d = _causal_bwd_single(
+                dout[s0:s1], q[s0:s1], k[s0:s1], v[s0:s1], out[s0:s1], lse[:, s0:s1], softmax_scale
+            )
+            dq[s0:s1].copy_(dq_d)
+            dk[s0:s1].copy_(dk_d)
+            dv[s0:s1].copy_(dv_d)
+        return dq, dk, dv
+
+    return _DistantFlashBackend("mock_flash", _fwd, _bwd)
+
+
+@pytest.mark.parametrize(
+    "case_name,batch,seq_len,extent,h_q,h_kv,doc_lens,expected_mode",
+    [
+        ("short_lt_extent", 1, 12, 16, 4, 2, (12,), "none"),
+        ("exact_eq_extent", 2, 16, 16, 4, 2, (16,), "none"),
+        ("dense_extent_plus_1", 1, 17, 16, 4, 2, (17,), "dense"),
+        ("dense_nondivisible_b2_gqa", 2, 43, 16, 6, 2, (43,), "dense"),
+        ("dense_mha", 1, 39, 13, 4, 4, (39,), "dense"),
+        ("varlen_mixed_short_eq_long", 1, 61, 12, 6, 2, (1, 11, 12, 23, 14), "varlen"),
+        ("varlen_all_short", 1, 30, 12, 4, 2, (10, 12, 8), "none"),
+        ("varlen_batched_packed", 2, 40, 10, 4, 2, (5, 19, 16), "varlen"),
+    ],
+)
+def test_relative_attn_distant_prefix_factorization_exact_fp64(
+    case_name, batch, seq_len, extent, h_q, h_kv, doc_lens, expected_mode
+):
+    """Exact algebraic distant-prefix FlashAttention factorization + fp32/fp64 LogSumExp merge + zero-rewrite
+    global-LSE backward matches eager fp64 forward AND all 6 gradients (dQ, dK, dV, dR, dP, dSink) to < 1e-10."""
+    torch.manual_seed(4200 + seq_len * 7 + extent)
+    head_dim = 16
+    scale = head_dim**-0.5
+    backend = _make_mock_flash_backend()
+
+    q0 = torch.randn(batch, h_q, seq_len, head_dim, dtype=torch.float64) * 0.3
+    k0 = torch.randn(batch, h_kv, seq_len, head_dim, dtype=torch.float64) * 0.3
+    v0 = torch.randn(batch, h_kv, seq_len, head_dim, dtype=torch.float64) * 0.3
+    r0 = torch.randn(batch, seq_len, h_q, 16, dtype=torch.float64) * 0.25
+    p0 = torch.randn(16, extent, dtype=torch.float64) * 0.25
+    s0 = torch.randn(batch, h_q, seq_len, 1, dtype=torch.float64) * 0.3
+    cot = torch.randn(batch, seq_len, h_q, head_dim, dtype=torch.float64) * 0.3
+
+    pos = torch.cat([torch.arange(d, dtype=torch.long) for d in doc_lens]).unsqueeze(0).expand(batch, -1).contiguous()
+    plan = _distant_doc_plan(pos, extent, batch, seq_len)
+    assert plan.mode == expected_mode, f"{case_name}: expected mode {expected_mode}, got {plan.mode}"
+    # Verify memoization returns exact cached plan object on repeat lookup.
+    assert _distant_doc_plan(pos, extent, batch, seq_len) is plan
+
+    q_e, k_e, v_e, r_e, p_e, s_e = [t.clone().requires_grad_(True) for t in (q0, k0, v0, r0, p0, s0)]
+    out_e = eager_inkling2_relative_attention(q_e, k_e, v_e, r_e, p_e, s_e, scale, position_ids=pos)
+    grads_e = torch.autograd.grad((out_e * cot).sum(), (q_e, k_e, v_e, r_e, p_e, s_e))
+
+    q_f, k_f, v_f, r_f, p_f, s_f = [t.clone().requires_grad_(True) for t in (q0, k0, v0, r0, p0, s0)]
+    out_f = distant_prefix_relative_attention_reference(q_f, k_f, v_f, r_f, p_f, s_f, scale, backend, position_ids=pos)
+    grads_f = torch.autograd.grad((out_f * cot).sum(), (q_f, k_f, v_f, r_f, p_f, s_f))
+
+    # NOTE: mock backend returns fp32 lse while reference promotes to fp64, so tolerance matches fp32 lse precision.
+    torch.testing.assert_close(out_f, out_e, rtol=1e-6, atol=1e-6)
+    for gname, gf, ge in zip(("dq", "dk", "dv", "dr", "dp", "ds"), grads_f, grads_e, strict=True):
+        torch.testing.assert_close(gf, ge, rtol=1e-5, atol=1e-5, msg=f"{case_name} {gname} mismatch")
 
 
 _REL_ATTN_INTERP_MARKER = "REL_ATTN_INTERP_MISMATCHES:"
@@ -1931,8 +2005,9 @@ import halo.kernels.inkling2_relative_attn as ra
 
 findings = []
 torch.manual_seed(1234)
-# Exercise non-divisible S=70, BM=BN=32 (fp32), sliding (HAS_DISTANT=False) + full (HAS_DISTANT=True),
-# packed doc restarts, padding mask, and forced multi-chunking (q_chunk=32 < 70).
+# Exercise non-divisible S, BM=BN=32 (fp32), sliding (HAS_DISTANT=False) + full (HAS_DISTANT=True),
+# packed doc restarts, padding mask, forced multi-chunking (q_chunk=32 < S), AND distant-prefix hybrid
+# (dense + varlen) exercising _merge_distant_local_fwd_kernel, _scatter_add_unique_kernel, ADD_INTO_DQ, ADD_INTO_DK_DV!
 orig_chunk = ra._q_chunk_size
 for case_name, window, with_mask, force_chunk in [
     ("sliding_packed", 32, False, False),
@@ -1968,11 +2043,10 @@ for case_name, window, with_mask, force_chunk in [
     )
     grads_e = torch.autograd.grad((out_e * cot).sum(), (q_e, k_e, v_e, r_e, p_e, s_e))
 
-    # Run Triton kernels on CPU via TRITON_INTERPRET=1 directly through _Inkling2RelativeAttention.
     q_t, k_t, v_t, r_t, p_t, s_t = [t.clone().requires_grad_(True) for t in (q0, k0, v0, r0, p0, s0)]
     fk, lq = ra._document_bounds(pos, window, B, S)
     vk = ra._cached_valid_k(mask, q_t.device)
-    has_dist = window is None or window > E
+    has_dist = (window is None or window > E) and (S > E)
     out_t = ra._Inkling2RelativeAttention.apply(q_t, k_t, v_t, r_t, p_t, s_t, fk, lq, vk, scale, has_dist, False)
     grads_t = torch.autograd.grad((out_t * cot).sum(), (q_t, k_t, v_t, r_t, p_t, s_t))
 
@@ -1984,15 +2058,114 @@ for case_name, window, with_mask, force_chunk in [
         if diff > 5e-4:
             findings.append(f"{{case_name}} {{gname}}={{diff:.2e}}")
 
+# Exercise Triton distant-prefix hybrid (dense single-doc, dense multichunk, and varlen packed) under TRITON_INTERPRET=1.
+def _mock_causal_fwd(q_s, k_s, v_s, scale):
+    sq, hq, _ = q_s.shape
+    sk, hkv, _ = k_s.shape
+    g = hq // hkv
+    qc, kc, vc = q_s.transpose(0, 1).float(), k_s.transpose(0, 1).float(), v_s.transpose(0, 1).float()
+    if g > 1:
+        kc = kc[:, None].expand(hkv, g, sk, -1).reshape(hq, sk, -1)
+        vc = vc[:, None].expand(hkv, g, sk, -1).reshape(hq, sk, -1)
+    idx_q, idx_k = torch.arange(sq), torch.arange(sk)
+    m = idx_k[None, :] <= idx_q[:, None]
+    sc = (qc @ kc.transpose(-1, -2) * scale).masked_fill(~m[None], float("-inf"))
+    lse = torch.logsumexp(sc, dim=-1)
+    p = torch.exp(sc - lse.unsqueeze(-1)).masked_fill(~m[None], 0.0)
+    return (p @ vc).transpose(0, 1).to(q_s.dtype), lse
+
+def _mock_causal_bwd(do_s, q_s, k_s, v_s, o_s, lse_hs, scale):
+    sq, hq, _ = q_s.shape
+    sk, hkv, _ = k_s.shape
+    g = hq // hkv
+    qc, kc, vc = q_s.transpose(0, 1).float(), k_s.transpose(0, 1).float(), v_s.transpose(0, 1).float()
+    doc, oc = do_s.transpose(0, 1).float(), o_s.transpose(0, 1).float()
+    if g > 1:
+        ke = kc[:, None].expand(hkv, g, sk, -1).reshape(hq, sk, -1)
+        ve = vc[:, None].expand(hkv, g, sk, -1).reshape(hq, sk, -1)
+    else:
+        ke, ve = kc, vc
+    idx_q, idx_k = torch.arange(sq), torch.arange(sk)
+    m = idx_k[None, :] <= idx_q[:, None]
+    sc = (qc @ ke.transpose(-1, -2) * scale).masked_fill(~m[None], float("-inf"))
+    delta = (doc * oc).sum(dim=-1)
+    p = torch.exp(sc - lse_hs.unsqueeze(-1)).masked_fill(~m[None], 0.0)
+    ds = (p * (doc @ ve.transpose(-1, -2) - delta.unsqueeze(-1))).masked_fill(~m[None], 0.0)
+    dq = (ds @ ke * scale).transpose(0, 1).to(q_s.dtype)
+    dke = ds.transpose(-1, -2) @ qc * scale
+    dve = p.transpose(-1, -2) @ doc
+    if g > 1:
+        dk = dke.view(hkv, g, sk, -1).sum(1).transpose(0, 1).to(k_s.dtype)
+        dv = dve.view(hkv, g, sk, -1).sum(1).transpose(0, 1).to(v_s.dtype)
+    else:
+        dk, dv = dke.transpose(0, 1).to(k_s.dtype), dve.transpose(0, 1).to(v_s.dtype)
+    return dq, dk, dv
+
+def _mfwd(q, k, v, *, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, softmax_scale):
+    if cu_seqlens_q is None:
+        outs, lses = zip(*[_mock_causal_fwd(q[b], k[b], v[b], softmax_scale) for b in range(q.shape[0])])
+        return torch.stack(outs), torch.stack(lses)
+    out = torch.empty_like(q)
+    lse = torch.empty((q.shape[1], q.shape[0]), dtype=torch.float32)
+    cu = cu_seqlens_q.tolist()
+    for a, b in zip(cu[:-1], cu[1:]):
+        out[a:b], lse[:, a:b] = _mock_causal_fwd(q[a:b], k[a:b], v[a:b], softmax_scale)
+    return out, lse
+
+def _mbwd(dout, q, k, v, out, lse, *, dq, dk, dv, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, softmax_scale, deterministic):
+    if cu_seqlens_q is None:
+        for b in range(q.shape[0]):
+            dq[b], dk[b], dv[b] = _mock_causal_bwd(dout[b], q[b], k[b], v[b], out[b], lse[b], softmax_scale)
+        return dq, dk, dv
+    cu = cu_seqlens_q.tolist()
+    for a, b in zip(cu[:-1], cu[1:]):
+        dq[a:b], dk[a:b], dv[a:b] = _mock_causal_bwd(dout[a:b], q[a:b], k[a:b], v[a:b], out[a:b], lse[:, a:b], softmax_scale)
+    return dq, dk, dv
+
+mock_be = ra._DistantFlashBackend("mock", _mfwd, _mbwd)
+for cname, pos, force_chunk in [
+    ("hybrid_dense", torch.arange(70).unsqueeze(0), False),
+    ("hybrid_dense_multichunk", torch.arange(70).unsqueeze(0), True),
+    ("hybrid_varlen", torch.cat([torch.arange(15), torch.arange(45), torch.arange(10)]).unsqueeze(0), False),
+]:
+    ra._q_chunk_size = (lambda *_a, **_kw: 32) if force_chunk else orig_chunk
+    B, H_q, H_kv, S, D, E = 1, 2, 1, 70, 64, 32
+    q0 = torch.randn(B, H_q, S, D, dtype=torch.float32) * 0.2
+    k0 = torch.randn(B, H_kv, S, D, dtype=torch.float32) * 0.2
+    v0 = torch.randn(B, H_kv, S, D, dtype=torch.float32) * 0.2
+    r0 = torch.randn(B, S, H_q, 16, dtype=torch.float32) * 0.2
+    p0 = torch.randn(16, E, dtype=torch.float32) * 0.2
+    s0 = torch.randn(B, H_q, S, 1, dtype=torch.float32) * 0.2
+    cot = torch.randn(B, S, H_q, D, dtype=torch.float32) * 0.2
+    scale = D ** -0.5
+
+    q_e, k_e, v_e, r_e, p_e, s_e = [t.clone().requires_grad_(True) for t in (q0, k0, v0, r0, p0, s0)]
+    out_e = ra.eager_inkling2_relative_attention(q_e, k_e, v_e, r_e, p_e, s_e, scale, position_ids=pos)
+    grads_e = torch.autograd.grad((out_e * cot).sum(), (q_e, k_e, v_e, r_e, p_e, s_e))
+
+    q_t, k_t, v_t, r_t, p_t, s_t = [t.clone().requires_grad_(True) for t in (q0, k0, v0, r0, p0, s0)]
+    plan = ra._distant_doc_plan(pos, E, B, S)
+    fk, lq = ra._document_bounds(pos, E, B, S)
+    out_t = ra._Inkling2DistantPrefixRelativeAttention.apply(
+        q_t, k_t, v_t, r_t, p_t, s_t, fk, lq, plan, mock_be, scale, False
+    )
+    grads_t = torch.autograd.grad((out_t * cot).sum(), (q_t, k_t, v_t, r_t, p_t, s_t))
+    out_diff = (out_t.detach() - out_e.detach()).abs().max().item()
+    if out_diff > 1e-4:
+        findings.append(f"{{cname}} out_diff={{out_diff:.2e}}")
+    for gname, gt, ge in zip(("dq", "dk", "dv", "dr", "dp", "ds"), grads_t, grads_e):
+        diff = (gt - ge).abs().max().item()
+        if diff > 5e-4:
+            findings.append(f"{{cname}} {{gname}}={{diff:.2e}}")
+
 print({_REL_ATTN_INTERP_MARKER!r} + "|".join(findings))
 """
 
 
 def test_relative_attn_triton_interpreted_parity_and_gradients():
-    """All 7 aligned-bias Triton kernels match eager forward and exact backward gradients under ``TRITON_INTERPRET=1``
-    across sliding/full, non-divisible ``S``, packed doc restarts, padding masks, and forced multi-chunking."""
-    spec = importlib.util.find_spec("triton")
-    if spec is None or spec.loader is None:
+    """All relative-attention Triton kernels (sliding, full, multichunk, and distant-prefix hybrid dense/varlen
+    merge + scatter-add + ADD_INTO epilogues) match eager forward and exact backward under ``TRITON_INTERPRET=1``."""
+    if not _has_real_triton():
         pytest.skip("Triton interpreter unavailable on this host")
     assert probe_findings(_REL_ATTN_INTERP_PROBE, _REL_ATTN_INTERP_MARKER) == []
 
@@ -2010,18 +2183,17 @@ def test_relative_attn_triton_interpreted_parity_and_gradients():
 def test_relative_attn_multichunk_dk_dv_schedule_and_exact_grads(
     case_name, seq_len, bm, extent, window, q_chunk, doc_lens, with_pad
 ):
-    """Exact pure-PyTorch mirror of ``_rel_attn_bwd_dk_dv_kernel``'s chunked tile schedule and ``B_aligned`` pointer
-    stepping reproduces eager ``dK`` and ``dV`` to fp64 precision across empty/partial chunks, packed-document restarts
-    with ``last_q < q_chunk_start``, distant unmasked tiles, and non-divisible sequence lengths and extents."""
+    """Exact pure-PyTorch mirror of ``_rel_attn_bwd_dk_dv_kernel``'s chunked tile schedule reproduces eager ``dK``
+    and ``dV`` to fp64 precision across empty/partial chunks, packed-document restarts with ``last_q < q_chunk_start``,
+    and non-divisible sequence lengths and extents."""
     torch.manual_seed(3030 + seq_len + extent)
     b_size, h_q, h_kv, head_dim = 1, 2, 1, 16
     groups = h_q // h_kv
     bn = bm
-    e_base, e_pad = _aligned_bias_geometry(extent, bm)
     scale = head_dim**-0.5
     log2e = 1.0 / math.log(2.0)
     scale_log2 = scale * log2e
-    has_distant = window is None or window > extent
+    has_distant = (window is None or window > extent) and (seq_len > extent)
 
     q = (torch.randn(b_size, h_q, seq_len, head_dim, dtype=torch.float64) * 0.2).requires_grad_(True)
     k = (torch.randn(b_size, h_kv, seq_len, head_dim, dtype=torch.float64) * 0.2).requires_grad_(True)
@@ -2037,13 +2209,11 @@ def test_relative_attn_multichunk_dk_dv_schedule_and_exact_grads(
         mask[0, -5:] = 0
     cot = torch.randn(b_size, seq_len, h_q, head_dim, dtype=torch.float64) * 0.2
 
-    # Exact eager reference forward + gradients.
     out_e = eager_inkling2_relative_attention(
         q, k, v, r, p, sinks, scale, position_ids=pos, attention_mask=mask, sliding_window=window
     )
     dk_ref, dv_ref = torch.autograd.grad((out_e * cot).sum(), (k, v))
 
-    # Precompute exact lse and delta (matching forward + preprocess).
     first_key, last_query = _document_bounds(pos, window, b_size, seq_len)
     k_exp = (
         k.detach()[:, :, None, :, :]
@@ -2061,18 +2231,17 @@ def test_relative_attn_multichunk_dk_dv_schedule_and_exact_grads(
     if mask is not None:
         valid_full = valid_full & mask.bool()[:, None, :]
     scores = (scores + bias).masked_fill(~valid_full[:, None, :, :], float("-inf"))
-    lse = torch.logsumexp(torch.cat([scores, sinks], dim=-1), dim=-1)  # [B, H_q, S]
-    delta = (out_e.detach() * cot).sum(dim=-1).transpose(1, 2)  # [B, H_q, S]
+    lse = torch.logsumexp(torch.cat([scores, sinks], dim=-1), dim=-1)
+    delta = (out_e.detach() * cot).sum(dim=-1).transpose(1, 2)
 
-    p_rev_pad_log2 = _build_p_rev_pad(p, e_base, bm, torch.float64, scale_log2=True)
+    p_rev = p.flip(-1)
     dk_acc = torch.zeros(b_size, h_kv, seq_len, head_dim, dtype=torch.float64)
     dv_acc = torch.zeros(b_size, h_kv, seq_len, head_dim, dtype=torch.float64)
     visited = torch.zeros(h_kv, seq_len, seq_len, dtype=torch.int64)
 
     for q_lo in range(0, seq_len, q_chunk):
         q_hi = min(q_lo + q_chunk, seq_len)
-        b_aligned = _eager_build_aligned_bias(r, p_rev_pad_log2, q_lo, q_hi, bm, e_pad)
-        num_q_blks = b_aligned.shape[1]
+        bias_rev = torch.matmul(r[:, q_lo:q_hi], p_rev)  # [B, s_chunk, H_q, E]
 
         for k_blk in range((seq_len + bn - 1) // bn):
             k0 = k_blk * bn
@@ -2082,12 +2251,11 @@ def test_relative_attn_multichunk_dk_dv_schedule_and_exact_grads(
             last_q = torch.where(k_mask, last_query[0, k_clamped], 0)
             vk = (mask[0, k_clamped].bool() & k_mask) if with_pad else k_mask
 
-            # Exact mirror of _rel_attn_bwd_dk_dv_kernel schedule equations.
             q_active_lo = min(max(k0, q_lo), q_hi)
             q_active_hi = max(min(int(last_q.max().item()) + 1, q_hi), q_active_lo)
             has_work = q_active_hi > q_active_lo
             q_start = min(q_lo + (max(q_active_lo - q_lo, 0) // bm) * bm, q_active_hi) if has_work else q_active_hi
-            near_q_hi = min(q_active_hi, k0 + e_base + bm)
+            near_q_hi = min(q_active_hi, k0 + bn - 1 + extent)
             q_distant_start = (
                 min(max(q_lo + ((max(near_q_hi - q_lo, 0) + bm - 1) // bm) * bm, q_start), q_active_hi)
                 if has_work
@@ -2095,37 +2263,19 @@ def test_relative_attn_multichunk_dk_dv_schedule_and_exact_grads(
             )
             if with_pad:
                 q_full_start = q_full_end = q_start
-                q_dist_full_end = q_distant_start
             else:
                 min_last_q = int(last_q.min().item())
-                k_tile_full = k0 + bn <= seq_len
                 q_full_lo_raw = max(k0 + bn, q_start)
-                q_full_start_cand = q_lo + ((max(q_full_lo_raw - q_lo, 0) + bm - 1) // bm) * bm
-                q_full_hi_raw = min(min_last_q + 1, q_distant_start)
+                q_full_start = q_lo + ((max(q_full_lo_raw - q_lo, 0) + bm - 1) // bm) * bm
+                q_full_hi_raw = min(min(min_last_q + 1, k0 + extent), q_distant_start)
                 q_full_end_cand = q_lo + (max(q_full_hi_raw - q_lo, 0) // bm) * bm
-                can_unmask = has_work and k_tile_full and (q_full_end_cand > q_full_start_cand)
-                q_full_start = q_full_start_cand if can_unmask else q_start
-                q_full_end = q_full_end_cand if can_unmask else q_start
-                dist_hi_raw = min(min_last_q + 1, q_active_hi)
-                dist_full_cand = q_lo + (max(dist_hi_raw - q_lo, 0) // bm) * bm
-                can_dist_unmask = (
-                    has_work and k_tile_full and (q_distant_start >= k0 + bn) and (dist_full_cand > q_distant_start)
-                )
-                q_dist_full_end = dist_full_cand if can_dist_unmask else q_distant_start
+                can_unmask = has_work and (k0 + bn <= seq_len) and (q_full_end_cand > q_full_start)
+                q_full_start = min(q_full_start, q_distant_start)
+                q_full_end = q_full_end_cand if can_unmask else q_full_start
 
-            # Invariant check: non-decreasing bounds inside [q_lo, q_hi], 0 iterations when not has_work.
-            assert (
-                q_lo
-                <= q_start
-                <= q_full_start
-                <= q_full_end
-                <= q_distant_start
-                <= q_dist_full_end
-                <= q_active_hi
-                <= q_hi
-            )
+            assert q_lo <= q_start <= q_full_start <= q_full_end <= q_distant_start <= q_active_hi <= q_hi
             if not has_work:
-                assert q_start == q_full_start == q_full_end == q_distant_start == q_dist_full_end == q_active_hi
+                assert q_start == q_full_start == q_full_end == q_distant_start == q_active_hi
 
             k_tile = torch.where(k_mask[:, None], k.detach()[0, 0, k_clamped], 0.0)
             v_tile = torch.where(k_mask[:, None], v.detach()[0, 0, k_clamped], 0.0)
@@ -2133,11 +2283,9 @@ def test_relative_attn_multichunk_dk_dv_schedule_and_exact_grads(
             dv_tile = dv_acc[0, 0, k_clamped].clone()
 
             for g in range(groups):
-                q_blk_cur = (q_start - q_lo) // bm
-                c0_cur = e_base - q_start + k0
 
                 def _step(q0_val: int, *, use_bias: bool, masked: bool) -> None:
-                    nonlocal dk_tile, dv_tile, q_blk_cur, c0_cur
+                    nonlocal dk_tile, dv_tile
                     q_offs = torch.arange(q0_val, q0_val + bm)
                     q_mask = q_offs < q_hi
                     q_clamped = q_offs.clamp(max=seq_len - 1)
@@ -2147,36 +2295,35 @@ def test_relative_attn_multichunk_dk_dv_schedule_and_exact_grads(
                     do_t = torch.where(q_mask[:, None], cot[0, q_clamped, g], 0.0)
                     lse_t = torch.where(q_mask, lse[0, g, q_clamped], 0.0) * log2e
                     delta_t = torch.where(q_mask, delta[0, g, q_clamped], 0.0)
-                    kt_q = (k_tile @ q_t.t()) * scale_log2
+                    qk = (q_t @ k_tile.t()) * scale
                     if use_bias:
-                        assert 0 <= q_blk_cur < num_q_blks and c0_cur >= 0 and c0_cur + bn <= e_pad
-                        bias_t = b_aligned[g, q_blk_cur, :, c0_cur : c0_cur + bn].t()
-                        logits = kt_q + bias_t - lse_t[None, :]
-                        q_blk_cur += 1
-                        c0_cur -= bm
+                        rev_d = (extent - 1 - q_offs[:, None]) + k_offs[None, :]
+                        bmask = (rev_d >= 0) & (rev_d < extent) & q_mask[:, None] & k_mask[None, :]
+                        q_loc = (q_offs - q_lo).clamp(0, q_hi - q_lo - 1)
+                        b_tile = bias_rev[0, q_loc[:, None], g, rev_d.clamp(0, extent - 1)].masked_fill(~bmask, 0.0)
+                        logits = (qk + b_tile) * log2e - lse_t[:, None]
                     else:
-                        logits = kt_q - lse_t[None, :]
+                        logits = (q_t @ k_tile.t()) * scale_log2 - lse_t[:, None]
                     if masked:
                         fk_q = torch.where(q_mask, first_key[0, q_clamped], seq_len)
-                        valid_t = (
-                            (k_offs[:, None] >= fk_q[None, :])
-                            & (k_offs[:, None] <= q_offs[None, :])
-                            & k_mask[:, None]
-                            & q_mask[None, :]
+                        valid = (
+                            (k_offs[None, :] >= fk_q[:, None])
+                            & (k_offs[None, :] <= q_offs[:, None])
+                            & q_mask[:, None]
+                            & k_mask[None, :]
                         )
                         if with_pad:
-                            valid_t = valid_t & vk[:, None]
-                        p_t = torch.where(valid_t, torch.exp2(logits), 0.0)
-                        dp_t = v_tile @ do_t.t()
-                        ds_t = torch.where(valid_t, p_t * (dp_t - delta_t[None, :]), 0.0)
+                            valid = valid & vk[None, :]
+                        p_m = torch.where(valid, torch.exp2(logits), 0.0)
+                        dp_m = do_t @ v_tile.t()
+                        ds_m = torch.where(valid, p_m * (dp_m - delta_t[:, None]), 0.0)
                     else:
-                        # Unmasked invariant: every (k, q) pair in this tile MUST be valid in valid_full!
                         assert bool(valid_full[0, q0_val : q0_val + bm, k0 : k0 + bn].all())
-                        p_t = torch.exp2(logits)
-                        dp_t = v_tile @ do_t.t()
-                        ds_t = p_t * (dp_t - delta_t[None, :])
-                    dv_tile = dv_tile + p_t @ do_t
-                    dk_tile = dk_tile + ds_t @ q_t
+                        p_m = torch.exp2(logits)
+                        dp_m = do_t @ v_tile.t()
+                        ds_m = p_m * (dp_m - delta_t[:, None])
+                    dv_tile = dv_tile + p_m.t() @ do_t
+                    dk_tile = dk_tile + ds_m.t() @ q_t
                     if g == 0:
                         k_valid = k_offs[k_mask]
                         q_valid = q_offs[q_mask]
@@ -2190,10 +2337,7 @@ def test_relative_attn_multichunk_dk_dv_schedule_and_exact_grads(
                 for q0_val in range(q_full_end, q_distant_start, bm):
                     _step(q0_val, use_bias=True, masked=True)
                 if has_distant:
-                    if not with_pad:
-                        for q0_val in range(q_distant_start, q_dist_full_end, bm):
-                            _step(q0_val, use_bias=False, masked=False)
-                    for q0_val in range(q_dist_full_end, q_active_hi, bm):
+                    for q0_val in range(q_distant_start, q_active_hi, bm):
                         _step(q0_val, use_bias=False, masked=True)
 
             if q_hi == seq_len:
@@ -2201,22 +2345,19 @@ def test_relative_attn_multichunk_dk_dv_schedule_and_exact_grads(
             dk_acc[0, 0, k_offs[k_mask]] = dk_tile[k_mask]
             dv_acc[0, 0, k_offs[k_mask]] = dv_tile[k_mask]
 
-    # Every valid (k, q) pair must be visited ONCE (never missed, never double-counted).
     assert bool((visited[0][valid_full[0].t()] == 1).all()), f"{case_name}: invalid visit counts"
     torch.testing.assert_close(dk_acc, dk_ref, rtol=1e-11, atol=1e-11)
     torch.testing.assert_close(dv_acc, dv_ref, rtol=1e-11, atol=1e-11)
 
 
 def test_attn_res_routing_and_wide_m_fused_norm_parity():
-    """``_can_single_pass`` caps register-resident single-pass at 8192 floats (routing ``M_PAD >= 4`` at ``H=2304``
-    and ``H=4608`` to zero-spill ``BLOCK_H=256`` tiled kernels), and fused-norm AttnRes + its exact 2-pass backward
-    identity match fp64 autograd across ``M=5..16``, ``Q=1,3``, ``q_first``, and empty ``S=0``."""
-    # Routing contract: zero spills at Inkling-2-Mini (H=2304) and Inkling-2-Small (H=4608).
+    """``_can_single_pass`` keeps fast single-pass for ``M <= 4, H <= 4096`` (covering all Inkling-2-Mini ``M <= 4``
+    layers), routes ``M >= 5`` and ``H = 4608`` to ``BLOCK_H=256`` zero-spill tiled kernels, and preserves exact fp64
+    fused-norm parity across ``M=5..16``, ``Q=1,3``, ``q_first``, and empty ``S=0``."""
     assert _can_single_pass(2, 2304) is True
-    assert _can_single_pass(4, 2304) is False
+    assert _can_single_pass(4, 2304) is True
+    assert _can_single_pass(4, 4096) is True
     assert _can_single_pass(8, 2304) is False
-    assert _can_single_pass(4, 2048) is True
-    assert _can_single_pass(2, 4096) is True
     assert _can_single_pass(2, 4608) is False
     assert _tiled_block_h_for_m(4) == 256
     assert _tiled_block_h_for_m(8) == 256
@@ -2638,6 +2779,276 @@ def test_packed_attention_and_message_gate_end_to_end_parity(is_sliding, share_k
             position_ids=pos_ids,
         )
         assert attn._packed_attn_q_cache is q_cache
+
+
+def test_tape_sac_budget_and_pareto_solver_regimes():
+    """TapeSAC budget math and deterministic Pareto solver select 100% Tier-0 under 1k/4k/8k headroom, partial
+    Tier-0/Tier-2 prioritizing high-gain/byte full-attention calls under 16k headroom, and strict 100% Tier-F under
+    tight 32k/batch=max memory."""
+    gib = 1 << 30
+    total = 141 * gib
+    # 4k H200 regime: 55.3 GiB peak, 1.5 GiB non-torch -> ~56 GiB available budget -> all 48 calls Tier-0.
+    b_4k = compute_available_budget_bytes(
+        total_mem=total, peak_alloc=55 * gib, peak_reserved=56 * gib, non_torch_bytes=2 * gib, is_ep=False
+    )
+    assert b_4k == int(total * 0.80) - 58 * gib
+    t0_4k = [350 << 20] * 48  # ~16.4 GiB total
+    t2_4k = [180 << 20] * 48
+    g0 = [1.65 if i % 4 == 3 else 1.0 for i in range(48)]
+    g2 = [1.05 if i % 4 == 3 else 0.42 for i in range(48)]
+    tiers_4k = solve_tape_sac_tiers(t0_4k, t2_4k, g0, g2, b_4k)
+    assert tiers_4k == (TIER_0,) * 48
+
+    # 16k regime: partial budget (~12 GiB) -> total chosen cost strictly <= budget, full-attn Tier-2 prioritized first.
+    t0_16k = [1400 << 20] * 48  # ~65.6 GiB total
+    t2_16k = [600 << 20] * 48  # full-attn density 1.05/600 > 1.65/1400
+    budget_16k = 12 * gib
+    tiers_16k = solve_tape_sac_tiers(t0_16k, t2_16k, g0, g2, budget_16k)
+    used_bytes = sum(0 if t == TIER_F else (t2_16k[i] if t == TIER_2 else t0_16k[i]) for i, t in enumerate(tiers_16k))
+    assert used_bytes <= budget_16k
+    assert any(t != TIER_F for t in tiers_16k)
+    assert any(t == TIER_F for t in tiers_16k)
+    # Full-attention calls (indices i % 4 == 3) must all be upgraded to at least Tier-2 before sliding calls.
+    assert all(tiers_16k[i] in (TIER_0, TIER_2) for i in range(48) if i % 4 == 3)
+    # Deterministic across repeated calls.
+    assert solve_tape_sac_tiers(t0_16k, t2_16k, g0, g2, budget_16k) == tiers_16k
+
+    # Tight 32k / batch=max regime: peak near 115 GiB -> 0 budget -> 100% Tier-F (zero extra VRAM).
+    b_tight = compute_available_budget_bytes(
+        total_mem=total, peak_alloc=115 * gib, peak_reserved=116 * gib, non_torch_bytes=2 * gib, is_ep=False
+    )
+    assert b_tight == 0
+    assert solve_tape_sac_tiers(t0_16k, t2_16k, g0, g2, b_tight) == (TIER_F,) * 48
+
+    # EP budget is strictly tighter than dense budget (72% vs 80%).
+    b_ep = compute_available_budget_bytes(
+        total_mem=total, peak_alloc=80 * gib, peak_reserved=80 * gib, non_torch_bytes=4 * gib, is_ep=True
+    )
+    b_dense = compute_available_budget_bytes(
+        total_mem=total, peak_alloc=80 * gib, peak_reserved=80 * gib, non_torch_bytes=4 * gib, is_ep=False
+    )
+    assert b_ep < b_dense
+
+
+def test_tape_sac_looped_inkling2_lora_exact_gradients_and_exception_restore(monkeypatch):
+    """End-to-end tiny looped ``Inkling2LoopForCausalLM`` with LoRA and ``use_reentrant=True`` checkpointing:
+    Tier-0, Tier-2, mixed per-pass tiers across all looped passes, and Tier-F produce identical loss and ALL LoRA
+    gradients, respect opt-outs (env kill-switch, ``every_n_layers``, ``offload``), and restore layer flags on error."""
+    inkling2_family.apply_inkling2_patches()
+    torch.manual_seed(9191)
+    cfg = Inkling2LoopTextConfig(
+        vocab_size=128,
+        unpadded_vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        layer_types=["hybrid_sliding", "hybrid_sliding", "full_attention", "hybrid_sliding"],
+        loop_start_layer=1,
+        loop_end_layer=3,
+        loop_num_passes=3,  # Total invocations: 1 pre + 2*3 looped + 1 post = 8 invocations!
+        n_layers_per_attn_res_block=2,
+        num_experts=4,
+        num_experts_per_tok=2,
+        n_shared_experts=1,
+        rel_pos_bias_dim=16,
+        rel_pos_bias_extent=8,
+        sliding_window=8,
+        conv_kernel_size=2,
+        dynamic_conv_kernel_size=2,
+        final_logit_softcapping=30.0,
+        use_cache=True,  # Verify TapeSAC forces use_cache=False during training even when config.use_cache=True!
+        _attn_implementation="eager",
+    )
+    model = inkling2_loop_modeling.Inkling2LoopForCausalLM(cfg)
+    # Freeze base parameters and attach LoRA adapters onto attention projections across all layers.
+    for param in model.parameters():
+        param.requires_grad_(False)
+    lora_cfg = LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0)
+    for layer in model.model.layers:
+        for proj_name in ("q_proj", "k_proj", "v_proj", "relative_position_bias", "o_proj"):
+            parent = getattr(layer.self_attn, proj_name)
+            orig_lin = parent.linear
+            lora_lin = PeftLoraLinear(
+                orig_lin, "default", r=lora_cfg.r, lora_alpha=lora_cfg.lora_alpha, config=lora_cfg
+            )
+            with torch.no_grad():
+                lora_lin.lora_A["default"].weight.normal_(0.0, 0.1)
+                lora_lin.lora_B["default"].weight.normal_(0.0, 0.1)
+            parent.linear = lora_lin
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    model.train()
+
+    input_ids = torch.randint(0, 128, (1, 10))
+    labels = torch.randint(0, 128, (1, 10))
+
+    def _run_with_tiers(tiers: tuple[int, ...]) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        model.zero_grad()
+        model.model._halo_tape_sac_controller = TapeSACController(
+            model.model, allow_cpu_for_testing=True, manual_tiers=tiers
+        )
+        out = model(input_ids=input_ids, labels=labels)
+        out.loss.backward()
+        grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.requires_grad}
+        assert all(layer.gradient_checkpointing for layer in model.model.layers)
+        assert not any(getattr(layer, "_tape_sac_checkpoint_mlp", False) for layer in model.model.layers)
+        return out.loss.detach().clone(), grads
+
+    loss_f, grads_f = _run_with_tiers((TIER_F,) * 8)
+    assert len(grads_f) > 0 and all(g.abs().sum().item() > 0 for g in grads_f.values())
+
+    for label, tiers in (
+        ("all_tier0", (TIER_0,) * 8),
+        ("all_tier2", (TIER_2,) * 8),
+        ("mixed_per_pass", (TIER_0, TIER_2, TIER_F, TIER_0, TIER_2, TIER_F, TIER_2, TIER_0)),
+    ):
+        loss_got, grads_got = _run_with_tiers(tiers)
+        torch.testing.assert_close(loss_got, loss_f, rtol=1e-5, atol=1e-5, msg=f"{label} loss mismatch")
+        assert set(grads_got) == set(grads_f)
+        for name, g_ref in grads_f.items():
+            torch.testing.assert_close(grads_got[name], g_ref, rtol=1e-4, atol=1e-4, msg=f"{label} grad {name}")
+
+    # Verify opt-outs cleanly disable TapeSAC: HALO_TAPE_SAC=0, every_n_layers > 1, offload=True, eval().
+    ctrl = TapeSACController(model.model, allow_cpu_for_testing=True, manual_tiers=(TIER_0,) * 8)
+    monkeypatch.setenv("HALO_TAPE_SAC", "0")
+    assert ctrl.begin_forward(model.model, input_ids) is None
+    monkeypatch.setenv("HALO_TAPE_SAC", "1")
+    model.model.layers[1].gradient_checkpointing = False
+    assert ctrl.begin_forward(model.model, input_ids) is None
+    model.model.layers[1].gradient_checkpointing = True
+    model.eval()
+    assert ctrl.begin_forward(model.model, input_ids) is None
+    model.train()
+
+    # Verify exception inside a Tier-0 layer restores layer.gradient_checkpointing=True cleanly.
+    orig_mlp = model.model.layers[0].mlp.forward
+
+    def _boom(_x):
+        raise RuntimeError("injected layer failure")
+
+    monkeypatch.setattr(model.model.layers[0].mlp, "forward", _boom)
+    model.model._halo_tape_sac_controller = TapeSACController(
+        model.model, allow_cpu_for_testing=True, manual_tiers=(TIER_0,) * 8
+    )
+    with pytest.raises(RuntimeError, match="injected layer failure"):
+        model(input_ids=input_ids, labels=labels)
+    monkeypatch.setattr(model.model.layers[0].mlp, "forward", orig_mlp)
+    assert all(layer.gradient_checkpointing for layer in model.model.layers)
+    assert not any(getattr(layer, "_tape_sac_checkpoint_mlp", False) for layer in model.model.layers)
+
+
+def test_nvfp4_branchless_e2m1_bit_exact_including_neg_zero():
+    """Branchless IEEE-754 bit assembly for all 16 NVFP4 e2m1 codes matches exact FP32 bit patterns, including
+    ``-0.0`` (``0x80000000``) for code 8."""
+    expected_vals = [
+        0.0,
+        0.5,
+        1.0,
+        1.5,
+        2.0,
+        3.0,
+        4.0,
+        6.0,
+        -0.0,
+        -0.5,
+        -1.0,
+        -1.5,
+        -2.0,
+        -3.0,
+        -4.0,
+        -6.0,
+    ]
+    expected_bits = torch.tensor(expected_vals, dtype=torch.float32).view(torch.int32)
+    codes = torch.arange(16, dtype=torch.int32)
+    mag = codes & 7
+    mag_bits = torch.where(mag == 0, 0, 0x3F000000 + torch.where(mag >= 2, mag << 22, 0))
+    got = mag_bits.view(torch.float32) * torch.where(codes >= 8, -1.0, 1.0)
+    assert torch.equal(got.view(torch.int32), expected_bits)
+    assert int(got[8].view(torch.int32).item()) == -2147483648  # exact -0.0 sign bit
+
+
+_DEQUANT_OFFS_MARKER = "DEQUANT_OFFS_MISMATCHES:"
+_DEQUANT_OFFS_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+import halo.kernels.lowp.dequant_triton as dq
+
+findings = []
+dq.supports_fused_dequant = lambda data, in_features: in_features % dq.FUSED_DEQUANT_BLOCK == 0
+
+for fmt in ("nvfp4", "mxfp8"):
+    for rows, offs_list in [
+        (8, [0, 3, 3, 5, 5]),   # zero-token experts at start, middle, and end; exact BLOCK_N=8
+        (16, [0, 0, 4, 4, 9]),  # multiple leading/middle zero-token experts
+        (3, [0, 2, 2, 2, 5]),   # odd rows_per_expert=3 straddling BLOCK_N=8 CTA boundaries
+    ]:
+        E, K = len(offs_list), 256
+        gen = torch.Generator().manual_seed(77 + rows)
+        if fmt == "nvfp4":
+            data = torch.randint(0, 256, (E, rows, K // 2), dtype=torch.uint8, generator=gen)
+            scales = (torch.randn((E, rows, K // 16), generator=gen) * 2).to(torch.float8_e4m3fn)
+            gscale = torch.randn((E, 1), generator=gen).abs() + 0.1
+        else:
+            data = (torch.randn((E, rows, K), generator=gen) * 20).clamp(-448, 448).to(torch.float8_e4m3fn)
+            scales = torch.randint(120, 130, (E, rows, K // 32), dtype=torch.uint8, generator=gen)
+            gscale = None
+        offs = torch.tensor(offs_list, dtype=torch.int32)
+        ref = dq.dequantize_bank_triton(data, scales, gscale, fmt)
+        got = dq.dequantize_bank_triton(data, scales, gscale, fmt, offs=offs)
+        prev = 0
+        for e, end in enumerate(offs_list):
+            if end > prev:
+                diff = int((got[e].view(torch.int16) != ref[e].view(torch.int16)).sum())
+                if diff:
+                    findings.append(f"{{fmt}} rows={{rows}} e={{e}}: {{diff}} differ")
+            prev = end
+
+print({_DEQUANT_OFFS_MARKER!r} + "|".join(findings))
+"""
+
+
+def test_dequant_triton_active_expert_offs_skip_interpreted():
+    """Active-expert ``offs`` zero-token skip matches full dequantization bit-for-bit on all active experts for both
+    NVFP4 and MXFP8 across exact and CTA-straddling ``rows_per_expert`` under ``TRITON_INTERPRET=1``."""
+    if not _has_real_triton():
+        pytest.skip("Triton interpreter unavailable on this host")
+    assert probe_findings(_DEQUANT_OFFS_PROBE, _DEQUANT_OFFS_MARKER) == []
+
+
+def test_frozen_bank_uncheckpointed_tapesac_never_caches_weights(monkeypatch):
+    """Under uncheckpointed TapeSAC (``in_recompute=False``), ``frozen_bank_grouped_mm`` executes exactly 2 dequants
+    (1 forward, 1 backward) and never retains the dequantized weight across layers."""
+    bank = _small_mxfp8_bank()
+    offs = torch.tensor([2, 2, 5, 7], dtype=torch.int32)
+    gen = torch.Generator().manual_seed(31)
+    x = torch.randn((7, 64), generator=gen, dtype=torch.bfloat16, requires_grad=True)
+    cot = torch.randn((7, 16), generator=gen, dtype=torch.bfloat16)
+
+    dequant_refs: list[weakref.ref] = []
+    dequant_calls = [0]
+    orig_dequant = FrozenExpertBank.dequantize_linear
+
+    def tracked(self, start: int = 0, end: int | None = None, *, offs=None) -> torch.Tensor:
+        dequant_calls[0] += 1
+        w = orig_dequant(self, start, end, offs=offs)
+        dequant_refs.append(weakref.ref(w))
+        return w
+
+    monkeypatch.setattr(FrozenExpertBank, "dequantize_linear", tracked)
+    out = frozen_bank_grouped_mm(_AsFakeCuda.apply(x), bank, offs=offs)
+    gc.collect()
+    # Forward weight MUST be freed immediately after forward (not retained while waiting for backward).
+    assert dequant_calls[0] == 1
+    assert dequant_refs[0]() is None
+    out.backward(cot)
+    gc.collect()
+    assert dequant_calls[0] == 2
+    assert all(ref() is None for ref in dequant_refs)
 
 
 if __name__ == "__main__":

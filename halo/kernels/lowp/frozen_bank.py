@@ -7,7 +7,7 @@ weight no gradient: a bank is the frozen base under LoRA."""
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -37,6 +37,13 @@ _total_mem_by_device: dict[int, int] = {}
 # Minimum VRAM reserve kept free before caching a recompute weight for its immediate backward.
 _RECOMPUTE_CACHE_MIN_HEADROOM_BYTES = 8 << 30
 _RECOMPUTE_CACHE_HEADROOM_FRACTION = 0.12
+_RECOMPUTE_EPHEMERAL_OBSERVER: Callable[[int], None] | None = None
+
+
+def set_recompute_ephemeral_observer(observer: Callable[[int], None] | None) -> None:
+    """Register a lightweight observer notified when recompute attaches an ephemeral weight cache."""
+    global _RECOMPUTE_EPHEMERAL_OBSERVER
+    _RECOMPUTE_EPHEMERAL_OBSERVER = observer
 
 
 @dataclass(frozen=True)
@@ -85,15 +92,27 @@ class FrozenExpertBank:
     def in_features(self) -> int:
         return self.data.shape[2] * (2 if self.quant_format == "nvfp4" else 1)
 
-    def dequantize_linear(self, start: int = 0, end: int | None = None) -> torch.Tensor:
-        """Experts ``[start, end)`` as bf16 ``[E, N, K]``."""
+    def dequantize_linear(
+        self,
+        start: int = 0,
+        end: int | None = None,
+        *,
+        offs: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Experts ``[start, end)`` as bf16 ``[E, N, K]``. When ``offs`` is provided on the fused CUDA path for a
+        full bank slice, experts with zero routed tokens are skipped in-kernel."""
         end = self.num_experts if end is None else end
         # One fused kernel on CUDA, bit-identical to the eager path below.
         if supports_fused_dequant(self.data, self.in_features):
             with torch.profiler.record_function(f"frozen_bank.dequantize_fused[{self.quant_format}]"):
                 global_scale = None if self.global_scale is None else self.global_scale[start:end]
+                active_offs = offs if (offs is not None and start == 0 and end == self.num_experts) else None
                 return dequantize_bank_triton(
-                    self.data[start:end], self.scales[start:end], global_scale, self.quant_format
+                    self.data[start:end],
+                    self.scales[start:end],
+                    global_scale,
+                    self.quant_format,
+                    offs=active_offs,
                 )
         if self.data.is_cuda:
             warn_once(
@@ -132,14 +151,17 @@ class FrozenExpertBank:
 
 
 def warm_fused_dequant_kernels(banks: Iterable[FrozenExpertBank]) -> None:
-    """Launch the fused dequant on one expert of each format and ``K`` among ``banks``, as a kernel's first launch
-    compiles it. A bank on the eager path launches nothing."""
+    """Launch the fused dequant (both dense and active-expert ``offs`` variants) on one expert of each format and
+    ``K`` among ``banks``, as a kernel's first launch compiles it. A bank on the eager path launches nothing."""
     warmed = set()
     for bank in banks:
         variant = (bank.quant_format, bank.in_features)
         if variant not in warmed and supports_fused_dequant(bank.data, bank.in_features):
             warmed.add(variant)
             bank.dequantize_linear(0, 1)
+            global_scale = None if bank.global_scale is None else bank.global_scale[:1]
+            one_off = torch.ones((1,), dtype=torch.int32, device=bank.data.device)
+            dequantize_bank_triton(bank.data[:1], bank.scales[:1], global_scale, bank.quant_format, offs=one_off)
 
 
 def build_frozen_banks(
@@ -197,7 +219,12 @@ class _FrozenBankGroupedMM(Function):
     ) -> torch.Tensor:
         offs = None if offs is None else offs.to(torch.int32)
         ctx.bank = bank
-        weight = bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2)
+        weight_raw = (
+            bank.dequantize_linear(offs=offs)
+            if (offs is not None and supports_fused_dequant(bank.data, bank.in_features))
+            else bank.dequantize_linear()
+        )
+        weight = weight_raw.to(mat_a.dtype).transpose(1, 2)
         # 0-byte tag carries identical metadata across forward and recompute (avoiding non-reentrant CheckpointError)
         # while attaching the recomputed weight so both reentrant and non-reentrant backward reuse and auto-free it.
         recompute_tag = mat_a.new_empty(0, dtype=torch.uint8)
@@ -208,6 +235,8 @@ class _FrozenBankGroupedMM(Function):
         )
         if in_recompute and _has_recompute_cache_headroom(mat_a.device, weight.nbytes, effective_sibling):
             recompute_tag._recompute_weight = weight
+            if _RECOMPUTE_EPHEMERAL_OBSERVER is not None:
+                _RECOMPUTE_EPHEMERAL_OBSERVER(weight.nbytes)
         ctx.save_for_backward(offs, recompute_tag)
         return F.grouped_mm(mat_a, weight, offs=offs)
 
@@ -222,7 +251,12 @@ class _FrozenBankGroupedMM(Function):
         if cached_weight is not None and cached_weight.dtype == grad_output.dtype:
             weight = cached_weight
         else:
-            weight = ctx.bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
+            weight_raw = (
+                ctx.bank.dequantize_linear(offs=offs)
+                if (offs is not None and supports_fused_dequant(ctx.bank.data, ctx.bank.in_features))
+                else ctx.bank.dequantize_linear()
+            )
+            weight = weight_raw.to(grad_output.dtype).transpose(1, 2)
         grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs, needs_a=True, needs_b=False)
         return grad_a, None, None, None, None
 
