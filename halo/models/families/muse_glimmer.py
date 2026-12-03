@@ -6,10 +6,13 @@ from __future__ import annotations
 
 import functools
 import logging
+from collections.abc import Sequence
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers import modeling_flash_attention_utils as flash_utils
+from transformers.integrations import flash_attention as fa_integrations
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, is_silu_activation
@@ -39,6 +42,7 @@ from halo.kernels.softcap_cross_entropy import (
     shift_causal_labels,
     warm_softcap_cross_entropy_kernels,
 )
+from halo.models.attention.tree import TREE_ATTENTION_KEY
 from halo.models.cuda_graph_blocks import (
     active_static_graph_runner,
     get_or_create_static_graph_runner,
@@ -625,6 +629,55 @@ def _run_glimmer_post_attn_mlp(
     return residual + post_ffn_norm(hidden_states)
 
 
+_FLASH_GRAPH_IMPLS = frozenset({"flash_attention_2", "flash_attention_3", "flash_attention_4"})
+_USE_TOP_LEFT_MASK = bool(getattr(fa_integrations, "_use_top_left_mask", False))
+
+
+def _run_glimmer_direct_bshd_fa(
+    attn: nn.Module,
+    q_bshd: torch.Tensor,
+    k_bshd: torch.Tensor,
+    v_bshd: torch.Tensor,
+) -> torch.Tensor:
+    """Direct dense/sliding BSHD FlashAttention dispatch with zero ``cu_seqlens`` or host syncs for full-layer
+    CUDA Graph capture across Muse Glimmer's 3:1 sliding-window and full-attention layers."""
+    dropout = attn.attention_dropout if attn.training else 0.0
+    target_dtype = fa_integrations.get_target_dtype(q_bshd, attn)
+    return flash_utils._flash_attention_forward(
+        q_bshd,
+        k_bshd,
+        v_bshd,
+        None,
+        query_length=q_bshd.shape[1],
+        is_causal=getattr(attn, "is_causal", True),
+        dropout=dropout,
+        softmax_scale=attn.scaling,
+        sliding_window=getattr(attn, "sliding_window", None),
+        softcap=None,
+        use_top_left_mask=_USE_TOP_LEFT_MASK,
+        target_dtype=target_dtype,
+        attn_implementation=attn.config._attn_implementation,
+        layer_idx=getattr(attn, "layer_idx", None),
+    )
+
+
+def _run_glimmer_full_layer_dense_fa(
+    layer: nn.Module,
+    hidden_states: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+) -> torch.Tensor:
+    """Full ``MuseGlimmerDecoderLayer`` path capturing pre-attn, dense/sliding FA3, and post-attn+MLP in one graph."""
+    q_bhsd, k_bhsd, v_bhsd, gate_logits = _run_glimmer_attn_pre(layer, hidden_states, cos, sin)
+    attn_out = _run_glimmer_direct_bshd_fa(
+        layer.self_attn,
+        q_bhsd.transpose(1, 2),
+        k_bhsd.transpose(1, 2),
+        v_bhsd.transpose(1, 2),
+    )
+    return _run_glimmer_post_attn_mlp(layer, hidden_states, attn_out, gate_logits)
+
+
 def _build_glimmer_graph_layer_fns(layer: nn.Module, has_rope: bool):
     attn = layer.self_attn
     if has_rope:
@@ -648,6 +701,136 @@ def _build_glimmer_graph_layer_fns(layer: nn.Module, has_rope: bool):
         layer.post_feedforward_layernorm,
     )
     return _fn_a, mods_a, _fn_b, mods_b
+
+
+def _build_glimmer_full_graph_layer_fn(layer: nn.Module, has_rope: bool):
+    attn = layer.self_attn
+    if has_rope:
+
+        def _fn_full(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+            return _run_glimmer_full_layer_dense_fa(layer, x, cos, sin)
+    else:
+
+        def _fn_full(x: torch.Tensor) -> torch.Tensor:
+            return _run_glimmer_full_layer_dense_fa(layer, x, None, None)
+
+    mods_full = (
+        layer.input_layernorm,
+        attn.q_proj,
+        attn.k_proj,
+        attn.v_proj,
+        attn.gate_proj,
+        attn.o_proj,
+        layer.post_attention_layernorm,
+        layer.pre_feedforward_layernorm,
+        layer.mlp,
+        layer.post_feedforward_layernorm,
+    )
+    return _fn_full, mods_full
+
+
+def _is_glimmer_uniform_causal_batch(
+    layers: Sequence[nn.Module],
+    batch_size: int,
+    seq_len: int,
+    attention_mask: torch.Tensor | None,
+    position_ids: torch.Tensor | None,
+    kwargs: dict,
+) -> bool:
+    """Whether a ``MuseGlimmer`` batch is strictly uniform causal (no padding zeros, no multi-document resets, no
+    tree-attn/softcap/s_aux/dropout) so dense/sliding FlashAttention can be captured inside full-layer graphs."""
+    if (
+        batch_size <= 0
+        or seq_len <= 0
+        or not layers
+        or TREE_ATTENTION_KEY in kwargs
+        or kwargs.get("output_attentions", False)
+        or kwargs.get("s_aux") is not None
+        or kwargs.get("softcap") is not None
+        or kwargs.get("is_causal") is False
+    ):
+        return False
+    for layer in layers:
+        attn = getattr(layer, "self_attn", None)
+        if attn is None:
+            return False
+        impl = getattr(getattr(attn, "config", None), "_attn_implementation", None)
+        sw = getattr(attn, "sliding_window", None)
+        if (
+            impl not in _FLASH_GRAPH_IMPLS
+            or not getattr(attn, "is_causal", True)
+            or (attn.training and float(getattr(attn, "attention_dropout", 0.0)) != 0.0)
+            or (sw is not None and (not isinstance(sw, int) or sw <= 0))
+            or _has_hooks(layer)
+            or _has_hooks(attn)
+            or _has_hooks(layer.mlp)
+            or "forward" in attn.__dict__
+            or not getattr(type(attn).forward, _PATCHED_ATTR, False)
+        ):
+            return False
+
+    # Collect device-side boolean checks so CUDA batches pay at most ONE 1-byte sync before backbone forward.
+    device_checks: list[torch.Tensor] = []
+
+    if attention_mask is not None:
+        if (
+            not isinstance(attention_mask, torch.Tensor)
+            or attention_mask.ndim != 2
+            or attention_mask.shape != (batch_size, seq_len)
+        ):
+            return False
+        device_checks.append((attention_mask != 0).all())
+
+    cu_q = kwargs.get("cu_seq_lens_q")
+    cu_k = kwargs.get("cu_seq_lens_k")
+    if cu_q is not None or cu_k is not None:
+        if cu_q is None:
+            return False
+        if not isinstance(cu_q, torch.Tensor) or cu_q.ndim != 1 or cu_q.numel() != batch_size + 1:
+            return False
+        if cu_k is not None and (
+            not isinstance(cu_k, torch.Tensor) or cu_k.ndim != 1 or cu_k.numel() != batch_size + 1
+        ):
+            return False
+        for m_val in (kwargs.get("max_length_q"), kwargs.get("max_length_k")):
+            if m_val is None:
+                continue
+            if isinstance(m_val, torch.Tensor):
+                device_checks.append((m_val == seq_len).all())
+            elif int(m_val) != seq_len:
+                return False
+        expected = torch.arange(0, (batch_size + 1) * seq_len, seq_len, device=cu_q.device, dtype=cu_q.dtype)
+        device_checks.append((cu_q == expected).all())
+        if cu_k is not None and cu_k is not cu_q:
+            expected_k = (
+                expected
+                if (cu_k.device == expected.device and cu_k.dtype == expected.dtype)
+                else torch.arange(0, (batch_size + 1) * seq_len, seq_len, device=cu_k.device, dtype=cu_k.dtype)
+            )
+            device_checks.append((cu_k == expected_k).all())
+
+    if position_ids is not None:
+        if (
+            not isinstance(position_ids, torch.Tensor)
+            or position_ids.ndim != 2
+            or position_ids.shape[-1] != seq_len
+            or position_ids.shape[0] not in (1, batch_size)
+        ):
+            return False
+        device_checks.append((position_ids[:, 0] == 0).all())
+        if seq_len > 1:
+            device_checks.append((position_ids[:, 1:] == position_ids[:, :-1] + 1).all())
+
+    if device_checks:
+        by_device: dict[torch.device, list[torch.Tensor]] = {}
+        for chk in device_checks:
+            by_device.setdefault(chk.device, []).append(chk.reshape(()))
+        for chks in by_device.values():
+            combined = chks[0] if len(chks) == 1 else torch.stack(chks).all()
+            if not bool(combined.item()):
+                return False
+
+    return True
 
 
 def _build_decoder_layer_forward(upstream):
@@ -770,7 +953,8 @@ def _build_decoder_layer_forward(upstream):
                 ctrl.attach_offload_backward_hook(self, hidden_states)
             return hidden_states
 
-        # Tier-0 static-shape CUDA Graph path (Subgraph A -> eager FlashAttention -> Subgraph B).
+        # Tier-0 static-shape CUDA Graph path: full-layer chained (including dense/sliding FA3) when uniform causal,
+        # else split Subgraph A -> eager varlen FlashAttention -> Subgraph B.
         runner = active_static_graph_runner()
         if (
             runner is not None
@@ -779,19 +963,25 @@ def _build_decoder_layer_forward(upstream):
             and _can_use_glimmer_graph_split(self, hidden_states, position_embeddings, cache, kwargs)
         ):
             cos, sin = position_embeddings if position_embeddings is not None else (None, None)
-            fa_kwargs = dict(kwargs)
-            if position_ids is not None and "position_ids" not in fa_kwargs:
-                fa_kwargs["position_ids"] = position_ids
             layer_idx = runner.layer_index(self)
-            if (
-                runner.is_replaying
-                and layer_idx is not None
-                and runner.can_replay_layer(layer_idx, hidden_states, cos, sin)
-            ):
-                q, k, v, gate_logits = runner.replay_subgraph_a(layer_idx, hidden_states, cos, sin)
-                attn_out = _run_glimmer_attention_core(self.self_attn, q, k, v, attention_mask, **fa_kwargs)
-                return runner.replay_subgraph_b(layer_idx, hidden_states, attn_out, gate_logits)
+            if runner.is_replaying and layer_idx is not None:
+                if (
+                    runner.is_full_layer_replaying
+                    and (attention_mask is None or attention_mask.ndim == 2)
+                    and runner.can_replay_full_layer(layer_idx, hidden_states, cos, sin)
+                ):
+                    return runner.replay_full_layer(layer_idx, hidden_states, cos, sin)
+                if runner.can_replay_layer(layer_idx, hidden_states, cos, sin):
+                    fa_kwargs = dict(kwargs)
+                    if position_ids is not None and "position_ids" not in fa_kwargs:
+                        fa_kwargs["position_ids"] = position_ids
+                    q, k, v, gate_logits = runner.replay_subgraph_a(layer_idx, hidden_states, cos, sin)
+                    attn_out = _run_glimmer_attention_core(self.self_attn, q, k, v, attention_mask, **fa_kwargs)
+                    return runner.replay_subgraph_b(layer_idx, hidden_states, attn_out, gate_logits)
             if runner.is_observing and layer_idx is not None:
+                fa_kwargs = dict(kwargs)
+                if position_ids is not None and "position_ids" not in fa_kwargs:
+                    fa_kwargs["position_ids"] = position_ids
                 q, k, v, gate_logits = _run_glimmer_attn_pre(self, hidden_states, cos, sin)
                 attn_out = _run_glimmer_attention_core(self.self_attn, q, k, v, attention_mask, **fa_kwargs)
                 runner.record_observation(
@@ -950,14 +1140,20 @@ def _build_conditional_generation_forward(upstream):
             ):
                 runner = get_or_create_static_graph_runner(self.model)
                 layer_dev = next((p.device for p in active_layers[0].parameters()), src.device)
+                bsz, slen = int(src.shape[0]), int(src.shape[1])
+                full_eligible = _is_glimmer_uniform_causal_batch(
+                    active_layers, bsz, slen, attention_mask, position_ids, model_kwargs
+                )
                 with runner.step_scope(
                     active_layers,
-                    batch_size=int(src.shape[0]),
-                    seq_len=int(src.shape[1]),
+                    batch_size=bsz,
+                    seq_len=slen,
                     device=layer_dev,
                     all_tier_0=True,
                     build_layer_fns=_build_glimmer_graph_layer_fns,
                     predicted_peak_bytes=step_plan.predicted_peak_bytes if step_plan is not None else 0,
+                    full_layer_eligible=full_eligible,
+                    build_full_layer_fn=_build_glimmer_full_graph_layer_fn,
                 ) as active_runner:
                     outputs = self.model(
                         input_ids=input_ids,

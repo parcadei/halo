@@ -25,27 +25,29 @@ from halo.optimizers.adamw_bf16 import (
     _ADAM_MAX_REGISTERS,
     _ADAM_NUM_WARPS,
     _BLOCKS_PER_PROGRAM,
-    _MAX_PINNED_POOL_SLOTS,
     _MAX_TENSORS_PER_LAUNCH,
     _MULTI_TENSOR_LAUNCH_CAPABILITIES,
-    _PINNED_TABLE_POOLS,
     _ROLE_ROWS,
     _ROW_FIRST_PROGRAM,
     _ROW_NUMEL,
     _ROW_SEED,
     _SR_KEY,
+    _STAGING_POOL_SLOTS,
     AdamWBF16,
     _adam_bf16_sr_kernel,
     _adam_fp32_kernel,
+    _cached_sr_param_index,
     _divisibility,
+    _finish_staging_slot,
     _fused_fp32_update,
     _fused_update,
     _FusedUpdate,
     _launch_fused,
     _launch_fused_fp32,
     _launch_tables,
-    _pack_and_upload_tables,
     _specialization,
+    _stage_launch_tables,
+    _staging_pools,
     _supports_fused_fp32,
     _tensors_per_launch,
     adamw_bf16_optimizer_from_args,
@@ -782,11 +784,13 @@ def test_fused_fp32_kernel_matches_reference_interpreted():
 
 
 def test_pack_and_upload_tables_reuses_pinned_slots_and_preserves_alignment(monkeypatch):
-    """Packed CUDA table uploads reuse completed pinned slots without extra allocations, preserve 16-byte alignment
-    for both ``index`` and ``hparams`` across odd and even tensor counts, and fall back when the pool is saturated."""
-    fake_device = types.SimpleNamespace(type="cuda", index=0)
+    """Packed CUDA table staging reuses completed slots (both pinned and device buffers) BEFORE growing the pool,
+    preserves 16-byte alignment across odd/even tensor counts, and synchronizes the oldest slot once saturated."""
+    fake_device = torch.device("cuda", 0)
     real_empty = torch.empty
     pinned_allocs = 0
+    dev_allocs = 0
+    sync_calls = 0
     events: list = []
 
     class _FakeEvent:
@@ -802,74 +806,66 @@ def test_pack_and_upload_tables_reuses_pinned_slots_and_preserves_alignment(monk
             self.done = False
             self.records += 1
 
-    class _NullCtx:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
+        def synchronize(self) -> None:
+            nonlocal sync_calls
+            sync_calls += 1
+            self.done = True
 
     def _fake_empty(*size, dtype=None, device=None, pin_memory=False, **kwargs):
-        nonlocal pinned_allocs
+        nonlocal pinned_allocs, dev_allocs
         if pin_memory:
             pinned_allocs += 1
-        actual_device = "cpu" if device is fake_device else device
-        return real_empty(*size, dtype=dtype, device=actual_device, **kwargs)
+        if device == fake_device:
+            dev_allocs += 1
+            device = "cpu"
+        return real_empty(*size, dtype=dtype, device=device, **kwargs)
 
-    fallback_pins = 0
-
-    def _fake_pin_memory(self):
-        nonlocal fallback_pins
-        fallback_pins += 1
-        return self
-
-    real_to = torch.Tensor.to
-
-    def _fake_to(self, *args, **kwargs):
-        if args and args[0] is fake_device:
-            return self
-        return real_to(self, *args, **kwargs)
-
-    monkeypatch.setitem(_PINNED_TABLE_POOLS, 0, [])
     monkeypatch.setattr(torch, "empty", _fake_empty)
     monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda _dev: object())
-    monkeypatch.setattr(torch.cuda, "device", lambda _dev: _NullCtx())
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(torch.Tensor, "pin_memory", _fake_pin_memory)
-    monkeypatch.setattr(torch.Tensor, "to", _fake_to)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    _staging_pools.pop(fake_device, None)
 
     try:
-        # Odd and even counts exercise both padded (7*N odd -> +1 int64 pad) and unpadded hparams offsets.
+        # Odd and even counts exercise both padded (7*N odd -> +8 B pad) and unpadded hparams offsets.
         for n_tensors in (1, 2, 3, 215, 256):
             updates = [_update(torch.zeros(32, dtype=torch.bfloat16), seed) for seed in range(n_tensors)]
             index, hparams, _ = _launch_tables(updates)
             for ev in events:
                 ev.done = True
-            dev_index, dev_hparams = _pack_and_upload_tables(updates, index, hparams, fake_device)
+            dev_index, dev_hparams, slot = _stage_launch_tables(fake_device, index, hparams)
+            assert slot is not None
+            _finish_staging_slot(slot, fake_device)
             assert dev_index.is_contiguous() and dev_hparams.is_contiguous()
             assert dev_index.shape == (7, n_tensors) and dev_hparams.shape == (8, n_tensors)
             assert torch.equal(dev_index, index) and torch.equal(dev_hparams, hparams)
             assert (dev_hparams.data_ptr() - dev_index.data_ptr()) % 16 == 0
 
-        # Reusing completed slots allocates only 1 pinned host buffer across all 5 sequential launches.
+        # Reusing completed slots allocates only 1 pinned + 1 device buffer across all 5 sequential launches.
         assert pinned_allocs == 1
-        assert fallback_pins == 0
+        assert dev_allocs == 1
+        assert sync_calls == 0
 
-        # Concurrent in-flight launches (done=False) allocate fresh slots up to _MAX_PINNED_POOL_SLOTS, then fall back.
+        # Concurrent in-flight launches (done=False) grow up to _STAGING_POOL_SLOTS, then sync & reuse oldest slot.
         updates = [_update(torch.zeros(32, dtype=torch.bfloat16), 7)]
         index, hparams, _ = _launch_tables(updates)
-        for _ in range(_MAX_PINNED_POOL_SLOTS - 1):
-            _pack_and_upload_tables(updates, index, hparams, fake_device)
-        assert pinned_allocs == _MAX_PINNED_POOL_SLOTS
-        assert fallback_pins == 0
+        for _ in range(_STAGING_POOL_SLOTS - 1):
+            _, _, slot = _stage_launch_tables(fake_device, index, hparams)
+            _finish_staging_slot(slot, fake_device)
+        assert pinned_allocs == _STAGING_POOL_SLOTS
+        assert dev_allocs == _STAGING_POOL_SLOTS
+        assert sync_calls == 0
 
-        dev_index, dev_hparams = _pack_and_upload_tables(updates, index, hparams, fake_device)
+        dev_index, dev_hparams, slot = _stage_launch_tables(fake_device, index, hparams)
+        _finish_staging_slot(slot, fake_device)
         assert torch.equal(dev_index, index) and torch.equal(dev_hparams, hparams)
-        assert pinned_allocs == _MAX_PINNED_POOL_SLOTS
-        assert fallback_pins == 2
+        assert pinned_allocs == _STAGING_POOL_SLOTS
+        assert dev_allocs == _STAGING_POOL_SLOTS
+        assert sync_calls == 1
+        assert _cached_sr_param_index("model.layers.0.lora_A") == sr_param_index("model.layers.0.lora_A")
     finally:
-        _PINNED_TABLE_POOLS.pop(0, None)
+        _staging_pools.pop(fake_device, None)
 
 
 def test_step_cached_hparams_and_seeds_match_per_param_builders(monkeypatch, capability):

@@ -83,6 +83,7 @@ class _ToyGlimmerBackbone(nn.Module):
         sin: torch.Tensor,
         *,
         all_tier_0: bool = True,
+        full_layer_eligible: bool = False,
     ) -> torch.Tensor:
         layers = list(self.layers)
 
@@ -102,6 +103,32 @@ class _ToyGlimmerBackbone(nn.Module):
                 (layer.o_proj, layer.mlp_up, layer.mlp_down),
             )
 
+        def _build_full_fn(layer: nn.Module, has_rope: bool):
+            assert isinstance(layer, _ToyGlimmerLayer)
+            if has_rope:
+
+                def fn_full(x_in: torch.Tensor, c_in: torch.Tensor, s_in: torch.Tensor) -> torch.Tensor:
+                    q, k, v, gate = layer.sub_a(x_in, c_in, s_in)
+                    return layer.sub_b(x_in, layer.eager_attn(q, k, v), gate)
+            else:
+
+                def fn_full(x_in: torch.Tensor) -> torch.Tensor:
+                    q, k, v, gate = layer.sub_a(x_in, None, None)
+                    return layer.sub_b(x_in, layer.eager_attn(q, k, v), gate)
+
+            return (
+                fn_full,
+                (
+                    layer.q_proj,
+                    layer.k_proj,
+                    layer.v_proj,
+                    layer.gate_proj,
+                    layer.o_proj,
+                    layer.mlp_up,
+                    layer.mlp_down,
+                ),
+            )
+
         with runner.step_scope(
             layers,
             batch_size=int(x.shape[0]),
@@ -109,12 +136,20 @@ class _ToyGlimmerBackbone(nn.Module):
             device=x.device,
             all_tier_0=all_tier_0,
             build_layer_fns=_build_fns,
+            full_layer_eligible=full_layer_eligible,
+            build_full_layer_fn=_build_full_fn,
         ) as active:
             h = x
             for idx, layer in enumerate(self.layers):
                 assert isinstance(layer, _ToyGlimmerLayer)
                 c, s = (cos, sin) if layer.use_rope else (None, None)
-                if active is not None and active.is_replaying and active.can_replay_layer(idx, h, c, s):
+                if (
+                    active is not None
+                    and active.is_full_layer_replaying
+                    and active.can_replay_full_layer(idx, h, c, s)
+                ):
+                    h = active.replay_full_layer(idx, h, c, s)
+                elif active is not None and active.is_replaying and active.can_replay_layer(idx, h, c, s):
                     q, k, v, gate = active.replay_subgraph_a(idx, h, c, s)
                     attn_out = layer.eager_attn(q, k, v)
                     h = active.replay_subgraph_b(idx, h, attn_out, gate)
@@ -564,3 +599,300 @@ def test_static_graph_runner_hysteresis_latch_and_pool_bytes_prevent_ping_pong(
         y_o.sum().backward()
     assert runner.is_captured
     assert events.count("cap_fwd_a:0") == 2
+
+
+def _install_mock_full_layer_two_phase_capture(
+    monkeypatch: pytest.MonkeyPatch,
+    event_log: list[str],
+    *,
+    simulate_fwd_pool_overwrite: bool = True,
+) -> None:
+    """Replace ``_capture_full_layer_two_phase`` with a faithful CPU executable mock exercising exact 2-phase
+    ordering, zero-copy forward ``out[i-1] -> x[i]`` chaining, zero-copy backward ``d_x[i+1] -> grad_out[i]``
+    chaining, and adversarial mempool address reuse (forward replay overwrites prior layers' param-grad slots)."""
+
+    def _mock_full_capture(
+        *,
+        layers,
+        sig,
+        build_full_layer_fn,
+        gpu_step_seed,
+        shared_cos,
+        shared_sin,
+        num_warmup_iters=2,
+    ):
+        del gpu_step_seed, num_warmup_iters
+        n_layers = len(layers)
+        device = sig.device
+
+        layer_fns = []
+        for idx, layer in enumerate(layers):
+            has_rope = sig.rope_mask[idx]
+            fn_full, mods_full = build_full_layer_fn(layer, has_rope)
+            layer_fns.append((fn_full, cgb._unique_trainable_params(mods_full), has_rope))
+
+        static_x_0 = torch.zeros(sig.x_shape, device=device, dtype=sig.x_dtype, requires_grad=sig.x0_requires_grad)
+        u_list: list[tuple[torch.Tensor, ...]] = []
+        out_bufs: list[tuple[torch.Tensor, ...]] = []
+        live_outs: list[torch.Tensor | None] = [None] * n_layers
+        prev_buf: torch.Tensor | None = None
+
+        for idx, (fn_full, _, has_rope) in enumerate(layer_fns):
+            event_log.append(f"cap_full_fwd:{idx}")
+            x_in = static_x_0 if idx == 0 else prev_buf.detach().requires_grad_(True)
+            u_in = (
+                (x_in, shared_cos, shared_sin)
+                if (has_rope and shared_cos is not None and shared_sin is not None)
+                else (x_in,)
+            )
+            u_list.append(u_in)
+            raw = fn_full(*u_in)
+            live_outs[idx] = raw
+            buf = raw.detach().clone()
+            out_bufs.append((buf,))
+            prev_buf = buf
+
+        go_list: list[tuple[torch.Tensor | None, ...]] = [()] * n_layers
+        gi_list: list[tuple[torch.Tensor | None, ...]] = [()] * n_layers
+
+        for idx in range(n_layers - 1, -1, -1):
+            _, params_full, _ = layer_fns[idx]
+            event_log.append(f"cap_full_bwd:{idx}")
+            u_in = u_list[idx]
+            if idx + 1 < n_layers and gi_list[idx + 1] and gi_list[idx + 1][0] is not None:
+                go_0 = gi_list[idx + 1][0]
+            else:
+                go_0 = torch.zeros_like(out_bufs[idx][0])
+            go_list[idx] = (go_0,)
+            gi_list[idx] = (
+                torch.zeros_like(u_in[0]) if u_in[0].requires_grad else None,
+                *((None,) * (len(u_in) - 1)),
+                *(torch.zeros_like(p) for p in params_full),
+            )
+            live_outs[idx] = None
+
+        all_param_grad_bufs = [
+            buf for idx in range(n_layers) for buf in gi_list[idx][len(u_list[idx]) :] if buf is not None
+        ]
+
+        slots: list[_StaticGraphSlot] = []
+        for idx, (fn_full, params_full, _) in enumerate(layer_fns):
+            saved: list[torch.Tensor | None] = [None]
+
+            def _make_fwd(_fn=fn_full, _u=u_list[idx], _outs=out_bufs[idx], _box=saved, _i=idx):
+                def _run():
+                    event_log.append(f"rep_full_fwd:{_i}")
+                    # Adversarially poison pool-resident param grad slots during the last layer's forward to prove
+                    # pre-forward alias detachment prevents silent corruption under grad_accum / set_to_none=False!
+                    if simulate_fwd_pool_overwrite and _i == n_layers - 1:
+                        for pbuf in all_param_grad_bufs:
+                            pbuf.fill_(999.0)
+                    with torch.enable_grad():
+                        raw = _fn(*_u)
+                    _box[0] = raw
+                    _outs[0].copy_(raw.detach())
+
+                return _run
+
+            def _make_bwd(_u=u_list[idx], _p=params_full, _go=go_list[idx], _gi=gi_list[idx], _box=saved, _i=idx):
+                def _run():
+                    event_log.append(f"rep_full_bwd:{_i}")
+                    raw = _box[0]
+                    assert raw is not None
+                    surface = _u + _p
+                    req = tuple(t for t in surface if t.requires_grad)
+                    grads = torch.autograd.grad((raw,), req, (_go[0],), only_inputs=True, allow_unused=True)
+                    pos = 0
+                    for t, dst in zip(surface, _gi, strict=True):
+                        if t.requires_grad:
+                            val = grads[pos]
+                            pos += 1
+                            if dst is not None and val is not None:
+                                dst.copy_(val.detach())
+                    _box[0] = None
+
+                return _run
+
+            slots.append(
+                _StaticGraphSlot(
+                    fwd_graph=_MockGraph(_make_fwd()),
+                    bwd_graph=_MockGraph(_make_bwd()),
+                    static_user_inputs=u_list[idx],
+                    static_outputs=out_bufs[idx],
+                    static_grad_outputs=go_list[idx],
+                    static_grad_inputs=gi_list[idx],
+                    trainable_params=params_full,
+                    single_output=True,
+                )
+            )
+        return tuple(slots)
+
+    monkeypatch.setattr(cgb, "_capture_full_layer_two_phase", _mock_full_capture)
+
+
+def test_static_graph_runner_full_layer_chaining_mixed_rope_nope_mempool_alias_and_packed_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full-layer chained mode captures in 2 phases, chains both ``out[i-1] -> x[i]`` and ``d_x[i+1] -> grad_out[i]``
+    zero-copy, protects mempool-aliased ``param.grad`` before forward replay under ``grad_accum > 1`` and
+    ``zero_grad(set_to_none=False)``, and runs non-uniform packed steps eager without dropping the capture."""
+    events: list[str] = []
+    _install_mock_full_layer_two_phase_capture(monkeypatch, events, simulate_fwd_pool_overwrite=True)
+    _install_mock_chained_two_phase_capture(monkeypatch, events)
+    torch.manual_seed(53)
+
+    model = _ToyGlimmerBackbone(rope_flags=(True, False, True), hidden=16)
+    ref = copy.deepcopy(model)
+    runner = StaticBlockGraphRunner(allow_cpu_for_test=True)
+
+    opt_m = torch.optim.SGD(model.parameters(), lr=0.05)
+    opt_r = torch.optim.SGD(ref.parameters(), lr=0.05)
+
+    for step in range(4):
+        opt_m.zero_grad(set_to_none=(step % 2 == 0))
+        opt_r.zero_grad(set_to_none=(step % 2 == 0))
+
+        for _micro in range(2):
+            x = torch.randn(2, 6, 16, requires_grad=True)
+            x_ref = x.detach().clone().requires_grad_(True)
+            cos = torch.randn(1, 6, 8)
+            sin = torch.randn(1, 6, 8)
+            target = torch.randn(2, 6, 16)
+
+            y_m = model.forward_with_runner(runner, x, cos, sin, all_tier_0=True, full_layer_eligible=True)
+            y_r = ref.forward_eager(x_ref, cos, sin)
+            torch.testing.assert_close(y_m, y_r, atol=1e-5, rtol=1e-5)
+
+            ((y_m - target) ** 2).mean().backward()
+            ((y_r - target) ** 2).mean().backward()
+            torch.testing.assert_close(x.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
+
+        for (nm, pm), (nr, pr) in zip(model.named_parameters(), ref.named_parameters(), strict=True):
+            assert nm == nr
+            torch.testing.assert_close(pm.grad, pr.grad, atol=1e-5, rtol=1e-5)
+
+        opt_m.step()
+        opt_r.step()
+
+    assert runner.is_captured
+    assert runner._captured_sig is not None and runner._captured_sig.full_layer is True
+    assert len(runner._slots_full) == 3
+    assert runner._slots_a == () and runner._slots_b == ()
+
+    cap_events = [e for e in events if e.startswith("cap_")]
+    assert cap_events == [
+        "cap_full_fwd:0",
+        "cap_full_fwd:1",
+        "cap_full_fwd:2",
+        "cap_full_bwd:2",
+        "cap_full_bwd:1",
+        "cap_full_bwd:0",
+    ]
+    # Forward zero-copy chaining: out[i-1] -> x[i].
+    assert runner._slots_full[1].static_user_inputs[0].data_ptr() == runner._slots_full[0].static_outputs[0].data_ptr()
+    assert runner._slots_full[2].static_user_inputs[0].data_ptr() == runner._slots_full[1].static_outputs[0].data_ptr()
+    # Backward zero-copy chaining: d_x[i+1] -> grad_out[i].
+    assert (
+        runner._slots_full[0].static_grad_outputs[0].data_ptr()
+        == runner._slots_full[1].static_grad_inputs[0].data_ptr()
+    )
+    assert (
+        runner._slots_full[1].static_grad_outputs[0].data_ptr()
+        == runner._slots_full[2].static_grad_inputs[0].data_ptr()
+    )
+
+    replays_before = runner._slots_full[0].fwd_graph.replays
+    assert replays_before == 7
+
+    # Non-uniform packed batch falls back to eager cleanly WITHOUT invalidating the captured full-layer graphs.
+    x_packed = torch.randn(2, 6, 16, requires_grad=True)
+    x_packed_ref = x_packed.detach().clone().requires_grad_(True)
+    cos = torch.randn(1, 6, 8)
+    sin = torch.randn(1, 6, 8)
+    y_packed = model.forward_with_runner(runner, x_packed, cos, sin, all_tier_0=True, full_layer_eligible=False)
+    torch.testing.assert_close(y_packed, ref.forward_eager(x_packed_ref, cos, sin), atol=1e-5, rtol=1e-5)
+    y_packed.sum().backward()
+    assert runner.is_captured
+    assert runner._slots_full[0].fwd_graph.replays == replays_before
+
+    # Next uniform batch immediately resumes full-layer replay.
+    x_u = torch.randn(2, 6, 16, requires_grad=True)
+    y_u = model.forward_with_runner(runner, x_u, cos, sin, all_tier_0=True, full_layer_eligible=True)
+    y_u.sum().backward()
+    assert runner._slots_full[0].fwd_graph.replays == replays_before + 1
+
+
+def test_static_graph_runner_full_layer_fallback_to_split_env_opt_out_and_hysteresis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``HALO_STATIC_CUDA_GRAPHS_FULL_LAYER=0`` selects split mode, a full-layer capture failure falls back
+    automatically to split 2-subgraph CUDA graphs without disabling graphs, and ``all_tier_0=False`` latches
+    hysteresis on full-layer captures cleanly."""
+    events: list[str] = []
+    _install_mock_full_layer_two_phase_capture(monkeypatch, events)
+    _install_mock_chained_two_phase_capture(monkeypatch, events)
+    torch.manual_seed(67)
+
+    model = _ToyGlimmerBackbone(rope_flags=(True, False), hidden=16)
+    ref = copy.deepcopy(model)
+    x = torch.randn(2, 6, 16, requires_grad=True)
+    cos = torch.randn(1, 6, 8)
+    sin = torch.randn(1, 6, 8)
+
+    # 1. Explicit opt-out selects split mode even when full_layer_eligible=True.
+    monkeypatch.setenv("HALO_STATIC_CUDA_GRAPHS_FULL_LAYER", "0")
+    runner_opt_out = StaticBlockGraphRunner(allow_cpu_for_test=True)
+    for _ in range(2):
+        y = model.forward_with_runner(
+            runner_opt_out, x.detach().requires_grad_(True), cos, sin, all_tier_0=True, full_layer_eligible=True
+        )
+        y.sum().backward()
+    assert runner_opt_out.is_captured
+    assert runner_opt_out._captured_sig is not None and runner_opt_out._captured_sig.full_layer is False
+    assert len(runner_opt_out._slots_a) == 2 and runner_opt_out._slots_full == ()
+
+    # 2. Full-layer capture error falls back cleanly to split 2-subgraph capture without setting _failed=True.
+    monkeypatch.setenv("HALO_STATIC_CUDA_GRAPHS_FULL_LAYER", "1")
+
+    def _full_boom(**_kwargs):
+        raise RuntimeError("simulated FA3 full-layer capture failure")
+
+    monkeypatch.setattr(cgb, "_capture_full_layer_two_phase", _full_boom)
+    runner_fb = StaticBlockGraphRunner(allow_cpu_for_test=True)
+    for _ in range(2):
+        x_in = x.detach().clone().requires_grad_(True)
+        y = model.forward_with_runner(runner_fb, x_in, cos, sin, all_tier_0=True, full_layer_eligible=True)
+        torch.testing.assert_close(y, ref.forward_eager(x_in.detach(), cos, sin), atol=1e-5, rtol=1e-5)
+        y.sum().backward()
+    assert runner_fb.is_captured
+    assert runner_fb._failed is False
+    assert runner_fb._captured_sig is not None and runner_fb._captured_sig.full_layer is False
+    assert len(runner_fb._slots_a) == 2
+
+    # 3. Hysteresis latch on a full-layer capture prevents ping-pong after demotion out of all_tier_0.
+    events.clear()
+    _install_mock_full_layer_two_phase_capture(monkeypatch, events)
+    runner_hyst = StaticBlockGraphRunner(allow_cpu_for_test=True)
+    for _ in range(2):
+        y = model.forward_with_runner(
+            runner_hyst, x.detach().requires_grad_(True), cos, sin, all_tier_0=True, full_layer_eligible=True
+        )
+        y.sum().backward()
+    assert runner_hyst.is_captured and runner_hyst._captured_sig.full_layer is True
+    assert events.count("cap_full_fwd:0") == 1
+
+    y_demoted = model.forward_with_runner(
+        runner_hyst, x.detach().requires_grad_(True), cos, sin, all_tier_0=False, full_layer_eligible=True
+    )
+    y_demoted.sum().backward()
+    assert not runner_hyst.is_captured
+    assert runner_hyst.captured_pool_bytes == 0 and runner_hyst.captured_extra_bytes == 0
+    assert len(runner_hyst.abandoned_sigs) == 1
+
+    for _ in range(4):
+        y_retry = model.forward_with_runner(
+            runner_hyst, x.detach().requires_grad_(True), cos, sin, all_tier_0=True, full_layer_eligible=True
+        )
+        y_retry.sum().backward()
+    assert not runner_hyst.is_captured
+    assert events.count("cap_full_fwd:0") == 1

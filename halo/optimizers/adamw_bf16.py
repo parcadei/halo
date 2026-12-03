@@ -56,6 +56,7 @@ _ROW_WD_FACTOR = tl.constexpr(5)
 # is off by that rounding over 1 - beta (1.3e-5 relative at beta2 0.999), which the bias correction does not cancel.
 _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
+_HPARAM_ROWS = _ROW_ONE_MINUS_BETA2.value + 1
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
 _MAX_TENSORS_PER_LAUNCH = 256
 # H100/H200, B200 and B300, where the multi-tensor launch packs up to 256 tensors per kernel. Elsewhere each launch
@@ -64,7 +65,7 @@ _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
-_BLOCKS_PER_PROGRAM = 16
+_BLOCKS_PER_PROGRAM = 32
 # 64K registers over 2,048 threads, a lone tensor's launch's count. Uncapped, the per-tensor scalars a program holds
 # across its blocks take 48, and an SM fits 5 programs instead of 8.
 _ADAM_MAX_REGISTERS = 32
@@ -74,12 +75,112 @@ _DIVISIBILITY = tl.constexpr(16)
 _DIVISIBILITY_VAL = _DIVISIBILITY.value
 _DIVISIBILITY_FLAGS = ("NUMEL_DIVISIBLE", "P_ALIGNED", "GRAD_ALIGNED", "EA_ALIGNED", "EASQ_ALIGNED")
 _PER_PROGRAM = SR_BLOCK_SIZE * _BLOCKS_PER_PROGRAM
-# Persistent pinned host staging slots per CUDA device so steps reuse pinned memory instead of calling
-# cudaHostAlloc / cudaFreeHost on every launch (6x per step on LoRA), while capping total host RAM (<750 KiB).
-_MAX_PINNED_POOL_SLOTS = 32
-_PINNED_SLOT_I64 = ((_INDEX_ROWS * _MAX_TENSORS_PER_LAUNCH + 1) // 2) * 2 + 4 * _MAX_TENSORS_PER_LAUNCH
-_PINNED_TABLE_POOLS: dict[int, list[tuple[Tensor, Any]]] = {}
+# Reusable per-device ring of packed pinned+device staging buffers eliminating per-step cudaHostAlloc/cudaFreeHost
+# and per-launch device allocation stalls while protecting device tables until after the Triton kernel finishes.
+_STAGING_POOL_SLOTS = 32
+_STAGING_ALIGN_BYTES = 16
 _PLAIN_TENSOR_TYPES = (Tensor, torch.nn.Parameter)
+
+
+def _staging_byte_layout(num_tensors: int) -> tuple[int, int, int]:
+    idx_bytes = _INDEX_ROWS * num_tensors * 8
+    hp_off = ((idx_bytes + _STAGING_ALIGN_BYTES - 1) // _STAGING_ALIGN_BYTES) * _STAGING_ALIGN_BYTES
+    hp_end = hp_off + _HPARAM_ROWS * num_tensors * 4
+    return idx_bytes, hp_off, hp_end
+
+
+class _LaunchStagingSlot:
+    """One reusable packed pinned+device staging buffer (index + 16B-aligned hparams) guarded by a CUDA event."""
+
+    __slots__ = ("capacity", "dev_raw", "event", "pinned_raw", "used")
+
+    def __init__(self, device: torch.device, capacity: int):
+        self.capacity = capacity
+        _, _, total_bytes = _staging_byte_layout(capacity)
+        self.pinned_raw = torch.empty(total_bytes, dtype=torch.uint8, pin_memory=True)
+        self.dev_raw = torch.empty(total_bytes, dtype=torch.uint8, device=device)
+        self.event = torch.cuda.Event()
+        self.used = False
+
+
+class _LaunchStagingPool:
+    """Per-device ring of :class:`_LaunchStagingSlot` instances avoiding per-step ``pin_memory()`` stalls."""
+
+    __slots__ = ("_cursor", "_device", "_slots")
+
+    def __init__(self, device: torch.device):
+        self._device = device
+        self._slots: list[_LaunchStagingSlot] = []
+        self._cursor = 0
+
+    def acquire(self, num_tensors: int) -> _LaunchStagingSlot:
+        needed = max(_MAX_TENSORS_PER_LAUNCH, num_tensors)
+        # Reuse any already-completed slot BEFORE growing the pool so pin_memory() (cudaHostAlloc)
+        # never stalls the CUDA context on Steps 2..N while backward drains on GPU.
+        n_slots = len(self._slots)
+        for offset in range(n_slots):
+            idx = (self._cursor + offset) % n_slots
+            slot = self._slots[idx]
+            if not slot.used or slot.event.query():
+                self._cursor = (idx + 1) % n_slots
+                if slot.capacity < needed:
+                    slot = _LaunchStagingSlot(self._device, needed)
+                    self._slots[idx] = slot
+                return slot
+        if n_slots < _STAGING_POOL_SLOTS:
+            slot = _LaunchStagingSlot(self._device, needed)
+            self._slots.append(slot)
+            self._cursor = 0
+            return slot
+        idx = self._cursor
+        slot = self._slots[idx]
+        self._cursor = (idx + 1) % n_slots
+        if slot.used and not slot.event.query():
+            slot.event.synchronize()
+        if slot.capacity < needed:
+            slot = _LaunchStagingSlot(self._device, needed)
+            self._slots[idx] = slot
+        return slot
+
+
+_staging_pools: dict[torch.device, _LaunchStagingPool] = {}
+
+
+@functools.lru_cache(maxsize=16384)
+def _cached_sr_param_index(name: str) -> int:
+    return sr_param_index(name)
+
+
+def _stage_launch_tables(
+    device: torch.device, index: Tensor, hparams: Tensor
+) -> tuple[Tensor, Tensor, _LaunchStagingSlot | None]:
+    """Transfer launch tables via reusable pinned+device buffers on CUDA (zero per-step ``cudaHostAlloc`` or
+    device ``empty`` stalls), falling back to ``pin_memory().to(...)`` off CUDA or under CUDA Graph capture."""
+    if device.type != "cuda" or not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
+        return (
+            index.pin_memory().to(device, non_blocking=True),
+            hparams.pin_memory().to(device, non_blocking=True),
+            None,
+        )
+    pool = _staging_pools.get(device)
+    if pool is None:
+        pool = _LaunchStagingPool(device)
+        _staging_pools[device] = pool
+    k = index.shape[1]
+    slot = pool.acquire(k)
+    idx_bytes, hp_off, hp_end = _staging_byte_layout(k)
+    slot.pinned_raw[:idx_bytes].view(torch.int64).view(_INDEX_ROWS, k).copy_(index)
+    slot.pinned_raw[hp_off:hp_end].view(torch.float32).view(_HPARAM_ROWS, k).copy_(hparams)
+    slot.dev_raw[:hp_end].copy_(slot.pinned_raw[:hp_end], non_blocking=True)
+    dev_index = slot.dev_raw[:idx_bytes].view(torch.int64).view(_INDEX_ROWS, k)
+    dev_hparams = slot.dev_raw[hp_off:hp_end].view(torch.float32).view(_HPARAM_ROWS, k)
+    return dev_index, dev_hparams, slot
+
+
+def _finish_staging_slot(slot: _LaunchStagingSlot | None, device: torch.device) -> None:
+    if slot is not None:
+        slot.event.record(torch.cuda.current_stream(device))
+        slot.used = True
 
 
 @triton.constexpr_function
@@ -261,24 +362,24 @@ def _adam_fp32_kernel(
         offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_elements
 
-        p = tl.load(p_base + p_off + offsets, mask=mask)
-        grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask)
+        p = tl.load(p_base + p_off + offsets, mask=mask, eviction_policy="evict_first")
+        grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask, eviction_policy="evict_first")
         grad = grad_raw.to(tl.float32)
         if HAS_GRAD_SCALE:
             scale = tl.load(grad_scale_ptr).to(grad_raw.dtype).to(tl.float32)
             grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)
-        ea = tl.load(ea_base + ea_off + offsets, mask=mask)
-        easq = tl.load(easq_base + easq_off + offsets, mask=mask)
+        ea = tl.load(ea_base + ea_off + offsets, mask=mask, eviction_policy="evict_first")
+        easq = tl.load(easq_base + easq_off + offsets, mask=mask, eviction_policy="evict_first")
 
         ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
         easq = tl.fma(one_minus_beta2, grad * grad, beta2 * easq)
-        tl.store(ea_base + ea_off + offsets, ea, mask=mask)
-        tl.store(easq_base + easq_off + offsets, easq, mask=mask)
+        tl.store(ea_base + ea_off + offsets, ea, mask=mask, eviction_policy="evict_first")
+        tl.store(easq_base + easq_off + offsets, easq, mask=mask, eviction_policy="evict_first")
 
         p = p * wd_factor
         denom = tl.sqrt_rn(easq) * inv_bc2_sqrt + eps
         p = tl.fma(-step_size, tl.div_rn(ea, denom), p)
-        tl.store(p_base + p_off + offsets, p, mask=mask)
+        tl.store(p_base + p_off + offsets, p, mask=mask, eviction_policy="evict_first")
 
 
 class _FusedUpdate(NamedTuple):
@@ -349,7 +450,7 @@ def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdat
     tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
     step = state["step"]
     # The kernel derives both noise streams from the first seed.
-    seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
+    seed = sr_seed_pair(_SR_KEY, step, _cached_sr_param_index(name))[0]
     beta1, beta2 = group["betas"]
     hparams = (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
     return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
@@ -439,66 +540,11 @@ def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int
 
     index = torch.tensor((first_programs, numels, seeds, off_p, off_g, off_ea, off_easq), dtype=torch.int64)
     hp0 = updates[0].hparams
-    if all(u.hparams is hp0 for u in updates):
-        hparams = torch.tensor(hp0, dtype=torch.float32).unsqueeze(1).expand(8, n_tensors).contiguous()
+    if all(u.hparams is hp0 or u.hparams == hp0 for u in updates):
+        hparams = torch.tensor(hp0, dtype=torch.float32).unsqueeze(1).expand(_HPARAM_ROWS, n_tensors).contiguous()
     else:
         hparams = torch.tensor(list(zip(*(u.hparams for u in updates), strict=True)), dtype=torch.float32)
     return index, hparams, num_programs
-
-
-def _pack_and_upload_tables(
-    updates: Sequence[_FusedUpdate],
-    index: Tensor,
-    hparams: Tensor,
-    device: torch.device,
-) -> tuple[Tensor, Tensor]:
-    """Transfer ``(index, hparams)`` to ``device`` via one packed 16-byte-aligned async H2D copy from a reusable
-    per-device pinned staging slot, eliminating per-step ``cudaHostAlloc`` / ``cudaFreeHost`` driver stalls."""
-    if device.type != "cuda" or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()):
-        # Preserves CPU fake-CUDA test hooks and stays safe under CUDA graph capture.
-        return index.pin_memory().to(device, non_blocking=True), hparams.pin_memory().to(device, non_blocking=True)
-
-    n_tensors = len(updates)
-    idx_i64 = _INDEX_ROWS * n_tensors
-    # Pad hparams start to an even int64 offset so both views keep 16-byte alignment (tt.divisibility=16).
-    hp_off_i64 = ((idx_i64 + 1) // 2) * 2
-    hp_i64 = 4 * n_tensors
-    used_i64 = hp_off_i64 + hp_i64
-    if used_i64 > _PINNED_SLOT_I64:
-        return index.pin_memory().to(device, non_blocking=True), hparams.pin_memory().to(device, non_blocking=True)
-
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    pool = _PINNED_TABLE_POOLS.setdefault(dev_idx, [])
-    slot_idx = -1
-    for i, (_, done_event) in enumerate(pool):
-        if done_event is None or done_event.query():
-            slot_idx = i
-            break
-    if slot_idx < 0:
-        if len(pool) >= _MAX_PINNED_POOL_SLOTS:
-            return index.pin_memory().to(device, non_blocking=True), hparams.pin_memory().to(device, non_blocking=True)
-        host_buf = torch.empty(_PINNED_SLOT_I64, dtype=torch.int64, pin_memory=True)
-        with torch.cuda.device(device):
-            done_event = torch.cuda.Event()
-        pool.append((host_buf, done_event))
-        slot_idx = len(pool) - 1
-    else:
-        host_buf, done_event = pool[slot_idx]
-        if done_event is None:
-            with torch.cuda.device(device):
-                done_event = torch.cuda.Event()
-            pool[slot_idx] = (host_buf, done_event)
-
-    host_buf[:idx_i64].view(_INDEX_ROWS, n_tensors).copy_(index)
-    host_buf[hp_off_i64 : hp_off_i64 + hp_i64].view(torch.float32).view(8, n_tensors).copy_(hparams)
-
-    dev_buf = torch.empty(used_i64, dtype=torch.int64, device=device)
-    dev_buf.copy_(host_buf[:used_i64], non_blocking=True)
-    done_event.record(torch.cuda.current_stream(device))
-
-    dev_index = dev_buf[:idx_i64].view(_INDEX_ROWS, n_tensors)
-    dev_hparams = dev_buf[hp_off_i64 : hp_off_i64 + hp_i64].view(torch.float32).view(8, n_tensors)
-    return dev_index, dev_hparams
 
 
 def _launch_fused(
@@ -585,16 +631,24 @@ def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | 
     """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
     index, hparams, num_programs = _launch_tables(updates)
     device = updates[0].tensors[0].device
-    index, hparams = _pack_and_upload_tables(updates, index, hparams, device)
-    _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
+    dev_index, dev_hparams, slot = _stage_launch_tables(device, index, hparams)
+    try:
+        _launch_fused(updates, dev_index, dev_hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
+    finally:
+        _finish_staging_slot(slot, device)
 
 
 def _fused_adam_fp32_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
     """Step non-empty fp32 ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one launch."""
     index, hparams, num_programs = _launch_tables(updates)
     device = updates[0].tensors[0].device
-    index, hparams = _pack_and_upload_tables(updates, index, hparams, device)
-    _launch_fused_fp32(updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
+    dev_index, dev_hparams, slot = _stage_launch_tables(device, index, hparams)
+    try:
+        _launch_fused_fp32(
+            updates, dev_index, dev_hparams, num_programs, grad_scale, skip, _tensors_per_launch(device)
+        )
+    finally:
+        _finish_staging_slot(slot, device)
 
 
 def _scaled_grad(grad: Tensor, grad_scale: Tensor | None) -> Tensor:
@@ -697,7 +751,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         plain_types = _PLAIN_TENSOR_TYPES
         divisor = _DIVISIBILITY_VAL
         launch_caps: dict[torch.device, int] = {}
-        param_index_fn = sr_param_index
+        param_index_fn = _cached_sr_param_index
         splitmix_fn = _splitmix64
         seed_mask = _SR_SEED_MASK
         use_triton = self._use_triton
@@ -844,7 +898,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         wd_factor,
                         beta1,
                         beta2,
-                        sr_seed_pair(_SR_KEY, step, sr_param_index(name)),
+                        sr_seed_pair(_SR_KEY, step, _cached_sr_param_index(name)),
                         grad_scale,
                         skip,
                     )
