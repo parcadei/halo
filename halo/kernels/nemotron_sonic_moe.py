@@ -258,7 +258,8 @@ _MOE_SCRATCH_ARENA = _MoEScratchArena()
 
 
 def clear_moe_scratch_arena() -> None:
-    """Release cached transient MoE scratch slabs (useful on teardown or tests)."""
+    """Flush any pending deferred dW1 referencing arena memory, then release cached transient MoE scratch slabs."""
+    flush_deferred_nemotron_dw1()
     _MOE_SCRATCH_ARENA.clear()
 
 
@@ -3884,6 +3885,8 @@ class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
             ctx.padded_hidden = padded_hidden
 
             if is_empty:
+                if not fenced_pipe:
+                    _wait_pipelined_expert_params(w1_exp)
                 tok_c = recv_x
                 sw_det = sorted_weights_graph.detach()
                 sw_out = sw_det if sw_det.dtype == output_dtype else sw_det.to(output_dtype)

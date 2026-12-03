@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -71,6 +72,19 @@ def _has_hooks(module: nn.Module) -> bool:
     for mod in module.modules():
         if mod._forward_hooks or mod._forward_pre_hooks or mod._backward_hooks or mod._backward_pre_hooks:
             return True
+    return False
+
+
+def _has_active_dropout_or_buffers(module: nn.Module) -> bool:
+    """Reject CUDA graph capture if a mixer contains active stochastic dropout (unregistered RNG freezes masks)
+    or module buffers (which are not tracked in static parameter copies)."""
+    for mod in module.modules():
+        if isinstance(mod, nn.Dropout) and mod.p > 0.0 and mod.training:
+            return True
+        if mod._buffers:
+            for buf in mod._buffers.values():
+                if buf is not None:
+                    return True
     return False
 
 
@@ -282,8 +296,9 @@ class NemotronMambaGraphRunner:
                     continue
                 local_b = p.numel() * p.element_size()
                 weight_bytes += local_b * (world if _is_dtensor(p) else 1)
-        # Mamba-2 saved tensors + per-layer private graph pool workspace at [B, S]: ~96 MB at 4096 tokens.
-        est_pool_bytes = len(mamba_mixers) * max(1, batch_size * seq_len) * 24576
+        # Mamba-2 saved tensors + per-layer private graph pool workspace at [B, S]: ~150 KiB/token (~14.5 GiB across 23
+        # layers at 4096 tokens), keeping 80 GiB GPUs OOM-proof while easily admitting 141 GiB H200 (~95 GiB free).
+        est_pool_bytes = len(mamba_mixers) * max(1, batch_size * seq_len) * 153600
         return weight_bytes, est_pool_bytes
 
     @contextlib.contextmanager
@@ -381,6 +396,12 @@ class NemotronMambaGraphRunner:
                 return
 
             if device.type == "cuda" and torch.cuda.is_available():
+                # Drain any in-flight step-pipelined AdamW stream before one-time CUDA graph capture.
+                opt_mod = sys.modules.get("halo.optimizers.adamw_bf16")
+                if opt_mod is not None:
+                    flush_fn = getattr(opt_mod, "flush_all_pipelined_optimizers", None)
+                    if flush_fn is not None:
+                        flush_fn()
                 self._capture_stream = torch.cuda.Stream(device=device)
             self._capture_allowed = True
             self._captured_shape = cur_shape
@@ -427,6 +448,7 @@ class NemotronMambaGraphRunner:
             or self._disabled
             or not torch.is_grad_enabled()
             or _has_hooks(mixer)
+            or _has_active_dropout_or_buffers(mixer)
         ):
             return eager_body_fn(hidden_states, seq_idx)
 
@@ -502,23 +524,15 @@ class NemotronMambaGraphRunner:
         static_hidden = hidden_states.detach().clone().contiguous().requires_grad_(hidden_states.requires_grad)
         static_seq = seq_idx.detach().clone().contiguous() if seq_idx is not None else None
 
-        # Allocate persistent static parameter copies. Under FSDP2, even frozen LoRA base weights are unsharded into
-        # fresh buffers per step, so always back them with persistent static storage (total ~1.8 GiB across 23 mixers);
-        # without FSDP2, large frozen base weights (> 1M elems) stay fixed-address and can be referenced directly.
-        static_params_list: list[nn.Parameter] = []
-        shared_flags: list[bool] = []
-        for _mod, _name, live_p in param_slots:
-            if self._has_fsdp or live_p.requires_grad or live_p.numel() <= 1_048_576:
-                sp = nn.Parameter(live_p.detach().clone().contiguous(), requires_grad=live_p.requires_grad)
-                shared_flags.append(False)
-            else:
-                # Non-FSDP large frozen base weights: keep live storage directly (verified via captured_param_ptrs).
-                sp = live_p
-                shared_flags.append(True)
-            static_params_list.append(sp)
-        static_params = tuple(static_params_list)
+        # Always back every parameter (including frozen LoRA base weights) with dedicated persistent static storage
+        # (~1.8 GiB total across all 23 Nemotron-H Mamba-2 mixers) so FSDP2 unshard/reshard or in-place weight edits
+        # can never leave a captured graph pointing at freed or stale addresses.
+        static_params = tuple(
+            nn.Parameter(live_p.detach().clone().contiguous(), requires_grad=live_p.requires_grad)
+            for _mod, _name, live_p in param_slots
+        )
         captured_param_ptrs = tuple(sp.data_ptr() for sp in static_params)
-        shared_param_flags = tuple(shared_flags)
+        shared_param_flags = (False,) * len(static_params)
         param_rgs = tuple(bool(p.requires_grad) for p in static_params)
 
         diff_inputs: list[torch.Tensor] = []
@@ -567,12 +581,18 @@ class NemotronMambaGraphRunner:
                 del w_out, w_gout
 
                 fwd_graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(fwd_graph, pool=layer_pool, stream=cap_stream), torch.enable_grad():
+                with (
+                    torch.cuda.graph(fwd_graph, pool=layer_pool, stream=cap_stream, capture_error_mode="thread_local"),
+                    torch.enable_grad(),
+                ):
                     static_out = eager_body_fn(static_hidden, static_seq)
 
-                static_grad_out = torch.empty_like(static_out)
+                static_grad_out = torch.zeros_like(static_out)
                 bwd_graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(bwd_graph, pool=layer_pool, stream=cap_stream), torch.enable_grad():
+                with (
+                    torch.cuda.graph(bwd_graph, pool=layer_pool, stream=cap_stream, capture_error_mode="thread_local"),
+                    torch.enable_grad(),
+                ):
                     raw_grads = (
                         torch.autograd.grad(static_out, diff_inputs, static_grad_out, allow_unused=True)
                         if diff_inputs

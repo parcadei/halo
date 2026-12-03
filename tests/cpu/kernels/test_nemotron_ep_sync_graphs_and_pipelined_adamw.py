@@ -358,27 +358,50 @@ def test_mamba_cuda_graph_runner_lifecycle_fsdp_moving_ptrs_and_invariants() -> 
 
     h3_g = torch.randn(1, 16, dim, requires_grad=True)
     h3_e = h3_g.detach().clone().requires_grad_(True)
+    # Use completely different packed document boundaries (seq_idx values) at the same shape (1, 16) to prove
+    # dynamic seq_idx is copied into static_seq_idx on every replay (zero stale doc-boundary leakage).
+    s3 = torch.tensor([[0] * 3 + [1] * 5 + [2] * 4 + [3] * 4], dtype=torch.int32)
     dout3 = torch.randn(1, 16, dim)
 
-    out3_g = _run_graphed(h3_g, s2, all_tier_0=True)
+    out3_g = _run_graphed(h3_g, s3, all_tier_0=True)
     assert runner.replays_completed == 4
     out3_g.backward(dout3)
-    # Accumulate a second microbatch on top to verify cloned grads never alias static grad buffers.
-    out3_g2 = _run_graphed(h3_g, s2, all_tier_0=True)
+    # Accumulate a second microbatch with another packed seq_idx to verify zero aliasing & dynamic seq_idx copy.
+    s3b = torch.tensor([[0] * 11 + [1] * 5], dtype=torch.int32)
+    out3_g2 = _run_graphed(h3_g, s3b, all_tier_0=True)
     out3_g2.backward(dout3 * 0.5)
     g3_grads = [h3_g.grad.clone()] + [p.grad.clone() for p in blocks.parameters() if p.requires_grad]
 
     for p in blocks.parameters():
         p.grad = None
-    out3_e = _run_eager(h3_e, s2)
+    out3_e = _run_eager(h3_e, s3)
     out3_e.backward(dout3)
-    out3_e2 = _run_eager(h3_e, s2)
+    out3_e2 = _run_eager(h3_e, s3b)
     out3_e2.backward(dout3 * 0.5)
     e3_grads = [h3_e.grad.clone()] + [p.grad.clone() for p in blocks.parameters() if p.requires_grad]
 
     assert torch.allclose(out3_g.detach(), out3_e.detach(), atol=1e-6)
+    assert torch.allclose(out3_g2.detach(), out3_e2.detach(), atol=1e-6)
     for gg, eg in zip(g3_grads, e3_grads, strict=True):
         assert torch.allclose(gg, eg, atol=1e-6)
+
+    # Active nn.Dropout(p>0) or non-empty module buffer must bypass capture cleanly (preventing frozen RNG/stale state).
+    drop_block = _MockMambaBlock(dim, fsdp=True)
+    drop_block.mixer.drop = nn.Dropout(p=0.1)
+    drop_block.train()
+    drop_runner = NemotronMambaGraphRunner(allow_cpu_for_test=True)
+    for _ in range(2):
+        with drop_runner.step_scope([drop_block], batch_size=1, seq_len=16, device=h3_g.device, all_tier_0=True):
+            _ = drop_runner.run_mixer(drop_block.mixer, h3_g.detach(), s3, drop_block.mixer.eager_body)
+    assert drop_runner.replays_completed == 0
+
+    buf_block = _MockMambaBlock(dim, fsdp=True)
+    buf_block.mixer.register_buffer("mutable_state", torch.zeros(dim))
+    buf_runner = NemotronMambaGraphRunner(allow_cpu_for_test=True)
+    for _ in range(2):
+        with buf_runner.step_scope([buf_block], batch_size=1, seq_len=16, device=h3_g.device, all_tier_0=True):
+            _ = buf_runner.run_mixer(buf_block.mixer, h3_g.detach(), s3, buf_block.mixer.eager_body)
+    assert buf_runner.replays_completed == 0
 
     # Step 4: Shape drift permanently disables graphs cleanly without crashing.
     h4 = torch.randn(1, 32, dim, requires_grad=True)
@@ -387,11 +410,11 @@ def test_mamba_cuda_graph_runner_lifecycle_fsdp_moving_ptrs_and_invariants() -> 
     assert runner._disabled is True
     assert torch.allclose(out4.detach(), _run_eager(h4.detach(), s4), atol=1e-6)
 
-    # Verify VRAM boundary gate math.
+    # Verify VRAM boundary gate math (95 GiB free on H200 passes; tight 30 GiB rejects).
     gb = 1024**3
-    assert vram_allows_mamba_cuda_graphs(avail_vram_bytes=95 * gb, static_weight_bytes=2 * gb, est_pool_bytes=2 * gb)
+    assert vram_allows_mamba_cuda_graphs(avail_vram_bytes=95 * gb, static_weight_bytes=2 * gb, est_pool_bytes=15 * gb)
     assert not vram_allows_mamba_cuda_graphs(
-        avail_vram_bytes=18 * gb, static_weight_bytes=2 * gb, est_pool_bytes=2 * gb
+        avail_vram_bytes=30 * gb, static_weight_bytes=2 * gb, est_pool_bytes=15 * gb
     )
 
 
