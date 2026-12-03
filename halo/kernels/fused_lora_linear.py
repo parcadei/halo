@@ -172,13 +172,24 @@ class _FusedLoRALinear(torch.autograd.Function):
             if need_dwb:
                 if ctx.wb_dtype == torch.float32 and dy.dtype != torch.float32:
                     gwb = mm_fp32(dy.t(), h)
+                    if scaling != 1.0:
+                        gwb.mul_(scaling)
+                elif scaling != 1.0:
+                    gwb = torch.empty(ctx.wb_shape, device=dy.device, dtype=dy.dtype)
+                    torch.addmm(gwb, dy.t(), h, beta=0.0, alpha=scaling, out=gwb)
                 else:
                     gwb = torch.mm(dy.t(), h)
-                if scaling != 1.0:
-                    gwb.mul_(scaling)
                 dweight_b = gwb if gwb.dtype == ctx.wb_dtype else gwb.to(ctx.wb_dtype)
 
-            dh = torch.mm(dy, w_b_c) if (need_dwa or need_dx) else None
+            # Fold ``scaling`` into ``dh`` via cuBLAS alpha epilogue (beta=0), eliminating separate mul_ launches on
+            # dweight_a and dx while preserving exact fp32 accumulation inside cuBLAS / mm_fp32.
+            dh: torch.Tensor | None = None
+            if need_dwa or need_dx:
+                if scaling != 1.0:
+                    dh = torch.empty((dy.shape[0], w_b_c.shape[1]), device=dy.device, dtype=dy.dtype)
+                    torch.addmm(dh, dy, w_b_c, beta=0.0, alpha=scaling, out=dh)
+                else:
+                    dh = torch.mm(dy, w_b_c)
 
             dweight_a: torch.Tensor | None = None
             if need_dwa:
@@ -186,15 +197,13 @@ class _FusedLoRALinear(torch.autograd.Function):
                     gwa = mm_fp32(dh.t(), x_drop)
                 else:
                     gwa = torch.mm(dh.t(), x_drop)
-                if scaling != 1.0:
-                    gwa.mul_(scaling)
                 dweight_a = gwa if gwa.dtype == ctx.wa_dtype else gwa.to(ctx.wa_dtype)
 
             dx: torch.Tensor | None = None
             if need_dx:
                 if keep_mask is not None:
                     dx_lora = torch.mm(dh, w_a_c)
-                    scale = scaling / (1.0 - ctx.dropout_p)
+                    scale = 1.0 / (1.0 - ctx.dropout_p)
                     if dy.is_cuda:
                         dx_2d = torch._masked_scale(dx_lora, keep_mask, scale)
                     else:
@@ -203,7 +212,7 @@ class _FusedLoRALinear(torch.autograd.Function):
                     torch.addmm(dx_2d, dy, base_weight, beta=1.0, alpha=1.0, out=dx_2d)
                 else:
                     dx_2d = torch.mm(dy, base_weight)
-                    torch.addmm(dx_2d, dh, w_a_c, beta=1.0, alpha=scaling, out=dx_2d)
+                    torch.addmm(dx_2d, dh, w_a_c, beta=1.0, alpha=1.0, out=dx_2d)
                 dx = dx_2d.view(ctx.orig_shape)
 
         return dx, None, None, dweight_a, dweight_b, None, None, None

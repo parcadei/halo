@@ -569,31 +569,32 @@ def warm_compacted_ce_kernels(
     """Compile the primary ``WRITE_GRAD`` / ``RETURN_ACCURACY`` Triton CE binaries rank-locally."""
     if triton is None or device.type != "cuda" or dtype not in FUSED_CE_DTYPES:
         return
-    block_v = _block_v(vocab_size)
-    v_warm = _aligned_vocab(block_v)
-    n_warm = GEMM_ALIGNMENT
-    logits = torch.zeros((n_warm, v_warm), device=device, dtype=dtype)
-    targets = torch.zeros((n_warm,), device=device, dtype=torch.long)
-    losses = torch.empty((n_warm,), device=device, dtype=torch.float32)
-    correct = torch.empty((n_warm,), device=device, dtype=torch.int32)
-    inv_denom = torch.ones((), device=device, dtype=torch.float32)
-    prescale_grad = dtype != torch.float16
-    for write_grad in (True, False):
-        for return_acc in (True, False):
-            _compacted_ce_chunk_kernel[(n_warm,)](
-                logits,
-                targets,
-                losses,
-                correct if return_acc else targets,
-                inv_denom,
-                v_warm,
-                v_warm,
-                LABEL_IGNORE_INDEX,
-                0.0,
-                HAS_LABEL_SMOOTHING=False,
-                RETURN_ACCURACY=return_acc,
-                WRITE_GRAD=write_grad,
-                PRESCALE_GRAD=prescale_grad,
-                BLOCK_V=block_v,
-                num_warps=8,
-            )
+    with torch.inference_mode(False), torch.no_grad(), torch.amp.autocast("cuda", enabled=False):
+        block_v = _block_v(vocab_size)
+        v_warm = _aligned_vocab(block_v)
+        n_warm = GEMM_ALIGNMENT
+        logits = torch.zeros((n_warm, v_warm), device=device, dtype=dtype)
+        targets = torch.zeros((n_warm,), device=device, dtype=torch.long)
+        losses = torch.empty((n_warm,), device=device, dtype=torch.float32)
+        correct = torch.empty((n_warm,), device=device, dtype=torch.int32)
+        inv_denom = torch.ones((), device=device, dtype=torch.float32)
+        prescale_grad = dtype != torch.float16
+        for write_grad in (True, False):
+            for return_acc in (True, False):
+                _compacted_ce_chunk_kernel[(n_warm,)](
+                    logits,
+                    targets,
+                    losses,
+                    correct if return_acc else targets,
+                    inv_denom,
+                    v_warm,
+                    v_warm,
+                    LABEL_IGNORE_INDEX,
+                    0.0,
+                    HAS_LABEL_SMOOTHING=False,
+                    RETURN_ACCURACY=return_acc,
+                    WRITE_GRAD=write_grad,
+                    PRESCALE_GRAD=prescale_grad,
+                    BLOCK_V=block_v,
+                    num_warps=8,
+                )

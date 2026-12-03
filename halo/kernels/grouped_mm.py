@@ -1,9 +1,12 @@
-"""``torch.nn.functional.grouped_mm`` with a backward that materializes the broadcast (zero-stride) grads SM100+
-rejects (``"Invalid strides/sizes, got [0, 0, 0]"``) and offsets cast to the int32 the kernel requires."""
+"""``torch.nn.functional.grouped_mm`` with a verified Hopper SM90 QuACK persistent WGMMA fast path, a backward that
+materializes the broadcast (zero-stride) grads SM100+ rejects (``"Invalid strides/sizes, got [0, 0, 0]"``), and offsets
+cast to the int32 the kernel requires."""
 
 import torch
 import torch.nn.functional as F
 from torch.autograd import Function
+
+from halo.kernels.nemotron_sonic_moe import quack_try_varlen_k, quack_try_varlen_m
 
 # torch's grouped GEMM reads every operand's trailing stride as a multiple of this; a rank or width below it is refused
 # with a stride error at the first matmul, not at construction.
@@ -22,8 +25,18 @@ def grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a: bool, needs_b: bo
             grad_output = torch.empty(grad_output.shape, dtype=grad_output.dtype, device=grad_output.device)
         else:
             grad_output = grad_output.contiguous()
-    grad_a = F.grouped_mm(grad_output, mat_b.transpose(-2, -1), offs=offs) if needs_a else None
-    grad_b = F.grouped_mm(mat_a.transpose(-2, -1), grad_output, offs=offs) if needs_b else None
+    grad_a = None
+    if needs_a:
+        if offs is not None and grad_output.is_cuda:
+            grad_a = quack_try_varlen_m(grad_output, mat_b.transpose(-2, -1), offs)
+        if grad_a is None:
+            grad_a = F.grouped_mm(grad_output, mat_b.transpose(-2, -1), offs=offs)
+    grad_b = None
+    if needs_b:
+        if offs is not None and grad_output.is_cuda:
+            grad_b = quack_try_varlen_k(mat_a.transpose(-2, -1), grad_output, offs, may_have_empty=True)
+        if grad_b is None:
+            grad_b = F.grouped_mm(mat_a.transpose(-2, -1), grad_output, offs=offs)
     return grad_a, grad_b
 
 
@@ -36,6 +49,10 @@ class _GroupedMMFunction(Function):
         if offs is not None:
             offs = offs.to(torch.int32)
         ctx.save_for_backward(mat_a, mat_b, offs)
+        if offs is not None and mat_a.is_cuda and mat_a.ndim == 2 and mat_b.ndim == 3:
+            out = quack_try_varlen_m(mat_a, mat_b, offs)
+            if out is not None:
+                return out
         return F.grouped_mm(mat_a, mat_b, offs=offs)
 
     @staticmethod

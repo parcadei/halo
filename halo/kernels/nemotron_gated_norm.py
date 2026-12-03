@@ -453,9 +453,15 @@ def warm_nemotron_gated_rms_norm_kernels(
     w_dtype = dtype if weight_dtype is None else weight_dtype
     if w_dtype not in _SUPPORTED_DTYPES or group_size < 1 or hidden_size % group_size != 0:
         return
-    x = torch.zeros((1, 2, hidden_size), device=device, dtype=dtype, requires_grad=True)
-    gate = torch.zeros((1, 2, hidden_size), device=device, dtype=dtype, requires_grad=True)
-    weight = torch.ones((hidden_size,), device=device, dtype=w_dtype, requires_grad=True)
-    out = nemotron_gated_rms_norm(x, weight, gate, group_size, eps)
-    torch.autograd.grad(out, (x, weight, gate), torch.zeros_like(out))
+    with (
+        torch.inference_mode(False),
+        torch.enable_grad(),
+        torch.amp.autocast("cuda", enabled=False),
+        torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
+    ):
+        x = torch.zeros((1, 2, hidden_size), device=device, dtype=dtype, requires_grad=True)
+        gate = torch.zeros((1, 2, hidden_size), device=device, dtype=dtype, requires_grad=True)
+        weight = torch.ones((hidden_size,), device=device, dtype=w_dtype, requires_grad=True)
+        out = nemotron_gated_rms_norm(x, weight, gate, group_size, eps)
+        torch.autograd.grad(out, (x, weight, gate), torch.zeros_like(out))
     torch.cuda.synchronize(device)

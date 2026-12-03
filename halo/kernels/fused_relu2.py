@@ -112,6 +112,17 @@ def fused_relu2_eager(x: torch.Tensor) -> torch.Tensor:
     return torch.square(F.relu(x))
 
 
+def fused_relu2_fwd(x: torch.Tensor) -> torch.Tensor:
+    """Forward-only ``relu(x).square()`` (no autograd node, no TapeSAC replay entry) for custom autograd callers."""
+    if fused_relu2_supported(x):
+        y = torch.empty_like(x)
+        n_elements = x.numel()
+        grid = (triton.cdiv(n_elements, _BLOCK_SIZE),)
+        _relu2_fwd_kernel[grid](x, y, n_elements, BLOCK_SIZE=_BLOCK_SIZE, num_warps=_NUM_WARPS)
+        return y
+    return fused_relu2_eager(x)
+
+
 def _replay_relu2(x: torch.Tensor) -> torch.Tensor:
     with torch.no_grad():
         return fused_relu2(x)
@@ -139,10 +150,16 @@ def warm_fused_relu2_kernels(
     """Compile forward and backward ``ReLU^2`` Triton kernels on ``device`` for ``dtypes``. Rank-local."""
     if triton is None or tl is None or device.type != "cuda" or not torch.cuda.is_available():
         return
-    for dtype in dtypes:
-        if dtype not in _SUPPORTED_DTYPES:
-            continue
-        x = torch.zeros((_BLOCK_SIZE,), device=device, dtype=dtype, requires_grad=True)
-        out = fused_relu2(x)
-        torch.autograd.grad(out, (x,), torch.zeros_like(out))
+    with (
+        torch.inference_mode(False),
+        torch.enable_grad(),
+        torch.amp.autocast("cuda", enabled=False),
+        torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
+    ):
+        for dtype in dtypes:
+            if dtype not in _SUPPORTED_DTYPES:
+                continue
+            x = torch.zeros((_BLOCK_SIZE,), device=device, dtype=dtype, requires_grad=True)
+            out = fused_relu2(x)
+            torch.autograd.grad(out, (x,), torch.zeros_like(out))
     torch.cuda.synchronize(device)

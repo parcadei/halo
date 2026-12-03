@@ -36,6 +36,12 @@ from halo.kernels.nemotron_gated_norm import (
     nemotron_gated_rms_norm_supported,
     warm_nemotron_gated_rms_norm_kernels,
 )
+from halo.kernels.nemotron_sonic_moe import (
+    SONIC_MOE_DTYPES,
+    nemotron_sonic_moe_enabled,
+    nemotron_sonic_moe_grouped,
+    warm_nemotron_sonic_moe_kernels,
+)
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import config_model_types
@@ -264,6 +270,11 @@ def _no_fused_scan(*_args, **_kwargs) -> None:
     return None
 
 
+_PLAIN_TENSOR_TYPES = (torch.Tensor, nn.Parameter)
+_LORA_ADAPTER_DTYPES = (torch.bfloat16, torch.float32)
+_LORA_FAST_CACHE_ATTR = "_halo_lora_fast_cache"
+
+
 def _has_module_hooks(module: nn.Module) -> bool:
     return bool(
         module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks
@@ -283,15 +294,93 @@ def _resolve_fused_lora_layer(
     if len(active) != 1:
         return None
     adapter = active[0]
-    lora_a_map = layer.lora_A
-    lora_b_map = layer.lora_B
-    if adapter not in lora_a_map or adapter not in lora_b_map:
-        return None
     lora_variant = getattr(layer, "lora_variant", None)
     if lora_variant and adapter in lora_variant:
         return None
     lora_mag = getattr(layer, "lora_magnitude_vector", None)
     if lora_mag and adapter in lora_mag:
+        return None
+
+    # Fast-path structural cache: skips repeated ModuleDict/type/get_base_layer checks once validated while still
+    # re-verifying every dynamic flag, hook dict, parameter identity, shape, dtype, and device on every call.
+    cache = getattr(layer, _LORA_FAST_CACHE_ATTR, None)
+    if cache is not None and cache[0] == adapter:
+        _, base, lora_a, lora_b, dropout, is_dropout_mod, scaling, in_features, out_features, rank = cache
+        base_w = base.weight
+        base_b = base.bias
+        a_w = lora_a.weight
+        b_w = lora_b.weight
+        if (
+            getattr(layer, "base_layer", None) is base
+            and layer.lora_A._modules.get(adapter) is lora_a
+            and layer.lora_B._modules.get(adapter) is lora_b
+            and layer.lora_dropout._modules.get(adapter) is dropout
+            and layer.scaling.get(adapter) == scaling
+            and not (
+                layer._forward_hooks
+                or layer._forward_pre_hooks
+                or layer._backward_hooks
+                or layer._backward_pre_hooks
+                or base._forward_hooks
+                or base._forward_pre_hooks
+                or base._backward_hooks
+                or base._backward_pre_hooks
+                or lora_a._forward_hooks
+                or lora_a._forward_pre_hooks
+                or lora_a._backward_hooks
+                or lora_a._backward_pre_hooks
+                or lora_b._forward_hooks
+                or lora_b._forward_pre_hooks
+                or lora_b._backward_hooks
+                or lora_b._backward_pre_hooks
+                or dropout._forward_hooks
+                or dropout._forward_pre_hooks
+                or dropout._backward_hooks
+                or dropout._backward_pre_hooks
+            )
+            and type(x) in _PLAIN_TENSOR_TYPES
+            and x.ndim >= 2
+            and x.shape[-1] == in_features
+            and type(base_w) in _PLAIN_TENSOR_TYPES
+            and not base_w.requires_grad
+            and base_w.dtype == torch.bfloat16
+            and base_w.device == x.device
+            and base_w.shape == (out_features, in_features)
+            and (
+                base_b is None
+                or (
+                    type(base_b) in _PLAIN_TENSOR_TYPES
+                    and not base_b.requires_grad
+                    and base_b.dtype == torch.bfloat16
+                    and base_b.device == x.device
+                    and base_b.shape == (out_features,)
+                )
+            )
+            and lora_a.bias is None
+            and lora_b.bias is None
+            and type(a_w) in _PLAIN_TENSOR_TYPES
+            and type(b_w) in _PLAIN_TENSOR_TYPES
+            and a_w.device == x.device
+            and b_w.device == x.device
+            and a_w.dtype in _LORA_ADAPTER_DTYPES
+            and b_w.dtype in _LORA_ADAPTER_DTYPES
+            and a_w.shape == (rank, in_features)
+            and b_w.shape == (out_features, rank)
+        ):
+            if is_dropout_mod:
+                dropout_p = float(dropout.p)
+                if not 0.0 <= dropout_p < 1.0:
+                    return None
+                drop_training = bool(dropout.training)
+            else:
+                dropout_p = 0.0
+                drop_training = False
+            return base, lora_a, lora_b, scaling, dropout_p, drop_training
+        setattr(layer, _LORA_FAST_CACHE_ATTR, None)
+
+    lora_a_map = layer.lora_A
+    lora_b_map = layer.lora_B
+    if adapter not in lora_a_map or adapter not in lora_b_map:
         return None
     base = layer.get_base_layer()
     lora_a = lora_a_map[adapter]
@@ -302,8 +391,10 @@ def _resolve_fused_lora_layer(
     if lora_a.bias is not None or lora_b.bias is not None:
         return None
     if type(dropout) is nn.Identity:
+        is_dropout_mod = False
         dropout_p = 0.0
     elif type(dropout) is nn.Dropout:
+        is_dropout_mod = True
         dropout_p = float(dropout.p)
     else:
         return None
@@ -318,7 +409,15 @@ def _resolve_fused_lora_layer(
     scaling = layer.scaling[adapter]
     if not fused_lora_linear_supported(x, base.weight, base.bias, lora_a.weight, lora_b.weight, scaling, dropout_p):
         return None
-    return base, lora_a, lora_b, float(scaling), dropout_p, bool(dropout.training)
+    scaling_f = float(scaling)
+    out_features, in_features = base.weight.shape
+    rank = lora_a.weight.shape[0]
+    setattr(
+        layer,
+        _LORA_FAST_CACHE_ATTR,
+        (adapter, base, lora_a, lora_b, dropout, is_dropout_mod, scaling_f, in_features, out_features, rank),
+    )
+    return base, lora_a, lora_b, scaling_f, dropout_p, bool(dropout.training) if is_dropout_mod else False
 
 
 def _fused_lora_forward(layer: peft_lora_layer.Linear, stock_forward, x: torch.Tensor, *args, **kwargs):
@@ -641,9 +740,93 @@ def _run_ep_shared_overlapped_moe(moe: nn.Module, normed_hidden: torch.Tensor) -
     return routed + shared
 
 
+def _nemotron_sonic_moe_eligible(moe: nn.Module, tokens: torch.Tensor, output_dtype: torch.dtype) -> bool:
+    """Whether ``moe`` is an ``EPNemotronHMoELayer`` eligible for exact-adjoint gateless ``ReLU^2`` SonicMoE."""
+    if not nemotron_sonic_moe_enabled() or torch.compiler.is_compiling():
+        return False
+    if not isinstance(tokens, torch.Tensor) or not tokens.is_cuda or tokens.ndim != 2 or tokens.shape[0] <= 0:
+        return False
+    if output_dtype not in SONIC_MOE_DTYPES or tokens.dtype != output_dtype:
+        return False
+    lowp = getattr(moe, "_lowp", None)
+    if lowp is not None and getattr(lowp, "enabled", False):
+        return False
+    if getattr(moe, "_expert_adapters_enabled", False) and getattr(moe, "_expert_lora_attrs", None):
+        return False
+    if not isinstance(getattr(moe, "act_fn", None), (FusedReLUSquaredActivation, ReLUSquaredActivation)):
+        return False
+    if hasattr(moe, "gate_up_proj") or hasattr(moe, "up_proj_bias") or hasattr(moe, "down_proj_bias"):
+        return False
+    w1 = getattr(moe, "up_proj", None)
+    w2 = getattr(moe, "down_proj", None)
+    if (
+        type(w1) not in _PLAIN_TENSOR_TYPES
+        or type(w2) not in _PLAIN_TENSOR_TYPES
+        or _is_dtensor(w1)
+        or _is_dtensor(w2)
+        or w1.ndim != 3
+        or w2.ndim != 3
+        or w1.device != tokens.device
+        or w2.device != tokens.device
+    ):
+        return False
+    num_local = int(getattr(moe, "experts_per_rank", 0))
+    hidden = tokens.shape[1]
+    return (
+        num_local > 0
+        and w1.shape[0] == num_local
+        and w1.shape[1] == hidden
+        and w2.shape[0] == num_local
+        and w2.shape[1] == w1.shape[2]
+        and w2.shape[2] == hidden
+    )
+
+
+def _nemotron_sonic_compute_experts_grouped(
+    moe: nn.Module,
+    stock_fn,
+    tokens: torch.Tensor,
+    experts: torch.Tensor,
+    weights: torch.Tensor,
+    output_dtype: torch.dtype,
+    *,
+    recv_counts: tuple[int, ...] | None = None,
+) -> torch.Tensor:
+    if _nemotron_sonic_moe_eligible(moe, tokens, output_dtype):
+        return nemotron_sonic_moe_grouped(
+            tokens,
+            moe.up_proj,
+            moe.down_proj,
+            experts,
+            weights,
+            int(moe.experts_per_rank),
+            output_dtype,
+            recv_counts=recv_counts,
+            ep_size=int(getattr(moe, "ep_size", 1)),
+        )
+    return stock_fn(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
+
+
+def _install_nemotron_sonic_moe(moe: nn.Module) -> bool:
+    """Idempotently attach exact-adjoint SonicMoE to an ``EPNemotronHMoELayer`` instance without touching
+    ``halo/distributed/**``. Returns ``True`` when newly installed."""
+    if (
+        type(moe).__name__ != "EPNemotronHMoELayer"
+        or getattr(moe, "_halo_sonic_moe_installed", False)
+        or not callable(getattr(moe, "_compute_experts_grouped", None))
+    ):
+        return False
+    moe._compute_experts_grouped = functools.partial(
+        _nemotron_sonic_compute_experts_grouped, moe, moe._compute_experts_grouped
+    )
+    moe._halo_sonic_moe_installed = True
+    return True
+
+
 def _patch_block_forward() -> None:
     """Wrap ``NemotronHBlock.forward`` (preserving ``GradientCheckpointingLayer`` outermost) to enter TapeSAC Tier-1
-    replay regions when scheduled and run deadlock-free shared-expert + DeepEP dual-stream overlap on EP MoE blocks."""
+    replay regions when scheduled, attach SonicMoE to ``EPNemotronHMoELayer``, and run deadlock-free shared-expert +
+    DeepEP dual-stream overlap on EP MoE blocks."""
     block_cls = nemotron_modeling.NemotronHBlock
     original_forward = block_cls.forward
 
@@ -658,10 +841,15 @@ def _patch_block_forward() -> None:
         **kwargs,
     ):
         def _body():
-            if self.block_type == "moe" and _can_overlap_ep_shared_expert(self.mixer, hidden_states):
-                residual = hidden_states
-                normed = self.norm(hidden_states.to(dtype=self.norm.weight.dtype))
-                return residual + _run_ep_shared_overlapped_moe(self.mixer, normed)
+            if self.block_type == "moe":
+                if not getattr(self.mixer, "_halo_sonic_moe_installed", False):
+                    _install_nemotron_sonic_moe(self.mixer)
+                if _can_overlap_ep_shared_expert(self.mixer, hidden_states):
+                    residual = hidden_states
+                    normed = self.norm(hidden_states.to(dtype=self.norm.weight.dtype))
+                    if getattr(self, "residual_in_fp32", False):
+                        residual = residual.to(torch.float32)
+                    return residual + _run_ep_shared_overlapped_moe(self.mixer, normed)
             return original_forward(
                 self,
                 hidden_states,
@@ -791,6 +979,33 @@ def _is_nemotron_h_model(model: nn.Module) -> bool:
     return any(mt.startswith("nemotron_h") for mt in config_model_types(getattr(model, "config", None)))
 
 
+def _ep_nemotron_moe_layouts(model: nn.Module) -> set[tuple]:
+    layouts: set[tuple] = set()
+    for module in model.modules():
+        if type(module).__name__ != "EPNemotronHMoELayer":
+            continue
+        _install_nemotron_sonic_moe(module)
+        up = getattr(module, "up_proj", None)
+        down = getattr(module, "down_proj", None)
+        if (
+            type(up) in _PLAIN_TENSOR_TYPES
+            and type(down) in _PLAIN_TENSOR_TYPES
+            and up.device.type == "cuda"
+            and up.ndim == 3
+            and down.ndim == 3
+        ):
+            layouts.add(
+                (
+                    up.device,
+                    int(getattr(module, "experts_per_rank", up.shape[0])),
+                    int(up.shape[1]),
+                    int(up.shape[2]),
+                    int(getattr(module, "top_k", 1)),
+                )
+            )
+    return layouts
+
+
 def _warm_compacted_ce(model: nn.Module) -> None:
     """Compile big-chunk compacted CE Triton kernels for the model's output head on CUDA. Rank-local."""
     getter = getattr(model, "get_output_embeddings", None)
@@ -816,6 +1031,22 @@ def warm_mamba2_ssd(model: nn.Module) -> None:
     is_nemotron = _is_nemotron_h_model(model)
     if is_nemotron:
         rebind_nemotron_rms_norms(model)
+        for module in model.modules():
+            if isinstance(module, nemotron_modeling.NemotronHMamba2Mixer):
+                _install_fused_lora_projections((module.in_proj, module.out_proj))
+            elif isinstance(module, nemotron_modeling.NemotronHAttention):
+                _install_fused_lora_projections((module.q_proj, module.k_proj, module.v_proj, module.o_proj))
+            elif isinstance(module, nemotron_modeling.NemotronHMLP):
+                _install_fused_lora_projections((module.up_proj, module.down_proj))
+        for device, num_experts, hidden_dim, inter_dim, top_k in sorted(_ep_nemotron_moe_layouts(model), key=str):
+            warm_nemotron_sonic_moe_kernels(
+                device,
+                num_experts=num_experts,
+                hidden_dim=hidden_dim,
+                inter_dim=inter_dim,
+                top_k=top_k,
+                dtype=torch.bfloat16,
+            )
     if not mamba2_ssd_triton_available():
         return
     if any(isinstance(module, FusedReLUSquaredActivation) for module in model.modules()):

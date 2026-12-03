@@ -2872,6 +2872,7 @@ def warm_mamba2_ssd_kernels(
     groups: int,
     chunk_size: int,
     *,
+    dtype: torch.dtype | None = None,
     dt_dtype: torch.dtype = torch.bfloat16,
     A_dtype: torch.dtype = torch.float32,
     D_dtype: torch.dtype | None = torch.float32,
@@ -2886,6 +2887,7 @@ def warm_mamba2_ssd_kernels(
         or not mamba2_ssd_triton_available()
         or device.type != "cuda"
         or not torch.cuda.is_available()
+        or (dtype is not None and dtype != torch.bfloat16)
     ):
         return
     if not (
@@ -2900,137 +2902,143 @@ def warm_mamba2_ssd_kernels(
     length = 2 * chunk_size
     hp = heads * head_dim
     gn = groups * dstate
-    xbc = torch.zeros((1, length, hp + 2 * gn), device=device, dtype=torch.bfloat16, requires_grad=True)
-    dt = torch.zeros((1, length, heads), device=device, dtype=dt_dtype, requires_grad=True)
-    A = -torch.ones((heads,), device=device, dtype=A_dtype, requires_grad=True)
-    D = torch.ones((heads,), device=device, dtype=D_dtype, requires_grad=True) if D_dtype is not None else None
-    dt_bias = (
-        torch.zeros((heads,), device=device, dtype=dt_bias_dtype, requires_grad=True)
-        if dt_bias_dtype is not None
-        else None
-    )
-    packed_seq_idx = torch.cat(
-        [
-            torch.zeros((1, chunk_size), device=device, dtype=torch.int32),
-            torch.ones((1, chunk_size), device=device, dtype=torch.int32),
-        ],
-        dim=1,
-    )
-    grad_targets = [t for t in (xbc, dt, A, D, dt_bias) if t is not None]
-    for seq_idx in (None, packed_seq_idx):
-        out = mamba2_ssd_packed_xbc(
-            xbc,
-            dt,
-            A,
-            heads,
-            head_dim,
-            groups,
-            dstate,
-            chunk_size,
-            D=D,
-            dt_bias=dt_bias,
-            dt_softplus=dt_softplus,
-            dt_limit=dt_limit,
-            seq_idx=seq_idx,
+    with (
+        torch.inference_mode(False),
+        torch.enable_grad(),
+        torch.amp.autocast("cuda", enabled=False),
+        torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
+    ):
+        xbc = torch.zeros((1, length, hp + 2 * gn), device=device, dtype=torch.bfloat16, requires_grad=True)
+        dt = torch.zeros((1, length, heads), device=device, dtype=dt_dtype, requires_grad=True)
+        A = -torch.ones((heads,), device=device, dtype=A_dtype, requires_grad=True)
+        D = torch.ones((heads,), device=device, dtype=D_dtype, requires_grad=True) if D_dtype is not None else None
+        dt_bias = (
+            torch.zeros((heads,), device=device, dtype=dt_bias_dtype, requires_grad=True)
+            if dt_bias_dtype is not None
+            else None
         )
-        torch.autograd.grad(out, grad_targets, torch.zeros_like(out))
-    # Pre-compile Intra-Card-CP state-passing binaries (P_CP=4 for 4k-8k and P_CP=8 for 16k+) so training never JITs.
-    pn = head_dim * dstate
-    num_pn_blocks = triton.cdiv(pn, _STATE_PASS_BLOCK_PN)
-    for p_cp in (4, 8):
-        nchunks_w = p_cp * 2
-        length_w = nchunks_w * chunk_size
-        part_len_w = 2
-        cs_w = torch.zeros((1, nchunks_w, heads, head_dim, dstate), device=device, dtype=torch.bfloat16)
-        prev_w = torch.empty_like(cs_w)
-        ds_w = torch.empty_like(cs_w)
-        dA_w = torch.zeros((1, nchunks_w, heads, chunk_size), device=device, dtype=torch.float32)
-        ct_w = torch.ones((1, nchunks_w), device=device, dtype=torch.int32)
-        part_s = torch.empty((1, p_cp, heads, pn), device=device, dtype=torch.float32)
-        part_g = torch.empty((1, p_cp, heads), device=device, dtype=torch.float32)
-        part_ct = torch.empty((1, p_cp, heads), device=device, dtype=torch.int32)
-        ddA_end_w = torch.empty((1, nchunks_w, heads, num_pn_blocks), device=device, dtype=torch.float32)
-        for has_seq in (False, True):
-            _ssd_state_passing_cp_summary_fwd_kernel[(heads, num_pn_blocks, p_cp - 1)](
-                cs_w,
-                dA_w,
-                ct_w,
-                prev_w,
-                part_s,
-                part_g,
-                part_ct,
-                length_w,
-                nchunks_w,
-                part_len_w,
-                H=heads,
-                L=chunk_size,
-                PN=pn,
-                BLOCK_PN=_STATE_PASS_BLOCK_PN,
-                P_CP=p_cp,
-                HAS_SEQ_IDX=has_seq,
-                num_warps=4,
+        packed_seq_idx = torch.cat(
+            [
+                torch.zeros((1, chunk_size), device=device, dtype=torch.int32),
+                torch.ones((1, chunk_size), device=device, dtype=torch.int32),
+            ],
+            dim=1,
+        )
+        grad_targets = [t for t in (xbc, dt, A, D, dt_bias) if t is not None]
+        for seq_idx in (None, packed_seq_idx):
+            out = mamba2_ssd_packed_xbc(
+                xbc,
+                dt,
+                A,
+                heads,
+                head_dim,
+                groups,
+                dstate,
+                chunk_size,
+                D=D,
+                dt_bias=dt_bias,
+                dt_softplus=dt_softplus,
+                dt_limit=dt_limit,
+                seq_idx=seq_idx,
             )
-            _ssd_state_passing_cp_finalize_fwd_kernel[(heads, num_pn_blocks, p_cp - 1)](
-                cs_w,
-                dA_w,
-                ct_w,
-                part_s,
-                part_g,
-                part_ct,
-                prev_w,
-                length_w,
-                nchunks_w,
-                part_len_w,
-                H=heads,
-                L=chunk_size,
-                PN=pn,
-                BLOCK_PN=_STATE_PASS_BLOCK_PN,
-                P_CP=p_cp,
-                HAS_SEQ_IDX=has_seq,
-                num_warps=4,
-            )
-            _ssd_state_passing_cp_summary_bwd_kernel[(heads, num_pn_blocks, p_cp - 1)](
-                cs_w,
-                prev_w,
-                dA_w,
-                ct_w,
-                ds_w,
-                ddA_end_w,
-                part_s,
-                part_g,
-                part_ct,
-                length_w,
-                nchunks_w,
-                part_len_w,
-                H=heads,
-                L=chunk_size,
-                PN=pn,
-                BLOCK_PN=_STATE_PASS_BLOCK_PN,
-                NUM_PN_BLOCKS=num_pn_blocks,
-                P_CP=p_cp,
-                HAS_SEQ_IDX=has_seq,
-                num_warps=4,
-            )
-            _ssd_state_passing_cp_finalize_bwd_kernel[(heads, num_pn_blocks, p_cp - 1)](
-                cs_w,
-                prev_w,
-                dA_w,
-                ct_w,
-                part_s,
-                part_g,
-                part_ct,
-                ds_w,
-                ddA_end_w,
-                length_w,
-                nchunks_w,
-                part_len_w,
-                H=heads,
-                L=chunk_size,
-                PN=pn,
-                BLOCK_PN=_STATE_PASS_BLOCK_PN,
-                NUM_PN_BLOCKS=num_pn_blocks,
-                P_CP=p_cp,
-                HAS_SEQ_IDX=has_seq,
-                num_warps=4,
-            )
+            torch.autograd.grad(out, grad_targets, torch.zeros_like(out))
+        # Pre-compile Intra-Card-CP state-passing binaries (P_CP=4 for 4k-8k and P_CP=8 for 16k+) so training never JITs.
+        pn = head_dim * dstate
+        num_pn_blocks = triton.cdiv(pn, _STATE_PASS_BLOCK_PN)
+        for p_cp in (4, 8):
+            nchunks_w = p_cp * 2
+            length_w = nchunks_w * chunk_size
+            part_len_w = 2
+            cs_w = torch.zeros((1, nchunks_w, heads, head_dim, dstate), device=device, dtype=torch.bfloat16)
+            prev_w = torch.empty_like(cs_w)
+            ds_w = torch.empty_like(cs_w)
+            dA_w = torch.zeros((1, nchunks_w, heads, chunk_size), device=device, dtype=torch.float32)
+            ct_w = torch.ones((1, nchunks_w), device=device, dtype=torch.int32)
+            part_s = torch.empty((1, p_cp, heads, pn), device=device, dtype=torch.float32)
+            part_g = torch.empty((1, p_cp, heads), device=device, dtype=torch.float32)
+            part_ct = torch.empty((1, p_cp, heads), device=device, dtype=torch.int32)
+            ddA_end_w = torch.empty((1, nchunks_w, heads, num_pn_blocks), device=device, dtype=torch.float32)
+            for has_seq in (False, True):
+                _ssd_state_passing_cp_summary_fwd_kernel[(heads, num_pn_blocks, p_cp - 1)](
+                    cs_w,
+                    dA_w,
+                    ct_w,
+                    prev_w,
+                    part_s,
+                    part_g,
+                    part_ct,
+                    length_w,
+                    nchunks_w,
+                    part_len_w,
+                    H=heads,
+                    L=chunk_size,
+                    PN=pn,
+                    BLOCK_PN=_STATE_PASS_BLOCK_PN,
+                    P_CP=p_cp,
+                    HAS_SEQ_IDX=has_seq,
+                    num_warps=4,
+                )
+                _ssd_state_passing_cp_finalize_fwd_kernel[(heads, num_pn_blocks, p_cp - 1)](
+                    cs_w,
+                    dA_w,
+                    ct_w,
+                    part_s,
+                    part_g,
+                    part_ct,
+                    prev_w,
+                    length_w,
+                    nchunks_w,
+                    part_len_w,
+                    H=heads,
+                    L=chunk_size,
+                    PN=pn,
+                    BLOCK_PN=_STATE_PASS_BLOCK_PN,
+                    P_CP=p_cp,
+                    HAS_SEQ_IDX=has_seq,
+                    num_warps=4,
+                )
+                _ssd_state_passing_cp_summary_bwd_kernel[(heads, num_pn_blocks, p_cp - 1)](
+                    cs_w,
+                    prev_w,
+                    dA_w,
+                    ct_w,
+                    ds_w,
+                    ddA_end_w,
+                    part_s,
+                    part_g,
+                    part_ct,
+                    length_w,
+                    nchunks_w,
+                    part_len_w,
+                    H=heads,
+                    L=chunk_size,
+                    PN=pn,
+                    BLOCK_PN=_STATE_PASS_BLOCK_PN,
+                    NUM_PN_BLOCKS=num_pn_blocks,
+                    P_CP=p_cp,
+                    HAS_SEQ_IDX=has_seq,
+                    num_warps=4,
+                )
+                _ssd_state_passing_cp_finalize_bwd_kernel[(heads, num_pn_blocks, p_cp - 1)](
+                    cs_w,
+                    prev_w,
+                    dA_w,
+                    ct_w,
+                    part_s,
+                    part_g,
+                    part_ct,
+                    ds_w,
+                    ddA_end_w,
+                    length_w,
+                    nchunks_w,
+                    part_len_w,
+                    H=heads,
+                    L=chunk_size,
+                    PN=pn,
+                    BLOCK_PN=_STATE_PASS_BLOCK_PN,
+                    NUM_PN_BLOCKS=num_pn_blocks,
+                    P_CP=p_cp,
+                    HAS_SEQ_IDX=has_seq,
+                    num_warps=4,
+                )
     torch.cuda.synchronize(device)

@@ -180,7 +180,7 @@ def _replay_stack() -> list[dict[int, _ReplayToken]]:
 def register_tape_sac_replay(tensor: torch.Tensor, fn: Callable[..., torch.Tensor], args: tuple[Any, ...]) -> None:
     """Register a zero-extra-byte replay recipe for ``tensor`` when executing inside an active Tier-1 region."""
     stack = _replay_stack()
-    if stack and isinstance(tensor, torch.Tensor):
+    if stack and torch.is_grad_enabled() and isinstance(tensor, torch.Tensor):
         stack[-1][id(tensor)] = _ReplayToken(fn, args)
 
 
@@ -400,7 +400,8 @@ def world_step_guard(
         return current_tokens, bool(emergency)
     vec = torch.tensor([current_tokens, emergency], dtype=torch.int64, device=device)
     dist.all_reduce(vec, op=dist.ReduceOp.MAX)
-    return int(vec[0].item()), bool(vec[1].item())
+    world_tokens, world_emergency = vec.tolist()
+    return int(world_tokens), bool(world_emergency)
 
 
 # ---------------------------------------------------------------------------
