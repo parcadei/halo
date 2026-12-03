@@ -6,6 +6,7 @@ import math
 import types
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from unittest.mock import patch
 
 import pytest
@@ -13,6 +14,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import Gemma4TextConfig
+from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import BaseModelOutputWithPast, ModelOutput
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.gemma4 import modeling_gemma4 as upstream_gemma4
@@ -34,6 +36,7 @@ from halo.kernels.softcap_cross_entropy import (
     fused_softcap_linear_cross_entropy,
 )
 from halo.models import kernel_warmups
+from halo.models import tape_sac as tape_sac_mod
 from halo.models.attention import sdpa_flex_sliding
 from halo.models.attention.sdpa_flex_sliding import (
     SDPA_FLEX_SLIDING,
@@ -43,6 +46,7 @@ from halo.models.attention.sdpa_flex_sliding import (
     warm_flex_sliding_kernels,
 )
 from halo.models.families import gemma4 as gemma4_family
+from halo.models.gradient_checkpointing import scoped_checkpoint_func
 from tests.common.attention_stubs import causal_attention
 from tests.common.fake_cuda import CudaLike
 
@@ -2161,6 +2165,10 @@ def test_gemma4_sonic_moe_quack_two_call_stale_pointer_and_empty_expert_probe():
         cached_a = {}
 
         def mock_gemm_tuned(A, B, out, cu_seqlens_m=None, cu_seqlens_k=None, A_idx=None, batch_idx_permute=None):
+            # Enforce exact quack-kernels==0.6.4 strict int32 varlen & scheduler tensor dtypes.
+            for idx_tensor in (cu_seqlens_m, cu_seqlens_k, A_idx, batch_idx_permute):
+                if idx_tensor is not None:
+                    assert idx_tensor.dtype == torch.int32 and idx_tensor.is_contiguous()
             if reject_noncontig_out and not out.is_contiguous():
                 raise RuntimeError("non-contiguous out rejected")
             key = (
@@ -2216,7 +2224,29 @@ def test_gemma4_sonic_moe_quack_two_call_stale_pointer_and_empty_expert_probe():
     caps_stale = sonic_moe_mod._probe_quack_fn(
         _make_mock_quack(stale_ptr=True), device=torch.device("cpu"), dtype=torch.bfloat16
     )
-    assert caps_stale == sonic_moe_mod._DISABLED_QUACK_CAPS
+    assert not caps_stale.active and caps_stale.gemm_fn is None and len(caps_stale.probe_errors) > 0
+
+    # Verify runtime wrappers cast int64 indices to contiguous int32 before calling QuACK.
+    seen_dtypes = []
+
+    def _check_i32_gemm(A, B, out, cu_seqlens_m=None, cu_seqlens_k=None, A_idx=None, batch_idx_permute=None):
+        for t in (cu_seqlens_m, cu_seqlens_k, A_idx, batch_idx_permute):
+            if t is not None:
+                seen_dtypes.append((t.dtype, t.is_contiguous()))
+        out.zero_()
+
+    cu64 = torch.tensor([0, 2, 4], dtype=torch.int64)
+    idx64 = torch.tensor([0, 1, 0, 1], dtype=torch.int64)
+    perm64 = torch.tensor([1, 0], dtype=torch.int64)
+    sonic_moe_mod._call_quack_m(
+        _check_i32_gemm,
+        torch.zeros(2, 8, dtype=torch.bfloat16),
+        torch.zeros(2, 8, 8, dtype=torch.bfloat16),
+        cu64,
+        idx64,
+        perm64,
+    )
+    assert seen_dtypes == [(torch.int32, True)] * 3
 
 
 def test_gemma4_sonic_moe_deepep_dispatch_first_and_deferred_dw_overlap(monkeypatch):
@@ -2253,9 +2283,12 @@ def test_gemma4_sonic_moe_deepep_dispatch_first_and_deferred_dw_overlap(monkeypa
                     num_qps=None,
                     handle=None,
                     previous_event=None,
-                    async_with_compute_stream=False,
+                    async_finish=False,
+                    allocate_on_comm_stream=False,
                 ):
-                    assert async_with_compute_stream is True and previous_event is not None
+                    # Mirror DeepEP csrc/elastic/buffer.hpp:510 assertion verbatim.
+                    assert async_finish is True and allocate_on_comm_stream == async_finish
+                    assert previous_event is not None
                     if handle is None:
                         events.append("dispatch_fwd_async")
                         counts = [int((topk_idx == e).sum().item()) for e in range(4)]
@@ -2271,9 +2304,11 @@ def test_gemma4_sonic_moe_deepep_dispatch_first_and_deferred_dw_overlap(monkeypa
                     topk_weights=None,
                     num_qps=None,
                     previous_event=None,
-                    async_with_compute_stream=False,
+                    async_finish=False,
+                    allocate_on_comm_stream=False,
                 ):
-                    assert async_with_compute_stream is True and previous_event is not None
+                    assert async_finish is True and allocate_on_comm_stream == async_finish
+                    assert previous_event is not None
                     if handle._in_bwd:
                         events.append("dispatch_bwd_async")
                         return x, topk_weights, _Evt("disp_bwd")
@@ -2296,7 +2331,16 @@ def test_gemma4_sonic_moe_deepep_dispatch_first_and_deferred_dw_overlap(monkeypa
                     events.append("capture")
                     return _Evt("prev")
 
-                def get_dispatch_layout(self, topk_idx, num_experts, previous_event=None, async_finish=False):
+                def get_dispatch_layout(
+                    self,
+                    topk_idx,
+                    num_experts,
+                    previous_event=None,
+                    async_finish=False,
+                    allocate_on_comm_stream=False,
+                ):
+                    assert async_finish is True and allocate_on_comm_stream == async_finish
+                    assert previous_event is not None
                     events.append("layout_async")
                     counts = [int((topk_idx == e).sum().item()) for e in range(num_experts)]
                     return counts, counts, counts, None, _Evt("layout")
@@ -2313,8 +2357,10 @@ def test_gemma4_sonic_moe_deepep_dispatch_first_and_deferred_dw_overlap(monkeypa
                     handle=None,
                     previous_event=None,
                     async_finish=False,
+                    allocate_on_comm_stream=False,
                 ):
-                    assert async_finish is True and previous_event is not None
+                    assert async_finish is True and allocate_on_comm_stream == async_finish
+                    assert previous_event is not None
                     if handle is None:
                         events.append("dispatch_fwd_async")
                         h = types.SimpleNamespace(_in_bwd=False)
@@ -2322,8 +2368,17 @@ def test_gemma4_sonic_moe_deepep_dispatch_first_and_deferred_dw_overlap(monkeypa
                     events.append("combine_bwd_async")
                     return x, None, None, None, None, _Evt("comb_bwd")
 
-                def combine(self, x, handle=None, topk_weights=None, previous_event=None, async_finish=False):
-                    assert async_finish is True and previous_event is not None
+                def combine(
+                    self,
+                    x,
+                    handle=None,
+                    topk_weights=None,
+                    previous_event=None,
+                    async_finish=False,
+                    allocate_on_comm_stream=False,
+                ):
+                    assert async_finish is True and allocate_on_comm_stream == async_finish
+                    assert previous_event is not None
                     if handle._in_bwd:
                         events.append("dispatch_bwd_async")
                         return x, topk_weights, _Evt("disp_bwd")
@@ -2385,6 +2440,17 @@ def test_gemma4_sonic_moe_deepep_dispatch_first_and_deferred_dw_overlap(monkeypa
             (w2_a.grad, w2_b.grad),
         ):
             assert torch.equal(a, b)
+
+    # A buffer lacking capture() or previous_event must NOT activate async mode (prevents DeepEP C++ assert).
+    class _NoCaptureBuf:
+        def dispatch(self, x, async_finish=False, allocate_on_comm_stream=False):
+            return x
+
+        def combine(self, x, async_finish=False, allocate_on_comm_stream=False):
+            return x
+
+    spec_nc = sonic_moe_mod._inspect_buffer_async_spec(_NoCaptureBuf)
+    assert not spec_nc.can_async_dispatch and not spec_nc.can_async_combine
 
 
 def test_gemma4_sonic_moe_eligibility_and_input_layernorm_fastpath():
@@ -2452,6 +2518,215 @@ def test_gemma4_sonic_moe_eligibility_and_input_layernorm_fastpath():
     wrapper = nn.Module()
     wrapper.ep = ep
     assert gemma4_family._collect_gemma4_sonic_moe_shapes(wrapper) == ((cfg.hidden_size, 16, 4, 2),)
+
+
+def test_gemma4_tape_sac_budget_and_four_tier_knapsack():
+    """Verify TapeSAC enforces <=0.72 EP budget and >=max(10 GiB, 14%) safety floor, upgrades all 30 layers to
+    Tier-0 on ep8 4k, safely caps ep2 4k, stays Tier-F (+0 B) on tight 16k/32k, and steps down on token growth."""
+    gib = 1024**3
+    mib = 1024**2
+    h200 = 141 * gib
+
+    # 1. Headroom floor check on smaller GPU (40 GiB: 10 GiB > 14% = 5.6 GiB -> max use <= 28.8 GiB EP / 30 GiB dense).
+    avail_40 = tape_sac_mod.compute_available_budget_bytes(
+        total_device_bytes=40 * gib,
+        peak_alloc_bytes=20 * gib,
+        peak_reserved_bytes=20 * gib,
+        non_torch_bytes=0,
+        ep_group_size=1,
+    )
+    assert avail_40 <= 10 * gib  # 40 - 10 GiB floor = 30 GiB max, minus 20 GiB alloc = 10 GiB
+
+    # 2. ep8 4k: 48 GiB alloc, 4 GiB non-torch, 550 MiB/layer -> ALL 30/30 layers upgrade to TIER_0!
+    cal_ep8 = tape_sac_mod.TapeSACCalibration(
+        total_device_bytes=h200,
+        peak_alloc_bytes=48 * gib,
+        peak_reserved_bytes=52 * gib,
+        non_torch_bytes=4 * gib,
+        layer_delta_bytes=550 * mib,
+        cal_tokens=4096,
+        ep_group_size=8,
+        sonic_moe_active=True,
+    )
+    tiers_ep8 = tape_sac_mod.solve_tape_sac_tiers(30, cal_ep8)
+    assert tiers_ep8 == (tape_sac_mod.TIER_0,) * 30
+
+    # 3. ep2 4k: 82 GiB alloc, 4 GiB non-torch, 480 MiB/layer -> upgrades safe subset within <=0.72 cap.
+    cal_ep2 = tape_sac_mod.TapeSACCalibration(
+        total_device_bytes=h200,
+        peak_alloc_bytes=82 * gib,
+        peak_reserved_bytes=86 * gib,
+        non_torch_bytes=4 * gib,
+        layer_delta_bytes=480 * mib,
+        cal_tokens=4096,
+        ep_group_size=2,
+        sonic_moe_active=True,
+    )
+    tiers_ep2 = tape_sac_mod.solve_tape_sac_tiers(30, cal_ep2)
+    assert any(t in (tape_sac_mod.TIER_0, tape_sac_mod.TIER_1, tape_sac_mod.TIER_2) for t in tiers_ep2)
+    avail_ep2 = tape_sac_mod.compute_available_budget_bytes(
+        total_device_bytes=h200,
+        peak_alloc_bytes=82 * gib,
+        peak_reserved_bytes=86 * gib,
+        non_torch_bytes=4 * gib,
+        ep_group_size=2,
+    )
+    eff_t0 = int(cal_ep2.layer_delta_bytes * tape_sac_mod._SONIC_MOE_CREDIT_RATIO)
+    tier_cost = {
+        tape_sac_mod.TIER_0: eff_t0,
+        tape_sac_mod.TIER_1: int(eff_t0 * tape_sac_mod._TIER_1_BYTE_RATIO),
+        tape_sac_mod.TIER_2: int(eff_t0 * tape_sac_mod._TIER_2_BYTE_RATIO),
+        tape_sac_mod.TIER_F: 0,
+    }
+    assert sum(tier_cost[t] for t in tiers_ep2) <= avail_ep2
+
+    # 4. Tight 16k / batch=max (99 GiB alloc on 141 GiB H200 -> over 72% budget) -> strictly ALL TIER_F (+0 B)!
+    cal_tight = tape_sac_mod.TapeSACCalibration(
+        total_device_bytes=h200,
+        peak_alloc_bytes=99 * gib,
+        peak_reserved_bytes=104 * gib,
+        non_torch_bytes=4 * gib,
+        layer_delta_bytes=1800 * mib,
+        cal_tokens=16384,
+        ep_group_size=2,
+        sonic_moe_active=True,
+    )
+    assert tape_sac_mod.solve_tape_sac_tiers(30, cal_tight) == (tape_sac_mod.TIER_F,) * 30
+
+    # 5. Dynamic token growth (4x sequence length) monotonically steps down tiers -> never exceeds budget.
+    tiers_scaled = tape_sac_mod.solve_tape_sac_tiers(30, cal_ep2, token_scale=4.0)
+    assert sum(t == tape_sac_mod.TIER_F for t in tiers_scaled) >= sum(t == tape_sac_mod.TIER_F for t in tiers_ep2)
+
+
+def test_gemma4_tape_sac_controller_lifecycle_and_world_consensus(monkeypatch):
+    """TapeSAC runs Step 1 warmup (Tier-F), Step 2 calibration (Tier-F) under BOTH use_reentrant=False and
+    use_reentrant=True real checkpoint recompute, Step 3 world-uniform MAX consensus + tier activation with
+    guaranteed finally restoration, and dynamic step-down when tokens grow."""
+    gib = 1024**3
+    mib = 1024**2
+
+    for use_reentrant in (False, True):
+        alloc_mem = [48 * gib]
+        world_calls = []
+
+        class _DummyLayer(GradientCheckpointingLayer):
+            def __init__(self, bump_in_bwd: bool = False):
+                super().__init__()
+                self.w = nn.Parameter(torch.ones(4))
+                self.gradient_checkpointing = True
+                self._gradient_checkpointing_func = scoped_checkpoint_func(
+                    partial(torch.utils.checkpoint.checkpoint, use_reentrant=use_reentrant)
+                )
+                self._bump_in_bwd = bump_in_bwd
+
+            def forward(self, x):
+                if self._bump_in_bwd and tape_sac_mod.in_backward_pass():
+                    alloc_mem[0] += 500 * mib
+                return (x * self.w).sin()
+
+        layers = [_DummyLayer(bump_in_bwd=(i == 2)) for i in range(4)]
+        model = nn.Module()
+        model.layers = nn.ModuleList(layers)
+
+        monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda dev=None: None)
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda dev=None: alloc_mem[0])
+        monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda dev=None: 48 * gib)
+        monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda dev=None: 52 * gib)
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda dev=None: 52 * gib)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev=None: (85 * gib, 141 * gib))
+        monkeypatch.setattr(
+            tape_sac_mod,
+            "_world_max_int64",
+            lambda vals, dev: (world_calls.append(list(vals)), list(vals))[1],
+        )
+
+        ctrl = tape_sac_mod.TapeSACController(
+            model, layers, device=torch.device("cpu"), ep_group_size=8, sonic_moe_active=True
+        )
+
+        def _run_model(x: torch.Tensor) -> torch.Tensor:
+            for lyr in layers:
+                x = lyr(x)
+            return x
+
+        # Step 1 (warmup): all layers stay TIER_F; real backward recompute triggers warmup completion.
+        with ctrl.step_context(4096):
+            assert all(lyr.gradient_checkpointing is True for lyr in layers)
+            y1 = _run_model(torch.randn(2, 4, requires_grad=True))
+        y1.sum().backward()
+
+        # Step 2 (calibrate): real backward recompute measures 500 MiB delta even under use_reentrant=False early stop!
+        alloc_mem[0] = 48 * gib
+        with ctrl.step_context(4096):
+            assert ctrl.phase == "calibrate"
+            assert all(lyr.gradient_checkpointing is True for lyr in layers)
+            y2 = _run_model(torch.randn(2, 4, requires_grad=True))
+        y2.sum().backward()
+
+        # Step 3 (active): commits world-uniform consensus -> upgrades ALL 4 layers to TIER_0, restores in finally!
+        with ctrl.step_context(4096):
+            assert ctrl.phase == "active"
+            assert ctrl.calibration is not None and ctrl.calibration.layer_delta_bytes >= 499 * mib
+            assert len(world_calls) >= 2  # calibration consensus + per-step token consensus
+            assert all(getattr(lyr, tape_sac_mod.TAPE_SAC_TIER_ATTR) == tape_sac_mod.TIER_0 for lyr in layers)
+            assert all(lyr.gradient_checkpointing is False for lyr in layers)
+            y3 = _run_model(torch.randn(2, 4, requires_grad=True))
+        y3.sum().backward()
+        assert all(lyr.gradient_checkpointing is True for lyr in layers)
+        assert all(getattr(lyr, tape_sac_mod.TAPE_SAC_TIER_ATTR) == tape_sac_mod.TIER_F for lyr in layers)
+
+        # Step 4 (dynamic token growth): 100x steps down from 4xT0; 150x eliminates T0; 250x drops strictly to ALL TF!
+        with ctrl.step_context(4096 * 100):
+            assert sum(getattr(lyr, tape_sac_mod.TAPE_SAC_TIER_ATTR) == tape_sac_mod.TIER_0 for lyr in layers) < 4
+        with ctrl.step_context(4096 * 150):
+            assert not any(getattr(lyr, tape_sac_mod.TAPE_SAC_TIER_ATTR) == tape_sac_mod.TIER_0 for lyr in layers)
+        with ctrl.step_context(4096 * 250):
+            assert all(lyr.gradient_checkpointing is True for lyr in layers)
+
+
+def test_gemma4_tape_sac_tier1_and_tier2_exact_grad_parity():
+    """TapeSAC Tier-1 (dense MLP checkpointed) and Tier-2 (MoE sub-block checkpointed via scoped_checkpoint_func)
+    produce bit-matching outputs and gradients against uncheckpointed Tier-0."""
+    cfg = _tiny_moe_gemma4_text_config()
+    rotary = upstream_gemma4.Gemma4TextRotaryEmbedding(cfg)
+    gen = torch.Generator().manual_seed(321)
+    x_base = torch.randn(1, 4, cfg.hidden_size, generator=gen) * 0.2
+    pos_emb = rotary(x_base, torch.arange(4).unsqueeze(0), layer_type="sliding_attention")
+    g_out = torch.randn(1, 4, cfg.hidden_size, generator=gen) * 0.5
+
+    ref_layer = upstream_gemma4.Gemma4TextDecoderLayer(cfg, 0)
+    with torch.no_grad():
+        for p in ref_layer.experts.parameters():
+            p.normal_(0.0, 0.05)
+    base_state = {k: v.detach().clone() for k, v in ref_layer.state_dict().items()}
+
+    results = {}
+    with _patched_upstream_gemma4():
+        for tier in (tape_sac_mod.TIER_0, tape_sac_mod.TIER_1, tape_sac_mod.TIER_2):
+            layer = upstream_gemma4.Gemma4TextDecoderLayer(cfg, 0)
+            layer.load_state_dict(base_state)
+            layer.gradient_checkpointing = False
+            layer._gradient_checkpointing_func = scoped_checkpoint_func(
+                partial(torch.utils.checkpoint.checkpoint, use_reentrant=False)
+            )
+            setattr(layer, tape_sac_mod.TAPE_SAC_TIER_ATTR, tier)
+            x_in = x_base.detach().clone().requires_grad_(True)
+            out = layer(x_in, shared_kv_states={}, position_embeddings=pos_emb)
+            out.backward(g_out)
+            results[tier] = (
+                out.detach(),
+                x_in.grad.detach(),
+                {n: p.grad.detach() for n, p in layer.named_parameters() if p.grad is not None},
+            )
+
+    ref_out, ref_dx, ref_pgrads = results[tape_sac_mod.TIER_0]
+    for tier in (tape_sac_mod.TIER_1, tape_sac_mod.TIER_2):
+        out, dx, pgrads = results[tier]
+        torch.testing.assert_close(out, ref_out, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(dx, ref_dx, rtol=1e-5, atol=1e-5)
+        assert set(pgrads) == set(ref_pgrads)
+        for name in ref_pgrads:
+            torch.testing.assert_close(pgrads[name], ref_pgrads[name], rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":

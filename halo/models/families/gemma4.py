@@ -36,6 +36,7 @@ from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING, prefers_f
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass, patch_layer_forward
 from halo.models.introspection.config_access import get_config_field, model_type_matches
 from halo.models.kernel_warmups import register_kernel_warmup
+from halo.models.tape_sac import TAPE_SAC_TIER_ATTR, TIER_1, TIER_2, TIER_F, tape_sac_step_context
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
 
@@ -500,11 +501,38 @@ def _patch_conditional_generation(cls: type) -> bool:
         mm_encoder_outputs=None,
         **kwargs,
     ):
-        if not _uses_fused_softcap_ce(
-            self, labels=labels, logits_to_keep=logits_to_keep, use_cache=use_cache, cache=cache, kwargs=kwargs
-        ):
-            return original_forward(
-                self,
+        with tape_sac_step_context(self, input_ids=input_ids, inputs_embeds=inputs_embeds):
+            if not _uses_fused_softcap_ce(
+                self, labels=labels, logits_to_keep=logits_to_keep, use_cache=use_cache, cache=cache, kwargs=kwargs
+            ):
+                return original_forward(
+                    self,
+                    input_ids=input_ids,
+                    pixel_values=pixel_values,
+                    pixel_values_videos=pixel_values_videos,
+                    input_features=input_features,
+                    attention_mask=attention_mask,
+                    input_features_mask=input_features_mask,
+                    position_ids=position_ids,
+                    image_position_ids=image_position_ids,
+                    video_position_ids=video_position_ids,
+                    num_frames_per_video=num_frames_per_video,
+                    cache=cache,
+                    mm_token_type_ids=mm_token_type_ids,
+                    inputs_embeds=inputs_embeds,
+                    labels=labels,
+                    use_cache=use_cache,
+                    logits_to_keep=logits_to_keep,
+                    per_layer_inputs=per_layer_inputs,
+                    mm_encoder_outputs=mm_encoder_outputs,
+                    **kwargs,
+                )
+
+            # Compute valid-token compaction indices before the backbone runs to avoid draining the stream afterwards.
+            valid_idx = _prepare_valid_token_indices(labels, self.lm_head.out_features)
+            num_items_in_batch = kwargs.get("num_items_in_batch")
+            model_kwargs = {k: v for k, v in kwargs.items() if k not in _LOSS_ONLY_KWARGS}
+            outputs = self.model(
                 input_ids=input_ids,
                 pixel_values=pixel_values,
                 pixel_values_videos=pixel_values_videos,
@@ -512,62 +540,36 @@ def _patch_conditional_generation(cls: type) -> bool:
                 attention_mask=attention_mask,
                 input_features_mask=input_features_mask,
                 position_ids=position_ids,
-                image_position_ids=image_position_ids,
-                video_position_ids=video_position_ids,
-                num_frames_per_video=num_frames_per_video,
                 cache=cache,
                 mm_token_type_ids=mm_token_type_ids,
                 inputs_embeds=inputs_embeds,
+                per_layer_inputs=per_layer_inputs,
                 labels=labels,
                 use_cache=use_cache,
-                logits_to_keep=logits_to_keep,
-                per_layer_inputs=per_layer_inputs,
+                image_position_ids=image_position_ids,
+                video_position_ids=video_position_ids,
+                num_frames_per_video=num_frames_per_video,
                 mm_encoder_outputs=mm_encoder_outputs,
-                **kwargs,
+                logits_to_keep=logits_to_keep,
+                return_dict=True,
+                **model_kwargs,
             )
-
-        # Compute valid-token compaction indices before the backbone runs to avoid draining the stream afterwards.
-        valid_idx = _prepare_valid_token_indices(labels, self.lm_head.out_features)
-        num_items_in_batch = kwargs.get("num_items_in_batch")
-        model_kwargs = {k: v for k, v in kwargs.items() if k not in _LOSS_ONLY_KWARGS}
-        outputs = self.model(
-            input_ids=input_ids,
-            pixel_values=pixel_values,
-            pixel_values_videos=pixel_values_videos,
-            input_features=input_features,
-            attention_mask=attention_mask,
-            input_features_mask=input_features_mask,
-            position_ids=position_ids,
-            cache=cache,
-            mm_token_type_ids=mm_token_type_ids,
-            inputs_embeds=inputs_embeds,
-            per_layer_inputs=per_layer_inputs,
-            labels=labels,
-            use_cache=use_cache,
-            image_position_ids=image_position_ids,
-            video_position_ids=video_position_ids,
-            num_frames_per_video=num_frames_per_video,
-            mm_encoder_outputs=mm_encoder_outputs,
-            logits_to_keep=logits_to_keep,
-            return_dict=True,
-            **model_kwargs,
-        )
-        loss, logits, token_accuracy = _score_hidden_or_fallback(
-            self, outputs.last_hidden_state, labels, num_items_in_batch, kwargs, valid_idx=valid_idx
-        )
-        out = gemma4_modeling.Gemma4CausalLMOutputWithPast(
-            loss=loss,
-            logits=logits,
-            cache=getattr(outputs, "cache", None),
-            hidden_states=getattr(outputs, "hidden_states", None),
-            attentions=getattr(outputs, "attentions", None),
-            image_outputs=getattr(outputs, "image_outputs", None),
-            shared_kv_states=getattr(outputs, "shared_kv_states", None),
-            router_logits=getattr(outputs, "router_logits", None),
-        )
-        if token_accuracy is not None:
-            object.__setattr__(out, "token_accuracy", token_accuracy)
-        return out
+            loss, logits, token_accuracy = _score_hidden_or_fallback(
+                self, outputs.last_hidden_state, labels, num_items_in_batch, kwargs, valid_idx=valid_idx
+            )
+            out = gemma4_modeling.Gemma4CausalLMOutputWithPast(
+                loss=loss,
+                logits=logits,
+                cache=getattr(outputs, "cache", None),
+                hidden_states=getattr(outputs, "hidden_states", None),
+                attentions=getattr(outputs, "attentions", None),
+                image_outputs=getattr(outputs, "image_outputs", None),
+                shared_kv_states=getattr(outputs, "shared_kv_states", None),
+                router_logits=getattr(outputs, "router_logits", None),
+            )
+            if token_accuracy is not None:
+                object.__setattr__(out, "token_accuracy", token_accuracy)
+            return out
 
     setattr(forward, _FUSED_HEAD_ATTR, True)
     patch_layer_forward(cls, forward)
@@ -595,53 +597,54 @@ def _patch_causal_lm(cls: type) -> bool:
         per_layer_inputs=None,
         **kwargs,
     ):
-        if not _uses_fused_softcap_ce(
-            self, labels=labels, logits_to_keep=logits_to_keep, use_cache=use_cache, cache=cache, kwargs=kwargs
-        ):
-            return original_forward(
-                self,
+        with tape_sac_step_context(self, input_ids=input_ids, inputs_embeds=inputs_embeds):
+            if not _uses_fused_softcap_ce(
+                self, labels=labels, logits_to_keep=logits_to_keep, use_cache=use_cache, cache=cache, kwargs=kwargs
+            ):
+                return original_forward(
+                    self,
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    cache=cache,
+                    inputs_embeds=inputs_embeds,
+                    labels=labels,
+                    use_cache=use_cache,
+                    logits_to_keep=logits_to_keep,
+                    per_layer_inputs=per_layer_inputs,
+                    **kwargs,
+                )
+
+            valid_idx = _prepare_valid_token_indices(labels, self.lm_head.out_features)
+            num_items_in_batch = kwargs.get("num_items_in_batch")
+            model_kwargs = {k: v for k, v in kwargs.items() if k not in _LOSS_ONLY_KWARGS}
+            outputs = self.model(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
                 cache=cache,
                 inputs_embeds=inputs_embeds,
-                labels=labels,
+                per_layer_inputs=per_layer_inputs,
                 use_cache=use_cache,
                 logits_to_keep=logits_to_keep,
-                per_layer_inputs=per_layer_inputs,
-                **kwargs,
+                return_dict=True,
+                **model_kwargs,
             )
-
-        valid_idx = _prepare_valid_token_indices(labels, self.lm_head.out_features)
-        num_items_in_batch = kwargs.get("num_items_in_batch")
-        model_kwargs = {k: v for k, v in kwargs.items() if k not in _LOSS_ONLY_KWARGS}
-        outputs = self.model(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            cache=cache,
-            inputs_embeds=inputs_embeds,
-            per_layer_inputs=per_layer_inputs,
-            use_cache=use_cache,
-            logits_to_keep=logits_to_keep,
-            return_dict=True,
-            **model_kwargs,
-        )
-        loss, logits, token_accuracy = _score_hidden_or_fallback(
-            self, outputs.last_hidden_state, labels, num_items_in_batch, kwargs, valid_idx=valid_idx
-        )
-        out = gemma4_modeling.Gemma4CausalLMOutputWithPast(
-            loss=loss,
-            logits=logits,
-            cache=getattr(outputs, "cache", None),
-            hidden_states=getattr(outputs, "hidden_states", None),
-            attentions=getattr(outputs, "attentions", None),
-            shared_kv_states=getattr(outputs, "shared_kv_states", None),
-            router_logits=getattr(outputs, "router_logits", None),
-        )
-        if token_accuracy is not None:
-            object.__setattr__(out, "token_accuracy", token_accuracy)
-        return out
+            loss, logits, token_accuracy = _score_hidden_or_fallback(
+                self, outputs.last_hidden_state, labels, num_items_in_batch, kwargs, valid_idx=valid_idx
+            )
+            out = gemma4_modeling.Gemma4CausalLMOutputWithPast(
+                loss=loss,
+                logits=logits,
+                cache=getattr(outputs, "cache", None),
+                hidden_states=getattr(outputs, "hidden_states", None),
+                attentions=getattr(outputs, "attentions", None),
+                shared_kv_states=getattr(outputs, "shared_kv_states", None),
+                router_logits=getattr(outputs, "router_logits", None),
+            )
+            if token_accuracy is not None:
+                object.__setattr__(out, "token_accuracy", token_accuracy)
+            return out
 
     setattr(forward, _FUSED_HEAD_ATTR, True)
     patch_layer_forward(cls, forward)
@@ -727,6 +730,13 @@ def _patch_decoder_layer(cls: type) -> bool:
                 experts_in = self.pre_feedforward_layernorm_2(flat)
             return experts_in, top_k_index, top_k_weights
 
+        sac_tier = getattr(self, TAPE_SAC_TIER_ATTR, TIER_F)
+
+        def _run_mlp(inp: torch.Tensor) -> torch.Tensor:
+            if sac_tier == TIER_1 and torch.is_grad_enabled() and inp.requires_grad:
+                return torch.utils.checkpoint.checkpoint(self.mlp, inp, use_reentrant=False)
+            return self.mlp(inp)
+
         def _make_mlp_side_launcher(current: torch.cuda.Stream, side: torch.cuda.Stream):
             def _launch_mlp_on_side() -> torch.Tensor:
                 side.wait_stream(current)
@@ -748,12 +758,27 @@ def _patch_decoder_layer(cls: type) -> bool:
 
                         hook_target.register_hook(_sync_side_after_layer_bwd)
                 with torch.cuda.stream(side):
-                    return self.mlp(ffn1_in)
+                    return _run_mlp(ffn1_in)
 
             return _launch_mlp_on_side
 
         use_side_stream = _uses_mlp_ep_side_stream(self, res_mid)
-        if _is_sonic_ep_moe_eligible(getattr(self, "experts", None), res_mid):
+        if (
+            sac_tier == TIER_2
+            and torch.is_grad_enabled()
+            and hasattr(self, "_gradient_checkpointing_func")
+            and res_mid.requires_grad
+        ):
+            # TapeSAC Tier-2: keep attention + dense MLP uncheckpointed while checkpointing ONLY the routed MoE
+            # sub-block through the layer's already-scoped checkpoint function (preserving RecomputeScope).
+            mlp_out = self.mlp(ffn1_in)
+            experts_in, top_k_index, top_k_weights = _prepare_moe_inputs()
+
+            def _moe_subblock(inp: torch.Tensor, w: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+                return self.experts(inp, idx, w).reshape(res_mid.shape)
+
+            moe_out = self._gradient_checkpointing_func(_moe_subblock, experts_in, top_k_weights, top_k_index)
+        elif _is_sonic_ep_moe_eligible(getattr(self, "experts", None), res_mid):
             experts_in, top_k_index, top_k_weights = _prepare_moe_inputs()
             if use_side_stream:
                 # Launch 22-SM DeepEP dispatch FIRST (async) and 110-SM dense MLP SECOND on side stream so
@@ -771,7 +796,7 @@ def _patch_decoder_layer(cls: type) -> bool:
                 current.wait_stream(side)
                 mlp_out.record_stream(current)
             else:
-                mlp_out = self.mlp(ffn1_in)
+                mlp_out = _run_mlp(ffn1_in)
                 moe_flat, _ = gemma4_sonic_ep_moe_forward(self.experts, experts_in, top_k_index, top_k_weights)
                 moe_out = moe_flat.reshape(res_mid.shape)
         elif use_side_stream:
@@ -783,7 +808,7 @@ def _patch_decoder_layer(cls: type) -> bool:
             current.wait_stream(side)
             mlp_out.record_stream(current)
         else:
-            mlp_out = self.mlp(ffn1_in)
+            mlp_out = _run_mlp(ffn1_in)
             experts_in, top_k_index, top_k_weights = _prepare_moe_inputs()
             moe_out = self.experts(experts_in, top_k_index, top_k_weights).reshape(res_mid.shape)
 

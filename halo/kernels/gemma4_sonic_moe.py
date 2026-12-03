@@ -146,7 +146,7 @@ def _sort_routing(
         if sorted_expert_ids.numel()
         else torch.zeros(num_local_experts, device=device, dtype=torch.long)
     )
-    offs = torch.cumsum(bc, 0).to(torch.int32)
+    offs = torch.cumsum(bc, 0, dtype=torch.int32)
     n_sorted = sorted_token_idx.shape[0]
     inv_map = torch.full((n_rows, top_k), n_sorted, dtype=torch.long, device=device)
     if n_sorted > 0:
@@ -579,9 +579,21 @@ class _QuackCaps:
     varlen_k_plain_ok: bool = False
     supports_batch_permute: bool = False
     zeros_empty_varlen_k: bool = False
+    probe_errors: tuple[str, ...] = ()
+
+    @property
+    def active(self) -> bool:
+        return self.gemm_fn is not None
 
 
 _DISABLED_QUACK_CAPS = _QuackCaps()
+
+
+def _as_i32(t: torch.Tensor) -> torch.Tensor:
+    """Ensure QuACK varlen/scheduler index tensors are strictly contiguous ``torch.int32``."""
+    if t.dtype == torch.int32 and t.is_contiguous():
+        return t
+    return t.to(torch.int32).contiguous()
 
 
 def _grouped_mm_varlen_m_eager(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
@@ -635,30 +647,35 @@ def _probe_quack_fn(
     has_bperm = "batch_idx_permute" in params
 
     # Probe layout includes TWO empty experts (g=0 and g=2) plus non-uniform counts (g=1: 16, g=3: 32)
-    # and dimensions divisible by 16 (matching Gemma 4 H=2816, M=704, 2M=1408).
+    # and dimensions divisible by 128/64 (matching Gemma 4 H=2816, M=704, 2M=1408).
     num_experts = 4
     n_tokens = 24
-    k_dim = 64
+    k_dim = 128
     n_dim = 64
-    offs = torch.tensor([0, 16, 16, 48], device=device, dtype=torch.int32)
-    cu = torch.tensor([0, 0, 16, 16, 48], device=device, dtype=torch.int32)
-    lpt = torch.tensor([3, 1, 0, 2], device=device, dtype=torch.int32)
-    tok_idx = torch.arange(48, device=device, dtype=torch.int32) % n_tokens
+    offs = _as_i32(torch.tensor([0, 16, 16, 48], device=device, dtype=torch.int32))
+    cu = _as_i32(torch.tensor([0, 0, 16, 16, 48], device=device, dtype=torch.int32))
+    lpt = _as_i32(torch.tensor([3, 1, 0, 2], device=device, dtype=torch.int32))
+    tok_idx = _as_i32(torch.arange(48, device=device, dtype=torch.int32) % n_tokens)
     tok_idx_long = tok_idx.long()
 
     gen = torch.Generator(device=device)
     gen.manual_seed(17)
+    errors: list[str] = []
 
-    def _pair_check(call_fn: Callable[[int], tuple[torch.Tensor, torch.Tensor]]) -> bool:
+    def _pair_check(label: str, call_fn: Callable[[int], tuple[torch.Tensor, torch.Tensor]]) -> bool:
         try:
             for call_id in (0, 1):
                 got, ref = call_fn(call_id)
                 if not torch.isfinite(got).all():
+                    errors.append(f"{label}[call={call_id}]: non-finite output")
                     return False
-                if (got.float() - ref.float()).abs().max().item() > _QUACK_PROBE_ATOL:
+                diff = (got.float() - ref.float()).abs().max().item()
+                if diff > _QUACK_PROBE_ATOL:
+                    errors.append(f"{label}[call={call_id}]: max_abs_diff={diff:.4g} > {_QUACK_PROBE_ATOL}")
                     return False
             return True
-        except Exception:
+        except Exception as exc:
+            errors.append(f"{label}: {type(exc).__name__}: {exc}")
             return False
 
     # Pre-allocate two distinct buffer sets per probe so call 1 cannot share addresses with call 0.
@@ -676,30 +693,34 @@ def _probe_quack_fn(
     supports_bperm = False
     if has_bperm:
         supports_bperm = _pair_check(
+            "varlen_m+bperm",
             lambda i: (
                 _call_quack_m(gemm_fn, a_seq[i], b_std[i], cu, None, lpt),
                 _grouped_mm_varlen_m_eager(a_seq[i], b_std[i], offs),
-            )
+            ),
         ) and _pair_check(
+            "varlen_m+bperm+B_T",
             lambda i: (
                 _call_quack_m(gemm_fn, a_seq[i], b_t_base[i].transpose(1, 2), cu, None, lpt),
                 _grouped_mm_varlen_m_eager(a_seq[i], b_t_base[i].transpose(1, 2), offs),
-            )
+            ),
         )
     perm_arg = lpt if supports_bperm else None
 
     varlen_m_ok = supports_bperm or (
         _pair_check(
+            "varlen_m",
             lambda i: (
                 _call_quack_m(gemm_fn, a_seq[i], b_std[i], cu, None, None),
                 _grouped_mm_varlen_m_eager(a_seq[i], b_std[i], offs),
-            )
+            ),
         )
         and _pair_check(
+            "varlen_m+B_T",
             lambda i: (
                 _call_quack_m(gemm_fn, a_seq[i], b_t_base[i].transpose(1, 2), cu, None, None),
                 _grouped_mm_varlen_m_eager(a_seq[i], b_t_base[i].transpose(1, 2), offs),
-            )
+            ),
         )
     )
 
@@ -707,15 +728,17 @@ def _probe_quack_fn(
     varlen_m_gather_a_ok = False
     if has_a_idx and varlen_m_ok:
         varlen_m_gather_a_ok = _pair_check(
+            "varlen_m+A_idx",
             lambda i: (
                 _call_quack_m(gemm_fn, a_tok[i], b_std[i], cu, tok_idx, perm_arg),
                 _grouped_mm_varlen_m_eager(a_tok[i].index_select(0, tok_idx_long), b_std[i], offs),
-            )
+            ),
         ) and _pair_check(
+            "varlen_m+A_idx+B_T",
             lambda i: (
                 _call_quack_m(gemm_fn, a_tok[i], b_t_base[i].transpose(1, 2), cu, tok_idx, perm_arg),
                 _grouped_mm_varlen_m_eager(a_tok[i].index_select(0, tok_idx_long), b_t_base[i].transpose(1, 2), offs),
-            )
+            ),
         )
 
     # 3. Probe varlen_k empty-group zeroing and A_idx gather for fc1_dW & fc2_dW.
@@ -740,10 +763,10 @@ def _probe_quack_fn(
             ref = _grouped_mm_varlen_k_eager(a_tok[i].index_select(0, tok_idx_long).T, b_k[i], offs)
             return out, ref
 
-        if _pair_check(lambda i: _test_vk_gather(i, prefill_zero=False)):
+        if _pair_check("varlen_k+A_idx(unzeroed)", lambda i: _test_vk_gather(i, prefill_zero=False)):
             varlen_k_gather_a_ok = True
             zeros_empty_varlen_k = True
-        elif _pair_check(lambda i: _test_vk_gather(i, prefill_zero=True)):
+        elif _pair_check("varlen_k+A_idx(zeroed)", lambda i: _test_vk_gather(i, prefill_zero=True)):
             varlen_k_gather_a_ok = True
             zeros_empty_varlen_k = False
 
@@ -758,7 +781,7 @@ def _probe_quack_fn(
                 ref = _grouped_mm_varlen_k_eager(b_k[i].T, a_tok[i].index_select(0, tok_idx_long), offs)
                 return dw2, ref
 
-            varlen_k_dw2_view_ok = _pair_check(_test_dw2_view)
+            varlen_k_dw2_view_ok = _pair_check("varlen_k+dW2_view", _test_dw2_view)
             if not varlen_k_dw2_view_ok:
 
                 def _test_dw2_tbuf(i: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -770,7 +793,7 @@ def _probe_quack_fn(
                     ref = _grouped_mm_varlen_k_eager(b_k[i].T, a_tok[i].index_select(0, tok_idx_long), offs)
                     return dw2_t.transpose(1, 2).contiguous(), ref
 
-                varlen_k_dw2_tbuf_ok = _pair_check(_test_dw2_tbuf)
+                varlen_k_dw2_tbuf_ok = _pair_check("varlen_k+dW2_tbuf", _test_dw2_tbuf)
 
     if not varlen_k_gather_a_ok:
 
@@ -787,15 +810,15 @@ def _probe_quack_fn(
             ref = _grouped_mm_varlen_k_eager(a_seq[i].T, b_k[i], offs)
             return out, ref
 
-        if _pair_check(lambda i: _test_vk_plain(i, prefill_zero=False)):
+        if _pair_check("varlen_k_plain(unzeroed)", lambda i: _test_vk_plain(i, prefill_zero=False)):
             varlen_k_plain_ok = True
             zeros_empty_varlen_k = True
-        elif _pair_check(lambda i: _test_vk_plain(i, prefill_zero=True)):
+        elif _pair_check("varlen_k_plain(zeroed)", lambda i: _test_vk_plain(i, prefill_zero=True)):
             varlen_k_plain_ok = True
             zeros_empty_varlen_k = False
 
     if not (varlen_m_ok or varlen_k_gather_a_ok or varlen_k_plain_ok):
-        return _DISABLED_QUACK_CAPS
+        return _QuackCaps(probe_errors=tuple(errors))
     return _QuackCaps(
         gemm_fn=gemm_fn,
         varlen_m_ok=varlen_m_ok,
@@ -806,6 +829,7 @@ def _probe_quack_fn(
         varlen_k_plain_ok=varlen_k_plain_ok,
         supports_batch_permute=supports_bperm,
         zeros_empty_varlen_k=zeros_empty_varlen_k,
+        probe_errors=tuple(errors),
     )
 
 
@@ -819,11 +843,11 @@ def _call_quack_m(
 ) -> torch.Tensor:
     total_m = a_idx.shape[0] if a_idx is not None else a.shape[0]
     out = torch.empty((total_m, b.shape[-1]), device=a.device, dtype=a.dtype)
-    kw: dict[str, Any] = {"cu_seqlens_m": cu_seqlens_m}
+    kw: dict[str, Any] = {"cu_seqlens_m": _as_i32(cu_seqlens_m)}
     if a_idx is not None:
-        kw["A_idx"] = a_idx
+        kw["A_idx"] = _as_i32(a_idx)
     if batch_idx_permute is not None:
-        kw["batch_idx_permute"] = batch_idx_permute
+        kw["batch_idx_permute"] = _as_i32(batch_idx_permute)
     gemm_fn(a, b, out, **kw)
     return out
 
@@ -845,7 +869,28 @@ def _get_quack_caps(device: torch.device, dtype: torch.dtype) -> _QuackCaps:
         from quack.gemm_interface import gemm_tuned  # noqa: PLC0415 - optional SM90+ kernel dep
 
         caps = _probe_quack_fn(gemm_tuned, device=device, dtype=dtype)
-    except Exception:
+        if idx == 0:
+            if caps.gemm_fn is not None:
+                logger.info(
+                    "Gemma4 SonicMoE QuACK probe active (varlen_m=%s, gather_a_m=%s, gather_a_k=%s, "
+                    "dw2_view=%s, dw2_tbuf=%s, varlen_k_plain=%s, bperm=%s, zeros_empty_k=%s)",
+                    caps.varlen_m_ok,
+                    caps.varlen_m_gather_a_ok,
+                    caps.varlen_k_gather_a_ok,
+                    caps.varlen_k_dw2_view_ok,
+                    caps.varlen_k_dw2_tbuf_ok,
+                    caps.varlen_k_plain_ok,
+                    caps.supports_batch_permute,
+                    caps.zeros_empty_varlen_k,
+                )
+            elif caps.probe_errors:
+                logger.warning(
+                    "Gemma4 SonicMoE QuACK probe disabled (falling back to F.grouped_mm): %s",
+                    "; ".join(caps.probe_errors[:4]),
+                )
+    except Exception as exc:
+        if idx == 0:
+            logger.warning("Gemma4 SonicMoE QuACK unavailable (falling back to F.grouped_mm): %s", exc)
         caps = _DISABLED_QUACK_CAPS
     _quack_caps_cache[key] = caps
     return caps
@@ -855,7 +900,7 @@ def _build_lpt_permute(cu_seqlens: torch.Tensor) -> torch.Tensor:
     """Longest-Processing-Time expert order ``[E] int32`` computed strictly on-device (zero H2D copy) so the heaviest
     experts schedule first across Hopper SMs."""
     counts = cu_seqlens[1:] - cu_seqlens[:-1]
-    return torch.argsort(counts, descending=True).to(torch.int32)
+    return _as_i32(torch.argsort(counts, descending=True))
 
 
 def _varlen_m_gemm(
@@ -925,9 +970,9 @@ def _varlen_k_dw1(
             if need_zero
             else torch.empty((num_experts, h_dim, two_m), device=recv_x.device, dtype=recv_x.dtype)
         )
-        kw: dict[str, Any] = {"cu_seqlens_k": cu_seqlens, "A_idx": sorted_token_idx_i32}
+        kw: dict[str, Any] = {"cu_seqlens_k": _as_i32(cu_seqlens), "A_idx": _as_i32(sorted_token_idx_i32)}
         if caps.supports_batch_permute and lpt_perm is not None:
-            kw["batch_idx_permute"] = lpt_perm
+            kw["batch_idx_permute"] = _as_i32(lpt_perm)
         caps.gemm_fn(x_c.T, dh, out, **kw)
         return out
 
@@ -938,9 +983,9 @@ def _varlen_k_dw1(
             if need_zero
             else torch.empty((num_experts, h_dim, two_m), device=recv_x.device, dtype=recv_x.dtype)
         )
-        kw = {"cu_seqlens_k": cu_seqlens}
+        kw = {"cu_seqlens_k": _as_i32(cu_seqlens)}
         if caps.supports_batch_permute and lpt_perm is not None:
-            kw["batch_idx_permute"] = lpt_perm
+            kw["batch_idx_permute"] = _as_i32(lpt_perm)
         caps.gemm_fn(x_sorted.T, dh, out, **kw)
         return out
     if recv_x.is_cuda:
@@ -972,9 +1017,9 @@ def _varlen_k_dw2(
         and cu_seqlens is not None
     ):
         do_c = d_out.contiguous() if d_out.stride(-1) != 1 else d_out
-        kw: dict[str, Any] = {"cu_seqlens_k": cu_seqlens, "A_idx": sorted_token_idx_i32}
+        kw: dict[str, Any] = {"cu_seqlens_k": _as_i32(cu_seqlens), "A_idx": _as_i32(sorted_token_idx_i32)}
         if caps.supports_batch_permute and lpt_perm is not None:
-            kw["batch_idx_permute"] = lpt_perm
+            kw["batch_idx_permute"] = _as_i32(lpt_perm)
         if caps.varlen_k_dw2_view_ok:
             dw2 = (
                 torch.zeros((num_experts, m_dim, h_dim), device=d_out.device, dtype=d_out.dtype)
@@ -998,9 +1043,9 @@ def _varlen_k_dw2(
             if need_zero
             else torch.empty((num_experts, m_dim, h_dim), device=d_out.device, dtype=d_out.dtype)
         )
-        kw = {"cu_seqlens_k": cu_seqlens}
+        kw = {"cu_seqlens_k": _as_i32(cu_seqlens)}
         if caps.supports_batch_permute and lpt_perm is not None:
-            kw["batch_idx_permute"] = lpt_perm
+            kw["batch_idx_permute"] = _as_i32(lpt_perm)
         caps.gemm_fn(a_prime.T, do_sorted, dw2, **kw)
         return dw2
     if d_out.is_cuda:
@@ -1019,9 +1064,24 @@ class _BufferAsyncSpec:
     combine_async_kw: str | None
     dispatch_has_prev: bool
     combine_has_prev: bool
+    dispatch_has_alloc_comm: bool
+    combine_has_alloc_comm: bool
     layout_async_kw: str | None
     layout_has_prev: bool
+    layout_has_alloc_comm: bool
     has_capture: bool
+
+    @property
+    def can_async_dispatch(self) -> bool:
+        return self.dispatch_async_kw is not None and self.dispatch_has_prev and self.has_capture
+
+    @property
+    def can_async_combine(self) -> bool:
+        return self.combine_async_kw is not None and self.combine_has_prev and self.has_capture
+
+    @property
+    def can_async_layout(self) -> bool:
+        return self.layout_async_kw is not None and self.layout_has_prev and self.has_capture
 
 
 @functools.lru_cache(maxsize=16)
@@ -1036,10 +1096,12 @@ def _inspect_buffer_async_spec(buf_cls: type) -> _BufferAsyncSpec:
             return set()
 
     def _async_kw(params: set[str]) -> str | None:
-        if "async_with_compute_stream" in params:
-            return "async_with_compute_stream"
+        # Prefer DeepEP's canonical ``async_finish`` (paired with ``allocate_on_comm_stream=True`` and
+        # ``previous_event`` in both ElasticBuffer and legacy Buffer), falling back to ``async_with_compute_stream``.
         if "async_finish" in params:
             return "async_finish"
+        if "async_with_compute_stream" in params:
+            return "async_with_compute_stream"
         return None
 
     dp = _params("dispatch")
@@ -1050,8 +1112,11 @@ def _inspect_buffer_async_spec(buf_cls: type) -> _BufferAsyncSpec:
         combine_async_kw=_async_kw(cp),
         dispatch_has_prev="previous_event" in dp,
         combine_has_prev="previous_event" in cp,
+        dispatch_has_alloc_comm="allocate_on_comm_stream" in dp,
+        combine_has_alloc_comm="allocate_on_comm_stream" in cp,
         layout_async_kw=_async_kw(lp),
         layout_has_prev="previous_event" in lp,
+        layout_has_alloc_comm="allocate_on_comm_stream" in lp,
         has_capture=callable(getattr(buf_cls, "capture", None)),
     )
 
@@ -1065,6 +1130,17 @@ def _wait_deepep_event(event: Any) -> None:
         return
     if getattr(event, "event", True) is not None:
         wait_fn()
+
+
+def _record_on_current_stream(*tensors: Any) -> None:
+    """Record ``current_stream`` ownership on CUDA tensors allocated on DeepEP's ``comm_stream`` so PyTorch's
+    caching allocator cannot recycle them before downstream compute kernels finish reading them."""
+    stream = None
+    for t in tensors:
+        if isinstance(t, torch.Tensor) and t.is_cuda:
+            if stream is None:
+                stream = torch.cuda.current_stream(t.device)
+            t.record_stream(stream)
 
 
 def _is_elastic_backend(backend: Any) -> bool:
@@ -1126,7 +1202,7 @@ def _deepep_dispatch_async(
     if allow_async and _is_elastic_backend(backend):
         buf = backend.buffer
         spec = _inspect_buffer_async_spec(type(buf))
-        if spec.dispatch_async_kw is not None:
+        if spec.can_async_dispatch and spec.dispatch_async_kw is not None:
             padded_x = backend._pad(x_c)
             kw: dict[str, Any] = {
                 "topk_idx": idx_c,
@@ -1135,10 +1211,11 @@ def _deepep_dispatch_async(
                 "num_max_tokens_per_rank": backend._arena.capacity,
                 "num_sms": backend._resolved_num_sms,
                 "num_qps": _deepep_num_qps(),
+                "previous_event": buf.capture(),
                 spec.dispatch_async_kw: True,
             }
-            if spec.dispatch_has_prev and spec.has_capture:
-                kw["previous_event"] = buf.capture()
+            if spec.dispatch_has_alloc_comm:
+                kw["allocate_on_comm_stream"] = True
             recv_x, recv_idx, recv_w, handle, event = buf.dispatch(padded_x, **kw)
             recv_counts = tuple(handle.num_recv_tokens_per_expert_list)
             return backend._slice(recv_x), recv_idx, recv_w, handle, recv_counts, event, (x_c, padded_x, idx_c, w_c)
@@ -1146,12 +1223,13 @@ def _deepep_dispatch_async(
     if allow_async and _is_legacy_backend(backend):
         buf = backend.buffer
         spec = _inspect_buffer_async_spec(type(buf))
-        if spec.dispatch_async_kw is not None:
+        if spec.can_async_dispatch and spec.dispatch_async_kw is not None:
             l_kw: dict[str, Any] = {}
-            if spec.layout_async_kw is not None:
-                l_kw[spec.layout_async_kw] = True
-            if spec.layout_has_prev and spec.has_capture:
+            if spec.can_async_layout and spec.layout_async_kw is not None:
                 l_kw["previous_event"] = buf.capture()
+                l_kw[spec.layout_async_kw] = True
+                if spec.layout_has_alloc_comm:
+                    l_kw["allocate_on_comm_stream"] = True
             n_per_rank, n_per_rdma, n_per_expert, is_in_rank, layout_evt = buf.get_dispatch_layout(
                 idx_c, backend._d.num_experts, **l_kw
             )
@@ -1162,13 +1240,11 @@ def _deepep_dispatch_async(
                 "num_tokens_per_rdma_rank": n_per_rdma,
                 "is_token_in_rank": is_in_rank,
                 "num_tokens_per_expert": n_per_expert,
+                "previous_event": layout_evt if layout_evt is not None else buf.capture(),
                 spec.dispatch_async_kw: True,
             }
-            if spec.dispatch_has_prev:
-                if layout_evt is not None:
-                    d_kw["previous_event"] = layout_evt
-                elif spec.has_capture:
-                    d_kw["previous_event"] = buf.capture()
+            if spec.dispatch_has_alloc_comm:
+                d_kw["allocate_on_comm_stream"] = True
             recv_x, recv_idx, recv_w, recv_counts, handle, event = buf.dispatch(x_c, **d_kw)
             return recv_x, recv_idx, recv_w, handle, tuple(recv_counts), event, (x_c, idx_c, w_c)
 
@@ -1195,26 +1271,32 @@ def _deepep_combine_async(
     if allow_async and _is_elastic_backend(backend):
         buf = backend.buffer
         spec = _inspect_buffer_async_spec(type(buf))
-        if spec.combine_async_kw is not None:
+        if spec.can_async_combine and spec.combine_async_kw is not None:
             padded_x = backend._pad(x_c)
             kw: dict[str, Any] = {
                 "handle": handle,
                 "topk_weights": w_c,
                 "num_qps": _deepep_num_qps(),
+                "previous_event": buf.capture(),
                 spec.combine_async_kw: True,
             }
-            if spec.combine_has_prev and spec.has_capture:
-                kw["previous_event"] = buf.capture()
+            if spec.combine_has_alloc_comm:
+                kw["allocate_on_comm_stream"] = True
             combined_x, _, event = buf.combine(padded_x, **kw)
             return backend._slice(combined_x), event, (x_c, padded_x, w_c)
 
     if allow_async and _is_legacy_backend(backend):
         buf = backend.buffer
         spec = _inspect_buffer_async_spec(type(buf))
-        if spec.combine_async_kw is not None:
-            kw = {"handle": handle, "topk_weights": w_c, spec.combine_async_kw: True}
-            if spec.combine_has_prev and spec.has_capture:
-                kw["previous_event"] = buf.capture()
+        if spec.can_async_combine and spec.combine_async_kw is not None:
+            kw = {
+                "handle": handle,
+                "topk_weights": w_c,
+                "previous_event": buf.capture(),
+                spec.combine_async_kw: True,
+            }
+            if spec.combine_has_alloc_comm:
+                kw["allocate_on_comm_stream"] = True
             combined_x, _, event = buf.combine(x_c, **kw)
             return combined_x, event, (x_c, w_c)
 
@@ -1239,26 +1321,31 @@ def _deepep_combine_bwd_async(
     if allow_async and _is_elastic_backend(backend):
         buf = backend.buffer
         spec = _inspect_buffer_async_spec(type(buf))
-        if spec.dispatch_async_kw is not None:
+        if spec.can_async_dispatch and spec.dispatch_async_kw is not None:
             padded_g = backend._pad(g_c)
             kw: dict[str, Any] = {
                 "handle": handle,
                 "num_sms": backend._resolved_num_sms,
                 "num_qps": _deepep_num_qps(),
+                "previous_event": buf.capture(),
                 spec.dispatch_async_kw: True,
             }
-            if spec.dispatch_has_prev and spec.has_capture:
-                kw["previous_event"] = buf.capture()
+            if spec.dispatch_has_alloc_comm:
+                kw["allocate_on_comm_stream"] = True
             grad_x, _, _, _, event = buf.dispatch(padded_g, **kw)
             return backend._slice(grad_x), event, (g_c, padded_g)
 
     if allow_async and _is_legacy_backend(backend):
         buf = backend.buffer
         spec = _inspect_buffer_async_spec(type(buf))
-        if spec.dispatch_async_kw is not None:
-            kw = {"handle": handle, spec.dispatch_async_kw: True}
-            if spec.dispatch_has_prev and spec.has_capture:
-                kw["previous_event"] = buf.capture()
+        if spec.can_async_dispatch and spec.dispatch_async_kw is not None:
+            kw = {
+                "handle": handle,
+                "previous_event": buf.capture(),
+                spec.dispatch_async_kw: True,
+            }
+            if spec.dispatch_has_alloc_comm:
+                kw["allocate_on_comm_stream"] = True
             grad_x, _, _, _, _, event = buf.dispatch(g_c, **kw)
             return grad_x, event, (g_c,)
 
@@ -1286,26 +1373,32 @@ def _deepep_dispatch_bwd_async(
     if allow_async and _is_elastic_backend(backend):
         buf = backend.buffer
         spec = _inspect_buffer_async_spec(type(buf))
-        if spec.combine_async_kw is not None:
+        if spec.can_async_combine and spec.combine_async_kw is not None:
             padded_g = backend._pad(g_c)
             kw: dict[str, Any] = {
                 "handle": handle,
                 "topk_weights": gw_c,
                 "num_qps": _deepep_num_qps(),
+                "previous_event": buf.capture(),
                 spec.combine_async_kw: True,
             }
-            if spec.combine_has_prev and spec.has_capture:
-                kw["previous_event"] = buf.capture()
+            if spec.combine_has_alloc_comm:
+                kw["allocate_on_comm_stream"] = True
             grad_x, grad_w, event = buf.combine(padded_g, **kw)
             return backend._slice(grad_x), grad_w, event, (g_c, padded_g, gw_c)
 
     if allow_async and _is_legacy_backend(backend):
         buf = backend.buffer
         spec = _inspect_buffer_async_spec(type(buf))
-        if spec.combine_async_kw is not None:
-            kw = {"handle": handle, "topk_weights": gw_c, spec.combine_async_kw: True}
-            if spec.combine_has_prev and spec.has_capture:
-                kw["previous_event"] = buf.capture()
+        if spec.can_async_combine and spec.combine_async_kw is not None:
+            kw = {
+                "handle": handle,
+                "topk_weights": gw_c,
+                "previous_event": buf.capture(),
+                spec.combine_async_kw: True,
+            }
+            if spec.combine_has_alloc_comm:
+                kw["allocate_on_comm_stream"] = True
             grad_x, grad_w, event = buf.combine(g_c, **kw)
             return grad_x, grad_w, event, (g_c, gw_c)
 
@@ -1354,6 +1447,8 @@ class _Gemma4SonicMoEFunction(torch.autograd.Function):
         if pre_dispatch is not None:
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts, dispatch_evt, keepalive = pre_dispatch
             _wait_deepep_event(dispatch_evt)
+            if dispatch_evt is not None:
+                _record_on_current_stream(recv_x, recv_topk_idx, recv_topk_weights)
             del keepalive
         elif dispatcher is not None and not dispatcher._noop:
             with perf("ep.dispatch"):
@@ -1361,6 +1456,8 @@ class _Gemma4SonicMoEFunction(torch.autograd.Function):
                     _deepep_dispatch_async(dispatcher, x, top_k_index, top_k_weights, allow_async=False)
                 )
                 _wait_deepep_event(dispatch_evt)
+                if dispatch_evt is not None:
+                    _record_on_current_stream(recv_x, recv_topk_idx, recv_topk_weights)
                 del keepalive
         else:
             recv_x = x
@@ -1405,14 +1502,14 @@ class _Gemma4SonicMoEFunction(torch.autograd.Function):
                     tok_i32 = None
                 else:
                     use_quack = caps.gemm_fn is not None
-                    cu_seqlens = F.pad(offs, (1, 0)) if use_quack else None
+                    cu_seqlens = _as_i32(F.pad(_as_i32(offs), (1, 0))) if use_quack else None
                     lpt_perm = (
                         _build_lpt_permute(cu_seqlens)
                         if (use_quack and caps.supports_batch_permute and cu_seqlens is not None)
                         else None
                     )
                     need_tok_i32 = use_quack and (caps.varlen_m_gather_a_ok or caps.varlen_k_gather_a_ok)
-                    tok_i32 = sorted_token_idx.to(torch.int32) if need_tok_i32 else None
+                    tok_i32 = _as_i32(sorted_token_idx) if need_tok_i32 else None
                     gate_up = _varlen_m_gemm(
                         recv_x,
                         w1_c,
@@ -1435,6 +1532,8 @@ class _Gemma4SonicMoEFunction(torch.autograd.Function):
                     dispatcher, expert_out, recv_topk_weights, handle, allow_async=allow_async
                 )
                 _wait_deepep_event(combine_evt)
+                if combine_evt is not None:
+                    _record_on_current_stream(combined_x)
                 del keepalive
                 if combined_x.dtype != compute_dtype:
                     combined_x = combined_x.to(compute_dtype)
@@ -1501,6 +1600,8 @@ class _Gemma4SonicMoEFunction(torch.autograd.Function):
                 dispatcher, grad_out, handle, allow_async=allow_async
             )
             _wait_deepep_event(combine_bwd_evt)
+            if combine_bwd_evt is not None:
+                _record_on_current_stream(d_o)
             del cb_keepalive
         else:
             d_o = grad_out
@@ -1638,6 +1739,8 @@ class _Gemma4SonicMoEFunction(torch.autograd.Function):
 
         # Wait for async dispatch_backward BEFORE returning so grad_x/grad_w are ready and buffers stay alive.
         _wait_deepep_event(db_evt)
+        if db_evt is not None:
+            _record_on_current_stream(grad_x, grad_w)
         del db_keepalive, dx_recv, dw_recv
 
         if grad_x is not None and grad_x.dtype != compute_dtype:
