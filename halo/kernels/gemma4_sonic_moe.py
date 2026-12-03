@@ -317,6 +317,7 @@ if triton is not None:
     def _gemma4_route_scan_lpt_kernel(
         hist_ptr,
         cu_ptr,
+        offs_ptr,
         lpt_ptr,
         shift_ptr,
         ok_ptr,
@@ -327,8 +328,9 @@ if triton is not None:
         CHUNK: tl.constexpr,
         COMPUTE_LPT: tl.constexpr,
     ):
-        """Fused prefix scan emitting ``cu_seqlens [E+1]``, per-block scatter shifts, count-integrity flag, AND exact
-        stable descending LPT ``lpt_perm [E]`` in registers (eliminates ``F.pad``, ``sub``, ``argsort``, and ``.to``)."""
+        """Fused prefix scan emitting 16-byte-aligned ``cu_seqlens [E+1]`` and ``offs [E]``, per-block scatter shifts,
+        count-integrity flag, AND exact stable descending LPT ``lpt_perm [E]`` in registers (eliminates ``F.pad``,
+        ``sub``, ``argsort``, and ``.to``)."""
         e = tl.arange(0, E_PAD)
         totals = tl.zeros((E_PAD,), dtype=tl.int32)
         for b0 in range(0, n_blocks, CHUNK):
@@ -338,6 +340,7 @@ if triton is not None:
         end = tl.cumsum(totals, axis=0)
         tl.store(cu_ptr, tl.zeros((), dtype=tl.int32))
         tl.store(cu_ptr + 1 + e, end, mask=e < n_local)
+        tl.store(offs_ptr + e, end, mask=e < n_local)
         if COMPUTE_LPT:
             if E_PAD > 1:
                 # Stable descending sort by totals[e] (ties broken by ascending expert index e); padding sorts last.
@@ -700,7 +703,7 @@ def _sort_routing_gemma4(
     experts: torch.Tensor,
     weights: torch.Tensor,
     num_local_experts: int,
-    counts: tuple[int, ...] | None,
+    counts: tuple[int, ...] | None = None,
     *,
     need_cu: bool,
     need_lpt: bool,
@@ -747,6 +750,7 @@ def _sort_routing_gemma4(
         hist = torch.empty((n_blocks, e_pad), dtype=torch.int32, device=device)
         shift = torch.empty_like(hist)
         cu_seqlens = torch.empty((num_local_experts + 1,), dtype=torch.int32, device=device)
+        offs = torch.empty((num_local_experts,), dtype=torch.int32, device=device)
         compute_lpt = bool(need_lpt and n_valid > 0)
         lpt_perm = torch.empty((num_local_experts,), dtype=torch.int32, device=device) if compute_lpt else None
         ok = torch.empty((1,), dtype=torch.int32, device=device)
@@ -756,6 +760,7 @@ def _sort_routing_gemma4(
         _gemma4_route_scan_lpt_kernel[(1,)](
             hist,
             cu_seqlens,
+            offs,
             lpt_perm if lpt_perm is not None else cu_seqlens,
             shift,
             ok,
@@ -767,7 +772,6 @@ def _sort_routing_gemma4(
             COMPUTE_LPT=compute_lpt,
         )
         torch._assert_async(ok, _SORT_NONLOCAL_EXPERT_MSG if counts is None else _SORT_RECEIVE_COUNTS_DISAGREE)
-        offs = cu_seqlens[1:]
 
         if n_valid == 0:
             empty_i32 = torch.empty((0,), dtype=torch.int32, device=device)
@@ -1323,10 +1327,10 @@ _SM90_VARLEN_K_PRESETS: tuple[tuple[int, int, int, int, bool], ...] = (
 
 
 def _as_i32(t: torch.Tensor) -> torch.Tensor:
-    """Ensure QuACK varlen/scheduler index tensors are strictly contiguous ``torch.int32``."""
-    if t.dtype == torch.int32 and t.is_contiguous():
+    """Ensure QuACK/TVM-FFI varlen & scheduler index tensors are contiguous ``torch.int32`` and 16-byte aligned."""
+    if t.dtype == torch.int32 and t.is_contiguous() and (t.numel() == 0 or t.data_ptr() % 16 == 0):
         return t
-    return t.to(torch.int32).contiguous()
+    return t.to(dtype=torch.int32, copy=True).contiguous()
 
 
 def _inspect_fn_kwargs(fn: Callable[..., Any]) -> tuple[set[str], bool]:
@@ -5017,24 +5021,27 @@ def warm_gemma4_sonic_moe_kernels(
     ):
         if _halo_warm_route_sort is not None:
             _halo_warm_route_sort(top_k, num_local_experts, device)
-        # Warm Gemma 4 native 3-launch CUDA counting sort (all needed LPT / int64 flag combos) before EP dispatch.
+        # Warm Gemma 4 native 3-launch CUDA counting sort (all needed LPT / int64 / index-dtype combos) before EP.
         if 0 < num_local_experts <= _SORT_MAX_LOCAL_EXPERTS:
             caps_w = _get_quack_caps(device, dtype)
-            idx_warm = (
+            idx_base = (
                 torch.arange(_WARMUP_TOKENS, device=device, dtype=torch.long).unsqueeze(1)
                 + torch.arange(top_k, device=device, dtype=torch.long).unsqueeze(0)
             ) % num_local_experts
             w_warm = torch.full((_WARMUP_TOKENS, top_k), 1.0 / max(1, top_k), device=device, dtype=torch.float32)
-            _sort_routing_gemma4(
-                idx_warm,
-                w_warm,
-                num_local_experts,
-                need_cu=caps_w.any_quack_enabled,
-                need_lpt=caps_w.need_lpt,
-                need_tok_i32=caps_w.need_tok_i32,
-                need_tok_i64=caps_w.need_tok_i64,
-            )
-            del idx_warm, w_warm
+            for idx_dt in dict.fromkeys((torch.long, _deepep_topk_idx_dtype(idx_base))):
+                idx_warm = idx_base if idx_base.dtype == idx_dt else idx_base.to(idx_dt)
+                _sort_routing_gemma4(
+                    idx_warm,
+                    w_warm,
+                    num_local_experts,
+                    None,
+                    need_cu=caps_w.any_quack_enabled,
+                    need_lpt=caps_w.need_lpt,
+                    need_tok_i32=caps_w.need_tok_i32,
+                    need_tok_i64=caps_w.need_tok_i64,
+                )
+            del idx_base, w_warm
         # Warm dense split GeGLU fwd + bwd kernels.
         g_warm = torch.zeros((_WARMUP_TOKENS, intermediate_size), device=device, dtype=dtype)
         u_warm = torch.zeros((_WARMUP_TOKENS, intermediate_size), device=device, dtype=dtype)

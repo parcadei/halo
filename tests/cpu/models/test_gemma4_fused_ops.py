@@ -3880,6 +3880,76 @@ def test_gemma4_sonic_moe_3way_quack_dispatch_and_route_sort_parity():
     # Counts are [2, 3, 0, 3] -> descending LPT puts experts 1 and 3 first (size 3), then 0 (size 2), then 2 (size 0).
     assert set(s_lpt[:2].tolist()) == {1, 3} and s_lpt[2].item() == 0 and s_lpt[3].item() == 2
     assert sw.shape == (8,) and se.shape == (8,) and s_inv.shape == (5, 2)
+    # Every QuACK/grouped_mm metadata tensor must be 16-byte aligned for TVM FFI.
+    for meta_t in (s_offs, s_cu, s_lpt, s32, s64):
+        assert meta_t.data_ptr() % 16 == 0
+
+    # 4. _as_i32 enforces 16-byte alignment even on misaligned int32 slices (data_ptr % 16 == 4) and stays zero-copy
+    #    when already aligned.
+    aligned_i32 = torch.arange(16, dtype=torch.int32)
+    assert aligned_i32.data_ptr() % 16 == 0
+    assert sonic_moe_mod._as_i32(aligned_i32).data_ptr() == aligned_i32.data_ptr()
+    misaligned_i32 = aligned_i32[1:]
+    assert misaligned_i32.data_ptr() % 16 == 4
+    fixed_i32 = sonic_moe_mod._as_i32(misaligned_i32)
+    assert fixed_i32.dtype == torch.int32 and fixed_i32.is_contiguous() and fixed_i32.data_ptr() % 16 == 0
+    assert torch.equal(fixed_i32, misaligned_i32)
+
+    # 5. _sort_routing_gemma4 works cleanly with counts omitted (None default), matching warm_gemma4_sonic_moe_kernels.
+    idx_local = torch.tensor([[0, 1], [2, 3], [1, 2], [3, 0]], dtype=torch.long)
+    w_local = torch.full((4, 2), 0.5, dtype=torch.float32)
+    w_s64, w_s32, _, _, w_offs, w_cu, w_lpt, _ = sonic_moe_mod._sort_routing_gemma4(
+        idx_local, w_local, 4, need_cu=True, need_lpt=True, need_tok_i32=True, need_tok_i64=True
+    )
+    assert w_offs.tolist() == [2, 4, 6, 8] and w_cu is not None and w_cu.tolist() == [0, 2, 4, 6, 8]
+    for meta_t in (w_offs, w_cu, w_lpt, w_s32, w_s64):
+        assert meta_t is not None and meta_t.data_ptr() % 16 == 0
+
+
+def test_gemma4_warm_sonic_moe_kernels_runs_sort_and_autograd_cleanly(monkeypatch):
+    """Exercise warm_gemma4_sonic_moe_kernels's full warmup sequence (including _sort_routing_gemma4 with both
+    torch.long and DeepEP topk_idx dtypes) on CPU via a minimal device-type shim."""
+    seen_sort_dtypes: list[torch.dtype] = []
+    orig_sort = sonic_moe_mod._sort_routing_gemma4
+
+    def _spy_sort(experts, weights, num_local_experts, counts=None, **kw):
+        seen_sort_dtypes.append(experts.dtype)
+        return orig_sort(experts, weights, num_local_experts, counts, **kw)
+
+    monkeypatch.setattr(sonic_moe_mod, "_sort_routing_gemma4", _spy_sort)
+    monkeypatch.setattr(sonic_moe_mod, "_halo_warm_route_sort", None)
+    monkeypatch.setattr(sonic_moe_mod, "_get_quack_caps", lambda *_a, **_kw: sonic_moe_mod._DISABLED_QUACK_CAPS)
+    monkeypatch.setattr(sonic_moe_mod, "_deepep_topk_idx_dtype", lambda _t: torch.int32)
+    monkeypatch.setattr(sonic_moe_mod, "_warmed_sonic_keys", set())
+
+    # Run the exact warmup helper body with CPU tensors by exercising _sort_routing_gemma4 + _Gemma4SonicMoEFunction
+    # through warm_gemma4_sonic_moe_kernels when device.type check is simulated.
+    orig_arange = torch.arange
+    orig_full = torch.full
+    orig_zeros = torch.zeros
+
+    class _FakeCudaDev:
+        type = "cuda"
+        index = 0
+
+    def _to_cpu_dev(kw):
+        if isinstance(kw.get("device"), _FakeCudaDev):
+            kw = dict(kw)
+            kw["device"] = torch.device("cpu")
+        return kw
+
+    monkeypatch.setattr(torch, "arange", lambda *a, **kw: orig_arange(*a, **_to_cpu_dev(kw)))
+    monkeypatch.setattr(torch, "full", lambda *a, **kw: orig_full(*a, **_to_cpu_dev(kw)))
+    monkeypatch.setattr(torch, "zeros", lambda *a, **kw: orig_zeros(*a, **_to_cpu_dev(kw)))
+    sonic_moe_mod.warm_gemma4_sonic_moe_kernels(
+        _FakeCudaDev(),  # type: ignore[arg-type]
+        torch.bfloat16,
+        hidden_size=16,
+        intermediate_size=8,
+        num_local_experts=4,
+        top_k=2,
+    )
+    assert torch.long in seen_sort_dtypes and torch.int32 in seen_sort_dtypes
 
 
 def test_gemma4_adamw_bf16_fast_meta_and_zero_alloc_chunk_refresh():
