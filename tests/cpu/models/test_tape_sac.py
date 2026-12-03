@@ -29,9 +29,11 @@ from halo.models.tape_sac import (
     MemoryReader,
     TapeSACController,
     TapeSACRegion,
+    _PinnedGdnOffloadPool,
     _ReplayToken,
     can_subblock_checkpoint,
     compute_budget_alloc_bytes,
+    compute_host_offload_cap_bytes,
     is_active_all_tier_0,
     layer_sac_context,
     register_tape_sac_replay,
@@ -555,3 +557,84 @@ def test_is_active_all_tier_0_tracks_active_controller_and_plain_uncheckpointed_
             extract_output_tensor=lambda o: o,
         )
     assert observed == [True, False]
+
+
+def test_gdn_offload_knapsack_assignment_host_cap_and_pool_roundtrip(monkeypatch):
+    # 1. Host cap calculation enforces 25% / local_world_size and 32 GiB hard ceiling + env opt-out.
+    assert compute_host_offload_cap_bytes(mem_available_bytes=256 * GIB, local_world_size=8) == 8 * GIB
+    assert compute_host_offload_cap_bytes(mem_available_bytes=2048 * GIB, local_world_size=1) == 32 * GIB
+    monkeypatch.setenv("HALO_TAPESAC_OFFLOAD", "0")
+    assert compute_host_offload_cap_bytes(mem_available_bytes=256 * GIB, local_world_size=1) == 0
+    monkeypatch.delenv("HALO_TAPESAC_OFFLOAD", raising=False)
+
+    # 2. Tight EP8 VRAM: GDN layers land at TIER_2/TIER_1 with save_h=False in HBM; host_offload_cap upgrades them
+    # to save_gdn_h=True, offload_gdn_h=True while staying strictly within budget_alloc (2-slot GPU ring included!).
+    kinds = [KIND_GDN, KIND_GDN, KIND_GDN, KIND_FULL_ATTN] * 4  # 12 GDN + 4 FullAttn
+    h_bytes = [256 * MIB if k == KIND_GDN else 0 for k in kinds]
+    snap_no_offload = CalibrationSnapshot(
+        peak=84 * GIB,
+        head_phase_peak=84 * GIB,
+        backward_peak=84 * GIB,
+        reserved_peak=86 * GIB,
+        non_torch_bytes=2 * GIB,
+        total_device_bytes=140 * GIB,
+        layer_input_bytes=16 * MIB,
+        recompute_bytes_by_kind={KIND_GDN: 1200 * MIB, KIND_FULL_ATTN: 900 * MIB},
+        cal_tokens=8192,
+        host_offload_cap_bytes=0,
+    )
+    plan_no = solve_tape_sac_policy(snap_no_offload, kinds, h_bytes, is_ep=True)
+    assert not any(plan_no.offload_gdn_h)
+    unckpt_gdn_without_h = [
+        i for i, k in enumerate(kinds) if k == KIND_GDN and plan_no.tiers[i] != TIER_F and not plan_no.save_gdn_h[i]
+    ]
+    assert len(unckpt_gdn_without_h) > 0
+
+    snap_with_offload = CalibrationSnapshot(
+        peak=snap_no_offload.peak,
+        head_phase_peak=snap_no_offload.head_phase_peak,
+        backward_peak=snap_no_offload.backward_peak,
+        reserved_peak=snap_no_offload.reserved_peak,
+        non_torch_bytes=snap_no_offload.non_torch_bytes,
+        total_device_bytes=snap_no_offload.total_device_bytes,
+        layer_input_bytes=snap_no_offload.layer_input_bytes,
+        recompute_bytes_by_kind=snap_no_offload.recompute_bytes_by_kind,
+        cal_tokens=snap_no_offload.cal_tokens,
+        host_offload_cap_bytes=16 * GIB,
+    )
+    plan_yes = solve_tape_sac_policy(snap_with_offload, kinds, h_bytes, is_ep=True)
+    assert plan_yes.predicted_peak <= plan_yes.budget_alloc
+    assert sum(plan_yes.offload_gdn_h) == len(unckpt_gdn_without_h)
+    for i in unckpt_gdn_without_h:
+        assert plan_yes.save_gdn_h[i] and plan_yes.offload_gdn_h[i]
+
+    # Env opt-out disables offload even when host_offload_cap_bytes > 0.
+    monkeypatch.setenv("HALO_TAPESAC_OFFLOAD", "0")
+    plan_optout = solve_tape_sac_policy(snap_with_offload, kinds, h_bytes, is_ep=True)
+    assert not any(plan_optout.offload_gdn_h)
+    monkeypatch.delenv("HALO_TAPESAC_OFFLOAD", raising=False)
+
+    # 3. _PinnedGdnOffloadPool exact multi-layer pack -> prefetch_last -> reverse unpack roundtrip + DPO busy guard.
+    pool = _PinnedGdnOffloadPool(max_host_bytes=4 * MIB, allow_cpu_for_test=True)
+    assert pool.begin_step(4 * 4096, torch.device("cpu"))
+    originals = {idx: torch.randn((2, 4, 8, 8), dtype=torch.bfloat16) for idx in (0, 1, 2, 4)}
+    handles = {}
+    for idx, tensor in originals.items():
+        h = pool.pack_gdn_h(idx, tensor)
+        assert h is not None
+        handles[idx] = h
+
+    # Overlapping second forward while handles live MUST refuse cleanly (DPO multi-forward safety!).
+    assert not pool.begin_step(4 * 4096, torch.device("cpu"))
+    assert pool.pack_gdn_h(99, originals[0]) is None
+
+    # Prefetch last layer (layer 4) and unpack strictly in reverse order (4 -> 2 -> 1 -> 0).
+    pool.prefetch_last()
+    assert handles[4].prefetched is True
+    for idx in (4, 2, 1, 0):
+        recovered, release = pool.unpack_gdn_h(handles[idx])
+        torch.testing.assert_close(recovered, originals[idx], atol=0.0, rtol=0.0)
+        release()
+    assert len(pool._step_handles) == 0
+    # Next step succeeds cleanly after backward drained all handles!
+    assert pool.begin_step(4 * 4096, torch.device("cpu"))

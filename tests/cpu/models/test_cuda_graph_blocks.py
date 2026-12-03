@@ -54,6 +54,11 @@ class _ToyLayer(nn.Module):
         mlp = self.mlp_down(F.silu(self.mlp_up(h)))
         return h + mlp
 
+    def full_layer(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        q, k, v = self.sub_a(x, cos, sin)
+        attn_out = self.eager_attn(q, k, v)
+        return self.sub_b(x, attn_out)
+
 
 class _ToyBackbone(nn.Module):
     def __init__(self, num_layers: int = 2, hidden: int = 16) -> None:
@@ -75,6 +80,8 @@ class _ToyBackbone(nn.Module):
         sin: torch.Tensor,
         *,
         all_tier_0: bool = True,
+        full_layer_eligible: bool = False,
+        provide_full_builder: bool = False,
     ) -> torch.Tensor:
         layers = list(self.layers)
 
@@ -87,6 +94,13 @@ class _ToyBackbone(nn.Module):
                 (layer.o_proj, layer.mlp_up, layer.mlp_down),
             )
 
+        def _build_full_fn(layer: nn.Module):
+            assert isinstance(layer, _ToyLayer)
+            return (
+                layer.full_layer,
+                (layer.q_proj, layer.k_proj, layer.v_proj, layer.o_proj, layer.mlp_up, layer.mlp_down),
+            )
+
         with runner.step_scope(
             layers,
             batch_size=int(x.shape[0]),
@@ -94,20 +108,26 @@ class _ToyBackbone(nn.Module):
             device=x.device,
             all_tier_0=all_tier_0,
             build_layer_fns=_build_fns,
+            full_layer_eligible=full_layer_eligible,
+            build_full_layer_fn=_build_full_fn if provide_full_builder else None,
         ) as active:
             h = x
             for idx, layer in enumerate(self.layers):
                 assert isinstance(layer, _ToyLayer)
-                if active is not None and active.is_replaying and active.can_replay_layer(idx, h, cos, sin):
-                    q, k, v = active.replay_subgraph_a(idx, h, cos, sin)
-                    attn_out = layer.eager_attn(q, k, v)
-                    h = active.replay_subgraph_b(idx, h, attn_out)
-                else:
-                    q, k, v = layer.sub_a(h, cos, sin)
-                    attn_out = layer.eager_attn(q, k, v)
-                    if active is not None and active.is_observing:
-                        active.record_observation(idx, hidden_states=h, cos=cos, sin=sin, attn_out=attn_out)
-                    h = layer.sub_b(h, attn_out)
+                if active is not None and active.is_replaying:
+                    if active.is_full_layer_replaying and active.can_replay_full_layer(idx, h, cos, sin):
+                        h = active.replay_full_layer(idx, h, cos, sin)
+                        continue
+                    if active.can_replay_layer(idx, h, cos, sin):
+                        q, k, v = active.replay_subgraph_a(idx, h, cos, sin)
+                        attn_out = layer.eager_attn(q, k, v)
+                        h = active.replay_subgraph_b(idx, h, attn_out)
+                        continue
+                q, k, v = layer.sub_a(h, cos, sin)
+                attn_out = layer.eager_attn(q, k, v)
+                if active is not None and active.is_observing:
+                    active.record_observation(idx, hidden_states=h, cos=cos, sin=sin, attn_out=attn_out)
+                h = layer.sub_b(h, attn_out)
             if active is not None:
                 active.track_step_output(h)
             return h
@@ -137,30 +157,51 @@ def _install_mock_two_phase_capture(monkeypatch: pytest.MonkeyPatch, event_log: 
         autocast_dtype,
         device,
         num_warmup_iters=2,
+        fwd_input_links=None,
+        bwd_go_links=None,
     ):
         del autocast_enabled, autocast_dtype, device, num_warmup_iters
         n_slots = len(specs)
         static_outputs_list: list[tuple[torch.Tensor, ...]] = []
         static_go_list: list[tuple[torch.Tensor | None, ...]] = [()] * n_slots
         static_gi_list: list[tuple[torch.Tensor | None, ...]] = [()] * n_slots
+        effective_inputs: list[tuple[torch.Tensor, ...]] = []
         live_out_boxes: list[list[tuple[torch.Tensor, ...] | None]] = [[None] for _ in range(n_slots)]
 
-        # Phase 1: forward 0..N-1
-        for idx, (fn, user_inputs, _, _, _) in enumerate(specs):
+        # Phase 1: forward 0..N-1 (honoring fwd_input_links aliasing!)
+        for idx, (fn, base_inputs, _, _, _) in enumerate(specs):
             event_log.append(f"cap_fwd:{idx}")
+            ui = list(base_inputs)
+            if fwd_input_links and idx in fwd_input_links:
+                for in_pos, src_slot, src_out in fwd_input_links[idx]:
+                    ui[in_pos] = (
+                        static_outputs_list[src_slot][src_out].detach().requires_grad_(ui[in_pos].requires_grad)
+                    )
+            user_inputs = tuple(ui)
+            effective_inputs.append(user_inputs)
             raw = fn(*user_inputs)
             flat = (raw,) if isinstance(raw, torch.Tensor) else tuple(raw)
             live_out_boxes[idx][0] = flat
             static_outputs_list.append(tuple(o.detach().clone() for o in flat))
 
-        # Phase 2: backward N-1..0
+        # Phase 2: backward N-1..0 (honoring bwd_go_links aliasing!)
         for idx in range(n_slots - 1, -1, -1):
             event_log.append(f"cap_bwd:{idx}")
-            _, user_inputs, trainable_params, _, _ = specs[idx]
+            _, _, trainable_params, _, _ = specs[idx]
+            user_inputs = effective_inputs[idx]
             flat = live_out_boxes[idx][0]
             assert flat is not None
             surface = user_inputs + trainable_params
-            s_go = tuple(torch.zeros_like(o) if o.requires_grad else None for o in flat)
+            go_ov: dict[int, torch.Tensor] = {}
+            if bwd_go_links and idx in bwd_go_links:
+                for out_pos, c_slot, c_in in bwd_go_links[idx]:
+                    c_gi = static_gi_list[c_slot][c_in]
+                    if c_gi is not None:
+                        go_ov[out_pos] = c_gi
+            s_go = tuple(
+                (go_ov[pos] if pos in go_ov else torch.zeros_like(o)) if o.requires_grad else None
+                for pos, o in enumerate(flat)
+            )
             out_req = tuple(o for o in flat if o.requires_grad)
             go_req = tuple(g for g in s_go if g is not None)
             req_inputs = tuple(t for t in surface if t.requires_grad)
@@ -183,7 +224,8 @@ def _install_mock_two_phase_capture(monkeypatch: pytest.MonkeyPatch, event_log: 
             live_out_boxes[idx][0] = None
 
         slots: list[_StaticGraphSlot] = []
-        for idx, (fn, user_inputs, trainable_params, single_output, _) in enumerate(specs):
+        for idx, (fn, _, trainable_params, single_output, _) in enumerate(specs):
+            user_inputs = effective_inputs[idx]
             out_bufs = static_outputs_list[idx]
             go_bufs = static_go_list[idx]
             gi_bufs = static_gi_list[idx]
@@ -405,3 +447,99 @@ def test_static_graph_runner_opt_out_capture_error_and_safety_guards(
         assert not _is_single_gpu_plain_model(list(model.layers))
     finally:
         hook.remove()
+
+
+def test_full_layer_chained_cuda_graphs_zero_copy_and_piecewise_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    _install_mock_two_phase_capture(monkeypatch, events)
+    torch.manual_seed(41)
+
+    model = _ToyBackbone(num_layers=3, hidden=16)
+    ref = copy.deepcopy(model)
+    runner = StaticBlockGraphRunner(allow_cpu_for_test=True)
+
+    opt_m = torch.optim.SGD(model.parameters(), lr=0.05)
+    opt_r = torch.optim.SGD(ref.parameters(), lr=0.05)
+
+    for step in range(3):
+        opt_m.zero_grad(set_to_none=True)
+        opt_r.zero_grad(set_to_none=True)
+        x = torch.randn(2, 6, 16)
+        cos = torch.randn(1, 6, 8)
+        sin = torch.randn(1, 6, 8)
+        target = torch.randn(2, 6, 16)
+
+        y_m = model.forward_with_runner(
+            runner, x, cos, sin, all_tier_0=True, full_layer_eligible=True, provide_full_builder=True
+        )
+        y_r = ref.forward_eager(x, cos, sin)
+        torch.testing.assert_close(y_m, y_r, atol=1e-5, rtol=1e-5)
+
+        ((y_m - target) ** 2).mean().backward()
+        ((y_r - target) ** 2).mean().backward()
+        for (_, pm), (_, pr) in zip(model.named_parameters(), ref.named_parameters(), strict=True):
+            torch.testing.assert_close(pm.grad, pr.grad, atol=1e-5, rtol=1e-5)
+        opt_m.step()
+        opt_r.step()
+
+    assert runner.is_captured
+    assert len(runner._slots_full) == 3 and len(runner._slots_a) == 0
+    # Verify inter-layer zero-copy chaining in BOTH forward and backward!
+    for i in range(1, 3):
+        assert (
+            runner._slots_full[i].static_user_inputs[0].data_ptr()
+            == runner._slots_full[i - 1].static_outputs[0].data_ptr()
+        )
+    for i in range(0, 2):
+        assert (
+            runner._slots_full[i].static_grad_outputs[0].data_ptr()
+            == runner._slots_full[i + 1].static_grad_inputs[0].data_ptr()
+        )
+    assert [e for e in events if e.startswith("cap_")] == [
+        "cap_fwd:0",
+        "cap_fwd:1",
+        "cap_fwd:2",
+        "cap_bwd:2",
+        "cap_bwd:1",
+        "cap_bwd:0",
+    ]
+
+    # Packed non-plain step (full_layer_eligible=False) must fall back to eager cleanly WITHOUT invalidating!
+    replays_before = runner._slots_full[0].fwd_graph.replays
+    x_p = torch.randn(2, 6, 16)
+    cos_p = torch.randn(1, 6, 8)
+    sin_p = torch.randn(1, 6, 8)
+    y_p = model.forward_with_runner(
+        runner, x_p, cos_p, sin_p, all_tier_0=True, full_layer_eligible=False, provide_full_builder=True
+    )
+    torch.testing.assert_close(y_p, ref.forward_eager(x_p, cos_p, sin_p), atol=1e-5, rtol=1e-5)
+    y_p.sum().backward()
+    assert runner.is_captured and runner._slots_full[0].fwd_graph.replays == replays_before
+
+    # If full-layer capture raises, runner MUST automatically fall back to Chained Piecewise mode!
+    orig_mock = cgb._capture_slots_two_phase
+    calls = [0]
+
+    def _fail_full_then_piecewise(**kwargs):
+        calls[0] += 1
+        if calls[0] == 1:
+            raise RuntimeError("simulated FA capture rejection")
+        return orig_mock(**kwargs)
+
+    monkeypatch.setattr(cgb, "_capture_slots_two_phase", _fail_full_then_piecewise)
+    fb_runner = StaticBlockGraphRunner(allow_cpu_for_test=True)
+    for _ in range(2):
+        xf = torch.randn(2, 6, 16)
+        yf = model.forward_with_runner(
+            fb_runner, xf, cos_p, sin_p, all_tier_0=True, full_layer_eligible=True, provide_full_builder=True
+        )
+        yf.sum().backward()
+    assert fb_runner.is_captured and not fb_runner._failed
+    assert len(fb_runner._slots_full) == 0 and len(fb_runner._slots_a) == 3 and len(fb_runner._slots_b) == 3
+    # Verify inter-layer forward chaining in Piecewise fallback!
+    for i in range(1, 3):
+        prev_out_ptr = fb_runner._slots_b[i - 1].static_outputs[0].data_ptr()
+        assert fb_runner._slots_a[i].static_user_inputs[0].data_ptr() == prev_out_ptr
+        assert fb_runner._slots_b[i].static_user_inputs[0].data_ptr() == prev_out_ptr

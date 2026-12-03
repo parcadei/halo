@@ -8,6 +8,11 @@ from __future__ import annotations
 
 import importlib
 import math
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
 
 import pytest
 import torch
@@ -320,7 +325,6 @@ def test_sm90_persistent_gdn_kernels_ptx_zero_wgmma_and_zero_local_spills():
                 "g_ptr": "*fp32",
                 "h_ptr": "*bf16",
                 "w_ptr": "*bf16",
-                "u_ptr": "*bf16",
                 "v_new_ptr": "*bf16",
                 "cu_seqlens_ptr": "*i64",
                 "chunk_indices_ptr": "*i64",
@@ -381,7 +385,20 @@ def test_sm90_persistent_gdn_kernels_ptx_zero_wgmma_and_zero_local_spills():
                 "doc_part_span_ptr": "*i64",
                 "multi_doc_ids_ptr": "*i64",
             },
-            {"HV": 32, "K": 128, "V": 128, "BV": 32, "REVERSE": False},
+            {"HV": 32, "K": 128, "V": 128, "BV": 16, "REVERSE": False},
+        ),
+        (
+            "affine_scan_rev",
+            gdn_persistent._gdn_affine_scan_kernel,
+            {
+                "part_m_ptr": "*bf16",
+                "part_b_ptr": "*fp32",
+                "skip_m_ptr": "*u8",
+                "out_init_ptr": "*fp32",
+                "doc_part_span_ptr": "*i64",
+                "multi_doc_ids_ptr": "*i64",
+            },
+            {"HV": 32, "K": 128, "V": 128, "BV": 16, "REVERSE": True},
         ),
         (
             "bwd_dhu_partition",
@@ -408,7 +425,7 @@ def test_sm90_persistent_gdn_kernels_ptx_zero_wgmma_and_zero_local_spills():
                 "K": 128,
                 "V": 128,
                 "BT": 64,
-                "BV": 32,
+                "BV": 16,
                 "USE_INIT": True,
                 "WRITE_OUTPUTS": True,
                 "STORE_FINAL_D": True,
@@ -416,11 +433,33 @@ def test_sm90_persistent_gdn_kernels_ptx_zero_wgmma_and_zero_local_spills():
             },
         ),
     ]
+    ptxas = None
+    try:
+        ptxas = importlib.import_module("triton.backends.nvidia.compiler").path_to_ptxas()[0]
+    except Exception:
+        ptxas = shutil.which("ptxas")
+
     for name, fn, sig, consts in specs:
         src = ASTSource(fn=fn, signature=sig, constexprs=consts)
         ptx = triton.compile(src, target=target, options={"num_warps": 4, "num_stages": 1}).asm["ptx"]
         assert "wgmma." not in ptx, f"{name} emitted SM90 wgmma instruction!"
         assert "st.local" not in ptx and "ld.local" not in ptx, f"{name} spilled registers to local memory!"
+        if ptxas:
+            with tempfile.TemporaryDirectory() as tmp:
+                ptx_path = Path(tmp) / f"{name}.ptx"
+                cubin_path = Path(tmp) / f"{name}.cubin"
+                ptx_path.write_text(ptx, encoding="utf-8")
+                proc = subprocess.run(
+                    [ptxas, "-v", "--gpu-name=sm_90a", str(ptx_path), "-o", str(cubin_path)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+            out = proc.stdout + proc.stderr
+            match = re.search(r"(\d+)\s+bytes spill stores,\s+(\d+)\s+bytes spill loads", out)
+            if match:
+                stores, loads = int(match.group(1)), int(match.group(2))
+                assert stores == 0 and loads == 0, f"{name} spilled registers under ptxas -v:\n{out}"
 
 
 def test_partition_plan_memoizes_cu_seqlens_cpu_and_warm_accepts_model_or_defaults():

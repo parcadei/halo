@@ -1482,15 +1482,10 @@ class _FusedSingleLoraLinear(torch.autograd.Function):
                 d_x_2d = torch.mm(d_out_2d, base_w_c)
                 if mask_batched is not None:
                     eff_scale = scaling / (1.0 - ctx.dropout_p)
-                    dh_b = d_h.unsqueeze(0)
-                    a_b = a_c.unsqueeze(0)
-                    if _can_use_fused_lora_dx_1bit(d_x_2d, dh_b, a_b, ctx.is_bitmask):
-                        _triton_fused_lora_dx_masked_add_1bit(d_x_2d, dh_b, a_b, mask_batched, [eff_scale])
-                    else:
-                        d_x_lora = torch.mm(d_h, a_c)
-                        _apply_dx_lora_masked_add(
-                            d_x_2d, d_x_lora.unsqueeze(0), mask_batched, [eff_scale], is_bitmask=ctx.is_bitmask
-                        )
+                    d_x_lora = torch.mm(d_h, a_c)
+                    _apply_dx_lora_masked_add(
+                        d_x_2d, d_x_lora.unsqueeze(0), mask_batched, [eff_scale], is_bitmask=ctx.is_bitmask
+                    )
                 else:
                     torch.addmm(d_x_2d, d_h, a_c, beta=1.0, alpha=scaling, out=d_x_2d)
                 d_x = (d_x_2d if d_x_2d.dtype == ctx.x_dtype else d_x_2d.to(ctx.x_dtype)).view(ctx.orig_shape)
@@ -1944,22 +1939,14 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                         is_bitmask = ctx.drop_is_bitmask[g_idx]
                         if len(grp) == 1:
                             j = grp[0]
-                            dh_single = d_h_list[j].unsqueeze(0)
-                            a_single = a_cs[j].unsqueeze(0)
-                            if _can_use_fused_lora_dx_1bit(d_x_2d, dh_single, a_single, is_bitmask):
-                                _triton_fused_lora_dx_masked_add_1bit(d_x_2d, dh_single, a_single, mask_b, eff_scales)
-                            else:
-                                dx_lora_b = torch.mm(d_h_list[j], a_cs[j]).unsqueeze(0)
-                                _apply_dx_lora_masked_add(d_x_2d, dx_lora_b, mask_b, eff_scales, is_bitmask=is_bitmask)
+                            dx_lora_b = torch.mm(d_h_list[j], a_cs[j]).unsqueeze(0)
+                            _apply_dx_lora_masked_add(d_x_2d, dx_lora_b, mask_b, eff_scales, is_bitmask=is_bitmask)
                         elif dh_b_groups[g_idx] is not None and a_b_groups[g_idx] is not None:
                             dh_b = dh_b_groups[g_idx]
                             a_b = a_b_groups[g_idx]
                             assert dh_b is not None and a_b is not None
-                            if _can_use_fused_lora_dx_1bit(d_x_2d, dh_b, a_b, is_bitmask):
-                                _triton_fused_lora_dx_masked_add_1bit(d_x_2d, dh_b, a_b, mask_b, eff_scales)
-                            else:
-                                dx_lora_b = torch.bmm(dh_b, a_b)
-                                _apply_dx_lora_masked_add(d_x_2d, dx_lora_b, mask_b, eff_scales, is_bitmask=is_bitmask)
+                            dx_lora_b = torch.bmm(dh_b, a_b)
+                            _apply_dx_lora_masked_add(d_x_2d, dx_lora_b, mask_b, eff_scales, is_bitmask=is_bitmask)
                         else:
                             dx_lora_b = torch.empty(
                                 (len(grp), n_rows, in_features), device=device, dtype=compute_dtype
@@ -2421,12 +2408,7 @@ def warm_packed_lora_kernels(
         _triton_multi_branch_dropout_fwd(x_aligned, ps, need_mask=True, gpu_seed=gpu_seed_probe)
         assert bitmask_b is not None
         _triton_multi_branch_masked_scale_add_1bit(dx_aligned, x_drop_b, bitmask_b, eff_scales)
-        if dtype in _TENSOR_CORE_DTYPES:
-            for rank in sorted(set(lora_ranks)):
-                if 1 <= rank <= _DX_FUSED_MAX_RANK:
-                    dh_probe = torch.zeros((n_b, 32, rank), device=device, dtype=dtype)
-                    a_probe = torch.zeros((n_b, rank, 64), device=device, dtype=dtype)
-                    _triton_fused_lora_dx_masked_add_1bit(dx_aligned, dh_probe, a_probe, bitmask_b, eff_scales)
+    del lora_ranks
     for d0, d1, d2 in sorted(set(split3_dims)):
         if d0 > 0 and d1 > 0 and d2 > 0:
             src = torch.empty((4, d0 + d1 + d2), device=device, dtype=dtype)

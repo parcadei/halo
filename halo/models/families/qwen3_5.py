@@ -59,6 +59,11 @@ from halo.kernels.packed_lora import (
     warm_packed_lora_kernels,
 )
 from halo.kernels.partial_rope import gated_attn_output, partial_rope
+from halo.kernels.qwen3_5_sonic_moe import (
+    run_qwen3_5_sonic_moe,
+    supports_qwen3_5_sonic_moe,
+    warm_qwen3_5_sonic_moe_kernels,
+)
 from halo.kernels.zero_centered_rmsnorm import zero_centered_rmsnorm
 from halo.models.attention.packed_position_ids import get_stashed_position_ids
 from halo.models.attention.selection import (
@@ -75,6 +80,7 @@ from halo.models.tape_sac import (
     TIER_2,
     active_tape_sac_region,
     can_subblock_checkpoint,
+    current_layer_sac_offload,
     current_layer_sac_state,
     get_or_create_tape_sac_controller,
     is_active_all_tier_0,
@@ -708,6 +714,7 @@ def _build_fused_gdn_forward(modeling_module: ModuleType, orig_forward):
         )
         if use_persistent:
             _, save_h = current_layer_sac_state()
+            offload_h, offload_pool, offload_layer_idx = current_layer_sac_offload()
             core_attn_out = persistent_gated_delta_rule(
                 mixed_qkv,
                 a,
@@ -723,6 +730,8 @@ def _build_fused_gdn_forward(modeling_module: ModuleType, orig_forward):
                 cu_seqlens_cpu=gdn_kwargs.get("cu_seqlens_cpu"),
                 chunk_indices=gdn_kwargs.get("chunk_indices"),
                 save_h=save_h,
+                offload_pool=(offload_pool if offload_h else None),
+                offload_layer_idx=offload_layer_idx,
             )
         else:
             query, key, value = split_qkv_contiguous(
@@ -1222,6 +1231,26 @@ def _run_qwen3_post_attn_mlp(
     return residual2 + mlp_out
 
 
+def _run_qwen3_full_layer_dense_fa(
+    layer: nn.Module,
+    hidden_states: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> torch.Tensor:
+    """Full ``Qwen3DecoderLayer`` dense causal path (``input_layernorm -> QKV+QK-Norm+RoPE -> dense causal FA ->
+    o_proj -> fused_add_rmsnorm -> SwiGLU MLP -> residual_add``) with zero host syncs for full-layer CUDA Graphs."""
+    q_bshd, k_bshd, v_bshd = _run_qwen3_attn_pre(layer, hidden_states, cos, sin)
+    attn_out = _run_qwen3_direct_bshd_fa(
+        layer.self_attn,
+        q_bshd,
+        k_bshd,
+        v_bshd,
+        None,
+        position_ids=None,
+    )
+    return _run_qwen3_post_attn_mlp(layer, hidden_states, attn_out)
+
+
 def _build_qwen3_graph_layer_fns(layer: nn.Module):
     attn = layer.self_attn
     mods_a = (layer.input_layernorm, attn.q_proj, attn.k_proj, attn.v_proj, attn.q_norm, attn.k_norm)
@@ -1232,6 +1261,95 @@ def _build_qwen3_graph_layer_fns(layer: nn.Module):
         functools.partial(_run_qwen3_post_attn_mlp, layer),
         mods_b,
     )
+
+
+def _build_qwen3_full_graph_layer_fn(layer: nn.Module):
+    attn = layer.self_attn
+    mods_full = (
+        layer.input_layernorm,
+        attn.q_proj,
+        attn.k_proj,
+        attn.v_proj,
+        attn.q_norm,
+        attn.k_norm,
+        attn.o_proj,
+        layer.post_attention_layernorm,
+        layer.mlp,
+    )
+    return functools.partial(_run_qwen3_full_layer_dense_fa, layer), mods_full
+
+
+def _is_plain_uniform_causal_batch(
+    layers: list[nn.Module],
+    batch_size: int,
+    seq_len: int,
+    attention_mask: torch.Tensor | None,
+    position_ids: torch.Tensor | None,
+    kwargs: dict,
+) -> bool:
+    """Whether a ``Qwen3Model`` batch is strictly uniform dense causal (no padding zeros, no document resets, no
+    sliding-window/softcap/s_aux/dropout/tree-attn) so dense FlashAttention can be captured inside full-layer graphs."""
+    if (
+        batch_size <= 0
+        or seq_len <= 0
+        or TREE_ATTENTION_KEY in kwargs
+        or kwargs.get("output_attentions", False)
+        or kwargs.get("s_aux") is not None
+        or kwargs.get("softcap") is not None
+        or kwargs.get("sliding_window") is not None
+        or kwargs.get("is_causal") is False
+    ):
+        return False
+    for layer in layers:
+        attn = layer.self_attn
+        if (
+            not getattr(attn, "is_causal", True)
+            or getattr(attn, "sliding_window", None) is not None
+            or (attn.training and float(getattr(attn, "attention_dropout", 0.0)) != 0.0)
+        ):
+            return False
+
+    if attention_mask is not None:
+        if (
+            not isinstance(attention_mask, torch.Tensor)
+            or attention_mask.ndim != 2
+            or attention_mask.shape != (batch_size, seq_len)
+        ):
+            return False
+        if not bool((attention_mask != 0).all().item()):
+            return False
+
+    cu_q = kwargs.get("cu_seq_lens_q")
+    cu_k = kwargs.get("cu_seq_lens_k")
+    if cu_q is not None or cu_k is not None:
+        if cu_q is None or (cu_k is not None and cu_k is not cu_q):
+            return False
+        if not isinstance(cu_q, torch.Tensor) or cu_q.ndim != 1 or cu_q.numel() != batch_size + 1:
+            return False
+        max_q = kwargs.get("max_length_q")
+        max_k = kwargs.get("max_length_k")
+        if max_q is not None and int(max_q) != seq_len:
+            return False
+        if max_k is not None and int(max_k) != seq_len:
+            return False
+        expected = torch.arange(0, (batch_size + 1) * seq_len, seq_len, device=cu_q.device, dtype=cu_q.dtype)
+        if not bool(torch.equal(cu_q, expected)):
+            return False
+
+    if position_ids is not None:
+        if (
+            not isinstance(position_ids, torch.Tensor)
+            or position_ids.ndim != 2
+            or position_ids.shape[-1] != seq_len
+            or position_ids.shape[0] not in (1, batch_size)
+        ):
+            return False
+        if not bool((position_ids[:, 0] == 0).all().item()):
+            return False
+        if seq_len > 1 and not bool((position_ids[:, 1:] == position_ids[:, :-1] + 1).all().item()):
+            return False
+
+    return True
 
 
 def _supports_qwen3_static_graphs(layers: list[nn.Module]) -> bool:
@@ -1885,6 +2003,7 @@ def warm_qwen3_5_kernels(model: nn.Module) -> None:
                 ce_dtypes.add(torch.float32)
             for ce_dtype in sorted(ce_dtypes, key=str):
                 warm_compacted_ce_kernels(w.device, ce_dtype, vocab_size=int(w.shape[0]))
+        warm_qwen3_5_sonic_moe_kernels(model)
 
 
 def _shared_mm_grad(
@@ -1898,11 +2017,82 @@ def _shared_mm_grad(
     return out if out.dtype == target_dtype else out.to(target_dtype)
 
 
+def _compute_shared_expert_range_fwd(
+    x_slice: torch.Tensor,
+    g_c: torch.Tensor,
+    u_c: torch.Tensor,
+    d_c: torch.Tensor,
+    sg_c: torch.Tensor,
+    compute_dtype: torch.dtype,
+    u1_out: torch.Tensor,
+    u2_out: torch.Tensor,
+    se_out: torch.Tensor,
+    s_out: torch.Tensor,
+    out_2d_out: torch.Tensor,
+) -> None:
+    """Compute Qwen3.5 gated shared-expert forward into preallocated slices (zero ``torch.cat`` copies)."""
+    torch.mm(x_slice, g_c.t(), out=u1_out)
+    torch.mm(x_slice, u_c.t(), out=u2_out)
+    h = _SILU_COMBINE(u1_out, u2_out)
+    torch.mm(h, d_c.t(), out=se_out)
+    s_vals = torch.sigmoid(torch.mm(x_slice, sg_c.t()).float())
+    s_out.copy_(s_vals)
+    out_2d_out.copy_((se_out.float() * s_vals).to(compute_dtype))
+
+
+def _launch_shared_expert_first_half(
+    hidden_states: torch.Tensor,
+    gate_w: torch.Tensor,
+    up_w: torch.Tensor,
+    down_w: torch.Tensor,
+    sgate_w: torch.Tensor,
+    *,
+    n0: int,
+    side_stream,
+    ready_event,
+):
+    """Pre-allocate full shared-expert forward buffers and launch the first ``n0`` rows on ``side_stream`` so
+    ``<= 64`` CTAs overlap DeepEP ``dispatch`` without starving 22-SM NVLink collectives."""
+    n_rows = hidden_states.numel() // hidden_states.shape[-1]
+    hidden_dim = hidden_states.shape[-1]
+    mid_dim = gate_w.shape[0]
+    compute_dtype = hidden_states.dtype
+    device = hidden_states.device
+
+    def _run():
+        with torch.no_grad(), torch.amp.autocast(device_type=device.type, enabled=False):
+            x_2d = hidden_states.reshape(n_rows, hidden_dim).contiguous()
+            g_c = gate_w if gate_w.dtype == compute_dtype else gate_w.to(compute_dtype)
+            u_c = up_w if up_w.dtype == compute_dtype else up_w.to(compute_dtype)
+            d_c = down_w if down_w.dtype == compute_dtype else down_w.to(compute_dtype)
+            sg_c = sgate_w if sgate_w.dtype == compute_dtype else sgate_w.to(compute_dtype)
+            u1 = torch.empty((n_rows, mid_dim), device=device, dtype=compute_dtype)
+            u2 = torch.empty((n_rows, mid_dim), device=device, dtype=compute_dtype)
+            se = torch.empty((n_rows, hidden_dim), device=device, dtype=compute_dtype)
+            s = torch.empty((n_rows, 1), device=device, dtype=torch.float32)
+            out_2d = torch.empty((n_rows, hidden_dim), device=device, dtype=compute_dtype)
+            _compute_shared_expert_range_fwd(
+                x_2d[:n0], g_c, u_c, d_c, sg_c, compute_dtype, u1[:n0], u2[:n0], se[:n0], s[:n0], out_2d[:n0]
+            )
+            return n0, x_2d, u1, u2, se, s, g_c, u_c, d_c, sg_c, out_2d
+
+    if side_stream is not None and device.type == "cuda":
+        if ready_event is not None:
+            side_stream.wait_event(ready_event)
+        else:
+            side_stream.wait_stream(torch.cuda.current_stream(device))
+        hidden_states.record_stream(side_stream)
+        with torch.cuda.stream(side_stream):
+            return _run()
+    return _run()
+
+
 class _FusedOverlapSharedExpertFunction(torch.autograd.Function):
-    """Deadlock-free dual-stream Qwen3.5 shared-expert op for multi-rank sync micro-steps: executes forward on a side
-    CUDA stream overlapping DeepEP combine (waiting only on a pre-dispatch ready event), returns the output on the
-    default stream with strictly higher ``sequence_nr`` than the routed branch, and executes backward strictly on the
-    default stream BEFORE ``DeepEPCombineBackward`` so NCCL ``all_reduce`` order is 100% rank-uniform."""
+    """Deadlock-free dual-stream Split-Sandwich Qwen3.5 shared-expert op: optionally finishes the second slice
+    ``[n0:]`` on ``side_stream`` overlapping DeepEP ``combine`` (after ``[:n0]`` overlapped ``dispatch``), returns
+    the output on the default stream with strictly higher ``sequence_nr`` than the routed branch, and executes
+    backward strictly on the default stream BEFORE ``DeepEPCombineBackward`` so NCCL ``all_reduce`` order is 100%
+    rank-uniform."""
 
     @staticmethod
     def forward(
@@ -1914,6 +2104,7 @@ class _FusedOverlapSharedExpertFunction(torch.autograd.Function):
         sgate_w: torch.Tensor,
         side_stream,
         ready_event,
+        precomputed_half0=None,
     ) -> torch.Tensor:
         orig_shape = hidden_states.shape
         hidden_dim = orig_shape[-1]
@@ -1935,26 +2126,45 @@ class _FusedOverlapSharedExpertFunction(torch.autograd.Function):
 
         def _compute_fwd():
             with torch.amp.autocast(device_type=device.type, enabled=False):
+                if precomputed_half0 is not None:
+                    n0, x_2d, u1, u2, se, s, g_c, u_c, d_c, sg_c, out_2d = precomputed_half0
+                    if n0 < n_rows:
+                        _compute_shared_expert_range_fwd(
+                            x_2d[n0:],
+                            g_c,
+                            u_c,
+                            d_c,
+                            sg_c,
+                            compute_dtype,
+                            u1[n0:],
+                            u2[n0:],
+                            se[n0:],
+                            s[n0:],
+                            out_2d[n0:],
+                        )
+                    return x_2d, u1, u2, se, s, g_c, u_c, d_c, sg_c, out_2d
                 x_2d = hidden_states.reshape(n_rows, hidden_dim).contiguous()
                 g_c = gate_w if gate_w.dtype == compute_dtype else gate_w.to(compute_dtype)
                 u_c = up_w if up_w.dtype == compute_dtype else up_w.to(compute_dtype)
                 d_c = down_w if down_w.dtype == compute_dtype else down_w.to(compute_dtype)
                 sg_c = sgate_w if sgate_w.dtype == compute_dtype else sgate_w.to(compute_dtype)
-                u1 = torch.mm(x_2d, g_c.t())
-                u2 = torch.mm(x_2d, u_c.t())
-                h = _SILU_COMBINE(u1, u2)
-                se = torch.mm(h, d_c.t())
-                s = torch.sigmoid(torch.mm(x_2d, sg_c.t()).float())
-                out_2d = (se.float() * s).to(compute_dtype)
+                mid_dim = g_c.shape[0]
+                u1 = torch.empty((n_rows, mid_dim), device=device, dtype=compute_dtype)
+                u2 = torch.empty((n_rows, mid_dim), device=device, dtype=compute_dtype)
+                se = torch.empty((n_rows, hidden_dim), device=device, dtype=compute_dtype)
+                s = torch.empty((n_rows, 1), device=device, dtype=torch.float32)
+                out_2d = torch.empty((n_rows, hidden_dim), device=device, dtype=compute_dtype)
+                _compute_shared_expert_range_fwd(x_2d, g_c, u_c, d_c, sg_c, compute_dtype, u1, u2, se, s, out_2d)
                 return x_2d, u1, u2, se, s, g_c, u_c, d_c, sg_c, out_2d
 
         if side_stream is not None and device.type == "cuda":
             current = torch.cuda.current_stream(device)
-            if ready_event is not None:
-                side_stream.wait_event(ready_event)
-            else:
-                side_stream.wait_stream(current)
-            hidden_states.record_stream(side_stream)
+            if precomputed_half0 is None:
+                if ready_event is not None:
+                    side_stream.wait_event(ready_event)
+                else:
+                    side_stream.wait_stream(current)
+                hidden_states.record_stream(side_stream)
             with torch.cuda.stream(side_stream):
                 x_2d, u1, u2, se, s, g_c, u_c, d_c, sg_c, out_2d = _compute_fwd()
             current.wait_stream(side_stream)
@@ -1978,6 +2188,7 @@ class _FusedOverlapSharedExpertFunction(torch.autograd.Function):
                 torch.zeros(u_c.shape, device=u_c.device, dtype=ctx.up_dtype) if needs_u else None,
                 torch.zeros(d_c.shape, device=d_c.device, dtype=ctx.down_dtype) if needs_d else None,
                 torch.zeros(sg_c.shape, device=sg_c.device, dtype=ctx.sgate_dtype) if needs_sg else None,
+                None,
                 None,
                 None,
             )
@@ -2021,7 +2232,7 @@ class _FusedOverlapSharedExpertFunction(torch.autograd.Function):
                 torch.addmm(d_x_2d, dz_s, sg_c, beta=1.0, alpha=1.0, out=d_x_2d)
                 d_x = d_x_2d.view(ctx.orig_shape)
 
-        return d_x, d_gate_w, d_up_w, d_down_w, d_sg_w, None, None
+        return d_x, d_gate_w, d_up_w, d_down_w, d_sg_w, None, None, None
 
 
 def _resolve_shared_expert_linear_weights(
@@ -2059,27 +2270,69 @@ def _resolve_shared_expert_linear_weights(
     return weights
 
 
+def _run_qwen3_5_routed_dispatch_compute_combine(
+    moe: nn.Module,
+    flat: torch.Tensor,
+    experts: torch.Tensor,
+    weights: torch.Tensor,
+    input_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Run DeepEP dispatch -> SonicMoE exact-adjoint 2-WG QuACK expert compute -> DeepEP combine, preserving
+    ``RecomputeScope``, ``_record_expert_load``, ``_capture_routing``, and ``_rank_uniform_dispatch_input``."""
+    if not supports_qwen3_5_sonic_moe(moe, flat):
+        return moe._dispatch_compute_combine(flat, experts, weights, input_dtype)
+
+    moe._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
+    moe._record_expert_load(experts)
+    if getattr(moe, "_capture_routing", False):
+        moe._captured_routing_chunks.append(experts.detach().to(torch.int16))
+
+    flat = moe._rank_uniform_dispatch_input(flat, weights)
+
+    with moe._perf("ep.dispatch"):
+        recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = moe.dispatcher.dispatch(
+            flat, experts, weights, owner=moe
+        )
+
+    with moe._perf("ep.expert_compute"):
+        output = run_qwen3_5_sonic_moe(
+            moe, recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
+        )
+
+    with moe._perf("ep.combine"):
+        return moe.dispatcher.combine(output, recv_topk_weights, handle, owner=moe)
+
+
 def _run_qwen3_5_ep_moe_overlap(moe: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
-    """Deadlock-free Shared-Expert + DeepEP dual-stream overlap for ``EPQwen3_5MoELayer``:
-    launches 22-SM DeepEP routed dispatch/compute/combine FIRST on the current stream and 110-SM ``shared_expert``
-    SECOND on a per-device side stream waiting only on a pre-dispatch event. Uses full async forward+backward overlap
-    when no NCCL grad-sync hooks fire (LoRA / non-sync micro-steps), and strictly ordered default-stream backward via
-    :class:`_FusedOverlapSharedExpertFunction` on final sync micro-steps."""
-    if (
-        _SHARED_OVERLAP_ENABLED
-        or os.environ.get("HALO_EP_SHARED_DUAL_STREAM", "1").strip().lower() in {"0", "false", "off"}
-        or not hidden_states.is_cuda
-        or not isinstance(moe, EPSharedExpertsMoELayerBase)
-        or getattr(moe, "ep_size", 1) <= 1
-        or _has_any_hooks(moe)
-    ):
+    """SonicMoE exact-adjoint + deadlock-free Split-Sandwich Shared-Expert + DeepEP dual-stream overlap for
+    ``EPQwen3_5MoELayer``: overlaps ``shared_expert[:n0]`` (``n0 <= 2048`` so ``<= 64`` CTAs never starve 22-SM
+    DeepEP dispatch) with ``dispatch``, runs SonicMoE 2-WG QuACK on all 132 SMs, and overlaps ``shared_expert[n0:]``
+    with ``combine`` while guaranteeing strictly rank-uniform default-stream backward order."""
+    if not hidden_states.is_cuda or not isinstance(moe, EPSharedExpertsMoELayerBase) or _has_any_hooks(moe):
         out = moe(hidden_states)
         return out[0] if isinstance(out, tuple) else out
 
     shared_mod = getattr(moe, moe._shared_expert_attr, None)
-    if shared_mod is None:
-        out = moe(hidden_states)
-        return out[0] if isinstance(out, tuple) else out
+    use_dual_stream = (
+        not _SHARED_OVERLAP_ENABLED
+        and os.environ.get("HALO_EP_SHARED_DUAL_STREAM", "1").strip().lower() not in {"0", "false", "off"}
+        and getattr(moe, "ep_size", 1) > 1
+        and shared_mod is not None
+    )
+
+    if not use_dual_stream:
+        if not supports_qwen3_5_sonic_moe(moe, hidden_states):
+            out = moe(hidden_states)
+            return out[0] if isinstance(out, tuple) else out
+        orig_shape = hidden_states.shape
+        flat = hidden_states.view(-1, orig_shape[-1])
+        topk_indices, topk_weights = moe._route_hidden_states(flat)
+        routed = _run_qwen3_5_routed_dispatch_compute_combine(
+            moe, flat, topk_indices.long(), topk_weights.float(), hidden_states.dtype
+        ).view(*orig_shape)
+        if shared_mod is None:
+            return routed
+        return routed + moe._shared_expert_output(hidden_states)
 
     device = hidden_states.device
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
@@ -2097,10 +2350,47 @@ def _run_qwen3_5_ep_moe_overlap(moe: nn.Module, hidden_states: torch.Tensor) -> 
 
     orig_shape = hidden_states.shape
     flat = hidden_states.view(-1, orig_shape[-1])
-    topk_indices, topk_weights = moe._route_hidden_states(flat)
-    routed = moe._dispatch_compute_combine(flat, topk_indices.long(), topk_weights.float(), hidden_states.dtype).view(
-        *orig_shape
+    n_rows = int(flat.shape[0])
+
+    resolved_w = _resolve_shared_expert_linear_weights(moe)
+    split_sandwich_ok = (
+        resolved_w is not None
+        and n_rows >= 512
+        and os.environ.get("HALO_EP_SHARED_SPLIT_SANDWICH", "1").strip().lower() not in {"0", "false", "off"}
     )
+
+    precomputed_half0 = None
+    if split_sandwich_ok:
+        assert resolved_w is not None
+        gate_w, up_w, down_w, sgate_w = resolved_w
+        n0 = min(n_rows // 2, 2048)
+        precomputed_half0 = _launch_shared_expert_first_half(
+            hidden_states,
+            gate_w,
+            up_w,
+            down_w,
+            sgate_w,
+            n0=n0,
+            side_stream=side,
+            ready_event=ready_event,
+        )
+
+    try:
+        topk_indices, topk_weights = moe._route_hidden_states(flat)
+        routed = _run_qwen3_5_routed_dispatch_compute_combine(
+            moe, flat, topk_indices.long(), topk_weights.float(), hidden_states.dtype
+        ).view(*orig_shape)
+    except BaseException:
+        if precomputed_half0 is not None:
+            current.wait_stream(side)
+        raise
+
+    if resolved_w is not None:
+        gate_w, up_w, down_w, sgate_w = resolved_w
+        shared = _FusedOverlapSharedExpertFunction.apply(
+            hidden_states, gate_w, up_w, down_w, sgate_w, side, ready_event, precomputed_half0
+        )
+        return routed + shared
 
     ep_cfg = getattr(moe, "ep_config", None)
     has_sync_race = bool(
@@ -2119,14 +2409,6 @@ def _run_qwen3_5_ep_moe_overlap(moe: nn.Module, hidden_states: torch.Tensor) -> 
             shared = moe._shared_expert_output(hidden_states)
         current.wait_stream(side)
         shared.record_stream(current)
-        return routed + shared
-
-    resolved_w = _resolve_shared_expert_linear_weights(moe)
-    if resolved_w is not None:
-        gate_w, up_w, down_w, sgate_w = resolved_w
-        shared = _FusedOverlapSharedExpertFunction.apply(
-            hidden_states, gate_w, up_w, down_w, sgate_w, side, ready_event
-        )
         return routed + shared
 
     # Fallback when shared expert has custom hooks/biases/LoRA on a sync micro-step: safe serial order.
@@ -2199,13 +2481,19 @@ def _build_tape_sac_text_model_forward(orig_forward):
             if not is_qwen3_backbone or not _supports_qwen3_static_graphs(layers):
                 return _call_orig()
             runner = get_or_create_static_graph_runner(self)
+            all_t0 = is_active_all_tier_0(layers)
+            full_eligible = all_t0 and _is_plain_uniform_causal_batch(
+                layers, batch_size, seq_len, attention_mask, position_ids, kwargs
+            )
             with runner.step_scope(
                 layers,
                 batch_size=batch_size,
                 seq_len=seq_len,
                 device=device,
-                all_tier_0=is_active_all_tier_0(layers),
+                all_tier_0=all_t0,
                 build_layer_fns=_build_qwen3_graph_layer_fns,
+                full_layer_eligible=full_eligible,
+                build_full_layer_fn=_build_qwen3_full_graph_layer_fn,
             ) as active_runner:
                 out = _call_orig()
                 if active_runner is not None:
@@ -2333,12 +2621,19 @@ def _build_qwen3_decoder_layer_forward(orig_forward):
                     fa_kwargs["position_ids"] = position_ids
                 if runner is not None and runner.is_replaying:
                     layer_idx = runner.layer_index(self)
-                    if layer_idx is not None and runner.can_replay_layer(layer_idx, hidden_states, cos, sin):
-                        q_bshd, k_bshd, v_bshd = runner.replay_subgraph_a(layer_idx, hidden_states, cos, sin)
-                        attn_out = _run_qwen3_direct_bshd_fa(
-                            self.self_attn, q_bshd, k_bshd, v_bshd, attention_mask, **fa_kwargs
-                        )
-                        return runner.replay_subgraph_b(layer_idx, hidden_states, attn_out)
+                    if layer_idx is not None:
+                        if (
+                            runner.is_full_layer_replaying
+                            and attention_mask is None
+                            and runner.can_replay_full_layer(layer_idx, hidden_states, cos, sin)
+                        ):
+                            return runner.replay_full_layer(layer_idx, hidden_states, cos, sin)
+                        if runner.can_replay_layer(layer_idx, hidden_states, cos, sin):
+                            q_bshd, k_bshd, v_bshd = runner.replay_subgraph_a(layer_idx, hidden_states, cos, sin)
+                            attn_out = _run_qwen3_direct_bshd_fa(
+                                self.self_attn, q_bshd, k_bshd, v_bshd, attention_mask, **fa_kwargs
+                            )
+                            return runner.replay_subgraph_b(layer_idx, hidden_states, attn_out)
 
                 q_bshd, k_bshd, v_bshd = _run_qwen3_attn_pre(self, hidden_states, cos, sin)
                 attn_out = _run_qwen3_direct_bshd_fa(

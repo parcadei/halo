@@ -81,6 +81,47 @@ def _env_disabled() -> bool:
     return raw in {"0", "false", "off", "no"}
 
 
+def _env_offload_enabled() -> bool:
+    raw = os.environ.get("HALO_TAPESAC_OFFLOAD", "1").strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
+_HOST_OFFLOAD_RAM_FRACTION = 0.25
+_MAX_HOST_OFFLOAD_BYTES_PER_RANK = 32 * (1 << 30)  # 32 GiB hard cap per rank.
+
+
+def _read_host_mem_available_bytes() -> int:
+    """Read Linux ``/proc/meminfo`` ``MemAvailable`` in bytes (returns 0 safely off Linux or on read failure)."""
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) * 1024
+    except OSError:
+        return 0
+    return 0
+
+
+def compute_host_offload_cap_bytes(mem_available_bytes: int | None = None, local_world_size: int | None = None) -> int:
+    """Per-rank pinned host offload budget: ``min(25% * MemAvailable / local_world_size, 32 GiB)``."""
+    if not _env_offload_enabled():
+        return 0
+    avail = _read_host_mem_available_bytes() if mem_available_bytes is None else int(mem_available_bytes)
+    if avail <= 0:
+        return 0
+    if local_world_size is None:
+        try:
+            local_world = max(1, int(os.environ.get("LOCAL_WORLD_SIZE", "1")))
+        except ValueError:
+            local_world = 1
+    else:
+        local_world = max(1, int(local_world_size))
+    per_rank = int(avail * _HOST_OFFLOAD_RAM_FRACTION) // local_world
+    return min(per_rank, _MAX_HOST_OFFLOAD_BYTES_PER_RANK)
+
+
 def _env_budget_fraction() -> float | None:
     raw = os.environ.get("HALO_TAPE_SAC_BUDGET_FRAC", "").strip()
     if not raw:
@@ -204,17 +245,268 @@ class CalibrationSnapshot:
     recompute_bytes_by_kind: dict[str, int]
     cal_tokens: int
     variable_seqlen: bool = False
+    host_offload_cap_bytes: int = 0
 
 
 @dataclass(frozen=True)
 class TapeSACPlan:
-    """Per-call tier assignment and GDN state-save flags from the Pareto knapsack."""
+    """Per-call tier assignment and GDN state-save/offload flags from the Pareto knapsack."""
 
     tiers: tuple[int, ...]
     save_gdn_h: tuple[bool, ...]
     predicted_peak: int
     budget_alloc: int
     extra_bytes: int
+    offload_gdn_h: tuple[bool, ...] = ()
+
+
+class _OffloadedGdnHHandle:
+    """Lightweight handle for one GDN layer's chunk-state ``h`` offloaded to the pre-allocated pinned host slab."""
+
+    __slots__ = (
+        "layer_idx",
+        "ring_slot",
+        "host_view",
+        "shape",
+        "dtype",
+        "device",
+        "nbytes",
+        "d2h_done_evt",
+        "h2d_done_evt",
+        "gpu_view",
+        "prev_layer_idx",
+        "prefetched",
+        "unpacked",
+    )
+
+    def __init__(
+        self,
+        *,
+        layer_idx: int,
+        ring_slot: int,
+        host_view: torch.Tensor,
+        shape: torch.Size,
+        dtype: torch.dtype,
+        device: torch.device,
+        nbytes: int,
+        d2h_done_evt,
+        prev_layer_idx: int | None,
+    ) -> None:
+        self.layer_idx = layer_idx
+        self.ring_slot = ring_slot
+        self.host_view = host_view
+        self.shape = shape
+        self.dtype = dtype
+        self.device = device
+        self.nbytes = nbytes
+        self.d2h_done_evt = d2h_done_evt
+        self.h2d_done_evt = None
+        self.gpu_view: torch.Tensor | None = None
+        self.prev_layer_idx = prev_layer_idx
+        self.prefetched = False
+        self.unpacked = False
+
+
+class _PinnedGdnOffloadPool:
+    """Bounded pre-allocated pinned-host slab + 2-slot GPU staging ring + 1-layer-ahead async DMA prefetch pool for
+    GDN ``saved_h`` tensors. Allocates ONE flat pinned ``uint8`` slab (never calling ``pin_memory()`` inside steps)
+    and synchronizes strictly via non-blocking ``cudaEvent``s on dedicated ``_d2h_stream`` / ``_h2d_stream``."""
+
+    def __init__(self, *, max_host_bytes: int, allow_cpu_for_test: bool = False) -> None:
+        self._max_host_bytes = max(0, int(max_host_bytes))
+        self._allow_cpu_for_test = allow_cpu_for_test
+        self._host_slab: torch.Tensor | None = None
+        self._d2h_stream = None
+        self._h2d_stream = None
+        self._gpu_ring: list[torch.Tensor | None] = [None, None]
+        self._ring_free_evts: list[object | None] = [None, None]
+        self._step_handles: dict[int, _OffloadedGdnHHandle] = {}
+        self._step_order: list[int] = []
+        self._step_cursor_bytes: int = 0
+        self._step_busy: bool = False
+        self._step_gen: int = 0
+
+    def _ensure_streams(self, device: torch.device) -> None:
+        if device.type == "cuda" and self._d2h_stream is None:
+            self._d2h_stream = torch.cuda.Stream(device=device)
+            self._h2d_stream = torch.cuda.Stream(device=device)
+
+    def _ensure_host_slab(self, needed_bytes: int, device: torch.device) -> bool:
+        if needed_bytes <= 0 or needed_bytes > self._max_host_bytes:
+            return False
+        if self._host_slab is not None and self._host_slab.numel() >= needed_bytes:
+            return True
+        if self._step_handles:
+            # Never reallocate while an older handle holds a slice of the slab.
+            return False
+        alloc_bytes = min(self._max_host_bytes, needed_bytes)
+        use_pin = device.type == "cuda" and torch.cuda.is_available() and not self._allow_cpu_for_test
+        try:
+            self._host_slab = torch.empty((alloc_bytes,), dtype=torch.uint8, pin_memory=use_pin)
+            return True
+        except Exception:
+            self._host_slab = None
+            return False
+
+    def _ensure_ring_slot(self, slot: int, nbytes: int, device: torch.device) -> torch.Tensor:
+        buf = self._gpu_ring[slot]
+        if buf is None or buf.device != device or buf.numel() < nbytes:
+            buf = torch.empty((nbytes,), device=device, dtype=torch.uint8)
+            self._gpu_ring[slot] = buf
+            self._ring_free_evts[slot] = None
+        return buf
+
+    def begin_step(self, expected_total_bytes: int, device: torch.device) -> bool:
+        """Prepare the slab for a new forward pass; returns False if an earlier forward's handles are still live."""
+        if self._step_handles:
+            self._step_busy = True
+            return False
+        self._step_busy = False
+        self._step_gen += 1
+        self._step_order.clear()
+        self._step_cursor_bytes = 0
+        if expected_total_bytes > 0:
+            return self._ensure_host_slab(expected_total_bytes, device)
+        return self._host_slab is not None
+
+    def _clear_if_gen(self, gen: int) -> None:
+        if self._step_gen == gen:
+            self.clear_step()
+
+    def attach_output_guard(self, output_tensor: torch.Tensor | None) -> None:
+        """Arm 1-layer-ahead backward prefetch of the final offloaded GDN layer and leak-proof GC cleanup."""
+        if output_tensor is None or not output_tensor.requires_grad:
+            return
+        gen = self._step_gen
+        weakref.finalize(output_tensor, self._clear_if_gen, gen)
+        prefetched = [False]
+
+        def _prefetch_last_on_bwd(_grad: torch.Tensor):
+            if not prefetched[0] and self._step_gen == gen:
+                prefetched[0] = True
+                self.prefetch_last()
+            return _grad
+
+        output_tensor.register_hook(_prefetch_last_on_bwd)
+
+    def pack_gdn_h(self, layer_idx: int, h_tensor: torch.Tensor) -> _OffloadedGdnHHandle | None:
+        """Launch async D2H copy of ``h_tensor`` into the pre-allocated pinned slab and return its handle."""
+        if self._step_busy or self._host_slab is None:
+            return None
+        h_c = h_tensor if h_tensor.is_contiguous() else h_tensor.contiguous()
+        nbytes = int(h_c.numel() * h_c.element_size())
+        if nbytes <= 0:
+            return None
+        # Align each slice to 256 bytes for optimal PCIe DMA burst alignment.
+        aligned_off = ((self._step_cursor_bytes + 255) // 256) * 256
+        if aligned_off + nbytes > self._host_slab.numel():
+            return None
+
+        host_slice_u8 = self._host_slab[aligned_off : aligned_off + nbytes]
+        host_view = host_slice_u8.view(h_c.dtype).view(h_c.shape)
+        self._step_cursor_bytes = aligned_off + nbytes
+
+        device = h_c.device
+        d2h_done_evt = None
+        if device.type == "cuda" and not self._allow_cpu_for_test:
+            self._ensure_streams(device)
+            compute_stream = torch.cuda.current_stream(device)
+            ready_evt = torch.cuda.Event()
+            ready_evt.record(compute_stream)
+            self._d2h_stream.wait_event(ready_evt)
+            with torch.cuda.stream(self._d2h_stream):
+                host_view.copy_(h_c, non_blocking=True)
+            d2h_done_evt = torch.cuda.Event()
+            d2h_done_evt.record(self._d2h_stream)
+            h_c.record_stream(self._d2h_stream)
+        else:
+            host_view.copy_(h_c)
+
+        prev_idx = self._step_order[-1] if self._step_order else None
+        ring_slot = len(self._step_order) & 1
+        handle = _OffloadedGdnHHandle(
+            layer_idx=layer_idx,
+            ring_slot=ring_slot,
+            host_view=host_view,
+            shape=h_c.shape,
+            dtype=h_c.dtype,
+            device=device,
+            nbytes=nbytes,
+            d2h_done_evt=d2h_done_evt,
+            prev_layer_idx=prev_idx,
+        )
+        self._step_handles[layer_idx] = handle
+        self._step_order.append(layer_idx)
+        return handle
+
+    def prefetch_layer(self, layer_idx: int | None) -> None:
+        """Issue non-blocking H2D copy for ``layer_idx`` into its 2-slot GPU staging ring slot."""
+        if layer_idx is None:
+            return
+        handle = self._step_handles.get(layer_idx)
+        if handle is None or handle.prefetched or handle.unpacked:
+            return
+        handle.prefetched = True
+        slot = handle.ring_slot
+        buf_u8 = self._ensure_ring_slot(slot, handle.nbytes, handle.device)
+        gpu_view = buf_u8[: handle.nbytes].view(handle.dtype).view(handle.shape)
+        if handle.device.type == "cuda" and not self._allow_cpu_for_test:
+            self._ensure_streams(handle.device)
+            if handle.d2h_done_evt is not None:
+                self._h2d_stream.wait_event(handle.d2h_done_evt)
+            free_evt = self._ring_free_evts[slot]
+            if free_evt is not None:
+                self._h2d_stream.wait_event(free_evt)
+            with torch.cuda.stream(self._h2d_stream):
+                gpu_view.copy_(handle.host_view, non_blocking=True)
+            h2d_evt = torch.cuda.Event()
+            h2d_evt.record(self._h2d_stream)
+            handle.h2d_done_evt = h2d_evt
+        else:
+            gpu_view.copy_(handle.host_view)
+        handle.gpu_view = gpu_view
+
+    def prefetch_last(self) -> None:
+        """Prefetch the last offloaded GDN layer upon backbone backward entry (hides H2D behind final norm/attn)."""
+        if self._step_order:
+            self.prefetch_layer(self._step_order[-1])
+
+    def unpack_gdn_h(self, handle: _OffloadedGdnHHandle) -> tuple[torch.Tensor, Callable[[], None]]:
+        """Await H2D completion for ``handle``, kick off 1-layer-ahead prefetch for ``handle.prev_layer_idx``,
+        and return ``(h_gpu, release_slot_fn)``."""
+        if not handle.prefetched:
+            self.prefetch_layer(handle.layer_idx)
+        if handle.device.type == "cuda" and not self._allow_cpu_for_test and handle.h2d_done_evt is not None:
+            compute_stream = torch.cuda.current_stream(handle.device)
+            compute_stream.wait_event(handle.h2d_done_evt)
+        # Immediately overlap next-earlier GDN layer's H2D copy into the opposite ring slot!
+        if handle.prev_layer_idx is not None:
+            self.prefetch_layer(handle.prev_layer_idx)
+
+        handle.unpacked = True
+        self._step_handles.pop(handle.layer_idx, None)
+        gpu_view = handle.gpu_view
+        assert gpu_view is not None
+        slot = handle.ring_slot
+        device = handle.device
+        released = [False]
+
+        def _release_slot() -> None:
+            if released[0]:
+                return
+            released[0] = True
+            if device.type == "cuda" and not self._allow_cpu_for_test:
+                evt = torch.cuda.Event()
+                evt.record(torch.cuda.current_stream(device))
+                self._ring_free_evts[slot] = evt
+
+        return gpu_view, _release_slot
+
+    def clear_step(self) -> None:
+        self._step_handles.clear()
+        self._step_order.clear()
+        self._step_cursor_bytes = 0
+        self._step_busy = False
 
 
 class _ReplayRecipe:
@@ -328,14 +620,30 @@ def current_layer_sac_state() -> tuple[int, bool]:
     return state if state is not None else (TIER_F, False)
 
 
+def current_layer_sac_offload() -> tuple[bool, _PinnedGdnOffloadPool | None, int]:
+    """``(offload_gdn_h, offload_pool, layer_idx)`` for the currently executing decoder layer on this thread."""
+    off = getattr(_local, "layer_offload", None)
+    return off if off is not None else (False, None, -1)
+
+
 @contextlib.contextmanager
-def _layer_sac_context(tier: int, save_gdn_h: bool):
+def _layer_sac_context(
+    tier: int,
+    save_gdn_h: bool,
+    *,
+    offload_gdn_h: bool = False,
+    offload_pool: _PinnedGdnOffloadPool | None = None,
+    layer_idx: int = -1,
+):
     prev = getattr(_local, "layer_state", None)
+    prev_off = getattr(_local, "layer_offload", None)
     _local.layer_state = (tier, save_gdn_h)
+    _local.layer_offload = (offload_gdn_h, offload_pool, layer_idx)
     try:
         yield
     finally:
         _local.layer_state = prev
+        _local.layer_offload = prev_off
 
 
 def compute_budget_alloc_bytes(
@@ -382,6 +690,7 @@ def solve_tape_sac_policy(
             predicted_peak=max(snapshot.peak, base_active_peak),
             budget_alloc=budget_alloc,
             extra_bytes=0,
+            offload_gdn_h=(False,) * num_calls,
         )
 
     avail_raw = budget_alloc - base_active_peak
@@ -391,72 +700,120 @@ def solve_tape_sac_policy(
     # Extra quadratic slack when a dynamic micro-batch is longer than calibration.
     attn_extra_scale = scale * scale if scale > 1.0 else 1.0
 
-    # Build ordered upgrade steps (tier, save_h, total_cost, total_gain) per layer.
-    ladders: list[list[tuple[int, bool, int, float]]] = []
-    for idx, kind in enumerate(layer_kinds):
-        recomp = snapshot.recompute_bytes_by_kind.get(kind, 0)
-        if recomp <= 0:
-            recomp = max(snapshot.recompute_bytes_by_kind.values(), default=0)
-        net_bytes = max(0, recomp - snapshot.layer_input_bytes)
-        kind_scale = attn_extra_scale if kind == KIND_FULL_ATTN else scale
-        scaled_net = int(net_bytes * kind_scale)
-        h_bytes = int(gdn_h_bytes[idx] * scale) if idx < len(gdn_h_bytes) else 0
+    def _run_knapsack(
+        budget_extra: int,
+        *,
+        offload_gdn_free: bool,
+        host_cap_bytes: int,
+    ) -> tuple[tuple[int, ...], tuple[bool, ...], tuple[bool, ...], int, float]:
+        # Build ordered upgrade steps (tier, save_h, total_cost, total_gain) per layer.
+        ladders: list[list[tuple[int, bool, int, float]]] = []
+        for idx, kind in enumerate(layer_kinds):
+            recomp = snapshot.recompute_bytes_by_kind.get(kind, 0)
+            if recomp <= 0:
+                recomp = max(snapshot.recompute_bytes_by_kind.values(), default=0)
+            net_bytes = max(0, recomp - snapshot.layer_input_bytes)
+            kind_scale = attn_extra_scale if kind == KIND_FULL_ATTN else scale
+            scaled_net = int(net_bytes * kind_scale)
+            h_bytes = int(gdn_h_bytes[idx] * scale) if idx < len(gdn_h_bytes) else 0
+            can_offload_layer = offload_gdn_free and kind == KIND_GDN and h_bytes > 0
 
-        steps: list[tuple[int, bool, int, float]] = [(TIER_F, False, 0, 0.0)]
-        can_t2 = allow_tier_2[idx] if allow_tier_2 is not None else True
-        if can_t2:
-            c2 = int(scaled_net * _TIER_2_MIXER_SHARE.get(kind, 0.45))
-            g2 = _TIER_2_GAIN.get(kind, 1.0)
-            steps.append((TIER_2, False, c2, g2))
-        c1 = int(scaled_net * _TIER_1_RETAIN_SHARE.get(kind, 0.78))
-        g1 = _TIER_1_GAIN.get(kind, 1.7)
-        # Keep costs strictly non-decreasing along the ladder.
-        if c1 < steps[-1][2]:
-            c1 = steps[-1][2]
-        steps.append((TIER_1, False, c1, g1))
-        save_h = h_bytes > 0
-        c0 = scaled_net + h_bytes
-        g0 = g1 + (_TIER_0_EXTRA_GAIN_WITH_H if save_h else _TIER_0_EXTRA_GAIN_NO_H)
-        if c0 < steps[-1][2]:
-            c0 = steps[-1][2]
-        steps.append((TIER_0, save_h, c0, g0))
-        ladders.append(steps)
+            steps: list[tuple[int, bool, int, float]] = [(TIER_F, False, 0, 0.0)]
+            can_t2 = allow_tier_2[idx] if allow_tier_2 is not None else True
+            if can_t2:
+                c2 = int(scaled_net * _TIER_2_MIXER_SHARE.get(kind, 0.45))
+                g2 = _TIER_2_GAIN.get(kind, 1.0)
+                steps.append((TIER_2, False, c2, g2))
+            c1 = int(scaled_net * _TIER_1_RETAIN_SHARE.get(kind, 0.78))
+            g1 = _TIER_1_GAIN.get(kind, 1.7)
+            if c1 < steps[-1][2]:
+                c1 = steps[-1][2]
+            steps.append((TIER_1, False, c1, g1))
+            save_h_in_hbm = h_bytes > 0 and not can_offload_layer
+            c0 = scaled_net + (h_bytes if save_h_in_hbm else 0)
+            g0 = g1 + (_TIER_0_EXTRA_GAIN_WITH_H if save_h_in_hbm else _TIER_0_EXTRA_GAIN_NO_H)
+            if c0 < steps[-1][2]:
+                c0 = steps[-1][2]
+            steps.append((TIER_0, save_h_in_hbm, c0, g0))
+            ladders.append(steps)
 
-    # Greedy upper-convex-hull marginal gain-per-byte upgrades (O(L * 4), 100% deterministic across ranks).
-    cur_pos = [0] * num_calls
-    used_bytes = 0
-
-    while True:
-        best_idx = -1
-        best_next_pos = -1
-        best_ratio = -1.0
-        best_delta_cost = 0
-        for idx in range(num_calls):
-            pos = cur_pos[idx]
-            ladder = ladders[idx]
-            if pos + 1 >= len(ladder):
-                continue
-            _, _, cur_c, cur_g = ladder[pos]
-            # Evaluate every higher rung on the ladder (captures convex-hull jumps over dominated rungs).
-            for nxt in range(pos + 1, len(ladder)):
-                _, _, nxt_c, nxt_g = ladder[nxt]
-                dc = nxt_c - cur_c
-                dg = nxt_g - cur_g
-                if dg <= 0.0 or used_bytes + dc > avail_extra:
+        cur_pos = [0] * num_calls
+        used = 0
+        while True:
+            best_idx = -1
+            best_next_pos = -1
+            best_ratio = -1.0
+            best_delta_cost = 0
+            for idx in range(num_calls):
+                pos = cur_pos[idx]
+                ladder = ladders[idx]
+                if pos + 1 >= len(ladder):
                     continue
-                ratio = dg / max(dc, 1)
-                if ratio > best_ratio:
-                    best_ratio = ratio
-                    best_idx = idx
-                    best_next_pos = nxt
-                    best_delta_cost = dc
-        if best_idx < 0:
-            break
-        cur_pos[best_idx] = best_next_pos
-        used_bytes += best_delta_cost
+                _, _, cur_c, cur_g = ladder[pos]
+                for nxt in range(pos + 1, len(ladder)):
+                    _, _, nxt_c, nxt_g = ladder[nxt]
+                    dc = nxt_c - cur_c
+                    dg = nxt_g - cur_g
+                    if dg <= 0.0 or used + dc > budget_extra:
+                        continue
+                    ratio = dg / max(dc, 1)
+                    if ratio > best_ratio:
+                        best_ratio = ratio
+                        best_idx = idx
+                        best_next_pos = nxt
+                        best_delta_cost = dc
+            if best_idx < 0:
+                break
+            cur_pos[best_idx] = best_next_pos
+            used += best_delta_cost
 
-    tiers = tuple(ladders[i][cur_pos[i]][0] for i in range(num_calls))
-    save_h_flags = tuple(ladders[i][cur_pos[i]][1] for i in range(num_calls))
+        tiers_r = tuple(ladders[i][cur_pos[i]][0] for i in range(num_calls))
+        save_h_r = [ladders[i][cur_pos[i]][1] for i in range(num_calls)]
+        offload_r = [False] * num_calls
+        total_gain = sum(ladders[i][cur_pos[i]][3] for i in range(num_calls))
+
+        if offload_gdn_free and host_cap_bytes > 0:
+            used_host = 0
+            for i in range(num_calls):
+                if layer_kinds[i] != KIND_GDN or tiers_r[i] == TIER_F or save_h_r[i]:
+                    continue
+                h_b = int(gdn_h_bytes[i] * scale) if i < len(gdn_h_bytes) else 0
+                if h_b <= 0:
+                    continue
+                aligned_h = ((h_b + 255) // 256) * 256
+                if used_host + aligned_h <= host_cap_bytes:
+                    save_h_r[i] = True
+                    offload_r[i] = True
+                    used_host += aligned_h
+                    total_gain += _TIER_0_EXTRA_GAIN_WITH_H
+
+        return tiers_r, tuple(save_h_r), tuple(offload_r), used, total_gain
+
+    # Plan A: pure HBM knapsack (zero PCIe traffic when everything fits HBM).
+    tiers, save_h_flags, offload_h_flags, used_bytes, best_gain = _run_knapsack(
+        avail_extra, offload_gdn_free=False, host_cap_bytes=0
+    )
+
+    # Plan B: reserve one shared 2-slot GPU staging ring and offload GDN saved_h to bounded pinned host DRAM.
+    # Adopted strictly when it yields higher total recompute gain (e.g. tight 8k/16k/32k/max EP8 regimes).
+    host_cap = snapshot.host_offload_cap_bytes if _env_offload_enabled() else 0
+    gdn_h_sizes = [
+        int(gdn_h_bytes[i] * scale)
+        for i in range(num_calls)
+        if layer_kinds[i] == KIND_GDN and i < len(gdn_h_bytes) and gdn_h_bytes[i] > 0
+    ]
+    if host_cap > 0 and gdn_h_sizes:
+        ring_bytes = 2 * max(gdn_h_sizes)
+        if avail_extra >= ring_bytes:
+            t_b, sh_b, off_b, used_b, gain_b = _run_knapsack(
+                avail_extra - ring_bytes, offload_gdn_free=True, host_cap_bytes=host_cap
+            )
+            if any(off_b) and gain_b > best_gain + 1e-6:
+                tiers = t_b
+                save_h_flags = sh_b
+                offload_h_flags = off_b
+                used_bytes = used_b + ring_bytes
+
     padded_extra = int(used_bytes * EXTRA_SAFETY_MARGIN)
     predicted_peak = max(snapshot.peak, base_active_peak + padded_extra)
     return TapeSACPlan(
@@ -465,6 +822,7 @@ def solve_tape_sac_policy(
         predicted_peak=predicted_peak,
         budget_alloc=budget_alloc,
         extra_bytes=padded_extra,
+        offload_gdn_h=offload_h_flags,
     )
 
 
@@ -488,6 +846,7 @@ def _world_consensus_snapshot(
             recompute_bytes_by_kind=dict(local.recompute_bytes_by_kind),
             cal_tokens=max_tokens_seen,
             variable_seqlen=(max_tokens_seen != min_tokens_seen),
+            host_offload_cap_bytes=local.host_offload_cap_bytes,
         )
 
     ratio_fp = -(-local.reserved_peak * RESERVED_RATIO_SCALE // max(local.peak, 1))
@@ -505,6 +864,7 @@ def _world_consensus_snapshot(
             local.recompute_bytes_by_kind.get(KIND_DENSE, 0),
             max_tokens_seen,
             -min_tokens_seen,
+            -local.host_offload_cap_bytes,
         ],
         dtype=torch.int64,
         device=device,
@@ -525,6 +885,7 @@ def _world_consensus_snapshot(
     }
     w_max_tok = vals[10]
     w_min_tok = -vals[11]
+    w_host_cap = -vals[12]
     w_reserved = (w_peak * w_ratio + RESERVED_RATIO_SCALE - 1) // RESERVED_RATIO_SCALE
     return CalibrationSnapshot(
         peak=w_peak,
@@ -537,6 +898,7 @@ def _world_consensus_snapshot(
         recompute_bytes_by_kind=w_recomp,
         cal_tokens=w_max_tok,
         variable_seqlen=(w_max_tok != w_min_tok),
+        host_offload_cap_bytes=max(0, w_host_cap),
     )
 
 
@@ -548,12 +910,14 @@ class TapeSACController:
         *,
         reader: MemoryReader = CUDA_MEMORY_READER,
         budget_fraction_override: float | None = None,
+        host_offload_cap_override: int | None = None,
         allow_cpu_for_test: bool = False,
     ) -> None:
         self._reader = reader
         self._budget_fraction_override = (
             budget_fraction_override if budget_fraction_override is not None else _env_budget_fraction()
         )
+        self._host_offload_cap_override = host_offload_cap_override
         self._allow_cpu_for_test = allow_cpu_for_test
 
         self.disabled: bool = _env_disabled()
@@ -582,10 +946,11 @@ class TapeSACController:
         self._cal_batch_size: int = 1
         self._cal_seq_len: int = 1
         self._variable_seqlen: bool = False
-        self._active_layer_specs: dict[int, tuple[int, int, bool]] = {}
+        self._active_layer_specs: dict[int, tuple[int, int, bool, bool]] = {}
         self._active_layers_ref: Sequence[nn.Module] = ()
         self._active_saved_flags: list[bool] = []
         self._active_emergency_limit: int = 0
+        self._offload_pool: _PinnedGdnOffloadPool | None = None
 
     def _check_eligibility(
         self,
@@ -693,6 +1058,11 @@ class TapeSACController:
             self.disabled = True
             return
 
+        local_host_cap = (
+            int(self._host_offload_cap_override)
+            if self._host_offload_cap_override is not None
+            else compute_host_offload_cap_bytes()
+        )
         local = CalibrationSnapshot(
             peak=peak,
             head_phase_peak=head_peak,
@@ -704,6 +1074,7 @@ class TapeSACController:
             recompute_bytes_by_kind=dict(self._probe_recomp_by_kind),
             cal_tokens=self._max_tokens_seen,
             variable_seqlen=(self._max_tokens_seen != self._min_tokens_seen),
+            host_offload_cap_bytes=local_host_cap,
         )
         world = _world_consensus_snapshot(
             local,
@@ -713,6 +1084,11 @@ class TapeSACController:
         )
         self.snapshot = world
         self._variable_seqlen = world.variable_seqlen
+        if world.host_offload_cap_bytes > 0:
+            self._offload_pool = _PinnedGdnOffloadPool(
+                max_host_bytes=world.host_offload_cap_bytes,
+                allow_cpu_for_test=self._allow_cpu_for_test,
+            )
 
         gdn_h_bytes = tuple(_layer_gdn_h_bytes(layer, self._cal_batch_size, self._cal_seq_len) for layer in layers)
         self.plan = solve_tape_sac_policy(
@@ -728,10 +1104,11 @@ class TapeSACController:
             gib = float(1 << 30)
             counts = {t: self.plan.tiers.count(t) for t in (TIER_0, TIER_1, TIER_2, TIER_F)}
             n_save_h = sum(self.plan.save_gdn_h)
+            n_offload_h = sum(self.plan.offload_gdn_h)
             logger.info(
                 f"TapeSAC calibrated ({len(layers)} layers, ep={self._is_ep}, varlen={self._variable_seqlen}): "
                 f"T0={counts[TIER_0]}, T1={counts[TIER_1]}, T2={counts[TIER_2]}, TF={counts[TIER_F]}, "
-                f"save_gdn_h={n_save_h} | pred_peak={self.plan.predicted_peak / gib:.2f} GiB <= "
+                f"save_gdn_h={n_save_h} (offload_h={n_offload_h}) | pred_peak={self.plan.predicted_peak / gib:.2f} GiB <= "
                 f"budget={self.plan.budget_alloc / gib:.2f} GiB (step2 peak={world.peak / gib:.2f} GiB, "
                 f"res={world.reserved_peak / gib:.2f} GiB, non_torch={world.non_torch_bytes / gib:.2f} GiB)."
             )
@@ -861,13 +1238,25 @@ class TapeSACController:
         )
 
         saved_flags = [bool(getattr(layer, "gradient_checkpointing", False)) for layer in layers]
+        raw_offload = getattr(active_plan, "offload_gdn_h", ())
+        offload_flags = raw_offload if len(raw_offload) == len(layers) else (False,) * len(layers)
+        pool_ready = False
+        if self._offload_pool is not None and any(offload_flags):
+            est_total = sum(
+                ((_layer_gdn_h_bytes(layers[i], batch_size, seq_len) + 255) // 256) * 256
+                for i in range(len(layers))
+                if offload_flags[i] and saved_flags[i]
+            )
+            pool_ready = self._offload_pool.begin_step(est_total, hidden_states.device)
         try:
             for idx, layer in enumerate(layers):
                 tier = active_plan.tiers[idx]
                 save_h = active_plan.save_gdn_h[idx]
+                offload_h = bool(offload_flags[idx] and pool_ready)
                 if emergency_limit > 0 and tier != TIER_F and self._reader.allocated() > emergency_limit:
                     tier = TIER_F
                     save_h = False
+                    offload_h = False
 
                 if tier == TIER_F or not saved_flags[idx]:
                     layer.gradient_checkpointing = saved_flags[idx]
@@ -875,13 +1264,32 @@ class TapeSACController:
                         hidden_states = invoke_layer(idx, layer, hidden_states)
                 elif tier == TIER_1:
                     layer.gradient_checkpointing = False
-                    with _layer_sac_context(TIER_1, save_h), TapeSACRegion():
+                    eff_save_h = save_h if (not offload_flags[idx] or offload_h) else False
+                    with (
+                        _layer_sac_context(
+                            TIER_1,
+                            eff_save_h,
+                            offload_gdn_h=offload_h,
+                            offload_pool=(self._offload_pool if offload_h else None),
+                            layer_idx=idx,
+                        ),
+                        TapeSACRegion(),
+                    ):
                         hidden_states = invoke_layer(idx, layer, hidden_states)
                 else:
                     # TIER_0 (fully uncheckpointed) or TIER_2 (token mixer uncheckpointed, MLP/MoE sub-block ckpt).
                     layer.gradient_checkpointing = False
-                    with _layer_sac_context(tier, save_h):
+                    eff_save_h = save_h if (not offload_flags[idx] or offload_h) else False
+                    with _layer_sac_context(
+                        tier,
+                        eff_save_h,
+                        offload_gdn_h=offload_h,
+                        offload_pool=(self._offload_pool if offload_h else None),
+                        layer_idx=idx,
+                    ):
                         hidden_states = invoke_layer(idx, layer, hidden_states)
+            if pool_ready and self._offload_pool is not None:
+                self._offload_pool.attach_output_guard(hidden_states)
         finally:
             for layer, orig_flag in zip(layers, saved_flags, strict=True):
                 layer.gradient_checkpointing = orig_flag
@@ -975,16 +1383,30 @@ class TapeSACController:
         )
 
         saved_flags = [bool(getattr(layer, "gradient_checkpointing", False)) for layer in layers]
-        specs: dict[int, tuple[int, int, bool]] = {}
+        raw_offload = getattr(active_plan, "offload_gdn_h", ())
+        offload_flags = raw_offload if len(raw_offload) == len(layers) else (False,) * len(layers)
+        pool_ready = False
+        if self._offload_pool is not None and any(offload_flags):
+            est_total = sum(
+                ((_layer_gdn_h_bytes(layers[i], batch_size, seq_len) + 255) // 256) * 256
+                for i in range(len(layers))
+                if offload_flags[i] and saved_flags[i]
+            )
+            pool_ready = self._offload_pool.begin_step(est_total, device)
+
+        specs: dict[int, tuple[int, int, bool, bool]] = {}
         for idx, layer in enumerate(layers):
             tier = active_plan.tiers[idx]
             save_h = active_plan.save_gdn_h[idx]
+            offload_h = bool(offload_flags[idx] and pool_ready)
             if tier == TIER_F or not saved_flags[idx]:
                 layer.gradient_checkpointing = saved_flags[idx]
-                specs[id(layer)] = (idx, TIER_F, False)
+                specs[id(layer)] = (idx, TIER_F, False, False)
             else:
                 layer.gradient_checkpointing = False
-                specs[id(layer)] = (idx, tier, save_h)
+                # If host pool could not accept this step's offload, fall back to save_h=False (zero extra HBM).
+                eff_save_h = save_h if (not offload_flags[idx] or offload_h) else False
+                specs[id(layer)] = (idx, tier, eff_save_h, offload_h)
 
         prev_ctrl = getattr(_local, "active_controller", None)
         self._active_layer_specs = specs
@@ -993,7 +1415,10 @@ class TapeSACController:
         self._active_emergency_limit = emergency_limit
         _local.active_controller = self
         try:
-            return call_orig()
+            outputs = call_orig()
+            if pool_ready and self._offload_pool is not None:
+                self._offload_pool.attach_output_guard(extract_output_tensor(outputs))
+            return outputs
         finally:
             _local.active_controller = prev_ctrl
             self._active_layer_specs = {}
@@ -1012,13 +1437,13 @@ class TapeSACController:
         saved = self._active_saved_flags
         for j in range(finished_idx + 1, len(layers)):
             layers[j].gradient_checkpointing = saved[j]
-            self._active_layer_specs[id(layers[j])] = (j, TIER_F, False)
+            self._active_layer_specs[id(layers[j])] = (j, TIER_F, False, False)
 
 
 @contextlib.contextmanager
 def layer_sac_context(layer: nn.Module):
     """Context manager for patched ``DecoderLayer.forward`` yielding ``(tier, save_gdn_h)`` and managing Tier-1
-    :class:`TapeSACRegion` plus single-GPU emergency brake checks."""
+    :class:`TapeSACRegion`, PCIe Gen5 GDN ``saved_h`` offload context, plus single-GPU emergency brake checks."""
     ctrl: TapeSACController | None = getattr(_local, "active_controller", None)
     if ctrl is None:
         yield TIER_F, False
@@ -1027,8 +1452,9 @@ def layer_sac_context(layer: nn.Module):
     if spec is None:
         yield TIER_F, False
         return
-    idx, tier, save_h = spec
-    with _layer_sac_context(tier, save_h):
+    idx, tier, save_h, offload_h = spec
+    pool = ctrl._offload_pool if offload_h else None
+    with _layer_sac_context(tier, save_h, offload_gdn_h=offload_h, offload_pool=pool, layer_idx=idx):
         if tier == TIER_1:
             with TapeSACRegion():
                 try:

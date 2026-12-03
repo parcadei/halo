@@ -63,7 +63,7 @@ _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
-_BLOCKS_PER_PROGRAM = 16
+_BLOCKS_PER_PROGRAM = 32
 # 64K registers over 2,048 threads, a lone tensor's launch's count. Uncapped, the per-tensor scalars a program holds
 # across its blocks take 48, and an SM fits 5 programs instead of 8.
 _ADAM_MAX_REGISTERS = 32
@@ -343,24 +343,24 @@ def _adam_fp32_kernel(
         offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_elements
 
-        p = tl.load(p_base + p_off + offsets, mask=mask)
-        grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask)
+        p = tl.load(p_base + p_off + offsets, mask=mask, eviction_policy="evict_first")
+        grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask, eviction_policy="evict_first")
         grad = grad_raw.to(tl.float32)
         if HAS_GRAD_SCALE:
             scale = tl.load(grad_scale_ptr).to(grad_raw.dtype).to(tl.float32)
             grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)
-        ea = tl.load(ea_base + ea_off + offsets, mask=mask)
-        easq = tl.load(easq_base + easq_off + offsets, mask=mask)
+        ea = tl.load(ea_base + ea_off + offsets, mask=mask, eviction_policy="evict_first")
+        easq = tl.load(easq_base + easq_off + offsets, mask=mask, eviction_policy="evict_first")
 
         ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
         easq = tl.fma(one_minus_beta2, grad * grad, beta2 * easq)
-        tl.store(ea_base + ea_off + offsets, ea, mask=mask)
-        tl.store(easq_base + easq_off + offsets, easq, mask=mask)
+        tl.store(ea_base + ea_off + offsets, ea, mask=mask, eviction_policy="evict_first")
+        tl.store(easq_base + easq_off + offsets, easq, mask=mask, eviction_policy="evict_first")
 
         p = p * wd_factor
         denom = tl.sqrt_rn(easq) * inv_bc2_sqrt + eps
         p = tl.fma(-step_size, tl.div_rn(ea, denom), p)
-        tl.store(p_base + p_off + offsets, p, mask=mask)
+        tl.store(p_base + p_off + offsets, p, mask=mask, eviction_policy="evict_first")
 
 
 class _FusedUpdate(NamedTuple):

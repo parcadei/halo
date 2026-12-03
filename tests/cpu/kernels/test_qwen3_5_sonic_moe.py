@@ -1,0 +1,372 @@
+"""Unit and adversarial CPU tests for ``halo.kernels.qwen3_5_sonic_moe`` (exact-adjoint SwiGLU MoE + 2-WG QuACK)."""
+
+from __future__ import annotations
+
+import importlib
+import re
+import shutil
+import subprocess
+import tempfile
+import types
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from halo.kernels import qwen3_5_sonic_moe as sonic
+from halo.kernels.fused_glu import GluCombine
+from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute
+from halo.kernels.moe_route_sort import sort_routing_by_expert
+
+
+def _stock_moe_reference(
+    recv_x: torch.Tensor,
+    gate_up_proj: torch.Tensor,
+    down_proj: torch.Tensor,
+    recv_topk_idx: torch.Tensor,
+    recv_topk_weights: torch.Tensor,
+    num_local_experts: int,
+    compute_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Exact stock grouped-MM + SwiGLU reference matching ``EPQwen3_5MoELayer``."""
+    if recv_x.shape[0] == 0:
+        return torch.zeros((0, recv_x.shape[-1]), device=recv_x.device, dtype=compute_dtype)
+    sorted_token_idx, sorted_weights, _eids, offs, inv_map = sort_routing_by_expert(
+        recv_topk_idx, recv_topk_weights, num_local_experts, None
+    )
+    sorted_x = MoEGatherPermute.apply(recv_x, sorted_token_idx, inv_map)
+    w1 = gate_up_proj.to(compute_dtype)
+    w2 = down_proj.to(compute_dtype)
+    ends = offs.tolist()
+    prev = 0
+    outs = []
+    for e in range(num_local_experts):
+        end = ends[e]
+        if end > prev:
+            gu = sorted_x[prev:end] @ w1[e]
+            g, u = gu.chunk(2, dim=-1)
+            act = F.silu(g) * u
+            outs.append(act @ w2[e])
+        prev = end
+    expert_out = torch.cat(outs, dim=0) if outs else torch.empty((0, recv_x.shape[-1]), dtype=compute_dtype)
+    return MoEWeightedUnpermute.apply(
+        expert_out.to(compute_dtype), sorted_weights.to(compute_dtype), sorted_token_idx, inv_map
+    )
+
+
+@pytest.mark.parametrize(
+    ("compute_dtype", "param_dtype", "mid_dim"),
+    [
+        (torch.float32, torch.float32, 32),
+        (torch.bfloat16, torch.bfloat16, 32),
+        (torch.bfloat16, torch.float32, 64),
+    ],
+)
+def test_qwen3_5_sonic_moe_exact_adjoint_parity_including_empty_experts_and_strided_input(
+    compute_dtype: torch.dtype,
+    param_dtype: torch.dtype,
+    mid_dim: int,
+) -> None:
+    torch.manual_seed(17)
+    num_experts = 6
+    n_recv = 14
+    hidden_dim = 32
+    top_k = 3
+
+    # Leave experts 1 and 4 completely empty (0 tokens!) to test empty-expert zero-gradient invariant.
+    active_ids = torch.tensor([0, 2, 3, 5], dtype=torch.long)
+    topk_idx = active_ids[torch.randint(0, len(active_ids), (n_recv, top_k))]
+    # Ensure distinct expert per token row (matches topk without replacement).
+    for r in range(n_recv):
+        perm = torch.randperm(len(active_ids))[:top_k]
+        topk_idx[r] = active_ids[perm]
+    topk_w0 = F.softmax(torch.randn(n_recv, top_k, dtype=torch.float32), dim=-1)
+
+    # Wire-strided recv_x (non-contiguous row stride, unit trailing stride) mimicking DeepEP slice.
+    padded_x = torch.randn(n_recv, hidden_dim + 8, dtype=compute_dtype) * 0.4
+    x0 = padded_x[:, :hidden_dim]
+    w1_0 = torch.randn(num_experts, hidden_dim, 2 * mid_dim, dtype=param_dtype) * 0.15
+    w2_0 = torch.randn(num_experts, mid_dim, hidden_dim, dtype=param_dtype) * 0.15
+    dy = torch.randn(n_recv, hidden_dim, dtype=compute_dtype) * 0.4
+
+    # SonicMoE exact-adjoint path.
+    x_s = x0.clone().detach().requires_grad_(True)
+    w1_s = w1_0.clone().detach().requires_grad_(True)
+    w2_s = w2_0.clone().detach().requires_grad_(True)
+    tw_s = topk_w0.clone().detach().requires_grad_(True)
+    s_tok, s_w, _, offs, inv_map = sort_routing_by_expert(topk_idx, tw_s, num_experts, None)
+    y_s = sonic._Qwen3_5SonicMoEFunction.apply(x_s, w1_s, w2_s, s_w, s_tok, offs, inv_map, compute_dtype)
+    (y_s * dy).sum().backward()
+
+    # Stock grouped-MM reference.
+    x_r = x0.clone().detach().requires_grad_(True)
+    w1_r = w1_0.clone().detach().requires_grad_(True)
+    w2_r = w2_0.clone().detach().requires_grad_(True)
+    tw_r = topk_w0.clone().detach().requires_grad_(True)
+    y_r = _stock_moe_reference(x_r, w1_r, w2_r, topk_idx, tw_r, num_experts, compute_dtype)
+    (y_r * dy).sum().backward()
+
+    tol = 3e-2 if compute_dtype == torch.bfloat16 else 1e-4
+    torch.testing.assert_close(y_s, y_r, atol=tol, rtol=tol)
+    torch.testing.assert_close(x_s.grad, x_r.grad, atol=tol, rtol=tol)
+    torch.testing.assert_close(w1_s.grad, w1_r.grad, atol=tol, rtol=tol)
+    torch.testing.assert_close(w2_s.grad, w2_r.grad, atol=tol, rtol=tol)
+    torch.testing.assert_close(tw_s.grad, tw_r.grad, atol=tol, rtol=tol)
+
+    assert w1_s.grad.dtype == param_dtype and w2_s.grad.dtype == param_dtype
+    # Empty experts (1 and 4) MUST have exact zero gradients.
+    for empty_e in (1, 4):
+        assert (w1_s.grad[empty_e] == 0).all()
+        assert (w2_s.grad[empty_e] == 0).all()
+
+    # Empty batch (n_recv == 0) returns exact zero gradients without crashing.
+    x_empty = torch.empty((0, hidden_dim), dtype=compute_dtype, requires_grad=True)
+    w1_e = w1_0.clone().detach().requires_grad_(True)
+    w2_e = w2_0.clone().detach().requires_grad_(True)
+    s_tok_e = torch.empty((0,), dtype=torch.long)
+    s_w_e = torch.empty((0,), dtype=torch.float32, requires_grad=True)
+    offs_e = torch.zeros((num_experts,), dtype=torch.int32)
+    inv_e = torch.empty((0, top_k), dtype=torch.long)
+    y_e = sonic._Qwen3_5SonicMoEFunction.apply(x_empty, w1_e, w2_e, s_w_e, s_tok_e, offs_e, inv_e, compute_dtype)
+    assert y_e.shape == (0, hidden_dim)
+    y_e.sum().backward()
+    assert (w1_e.grad == 0).all() and (w2_e.grad == 0).all()
+
+
+@dataclass
+class _MockGemmConfig:
+    tile_m: int = 128
+    tile_n: int = 128
+    cluster_m: int = 2
+    cluster_n: int = 1
+    pingpong: bool = True
+
+
+def _make_mock_quack_gemm(
+    *,
+    support_m_a_idx: bool = True,
+    support_k_a_idx: bool = True,
+    zero_empty_k: bool = True,
+    stale_tma_bug: bool = False,
+):
+    first_call_cache: dict[str, torch.Tensor] = {}
+
+    def _gemm(a, b, **kw):
+        assert kw.get("tuned") is False, "Must NEVER run online autotuner in hot path"
+        assert kw.get("config") is not None, "Must NEVER pass config=None (1-WG fallback)"
+        out = kw["out"]
+        a_idx = kw.get("A_idx")
+        if "cu_seqlens_m" in kw:
+            cu = kw["cu_seqlens_m"]
+            if a_idx is not None and not support_m_a_idx:
+                raise TypeError("A_idx unsupported on varlen_m")
+            if stale_tma_bug and "m" in first_call_cache:
+                out.copy_(first_call_cache["m"])
+                return out
+            ref = sonic._ref_varlen_m_fp32(a, b, cu, a_idx=a_idx).to(out.dtype)
+            out.copy_(ref)
+            if stale_tma_bug:
+                first_call_cache["m"] = ref.clone()
+            return out
+        if "cu_seqlens_k" in kw:
+            cu = kw["cu_seqlens_k"]
+            if a_idx is not None and not support_k_a_idx:
+                raise TypeError("A_idx unsupported on varlen_k")
+            # a is a_t: [K_a, N_or_M]
+            ref = sonic._ref_varlen_k_fp32(a.t(), b, cu, a_idx=a_idx).to(out.dtype)
+            cu_list = cu.tolist()
+            for e in range(len(cu_list) - 1):
+                if cu_list[e + 1] > cu_list[e] or zero_empty_k:
+                    out[e].copy_(ref[e])
+            return out
+        raise ValueError("missing cu_seqlens")
+
+    return _gemm
+
+
+def test_quack_probe_verifies_capabilities_catches_stale_tma_and_empty_99_sentinel() -> None:
+    sonic._reset_quack_caches()
+    dev = torch.device("cpu")
+
+    # 1. Full capability QuACK mock (supports varlen_m A_idx, varlen_k A_idx, zeroes empty experts, split-half swiglu).
+    good_gemm = _make_mock_quack_gemm(support_m_a_idx=True, support_k_a_idx=True, zero_empty_k=True)
+
+    def _good_gated(a, b, **kw):
+        cu = kw["cu_seqlens_m"]
+        a_idx = kw.get("A_idx")
+        pre = sonic._ref_varlen_m_fp32(a, b, cu, a_idx=a_idx).to(a.dtype)
+        g, u = pre.chunk(2, dim=-1)
+        post = (F.silu(g.float()) * u.float()).to(a.dtype)
+        return pre, post
+
+    caps = sonic.probe_quack_capabilities(
+        dev, torch.bfloat16, api_override=(good_gemm, _good_gated, _MockGemmConfig), require_hopper=False
+    )
+    assert caps.available
+    assert caps.supports_varlen_m_a_idx is True
+    assert caps.supports_varlen_k_a_idx is True
+    assert caps.zeros_empty_varlen_k is True
+    assert caps.supports_gemm_gated_swiglu is True
+    assert caps.default_varlen_m_cfg is not None and caps.default_varlen_k_cfg is not None
+    assert caps.default_varlen_k_cfg.pingpong is False
+
+    # 2. Stale TMA cache bug (2nd distinct buffer returns 1st buffer's output) MUST be rejected!
+    stale_gemm = _make_mock_quack_gemm(stale_tma_bug=True)
+    caps_stale = sonic.probe_quack_capabilities(
+        dev, torch.bfloat16, api_override=(stale_gemm, None, _MockGemmConfig), require_hopper=False
+    )
+    assert not caps_stale.available
+
+    # 3. Non-zeroing empty varlen_k (leaves 99.0 sentinel) + wrong interleaved gemm_gated MUST set exact flags!
+    dirty_k_gemm = _make_mock_quack_gemm(support_m_a_idx=True, support_k_a_idx=False, zero_empty_k=False)
+
+    def _wrong_interleaved_gated(a, b, **kw):
+        cu = kw["cu_seqlens_m"]
+        a_idx = kw.get("A_idx")
+        pre = sonic._ref_varlen_m_fp32(a, b, cu, a_idx=a_idx).to(a.dtype)
+        # Wrong interleaved layout instead of [gate | up] split halves -> probe MUST reject!
+        post = (F.silu(pre[:, 0::2].float()) * pre[:, 1::2].float()).to(a.dtype)
+        return pre, post
+
+    caps_dirty = sonic.probe_quack_capabilities(
+        dev,
+        torch.bfloat16,
+        api_override=(dirty_k_gemm, _wrong_interleaved_gated, _MockGemmConfig),
+        require_hopper=False,
+    )
+    assert caps_dirty.available
+    assert caps_dirty.supports_varlen_m_a_idx is True
+    assert caps_dirty.supports_varlen_k_a_idx is False
+    assert caps_dirty.zeros_empty_varlen_k is False
+    assert caps_dirty.supports_gemm_gated_swiglu is False
+
+    # Verify _zero_empty_expert_slices zeroes ONLY empty experts and leaves populated experts untouched.
+    dw = torch.full((4, 8, 8), 99.0, dtype=torch.bfloat16)
+    dw[0].fill_(3.0)
+    dw[2].fill_(5.0)
+    cu = torch.tensor([0, 4, 4, 9, 9], dtype=torch.int32)
+    sonic._zero_empty_expert_slices(dw, cu)
+    assert (dw[0] == 3.0).all()
+    assert (dw[1] == 0.0).all()
+    assert (dw[2] == 5.0).all()
+    assert (dw[3] == 0.0).all()
+
+
+def test_supports_qwen3_5_sonic_moe_guard_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    def _fake_cuda(t: torch.Tensor) -> torch.Tensor:
+        return t.as_subclass(_FakeCudaTensor)
+
+    def _make_moe(**overrides):
+        m = types.SimpleNamespace(
+            _use_grouped_mm=True,
+            _lowp=None,
+            expert_tp_size=1,
+            _expert_lora_attrs=frozenset(),
+            gate_up_proj=torch.zeros(4, 32, 64, dtype=torch.float32),
+            down_proj=torch.zeros(4, 32, 32, dtype=torch.float32),
+            _fused_glu_mul=GluCombine.silu(),
+            act_fn=nn.SiLU(),
+        )
+        for k, v in overrides.items():
+            setattr(m, k, v)
+        return m
+
+    rx = _fake_cuda(torch.zeros(8, 32, dtype=torch.bfloat16))
+    assert sonic.supports_qwen3_5_sonic_moe(_make_moe(), rx)
+
+    # Opt-out env var.
+    monkeypatch.setenv("HALO_QWEN3_5_SONIC_MOE", "0")
+    assert not sonic.supports_qwen3_5_sonic_moe(_make_moe(), rx)
+    monkeypatch.delenv("HALO_QWEN3_5_SONIC_MOE", raising=False)
+
+    # Rejects lowp, ETP>1, expert LoRA, biases, non-SiLU, unaligned dims, CPU input, fp32 input.
+    assert not sonic.supports_qwen3_5_sonic_moe(_make_moe(_lowp=object()), rx)
+    assert not sonic.supports_qwen3_5_sonic_moe(_make_moe(expert_tp_size=2), rx)
+    assert not sonic.supports_qwen3_5_sonic_moe(_make_moe(_expert_lora_attrs=frozenset({"gate_up_proj"})), rx)
+    assert not sonic.supports_qwen3_5_sonic_moe(_make_moe(gate_up_proj_bias=torch.zeros(4, 64)), rx)
+    assert not sonic.supports_qwen3_5_sonic_moe(_make_moe(_fused_glu_mul=GluCombine.gelu_tanh()), rx)
+    assert not sonic.supports_qwen3_5_sonic_moe(
+        _make_moe(gate_up_proj=torch.zeros(4, 24, 48), down_proj=torch.zeros(4, 24, 24)), rx
+    )
+    assert not sonic.supports_qwen3_5_sonic_moe(_make_moe(), torch.zeros(8, 32, dtype=torch.bfloat16))
+    assert not sonic.supports_qwen3_5_sonic_moe(_make_moe(), _fake_cuda(torch.zeros(8, 32, dtype=torch.float32)))
+
+
+def test_sm90_sonic_moe_triton_kernels_ptx_zero_spills() -> None:
+    if sonic.triton is None:
+        pytest.skip("Triton not installed in this CPU environment")
+    try:
+        gpu_target_cls = importlib.import_module("triton.backends.compiler").GPUTarget
+        ast_source_cls = importlib.import_module("triton.compiler").ASTSource
+    except Exception:
+        pytest.skip("Triton compiler backend unavailable")
+
+    target = gpu_target_cls("cuda", 90, 64)
+    specs = [
+        (
+            "sonic_swiglu_fwd",
+            sonic._qwen3_5_sonic_swiglu_fwd_kernel,
+            {"gate_up_ptr": "*bf16", "out_ptr": "*bf16", "n_rows": "i32", "mid_dim": "i32", "stride_gu": "i32"},
+            {"BLOCK_W": 512, "ROWS": 4},
+        ),
+        (
+            "sonic_dswiglu_ds_aprime",
+            sonic._qwen3_5_sonic_dswiglu_ds_aprime_kernel,
+            {
+                "gate_up_ptr": "*bf16",
+                "da_tilde_ptr": "*bf16",
+                "weights_ptr": "*fp32",
+                "dh_ptr": "*bf16",
+                "a_prime_ptr": "*bf16",
+                "ds_ptr": "*fp32",
+                "n_rows": "i32",
+                "mid_dim": "i32",
+                "stride_gu": "i32",
+                "stride_da": "i32",
+                "stride_dh": "i32",
+                "stride_ap": "i32",
+            },
+            {"SINGLE_TILE": True, "BLOCK_W": 512, "ROWS": 2},
+        ),
+        (
+            "zero_empty_expert_slices",
+            sonic._zero_empty_expert_slices_kernel,
+            {"dw_ptr": "*bf16", "cu_seqlens_ptr": "*i32", "slice_elems": "i32"},
+            {"BLOCK_E": 1024},
+        ),
+    ]
+
+    ptxas = None
+    try:
+        ptxas = importlib.import_module("triton.backends.nvidia.compiler").path_to_ptxas()[0]
+    except Exception:
+        ptxas = shutil.which("ptxas")
+
+    for name, fn, sig, consts in specs:
+        src = ast_source_cls(fn=fn, signature=sig, constexprs=consts)
+        ptx = sonic.triton.compile(src, target=target, options={"num_warps": 4}).asm["ptx"]
+        assert "st.local" not in ptx and "ld.local" not in ptx, f"{name} spilled registers to local memory!"
+        if ptxas:
+            with tempfile.TemporaryDirectory() as tmp:
+                ptx_path = Path(tmp) / f"{name}.ptx"
+                cubin_path = Path(tmp) / f"{name}.cubin"
+                ptx_path.write_text(ptx, encoding="utf-8")
+                proc = subprocess.run(
+                    [ptxas, "-v", "--gpu-name=sm_90a", str(ptx_path), "-o", str(cubin_path)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+            out = proc.stdout + proc.stderr
+            match = re.search(r"(\d+)\s+bytes spill stores,\s+(\d+)\s+bytes spill loads", out)
+            if match:
+                stores, loads = int(match.group(1)), int(match.group(2))
+                assert stores == 0 and loads == 0, f"{name} spilled registers under ptxas -v:\n{out}"

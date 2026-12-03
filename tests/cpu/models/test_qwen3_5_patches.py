@@ -1298,5 +1298,69 @@ def test_qwen3_split_subgraphs_parity_and_static_graph_guards(monkeypatch: pytes
     assert inspect.unwrap(iface) is qwen3_5.fa_integrations.flash_attention_forward
 
 
+def test_is_plain_uniform_causal_batch_and_split_sandwich_shared_expert_parity():
+    cfg = qwen3_cfg.Qwen3Config(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        vocab_size=128,
+    )
+    layers = [qwen3_modeling.Qwen3DecoderLayer(cfg, layer_idx=i) for i in range(2)]
+
+    # Accepts plain causal: None mask, all-ones 2D mask, monotonic 0..S-1 position_ids, uniform cu_seq_lens_q.
+    assert qwen3_5._is_plain_uniform_causal_batch(layers, 2, 8, None, None, {})
+    assert qwen3_5._is_plain_uniform_causal_batch(layers, 2, 8, torch.ones((2, 8), dtype=torch.long), None, {})
+    mono_pos = torch.arange(8, dtype=torch.long).unsqueeze(0).expand(2, 8)
+    assert qwen3_5._is_plain_uniform_causal_batch(layers, 2, 8, None, mono_pos, {})
+    cu_uniform = torch.tensor([0, 8, 16], dtype=torch.int32)
+    assert qwen3_5._is_plain_uniform_causal_batch(
+        layers, 2, 8, None, mono_pos, {"cu_seq_lens_q": cu_uniform, "max_length_q": 8}
+    )
+
+    # Rejects padding zeros, packed doc resets, non-uniform cu_seq_lens_q, tree attention, sliding window, dropout.
+    padded_mask = torch.ones((2, 8), dtype=torch.long)
+    padded_mask[1, 7] = 0
+    assert not qwen3_5._is_plain_uniform_causal_batch(layers, 2, 8, padded_mask, None, {})
+    packed_pos = torch.tensor([[0, 1, 2, 3, 0, 1, 2, 3]], dtype=torch.long)
+    assert not qwen3_5._is_plain_uniform_causal_batch(layers, 1, 8, None, packed_pos, {})
+    cu_packed = torch.tensor([0, 5, 8], dtype=torch.int32)
+    assert not qwen3_5._is_plain_uniform_causal_batch(layers, 1, 8, None, None, {"cu_seq_lens_q": cu_packed})
+    assert not qwen3_5._is_plain_uniform_causal_batch(layers, 2, 8, None, None, {TREE_ATTENTION_KEY: object()})
+    assert not qwen3_5._is_plain_uniform_causal_batch(layers, 2, 8, None, None, {"sliding_window": 4})
+
+    # Split-Sandwich Shared-Expert parity (precomputed first half [:n0] + second half [n0:]) vs eager reference!
+    torch.manual_seed(91)
+    bsz, seq, dim, inter = 2, 10, 32, 24
+    x0 = torch.randn(bsz, seq, dim, dtype=torch.bfloat16) * 0.4
+    gw0 = torch.randn(inter, dim, dtype=torch.float32) * 0.1
+    uw0 = torch.randn(inter, dim, dtype=torch.float32) * 0.1
+    dw0 = torch.randn(dim, inter, dtype=torch.float32) * 0.1
+    sg0 = torch.randn(1, dim, dtype=torch.float32) * 0.1
+    dy = torch.randn(bsz, seq, dim, dtype=torch.bfloat16) * 0.4
+
+    x_s = x0.clone().requires_grad_(True)
+    gw_s, uw_s, dw_s, sg_s = (t.clone().requires_grad_(True) for t in (gw0, uw0, dw0, sg0))
+    half0 = qwen3_5._launch_shared_expert_first_half(
+        x_s, gw_s, uw_s, dw_s, sg_s, n0=9, side_stream=None, ready_event=None
+    )
+    y_s = qwen3_5._FusedOverlapSharedExpertFunction.apply(x_s, gw_s, uw_s, dw_s, sg_s, None, None, half0)
+    (y_s * dy).sum().backward()
+
+    x_r = x0.clone().requires_grad_(True)
+    gw_r, uw_r, dw_r, sg_r = (t.clone().requires_grad_(True) for t in (gw0, uw0, dw0, sg0))
+    y_r = qwen3_5._FusedOverlapSharedExpertFunction.apply(x_r, gw_r, uw_r, dw_r, sg_r, None, None, None)
+    (y_r * dy).sum().backward()
+
+    torch.testing.assert_close(y_s, y_r, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(x_s.grad, x_r.grad, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(gw_s.grad, gw_r.grad, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(uw_s.grad, uw_r.grad, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(dw_s.grad, dw_r.grad, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(sg_s.grad, sg_r.grad, atol=1e-3, rtol=1e-3)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

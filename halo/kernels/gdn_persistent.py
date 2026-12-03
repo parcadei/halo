@@ -42,6 +42,8 @@ from halo.models.attention.tensor_memo import TensorMemo
 _GDN_BT = 64
 _GDN_BM = 32
 _GDN_BV = 32
+_GDN_SCAN_BV = 16
+_GDN_BWD_BV = 16
 _GDN_BK_M = 32
 _GDN_L2_EPS = 1e-6
 _GDN_RCP_LN2 = 1.0 / math.log(2.0)
@@ -724,7 +726,6 @@ if triton is not None:
         g_ptr,
         h_ptr,
         w_ptr,
-        u_ptr,
         v_new_ptr,
         cu_seqlens_ptr,
         chunk_indices_ptr,
@@ -738,9 +739,13 @@ if triton is not None:
         BV: tl.constexpr,
         IS_VARLEN: tl.constexpr,
     ):
-        """Chunk-parallel backward ``w, u, v_new = u - w @ h`` using saved BF16 ``h`` (eliminates backward ``fwd_h``
-        recurrence completely). All ``tl.dot`` ops use ``M = BM = 32 < 64`` for SM90 zero-WGMMA, zero-spill safety."""
-        i_t = tl.program_id(0).to(tl.int64)
+        """Chunk-and-half-chunk parallel backward ``w, v_new = A @ (v * beta) - w @ h`` using saved BF16 ``h``
+        (eliminates backward ``fwd_h`` recurrence and dead ``u`` HBM write). Grid dim-0 splits each chunk into
+        ``BT // BM`` row blocks and computes ``w0`` / ``w1`` sequentially before the ``V`` loop for SM90 0-spill."""
+        n_rb = BT // BM
+        pid0 = tl.program_id(0).to(tl.int64)
+        i_t = pid0 // n_rb
+        r_blk = pid0 % n_rb
         i_bh = tl.program_id(1).to(tl.int64)
         i_b = i_bh // HV
         i_h = i_bh % HV
@@ -763,20 +768,37 @@ if triton is not None:
         o_col = tl.arange(0, BT).to(tl.int64)
         o_t_full = i_c * BT + o_col
         m_full = o_t_full < doc_len
+        o_r = i_c * BT + r_blk * BM + tl.arange(0, BM).to(tl.int64)
+        m_r = o_r < doc_len
 
         b_beta = tl.load(beta_ptr + (bos + o_t_full) * HV + i_h, mask=m_full, other=0.0).to(tl.float32)
         b_g = tl.load(g_ptr + (bos + o_t_full) * HV + i_h, mask=m_full, other=0.0).to(tl.float32)
         b_bg = b_beta * tl.exp2(b_g)
 
+        a_base = a_mat_ptr + (bos * HV + i_h) * BT
+        b_A = tl.load(
+            a_base + o_r[:, None] * (HV * BT) + o_col[None, :],
+            mask=m_r[:, None] & m_full[None, :],
+            other=0.0,
+        ).to(k_ptr.dtype.element_ty)
+
         o_k0 = tl.arange(0, 64)
         m_k0 = o_k0 < K
         k_base = k_ptr + (bos * H + i_hk) * K
+        w_base = w_ptr + (bos * HV + i_h) * K
+
+        # Sequential K-half w computation: b_kbg0 dies immediately before b_kbg1 loads (0 register spills).
         b_k0 = tl.load(
             k_base + o_t_full[:, None] * (H * K) + o_k0[None, :],
             mask=m_full[:, None] & m_k0[None, :],
             other=0.0,
         ).to(tl.float32)
-        b_kbg0 = (b_k0 * b_bg[:, None]).to(k_ptr.dtype.element_ty)
+        b_w0 = tl.dot(b_A, (b_k0 * b_bg[:, None]).to(k_ptr.dtype.element_ty)).to(w_ptr.dtype.element_ty)
+        tl.store(
+            w_base + o_r[:, None] * (HV * K) + o_k0[None, :],
+            b_w0,
+            mask=m_r[:, None] & m_k0[None, :],
+        )
 
         if K > 64:
             o_k1 = 64 + o_k0
@@ -786,74 +808,46 @@ if triton is not None:
                 mask=m_full[:, None] & m_k1[None, :],
                 other=0.0,
             ).to(tl.float32)
-            b_kbg1 = (b_k1 * b_bg[:, None]).to(k_ptr.dtype.element_ty)
+            b_w1 = tl.dot(b_A, (b_k1 * b_bg[:, None]).to(k_ptr.dtype.element_ty)).to(w_ptr.dtype.element_ty)
+            tl.store(
+                w_base + o_r[:, None] * (HV * K) + o_k1[None, :],
+                b_w1,
+                mask=m_r[:, None] & m_k1[None, :],
+            )
 
-        a_base = a_mat_ptr + (bos * HV + i_h) * BT
-        w_base = w_ptr + (bos * HV + i_h) * K
         v_base = v_ptr + (bos * HV + i_h) * V
-        u_base = u_ptr + (bos * HV + i_h) * V
         vn_base = v_new_ptr + (bos * HV + i_h) * V
         h_base = h_ptr + (i_tg * HV + i_h) * K * V
 
-        for r_blk in range(BT // BM):
-            o_r = i_c * BT + r_blk * BM + tl.arange(0, BM).to(tl.int64)
-            m_r = o_r < doc_len
-            b_A = tl.load(
-                a_base + o_r[:, None] * (HV * BT) + o_col[None, :],
-                mask=m_r[:, None] & m_full[None, :],
+        for iv in range(tl.cdiv(V, BV)):
+            o_v = iv * BV + tl.arange(0, BV)
+            m_v = o_v < V
+            b_v = tl.load(
+                v_base + o_t_full[:, None] * (HV * V) + o_v[None, :],
+                mask=m_full[:, None] & m_v[None, :],
                 other=0.0,
-            ).to(k_ptr.dtype.element_ty)
-
-            # w[r, 0:64] and w[r, 64:128]: [32, 64] @ [64, 64] -> [32, 64] (M=32 < 64)
-            b_w0 = tl.dot(b_A, b_kbg0).to(w_ptr.dtype.element_ty)
-            tl.store(
-                w_base + o_r[:, None] * (HV * K) + o_k0[None, :],
-                b_w0,
-                mask=m_r[:, None] & m_k0[None, :],
-            )
+            ).to(tl.float32)
+            b_vb = (b_v * b_beta[:, None]).to(v_ptr.dtype.element_ty)
+            b_u = tl.dot(b_A, b_vb, allow_tf32=False)
+            b_h0 = tl.load(
+                h_base + o_k0[:, None] * V + o_v[None, :],
+                mask=m_k0[:, None] & m_v[None, :],
+                other=0.0,
+            ).to(w_ptr.dtype.element_ty)
+            b_wh = tl.dot(b_w0, b_h0)
             if K > 64:
-                b_w1 = tl.dot(b_A, b_kbg1).to(w_ptr.dtype.element_ty)
-                tl.store(
-                    w_base + o_r[:, None] * (HV * K) + o_k1[None, :],
-                    b_w1,
-                    mask=m_r[:, None] & m_k1[None, :],
-                )
-
-            # For each BV=32 slice: u = A @ (v * beta), v_new = u - w @ h
-            for iv in range(tl.cdiv(V, BV)):
-                o_v = iv * BV + tl.arange(0, BV)
-                m_v = o_v < V
-                b_v = tl.load(
-                    v_base + o_t_full[:, None] * (HV * V) + o_v[None, :],
-                    mask=m_full[:, None] & m_v[None, :],
-                    other=0.0,
-                ).to(tl.float32)
-                b_vb = (b_v * b_beta[:, None]).to(v_ptr.dtype.element_ty)
-                b_u = tl.dot(b_A, b_vb, allow_tf32=False)
-                tl.store(
-                    u_base + o_r[:, None] * (HV * V) + o_v[None, :],
-                    b_u.to(u_ptr.dtype.element_ty),
-                    mask=m_r[:, None] & m_v[None, :],
-                )
-                b_h0 = tl.load(
-                    h_base + o_k0[:, None] * V + o_v[None, :],
-                    mask=m_k0[:, None] & m_v[None, :],
+                b_h1 = tl.load(
+                    h_base + o_k1[:, None] * V + o_v[None, :],
+                    mask=m_k1[:, None] & m_v[None, :],
                     other=0.0,
                 ).to(w_ptr.dtype.element_ty)
-                b_wh = tl.dot(b_w0, b_h0)
-                if K > 64:
-                    b_h1 = tl.load(
-                        h_base + o_k1[:, None] * V + o_v[None, :],
-                        mask=m_k1[:, None] & m_v[None, :],
-                        other=0.0,
-                    ).to(w_ptr.dtype.element_ty)
-                    b_wh = tl.dot(b_w1, b_h1, b_wh)
-                b_vn = b_u - b_wh
-                tl.store(
-                    vn_base + o_r[:, None] * (HV * V) + o_v[None, :],
-                    b_vn.to(v_new_ptr.dtype.element_ty),
-                    mask=m_r[:, None] & m_v[None, :],
-                )
+                b_wh = tl.dot(b_w1, b_h1, b_wh)
+            b_vn = b_u - b_wh
+            tl.store(
+                vn_base + o_r[:, None] * (HV * V) + o_v[None, :],
+                b_vn.to(v_new_ptr.dtype.element_ty),
+                mask=m_r[:, None] & m_v[None, :],
+            )
 
     @triton.jit
     def _gdn_fwd_h_partition_kernel(
@@ -1227,31 +1221,36 @@ if triton is not None:
             for off in range(1, n_parts - 1):
                 p_cur = p0 + off
                 bp_base = part_b_ptr + (p_cur * HV + i_h) * K * V
-                b_p0 = tl.trans(
-                    tl.load(bp_base + o_k0[:, None] * V + o_v[None, :], mask=m_k0[:, None] & m_v[None, :], other=0.0)
-                ).to(tl.float32)
-                if K > 64:
-                    b_p1 = tl.trans(
-                        tl.load(
-                            bp_base + o_k1[:, None] * V + o_v[None, :], mask=m_k1[:, None] & m_v[None, :], other=0.0
-                        )
-                    ).to(tl.float32)
-
                 is_skip = tl.load(skip_m_ptr + p_cur * HV + i_h) != 0
                 if is_skip:
-                    cur_t0 = b_p0
+                    cur_t0 = tl.trans(
+                        tl.load(
+                            bp_base + o_k0[:, None] * V + o_v[None, :], mask=m_k0[:, None] & m_v[None, :], other=0.0
+                        )
+                    ).to(tl.float32)
                     if K > 64:
-                        cur_t1 = b_p1
+                        cur_t1 = tl.trans(
+                            tl.load(
+                                bp_base + o_k1[:, None] * V + o_v[None, :],
+                                mask=m_k1[:, None] & m_v[None, :],
+                                other=0.0,
+                            )
+                        ).to(tl.float32)
                 else:
-                    # (M @ H)^T = H^T @ M^T: [32, 64] @ [64, 64] -> [32, 64] (M=32 < 64)
+                    # Sequential 64x64 M-block load -> dot -> free (BV=16 -> <=56 data regs/thread, 0 SM90 spills).
                     mp_base = part_m_ptr + (p_cur * HV + i_h) * K * K
                     c0_dt = cur_t0.to(part_m_ptr.dtype.element_ty)
+                    nxt0 = tl.trans(
+                        tl.load(
+                            bp_base + o_k0[:, None] * V + o_v[None, :], mask=m_k0[:, None] & m_v[None, :], other=0.0
+                        )
+                    ).to(tl.float32)
                     m00_t = tl.trans(
                         tl.load(
                             mp_base + o_k0[:, None] * K + o_k0[None, :], mask=m_k0[:, None] & m_k0[None, :], other=0.0
                         )
                     )
-                    nxt0 = b_p0 + tl.dot(c0_dt, m00_t)
+                    nxt0 = tl.dot(c0_dt, m00_t, nxt0)
                     if K > 64:
                         c1_dt = cur_t1.to(part_m_ptr.dtype.element_ty)
                         m01_t = tl.trans(
@@ -1261,6 +1260,14 @@ if triton is not None:
                                 other=0.0,
                             )
                         )
+                        nxt0 = tl.dot(c1_dt, m01_t, nxt0)
+                        nxt1 = tl.trans(
+                            tl.load(
+                                bp_base + o_k1[:, None] * V + o_v[None, :],
+                                mask=m_k1[:, None] & m_v[None, :],
+                                other=0.0,
+                            )
+                        ).to(tl.float32)
                         m10_t = tl.trans(
                             tl.load(
                                 mp_base + o_k1[:, None] * K + o_k0[None, :],
@@ -1268,6 +1275,7 @@ if triton is not None:
                                 other=0.0,
                             )
                         )
+                        nxt1 = tl.dot(c0_dt, m10_t, nxt1)
                         m11_t = tl.trans(
                             tl.load(
                                 mp_base + o_k1[:, None] * K + o_k1[None, :],
@@ -1275,8 +1283,6 @@ if triton is not None:
                                 other=0.0,
                             )
                         )
-                        nxt0 = tl.dot(c1_dt, m01_t, nxt0)
-                        nxt1 = b_p1 + tl.dot(c0_dt, m10_t)
                         nxt1 = tl.dot(c1_dt, m11_t, nxt1)
                         cur_t1 = nxt1
                     cur_t0 = nxt0
@@ -1320,42 +1326,54 @@ if triton is not None:
             for step in range(n_parts - 2):
                 p_cur = p_last - 1 - step
                 bp_base = part_b_ptr + (p_cur * HV + i_h) * K * V
-                b_p0 = tl.trans(
-                    tl.load(bp_base + o_k0[:, None] * V + o_v[None, :], mask=m_k0[:, None] & m_v[None, :], other=0.0)
-                ).to(tl.float32)
-                if K > 64:
-                    b_p1 = tl.trans(
-                        tl.load(
-                            bp_base + o_k1[:, None] * V + o_v[None, :], mask=m_k1[:, None] & m_v[None, :], other=0.0
-                        )
-                    ).to(tl.float32)
-
                 is_skip = tl.load(skip_m_ptr + p_cur * HV + i_h) != 0
                 if is_skip:
-                    cur_t0 = b_p0
+                    cur_t0 = tl.trans(
+                        tl.load(
+                            bp_base + o_k0[:, None] * V + o_v[None, :], mask=m_k0[:, None] & m_v[None, :], other=0.0
+                        )
+                    ).to(tl.float32)
                     if K > 64:
-                        cur_t1 = b_p1
+                        cur_t1 = tl.trans(
+                            tl.load(
+                                bp_base + o_k1[:, None] * V + o_v[None, :],
+                                mask=m_k1[:, None] & m_v[None, :],
+                                other=0.0,
+                            )
+                        ).to(tl.float32)
                 else:
-                    # (M^T @ dH)^T = dH^T @ M: [32, 64] @ [64, 64] -> [32, 64] (M=32 < 64)
+                    # Sequential 64x64 M-block load -> dot -> free (BV=16 -> <=56 data regs/thread, 0 SM90 spills).
                     mp_base = part_m_ptr + (p_cur * HV + i_h) * K * K
                     c0_dt = cur_t0.to(part_m_ptr.dtype.element_ty)
+                    nxt0 = tl.trans(
+                        tl.load(
+                            bp_base + o_k0[:, None] * V + o_v[None, :], mask=m_k0[:, None] & m_v[None, :], other=0.0
+                        )
+                    ).to(tl.float32)
                     m00 = tl.load(
                         mp_base + o_k0[:, None] * K + o_k0[None, :], mask=m_k0[:, None] & m_k0[None, :], other=0.0
                     )
-                    nxt0 = b_p0 + tl.dot(c0_dt, m00)
+                    nxt0 = tl.dot(c0_dt, m00, nxt0)
                     if K > 64:
                         c1_dt = cur_t1.to(part_m_ptr.dtype.element_ty)
                         m10 = tl.load(
                             mp_base + o_k1[:, None] * K + o_k0[None, :], mask=m_k1[:, None] & m_k0[None, :], other=0.0
                         )
+                        nxt0 = tl.dot(c1_dt, m10, nxt0)
+                        nxt1 = tl.trans(
+                            tl.load(
+                                bp_base + o_k1[:, None] * V + o_v[None, :],
+                                mask=m_k1[:, None] & m_v[None, :],
+                                other=0.0,
+                            )
+                        ).to(tl.float32)
                         m01 = tl.load(
                             mp_base + o_k0[:, None] * K + o_k1[None, :], mask=m_k0[:, None] & m_k1[None, :], other=0.0
                         )
+                        nxt1 = tl.dot(c0_dt, m01, nxt1)
                         m11 = tl.load(
                             mp_base + o_k1[:, None] * K + o_k1[None, :], mask=m_k1[:, None] & m_k1[None, :], other=0.0
                         )
-                        nxt0 = tl.dot(c1_dt, m10, nxt0)
-                        nxt1 = b_p1 + tl.dot(c0_dt, m01)
                         nxt1 = tl.dot(c1_dt, m11, nxt1)
                         cur_t1 = nxt1
                     cur_t0 = nxt0
@@ -1479,94 +1497,108 @@ if triton is not None:
             b_g_lo = tl.load(g_base + t_lo * HV, mask=m_lo, other=0.0).to(tl.float32)
             b_g_hi = tl.load(g_base + t_hi * HV, mask=m_hi, other=0.0).to(tl.float32)
 
+            # Stage 1: compute dv_lo and dv_hi sequentially (BV=16 -> <=38 live data regs/thread, 0 SM90 spills).
             dh0_t = tl.trans(b_dht0).to(k_ptr.dtype.element_ty)
             k_lo0 = tl.load(
                 k_base + t_lo[:, None] * (H * K) + o_k0[None, :], mask=m_lo[:, None] & m_k0[None, :], other=0.0
             )
+            dv_lo = tl.dot(k_lo0, dh0_t)
             k_hi0 = tl.load(
                 k_base + t_hi[:, None] * (H * K) + o_k0[None, :], mask=m_hi[:, None] & m_k0[None, :], other=0.0
             )
-            dv_lo = tl.dot(k_lo0, dh0_t)
             dv_hi = tl.dot(k_hi0, dh0_t)
             if K > 64:
                 dh1_t = tl.trans(b_dht1).to(k_ptr.dtype.element_ty)
                 k_lo1 = tl.load(
                     k_base + t_lo[:, None] * (H * K) + o_k1[None, :], mask=m_lo[:, None] & m_k1[None, :], other=0.0
                 )
+                dv_lo = tl.dot(k_lo1, dh1_t, dv_lo)
                 k_hi1 = tl.load(
                     k_base + t_hi[:, None] * (H * K) + o_k1[None, :], mask=m_hi[:, None] & m_k1[None, :], other=0.0
                 )
-                dv_lo = tl.dot(k_lo1, dh1_t, dv_lo)
                 dv_hi = tl.dot(k_hi1, dh1_t, dv_hi)
 
             dvl_lo = tl.load(
                 dvl_base + t_lo[:, None] * (HV * V) + o_v[None, :], mask=m_lo[:, None] & m_v[None, :], other=0.0
             ).to(tl.float32)
-            dvl_hi = tl.load(
-                dvl_base + t_hi[:, None] * (HV * V) + o_v[None, :], mask=m_hi[:, None] & m_v[None, :], other=0.0
-            ).to(tl.float32)
             dv_lo = dv_lo * tl.where(m_lo, tl.exp2(b_g_last - b_g_lo), 0.0)[:, None] + dvl_lo
-            dv_hi = dv_hi * tl.where(m_hi, tl.exp2(b_g_last - b_g_hi), 0.0)[:, None] + dvl_hi
-
             if do_write:
                 tl.store(
                     dvo_base + t_lo[:, None] * (HV * V) + o_v[None, :],
                     dv_lo.to(dv_out_ptr.dtype.element_ty),
                     mask=m_lo[:, None] & m_v[None, :],
                 )
+            neg_dv_lo_t = tl.trans((-dv_lo).to(w_ptr.dtype.element_ty))
+
+            dvl_hi = tl.load(
+                dvl_base + t_hi[:, None] * (HV * V) + o_v[None, :], mask=m_hi[:, None] & m_v[None, :], other=0.0
+            ).to(tl.float32)
+            dv_hi = dv_hi * tl.where(m_hi, tl.exp2(b_g_last - b_g_hi), 0.0)[:, None] + dvl_hi
+            if do_write:
                 tl.store(
                     dvo_base + t_hi[:, None] * (HV * V) + o_v[None, :],
                     dv_hi.to(dv_out_ptr.dtype.element_ty),
                     mask=m_hi[:, None] & m_v[None, :],
                 )
+            neg_dv_hi_t = tl.trans((-dv_hi).to(w_ptr.dtype.element_ty))
 
-            do_lo = tl.load(
-                do_base + t_lo[:, None] * (HV * V) + o_v[None, :], mask=m_lo[:, None] & m_v[None, :], other=0.0
-            )
-            do_hi = tl.load(
-                do_base + t_hi[:, None] * (HV * V) + o_v[None, :], mask=m_hi[:, None] & m_v[None, :], other=0.0
-            )
-            neg_dv_lo = (-dv_lo).to(w_ptr.dtype.element_ty)
-            neg_dv_hi = (-dv_hi).to(w_ptr.dtype.element_ty)
-            g_lo_s = tl.where(m_lo, tl.exp2(b_g_lo), 0.0) * scale
-            g_hi_s = tl.where(m_hi, tl.exp2(b_g_hi), 0.0) * scale
-
+            # Stage 2: decay state and accumulate one K-half at a time (each q/w tile freed immediately after its dot).
             decay = tl.exp2(b_g_last)
             b_dht0 *= decay
+            if K > 64:
+                b_dht1 *= decay
+
+            g_lo_s = tl.where(m_lo, tl.exp2(b_g_lo), 0.0) * scale
+            do_lo_t = tl.trans(
+                tl.load(
+                    do_base + t_lo[:, None] * (HV * V) + o_v[None, :], mask=m_lo[:, None] & m_v[None, :], other=0.0
+                )
+            )
             q_lo0 = tl.load(
                 q_base + t_lo[:, None] * (H * K) + o_k0[None, :], mask=m_lo[:, None] & m_k0[None, :], other=0.0
             ).to(tl.float32)
-            q_hi0 = tl.load(
-                q_base + t_hi[:, None] * (H * K) + o_k0[None, :], mask=m_hi[:, None] & m_k0[None, :], other=0.0
-            ).to(tl.float32)
-            w_lo0 = tl.load(
-                w_base + t_lo[:, None] * (HV * K) + o_k0[None, :], mask=m_lo[:, None] & m_k0[None, :], other=0.0
-            )
-            w_hi0 = tl.load(
-                w_base + t_hi[:, None] * (HV * K) + o_k0[None, :], mask=m_hi[:, None] & m_k0[None, :], other=0.0
-            )
-            b_dht0 = tl.dot(tl.trans(do_lo), (q_lo0 * g_lo_s[:, None]).to(do_lo.dtype), b_dht0)
-            b_dht0 = tl.dot(tl.trans(do_hi), (q_hi0 * g_hi_s[:, None]).to(do_hi.dtype), b_dht0)
-            b_dht0 = tl.dot(tl.trans(neg_dv_lo), w_lo0, b_dht0)
-            b_dht0 = tl.dot(tl.trans(neg_dv_hi), w_hi0, b_dht0)
+            b_dht0 = tl.dot(do_lo_t, (q_lo0 * g_lo_s[:, None]).to(do_lo_t.dtype), b_dht0)
             if K > 64:
-                b_dht1 *= decay
                 q_lo1 = tl.load(
                     q_base + t_lo[:, None] * (H * K) + o_k1[None, :], mask=m_lo[:, None] & m_k1[None, :], other=0.0
                 ).to(tl.float32)
+                b_dht1 = tl.dot(do_lo_t, (q_lo1 * g_lo_s[:, None]).to(do_lo_t.dtype), b_dht1)
+
+            g_hi_s = tl.where(m_hi, tl.exp2(b_g_hi), 0.0) * scale
+            do_hi_t = tl.trans(
+                tl.load(
+                    do_base + t_hi[:, None] * (HV * V) + o_v[None, :], mask=m_hi[:, None] & m_v[None, :], other=0.0
+                )
+            )
+            q_hi0 = tl.load(
+                q_base + t_hi[:, None] * (H * K) + o_k0[None, :], mask=m_hi[:, None] & m_k0[None, :], other=0.0
+            ).to(tl.float32)
+            b_dht0 = tl.dot(do_hi_t, (q_hi0 * g_hi_s[:, None]).to(do_hi_t.dtype), b_dht0)
+            if K > 64:
                 q_hi1 = tl.load(
                     q_base + t_hi[:, None] * (H * K) + o_k1[None, :], mask=m_hi[:, None] & m_k1[None, :], other=0.0
                 ).to(tl.float32)
+                b_dht1 = tl.dot(do_hi_t, (q_hi1 * g_hi_s[:, None]).to(do_hi_t.dtype), b_dht1)
+
+            w_lo0 = tl.load(
+                w_base + t_lo[:, None] * (HV * K) + o_k0[None, :], mask=m_lo[:, None] & m_k0[None, :], other=0.0
+            )
+            b_dht0 = tl.dot(neg_dv_lo_t, w_lo0, b_dht0)
+            if K > 64:
                 w_lo1 = tl.load(
                     w_base + t_lo[:, None] * (HV * K) + o_k1[None, :], mask=m_lo[:, None] & m_k1[None, :], other=0.0
                 )
+                b_dht1 = tl.dot(neg_dv_lo_t, w_lo1, b_dht1)
+
+            w_hi0 = tl.load(
+                w_base + t_hi[:, None] * (HV * K) + o_k0[None, :], mask=m_hi[:, None] & m_k0[None, :], other=0.0
+            )
+            b_dht0 = tl.dot(neg_dv_hi_t, w_hi0, b_dht0)
+            if K > 64:
                 w_hi1 = tl.load(
                     w_base + t_hi[:, None] * (HV * K) + o_k1[None, :], mask=m_hi[:, None] & m_k1[None, :], other=0.0
                 )
-                b_dht1 = tl.dot(tl.trans(do_lo), (q_lo1 * g_lo_s[:, None]).to(do_lo.dtype), b_dht1)
-                b_dht1 = tl.dot(tl.trans(do_hi), (q_hi1 * g_hi_s[:, None]).to(do_hi.dtype), b_dht1)
-                b_dht1 = tl.dot(tl.trans(neg_dv_lo), w_lo1, b_dht1)
-                b_dht1 = tl.dot(tl.trans(neg_dv_hi), w_hi1, b_dht1)
+                b_dht1 = tl.dot(neg_dv_hi_t, w_hi1, b_dht1)
 
         if STORE_FINAL_D:
             fd_base = final_d_ptr + (p_global * HV + i_h) * K * V
@@ -1850,7 +1882,8 @@ def _run_persistent_fwd_h(
 
     n_md = plan.multi_doc_ids.shape[0]
     if n_md > 0:
-        _gdn_affine_scan_kernel[(n_md, num_v * nv)](
+        nv_scan = triton.cdiv(v_dim, _GDN_SCAN_BV)
+        _gdn_affine_scan_kernel[(n_md, num_v * nv_scan)](
             part_m,
             part_b,
             skip_m,
@@ -1860,7 +1893,7 @@ def _run_persistent_fwd_h(
             HV=num_v,
             K=k_dim,
             V=v_dim,
-            BV=_GDN_BV,
+            BV=_GDN_SCAN_BV,
             REVERSE=False,
             num_warps=4,
             num_stages=1,
@@ -1911,7 +1944,7 @@ def _run_persistent_bwd_dhu(
     _, _, num_k, k_dim = k.shape
     num_v, v_dim = do.shape[2], do.shape[3]
     device = k.device
-    nv = triton.cdiv(v_dim, _GDN_BV)
+    nv_bwd = triton.cdiv(v_dim, _GDN_BWD_BV)
     n_parts = plan.part_meta.shape[0]
 
     dh = torch.empty((plan.total_chunks, num_v, k_dim, v_dim), device=device, dtype=k.dtype)
@@ -1921,7 +1954,7 @@ def _run_persistent_bwd_dhu(
     if not plan.has_multi_part:
         n_p1 = plan.bwd_pass1_ids.shape[0]
         if n_p1 > 0:
-            _gdn_bwd_dhu_partition_kernel[(n_p1, num_v * nv)](
+            _gdn_bwd_dhu_partition_kernel[(n_p1, num_v * nv_bwd)](
                 q,
                 k,
                 w,
@@ -1941,7 +1974,7 @@ def _run_persistent_bwd_dhu(
                 K=k_dim,
                 V=v_dim,
                 BT=_GDN_BT,
-                BV=_GDN_BV,
+                BV=_GDN_BWD_BV,
                 USE_INIT=False,
                 WRITE_OUTPUTS=True,
                 STORE_FINAL_D=False,
@@ -1957,7 +1990,7 @@ def _run_persistent_bwd_dhu(
 
     n_p1 = plan.bwd_pass1_ids.shape[0]
     if n_p1 > 0:
-        _gdn_bwd_dhu_partition_kernel[(n_p1, num_v * nv)](
+        _gdn_bwd_dhu_partition_kernel[(n_p1, num_v * nv_bwd)](
             q,
             k,
             w,
@@ -1977,7 +2010,7 @@ def _run_persistent_bwd_dhu(
             K=k_dim,
             V=v_dim,
             BT=_GDN_BT,
-            BV=_GDN_BV,
+            BV=_GDN_BWD_BV,
             USE_INIT=False,
             WRITE_OUTPUTS=True,
             STORE_FINAL_D=True,
@@ -1988,7 +2021,8 @@ def _run_persistent_bwd_dhu(
 
     n_md = plan.multi_doc_ids.shape[0]
     if n_md > 0:
-        _gdn_affine_scan_kernel[(n_md, num_v * nv)](
+        nv_scan = triton.cdiv(v_dim, _GDN_SCAN_BV)
+        _gdn_affine_scan_kernel[(n_md, num_v * nv_scan)](
             part_m,
             part_d,
             skip_m,
@@ -1998,7 +2032,7 @@ def _run_persistent_bwd_dhu(
             HV=num_v,
             K=k_dim,
             V=v_dim,
-            BV=_GDN_BV,
+            BV=_GDN_SCAN_BV,
             REVERSE=True,
             num_warps=4,
             num_stages=1,
@@ -2006,7 +2040,7 @@ def _run_persistent_bwd_dhu(
 
     n_p3 = plan.bwd_pass3_ids.shape[0]
     if n_p3 > 0:
-        _gdn_bwd_dhu_partition_kernel[(n_p3, num_v * nv)](
+        _gdn_bwd_dhu_partition_kernel[(n_p3, num_v * nv_bwd)](
             q,
             k,
             w,
@@ -2026,7 +2060,7 @@ def _run_persistent_bwd_dhu(
             K=k_dim,
             V=v_dim,
             BT=_GDN_BT,
-            BV=_GDN_BV,
+            BV=_GDN_BWD_BV,
             USE_INIT=True,
             WRITE_OUTPUTS=True,
             STORE_FINAL_D=False,
@@ -2110,6 +2144,8 @@ class _PersistentGatedDeltaRuleFunction(torch.autograd.Function):
         cu_seqlens_cpu: torch.Tensor | None,
         chunk_indices: torch.Tensor | None,
         save_h: bool,
+        offload_pool=None,
+        offload_layer_idx: int = -1,
     ) -> torch.Tensor:
         bsz, seq_len, _ = mixed_qkv.shape
         num_k = key_dim // head_k_dim
@@ -2222,7 +2258,12 @@ class _PersistentGatedDeltaRuleFunction(torch.autograd.Function):
         ctx.a_log_dtype = a_log.dtype
         ctx.dt_bias_dtype = dt_bias.dtype
 
-        saved_h = h if save_h else None
+        offload_handle = None
+        if save_h and offload_pool is not None and offload_layer_idx >= 0:
+            offload_handle = offload_pool.pack_gdn_h(offload_layer_idx, h)
+        ctx.offload_pool = offload_pool if offload_handle is not None else None
+        ctx.offload_handle = offload_handle
+        saved_h = None if offload_handle is not None else (h if save_h else None)
         ctx.save_for_backward(
             q,
             q_rstd,
@@ -2277,95 +2318,87 @@ class _PersistentGatedDeltaRuleFunction(torch.autograd.Function):
         with torch.amp.autocast(device_type="cuda", enabled=False):
             do_c = do.contiguous()
 
-            # 1. Reconstruct (w, v_new, h): chunk-parallel from saved h (ZERO fwd_h recurrence!) or persistent fwd_h.
-            if saved_h is not None:
-                h = saved_h
-                w = torch.empty((bsz, seq_len, num_v, head_k_dim), device=device, dtype=k.dtype)
-                u = torch.empty_like(v)
-                v_new = torch.empty_like(v)
-                cu_arg = cu_seqlens if is_varlen else k
-                ci_arg = ci if is_varlen else k
-                _gdn_recompute_w_u_vnew_kernel[(nt_grid, (1 if is_varlen else bsz) * num_v)](
-                    k,
-                    v,
-                    beta,
-                    a_mat,
-                    g,
-                    h,
-                    w,
-                    u,
-                    v_new,
-                    cu_arg,
-                    ci_arg,
-                    seq_len,
-                    H=num_k,
-                    HV=num_v,
-                    K=head_k_dim,
-                    V=head_v_dim,
-                    BT=_GDN_BT,
-                    BM=_GDN_BM,
-                    BV=_GDN_BV,
-                    IS_VARLEN=is_varlen,
-                    num_warps=4,
-                    num_stages=1,
-                )
-                del u
-            else:
-                w = torch.empty((bsz, seq_len, num_v, head_k_dim), device=device, dtype=k.dtype)
-                u = torch.empty_like(v)
-                recompute_w_u_fwd_kernel[(nt_grid, (1 if is_varlen else bsz) * num_v)](
+            release_offload_slot = None
+            if saved_h is None and ctx.offload_handle is not None and ctx.offload_pool is not None:
+                saved_h, release_offload_slot = ctx.offload_pool.unpack_gdn_h(ctx.offload_handle)
+                ctx.offload_handle = None
+
+            try:
+                # 1. Reconstruct (w, v_new, h): chunk-parallel from saved h (ZERO fwd_h recurrence!) or persistent fwd_h.
+                if saved_h is not None:
+                    h = saved_h
+                    w = torch.empty((bsz, seq_len, num_v, head_k_dim), device=device, dtype=k.dtype)
+                    v_new = torch.empty_like(v)
+                    cu_arg = cu_seqlens if is_varlen else k
+                    ci_arg = ci if is_varlen else k
+                    _gdn_recompute_w_u_vnew_kernel[
+                        (nt_grid * (_GDN_BT // _GDN_BM), (1 if is_varlen else bsz) * num_v)
+                    ](
+                        k,
+                        v,
+                        beta,
+                        a_mat,
+                        g,
+                        h,
+                        w,
+                        v_new,
+                        cu_arg,
+                        ci_arg,
+                        seq_len,
+                        H=num_k,
+                        HV=num_v,
+                        K=head_k_dim,
+                        V=head_v_dim,
+                        BT=_GDN_BT,
+                        BM=_GDN_BM,
+                        BV=_GDN_BV,
+                        IS_VARLEN=is_varlen,
+                        num_warps=4,
+                        num_stages=1,
+                    )
+                else:
+                    w = torch.empty((bsz, seq_len, num_v, head_k_dim), device=device, dtype=k.dtype)
+                    u = torch.empty_like(v)
+                    recompute_w_u_fwd_kernel[(nt_grid, (1 if is_varlen else bsz) * num_v)](
+                        k=k,
+                        v=v,
+                        beta=beta,
+                        w=w,
+                        u=u,
+                        A=a_mat,
+                        g=g,
+                        cu_seqlens=cu_seqlens,
+                        chunk_indices=ci,
+                        T=seq_len,
+                        H=num_k,
+                        HV=num_v,
+                        K=head_k_dim,
+                        V=head_v_dim,
+                        BT=_GDN_BT,
+                        BK=64,
+                        BV=64,
+                    )
+                    h, v_new, pm2, sm2 = _run_persistent_fwd_h(k, w, u, g, plan)
+                    if part_m is None:
+                        part_m, skip_m = pm2, sm2
+                    del u
+
+                # 2. Local dv + persistent reverse Document-Parallel + Intra-Card-CP + Split-d_v bwd_dhu.
+                dv_local = chunk_bwd_dv_local(
+                    q=q,
                     k=k,
-                    v=v,
-                    beta=beta,
-                    w=w,
-                    u=u,
-                    A=a_mat,
                     g=g,
+                    do=do_c,
+                    scale=ctx.scale,
                     cu_seqlens=cu_seqlens,
                     chunk_indices=ci,
-                    T=seq_len,
-                    H=num_k,
-                    HV=num_v,
-                    K=head_k_dim,
-                    V=head_v_dim,
-                    BT=_GDN_BT,
-                    BK=64,
-                    BV=64,
+                    chunk_size=_GDN_BT,
                 )
-                h, v_new, pm2, sm2 = _run_persistent_fwd_h(k, w, u, g, plan)
-                if part_m is None:
-                    part_m, skip_m = pm2, sm2
-                del u
+                dh, dv = _run_persistent_bwd_dhu(q, k, w, g, do_c, dv_local, ctx.scale, plan, part_m, skip_m)
+                del dv_local
 
-            # 2. Local dv + persistent reverse Document-Parallel + Intra-Card-CP + Split-d_v bwd_dhu.
-            dv_local = chunk_bwd_dv_local(
-                q=q,
-                k=k,
-                g=g,
-                do=do_c,
-                scale=ctx.scale,
-                cu_seqlens=cu_seqlens,
-                chunk_indices=ci,
-                chunk_size=_GDN_BT,
-            )
-            dh, dv = _run_persistent_bwd_dhu(q, k, w, g, do_c, dv_local, ctx.scale, plan, part_m, skip_m)
-            del dv_local
-
-            # 3. SM90 zero-spill 4-kernel split dq/dk/dw/dg.
-            if _supports_hopper_triton(
-                q=q,
-                k=k,
-                v=v_new,
-                do=do_c,
-                h=h,
-                dh=dh,
-                w=w,
-                g=g,
-                g_gamma=None,
-                dv=dv,
-                chunk_size=_GDN_BT,
-            ):
-                dq, dk, dw, dg1 = chunk_bwd_dqkwg_hopper_triton(
+                # 3. SM90 zero-spill 4-kernel split dq/dk/dw/dg.
+                if _supports_hopper_triton(
                     q=q,
                     k=k,
                     v=v_new,
@@ -2374,30 +2407,46 @@ class _PersistentGatedDeltaRuleFunction(torch.autograd.Function):
                     dh=dh,
                     w=w,
                     g=g,
+                    g_gamma=None,
                     dv=dv,
-                    scale=ctx.scale,
-                    state_v_first=False,
-                    cu_seqlens=cu_seqlens,
                     chunk_size=_GDN_BT,
-                    chunk_indices=ci,
-                )
-            else:
-                dq, dk, dw, dg1 = chunk_bwd_dqkwg(
-                    q=q,
-                    k=k,
-                    v=v_new,
-                    w=w,
-                    g=g,
-                    h=h,
-                    dv=dv,
-                    do=do_c,
-                    dh=dh,
-                    scale=ctx.scale,
-                    cu_seqlens=cu_seqlens,
-                    chunk_indices=ci,
-                    state_v_first=False,
-                    chunk_size=_GDN_BT,
-                )
+                ):
+                    dq, dk, dw, dg1 = chunk_bwd_dqkwg_hopper_triton(
+                        q=q,
+                        k=k,
+                        v=v_new,
+                        do=do_c,
+                        h=h,
+                        dh=dh,
+                        w=w,
+                        g=g,
+                        dv=dv,
+                        scale=ctx.scale,
+                        state_v_first=False,
+                        cu_seqlens=cu_seqlens,
+                        chunk_size=_GDN_BT,
+                        chunk_indices=ci,
+                    )
+                else:
+                    dq, dk, dw, dg1 = chunk_bwd_dqkwg(
+                        q=q,
+                        k=k,
+                        v=v_new,
+                        w=w,
+                        g=g,
+                        h=h,
+                        dv=dv,
+                        do=do_c,
+                        dh=dh,
+                        scale=ctx.scale,
+                        cu_seqlens=cu_seqlens,
+                        chunk_indices=ci,
+                        state_v_first=False,
+                        chunk_size=_GDN_BT,
+                    )
+            finally:
+                if release_offload_slot is not None:
+                    release_offload_slot()
 
             # 4. WY backward emitting dk2_hv [B, T, HV, K] directly (GQA sum fused into tail merge below).
             dk2_hv = torch.empty((bsz, seq_len, num_v, head_k_dim), device=device, dtype=k.dtype)
@@ -2506,6 +2555,8 @@ class _PersistentGatedDeltaRuleFunction(torch.autograd.Function):
             None,
             None,
             None,
+            None,
+            None,
         )
 
 
@@ -2525,6 +2576,8 @@ def persistent_gated_delta_rule(
     cu_seqlens_cpu: torch.Tensor | None = None,
     chunk_indices: torch.Tensor | None = None,
     save_h: bool = True,
+    offload_pool: object | None = None,
+    offload_layer_idx: int = -1,
 ) -> torch.Tensor:
     """Run the fused persistent GatedDeltaNet op (or exact eager reference off CUDA)."""
     eff_scale = head_k_dim**-0.5 if scale is None else float(scale)
@@ -2554,6 +2607,8 @@ def persistent_gated_delta_rule(
             cu_seqlens_cpu,
             chunk_indices,
             bool(save_h),
+            offload_pool,
+            int(offload_layer_idx),
         )
     return persistent_gdn_eager_reference(
         mixed_qkv,
