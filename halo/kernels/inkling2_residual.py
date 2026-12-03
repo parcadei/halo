@@ -429,8 +429,10 @@ if triton is not None:
 
             if (write_dbs != 0) | (write_dp != 0):
                 dot_du_u = w * dw + d_scores_scaled * dot_uq
-                du = w[:, None] * dy[None, :] + d_scores_scaled[:, None] * q_row[None, :]
-                dx = rstd[:, None] * (du - (dot_du_u / H)[:, None] * u)
+                # Fuse du directly into dx to avoid keeping a live (M_PAD, BLOCK_H) intermediate in registers.
+                dx = rstd[:, None] * (
+                    w[:, None] * dy[None, :] + d_scores_scaled[:, None] * q_row[None, :] - (dot_du_u / H)[:, None] * u
+                )
                 if write_dbs != 0:
                     tl.store(
                         d_bs_ptr + n * K * H + m_idx[:, None].to(tl.int64) * H + h_offs[None, :],
@@ -608,23 +610,46 @@ if triton is not None:
         else:
             q_idx = tl.arange(0, Q_PAD)
             sq_acc = tl.zeros((M_PAD, BLOCK_H), dtype=tl.float32)
-            dot_qx = tl.zeros((M_PAD, Q_PAD), dtype=tl.float32)
-            for h0 in range(0, H, BLOCK_H):
-                h_offs = h0 + tl.arange(0, BLOCK_H)
-                h_mask = h_offs < H
-                bs_mask = is_bs[:, None] & h_mask[None, :]
-                x_bs = tl.load(
-                    bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
-                    mask=bs_mask,
-                    other=0.0,
-                ).to(tl.float32)
-                x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
-                x = tl.where(is_p[:, None], x_p[None, :], x_bs)
-                sq_acc += x * x
-                for qi in tl.static_range(Q_PAD):
-                    q_row = tl.load(q_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
-                    d_qi = tl.sum(x * q_row[None, :], axis=1)
-                    dot_qx += tl.where(q_idx[None, :] == qi, d_qi[:, None], 0.0)
+            if Q_PAD <= 4:
+                # Barrier-hoisted 3D accumulation: eliminates Q_PAD * (H / BLOCK_H) cross-warp reductions.
+                dot_qx_acc = tl.zeros((M_PAD, Q_PAD, BLOCK_H), dtype=tl.float32)
+                for h0 in range(0, H, BLOCK_H):
+                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_mask = h_offs < H
+                    bs_mask = is_bs[:, None] & h_mask[None, :]
+                    x_bs = tl.load(
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        mask=bs_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+                    x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                    x = tl.where(is_p[:, None], x_p[None, :], x_bs)
+                    q_tile = tl.load(
+                        q_ptr + q_idx[:, None].to(tl.int64) * H + h_offs[None, :],
+                        mask=(q_idx[:, None] < Q) & h_mask[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    sq_acc += x * x
+                    dot_qx_acc += x[:, None, :] * q_tile[None, :, :]
+                dot_qx = tl.sum(dot_qx_acc, axis=2)
+            else:
+                dot_qx = tl.zeros((M_PAD, Q_PAD), dtype=tl.float32)
+                for h0 in range(0, H, BLOCK_H):
+                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_mask = h_offs < H
+                    bs_mask = is_bs[:, None] & h_mask[None, :]
+                    x_bs = tl.load(
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        mask=bs_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+                    x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                    x = tl.where(is_p[:, None], x_p[None, :], x_bs)
+                    sq_acc += x * x
+                    for qi in tl.static_range(Q_PAD):
+                        q_row = tl.load(q_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                        d_qi = tl.sum(x * q_row[None, :], axis=1)
+                        dot_qx += tl.where(q_idx[None, :] == qi, d_qi[:, None], 0.0)
 
             sq_sum = tl.sum(sq_acc, axis=1)
             rstd = tl.where(m_valid, tl.rsqrt(sq_sum / H + eps), 0.0)
@@ -649,12 +674,25 @@ if triton is not None:
                 ).to(tl.float32)
                 x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
                 x = tl.where(is_p[:, None], x_p[None, :], x_bs)
-                for qi in tl.static_range(Q_PAD):
-                    wr_qi = tl.sum(tl.where(q_idx[None, :] == qi, wr, 0.0), axis=1)
-                    y_qi = tl.sum(x * wr_qi[:, None], axis=0)
+                if Q_PAD <= 4:
+                    y_tile = tl.sum(x[:, None, :] * wr[:, :, None], axis=0)
                     tl.store(
-                        out_ptr + n * out_sn + qi * tl.cast(out_sq, tl.int64) + h_offs, y_qi, mask=(qi < Q) & h_mask
+                        out_ptr
+                        + n * out_sn
+                        + q_idx[:, None].to(tl.int64) * tl.cast(out_sq, tl.int64)
+                        + h_offs[None, :],
+                        y_tile,
+                        mask=(q_idx[:, None] < Q) & h_mask[None, :],
                     )
+                else:
+                    for qi in tl.static_range(Q_PAD):
+                        wr_qi = tl.sum(tl.where(q_idx[None, :] == qi, wr, 0.0), axis=1)
+                        y_qi = tl.sum(x * wr_qi[:, None], axis=0)
+                        tl.store(
+                            out_ptr + n * out_sn + qi * tl.cast(out_sq, tl.int64) + h_offs,
+                            y_qi,
+                            mask=(qi < Q) & h_mask,
+                        )
 
     @triton.jit(
         do_not_specialize=["S", "K", "Q", "save_d_scaled", "write_dbs", "write_dp"],
@@ -767,32 +805,65 @@ if triton is not None:
             q_idx = tl.arange(0, Q_PAD)
             w_mask = m_valid[:, None] & (q_idx[None, :] < Q)
             w = tl.load(weights_ptr + n * m_total * Q + m_idx[:, None] * Q + q_idx[None, :], mask=w_mask, other=0.0)
-            dot_gx = tl.zeros((M_PAD, Q_PAD), dtype=tl.float32)
-            dot_qx = tl.zeros((M_PAD, Q_PAD), dtype=tl.float32)
-
-            for h0 in range(0, H, BLOCK_H):
-                h_offs = h0 + tl.arange(0, BLOCK_H)
-                h_mask = h_offs < H
-                bs_mask = is_bs[:, None] & h_mask[None, :]
-                x_bs = tl.load(
-                    bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
-                    mask=bs_mask,
-                    other=0.0,
-                ).to(tl.float32)
-                x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
-                x = tl.where(is_p[:, None], x_p[None, :], x_bs)
-                for qi in tl.static_range(Q_PAD):
-                    g_row = tl.load(
-                        grad_out_ptr + n * go_sn + qi * tl.cast(go_sq, tl.int64) + h_offs,
-                        mask=(qi < Q) & h_mask,
+            if Q_PAD <= 4:
+                dot_gx_acc = tl.zeros((M_PAD, Q_PAD, BLOCK_H), dtype=tl.float32)
+                dot_qx_acc = tl.zeros((M_PAD, Q_PAD, BLOCK_H), dtype=tl.float32)
+                for h0 in range(0, H, BLOCK_H):
+                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_mask = h_offs < H
+                    bs_mask = is_bs[:, None] & h_mask[None, :]
+                    x_bs = tl.load(
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        mask=bs_mask,
                         other=0.0,
                     ).to(tl.float32)
-                    q_row = tl.load(q_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
-                    dg_qi = tl.sum(x * g_row[None, :], axis=1)
-                    dq_qi = tl.sum(x * q_row[None, :], axis=1)
-                    is_q = q_idx[None, :] == qi
-                    dot_gx += tl.where(is_q, dg_qi[:, None], 0.0)
-                    dot_qx += tl.where(is_q, dq_qi[:, None], 0.0)
+                    x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                    x = tl.where(is_p[:, None], x_p[None, :], x_bs)
+                    qh_mask = (q_idx[:, None] < Q) & h_mask[None, :]
+                    g_tile = tl.load(
+                        grad_out_ptr
+                        + n * go_sn
+                        + q_idx[:, None].to(tl.int64) * tl.cast(go_sq, tl.int64)
+                        + h_offs[None, :],
+                        mask=qh_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+                    q_tile = tl.load(
+                        q_ptr + q_idx[:, None].to(tl.int64) * H + h_offs[None, :],
+                        mask=qh_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+                    dot_gx_acc += x[:, None, :] * g_tile[None, :, :]
+                    dot_qx_acc += x[:, None, :] * q_tile[None, :, :]
+                dot_gx = tl.sum(dot_gx_acc, axis=2)
+                dot_qx = tl.sum(dot_qx_acc, axis=2)
+            else:
+                dot_gx = tl.zeros((M_PAD, Q_PAD), dtype=tl.float32)
+                dot_qx = tl.zeros((M_PAD, Q_PAD), dtype=tl.float32)
+
+                for h0 in range(0, H, BLOCK_H):
+                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_mask = h_offs < H
+                    bs_mask = is_bs[:, None] & h_mask[None, :]
+                    x_bs = tl.load(
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        mask=bs_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+                    x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                    x = tl.where(is_p[:, None], x_p[None, :], x_bs)
+                    for qi in tl.static_range(Q_PAD):
+                        g_row = tl.load(
+                            grad_out_ptr + n * go_sn + qi * tl.cast(go_sq, tl.int64) + h_offs,
+                            mask=(qi < Q) & h_mask,
+                            other=0.0,
+                        ).to(tl.float32)
+                        q_row = tl.load(q_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                        dg_qi = tl.sum(x * g_row[None, :], axis=1)
+                        dq_qi = tl.sum(x * q_row[None, :], axis=1)
+                        is_q = q_idx[None, :] == qi
+                        dot_gx += tl.where(is_q, dg_qi[:, None], 0.0)
+                        dot_qx += tl.where(is_q, dq_qi[:, None], 0.0)
 
             dw = dot_gx * rstd[:, None]
             c_q = tl.sum(w * dw, axis=0)

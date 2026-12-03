@@ -4,6 +4,7 @@ strided attention residuals, softcapped SwiGLU, compacted softcapped LM head, an
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import gc
 import importlib.util
@@ -85,14 +86,22 @@ from halo.models.attention import inkling2_relative_flex
 from halo.models.attention.inkling2_relative_flex import inkling2_relative_flex_attention
 from halo.models.families import inkling2 as inkling2_family
 from halo.models.tape_sac import (
+    DENSE_BUDGET_FRACTION,
+    EMERGENCY_BRAKE_FRACTION,
+    EMERGENCY_BRAKE_MIN_FREE_BYTES,
+    OFFLOAD_MAX_IN_FLIGHT_D2H,
     TIER_0,
     TIER_2,
     TIER_F,
     TIER_OFFLOAD,
     TapeSACController,
+    TapeSACStepContext,
+    _OffloadSession,
+    _PinnedHostOffloadPool,
     compute_available_budget_bytes,
     solve_tape_sac_tiers,
 )
+from halo.optimizers import adamw_bf16 as opt_mod
 from tests.common.repo import probe_findings
 
 _WIDE_TILE_INTERPRETED_MARKER = "WIDE_TILE_DEQUANT_MISMATCHES:"
@@ -2804,11 +2813,11 @@ def test_tape_sac_budget_and_pareto_solver_regimes():
     tight 32k/batch=max memory."""
     gib = 1 << 30
     total = 141 * gib
-    # 4k H200 regime: 55.3 GiB peak, 1.5 GiB non-torch -> ~56 GiB available budget -> all 48 calls Tier-0.
+    # 4k H200 regime: 55.3 GiB peak, 1.5 GiB non-torch -> abundant available budget -> all 48 calls Tier-0.
     b_4k = compute_available_budget_bytes(
         total_mem=total, peak_alloc=55 * gib, peak_reserved=56 * gib, non_torch_bytes=2 * gib, is_ep=False
     )
-    assert b_4k == int(total * 0.80) - 58 * gib
+    assert b_4k == int(total * DENSE_BUDGET_FRACTION) - 58 * gib
     t0_4k = [350 << 20] * 48  # ~16.4 GiB total
     t2_4k = [180 << 20] * 48
     g0 = [1.65 if i % 4 == 3 else 1.0 for i in range(48)]
@@ -2830,14 +2839,14 @@ def test_tape_sac_budget_and_pareto_solver_regimes():
     # Deterministic across repeated calls.
     assert solve_tape_sac_tiers(t0_16k, t2_16k, g0, g2, budget_16k) == tiers_16k
 
-    # Tight 32k / batch=max regime: peak near 115 GiB -> 0 budget -> 100% Tier-F (zero extra VRAM).
+    # Tight 32k / batch=max regime: peak near 125 GiB -> 0 budget -> 100% Tier-F (zero extra VRAM).
     b_tight = compute_available_budget_bytes(
-        total_mem=total, peak_alloc=115 * gib, peak_reserved=116 * gib, non_torch_bytes=2 * gib, is_ep=False
+        total_mem=total, peak_alloc=124 * gib, peak_reserved=125 * gib, non_torch_bytes=2 * gib, is_ep=False
     )
     assert b_tight == 0
     assert solve_tape_sac_tiers(t0_16k, t2_16k, g0, g2, b_tight) == (TIER_F,) * 48
 
-    # EP budget is strictly tighter than dense budget (72% vs 80%).
+    # EP budget is strictly tighter than dense budget (72% vs 89%).
     b_ep = compute_available_budget_bytes(
         total_mem=total, peak_alloc=80 * gib, peak_reserved=80 * gib, non_torch_bytes=4 * gib, is_ep=True
     )
@@ -4596,16 +4605,435 @@ if use_cuda:
                 if diff > 6e-2:
                     findings.append(f"rel_al{{int(aligned)}}_{{case_name}}_{{tag}}={{diff:.2e}}")
 
+# 4. Barrier-hoisted tiled AttnRes (M_PAD=8, Q=4) and fused-du single-pass AttnRes backward parity.
+for q_first in (False, True):
+    bs_r = (torch.randn((1, 8, 5, 256), generator=gen) * 0.4).to(device=dev, dtype=torch.bfloat16)
+    p_r = (torch.randn((1, 8, 256), generator=gen) * 0.4).to(device=dev, dtype=torch.bfloat16)
+    q_r = (torch.randn((4, 256), generator=gen) * 0.3).to(device=dev, dtype=torch.bfloat16)
+    cot_shape = (4, 1, 8, 256) if q_first else (1, 8, 4, 256)
+    cot_ar = (torch.randn(cot_shape, generator=gen) * 0.4).to(device=dev, dtype=torch.float32)
+
+    bs0, p0, q0 = bs_r.clone().requires_grad_(True), p_r.clone().requires_grad_(True), q_r.clone().requires_grad_(True)
+    y0 = res._eager_attention_residual(bs0, p0, q0, 1e-6)
+    if q_first:
+        y0 = y0.movedim(-2, 0).contiguous()
+    g0 = torch.autograd.grad(y0, (bs0, p0, q0), cot_ar)
+
+    bs1, p1, q1 = bs_r.clone().requires_grad_(True), p_r.clone().requires_grad_(True), q_r.clone().requires_grad_(True)
+    y1 = res._Inkling2AttentionResidual.apply(bs1, p1, q1, 1e-6, q_first)
+    g1 = torch.autograd.grad(y1, (bs1, p1, q1), cot_ar)
+    for tag, a, b in zip(("y", "dbs", "dp", "dq"), (y1, *g1), (y0, *g0), strict=True):
+        diff = float((a.float() - b.float()).abs().max().item())
+        if diff > 4e-2:
+            findings.append(f"attnres_tiled_qf{{int(q_first)}}_{{tag}}={{diff:.2e}}")
+
+# Single-pass Q=1 FUSE_NORM=True/False backward parity after du/dx register fusion.
+bs_s = (torch.randn((1, 8, 3, 256), generator=gen) * 0.4).to(device=dev, dtype=torch.bfloat16)
+p_s = (torch.randn((1, 8, 256), generator=gen) * 0.4).to(device=dev, dtype=torch.bfloat16)
+q_s = (torch.randn((1, 256), generator=gen) * 0.3).to(device=dev, dtype=torch.bfloat16)
+nw_s = (torch.randn((1, 256), generator=gen) * 0.3 + 1.0).to(device=dev, dtype=torch.bfloat16)
+cot_s = (torch.randn((1, 8, 1, 256), generator=gen) * 0.4).to(device=dev, dtype=torch.bfloat16)
+bs0, p0, q0, nw0 = [t.clone().requires_grad_(True) for t in (bs_s, p_s, q_s, nw_s)]
+y0 = res.eager_rmsnorm_cast(res._eager_attention_residual(bs0, p0, q0, 1e-6), nw0, 1e-5, torch.bfloat16)
+g0 = torch.autograd.grad(y0, (bs0, p0, q0, nw0), cot_s)
+bs1, p1, q1, nw1 = [t.clone().requires_grad_(True) for t in (bs_s, p_s, q_s, nw_s)]
+y1 = res._Inkling2AttentionResidualFusedNorm.apply(bs1, p1, q1, nw1, 1e-6, 1e-5, torch.bfloat16, False)
+g1 = torch.autograd.grad(y1, (bs1, p1, q1, nw1), cot_s)
+for tag, a, b in zip(("y", "dbs", "dp", "dq", "dnw"), (y1, *g1), (y0, *g0), strict=True):
+    diff = float((a.float() - b.float()).abs().max().item())
+    if diff > 4e-2:
+        findings.append(f"attnres_sp_q1_{{tag}}={{diff:.2e}}")
+
+# 5. SM90 ptxas -v spill audit on barrier-hoisted _attn_res_fwd_kernel (zero spills required).
+if use_cuda and torch.cuda.get_device_capability(dev)[0] == 9:
+    import importlib as _imp, re as _re, shutil as _shutil, subprocess as _sp, tempfile as _tf
+    ptxas = None
+    try:
+        ptxas = _imp.import_module("triton.backends.nvidia.compiler").path_to_ptxas()[0]
+    except Exception:
+        ptxas = _shutil.which("ptxas")
+    if ptxas:
+        for k_name, fn_obj in (
+            ("attn_res_fwd_m8q4", res._attn_res_fwd_kernel),
+            ("rel_attn_fwd_d128", ra._rel_attn_fwd_kernel),
+            ("rel_attn_bwd_dq_d128", ra._rel_attn_bwd_dq_kernel),
+            ("rel_attn_bwd_dkdv_d128", ra._rel_attn_bwd_dk_dv_kernel),
+        ):
+            cache = getattr(fn_obj, "cache", None)
+            compiled_items = []
+            if isinstance(cache, dict):
+                for sub in cache.values():
+                    if isinstance(sub, dict):
+                        compiled_items.extend(sub.values())
+                    else:
+                        compiled_items.append(sub)
+            for item in compiled_items[:1]:
+                asm = getattr(item, "asm", None)
+                ptx = asm.get("ptx") if isinstance(asm, dict) else None
+                if not ptx:
+                    continue
+                with _tf.TemporaryDirectory() as td:
+                    ptx_p = os.path.join(td, f"{{k_name}}.ptx")
+                    cubin_p = os.path.join(td, f"{{k_name}}.cubin")
+                    with open(ptx_p, "w", encoding="utf-8") as fh:
+                        fh.write(ptx)
+                    proc = _sp.run(
+                        [ptxas, "-v", "--gpu-name=sm_90a", ptx_p, "-o", cubin_p],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    out_txt = (proc.stdout or "") + (proc.stderr or "")
+                    m = _re.search(r"(\\d+)\\s+bytes spill stores,\\s+(\\d+)\\s+bytes spill loads", out_txt)
+                    if m and k_name == "attn_res_fwd_m8q4":
+                        st, ld = int(m.group(1)), int(m.group(2))
+                        if st != 0 or ld != 0:
+                            findings.append(f"ptxas_spill_{{k_name}}=st{{st}}_ld{{ld}}")
+
 print({_WAVE5_TRITON_MARKER!r} + "|".join(findings))
 """
 
 
 def test_wave5_triton_kernels_parity_interpreted_or_cuda():
-    """All Wave 5 Triton kernels (zero-spill tiled QKV MessageGate backward at H=1536, fused ShortConv + L2Clip/RMSNorm
-    in BSHD/BHSD layouts, and aligned/unaligned in-place WGMMA relative attention) match exact eager references."""
+    """All Wave 5/6 Triton kernels (zero-spill tiled QKV MessageGate backward at H=1536, fused ShortConv + L2Clip/RMSNorm
+    in BSHD/BHSD layouts, aligned/unaligned in-place WGMMA relative attention, and barrier-hoisted AttnRes) match
+    exact eager references and compile cleanly."""
     if not _has_real_triton():
         pytest.skip("Triton unavailable on this host")
     assert probe_findings(_WAVE5_TRITON_PROBE, _WAVE5_TRITON_MARKER) == []
+
+
+def test_wave6_cuda_graph_runner_allows_mlp_hooks_and_accounts_pool_bytes(monkeypatch):
+    """``_check_single_gpu_plain_model`` exempts eager Seam-2 ``layer.mlp`` / ``layer.mlp.gate`` hooks (such as
+    ``MoEMetricsCallback``), still rejects hooks on captured Pieces A/B/C submodules with explicit diagnostics, and
+    ``TapeSACStepContext`` subtracts ``graph_captured_bytes`` from the emergency VRAM ratio check."""
+
+    class _FakeGate(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.zeros(4, 4))
+
+    class _FakeMLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate = _FakeGate()
+
+    class _FakeLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = nn.Linear(4, 4, bias=False)
+            self.input_layernorm = nn.Linear(4, 4, bias=False)
+            self.mlp = _FakeMLP()
+
+    layer = _FakeLayer()
+    # Pretend parameters are CUDA tensors on CPU test hosts so hook-scoping logic is exercised directly.
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+
+    # Hooks on eager Seam-2 layer.mlp and layer.mlp.gate MUST be allowed.
+    h_gate = layer.mlp.gate.register_forward_hook(lambda m, i, o: o)
+    h_mlp = layer.mlp.register_forward_hook(lambda m, i, o: o)
+    try:
+        ok, reason = cuda_graph_blocks._check_single_gpu_plain_model([layer])
+        assert ok is True and reason == ""
+        assert cuda_graph_blocks._is_single_gpu_plain_model([layer]) is True
+
+        # Hook on a captured Piece A submodule (self_attn) MUST still be rejected with an explicit diagnostic reason.
+        h_attn = layer.self_attn.register_forward_hook(lambda m, i, o: o)
+        try:
+            ok_attn, reason_attn = cuda_graph_blocks._check_single_gpu_plain_model([layer])
+            assert ok_attn is False
+            assert "layers[0].self_attn" in reason_attn
+        finally:
+            h_attn.remove()
+
+        # Hook on the layer root itself MUST still be rejected.
+        h_root = layer.register_forward_pre_hook(lambda m, i: i)
+        try:
+            ok_root, reason_root = cuda_graph_blocks._check_single_gpu_plain_model([layer])
+            assert ok_root is False
+            assert "layers[0]" in reason_root
+        finally:
+            h_root.remove()
+    finally:
+        h_gate.remove()
+        h_mlp.remove()
+
+    # Pool accounting: runner exposes 0 when uncaptured, non-zero when captured, and 0 after invalidate().
+    runner = cuda_graph_blocks.Inkling2StaticGraphRunner(allow_cpu_for_test=True)
+    assert runner.captured_pool_bytes == 0 and runner.captured_extra_bytes == 0
+    runner._captured = True
+    runner._captured_pool_bytes = 8 << 30
+    runner._captured_extra_bytes = 1 << 30
+    assert runner.captured_pool_bytes == (8 << 30)
+    assert runner.captured_extra_bytes == (1 << 30)
+    runner.invalidate()
+    assert runner.captured_pool_bytes == 0 and runner.captured_extra_bytes == 0
+
+    # TapeSACStepContext emergency brake subtracts graph_captured_bytes from the fraction check while preserving
+    # the hard physical free-memory floor.
+    gib = 1 << 30
+    total = 140 * gib
+    dummy_backbone = nn.Linear(4, 4)
+    ctrl = TapeSACController(dummy_backbone, allow_cpu_for_testing=True, manual_tiers=(TIER_0,))
+    ctrl._single_rank = True
+
+    class _FakeLayerGC(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gradient_checkpointing = True
+            self._tape_sac_checkpoint_mlp = False
+
+    gc_layer = _FakeLayerGC()
+    seen_gc: list[bool] = []
+
+    def _rec_super(mod, *_a, **_kw):
+        seen_gc.append(mod.gradient_checkpointing)
+        return None
+
+    # Physical alloc = 132 GiB (8 GiB free < 10 GiB floor, > 92% of 140 GiB = 128.8 GiB):
+    # With 18 GiB captured graph pool + 1 GiB extra, eff_alloc = 115 GiB <= 128.8 GiB -> does NOT false-trigger!
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _dev: 132 * gib)
+    ctx_graph = TapeSACStepContext(
+        ctrl,
+        (TIER_0,),
+        is_calibrating=False,
+        device=torch.device("cuda:0"),
+        total_mem=total,
+        graph_captured_bytes=18 * gib,
+        graph_extra_bytes=1 * gib,
+    )
+    ctx_graph.run_layer(gc_layer, _rec_super, (), {})
+    assert seen_gc == [False]
+    assert ctx_graph.emergency_active is False
+
+    # Without captured graph pool at the same 132 GiB alloc (only 8 GiB free < EMERGENCY_BRAKE_MIN_FREE_BYTES):
+    # eff_alloc = 132 GiB > EMERGENCY_BRAKE_FRACTION * 140 GiB -> emergency brake MUST fire (TIER_F).
+    assert 132 * gib > int(total * EMERGENCY_BRAKE_FRACTION)
+    assert (total - 132 * gib) < EMERGENCY_BRAKE_MIN_FREE_BYTES
+    seen_gc.clear()
+    ctx_eager = TapeSACStepContext(
+        ctrl,
+        (TIER_0,),
+        is_calibrating=False,
+        device=torch.device("cuda:0"),
+        total_mem=total,
+        graph_captured_bytes=0,
+        graph_extra_bytes=0,
+    )
+    ctx_eager.run_layer(gc_layer, _rec_super, (), {})
+    assert seen_gc == [True]
+    assert ctx_eager.emergency_active is True
+
+
+def test_wave6_adamw_bf16_staging_pool_reuse_before_alloc(monkeypatch):
+    """``AdamWBF16`` ``_LaunchStagingPool`` reuses any completed slot BEFORE allocating a new pinned buffer (zero
+    ``cudaHostAlloc`` stalls after Step 1) and aligns hparams at 16-byte boundaries."""
+    for k in (1, 3, 17, 256):
+        idx_b, hp_off, hp_end = opt_mod._staging_byte_layout(k)
+        assert idx_b == opt_mod._INDEX_ROWS * k * 8
+        assert hp_off >= idx_b and hp_off % opt_mod._STAGING_ALIGN_BYTES == 0
+        assert hp_end == hp_off + opt_mod._HPARAM_ROWS * k * 4
+
+    alloc_count = [0]
+    sync_count = [0]
+
+    class _FakeEvent:
+        def __init__(self):
+            self.done = True
+
+        def query(self) -> bool:
+            return self.done
+
+        def synchronize(self) -> None:
+            sync_count[0] += 1
+            self.done = True
+
+    class _FakeSlot:
+        def __init__(self, device, capacity):
+            del device
+            alloc_count[0] += 1
+            self.capacity = capacity
+            self.event = _FakeEvent()
+            self.used = False
+
+    monkeypatch.setattr(opt_mod, "_LaunchStagingSlot", _FakeSlot)
+    monkeypatch.setattr(opt_mod, "_STAGING_POOL_SLOTS", 2)
+
+    pool = opt_mod._LaunchStagingPool(torch.device("cpu"))
+    s0 = pool.acquire(16)
+    assert alloc_count[0] == 1
+    s0.used = True
+    s0.event.done = True
+
+    # Completed slot 0 MUST be reused without allocating a second slot.
+    s0_again = pool.acquire(16)
+    assert s0_again is s0
+    assert alloc_count[0] == 1
+
+    # In-flight slot 0 forces allocating slot 1 (up to cap=2).
+    s0.event.done = False
+    s1 = pool.acquire(16)
+    assert s1 is not s0
+    assert alloc_count[0] == 2
+    s1.used = True
+    s1.event.done = False
+
+    # Pool full & all busy -> synchronizes oldest slot instead of allocating past cap.
+    s_reclaimed = pool.acquire(16)
+    assert alloc_count[0] == 2
+    assert sync_count[0] == 1
+    assert s_reclaimed in (s0, s1)
+
+
+def test_wave6_quack_sm90_zero_search_and_gather_then_direct(monkeypatch):
+    """SM90 zero-search fast path skips losing cooperative presets, keeps both TMA-gather and ``128x192_pp`` for
+    ``gather_a=True``, routes ``m_bkt <= 64`` straight to ``grouped_mm``, and dispatches ``gather_then_direct`` via
+    ``index_select`` + ``quack_direct(a_idx_i32=None)``."""
+    default_cfg = gmm_mod._SM90_QUACK_BY_NAME["128x192_pp"]
+    cands_plain = gmm_mod._direct_tile_candidates_for_device(9, default_cfg, gather_a=False, search=False)
+    assert [c.name for c in cands_plain] == ["128x192_pp"]
+
+    cands_gather = gmm_mod._direct_tile_candidates_for_device(9, default_cfg, gather_a=True, search=False)
+    assert [c.name for c in cands_gather] == ["128x192_pp_tmag", "128x192_pp"]
+    assert cands_gather[0].use_tma_gather is True
+    assert cands_gather[1].use_tma_gather is False
+
+    cands_search = gmm_mod._direct_tile_candidates_for_device(9, default_cfg, gather_a=True, search=True)
+    assert len(cands_search) == 1 + len(gmm_mod._SM90_QUACK_CANDIDATES)
+
+    monkeypatch.delenv("HALO_QUACK_SEARCH", raising=False)
+    assert gmm_mod._quack_search_enabled() is False
+    monkeypatch.setenv("HALO_QUACK_SEARCH", "1")
+    assert gmm_mod._quack_search_enabled() is True
+    monkeypatch.delenv("HALO_QUACK_SEARCH", raising=False)
+
+    # Verify gather_then_direct routes gathered tensor to _run_quack_direct_cached with a_idx_i32=None.
+    direct_calls: list[dict] = []
+
+    def _fake_run_direct(
+        cfg, a, b, out, *, direct_fns, cu_seqlens_m=None, cu_seqlens_k=None, a_idx_i32=None, batch_idx_permute=None
+    ):
+        del direct_fns, cu_seqlens_k, batch_idx_permute
+        direct_calls.append({"cfg": cfg.name, "a_shape": tuple(a.shape), "a_idx_is_none": a_idx_i32 is None})
+        offs = cu_seqlens_m[1:]
+        out.copy_(gmm_mod._ref_varlen_m(a, b, offs, a_idx_i32))
+        return out
+
+    fake_caps = gmm_mod.QuackGroupedCaps(
+        name="quack_direct(128x192_pp)",
+        gemm_fn=lambda *a, **kw: None,
+        out_as_kw=True,
+        extra_kwargs=(),
+        varlen_m_ok=True,
+        varlen_m_gather_a_ok=False,
+        varlen_k_ok=True,
+        varlen_k_gather_a_ok=False,
+        supports_batch_permute=False,
+        zeros_empty_varlen_k=True,
+        device_major=9,
+        direct_fns=(lambda *a, **kw: None, lambda *a, **kw: None),
+        default_tile_cfg=default_cfg,
+    )
+    monkeypatch.setattr(gmm_mod, "get_quack_grouped_caps", lambda _d, _dt: fake_caps)
+    monkeypatch.setattr(
+        gmm_mod,
+        "_select_quack_direct_tile",
+        lambda *_a, **_kw: gmm_mod._QuackDirectDecision("gather_then_direct", default_cfg),
+    )
+    monkeypatch.setattr(gmm_mod, "_run_quack_direct_cached", _fake_run_direct)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+
+    torch.manual_seed(606)
+    a = torch.randn((12, 32), dtype=torch.bfloat16)
+    b = torch.randn((2, 32, 16), dtype=torch.bfloat16)
+    offs = torch.tensor([5, 16], dtype=torch.int32)
+    a_idx = torch.tensor([0, 3, 1, 7, 2, 11, 4, 5, 6, 8, 9, 10, 0, 2, 4, 6], dtype=torch.int32)
+    got = gmm_mod.grouped_mm_varlen_m(a, b, offs, a_idx_i32=a_idx)
+    ref = gmm_mod._ref_varlen_m(a, b, offs, a_idx)
+    assert len(direct_calls) == 1
+    assert direct_calls[0] == {"cfg": "128x192_pp", "a_shape": (16, 32), "a_idx_is_none": True}
+    assert torch.allclose(got.float(), ref.float(), atol=1e-2, rtol=1e-2)
+
+
+def test_wave6_rel_attn_sm90_zero_search_defaults(monkeypatch):
+    """SM90 zero-search defaults match live H200 winners for both D=128 and D=64 without running cold micro-search."""
+    monkeypatch.delenv("HALO_INKLING2_REL_ATTN_BENCH", raising=False)
+    monkeypatch.delenv("HALO_INKLING2_REL_ATTN_ALIGNED_BIAS", raising=False)
+    assert rel_mod._rel_attn_bench_enabled() is False
+
+    monkeypatch.setattr(rel_mod, "_device_capability", lambda _dev: (9, 0))
+    p128 = rel_mod._default_rel_attn_profile(torch.bfloat16, torch.device("cuda:0"), head_dim=128)
+    assert p128 == rel_mod._RelAttnProfile((128, 64, 8, 3), (128, 64, 8, 3), (64, 64, 8, 2), False)
+
+    p64 = rel_mod._default_rel_attn_profile(torch.bfloat16, torch.device("cuda:0"), head_dim=64)
+    assert p64 == rel_mod._RelAttnProfile((128, 64, 8, 3), (128, 64, 8, 3), (64, 64, 4, 3), False)
+
+    monkeypatch.setenv("HALO_INKLING2_REL_ATTN_BENCH", "1")
+    assert rel_mod._rel_attn_bench_enabled() is True
+
+
+def test_wave6_tape_sac_bounded_d2h_backpressure(monkeypatch):
+    """``_OffloadSession.enqueue_d2h`` enforces ``max_in_flight=2`` backpressure by synchronizing the oldest in-flight
+    D2H event before queueing a 3rd transfer (and skipping sync when already complete)."""
+    assert OFFLOAD_MAX_IN_FLIGHT_D2H == 2
+
+    created_events: list[_MockEvent] = []
+    sync_log: list[int] = []
+
+    class _MockEvent:
+        def __init__(self):
+            self.idx = len(created_events)
+            self.done = False
+            created_events.append(self)
+
+        def record(self, _stream=None):
+            pass
+
+        def query(self) -> bool:
+            return self.done
+
+        def synchronize(self) -> None:
+            sync_log.append(self.idx)
+            self.done = True
+
+    class _MockStream:
+        def wait_event(self, _evt):
+            pass
+
+    @contextlib.contextmanager
+    def _mock_stream_ctx(_stream):
+        yield
+
+    monkeypatch.setattr(torch.cuda, "Event", _MockEvent)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _dev: _MockStream())
+    monkeypatch.setattr(torch.cuda, "stream", _mock_stream_ctx)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, _s: None)
+
+    pool = _PinnedHostOffloadPool(torch.device("cpu"))
+    assert pool.ensure_capacity(4, 256, 1 << 20)
+    pool.is_cuda = True
+    pool._d2h_stream = _MockStream()
+
+    sess = _OffloadSession(pool, max_in_flight_d2h=2)
+    t = torch.ones((4, 8), dtype=torch.bfloat16)
+
+    # Transfers 0 and 1 queue without any host synchronize.
+    assert sess.enqueue_d2h(t) is not None
+    assert sess.enqueue_d2h(t) is not None
+    assert len(sess._in_flight_d2h_evts) == 2
+    assert sync_log == []
+
+    # Transfer 2 MUST synchronize oldest in-flight D2H event (slot 0) before queueing.
+    evt0 = sess._in_flight_d2h_evts[0]
+    assert sess.enqueue_d2h(t) is not None
+    assert len(sess._in_flight_d2h_evts) == 2
+    assert sync_log == [evt0.idx]
+
+    # Mark next oldest (slot 1) already complete -> Transfer 3 MUST NOT synchronize.
+    sess._in_flight_d2h_evts[0].done = True
+    assert sess.enqueue_d2h(t) is not None
+    assert len(sess._in_flight_d2h_evts) == 2
+    assert sync_log == [evt0.idx]
 
 
 if __name__ == "__main__":

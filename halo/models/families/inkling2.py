@@ -4,9 +4,11 @@ softcapped SwiGLU, valid-row compacted softcapped LM head, and fused/batched LoR
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import inspect
+import logging
 import math
 from collections.abc import Callable
 
@@ -110,6 +112,8 @@ try:
     from peft.tuners.lora.layer import Linear as _PeftLoraLinear
 except ImportError:
     _PeftLoraLinear = None
+
+logger = logging.getLogger(__name__)
 
 # ``Inkling2TopKRouter``'s renormalization floor.
 _TOPK_WEIGHT_NORM_EPS = 1e-20
@@ -1694,7 +1698,16 @@ def _text_model_tape_sac_forward(upstream):
         probe = inputs_embeds if isinstance(inputs_embeds, torch.Tensor) else input_ids
         if not isinstance(probe, torch.Tensor):
             return upstream(self, *args, **kwargs)
-        ctx = get_or_create_tape_sac_controller(self).begin_forward(self, probe, cache=cache)
+        existing_runner = getattr(self, "_halo_inkling2_graph_runner", None)
+        graph_captured_bytes = existing_runner.captured_pool_bytes if existing_runner is not None else 0
+        graph_extra_bytes = existing_runner.captured_extra_bytes if existing_runner is not None else 0
+        ctx = get_or_create_tape_sac_controller(self).begin_forward(
+            self,
+            probe,
+            cache=cache,
+            graph_captured_bytes=graph_captured_bytes,
+            graph_extra_bytes=graph_extra_bytes,
+        )
         layers = getattr(self, "layers", None)
         if ctx is None:
             all_uncheckpointed = bool(layers) and all(
@@ -1739,6 +1752,12 @@ def _text_model_tape_sac_forward(upstream):
                         if isinstance(last_h, torch.Tensor):
                             active_runner.track_step_output(last_h)
                     return out
+            if existing_runner is not None and existing_runner.is_captured and not ctx.all_uncheckpointed:
+                # 1-way hysteresis: immediately release captured graphs when TapeSAC downgrades tiers.
+                existing_runner.invalidate(abandon=True)
+                if probe.is_cuda:
+                    with contextlib.suppress(Exception):
+                        torch.cuda.empty_cache()
             return upstream(self, *args, **kwargs)
 
     forward._halo_tape_sac_wrapped = True
@@ -2171,8 +2190,11 @@ def _build_inkling2_call_pieces(
             if mg is not None:
                 for p in mg.parameters():
                     covered_ids.add(id(p))
-    for p in layer.parameters():
+    for p_name, p in layer.named_parameters():
         if p.requires_grad and id(p) not in covered_ids:
+            logger.info(
+                f"Inkling2StaticGraphRunner call_idx={obs.call_idx} skipped: uncovered trainable param '{p_name}'"
+            )
             return None
 
     is_full = obs.is_full
@@ -2324,9 +2346,11 @@ def _run_fused_decoder_layer(
                         position_ids=position_ids,
                     )
                     return next_hidden
-                runner.abort_observation()
+                runner.abort_observation(
+                    f"call_idx={call_idx} pre_piece_none={pre is None} or unsupported relative_attn"
+                )
         else:
-            runner.abort_observation()
+            runner.abort_observation(f"call_idx={call_idx} ineligible for piecewise decoder layer")
 
     dtype = hidden_states.dtype
     block_residual = hidden_states

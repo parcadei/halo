@@ -28,6 +28,7 @@ GROUPED_MM_SMALL_TILE_DIM = 128
 
 QUACK_GROUPED_MM_ENV = "HALO_QUACK_GROUPED_MM"
 QUACK_TUNED_ENV = "HALO_QUACK_TUNED"
+QUACK_SEARCH_ENV = "HALO_QUACK_SEARCH"
 _QUACK_DTYPES = (torch.bfloat16, torch.float16)
 _QUACK_PROBE_ATOL = 5e-2
 _QUACK_OFFS_META_ATTR = "_halo_quack_offs_meta"
@@ -59,6 +60,20 @@ _SM90_QUACK_CANDIDATES: tuple[_QuackTileConfig, ...] = (
     _QuackTileConfig("128x128_pp", 128, 128, 2, 1, True),
 )
 _SM90_QUACK_BY_NAME: dict[str, _QuackTileConfig] = {cfg.name: cfg for cfg in _SM90_QUACK_CANDIDATES}
+_SM90_QUACK_TMA_GATHER_CFG = _QuackTileConfig("128x192_pp_tmag", 128, 192, 2, 1, True, use_tma_gather=True)
+
+
+@dataclass(frozen=True)
+class _QuackDirectDecision:
+    """Selected dispatch strategy for a direct QuACK grouped GEMM shape bucket.
+
+    - ``"direct"``: call ``quack.gemm`` directly (including ``A_idx`` when present, e.g. TMA gather).
+    - ``"gather_then_direct"``: ``index_select`` rows first, then call ``quack.gemm`` with ``A_idx=None``
+      (reusing the compiled ``gather_a=False`` symbolic plan instead of falling back to ``F.grouped_mm``).
+    - ``"grouped_mm"``: fall back to ``F.grouped_mm``."""
+
+    mode: str
+    cfg: _QuackTileConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -107,8 +122,8 @@ _quack_cfg_logged: set[tuple[Any, ...]] = set()
 # Symbolic-layout plan cache for ``quack.gemm.gemm`` + ``run_gemm_plan`` (keyed strictly on layout metadata,
 # never dynamic row counts -> zero cache misses across dynamic MoE routing shapes).
 _quack_direct_plan_cache: dict[tuple[Any, ...], object] = {}
-# Selected winning direct preset per shape bucket: _QuackTileConfig or None (when F.grouped_mm wins).
-_quack_direct_choice_cache: dict[tuple[Any, ...], _QuackTileConfig | None] = {}
+# Selected winning direct dispatch decision per shape bucket.
+_quack_direct_choice_cache: dict[tuple[Any, ...], _QuackDirectDecision] = {}
 _quack_direct_choice_logged: set[tuple[Any, ...]] = set()
 _quack_direct_fns_cache: tuple[Callable[..., Any], Callable[..., Any]] | None = None
 _quack_direct_checked: bool = False
@@ -122,6 +137,13 @@ def quack_grouped_mm_enabled() -> bool:
 def _quack_tuned_enabled() -> bool:
     """Whether QuACK online autotuner (``gemm_tuned``) is explicitly opted in via ``HALO_QUACK_TUNED=1``."""
     return os.environ.get(QUACK_TUNED_ENV, "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _quack_search_enabled() -> bool:
+    """Whether full 5-config SM90 QuACK preset sweep is opted in via ``HALO_QUACK_SEARCH=1`` (default uses the
+    live-verified SM90 fast path: ``grouped_mm`` at ``m_bkt <= 64`` and targeted ``128x192_pp`` / TMA-gather probes at
+    ``m_bkt >= 128``, eliminating ~40s of losing cooperative-config cold compiles)."""
+    return os.environ.get(QUACK_SEARCH_ENV, "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _ensure_offs_i32(offs: torch.Tensor) -> torch.Tensor:
@@ -319,10 +341,20 @@ def _default_tile_config_for_device(device: torch.device) -> _QuackTileConfig:
 
 
 def _direct_tile_candidates_for_device(
-    device_major: int, default_cfg: _QuackTileConfig
+    device_major: int,
+    default_cfg: _QuackTileConfig,
+    *,
+    gather_a: bool = False,
+    search: bool = False,
 ) -> tuple[_QuackTileConfig, ...]:
     if device_major == 9:
-        return _SM90_QUACK_CANDIDATES
+        if search:
+            return (_SM90_QUACK_TMA_GATHER_CFG, *_SM90_QUACK_CANDIDATES) if gather_a else _SM90_QUACK_CANDIDATES
+        # Keep both TMA-gather and plain 128x192_pp (already compiled during probe; beats grouped_mm by -27%..-31% at
+        # m_bkt>=512) while skipping the 4 losing cooperative/small configs.
+        if gather_a:
+            return (_SM90_QUACK_TMA_GATHER_CFG, _SM90_QUACK_BY_NAME["128x192_pp"])
+        return (_SM90_QUACK_BY_NAME["128x192_pp"],)
     return (default_cfg,)
 
 
@@ -444,11 +476,20 @@ def _select_quack_direct_tile(
     cu_seqlens: torch.Tensor,
     a_idx_i32: torch.Tensor | None,
     lpt_perm: torch.Tensor | None,
-) -> _QuackTileConfig | None:
-    """Micro-select the fastest parity-verified SM90+ 2-WG direct QuACK tile config head-to-head against
-    ``F.grouped_mm`` (~20-40 ms once per shape bucket, 0 s autotune tax); returns ``None`` if ``F.grouped_mm`` wins."""
+) -> _QuackDirectDecision:
+    """Select the fastest parity-verified SM90+ 2-WG direct QuACK strategy head-to-head against ``F.grouped_mm``.
+
+    On SM90 (``HALO_QUACK_SEARCH=0`` default):
+    - ``m_bkt <= 64`` routes straight to ``F.grouped_mm`` with zero cold compiles.
+    - ``m_bkt >= 128, gather_a=False`` runs a 2-way ``128x192_pp`` vs ``F.grouped_mm`` check (1 compile vs 5).
+    - ``m_bkt >= 128, gather_a=True`` compares ``128x192_pp_tmag`` (``use_tma_gather=True``),
+      ``gather + 128x192_pp`` (reusing the compiled ``gather_a=False`` plan), and ``F.grouped_mm``."""
     if caps.direct_fns is None or caps.default_tile_cfg is None or not a.is_cuda:
-        return caps.default_tile_cfg
+        return (
+            _QuackDirectDecision("direct", caps.default_tile_cfg)
+            if caps.default_tile_cfg is not None
+            else _QuackDirectDecision("grouped_mm", None)
+        )
     dev_idx = a.device.index if a.device.index is not None else torch.cuda.current_device()
     num_experts = int(offs_i32.shape[0])
     if op_kind == "m":
@@ -460,25 +501,58 @@ def _select_quack_direct_tile(
         k_dim, n_dim = int(a.shape[0]), int(b.shape[1])
         b_n_major = False
     m_bucket = _m_avg_bucket(total_m, num_experts)
-    key = (id(caps.direct_fns[0]), dev_idx, a.dtype, op_kind, m_bucket, k_dim, n_dim, b_n_major, a_idx_i32 is not None)
+    gather_a = a_idx_i32 is not None
+    full_search = _quack_search_enabled()
+    key = (
+        id(caps.direct_fns[0]),
+        dev_idx,
+        a.dtype,
+        op_kind,
+        m_bucket,
+        k_dim,
+        n_dim,
+        b_n_major,
+        gather_a,
+        full_search,
+    )
     if key in _quack_direct_choice_cache:
         return _quack_direct_choice_cache[key]
-    if torch.cuda.is_current_stream_capturing():
-        return caps.default_tile_cfg
 
-    candidates = _direct_tile_candidates_for_device(caps.device_major, caps.default_tile_cfg)
+    # Zero-search SM90 fast exit for small token-per-expert buckets where F.grouped_mm consistently wins.
+    if caps.device_major == 9 and m_bucket <= 64 and not full_search:
+        decision = _QuackDirectDecision("grouped_mm", None)
+        _quack_direct_choice_cache[key] = decision
+        if key not in _quack_direct_choice_logged:
+            _quack_direct_choice_logged.add(key)
+            logger.info(
+                f"QuACK direct SM90 default for varlen_{op_kind} (K={k_dim}, N={n_dim}, m_bkt={m_bucket}, "
+                f"b_nmaj={b_n_major}, gather_a={gather_a}): grouped_mm (zero-search small-M fast path)"
+            )
+        return decision
+
+    if torch.cuda.is_current_stream_capturing():
+        direct_gather_ok = caps.varlen_m_gather_a_ok if op_kind == "m" else caps.varlen_k_gather_a_ok
+        if gather_a and not direct_gather_ok:
+            return _QuackDirectDecision("gather_then_direct", caps.default_tile_cfg)
+        return _QuackDirectDecision("direct", caps.default_tile_cfg)
+
+    candidates = _direct_tile_candidates_for_device(
+        caps.device_major, caps.default_tile_cfg, gather_a=gather_a, search=full_search
+    )
     perm_arg = lpt_perm if caps.supports_batch_permute else None
-    best_cfg: _QuackTileConfig | None = None
+    best_decision = _QuackDirectDecision("grouped_mm", None)
     best_name = "grouped_mm"
     best_ms = float("inf")
     gmm_ms = float("inf")
+    can_plain_direct = caps.varlen_m_ok if op_kind == "m" else caps.varlen_k_ok
+    can_gather_direct = caps.varlen_m_gather_a_ok if op_kind == "m" else caps.varlen_k_gather_a_ok
 
     with torch.no_grad(), torch.amp.autocast("cuda", enabled=False):
         ref = _ref_varlen_m(a, b, offs_i32, a_idx_i32) if op_kind == "m" else _ref_varlen_k(a, b, offs_i32, a_idx_i32)
         t0 = torch.cuda.Event(enable_timing=True)
         t1 = torch.cuda.Event(enable_timing=True)
 
-        # Benchmark F.grouped_mm baseline head-to-head (including A_idx gather when present).
+        # 1. Benchmark F.grouped_mm baseline head-to-head (including A_idx gather when present).
         if hasattr(F, "grouped_mm"):
             try:
 
@@ -501,7 +575,10 @@ def _select_quack_direct_tile(
             except Exception:
                 gmm_ms = float("inf")
 
+        # 2. Benchmark direct QuACK candidates (including use_tma_gather=True when gather_a=True).
         for cfg in candidates:
+            if gather_a and not cfg.use_tma_gather and not can_gather_direct:
+                continue
             try:
                 if op_kind == "k" and not caps.zeros_empty_varlen_k:
                     out_buf.zero_()
@@ -551,21 +628,75 @@ def _select_quack_direct_tile(
                 ms = t0.elapsed_time(t1) / 3.0
                 if ms < best_ms:
                     best_ms = ms
-                    best_cfg = cfg
+                    best_decision = _QuackDirectDecision("direct", cfg)
                     best_name = f"quack_direct/{cfg.name}"
             except Exception:
                 continue
 
-    _quack_direct_choice_cache[key] = best_cfg
+        # 3. For gather_a=True, also compare index_select + direct QuACK(gather_a=False), reusing the compiled
+        # gather_a=False symbolic plan instead of falling back to slower F.grouped_mm.
+        if gather_a and can_plain_direct:
+            gather_cfg = _SM90_QUACK_BY_NAME["128x192_pp"] if caps.device_major == 9 else caps.default_tile_cfg
+            try:
+
+                def _run_gather_then_direct() -> torch.Tensor:
+                    assert a_idx_i32 is not None and caps.direct_fns is not None
+                    if op_kind == "m":
+                        src = a.index_select(0, a_idx_i32.long())
+                        return _run_quack_direct_cached(
+                            gather_cfg,
+                            src,
+                            b,
+                            out_buf,
+                            direct_fns=caps.direct_fns,
+                            cu_seqlens_m=cu_seqlens,
+                            a_idx_i32=None,
+                            batch_idx_permute=perm_arg,
+                        )
+                    src_t = a.t().index_select(0, a_idx_i32.long()).t()
+                    if not caps.zeros_empty_varlen_k:
+                        out_buf.zero_()
+                    return _run_quack_direct_cached(
+                        gather_cfg,
+                        src_t,
+                        b,
+                        out_buf,
+                        direct_fns=caps.direct_fns,
+                        cu_seqlens_k=cu_seqlens,
+                        a_idx_i32=None,
+                        batch_idx_permute=perm_arg,
+                    )
+
+                got_gd = _run_gather_then_direct()
+                if (
+                    torch.isfinite(got_gd).all()
+                    and float((got_gd.float() - ref.float()).abs().max().item()) <= _QUACK_PROBE_ATOL
+                ):
+                    _run_gather_then_direct()
+                    torch.cuda.synchronize(a.device)
+                    t0.record()
+                    for _ in range(3):
+                        _run_gather_then_direct()
+                    t1.record()
+                    torch.cuda.synchronize(a.device)
+                    gd_ms = t0.elapsed_time(t1) / 3.0
+                    if gd_ms < best_ms:
+                        best_ms = gd_ms
+                        best_decision = _QuackDirectDecision("gather_then_direct", gather_cfg)
+                        best_name = f"gather+quack_direct/{gather_cfg.name}"
+            except Exception:
+                pass
+
+    _quack_direct_choice_cache[key] = best_decision
     if key not in _quack_direct_choice_logged:
         _quack_direct_choice_logged.add(key)
         gmm_str = f"{gmm_ms * 1000.0:.1f} us" if gmm_ms < float("inf") else "n/a"
         logger.info(
             f"QuACK direct SM90+ preset selected for varlen_{op_kind} (K={k_dim}, N={n_dim}, m_bkt={m_bucket}, "
-            f"b_nmaj={b_n_major}, gather_a={a_idx_i32 is not None}): {best_name} "
+            f"b_nmaj={b_n_major}, gather_a={gather_a}): {best_name} "
             f"({best_ms * 1000.0:.1f} us vs grouped_mm {gmm_str})"
         )
-    return best_cfg
+    return best_decision
 
 
 def _quack_presets_for_op(op_kind: str, m_bucket: int) -> tuple[tuple[int, int, int, int, bool], ...]:
@@ -1107,7 +1238,9 @@ def grouped_mm_varlen_m(
     ):
         caps = get_quack_grouped_caps(mat_a.device, mat_a.dtype)
         use_quack = caps.gemm_fn is not None and (
-            caps.varlen_m_gather_a_ok if a_idx_i32 is not None else caps.varlen_m_ok
+            caps.varlen_m_ok
+            if caps.direct_fns is not None
+            else (caps.varlen_m_gather_a_ok if a_idx_i32 is not None else caps.varlen_m_ok)
         )
         if use_quack:
             if cu_seqlens is None or (lpt_perm is None and caps.supports_batch_permute):
@@ -1123,7 +1256,7 @@ def grouped_mm_varlen_m(
             )
             out = torch.empty((total_m, mat_b.shape[-1]), device=mat_a.device, dtype=mat_a.dtype)
             if caps.direct_fns is not None:
-                chosen_cfg = _select_quack_direct_tile(
+                decision = _select_quack_direct_tile(
                     caps,
                     op_kind="m",
                     a=a_c,
@@ -1134,15 +1267,27 @@ def grouped_mm_varlen_m(
                     a_idx_i32=a_idx_i32,
                     lpt_perm=lpt_perm,
                 )
-                if chosen_cfg is not None:
+                if decision.mode == "direct" and decision.cfg is not None:
                     return _run_quack_direct_cached(
-                        chosen_cfg,
+                        decision.cfg,
                         a_c,
                         mat_b,
                         out,
                         direct_fns=caps.direct_fns,
                         cu_seqlens_m=cu_seqlens,
                         a_idx_i32=a_idx_i32,
+                        batch_idx_permute=lpt_perm if caps.supports_batch_permute else None,
+                    )
+                if decision.mode == "gather_then_direct" and decision.cfg is not None and a_idx_i32 is not None:
+                    src = a_c.index_select(0, a_idx_i32.long())
+                    return _run_quack_direct_cached(
+                        decision.cfg,
+                        src,
+                        mat_b,
+                        out,
+                        direct_fns=caps.direct_fns,
+                        cu_seqlens_m=cu_seqlens,
+                        a_idx_i32=None,
                         batch_idx_permute=lpt_perm if caps.supports_batch_permute else None,
                     )
             else:
@@ -1205,7 +1350,9 @@ def grouped_mm_varlen_k(
     ):
         caps = get_quack_grouped_caps(mat_a_t.device, mat_a_t.dtype)
         use_quack = caps.gemm_fn is not None and (
-            caps.varlen_k_gather_a_ok if a_idx_i32 is not None else caps.varlen_k_ok
+            caps.varlen_k_ok
+            if caps.direct_fns is not None
+            else (caps.varlen_k_gather_a_ok if a_idx_i32 is not None else caps.varlen_k_ok)
         )
         if use_quack:
             if cu_seqlens is None or (lpt_perm is None and caps.supports_batch_permute):
@@ -1230,7 +1377,7 @@ def grouped_mm_varlen_k(
                 else torch.zeros((num_experts, k_dim, n_dim), device=mat_a_t.device, dtype=mat_a_t.dtype)
             )
             if caps.direct_fns is not None:
-                chosen_cfg = _select_quack_direct_tile(
+                decision = _select_quack_direct_tile(
                     caps,
                     op_kind="k",
                     a=a_t_c,
@@ -1241,17 +1388,31 @@ def grouped_mm_varlen_k(
                     a_idx_i32=a_idx_i32,
                     lpt_perm=lpt_perm,
                 )
-                if chosen_cfg is not None:
+                if decision.mode == "direct" and decision.cfg is not None:
                     if not caps.zeros_empty_varlen_k:
                         out.zero_()
                     return _run_quack_direct_cached(
-                        chosen_cfg,
+                        decision.cfg,
                         a_t_c,
                         b_c,
                         out,
                         direct_fns=caps.direct_fns,
                         cu_seqlens_k=cu_seqlens,
                         a_idx_i32=a_idx_i32,
+                        batch_idx_permute=lpt_perm if caps.supports_batch_permute else None,
+                    )
+                if decision.mode == "gather_then_direct" and decision.cfg is not None and a_idx_i32 is not None:
+                    src_t = a_t_c.t().index_select(0, a_idx_i32.long()).t()
+                    if not caps.zeros_empty_varlen_k:
+                        out.zero_()
+                    return _run_quack_direct_cached(
+                        decision.cfg,
+                        src_t,
+                        b_c,
+                        out,
+                        direct_fns=caps.direct_fns,
+                        cu_seqlens_k=cu_seqlens,
+                        a_idx_i32=None,
                         batch_idx_permute=lpt_perm if caps.supports_batch_permute else None,
                     )
             else:

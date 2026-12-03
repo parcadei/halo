@@ -48,14 +48,15 @@ TIER_F = 3
 TAPE_SAC_ENV = "HALO_TAPE_SAC"
 TAPE_SAC_OFFLOAD_ENV = "HALO_TAPE_SAC_OFFLOAD"
 
-# Budget caps and safety floors (more conservative than static layer plans to absorb looped passes and EP routing skew).
-DENSE_BUDGET_FRACTION = 0.80
+# Budget caps and safety floors (EP keeps tighter headroom for routing skew; single-GPU dense safely utilizes up to
+# 89% HBM while preserving >= 11% / >= 10 GiB headroom alongside bounded max_in_flight=2 D2H backpressure).
+DENSE_BUDGET_FRACTION = 0.89
 EP_BUDGET_FRACTION = 0.72
-MIN_HEADROOM_BYTES = 8 << 30
-MIN_HEADROOM_FRACTION = 0.12
-EMERGENCY_BRAKE_FRACTION = 0.86
-# When static CUDA graphs are replaying, tolerate their small static buffer overhead as long as >= 12 GiB stays free.
-EMERGENCY_BRAKE_MIN_FREE_BYTES = 12 << 30
+MIN_HEADROOM_BYTES = 10 << 30
+MIN_HEADROOM_FRACTION = 0.11
+EMERGENCY_BRAKE_FRACTION = 0.92
+# When static CUDA graphs are replaying, tolerate their static pool overhead as long as >= 10 GiB stays physically free.
+EMERGENCY_BRAKE_MIN_FREE_BYTES = 10 << 30
 FRAGMENTATION_SAFETY_FACTOR = 1.05
 # Trigger dynamic re-solve whenever a step's token count exceeds the calibrated step by more than 5%.
 TOKEN_GROWTH_TOLERANCE = 1.05
@@ -64,6 +65,9 @@ TOKEN_GROWTH_TOLERANCE = 1.05
 OFFLOAD_HOST_FRACTION = 0.30
 OFFLOAD_MAX_HOST_BYTES = 64 << 30
 OFFLOAD_SLACK_FRACTION = 0.85
+# Bound in-flight D2H transfers to 2 layers ahead so CUDACachingAllocator reclaims record_stream blocks promptly
+# on 16k/32k runs without ever stalling PCIe overlap.
+OFFLOAD_MAX_IN_FLIGHT_D2H = 2
 _OFFLOAD_ALIGN = 4096
 _PCIE_BW_CACHE: dict[int, float] = {}
 
@@ -295,9 +299,11 @@ class _PinnedHostOffloadPool:
 class _OffloadSession:
     """Per-forward/backward double-buffered async offload ledger over a :class:`_PinnedHostOffloadPool`."""
 
-    def __init__(self, pool: _PinnedHostOffloadPool) -> None:
+    def __init__(self, pool: _PinnedHostOffloadPool, *, max_in_flight_d2h: int = OFFLOAD_MAX_IN_FLIGHT_D2H) -> None:
         self.pool = pool
         self.handles: list[_OffloadHandle] = []
+        self._max_in_flight_d2h: int = max(1, int(max_in_flight_d2h))
+        self._in_flight_d2h_evts: list[torch.cuda.Event] = []
         pool._session_gen += 1
         self._gen = pool._session_gen
         weakref.finalize(self, pool._clear_in_flight, self._gen)
@@ -318,6 +324,11 @@ class _OffloadSession:
         d2h_done_evt: torch.cuda.Event | None = None
         if pool.is_cuda:
             assert pool._d2h_stream is not None
+            # Drain oldest in-flight D2H transfer before queueing a 3rd so record_stream HBM blocks are freed promptly.
+            while len(self._in_flight_d2h_evts) >= self._max_in_flight_d2h:
+                oldest_evt = self._in_flight_d2h_evts.pop(0)
+                if not oldest_evt.query():
+                    oldest_evt.synchronize()
             cur_stream = torch.cuda.current_stream(pool.device)
             fwd_ready = torch.cuda.Event()
             fwd_ready.record(cur_stream)
@@ -330,6 +341,7 @@ class _OffloadSession:
             tensor.record_stream(pool._d2h_stream)
             d2h_done_evt = torch.cuda.Event()
             d2h_done_evt.record(pool._d2h_stream)
+            self._in_flight_d2h_evts.append(d2h_done_evt)
         else:
             host_view.copy_(tensor.detach())
         handle = _OffloadHandle(self, slot_idx, host_view, shape, dtype, nbytes, d2h_done_evt)
@@ -387,6 +399,7 @@ class _OffloadSession:
         handle.d2h_done_evt = None
         handle.h2d_done_evt = None
         if handle.slot_idx == 0:
+            self._in_flight_d2h_evts.clear()
             pool._clear_in_flight(self._gen)
 
 
@@ -675,6 +688,8 @@ class TapeSACStepContext:
         "_device",
         "_total_mem",
         "_offload_session",
+        "_graph_captured_bytes",
+        "_graph_extra_bytes",
     )
 
     def __init__(
@@ -686,6 +701,8 @@ class TapeSACStepContext:
         device: torch.device,
         total_mem: int,
         offload_session: _OffloadSession | None = None,
+        graph_captured_bytes: int = 0,
+        graph_extra_bytes: int = 0,
     ):
         self.controller = controller
         self.tiers = tiers
@@ -695,6 +712,8 @@ class TapeSACStepContext:
         self._device = device
         self._total_mem = total_mem
         self._offload_session = offload_session
+        self._graph_captured_bytes = max(0, int(graph_captured_bytes))
+        self._graph_extra_bytes = max(0, int(graph_extra_bytes))
 
     @property
     def active_call_idx(self) -> int:
@@ -729,23 +748,26 @@ class TapeSACStepContext:
             return self.controller._run_calibrated_tier_f(call_idx, layer, super_call, args, kwargs)
 
         tier = self.tiers[call_idx] if (self.tiers is not None and call_idx < len(self.tiers)) else TIER_F
-        if (
-            tier != TIER_F
-            and self._device.type == "cuda"
-            and self.controller._single_rank
-            and self._total_mem > 0
-            and (
-                self.emergency_active
-                or (
-                    torch.cuda.memory_allocated(self._device) > int(self._total_mem * EMERGENCY_BRAKE_FRACTION)
-                    and (self._total_mem - torch.cuda.memory_allocated(self._device)) < EMERGENCY_BRAKE_MIN_FREE_BYTES
+        if tier != TIER_F and self._device.type == "cuda" and self.controller._single_rank and self._total_mem > 0:
+            trigger_brake = self.emergency_active
+            if not trigger_brake:
+                cur_alloc = int(torch.cuda.memory_allocated(self._device))
+                # Subtract pinned CUDA-graph activation pool bytes (which replace eager activations rather than
+                # adding to them) when checking the fraction threshold while still enforcing the hard physical floor.
+                eff_alloc = (
+                    max(0, cur_alloc - self._graph_captured_bytes) + self._graph_extra_bytes
+                    if self._graph_captured_bytes > 0
+                    else cur_alloc
                 )
-            )
-        ):
-            if not self.emergency_active:
-                self.emergency_active = True
-                self.controller._log_emergency_brake(call_idx)
-            tier = TIER_F
+                trigger_brake = (
+                    eff_alloc > int(self._total_mem * EMERGENCY_BRAKE_FRACTION)
+                    and (self._total_mem - cur_alloc) < EMERGENCY_BRAKE_MIN_FREE_BYTES
+                )
+            if trigger_brake:
+                if not self.emergency_active:
+                    self.emergency_active = True
+                    self.controller._log_emergency_brake(call_idx)
+                tier = TIER_F
 
         if tier == TIER_F:
             return super_call(layer, *args, **kwargs)
@@ -1128,7 +1150,13 @@ class TapeSACController:
             return None
         return _OffloadSession(self._offload_pool)
 
-    def _tiers_for_tokens(self, cur_tokens: int, device: torch.device) -> tuple[int, ...]:
+    def _tiers_for_tokens(
+        self,
+        cur_tokens: int,
+        device: torch.device,
+        *,
+        graph_extra_bytes: int = 0,
+    ) -> tuple[int, ...]:
         if self._manual_tiers is not None:
             return self._manual_tiers
         assert self._base_tiers is not None
@@ -1142,7 +1170,7 @@ class TapeSACController:
         scaled_t0 = [int(c * ratio) for c in self._cal_tier0_bytes]
         scaled_t2 = [int(c * ratio) for c in self._cal_tier2_bytes]
         scaled_off = [int(c * ratio) for c in self._cal_offload_bytes]
-        extra_base = int((ratio - 1.0) * self._cal_step_act_bytes)
+        extra_base = int((ratio - 1.0) * self._cal_step_act_bytes) + max(0, int(graph_extra_bytes))
         eff_budget = max(0, self._cal_budget_bytes - extra_base)
         return solve_tape_sac_tiers(
             scaled_t0,
@@ -1162,8 +1190,13 @@ class TapeSACController:
         hidden: torch.Tensor,
         *,
         cache: object = None,
+        graph_captured_bytes: int = 0,
+        graph_extra_bytes: int = 0,
     ) -> TapeSACStepContext | None:
-        """Open a per-forward TapeSAC context when eligible, or return ``None`` for zero-overhead pass-through."""
+        """Open a per-forward TapeSAC context when eligible, or return ``None`` for zero-overhead pass-through.
+
+        ``graph_captured_bytes`` and ``graph_extra_bytes`` carry pinned CUDA-graph pool sizes so Step-4+ emergency
+        checks and dynamic rescaling never double-count captured activations."""
         if not self._is_eligible(backbone, hidden, cache):
             return None
 
@@ -1179,6 +1212,8 @@ class TapeSACController:
                 device=device,
                 total_mem=self._total_mem,
                 offload_session=off_sess,
+                graph_captured_bytes=graph_captured_bytes,
+                graph_extra_bytes=graph_extra_bytes,
             )
 
         self._poll_optimizer_step(backbone)
@@ -1219,7 +1254,7 @@ class TapeSACController:
                 )
 
         if self._phase == "active" and self._base_tiers is not None:
-            step_tiers = self._tiers_for_tokens(cur_tokens, device)
+            step_tiers = self._tiers_for_tokens(cur_tokens, device, graph_extra_bytes=graph_extra_bytes)
             off_sess = self._begin_offload_session(step_tiers, device, cur_tokens)
             return TapeSACStepContext(
                 self,
@@ -1228,6 +1263,8 @@ class TapeSACController:
                 device=device,
                 total_mem=self._total_mem,
                 offload_session=off_sess,
+                graph_captured_bytes=graph_captured_bytes,
+                graph_extra_bytes=graph_extra_bytes,
             )
 
         return None

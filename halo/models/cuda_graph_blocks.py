@@ -74,21 +74,38 @@ def _has_any_hooks(module: nn.Module) -> bool:
     )
 
 
-def _is_single_gpu_plain_model(layers: Sequence[nn.Module]) -> bool:
-    """Strictly restrict static CUDA Graphs to single-GPU non-FSDP2/non-DTensor/hook-free models."""
+def _check_single_gpu_plain_model(layers: Sequence[nn.Module]) -> tuple[bool, str]:
+    """Verify static CUDA Graph eligibility on single-GPU plain CUDA models.
+
+    Hook checks apply ONLY to the layer root and captured Pieces A/B/C submodules, excluding ``layer.mlp`` (and its
+    children such as ``layer.mlp.gate`` / ``layer.mlp.experts``), which execute eagerly in Seam 2 outside every CUDA
+    graph and legitimately host router/MoE metric hooks."""
     if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
-        return False
-    for layer in layers:
-        for sub in layer.modules():
+        return False, f"distributed world_size={dist.get_world_size()} > 1"
+    for layer_idx, layer in enumerate(layers):
+        for name, sub in layer.named_modules():
+            if name == "mlp" or name.startswith("mlp."):
+                continue
             if _has_any_hooks(sub):
-                return False
-        for param in layer.parameters():
-            if _is_dtensor(param) or not param.is_cuda:
-                return False
-        for buf in layer.buffers():
-            if _is_dtensor(buf) or buf.requires_grad:
-                return False
-    return True
+                loc = f"layers[{layer_idx}].{name}" if name else f"layers[{layer_idx}]"
+                return False, f"module hook on captured submodule {loc}"
+        for p_name, param in layer.named_parameters():
+            if _is_dtensor(param):
+                return False, f"DTensor parameter layers[{layer_idx}].{p_name}"
+            if not param.is_cuda:
+                return False, f"non-CUDA parameter layers[{layer_idx}].{p_name} ({param.device})"
+        for b_name, buf in layer.named_buffers():
+            if _is_dtensor(buf):
+                return False, f"DTensor buffer layers[{layer_idx}].{b_name}"
+            if buf.requires_grad:
+                return False, f"trainable buffer layers[{layer_idx}].{b_name}"
+    return True, ""
+
+
+def _is_single_gpu_plain_model(layers: Sequence[nn.Module]) -> bool:
+    """Strictly restrict static CUDA Graphs to single-GPU non-FSDP2/non-DTensor models without hooks on captured
+    Pieces A/B/C submodules (excluding eager ``layer.mlp`` Seam 2)."""
+    return _check_single_gpu_plain_model(layers)[0]
 
 
 @dataclass(frozen=True)
@@ -431,6 +448,10 @@ class Inkling2StaticGraphRunner:
         self._observing_bs_keepalive: list[torch.Tensor] = []
 
         self._captured_sig: Inkling2CaptureSignature | None = None
+        self._captured_pool_bytes: int = 0
+        self._captured_extra_bytes: int = 0
+        self._skip_logged: bool = False
+        self._observing_abort_reason: str = ""
         self._abandoned_sigs: set[tuple[int, int, torch.device, bool, torch.dtype | None]] = set()
         self._param_guards: tuple[tuple[nn.Parameter, int, bool], ...] = ()
         self._slots_a: tuple[_StaticGraphSlot, ...] = ()
@@ -461,6 +482,21 @@ class Inkling2StaticGraphRunner:
     def is_observing(self) -> bool:
         return self._observing_step and not self._observing_aborted
 
+    @property
+    def captured_pool_bytes(self) -> int:
+        """Live CUDA bytes pinned by the captured graph pool + static buffers, or ``0`` when uncaptured."""
+        return self._captured_pool_bytes if self._captured else 0
+
+    @property
+    def captured_extra_bytes(self) -> int:
+        """Estimated static IO/input buffer overhead above normal eager activations, or ``0`` when uncaptured."""
+        return self._captured_extra_bytes if self._captured else 0
+
+    def _log_skip_once(self, reason: str) -> None:
+        if not self._skip_logged and is_global_main_process():
+            self._skip_logged = True
+            logger.info(f"Inkling2StaticGraphRunner skipped/disabled: {reason}; running eager.")
+
     def _sig_key(
         self,
         batch_size: int,
@@ -483,6 +519,8 @@ class Inkling2StaticGraphRunner:
         self._replaying_step = False
         self._in_flight_replay = False
         self._captured_sig = None
+        self._captured_pool_bytes = 0
+        self._captured_extra_bytes = 0
         self._param_guards = ()
         self._slots_a = ()
         self._slots_b = ()
@@ -498,9 +536,11 @@ class Inkling2StaticGraphRunner:
         self._step_call_idx += 1
         return idx
 
-    def abort_observation(self) -> None:
+    def abort_observation(self, reason: str = "") -> None:
         if self._observing_step:
             self._observing_aborted = True
+            if reason and not self._observing_abort_reason:
+                self._observing_abort_reason = reason
 
     def record_call_observation(
         self,
@@ -571,15 +611,24 @@ class Inkling2StaticGraphRunner:
         self._observing_step = False
         calls = tuple(self._observing_calls)
         aborted = self._observing_aborted
+        abort_reason = self._observing_abort_reason
         self._observing_calls.clear()
         self._observing_bs_groups.clear()
         self._observing_bs_keepalive.clear()
         self._observing_aborted = False
+        self._observing_abort_reason = ""
         if aborted or not calls:
+            self._log_skip_once(
+                f"observation aborted ({abort_reason})" if abort_reason else "observation aborted or recorded 0 calls"
+            )
             return
         obs0 = calls[0]
         for obs in calls:
             if obs.pos_shape != obs0.pos_shape or obs.pos_dtype != obs0.pos_dtype or obs.device != obs0.device:
+                self._log_skip_once(
+                    f"inconsistent call metadata at call {obs.call_idx} "
+                    f"(pos={obs.pos_shape}/{obs.pos_dtype}/{obs.device} vs {obs0.pos_shape}/{obs0.pos_dtype}/{obs0.device})"
+                )
                 return
         self._observed_sig = Inkling2CaptureSignature(
             num_calls=len(calls),
@@ -636,8 +685,10 @@ class Inkling2StaticGraphRunner:
         device = sig.device
 
         try:
-            if device.type == "cuda":
+            is_cuda = device.type == "cuda" and torch.cuda.is_available()
+            if is_cuda:
                 torch.cuda.empty_cache()
+            pre_alloc = int(torch.cuda.memory_allocated(device)) if is_cuda else 0
 
             # Shared position_ids buffers: pre-populate _inkling2_pos_i32_cache and _halo_graph_force_pos so
             # ShortConvolution / ShortConvNorm / DynamicShortConv / LogScaledL2Clip read live GPU positions with
@@ -656,6 +707,7 @@ class Inkling2StaticGraphRunner:
                     bs_by_group[obs.bs_group] = torch.zeros(obs.bs_shape, device=device, dtype=obs.bs_dtype)
             shared_bs_by_group = tuple(t for t in bs_by_group if t is not None)
             if len(shared_bs_by_group) != n_groups:
+                self._log_skip_once("missing block_states group during capture preparation")
                 return False
 
             specs: list[
@@ -669,13 +721,18 @@ class Inkling2StaticGraphRunner:
             fwd_links: dict[int, tuple[tuple[int, int, int], ...]] = {}
             shared_x_list: list[torch.Tensor] = []
             shared_msg_list: list[torch.Tensor | None] = []
+            est_extra_bytes = int(shared_pos_ids.nbytes + shared_pos_i32.nbytes) + sum(
+                int(t.nbytes) for t in shared_bs_by_group
+            )
 
             for obs in sig.calls:
                 layer = layer_by_id.get(obs.layer_id)
                 if layer is None:
+                    self._log_skip_once(f"layer missing for call_idx={obs.call_idx}")
                     return False
                 built = build_call_pieces(layer, obs)
                 if built is None:
+                    self._log_skip_once(f"build_call_pieces returned None for call_idx={obs.call_idx}")
                     return False
                 fn_a, params_a, fn_b, params_b, fn_c, params_c = built
 
@@ -685,6 +742,7 @@ class Inkling2StaticGraphRunner:
                 base_msg = torch.zeros(obs.msg_shape, device=device, dtype=obs.msg_dtype) if obs.has_messages else None
                 shared_x_list.append(base_x)
                 shared_msg_list.append(base_msg)
+                est_extra_bytes += int(base_x.nbytes) + (int(base_msg.nbytes) if base_msg is not None else 0)
 
                 x_a = base_x.detach().requires_grad_(obs.x_requires_grad)
                 bs_a = base_bs.detach().requires_grad_(obs.bs_requires_grad)
@@ -708,6 +766,7 @@ class Inkling2StaticGraphRunner:
                 mlp_c = torch.zeros(
                     obs.mlp_out_shape, device=device, dtype=obs.mlp_out_dtype, requires_grad=obs.mlp_out_requires_grad
                 )
+                est_extra_bytes += int(attn_b.nbytes + mlp_c.nbytes)
 
                 slot_a_idx = 3 * obs.call_idx
                 slot_b_idx = slot_a_idx + 1
@@ -740,6 +799,7 @@ class Inkling2StaticGraphRunner:
                 device=device,
                 fwd_input_links=fwd_links,
             )
+            post_alloc = int(torch.cuda.memory_allocated(device)) if is_cuda else 0
 
             self._slots_a = tuple(all_slots[3 * i] for i in range(sig.num_calls))
             self._slots_b = tuple(all_slots[3 * i + 1] for i in range(sig.num_calls))
@@ -750,15 +810,19 @@ class Inkling2StaticGraphRunner:
             self._shared_x_by_call = tuple(shared_x_list)
             self._shared_msg_by_call = tuple(shared_msg_list)
             self._captured_sig = sig
+            self._captured_extra_bytes = est_extra_bytes
+            self._captured_pool_bytes = max(0, post_alloc - pre_alloc) if is_cuda else est_extra_bytes
             self._param_guards = _all_layer_param_guards(layers)
             self._captured = True
 
             elapsed = time.perf_counter() - t0
             if is_global_main_process():
+                gib = float(1 << 30)
                 logger.info(
                     f"Inkling2StaticGraphRunner captured {sig.num_calls} layer invocations "
                     f"({3 * sig.num_calls} piecewise fwd+bwd CUDA graphs, {n_groups} shared block_states groups) "
-                    f"for batch={sig.batch_size} seq={sig.seq_len} in {elapsed:.2f}s"
+                    f"for batch={sig.batch_size} seq={sig.seq_len} in {elapsed:.2f}s "
+                    f"(pool={self._captured_pool_bytes / gib:.2f} GiB, est_extra={self._captured_extra_bytes / gib:.2f} GiB)"
                 )
             return True
         except Exception as exc:
@@ -820,6 +884,8 @@ class Inkling2StaticGraphRunner:
             # 1-way hysteresis: if TapeSAC downgraded tiers after capture, drop the graph pool immediately and latch
             # the abandoned signature so the run never oscillates between capture and downgrade.
             if self._captured:
+                if is_global_main_process():
+                    logger.info("Inkling2StaticGraphRunner releasing graphs after TapeSAC tier downgrade.")
                 self.invalidate(abandon=True)
                 if device.type == "cuda":
                     with contextlib.suppress(Exception):
@@ -832,6 +898,8 @@ class Inkling2StaticGraphRunner:
             or not layers
             or (not self._allow_cpu_for_test and (device.type != "cuda" or not torch.cuda.is_available()))
         ):
+            if self._disabled:
+                self._log_skip_once("disabled via HALO_STATIC_CUDA_GRAPHS=0 or prior eligibility check")
             yield None
             return
 
@@ -876,10 +944,13 @@ class Inkling2StaticGraphRunner:
             yield None
             return
 
-        if not _is_single_gpu_plain_model(layers) and not self._allow_cpu_for_test:
-            self._disabled = True
-            yield None
-            return
+        if not self._allow_cpu_for_test:
+            plain_ok, plain_reason = _check_single_gpu_plain_model(layers)
+            if not plain_ok:
+                self._disabled = True
+                self._log_skip_once(plain_reason)
+                yield None
+                return
 
         if (
             self._observed_sig is not None
@@ -914,6 +985,7 @@ class Inkling2StaticGraphRunner:
         self._observing_bs_groups.clear()
         self._observing_bs_keepalive.clear()
         self._observing_aborted = False
+        self._observing_abort_reason = ""
         self._observing_step = True
         self._observing_batch_size = batch_size
         self._observing_seq_len = seq_len
