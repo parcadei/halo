@@ -28,6 +28,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import importlib
 import inspect
 import logging
 import os
@@ -1342,13 +1343,16 @@ class _QuackCaps:
     mode_dx2: str | None = None
     gemm_gated_fn: Callable[..., Any] | None = None
     gemm_gated_cfg: Any = None
+    gemm_gated_activation: str = "geglu"
     gemm_gated_concat_layout: tuple[str, ...] | None = None
     gemm_gated_preact_interleaved: bool = False
+    gemm_gated_returns_post_first: bool = False
     gemm_gated_use_gather: bool = True
     gemm_dgated_fn: Callable[..., Any] | None = None
     gemm_dgated_cfg: Any = None
     gemm_dgated_concat_layout: tuple[str, ...] | None = None
     gemm_dgated_use_gather: bool = True
+    gated_probe_errors: tuple[str, ...] = ()
     bench_summary: str = ""
 
     def effective_vm_mode(self, op_kind: str) -> str:
@@ -2202,26 +2206,30 @@ def _select_quack_direct_caps(
     fc1_mode = selected_mode.get("fc1", "gmm")
     dx2_mode = selected_mode.get("dx2", "gmm")
 
-    # Probe & empirically arbitrate QuACK fused gemm_gated("geglu") / gemm_dgated("geglu") against
+    # Probe & empirically arbitrate QuACK fused gemm_gated (tanh-GeGLU) / gemm_dgated against
     # (fc1_winner + _geglu_tanh_fwd) and (dx2_winner + _geglu_tanh_bwd_ds_aprime) on live hardware.
     gated_fn_ok: Callable[..., Any] | None = None
+    gated_act = "geglu"
     gated_concat: tuple[str, ...] | None = None
     gated_interleaved = False
+    gated_post_first = False
     gated_use_gather = fc1_mode == "gather"
     dgated_fn_ok: Callable[..., Any] | None = None
     dgated_concat: tuple[str, ...] | None = None
     dgated_use_gather = dx2_mode == "gather"
+    _g_errs: list[str] = []
     try:
         import quack.gemm_interface as _quack_gi  # noqa: PLC0415
 
-        _gg_fn = getattr(_quack_gi, "gemm_gated", None)
-        _gdg_fn = getattr(_quack_gi, "gemm_dgated", None)
+        _gg_fn = getattr(_quack_gi, "gemm_gated", None) or getattr(_quack_gi, "gemm_gated_tuned", None)
+        _gdg_fn = getattr(_quack_gi, "gemm_dgated", None) or getattr(_quack_gi, "gemm_dgated_tuned", None)
+        if _gg_fn is None:
+            _g_errs.append("quack.gemm_interface exposes no gemm_gated")
         if _gg_fn is not None or _gdg_fn is not None:
             _probe_offs = _as_i32(torch.tensor([0, 16, 16, 48], device=device, dtype=torch.int32))
             _probe_cu = _as_i32(torch.tensor([0, 0, 16, 16, 48], device=device, dtype=torch.int32))
             _probe_lpt = _as_i32(torch.tensor([3, 1, 0, 2], device=device, dtype=torch.int32)) if vm_bperm_ok else None
             _probe_tok = _as_i32(torch.arange(48, device=device, dtype=torch.int32) % 24)
-            _g_errs: list[str] = []
             # Probe gather mode first, then plain mode, and pick the fastest verified candidate vs baseline.
             best_g_us: float | None = None
             if selected_ok["fc1"] and selected_cfg["fc1"] is not None:
@@ -2256,7 +2264,15 @@ def _select_quack_direct_caps(
                 base_fc1_us = _time_cuda_callable_us(_run_fc1_base, device=device)
                 best_g_us = base_fc1_us
                 for try_gather in (True, False):
-                    _cand_fn, _cand_concat, _cand_inter, _cand_dg, _cand_dg_concat = _probe_quack_gated_epilogue(
+                    (
+                        _cand_fn,
+                        _cand_act,
+                        _cand_concat,
+                        _cand_inter,
+                        _cand_post_first,
+                        _cand_dg,
+                        _cand_dg_concat,
+                    ) = _probe_quack_gated_epilogue(
                         _gg_fn,
                         _gdg_fn,
                         device=device,
@@ -2273,9 +2289,15 @@ def _select_quack_direct_caps(
                         _g_names, _g_var = _inspect_fn_kwargs(_cand_fn)
                         _g_bperm = _g_var or "batch_idx_permute" in _g_names
 
-                        def _run_gg(_fn=_cand_fn, _cl=_cand_concat, _ug=try_gather, _bp=_g_bperm) -> None:
+                        def _run_gg(
+                            _fn=_cand_fn,
+                            _act=_cand_act,
+                            _cl=_cand_concat,
+                            _ug=try_gather,
+                            _bp=_g_bperm,
+                        ) -> None:
                             _kw: dict[str, Any] = {
-                                "activation": "geglu",
+                                "activation": _act,
                                 "store_preact": True,
                                 "cu_seqlens_m": cu,
                             }
@@ -2291,16 +2313,24 @@ def _select_quack_direct_caps(
                                 _kw["concat_layout"] = _cl
                             _fn(_a_use, w1, **_kw)
 
+                        g_mode_lbl = "gather" if try_gather else "plain"
                         try:
                             gg_us = _time_cuda_callable_us(_run_gg, device=device)
                             if gg_us < best_g_us:
                                 best_g_us = gg_us
                                 gated_fn_ok = _cand_fn
+                                gated_act = _cand_act
                                 gated_concat = _cand_concat
                                 gated_interleaved = _cand_inter
+                                gated_post_first = _cand_post_first
                                 gated_use_gather = try_gather
-                        except Exception:
-                            pass
+                            else:
+                                _g_errs.append(
+                                    f"gemm_gated({g_mode_lbl},{_cand_act}): slower "
+                                    f"({gg_us:.0f}us>={base_fc1_us:.0f}us)"
+                                )
+                        except Exception as exc:
+                            _g_errs.append(f"gemm_gated(bench,{g_mode_lbl},{_cand_act}): {type(exc).__name__}: {exc}")
                     if _cand_dg is not None and dgated_fn_ok is None:
                         dgated_fn_ok = _cand_dg
                         dgated_concat = _cand_dg_concat
@@ -2309,8 +2339,10 @@ def _select_quack_direct_caps(
                     g_mode = "gather" if gated_use_gather else "plain"
                     ilv = "ilv" if gated_interleaved else "cat"
                     tags.append(f"fc1_gated={g_mode}_{ilv}({best_g_us:.0f}us<{base_fc1_us:.0f}us)")
-    except Exception:
-        pass
+            else:
+                _g_errs.append("fc1 not on quack direct")
+    except Exception as exc:
+        _g_errs.append(f"gemm_gated(init): {type(exc).__name__}: {exc}")
 
     return _QuackCaps(
         direct_fns=direct_fns,
@@ -2338,12 +2370,15 @@ def _select_quack_direct_caps(
         mode_fc1=fc1_mode,
         mode_dx2=dx2_mode,
         gemm_gated_fn=gated_fn_ok,
+        gemm_gated_activation=gated_act,
         gemm_gated_concat_layout=gated_concat,
         gemm_gated_preact_interleaved=gated_interleaved,
+        gemm_gated_returns_post_first=gated_post_first,
         gemm_gated_use_gather=gated_use_gather,
         gemm_dgated_fn=dgated_fn_ok,
         gemm_dgated_concat_layout=dgated_concat,
         gemm_dgated_use_gather=dgated_use_gather,
+        gated_probe_errors=tuple(dict.fromkeys(_g_errs)),
         bench_summary=" | ".join(tags),
     )
 
@@ -2754,6 +2789,33 @@ def _benchmark_quack_2wg_configs(
     return results, " | ".join(tags)
 
 
+def _discover_quack_geglu_activations() -> tuple[str, ...]:
+    """Discover candidate tanh-GeGLU activation names from installed ``quack`` tables (tanh-explicit names first)."""
+    preferred = ("geglu_tanh", "gelu_tanh_glu", "gelu_tanh_gated", "gelu_tanh", "geglu")
+    discovered: list[str] = []
+    for mod_name in ("quack.activation", "quack.gemm_act", "quack.gemm_interface"):
+        try:
+            mod = importlib.import_module(mod_name)
+        except Exception:
+            continue
+        for attr in ("gate_fn_map", "dgate_fn_map", "act_fn_map", "dact_fn_map", "GATED_ACTIVATIONS", "ACTIVATIONS"):
+            table = getattr(mod, attr, None)
+            if isinstance(table, (dict, set, frozenset, tuple, list)):
+                for item in table:
+                    if isinstance(item, str):
+                        low = item.lower()
+                        if ("geglu" in low or ("gelu" in low and "tanh" in low)) and item not in discovered:
+                            discovered.append(item)
+    ordered: list[str] = []
+    for cand in (*discovered, *preferred):
+        if "tanh" in cand.lower() and cand not in ordered:
+            ordered.append(cand)
+    for cand in (*discovered, *preferred):
+        if cand not in ordered:
+            ordered.append(cand)
+    return tuple(ordered)
+
+
 def _probe_quack_gated_epilogue(
     gemm_gated_fn: Callable[..., Any] | None,
     gemm_dgated_fn: Callable[..., Any] | None,
@@ -2767,22 +2829,25 @@ def _probe_quack_gated_epilogue(
     lpt: torch.Tensor | None,
     use_gather_a: bool,
     errors: list[str],
+    activation_candidates: tuple[str, ...] | None = None,
 ) -> tuple[
     Callable[..., Any] | None,
+    str,
     tuple[str, ...] | None,
+    bool,
     bool,
     Callable[..., Any] | None,
     tuple[str, ...] | None,
 ]:
-    """Probe ``quack.gemm_interface.gemm_gated`` (``geglu``, ``store_preact=True``) and optional ``gemm_dgated``
-    against Gemma 4's concatenated ``[gate, up]`` weight layout with 2-call distinct-buffer parity.
+    """Probe ``quack.gemm_interface.gemm_gated`` (tanh-GeGLU, ``store_preact=True``) and optional ``gemm_dgated``
+    against Gemma 4's concatenated ``[gate, up]`` weight layout with 2-call distinct-buffer parity and an exact
+    tanh-vs-erf discrimination check.
 
-    Accepts BOTH contiguous ``[gate, up]`` and interleaved ``[g0, u0, g1, u1, ...]`` ``preact`` outputs whenever
-    ``postact`` matches Gemma 4 GeGLU-tanh within ``_QUACK_PROBE_ATOL`` (the interleaved layout is read natively via
-    ``tl.split()`` in ``_geglu_tanh_bwd_ds_aprime_kernel`` with zero HBM reorder copy).
+    Auto-detects both tuple return orders (``(preact, postact)`` and ``(postact, preact)``) and both ``preact``
+    layouts (concatenated ``[gate, up]`` and interleaved ``[g0, u0, ...]``). Rejects exact-erf GeGLU strictly.
     """
     if gemm_gated_fn is None:
-        return None, None, False, None, None
+        return None, "geglu", None, False, False, None, None
     g_names, g_var_kw = _inspect_fn_kwargs(gemm_gated_fn)
     has_concat = g_var_kw or "concat_layout" in g_names
     has_store_preact = g_var_kw or "store_preact" in g_names
@@ -2791,7 +2856,7 @@ def _probe_quack_gated_epilogue(
     has_bperm = g_var_kw or "batch_idx_permute" in g_names
     if not has_store_preact:
         errors.append("gemm_gated: missing store_preact")
-        return None, None, False, None, None
+        return None, "geglu", None, False, False, None, None
 
     gen = torch.Generator(device=device)
     gen.manual_seed(41)
@@ -2804,84 +2869,177 @@ def _probe_quack_gated_epilogue(
     ]
     w1_pair = [torch.randn((num_e, k_dim, two_m), device=device, dtype=dtype, generator=gen) * 0.1 for _ in range(2)]
 
-    # Test concat_layout=("B",) first (QuACK's native adapter for concatenated [gate, up] weights), then None.
-    layout_candidates: list[tuple[str, ...] | None] = [("B",), None] if has_concat else [None]
+    # Deterministic exact-dot-product matrix distinguishing gelu_tanh(-2.6875)*64 (-0.5898) from gelu_erf (-0.6172).
+    a_disc = torch.zeros_like(a_pair[0])
+    a_disc[:, 0] = 1.0
+    w1_disc = torch.zeros_like(w1_pair[0])
+    w1_disc[:, 0, :m_dim] = -2.6875
+    w1_disc[:, 0, m_dim:] = 64.0
+    a_disc_ref = a_disc.index_select(0, tok_long) if use_gather_a else a_disc
+    ref_pre_disc = _grouped_mm_varlen_m_eager(a_disc_ref, w1_disc, offs)
+    ref_post_tanh_disc = _geglu_tanh_fwd(ref_pre_disc)
+    ref_post_erf_disc = (
+        F.gelu(ref_pre_disc[..., :m_dim].float(), approximate="none") * ref_pre_disc[..., m_dim:].float()
+    ).to(dtype)
+
+    act_candidates = (
+        activation_candidates if activation_candidates is not None else _discover_quack_geglu_activations()
+    )
+    # Test concat_layout=("B",) first (QuACK's native adapter for concatenated [gate, up] weights), then ("B", "D"), None.
+    layout_candidates: list[tuple[str, ...] | None] = [("B",), ("B", "D"), None] if has_concat else [None]
+    matched_act: str | None = None
     matched_concat: tuple[str, ...] | None = None
     matched_interleaved: bool | None = None
+    matched_post_first = False
     matched_pre_pair: list[torch.Tensor] = []
-    for concat_layout in layout_candidates:
-        try:
-            interleaved_flag: bool | None = None
-            pre_pair: list[torch.Tensor] = []
-            ok = True
-            for i in (0, 1):
-                a_in = a_pair[i]
-                w1_in = w1_pair[i]
-                a_ref = a_in.index_select(0, tok_long) if use_gather_a else a_in
-                ref_pre = _grouped_mm_varlen_m_eager(a_ref, w1_in, offs)
-                ref_post = _geglu_tanh_fwd(ref_pre)
 
-                kw: dict[str, Any] = {
-                    "activation": "geglu",
-                    "store_preact": True,
-                    "cu_seqlens_m": _as_i32(cu),
-                }
-                if use_gather_a:
-                    kw["A_idx"] = _as_i32(tok_idx)
-                if has_bperm and lpt is not None:
-                    kw["batch_idx_permute"] = _as_i32(lpt)
-                if concat_layout is not None:
-                    kw["concat_layout"] = concat_layout
-                if cfg is not None and has_cfg:
-                    kw["config"] = cfg
-                    if has_tuned:
-                        kw["tuned"] = False
-                res = gemm_gated_fn(a_in, w1_in, **kw)
-                if not isinstance(res, tuple) or len(res) < 2:
-                    ok = False
-                    break
-                pre_out, post_out = res[0], res[1]
-                if (
-                    not isinstance(pre_out, torch.Tensor)
-                    or not isinstance(post_out, torch.Tensor)
-                    or tuple(post_out.shape) != tuple(ref_post.shape)
-                    or tuple(pre_out.shape) != tuple(ref_pre.shape)
-                    or not torch.isfinite(post_out).all()
-                    or not torch.isfinite(pre_out).all()
-                ):
-                    ok = False
-                    break
-                if (post_out.float() - ref_post.float()).abs().max().item() > _QUACK_PROBE_ATOL:
-                    ok = False
-                    break
-                # Check whether pre_out matches concatenated [gate, up] or interleaved [g0, u0, ...].
-                diff_concat = (pre_out.float() - ref_pre.float()).abs().max().item()
-                if diff_concat <= _QUACK_PROBE_ATOL:
-                    cur_interleaved = False
-                else:
-                    uninterleaved = torch.cat((pre_out[..., ::2], pre_out[..., 1::2]), dim=-1)
-                    diff_inter = (uninterleaved.float() - ref_pre.float()).abs().max().item()
-                    if diff_inter <= _QUACK_PROBE_ATOL:
-                        cur_interleaved = True
-                    else:
+    def _unpack_pre_post(
+        res: Any,
+        ref_pre_shape: tuple[int, ...],
+        ref_post_shape: tuple[int, ...],
+    ) -> tuple[torch.Tensor, torch.Tensor, bool] | None:
+        if not isinstance(res, tuple) or len(res) < 2:
+            return None
+        r0, r1 = res[0], res[1]
+        if not isinstance(r0, torch.Tensor) or not isinstance(r1, torch.Tensor):
+            return None
+        s0, s1 = tuple(r0.shape), tuple(r1.shape)
+        if s0 == ref_pre_shape and s1 == ref_post_shape:
+            return r0, r1, False
+        if s0 == ref_post_shape and s1 == ref_pre_shape:
+            return r1, r0, True
+        return None
+
+    for act_name in act_candidates:
+        for concat_layout in layout_candidates:
+            tag = f"gemm_gated(act={act_name},concat={concat_layout},gather={use_gather_a})"
+            try:
+                interleaved_flag: bool | None = None
+                post_first_flag: bool | None = None
+                pre_pair: list[torch.Tensor] = []
+                ok = True
+                for i in (0, 1):
+                    a_in = a_pair[i]
+                    w1_in = w1_pair[i]
+                    a_ref = a_in.index_select(0, tok_long) if use_gather_a else a_in
+                    ref_pre = _grouped_mm_varlen_m_eager(a_ref, w1_in, offs)
+                    ref_post = _geglu_tanh_fwd(ref_pre)
+
+                    kw: dict[str, Any] = {
+                        "activation": act_name,
+                        "store_preact": True,
+                        "cu_seqlens_m": _as_i32(cu),
+                    }
+                    if use_gather_a:
+                        kw["A_idx"] = _as_i32(tok_idx)
+                    if has_bperm and lpt is not None:
+                        kw["batch_idx_permute"] = _as_i32(lpt)
+                    if concat_layout is not None:
+                        kw["concat_layout"] = concat_layout
+                    if cfg is not None and has_cfg:
+                        kw["config"] = cfg
+                        if has_tuned:
+                            kw["tuned"] = False
+                    res = gemm_gated_fn(a_in, w1_in, **kw)
+                    unpacked = _unpack_pre_post(res, tuple(ref_pre.shape), tuple(ref_post.shape))
+                    if unpacked is None:
+                        got_desc = (
+                            tuple(tuple(x.shape) if isinstance(x, torch.Tensor) else type(x).__name__ for x in res[:2])
+                            if isinstance(res, tuple)
+                            else type(res).__name__
+                        )
+                        errors.append(
+                            f"{tag}: shape mismatch got={got_desc} vs pre={tuple(ref_pre.shape)} "
+                            f"post={tuple(ref_post.shape)}"
+                        )
                         ok = False
                         break
-                if interleaved_flag is None:
-                    interleaved_flag = cur_interleaved
-                elif interleaved_flag != cur_interleaved:
-                    ok = False
-                    break
-                pre_pair.append(pre_out)
-            if ok and interleaved_flag is not None:
-                matched_concat = concat_layout
-                matched_interleaved = interleaved_flag
-                matched_pre_pair = pre_pair
-                break
-        except Exception as exc:
-            errors.append(f"gemm_gated(concat={concat_layout}): {type(exc).__name__}: {exc}")
+                    pre_out, post_out, cur_post_first = unpacked
+                    if not torch.isfinite(post_out).all() or not torch.isfinite(pre_out).all():
+                        errors.append(f"{tag}: non-finite output")
+                        ok = False
+                        break
+                    post_diff = (post_out.float() - ref_post.float()).abs().max().item()
+                    if post_diff > _QUACK_PROBE_ATOL:
+                        errors.append(f"{tag}: post_out max_diff={post_diff:.4g} > {_QUACK_PROBE_ATOL}")
+                        ok = False
+                        break
+                    # Check whether pre_out matches concatenated [gate, up] or interleaved [g0, u0, ...].
+                    diff_concat = (pre_out.float() - ref_pre.float()).abs().max().item()
+                    if diff_concat <= _QUACK_PROBE_ATOL:
+                        cur_interleaved = False
+                    else:
+                        uninterleaved = torch.cat((pre_out[..., ::2], pre_out[..., 1::2]), dim=-1)
+                        diff_inter = (uninterleaved.float() - ref_pre.float()).abs().max().item()
+                        if diff_inter <= _QUACK_PROBE_ATOL:
+                            cur_interleaved = True
+                        else:
+                            errors.append(f"{tag}: pre_out mismatch (cat={diff_concat:.4g}, ilv={diff_inter:.4g})")
+                            ok = False
+                            break
+                    if interleaved_flag is None:
+                        interleaved_flag = cur_interleaved
+                    elif interleaved_flag != cur_interleaved:
+                        errors.append(f"{tag}: inconsistent preact layout across calls")
+                        ok = False
+                        break
+                    if post_first_flag is None:
+                        post_first_flag = cur_post_first
+                    elif post_first_flag != cur_post_first:
+                        errors.append(f"{tag}: inconsistent return order across calls")
+                        ok = False
+                        break
+                    pre_pair.append(pre_out)
 
-    if matched_interleaved is None:
-        return None, None, False, None, None
+                if ok and interleaved_flag is not None and post_first_flag is not None:
+                    # Strictly verify tanh-approximate GeGLU (reject exact-erf GeGLU!).
+                    disc_kw: dict[str, Any] = {
+                        "activation": act_name,
+                        "store_preact": True,
+                        "cu_seqlens_m": _as_i32(cu),
+                    }
+                    if use_gather_a:
+                        disc_kw["A_idx"] = _as_i32(tok_idx)
+                    if has_bperm and lpt is not None:
+                        disc_kw["batch_idx_permute"] = _as_i32(lpt)
+                    if concat_layout is not None:
+                        disc_kw["concat_layout"] = concat_layout
+                    if cfg is not None and has_cfg:
+                        disc_kw["config"] = cfg
+                        if has_tuned:
+                            disc_kw["tuned"] = False
+                    disc_res = gemm_gated_fn(a_disc, w1_disc, **disc_kw)
+                    disc_unpacked = _unpack_pre_post(
+                        disc_res, tuple(ref_pre_disc.shape), tuple(ref_post_tanh_disc.shape)
+                    )
+                    if disc_unpacked is None:
+                        errors.append(f"{tag}: tanh-check shape mismatch")
+                        continue
+                    _, post_disc, _ = disc_unpacked
+                    diff_tanh = (post_disc.float() - ref_post_tanh_disc.float()).abs().max().item()
+                    diff_erf = (post_disc.float() - ref_post_erf_disc.float()).abs().max().item()
+                    if (
+                        not torch.isfinite(post_disc).all()
+                        or diff_tanh > 1e-2
+                        or (diff_erf < diff_tanh * 0.5 and diff_tanh > 2e-3)
+                    ):
+                        errors.append(
+                            f"{tag}: non-tanh GeGLU mismatch (diff_tanh={diff_tanh:.4g}, diff_erf={diff_erf:.4g})"
+                        )
+                        continue
+                    matched_act = act_name
+                    matched_concat = concat_layout
+                    matched_interleaved = interleaved_flag
+                    matched_post_first = post_first_flag
+                    matched_pre_pair = pre_pair
+                    break
+            except Exception as exc:
+                errors.append(f"{tag}: {type(exc).__name__}: {exc}")
+        if matched_act is not None:
+            break
+
+    if matched_act is None or matched_interleaved is None:
+        return None, "geglu", None, False, False, None, None
 
     # Optional backward gemm_dgated probe: only activates if it reproduces ALL THREE SonicMoE adjoint outputs
     # (dH in Gemma 4 concatenated [dgate, dup], fp32 ds, and A_prime) within _QUACK_PROBE_ATOL across 2 calls.
@@ -2890,7 +3048,9 @@ def _probe_quack_gated_epilogue(
     if gemm_dgated_fn is not None and len(matched_pre_pair) == 2:
         dg_names, dg_var_kw = _inspect_fn_kwargs(gemm_dgated_fn)
         has_dg_scale = dg_var_kw or ("colvec_scale" in dg_names and "colvec_reduce" in dg_names)
-        if has_dg_scale:
+        if not has_dg_scale:
+            errors.append("gemm_dgated: missing colvec_scale/colvec_reduce")
+        else:
             dg_has_concat = dg_var_kw or "concat_layout" in dg_names
             dg_has_bperm = dg_var_kw or "batch_idx_permute" in dg_names
             dg_layouts: list[tuple[str, ...] | None] = [("D",), ("C", "D"), None] if dg_has_concat else [None]
@@ -2905,6 +3065,7 @@ def _probe_quack_gated_epilogue(
                 torch.rand((48,), device=device, dtype=torch.float32, generator=gen) * 0.5 + 0.1 for _ in range(2)
             ]
             for dg_layout in dg_layouts:
+                dg_tag = f"gemm_dgated(act={matched_act},concat={dg_layout})"
                 try:
                     ok_dg = True
                     for i in (0, 1):
@@ -2923,7 +3084,7 @@ def _probe_quack_gated_epilogue(
                             preact_interleaved=matched_interleaved,
                         )
                         dg_kw: dict[str, Any] = {
-                            "activation": "geglu",
+                            "activation": matched_act,
                             "cu_seqlens_m": _as_i32(cu),
                             "colvec_scale": s_in,
                             "colvec_reduce": True,
@@ -2936,6 +3097,7 @@ def _probe_quack_gated_epilogue(
                             dg_kw["concat_layout"] = dg_layout
                         dg_res = gemm_dgated_fn(do_in, w2t_in, pre_in, **dg_kw)
                         if not isinstance(dg_res, tuple) or len(dg_res) < 3:
+                            errors.append(f"{dg_tag}: unexpected return type")
                             ok_dg = False
                             break
                         dh_got, ap_got, ds_got = dg_res[0], dg_res[1], dg_res[2]
@@ -2953,6 +3115,7 @@ def _probe_quack_gated_epilogue(
                             or (ap_got.float() - ap_ref.float()).abs().max().item() > _QUACK_PROBE_ATOL
                             or (ds_got.reshape(-1).float() - ds_ref.float()).abs().max().item() > _QUACK_PROBE_ATOL
                         ):
+                            errors.append(f"{dg_tag}: adjoint parity/shape mismatch")
                             ok_dg = False
                             break
                     if ok_dg:
@@ -2960,9 +3123,17 @@ def _probe_quack_gated_epilogue(
                         dgated_concat = dg_layout
                         break
                 except Exception as exc:
-                    errors.append(f"gemm_dgated(concat={dg_layout}): {type(exc).__name__}: {exc}")
+                    errors.append(f"{dg_tag}: {type(exc).__name__}: {exc}")
 
-    return gemm_gated_fn, matched_concat, bool(matched_interleaved), dgated_ok, dgated_concat
+    return (
+        gemm_gated_fn,
+        matched_act,
+        matched_concat,
+        bool(matched_interleaved),
+        bool(matched_post_first),
+        dgated_ok,
+        dgated_concat,
+    )
 
 
 def _probe_quack_fn(
@@ -3333,7 +3504,16 @@ def _probe_quack_fn(
         )
 
     # 5. Optional fused WGMMA GeGLU epilogue probe (accepts both concatenated and interleaved preact).
-    gated_fn_ok, gated_concat, gated_interleaved, dgated_fn_ok, dgated_concat = _probe_quack_gated_epilogue(
+    gated_errors: list[str] = []
+    (
+        gated_fn_ok,
+        gated_act,
+        gated_concat,
+        gated_interleaved,
+        gated_post_first,
+        dgated_fn_ok,
+        dgated_concat,
+    ) = _probe_quack_gated_epilogue(
         gemm_gated_fn,
         gemm_dgated_fn,
         device=device,
@@ -3344,8 +3524,9 @@ def _probe_quack_fn(
         tok_idx=tok_idx,
         lpt=perm_arg,
         use_gather_a=varlen_m_gather_a_ok,
-        errors=errors,
+        errors=gated_errors,
     )
+    errors.extend(gated_errors)
 
     return _QuackCaps(
         gemm_fn=gemm_fn,
@@ -3374,13 +3555,16 @@ def _probe_quack_fn(
         use_quack_dw2=selected["dw2"][0],
         gemm_gated_fn=gated_fn_ok,
         gemm_gated_cfg=selected["fc1"][1],
+        gemm_gated_activation=gated_act,
         gemm_gated_concat_layout=gated_concat,
         gemm_gated_preact_interleaved=gated_interleaved,
+        gemm_gated_returns_post_first=gated_post_first,
         gemm_gated_use_gather=varlen_m_gather_a_ok,
         gemm_dgated_fn=dgated_fn_ok,
         gemm_dgated_cfg=selected["dx2"][1],
         gemm_dgated_concat_layout=dgated_concat,
         gemm_dgated_use_gather=varlen_m_gather_a_ok,
+        gated_probe_errors=tuple(dict.fromkeys(gated_errors)),
         bench_summary=bench_summary,
     )
 
@@ -3423,6 +3607,14 @@ def _get_quack_caps(
             )
             if idx == 0:
                 if caps.any_quack_enabled:
+                    gated_tag = (
+                        f"True(act={caps.gemm_gated_activation},post_first={caps.gemm_gated_returns_post_first},"
+                        f"ilv={caps.gemm_gated_preact_interleaved})"
+                        if caps.gemm_gated_fn is not None
+                        else (
+                            f"False[{'; '.join(caps.gated_probe_errors[:2])}]" if caps.gated_probe_errors else "False"
+                        )
+                    )
                     logger.info(
                         "Gemma4 SonicMoE QuACK direct 2-WG active (gather_a_m=%s, gather_a_k=%s, "
                         "dw2_view=%s, vm_lpt=%s, vk_lpt=%s, zeros_empty=%s, gated=%s, dgated=%s | %s)",
@@ -3432,7 +3624,7 @@ def _get_quack_caps(
                         caps.supports_batch_permute,
                         caps.supports_varlen_k_bperm,
                         caps.zeros_empty_varlen_k,
-                        caps.gemm_gated_fn is not None,
+                        gated_tag,
                         caps.gemm_dgated_fn is not None,
                         caps.bench_summary or "no-bench",
                     )
@@ -3448,8 +3640,8 @@ def _get_quack_caps(
         import quack.gemm_interface as quack_gi  # noqa: PLC0415 - optional SM90+ kernel dep
 
         gemm_fn = getattr(quack_gi, "gemm", None) or getattr(quack_gi, "gemm_tuned", None)
-        gemm_gated_fn = getattr(quack_gi, "gemm_gated", None)
-        gemm_dgated_fn = getattr(quack_gi, "gemm_dgated", None)
+        gemm_gated_fn = getattr(quack_gi, "gemm_gated", None) or getattr(quack_gi, "gemm_gated_tuned", None)
+        gemm_dgated_fn = getattr(quack_gi, "gemm_dgated", None) or getattr(quack_gi, "gemm_dgated_tuned", None)
         gemm_config_cls = None
         try:
             from quack.gemm_config import GemmConfig  # noqa: PLC0415 - optional SM90+ kernel dep
@@ -3472,6 +3664,12 @@ def _get_quack_caps(
             )
         if idx == 0:
             if caps.active:
+                gated_tag = (
+                    f"True(act={caps.gemm_gated_activation},post_first={caps.gemm_gated_returns_post_first},"
+                    f"ilv={caps.gemm_gated_preact_interleaved})"
+                    if caps.gemm_gated_fn is not None
+                    else (f"False[{'; '.join(caps.gated_probe_errors[:2])}]" if caps.gated_probe_errors else "False")
+                )
                 logger.info(
                     "Gemma4 SonicMoE QuACK 2-WG active (varlen_m=%s, gather_a_m=%s, gather_a_k=%s, "
                     "dw2_view=%s, bperm=%s, gated=%s | %s)",
@@ -3480,7 +3678,7 @@ def _get_quack_caps(
                     caps.varlen_k_gather_a_ok,
                     caps.varlen_k_dw2_view_ok,
                     caps.supports_batch_permute,
-                    caps.gemm_gated_fn is not None,
+                    gated_tag,
                     caps.bench_summary or "no-bench",
                 )
             else:
@@ -3654,7 +3852,7 @@ def _varlen_m_fc1_geglu(
             else _gather_rows_scratch(recv_x, sorted_token_idx, sorted_token_idx_i32, scratch_slot="gather_a")
         )
         kw: dict[str, Any] = {
-            "activation": "geglu",
+            "activation": caps.gemm_gated_activation,
             "store_preact": True,
             "cu_seqlens_m": _as_i32(cu_seqlens),
         }
@@ -3668,7 +3866,11 @@ def _varlen_m_fc1_geglu(
             kw["config"] = caps.gemm_gated_cfg
             if caps.has_tuned_kw:
                 kw["tuned"] = False
-        gate_up, gated = caps.gemm_gated_fn(a_in, w1_c, **kw)[:2]
+        res0, res1 = caps.gemm_gated_fn(a_in, w1_c, **kw)[:2]
+        if caps.gemm_gated_returns_post_first:
+            gated, gate_up = res0, res1
+        else:
+            gate_up, gated = res0, res1
         return gate_up, gated, bool(caps.gemm_gated_preact_interleaved)
 
     gate_up = _varlen_m_gemm(
@@ -3718,7 +3920,7 @@ def _varlen_m_dx2_dgeglu(
             else sorted_weights.to(torch.float32).contiguous()
         )
         kw: dict[str, Any] = {
-            "activation": "geglu",
+            "activation": caps.gemm_gated_activation,
             "cu_seqlens_m": _as_i32(cu_seqlens),
             "colvec_scale": s_in,
             "colvec_reduce": True,
@@ -4896,8 +5098,6 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
         wg_c = w_gate if w_gate.dtype == compute_dtype else w_gate.to(compute_dtype)
         wu_c = w_up if w_up.dtype == compute_dtype else w_up.to(compute_dtype)
         wd_c = w_down if w_down.dtype == compute_dtype else w_down.to(compute_dtype)
-        w1_c = w1 if w1.dtype == compute_dtype else w1.to(compute_dtype)
-        w2_c = w2 if w2.dtype == compute_dtype else w2.to(compute_dtype)
 
         n_tok, hidden = x_mlp.shape
         inter = wg_c.shape[0]
@@ -4942,10 +5142,13 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
         if recv_x.dtype != compute_dtype:
             recv_x = recv_x.to(compute_dtype)
 
-        # Fence any step-pipelined expert optimizer update right before reading w1_c / w2_c
+        # Fence any step-pipelined expert optimizer update right before reading or casting w1 / w2
         # (so opt_stream overlaps with Attention + DeepEP Dispatch + Dense MLP Half 0!).
         if pre_expert_gemm_hook is not None:
             pre_expert_gemm_hook()
+
+        w1_c = w1 if w1.dtype == compute_dtype else w1.to(compute_dtype)
+        w2_c = w2 if w2.dtype == compute_dtype else w2.to(compute_dtype)
 
         # 2. SonicMoE expert compute on default_stream.
         caps = _get_quack_caps(recv_x.device, compute_dtype)

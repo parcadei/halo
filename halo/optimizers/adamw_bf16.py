@@ -1295,6 +1295,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     def settle_step(self, skipped: bool) -> None:
         if skipped:
             self.flush_pipelined_steps(sync_host=True)
+            self._pipeline_steps_seen = max(0, self._pipeline_steps_seen - 1)
         super().settle_step(skipped)
 
     def state_dict(self) -> dict[str, Any]:

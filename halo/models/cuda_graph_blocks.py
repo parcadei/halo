@@ -1,7 +1,9 @@
 """Static-shape subgraph CUDA Graph capture and replay for Gemma 4 dense non-varlen sub-blocks.
 
 Captures the three static dense subgraphs per Gemma 4 decoder layer into per-slot forward/backward CUDA Graphs
-sharing ONE ``graph_pool_handle`` (ZERO attention, ZERO DeepEP, ZERO varlen grouped GEMM inside any graph):
+using two isolated ``graph_pool_handle`` pools (``fwd_mempool`` for all forward graphs and ``bwd_mempool`` for all
+backward graphs) with ``retain_graph=True`` and full-step capture keepalive so saved-for-backward activations never
+alias across slots (ZERO attention, ZERO DeepEP, ZERO varlen grouped GEMM inside any graph):
 
   - **Slot A** (pre-attention): ``input_layernorm -> QKV -> QK-norm+RoPE``
   - **Slot B** (post-attention + router): ``o_proj -> post_attn_fork_norm -> router.proj -> router_topk_softmax_scale``
@@ -187,6 +189,7 @@ class _StaticSubgraphSlotFn(torch.autograd.Function):
         return tuple(outputs)
 
     @staticmethod
+    @torch.autograd.function.once_differentiable
     def backward(ctx, *grad_outputs: torch.Tensor | None):
         slot: _StaticSubgraphSlot = ctx.slot
         if slot.bwd_graph is None:
@@ -201,13 +204,14 @@ class _StaticSubgraphSlotFn(torch.autograd.Function):
                 static_go.copy_(live_go)
 
         slot.bwd_graph.replay()
-        # Clone param grads when using copied static params so FSDP2 async reduce-scatter owns an independent buffer.
+        # Always clone parameter grads (idx >= n_u) so both FSDP2 async reduce-scatter and multi-microbatch
+        # AccumulateGrad own independent buffers instead of aliasing slot.static_grad_inputs.
         n_u = slot.num_user_inputs
         grads_out: list[torch.Tensor | None] = []
         for idx, g_in in enumerate(slot.static_grad_inputs):
             if g_in is None:
                 grads_out.append(None)
-            elif slot.uses_copied_params and idx >= n_u:
+            elif idx >= n_u:
                 grads_out.append(g_in.clone())
             else:
                 grads_out.append(_safe_strided_view(g_in))
@@ -261,11 +265,17 @@ def _capture_single_slot(
     live_params: tuple[torch.Tensor, ...],
     single_output: bool,
     copy_params: bool,
-    mempool: Any,
+    fwd_mempool: Any,
+    bwd_mempool: Any,
     capture_stream: Any,
     warmup_iters: int = _DEFAULT_WARMUP_ITERS,
-) -> _StaticSubgraphSlot:
-    """Warm up and capture ONE forward + backward CUDA Graph pair in ``mempool`` on ``capture_stream``."""
+) -> tuple[_StaticSubgraphSlot, tuple[torch.Tensor, ...]]:
+    """Warm up and capture ONE forward + backward CUDA Graph pair using isolated ``fwd_mempool`` / ``bwd_mempool``.
+
+    Captures ``bwd_graph`` with ``retain_graph=True`` and returns the live autograd-attached ``flat_out`` alongside
+    the slot so the caller keeps every slot's saved-for-backward tensors pinned in ``fwd_mempool`` until all slots in
+    the step finish capturing (preventing cross-slot activation buffer aliasing).
+    """
     device = key.device
     ac_ctx = (
         torch.amp.autocast(
@@ -310,7 +320,7 @@ def _capture_single_slot(
     torch.cuda.synchronize(device)
 
     fwd_graph = torch.cuda.CUDAGraph()
-    with ac_ctx, _cuda_graph_ctx(fwd_graph, stream=capture_stream, pool=mempool):
+    with ac_ctx, _cuda_graph_ctx(fwd_graph, stream=capture_stream, pool=fwd_mempool):
         raw_out = fn(*static_inputs, *static_params)
     flat_out = (raw_out,) if isinstance(raw_out, torch.Tensor) else tuple(raw_out)
     out_rgs = tuple(bool(o.requires_grad) for o in flat_out)
@@ -324,13 +334,14 @@ def _capture_single_slot(
     raw_grads: tuple[torch.Tensor | None, ...] | None = None
     if out_req and req_surface:
         bwd_graph = torch.cuda.CUDAGraph()
-        with ac_ctx, _cuda_graph_ctx(bwd_graph, stream=capture_stream, pool=mempool):
+        with ac_ctx, _cuda_graph_ctx(bwd_graph, stream=capture_stream, pool=bwd_mempool):
             raw_grads = torch.autograd.grad(
                 outputs=out_req,
                 inputs=req_surface,
                 grad_outputs=go_req,
                 only_inputs=True,
                 allow_unused=True,
+                retain_graph=True,
             )
 
     padded_gi: list[torch.Tensor | None] = []
@@ -343,11 +354,12 @@ def _capture_single_slot(
         else:
             padded_gi.append(None)
 
-    # Release live capture autograd graph immediately after backward capture completes.
-    del raw_out, flat_out, out_req, raw_grads
+    # Keep flat_out alive (returned to caller's capture keepalive) so saved-for-backward tensors stay pinned in
+    # fwd_mempool while subsequent slots in the same capture step allocate in fwd_mempool.
+    del raw_out, out_req, raw_grads
     torch.cuda.synchronize(device)
 
-    return _StaticSubgraphSlot(
+    slot = _StaticSubgraphSlot(
         key=key,
         fwd_graph=fwd_graph,
         bwd_graph=bwd_graph,
@@ -360,6 +372,7 @@ def _capture_single_slot(
         single_output=single_output,
         uses_copied_params=copy_params,
     )
+    return slot, flat_out
 
 
 def _layers_use_fsdp(layers: Sequence[nn.Module]) -> bool:
@@ -386,7 +399,9 @@ class StaticBlockGraphRunner:
         self._capture_allowed: bool = False
         self._replaying_step: bool = False
         self._in_flight_replay: bool = False
-        self._mempool: Any = None
+        self._fwd_mempool: Any = None
+        self._bwd_mempool: Any = None
+        self._capture_keepalive: list[Any] = []
         self._capture_stream: Any = None
         self._slots: dict[tuple[int, str], _StaticSubgraphSlot] = {}
         self._step_layer_idx_by_id: dict[int, int] = {}
@@ -407,12 +422,14 @@ class StaticBlockGraphRunner:
 
     def invalidate(self) -> None:
         """Drop all captured CUDA graphs cleanly."""
+        self._capture_keepalive.clear()
         self._slots.clear()
         self._captured_shape = None
         self._capture_allowed = False
         self._replaying_step = False
         self._in_flight_replay = False
-        self._mempool = None
+        self._fwd_mempool = None
+        self._bwd_mempool = None
         self._capture_stream = None
 
     def layer_index(self, layer: nn.Module) -> int | None:
@@ -465,14 +482,14 @@ class StaticBlockGraphRunner:
                     # Under FSDP2, sharded param numel is 1/world of unsharded size.
                     local_bytes = obj.numel() * obj.element_size()
                     weight_bytes += local_bytes * (world if hasattr(obj, "to_local") else 1)
-        # Slot A + Slot B static activation buffers: ~10 tensors of shape [B, S, H] in bf16 per layer.
+        # Disjoint Slot A/B/D fwd_mempool saved+output tensors (~16x) + bwd_mempool grad inputs (~4x) per layer.
         hidden = 2816
         if layers:
             ln = getattr(layers[0], "input_layernorm", None)
             w = getattr(ln, "weight", None)
             if isinstance(w, torch.Tensor) and w.numel() > 0:
                 hidden = int(w.numel()) * (world if hasattr(w, "to_local") else 1)
-        est_act_bytes = len(layers) * max(1, batch_size * seq_len) * hidden * 2 * 10
+        est_act_bytes = len(layers) * max(1, batch_size * seq_len) * hidden * 2 * 20
         return (weight_bytes if has_fsdp else 0), est_act_bytes
 
     @contextlib.contextmanager
@@ -578,8 +595,10 @@ class StaticBlockGraphRunner:
                 return
 
             self._copy_params = uses_fsdp
+            self._capture_keepalive.clear()
             if device.type == "cuda" and torch.cuda.is_available():
-                self._mempool = torch.cuda.graph_pool_handle()
+                self._fwd_mempool = torch.cuda.graph_pool_handle()
+                self._bwd_mempool = torch.cuda.graph_pool_handle()
                 self._capture_stream = torch.cuda.Stream(device=device)
             self._capture_allowed = True
             self._captured_shape = cur_shape
@@ -607,6 +626,9 @@ class StaticBlockGraphRunner:
                         time.perf_counter() - t0,
                     )
             self._capture_allowed = False
+            # Release live capture autograd graphs only AFTER capture_allowed is closed so no subsequent capture can
+            # allocate in fwd_mempool, while all captured fwd_graph instances keep fwd_mempool segments pinned.
+            self._capture_keepalive.clear()
             self._replaying_step = False
 
     def run_or_capture(
@@ -664,17 +686,19 @@ class StaticBlockGraphRunner:
             return fn(*user_inputs, *live_params)
 
         try:
-            slot = _capture_single_slot(
+            slot, keepalive_out = _capture_single_slot(
                 key=key,
                 fn=fn,
                 user_inputs=user_inputs,
                 live_params=live_params,
                 single_output=single_output,
                 copy_params=self._copy_params,
-                mempool=self._mempool,
+                fwd_mempool=self._fwd_mempool,
+                bwd_mempool=self._bwd_mempool,
                 capture_stream=self._capture_stream,
             )
             self._slots[slot_id] = slot
+            self._capture_keepalive.append(keepalive_out)
             return _StaticSubgraphSlotFn.apply(slot, *user_inputs, *live_params)
         except Exception as exc:
             self.invalidate()

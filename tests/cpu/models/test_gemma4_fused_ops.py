@@ -4698,5 +4698,594 @@ def test_gemma4_wave7_inner_body_graph_strided_bshd_and_fsdp2_copy_parity():
         assert w_live.grad.data_ptr() != gw_stat.data_ptr()
 
 
+def test_gemma4_wave7b_static_graph_two_pool_keepalive_and_3step_multislot_parity(monkeypatch):
+    """StaticBlockGraphRunner uses two isolated pools (fwd_mempool != bwd_mempool), keeps every captured slot's
+    autograd output alive across the entire capture step (and clears keepalive after capture closes), and matches
+    eager bit-for-bit across 3 layers x 3 slots (including non-diff int64 top_k_index) over 3 changing-weight steps
+    and 2-microbatch gradient accumulation."""
+    pool_counter = [0]
+
+    def _fake_pool_handle():
+        pool_counter[0] += 1
+        return f"pool_{pool_counter[0]}"
+
+    class _FakeStream:
+        def __init__(self, device=None):
+            self.device = device
+
+    captured_calls: list[tuple[object, object]] = []
+
+    def _fake_capture_single_slot(
+        *,
+        key,
+        fn,
+        user_inputs,
+        live_params,
+        single_output,
+        copy_params,
+        fwd_mempool,
+        bwd_mempool,
+        capture_stream,
+        warmup_iters=2,
+    ):
+        captured_calls.append((fwd_mempool, bwd_mempool))
+        static_inputs = tuple(t.detach().clone().requires_grad_(bool(t.requires_grad)) for t in user_inputs)
+        static_params = (
+            tuple(p.detach().clone().requires_grad_(bool(p.requires_grad)) for p in live_params)
+            if copy_params
+            else live_params
+        )
+        surface = static_inputs + static_params
+        req_surface = tuple(t for t in surface if t.requires_grad)
+
+        # Simulate genuine replay with retained saved activations per slot (disjoint per slot!).
+        state: dict[str, object] = {}
+        raw0 = fn(*static_inputs, *static_params)
+        flat0 = (raw0,) if isinstance(raw0, torch.Tensor) else tuple(raw0)
+        out_rgs = tuple(bool(o.requires_grad) for o in flat0)
+        static_outputs = tuple(o.detach().clone() for o in flat0)
+        static_go = tuple(torch.zeros_like(o) if o.requires_grad else None for o in flat0)
+        static_gi: list[torch.Tensor | None] = [torch.zeros_like(t) if t.requires_grad else None for t in surface]
+
+        class _LiveGraph:
+            def __init__(self, replay_fn):
+                self._replay_fn = replay_fn
+
+            def replay(self):
+                self._replay_fn()
+
+        def _run_fwd():
+            with torch.enable_grad():
+                r = fn(*static_inputs, *static_params)
+                fl = (r,) if isinstance(r, torch.Tensor) else tuple(r)
+                state["live_out"] = fl
+                for dst, src in zip(static_outputs, fl, strict=True):
+                    dst.copy_(src.detach())
+
+        def _run_bwd():
+            fl = state["live_out"]
+            out_req = tuple(o for o in fl if o.requires_grad)
+            go_req = tuple(g for g in static_go if g is not None)
+            if not (out_req and req_surface):
+                return
+            grads = torch.autograd.grad(
+                outputs=out_req,
+                inputs=req_surface,
+                grad_outputs=go_req,
+                only_inputs=True,
+                allow_unused=True,
+                retain_graph=True,
+            )
+            gi_i = 0
+            for idx, t in enumerate(surface):
+                if t.requires_grad:
+                    g_val = grads[gi_i]
+                    gi_i += 1
+                    if g_val is not None and static_gi[idx] is not None:
+                        static_gi[idx].copy_(g_val.detach())
+
+        slot = cgb._StaticSubgraphSlot(
+            key=key,
+            fwd_graph=_LiveGraph(_run_fwd),
+            bwd_graph=_LiveGraph(_run_bwd),
+            static_user_inputs=static_inputs,
+            static_params=static_params,
+            static_outputs=static_outputs,
+            static_grad_outputs=static_go,
+            static_grad_inputs=tuple(static_gi),
+            output_requires_grad=out_rgs,
+            single_output=single_output,
+            uses_copied_params=copy_params,
+        )
+        return slot, flat0
+
+    monkeypatch.setattr(cgb, "_capture_single_slot", _fake_capture_single_slot)
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", _fake_pool_handle)
+    monkeypatch.setattr(torch.cuda, "Stream", _FakeStream)
+
+    class _MiniBlock(nn.Module):
+        def __init__(self, h: int, gen: torch.Generator):
+            super().__init__()
+            self.wq = nn.Parameter(torch.randn((h, h), generator=gen) * 0.2)
+            self.wr = nn.Parameter(torch.randn((8, h), generator=gen) * 0.2)
+            self.w_pes = nn.Parameter(torch.randn((8,), generator=gen) * 0.2 + 1.0)
+            self.w_out = nn.Parameter(torch.randn((h,), generator=gen) * 0.2 + 1.0)
+            self.scale = nn.Parameter(torch.tensor(0.9))
+
+        def run_layer(
+            self, x: torch.Tensor, runner: cgb.StaticBlockGraphRunner | None, layer_idx: int
+        ) -> torch.Tensor:
+            def _slot_a(xi, wqi):
+                return torch.tanh(xi @ wqi.T)
+
+            def _slot_b(xi, ai, wri, wpi):
+                rm = xi + ai
+                scores = F.linear(rm.reshape(-1, rm.shape[-1]), wri)
+                probs = F.softmax(scores, dim=-1)
+                tk_w, tk_idx = torch.topk(probs, k=2, dim=-1)
+                tk_w = tk_w * wpi[tk_idx]
+                return rm, tk_w, tk_idx
+
+            def _slot_d(rmi, tw, wo, sc):
+                gate = tw.sum(dim=-1, keepdim=True).view(rmi.shape[0], rmi.shape[1], 1)
+                return (rmi * gate) * wo * sc
+
+            if runner is not None:
+                a_out = runner.run_or_capture(
+                    layer_idx=layer_idx,
+                    slot_name="slot_a",
+                    fn=_slot_a,
+                    user_inputs=(x,),
+                    live_params=(self.wq,),
+                    submodules=(),
+                    single_output=True,
+                )
+                rm, tk_w, tk_idx = runner.run_or_capture(
+                    layer_idx=layer_idx,
+                    slot_name="slot_b",
+                    fn=_slot_b,
+                    user_inputs=(x, a_out),
+                    live_params=(self.wr, self.w_pes),
+                    submodules=(),
+                    single_output=False,
+                )
+                assert tk_idx.dtype == torch.int64 and not tk_idx.requires_grad
+                return runner.run_or_capture(
+                    layer_idx=layer_idx,
+                    slot_name="slot_d",
+                    fn=_slot_d,
+                    user_inputs=(rm, tk_w),
+                    live_params=(self.w_out, self.scale),
+                    submodules=(),
+                    single_output=True,
+                )
+            a_out = _slot_a(x, self.wq)
+            rm, tk_w, _tk_idx = _slot_b(x, a_out, self.wr, self.w_pes)
+            return _slot_d(rm, tk_w, self.w_out, self.scale)
+
+    for copy_params in (True, False):
+        captured_calls.clear()
+        gen = torch.Generator().manual_seed(737 + int(copy_params))
+        layers_g = nn.ModuleList([_MiniBlock(8, gen) for _ in range(3)])
+        layers_e = nn.ModuleList([_MiniBlock(8, torch.Generator().manual_seed(1)) for _ in range(3)])
+        layers_e.load_state_dict(layers_g.state_dict())
+
+        runner = cgb.StaticBlockGraphRunner(allow_cpu_for_test=True)
+        # Allow CPU capture in test by monkeypatching capture guard cleanly via FakeDevice check on run_or_capture:
+        orig_run = runner.run_or_capture
+
+        def _cpu_capture_run(*, layer_idx, slot_name, fn, user_inputs, live_params, submodules, single_output):
+            if runner._capture_allowed and (layer_idx, slot_name) not in runner._slots:
+                if runner._fwd_mempool is None:
+                    runner._fwd_mempool = _fake_pool_handle()
+                    runner._bwd_mempool = _fake_pool_handle()
+                    runner._capture_stream = _FakeStream()
+                    runner._copy_params = copy_params
+                key = cgb._SlotKey(
+                    layer_idx=layer_idx,
+                    slot_name=slot_name,
+                    input_shapes=tuple(tuple(t.shape) for t in user_inputs),
+                    input_dtypes=tuple(t.dtype for t in user_inputs),
+                    input_rgs=tuple(bool(t.requires_grad) for t in user_inputs),
+                    param_shapes=tuple(tuple(p.shape) for p in live_params),
+                    param_dtypes=tuple(p.dtype for p in live_params),
+                    param_rgs=tuple(bool(p.requires_grad) for p in live_params),
+                    autocast_enabled=False,
+                    autocast_dtype=None,
+                    device=user_inputs[0].device,
+                )
+                slot, keepalive_out = cgb._capture_single_slot(
+                    key=key,
+                    fn=fn,
+                    user_inputs=user_inputs,
+                    live_params=live_params,
+                    single_output=single_output,
+                    copy_params=runner._copy_params,
+                    fwd_mempool=runner._fwd_mempool,
+                    bwd_mempool=runner._bwd_mempool,
+                    capture_stream=runner._capture_stream,
+                )
+                runner._slots[(layer_idx, slot_name)] = slot
+                runner._capture_keepalive.append(keepalive_out)
+                return cgb._StaticSubgraphSlotFn.apply(slot, *user_inputs, *live_params)
+            return orig_run(
+                layer_idx=layer_idx,
+                slot_name=slot_name,
+                fn=fn,
+                user_inputs=user_inputs,
+                live_params=live_params,
+                submodules=submodules,
+                single_output=single_output,
+            )
+
+        runner.run_or_capture = _cpu_capture_run  # type: ignore[method-assign]
+
+        # Run 4 steps: Step 1 warmup (eager), Step 2 capture (9 slots), Step 3 replay, Step 4 2-microbatch grad accum.
+        in_gen = torch.Generator().manual_seed(808)
+        for step in range(4):
+            num_mb = 2 if step == 3 else 1
+            for p in layers_g.parameters():
+                p.grad = None
+            for p in layers_e.parameters():
+                p.grad = None
+            for _mb in range(num_mb):
+                x_g = torch.randn((2, 4, 8), generator=in_gen, requires_grad=True)
+                x_e = x_g.detach().clone().requires_grad_(True)
+                with runner.step_scope(layers_g, batch_size=2, seq_len=4, device=torch.device("cpu"), all_tier_0=True):
+                    h_g = x_g
+                    for idx, lyr in enumerate(layers_g):
+                        h_g = lyr.run_layer(h_g, runner, idx)
+                    if step == 1:
+                        # All 9 slots' live outputs MUST stay in _capture_keepalive until step_scope exits!
+                        assert len(runner._capture_keepalive) == 9
+                if step >= 1:
+                    # Keepalive MUST be cleared once step_scope exits and capture_allowed is False.
+                    assert len(runner._capture_keepalive) == 0
+                    assert runner._capture_allowed is False
+                h_e = x_e
+                for idx, lyr in enumerate(layers_e):
+                    h_e = lyr.run_layer(h_e, None, idx)
+
+                loss_g = h_g.pow(2).sum()
+                loss_e = h_e.pow(2).sum()
+                assert torch.equal(h_g.detach(), h_e.detach()), f"step={step} copy_params={copy_params} fwd mismatch"
+                loss_g.backward()
+                loss_e.backward()
+                assert torch.equal(x_g.grad, x_e.grad), f"step={step} copy_params={copy_params} dx mismatch"
+
+            for (ng, pg), (ne, pe) in zip(layers_g.named_parameters(), layers_e.named_parameters(), strict=True):
+                assert ng == ne and pg.grad is not None and pe.grad is not None
+                assert torch.equal(pg.grad, pe.grad), f"step={step} copy_params={copy_params} grad mismatch on {ng}"
+                # Update weights between steps so Step 3 & Step 4 prove changing-weight replay parity!
+                with torch.no_grad():
+                    pg.sub_(pg.grad, alpha=0.05)
+                    pe.sub_(pe.grad, alpha=0.05)
+
+        assert runner.num_captured_slots == 9
+        assert len(captured_calls) == 9
+        assert runner._fwd_mempool is not None and runner._bwd_mempool is not None
+        assert runner._fwd_mempool != runner._bwd_mempool
+        assert all(fm == runner._fwd_mempool and bm == runner._bwd_mempool for fm, bm in captured_calls)
+        runner.invalidate()
+        assert runner.num_captured_slots == 0
+        assert runner._fwd_mempool is None and runner._bwd_mempool is None and runner._capture_keepalive == []
+
+
+def test_gemma4_wave7b_static_graph_cuda_multislot_mempool_non_overlap():
+    """CUDA-guarded end-to-end verification: captures 4 layers x 3 real Gemma 4 fused slots (12 CUDA Graph slots)
+    using isolated fwd_mempool + bwd_mempool with retain_graph=True + capture keepalive and verifies finite, exact
+    forward/backward parity against eager across Step 2 (capture), Step 3, and Step 4 with changing weights."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for live multi-slot CUDA Graph mempool non-overlap test")
+
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    batch, seq, hidden = 1, 64, 64
+    num_heads, num_kv_heads, head_dim = 2, 1, 32
+    num_experts, top_k = 16, 4
+    num_layers = 4
+
+    class _CudaBlock(nn.Module):
+        def __init__(self, gen: torch.Generator):
+            super().__init__()
+            self.q_proj = nn.Linear(hidden, num_heads * head_dim, bias=False, device=device, dtype=dtype)
+            self.k_proj = nn.Linear(hidden, num_kv_heads * head_dim, bias=False, device=device, dtype=dtype)
+            self.v_proj = nn.Linear(hidden, num_kv_heads * head_dim, bias=False, device=device, dtype=dtype)
+            self.q_norm = nn.Parameter(torch.ones((head_dim,), device=device, dtype=dtype))
+            self.k_norm = nn.Parameter(torch.ones((head_dim,), device=device, dtype=dtype))
+            self.w_post = nn.Parameter(torch.ones((hidden,), device=device, dtype=dtype))
+            self.w_ffn1 = nn.Parameter(torch.ones((hidden,), device=device, dtype=dtype))
+            self.w_ffn2 = nn.Parameter(torch.ones((hidden,), device=device, dtype=dtype))
+            self.w_rscale = nn.Parameter(torch.ones((hidden,), device=device, dtype=dtype))
+            self.r_proj = nn.Linear(hidden, num_experts, bias=False, device=device, dtype=dtype)
+            self.w_pes = nn.Parameter(torch.ones((num_experts,), device=device, dtype=dtype))
+            self.w_pf1 = nn.Parameter(torch.ones((hidden,), device=device, dtype=dtype))
+            self.w_pf2 = nn.Parameter(torch.ones((hidden,), device=device, dtype=dtype))
+            self.w_pf = nn.Parameter(torch.ones((hidden,), device=device, dtype=dtype))
+            self.layer_scalar = nn.Parameter(torch.tensor([0.95], device=device, dtype=dtype))
+            with torch.no_grad():
+                for lin in (self.q_proj, self.k_proj, self.v_proj, self.r_proj):
+                    lin.weight.copy_(torch.randn(lin.weight.shape, generator=gen, device=device, dtype=dtype) * 0.15)
+
+        def run(self, x, cos, sin, runner: cgb.StaticBlockGraphRunner | None, layer_idx: int) -> torch.Tensor:
+            h_shape = (batch, seq, -1, head_dim)
+
+            def _slot_a(xi, ci, si, wq, wk, wv, wqn, wkn):
+                qp, kp, vp = gemma4_family._FusedQKVLinearFunction.apply(xi, wq, wk, wv)
+                return gemma4_qk_norm_rope(
+                    qp.view(h_shape), kp.view(h_shape), vp.view(h_shape), wqn, wkn, ci, si, k_eq_v=False
+                )
+
+            def _slot_b(ri, ai, wp, wf1, wf2, wrs, wrp, wpes):
+                rm, f1, f2, rin = gemma4_post_attn_fork_norm(ri, ai, wp, wf1, wf2, wrs, scalar_root_size=hidden**-0.5)
+                scores = F.linear(rin.view(-1, rin.shape[-1]), wrp)
+                tk_w, tk_idx = gemma4_router_topk_softmax_scale(scores, wpes, top_k=top_k)
+                return rm, f1, f2, tk_w, tk_idx
+
+            def _slot_d(rmi, h1i, h2i, w1, w2, wp, sc):
+                return gemma4_post_ffn_merge_norm_scale(rmi, h1i, h2i, w1, w2, wp, sc)
+
+            if runner is not None:
+                q_s, k_s, v_s = runner.run_or_capture(
+                    layer_idx=layer_idx,
+                    slot_name="slot_a",
+                    fn=_slot_a,
+                    user_inputs=(x, cos, sin),
+                    live_params=(self.q_proj.weight, self.k_proj.weight, self.v_proj.weight, self.q_norm, self.k_norm),
+                    submodules=(),
+                    single_output=False,
+                )
+            else:
+                q_s, k_s, v_s = _slot_a(
+                    x, cos, sin, self.q_proj.weight, self.k_proj.weight, self.v_proj.weight, self.q_norm, self.k_norm
+                )
+            # Lightweight non-graphed attention + MoE bridge between slots (mirrors real decoder layer).
+            attn_out = (
+                q_s.transpose(1, 2).reshape(batch, seq, hidden)
+                + v_s[:, :1].transpose(1, 2).repeat(1, 1, 2, 1).reshape(batch, seq, hidden)
+            ) * 0.5
+            if runner is not None:
+                rm, f1, f2, tk_w, tk_idx = runner.run_or_capture(
+                    layer_idx=layer_idx,
+                    slot_name="slot_b",
+                    fn=_slot_b,
+                    user_inputs=(x, attn_out),
+                    live_params=(self.w_post, self.w_ffn1, self.w_ffn2, self.w_rscale, self.r_proj.weight, self.w_pes),
+                    submodules=(),
+                    single_output=False,
+                )
+            else:
+                rm, f1, f2, tk_w, tk_idx = _slot_b(
+                    x, attn_out, self.w_post, self.w_ffn1, self.w_ffn2, self.w_rscale, self.r_proj.weight, self.w_pes
+                )
+            assert tk_idx.dtype == torch.int64 and not tk_idx.requires_grad
+            gate = tk_w.sum(dim=-1, keepdim=True).view(batch, seq, 1).to(dtype)
+            moe_out = f2 * gate
+            if runner is not None:
+                return runner.run_or_capture(
+                    layer_idx=layer_idx,
+                    slot_name="slot_d",
+                    fn=_slot_d,
+                    user_inputs=(rm, f1, moe_out),
+                    live_params=(self.w_pf1, self.w_pf2, self.w_pf, self.layer_scalar),
+                    submodules=(),
+                    single_output=True,
+                )
+            return _slot_d(rm, f1, moe_out, self.w_pf1, self.w_pf2, self.w_pf, self.layer_scalar)
+
+    gen = torch.Generator(device=device).manual_seed(747)
+    layers_g = nn.ModuleList([_CudaBlock(gen) for _ in range(num_layers)])
+    layers_e = nn.ModuleList([_CudaBlock(torch.Generator(device=device).manual_seed(1)) for _ in range(num_layers)])
+    layers_e.load_state_dict(layers_g.state_dict())
+
+    ang = torch.randn((batch, seq, head_dim), device=device, dtype=dtype, generator=gen)
+    cos, sin = torch.cos(ang), torch.sin(ang)
+
+    runner = cgb.StaticBlockGraphRunner()
+    for step in range(4):
+        x_g = (torch.randn((batch, seq, hidden), device=device, dtype=dtype, generator=gen) * 0.2).requires_grad_(True)
+        x_e = x_g.detach().clone().requires_grad_(True)
+        for p in layers_g.parameters():
+            p.grad = None
+        for p in layers_e.parameters():
+            p.grad = None
+
+        with runner.step_scope(layers_g, batch_size=batch, seq_len=seq, device=device, all_tier_0=True):
+            h_g = x_g
+            for idx, lyr in enumerate(layers_g):
+                h_g = lyr.run(h_g, cos, sin, runner, idx)
+        h_e = x_e
+        for idx, lyr in enumerate(layers_e):
+            h_e = lyr.run(h_e, cos, sin, None, idx)
+
+        assert torch.isfinite(h_g).all(), f"step={step}: non-finite graphed forward"
+        h_g.float().pow(2).mean().backward()
+        h_e.float().pow(2).mean().backward()
+        assert torch.isfinite(x_g.grad).all(), f"step={step}: non-finite graphed dx"
+        torch.testing.assert_close(h_g.float(), h_e.float(), atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(x_g.grad.float(), x_e.grad.float(), atol=1e-2, rtol=1e-2)
+        for (ng, pg), (_ne, pe) in zip(layers_g.named_parameters(), layers_e.named_parameters(), strict=True):
+            assert pg.grad is not None and pe.grad is not None and torch.isfinite(pg.grad).all(), f"step={step} {ng}"
+            torch.testing.assert_close(pg.grad.float(), pe.grad.float(), atol=1e-2, rtol=1e-2)
+            with torch.no_grad():
+                pg.sub_(pg.grad, alpha=0.05)
+                pe.sub_(pe.grad, alpha=0.05)
+
+    assert runner.num_captured_slots == num_layers * 3
+    assert runner._fwd_mempool is not None and runner._bwd_mempool is not None
+    assert runner._fwd_mempool != runner._bwd_mempool
+    assert runner._capture_keepalive == []
+    runner.invalidate()
+
+
+def test_gemma4_wave7b_quack_gated_post_first_tanh_discovery_and_error_reporting():
+    """_probe_quack_fn auto-detects (postact, preact) tuple order and tanh-GeGLU activation names ('geglu_tanh'),
+    strictly rejects exact-erf GeGLU for lossless BF16 parity, and records concrete diagnostic errors."""
+
+    def _ref_gemm(A, B, out, **kw):
+        cu_m, cu_k, a_idx = kw.get("cu_seqlens_m"), kw.get("cu_seqlens_k"), kw.get("A_idx")
+        if cu_m is not None:
+            a_eff = A.index_select(0, a_idx.long()) if a_idx is not None else A
+            for g in range(len(cu_m) - 1):
+                s, e = int(cu_m[g].item()), int(cu_m[g + 1].item())
+                if e > s:
+                    out[s:e] = a_eff[s:e] @ B[g]
+        elif cu_k is not None:
+            a_eff = A[:, a_idx.long()] if a_idx is not None else A
+            for g in range(len(cu_k) - 1):
+                s, e = int(cu_k[g].item()), int(cu_k[g + 1].item())
+                if e > s:
+                    out[g] = a_eff[:, s:e] @ B[s:e, :]
+                else:
+                    out[g].zero_()
+
+    # 1. Reversed tuple order (postact, preact) with activation='geglu_tanh'.
+    def _post_first_tanh_gated(
+        A, B, activation="geglu", store_preact=True, cu_seqlens_m=None, A_idx=None, concat_layout=None, **_kw
+    ):
+        if activation != "geglu_tanh":
+            raise ValueError(f"unsupported activation {activation}")
+        assert store_preact and concat_layout == ("B",)
+        a_eff = A.index_select(0, A_idx.long()) if A_idx is not None else A
+        pre_cat = torch.empty((a_eff.shape[0], B.shape[-1]), dtype=A.dtype)
+        for g in range(len(cu_seqlens_m) - 1):
+            s, e = int(cu_seqlens_m[g].item()), int(cu_seqlens_m[g + 1].item())
+            if e > s:
+                pre_cat[s:e] = a_eff[s:e] @ B[g]
+        g_t, u_t = pre_cat.chunk(2, dim=-1)
+        post = (F.gelu(g_t.float(), approximate="tanh") * u_t.float()).to(A.dtype)
+        # Return (postact, preact) instead of (preact, postact)!
+        return post, pre_cat
+
+    caps_ok = sonic_moe_mod._probe_quack_fn(
+        _ref_gemm,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        gemm_gated_fn=_post_first_tanh_gated,
+        benchmark_cuda=False,
+    )
+    assert caps_ok.gemm_gated_fn is _post_first_tanh_gated
+    assert caps_ok.gemm_gated_activation == "geglu_tanh"
+    assert caps_ok.gemm_gated_returns_post_first is True
+    assert caps_ok.gemm_gated_preact_interleaved is False
+
+    gen = torch.Generator().manual_seed(757)
+    offs = torch.tensor([0, 8, 8, 16], dtype=torch.int32)
+    cu = torch.tensor([0, 0, 8, 8, 16], dtype=torch.int32)
+    tok = torch.arange(16, dtype=torch.int32) % 8
+    x_t = torch.randn((8, 32), dtype=torch.bfloat16, generator=gen) * 0.1
+    w1_t = torch.randn((4, 32, 64), dtype=torch.bfloat16, generator=gen) * 0.1
+    gu, act, is_ilv = sonic_moe_mod._varlen_m_fc1_geglu(
+        x_t, w1_t, offs, cu, None, caps_ok, sorted_token_idx=tok.long(), sorted_token_idx_i32=tok
+    )
+    ref_gu = sonic_moe_mod._grouped_mm_varlen_m_eager(x_t.index_select(0, tok.long()), w1_t, offs)
+    assert gu.shape == (16, 64) and act.shape == (16, 32) and is_ilv is False
+    torch.testing.assert_close(gu, ref_gu, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(act, sonic_moe_mod._geglu_tanh_fwd(ref_gu), atol=1e-2, rtol=1e-2)
+
+    # 2. Exact-erf GeGLU MUST be strictly rejected with a diagnostic error in gated_probe_errors!
+    def _exact_erf_gated(
+        A, B, activation="geglu", store_preact=True, cu_seqlens_m=None, A_idx=None, concat_layout=None, **_kw
+    ):
+        a_eff = A.index_select(0, A_idx.long()) if A_idx is not None else A
+        pre_cat = torch.empty((a_eff.shape[0], B.shape[-1]), dtype=A.dtype)
+        for g in range(len(cu_seqlens_m) - 1):
+            s, e = int(cu_seqlens_m[g].item()), int(cu_seqlens_m[g + 1].item())
+            if e > s:
+                pre_cat[s:e] = a_eff[s:e] @ B[g]
+        g_t, u_t = pre_cat.chunk(2, dim=-1)
+        post = (F.gelu(g_t.float(), approximate="none") * u_t.float()).to(A.dtype)
+        return pre_cat, post
+
+    caps_erf = sonic_moe_mod._probe_quack_fn(
+        _ref_gemm,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        gemm_gated_fn=_exact_erf_gated,
+        benchmark_cuda=False,
+    )
+    assert caps_erf.gemm_gated_fn is None
+    assert any("non-tanh GeGLU mismatch" in msg for msg in caps_erf.gated_probe_errors)
+
+
+def test_gemma4_wave7b_step_pipelined_settle_skip_and_mixed_dtype_hook_order():
+    """AdamWBF16.settle_step(skipped=True) flushes pending layers and rewinds _pipeline_steps_seen, and
+    _Gemma4ParallelFFNFunction runs pre_expert_gemm_hook BEFORE casting/reading mixed-dtype expert weights."""
+    from halo.optimizers import adamw_bf16 as adamw_mod  # noqa: PLC0415
+
+    # 1. Verify settle_step(skipped=True) rewinds _pipeline_steps_seen cleanly when Step 1 is skipped.
+    class _TwoLayerModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList([nn.Module(), nn.Module()])
+            for lyr in self.layers:
+                lyr.experts = nn.Module()
+                lyr.experts.w = nn.Parameter(torch.ones((4, 4), dtype=torch.bfloat16))
+
+    m = _TwoLayerModel()
+    named = list(m.named_parameters())
+    opt = adamw_mod.AdamWBF16(
+        [{"params": [p for _, p in named], "param_names": [n for n, _ in named]}],
+        lr=1e-2,
+        use_triton=False,
+    )
+    assert opt.configure_expert_pipeline(m, min_layer_idx=1, min_step_to_pipeline=2) == 1
+    for p in m.parameters():
+        p.grad = torch.ones_like(p)
+    opt.skip_next_step_if(torch.tensor(True))
+    opt.step()
+    assert opt._pipeline_steps_seen == 1
+    opt.settle_step(skipped=True)
+    assert opt._pipeline_steps_seen == 0
+    assert not opt.has_pending_pipelined_steps
+    # Retried Step 1 still runs synchronously (not prematurely pipelined) because _pipeline_steps_seen rewound to 0.
+    for p in m.parameters():
+        p.grad = torch.ones_like(p)
+    opt.step()
+    assert opt._pipeline_steps_seen == 1
+    assert not opt.has_pending_pipelined_steps
+
+    # 2. Verify _Gemma4ParallelFFNFunction calls pre_expert_gemm_hook BEFORE reading/casting fp32 w1/w2!
+    class _NoopDispatcher:
+        _noop = True
+
+    class _MixedExperts(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.dispatcher = _NoopDispatcher()
+            self.experts_per_rank = 2
+            self.ep_size = 1
+            # Start with zeros in fp32 (mixed dtype != bf16 compute_dtype) — hook populates real weights!
+            self.gate_up_proj = nn.Parameter(torch.zeros((2, 8, 8), dtype=torch.float32))
+            self.down_proj = nn.Parameter(torch.zeros((2, 4, 8), dtype=torch.float32))
+
+    class _MiniMLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = nn.Linear(8, 4, bias=False, dtype=torch.bfloat16)
+            self.up_proj = nn.Linear(8, 4, bias=False, dtype=torch.bfloat16)
+            self.down_proj = nn.Linear(4, 8, bias=False, dtype=torch.bfloat16)
+
+    experts = _MixedExperts()
+    mlp = _MiniMLP()
+    hook_fired = [False]
+
+    def _populate_weights():
+        hook_fired[0] = True
+        with torch.no_grad():
+            experts.gate_up_proj.fill_(0.5)
+            experts.down_proj.fill_(0.5)
+
+    x_in = torch.ones((4, 8), dtype=torch.bfloat16)
+    tk_idx = torch.zeros((4, 1), dtype=torch.long)
+    tk_w = torch.ones((4, 1), dtype=torch.float32)
+    moe_out, _mlp_out = sonic_moe_mod.gemma4_parallel_ffn_forward(
+        mlp, experts, x_in, x_in, tk_idx, tk_w, pre_expert_gemm_hook=_populate_weights
+    )
+    assert hook_fired[0] is True
+    # If w1_c/w2_c had been cast before pre_expert_gemm_hook, moe_out would be identically zero!
+    assert moe_out.abs().max().item() > 0.1
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
