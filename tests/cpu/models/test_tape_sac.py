@@ -1342,3 +1342,189 @@ def test_step_context_subtracts_graph_captured_bytes_and_tolerates_graph_extra_h
     with ctrl.step_context(tokens=4096, graph_captured_bytes=graph_pool, graph_extra_bytes=graph_extra) as plan_spike:
         assert plan_spike is not None
         assert plan_spike.counts[0] < 52
+
+
+def test_tier1_offload_multi_tensor_packed_slot_views_auto_offload_and_chaining_bitwise_parity():
+    """Full-T1 multi-tensor packed-slot ``TIER_1_OFFLOAD`` packs 5 distinct large tensors per layer into ONE 256-byte
+    aligned slot (including split views with non-zero ``storage_offset``, ``auto_offload_large``, ``end_subblock``,
+    and chained recipes), preserves bitwise-exact output + gradient parity across 3 steps, matches dry-run byte
+    accounting, and reuses ONE host slab with zero per-step reallocation."""
+    torch.manual_seed(97)
+    w_qkvg = nn.Parameter(torch.randn(48, 16))
+    w_o = nn.Parameter(torch.randn(16, 16))
+    w_gu = nn.Parameter(torch.randn(32, 16))
+    w_down = nn.Parameter(torch.randn(16, 16))
+    w_post_attn = torch.randn(16)
+    w_pre_ffn = torch.randn(16)
+    w_post_ffn = torch.randn(16)
+
+    class _InnerAttnLike(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, q: torch.Tensor, v: torch.Tensor):
+            raw = torch.tanh(q + v)
+            ctx.save_for_backward(raw)
+            return raw
+
+        @staticmethod
+        def backward(ctx, grad_out: torch.Tensor):
+            (raw,) = ctx.saved_tensors
+            dt = grad_out * (1.0 - raw * raw)
+            return dt, dt
+
+    def _run_layer(h: torch.Tensor, wq, wo, wgu, wdn, region: TapeSACRegion | None) -> torch.Tensor:
+        residual = h
+        if region is not None:
+            region.mark_kept(residual)
+        # 1. Packed QKVG with non-zero storage_offset split views + chained recipe.
+        qkvg = F.linear(h, wq)
+        if region is not None:
+            region.register_offload(qkvg)
+        q, k, v, g = qkvg.split((16, 8, 8, 16), dim=-1)
+        k_exp = torch.cat((k, v), dim=-1)
+        q_norm = F.silu(q) * (k_exp * 0.25)
+        if region is not None:
+            qh, kh, vh = region.capture(q), region.capture(k), region.capture(v)
+            region.register(
+                q_norm,
+                lambda _q=qh, _k=kh, _v=vh: F.silu(_q.materialize())
+                * (torch.cat((_k.materialize(), _v.materialize()), dim=-1) * 0.25),
+                deps=(qh, kh, vh),
+            )
+        # 2. Inner op saved tensor automatically offloaded via auto_offload_large.
+        if region is not None:
+            with region.auto_offload_large(min_bytes=128):
+                attn_raw = _InnerAttnLike.apply(q_norm, k_exp)
+            if region.dry_run:
+                region.register_offload(attn_raw)
+            region.end_subblock()
+        else:
+            attn_raw = _InnerAttnLike.apply(q_norm, k_exp)
+        gated = attn_raw * torch.sigmoid(g)
+        if region is not None:
+            ah, gh = region.capture(attn_raw), region.capture(g)
+            region.register(
+                gated,
+                lambda _a=ah, _g=gh: _a.materialize() * torch.sigmoid(_g.materialize()),
+                deps=(ah, gh),
+            )
+        # 3. o_proj_out offloaded + real centered_rms_norm_residual_add_and_norm chaining onto offload handle!
+        o_out = F.linear(gated, wo)
+        if region is not None:
+            region.register_offload(o_out)
+        mid, ffn_in = centered_rms_norm_residual_add_and_norm(
+            residual, o_out, w_post_attn, 1e-6, w_pre_ffn, 1e-6, add_in_weight_dtype=False
+        )
+        # 4. gate_up offloaded + chained SwiGLU recipe.
+        gu = F.linear(ffn_in, wgu)
+        if region is not None:
+            region.register_offload(gu)
+        g_m, u_m = gu.chunk(2, dim=-1)
+        down_in = F.silu(g_m) * u_m
+        if region is not None:
+            guh = region.capture(gu)
+            region.register(
+                down_in,
+                lambda _gu=guh: F.silu(_gu.materialize().chunk(2, dim=-1)[0]) * _gu.materialize().chunk(2, dim=-1)[1],
+                deps=(guh,),
+            )
+        # 5. down_proj_out offloaded + real centered_rms_norm_residual_add!
+        d_out = F.linear(down_in, wdn)
+        if region is not None:
+            region.register_offload(d_out)
+        return centered_rms_norm_residual_add(mid, d_out, w_post_ffn, 1e-6, add_in_weight_dtype=False)
+
+    # Dry-run calibration measures aligned total bytes across all 5 offloaded sub-tensors per layer.
+    x_cal = torch.randn(2, 6, 16, requires_grad=True)
+    with TapeSACRegion(dry_run=True) as dry_region:
+        _ = _run_layer(x_cal, w_qkvg, w_o, w_gu, w_down, dry_region)
+    expected_slot_bytes = sum(tape_sac._align_up_offload(2 * 6 * width * 4) for width in (48, 16, 16, 32, 16))
+    assert dry_region.offloadable_bytes == expected_slot_bytes
+
+    pool = tape_sac._PinnedHostOffloadPool()
+    pool.ensure_capacity(num_slots=3, slot_bytes=dry_region.offloadable_bytes, device=torch.device("cpu"))
+
+    for step in range(3):
+        x_ref = torch.randn(2, 6, 16, requires_grad=True)
+        x_off = x_ref.detach().clone().requires_grad_(True)
+        params_ref = [nn.Parameter(p.detach().clone()) for p in (w_qkvg, w_o, w_gu, w_down)]
+        params_off = [nn.Parameter(p.detach().clone()) for p in (w_qkvg, w_o, w_gu, w_down)]
+
+        h_ref = x_ref
+        for _ in range(3):
+            h_ref = _run_layer(h_ref, *params_ref, None)
+        h_ref.pow(2).mean().backward()
+
+        pool.begin_step()
+        h_off = x_off
+        for slot_id in range(3):
+            with TapeSACRegion(dry_run=False, offload_pool=pool, offload_slot_id=slot_id) as region:
+                h_off = _run_layer(h_off, *params_off, region)
+            assert len(pool._slot_records[slot_id]) == 5
+
+            def _bwd_hook(_grad, _s=slot_id):
+                pool.prefetch_slot(_s)
+                if _s > 0:
+                    pool.prefetch_slot(_s - 1)
+                return None
+
+            h_off.register_hook(_bwd_hook)
+        h_off.pow(2).mean().backward()
+
+        assert torch.equal(h_off, h_ref), f"step {step} output mismatch"
+        assert torch.equal(x_off.grad, x_ref.grad), f"step {step} dx mismatch"
+        for idx, (po, pr) in enumerate(zip(params_off, params_ref, strict=True)):
+            assert torch.equal(po.grad, pr.grad), f"step {step} param {idx} grad mismatch"
+
+    assert pool.slab_alloc_count == 1
+    assert tape_sac._align_up_offload(13) == 256
+    assert tape_sac._align_up_offload(256) == 256
+    assert tape_sac._align_up_offload(257) == 512
+
+
+def test_resolve_plan_full_t1_offload_16k_zero_recompute_32k_and_batch_max_h200():
+    """With Full-T1 5-tensor offload (~624 MiB/layer @ 4k), H200 16k reaches 52/52 zero-recompute (TF == 0) even
+    under a 96 GiB host cap, 32k offloads >=25 layers within both HBM and 160 GiB host caps, and batch=max (4096x2)
+    hits 52/52 zero-recompute strictly inside budget."""
+    cal_4k = CalibrationReading(
+        peak=int(61.9 * GIB),
+        head_phase_peak=int(61.9 * GIB),
+        backward_peak=int(63.9 * GIB),
+        layer_t0_bytes=int(1139.0 * MIB),
+        layer_t1_bytes=int(631.0 * MIB),
+        layer_t2_bytes=int(232.0 * MIB),
+        layer_input_bytes=int(52.0 * MIB),
+        reserved_peak=int(64.4 * GIB),
+        non_torch_bytes=int(0.8 * GIB),
+        base_alloc_bytes=int(58.0 * GIB),
+        cal_tokens=4096,
+        total_device_bytes=int(139.8 * GIB),
+        layer_offload_bytes=int(624.0 * MIB),
+        host_offload_budget_bytes=int(160.0 * GIB),
+    )
+
+    # 1. 16k with both 96 GiB and 160 GiB host caps -> 52/52 zero-recompute (TF == 0, T2 == 0).
+    for host_gib in (96.0, 160.0):
+        cal_16k = CalibrationReading(
+            **{
+                **rescale_reading_for_step(cal_4k, cur_tokens=16384, cur_base_alloc=cal_4k.base_alloc_bytes).__dict__,
+                "host_offload_budget_bytes": int(host_gib * GIB),
+            }
+        )
+        plan_16k = resolve_tape_sac_plan(cal_16k, num_layers=52, is_ep=False)
+        assert plan_16k.counts[3] == 0 and plan_16k.counts[2] == 0, (host_gib, plan_16k.counts)
+        assert plan_16k.n_offload > 0
+        assert plan_16k.predicted_peak_bytes <= plan_16k.budget_bytes
+        assert plan_16k.n_offload * plan_16k.offload_slot_bytes <= int(host_gib * GIB)
+
+    # 2. 32k with 160 GiB host cap -> >=25 offloaded layers, strictly inside HBM + host budgets.
+    cal_32k = rescale_reading_for_step(cal_4k, cur_tokens=32768, cur_base_alloc=cal_4k.base_alloc_bytes)
+    plan_32k = resolve_tape_sac_plan(cal_32k, num_layers=52, is_ep=False)
+    assert plan_32k.n_offload >= 25, plan_32k
+    assert plan_32k.predicted_peak_bytes <= plan_32k.budget_bytes
+    assert plan_32k.n_offload * plan_32k.offload_slot_bytes <= cal_32k.host_offload_budget_bytes
+
+    # 3. batch=max (4096x2 = 8192 tokens) -> 52/52 zero-recompute strictly inside budget.
+    cal_8k = rescale_reading_for_step(cal_4k, cur_tokens=8192, cur_base_alloc=cal_4k.base_alloc_bytes)
+    plan_8k = resolve_tape_sac_plan(cal_8k, num_layers=52, is_ep=False)
+    assert plan_8k.counts[3] == 0 and plan_8k.counts[2] == 0
+    assert plan_8k.predicted_peak_bytes <= plan_8k.budget_bytes

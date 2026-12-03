@@ -933,5 +933,250 @@ def test_step_cached_hparams_and_seeds_match_per_param_builders(monkeypatch, cap
             assert got.group_key == ref.group_key, name
 
 
+def test_adamw_static_cuda_graph_capture_replay_hparams_seeds_and_invalidation(monkeypatch, capability):
+    """Persistent static-pointer CUDA graph captures after 2 stable steps WITHOUT double-stepping the capture step,
+    replays with updated dynamic LR ``hparams``, bit-exact ``bf16`` SR ``seeds``, ``grad_scale``, ``skip``, and
+    ``_version`` bumps, invalidates cleanly on grad-pointer move / ``settle_step(True)`` / ``load_state_dict``,
+    and honors ``HALO_ADAMW_CUDA_GRAPH=0``."""
+    capability((9, 0))
+    monkeypatch.setenv("HALO_ADAMW_CUDA_GRAPH", "1")
+    monkeypatch.setattr(adamw_bf16, "_PLAIN_TENSOR_TYPES", (torch.Tensor, nn.Parameter, _CudaParameter))
+
+    fake_cuda = torch.device("cuda", 0)
+    real_to = torch.Tensor.to
+    real_empty = torch.empty
+
+    class _FakeCudaParam(_CudaParameter):
+        @property
+        def device(self):
+            return fake_cuda
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+        @property
+        def device(self):
+            return fake_cuda
+
+    monkeypatch.setattr(
+        adamw_bf16,
+        "_PLAIN_TENSOR_TYPES",
+        (torch.Tensor, nn.Parameter, _CudaParameter, _FakeCudaParam, _FakeCudaTensor),
+    )
+
+    def _to_cpu_when_fake(self, *args, **kwargs):
+        if args and args[0] == fake_cuda:
+            args = (torch.device("cpu"), *args[1:])
+        if kwargs.get("device") == fake_cuda:
+            kwargs["device"] = torch.device("cpu")
+        return real_to(self, *args, **kwargs)
+
+    def _fake_empty(*size, pin_memory=False, device=None, **kwargs):
+        if device == fake_cuda:
+            device = "cpu"
+        return real_empty(*size, device=device, **kwargs)
+
+    def _fake_zeros_like(t, *args, **kwargs):
+        out = torch.zeros(t.shape, dtype=t.dtype)
+        return out.as_subclass(_FakeCudaTensor) if isinstance(t, (_FakeCudaParam, _FakeCudaTensor)) else out
+
+    class _FakeEvent:
+        def __init__(self):
+            self.recorded = 0
+
+        def query(self) -> bool:
+            return True
+
+        def record(self, _stream) -> None:
+            self.recorded += 1
+
+        def synchronize(self) -> None:
+            pass
+
+    captured_graphs: list = []
+    recorded_launches: list[
+        tuple[str, list[_FusedUpdate], torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]
+    ] = []
+    in_capture = [False]
+    capture_closures: list = []
+
+    class _FakeGraph:
+        def __init__(self):
+            self.ops: list = []
+            self.replays = 0
+            captured_graphs.append(self)
+
+        def replay(self) -> None:
+            self.replays += 1
+            for op in self.ops:
+                op()
+
+    class _FakeGraphCtx:
+        def __init__(self, graph, stream=None):
+            self._graph = graph
+
+        def __enter__(self):
+            in_capture[0] = True
+            capture_closures.clear()
+            return self
+
+        def __exit__(self, *_exc):
+            in_capture[0] = False
+            self._graph.ops = list(capture_closures)
+            capture_closures.clear()
+            return False
+
+    def _mock_launch_bf16(updates, dev_idx, dev_hp, _nprog, scale, skip, _cap):
+        def _exec():
+            recorded_launches.append(
+                (
+                    "bf16",
+                    updates[:],
+                    dev_idx.detach().clone(),
+                    dev_hp.detach().clone(),
+                    scale.detach().clone() if scale is not None else None,
+                    skip.detach().clone() if skip is not None else None,
+                )
+            )
+
+        if in_capture[0]:
+            capture_closures.append(_exec)
+        else:
+            _exec()
+
+    def _mock_launch_fp32(updates, dev_idx, dev_hp, _nprog, scale, skip, _cap):
+        def _exec():
+            recorded_launches.append(
+                (
+                    "fp32",
+                    updates[:],
+                    dev_idx.detach().clone(),
+                    dev_hp.detach().clone(),
+                    scale.detach().clone() if scale is not None else None,
+                    skip.detach().clone() if skip is not None else None,
+                )
+            )
+
+        if in_capture[0]:
+            capture_closures.append(_exec)
+        else:
+            _exec()
+
+    monkeypatch.setattr(torch.Tensor, "to", _to_cpu_when_fake)
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    monkeypatch.setattr(torch, "empty", _fake_empty)
+    monkeypatch.setattr(torch, "zeros_like", _fake_zeros_like)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _dev=None: None)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device=None: object())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _dev=None: object())
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", _FakeGraph)
+    monkeypatch.setattr(torch.cuda, "graph", _FakeGraphCtx)
+    monkeypatch.setattr(adamw_bf16, "_launch_fused", _mock_launch_bf16)
+    monkeypatch.setattr(adamw_bf16, "_launch_fused_fp32", _mock_launch_fp32)
+
+    bf16_params = [_FakeCudaParam(torch.zeros(32, dtype=torch.bfloat16)) for _ in range(4)]
+    fp32_params = [_FakeCudaParam(torch.zeros(32, dtype=torch.float32)) for _ in range(2)]
+    all_params = bf16_params + fp32_params
+    names = [f"lora_{i}" for i in range(4)] + [f"norm_{i}" for i in range(2)]
+    opt = AdamWBF16(
+        [
+            {"params": bf16_params, "param_names": names[:4], "lr": 1e-3, "weight_decay": 0.1},
+            {"params": fp32_params, "param_names": names[4:], "lr": 5e-4, "weight_decay": 0.0},
+        ]
+    )
+    # Assign stable persistent gradient tensors (as produced by a static-shape CUDA Graph backbone).
+    for p in all_params:
+        p.grad = torch.ones(32, dtype=p.dtype).as_subclass(_FakeCudaTensor)
+
+    # Step 1: initializes optimizer state (eager fused launch, no signature yet).
+    opt.defer_grad_scale(torch.tensor(0.75))
+    opt.skip_next_step_if(torch.tensor(False))
+    opt.step()
+    opt.settle_step(False)
+    assert opt._graph_plan is None and len(captured_graphs) == 0
+
+    # Step 2: first stable-pointer observation (eager fused launch).
+    opt.defer_grad_scale(torch.tensor(0.50))
+    opt.skip_next_step_if(torch.tensor(False))
+    opt.step()
+    opt.settle_step(False)
+    assert opt._graph_plan is None and len(captured_graphs) == 0
+
+    # Step 3: 2nd consecutive stable step -> captures ONCE and executes Step 3 ONCE via replay (zero double-step!).
+    recorded_launches.clear()
+    versions_before = [p._version for p in all_params]
+    opt.param_groups[0]["lr"] = 2e-3
+    opt.defer_grad_scale(torch.tensor(0.25))
+    opt.skip_next_step_if(torch.tensor(False))
+    opt.step()
+    opt.settle_step(False)
+    assert opt._graph_plan is not None and len(captured_graphs) == 1
+    assert captured_graphs[0].replays == 1
+    assert len(recorded_launches) == 2  # 1 bf16 chunk + 1 fp32 chunk executed ONCE (not twice!)
+    assert all(opt.state[p]["step"] == 3 for p in all_params)
+    assert [p._version for p in all_params] == [v + 1 for v in versions_before]
+
+    # Step 4: replay with dynamically decayed LR, new scale, and new SR seeds matching _fused_update bit-for-bit!
+    recorded_launches.clear()
+    opt.param_groups[0]["lr"] = 1.25e-3
+    opt.param_groups[1]["lr"] = 2.5e-4
+    opt.defer_grad_scale(torch.tensor(0.9))
+    opt.skip_next_step_if(torch.tensor(True))
+    opt.step()
+    assert captured_graphs[0].replays == 2
+    assert all(opt.state[p]["step"] == 4 for p in all_params)
+    bf16_rec = next(rec for rec in recorded_launches if rec[0] == "bf16")
+    fp32_rec = next(rec for rec in recorded_launches if rec[0] == "fp32")
+    assert torch.equal(bf16_rec[4], torch.tensor(0.9))
+    assert bool(bf16_rec[5].item()) is True
+    for i, p in enumerate(bf16_params):
+        ref = _fused_update(p, names[i], opt.state[p], opt.param_groups[0])
+        assert bf16_rec[2][_ROW_SEED.value, i].item() == ref.seed
+        torch.testing.assert_close(
+            bf16_rec[3][:, i], torch.tensor(ref.hparams, dtype=torch.float32), atol=0.0, rtol=0.0
+        )
+    for i, p in enumerate(fp32_params):
+        ref = _fused_fp32_update(p, opt.state[p], opt.param_groups[1])
+        torch.testing.assert_close(
+            fp32_rec[3][:, i], torch.tensor(ref.hparams, dtype=torch.float32), atol=0.0, rtol=0.0
+        )
+
+    # settle_step(skipped=True) rolls back state dicts and invalidates the captured graph cleanly.
+    opt.settle_step(True)
+    assert opt._graph_plan is None
+    assert all(opt.state[p]["step"] == 3 for p in all_params)
+
+    # Re-capture after 2 stable steps, then verify grad pointer move invalidates without error.
+    for _ in range(2):
+        opt.defer_grad_scale(torch.tensor(1.0))
+        opt.skip_next_step_if(torch.tensor(False))
+        opt.step()
+        opt.settle_step(False)
+    assert opt._graph_plan is not None and len(captured_graphs) == 2
+
+    # Move grad pointer -> invalidates cleanly and steps eager.
+    moved_grad = torch.ones(32, dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
+    assert moved_grad.data_ptr() != bf16_params[0].grad.data_ptr()
+    bf16_params[0].grad = moved_grad
+    opt.defer_grad_scale(torch.tensor(1.0))
+    opt.skip_next_step_if(torch.tensor(False))
+    opt.step()
+    opt.settle_step(False)
+    assert opt._graph_plan is None
+
+    # HALO_ADAMW_CUDA_GRAPH=0 disables capture completely.
+    monkeypatch.setenv("HALO_ADAMW_CUDA_GRAPH", "0")
+    assert adamw_bf16.adamw_cuda_graph_enabled() is False
+    opt_off = AdamWBF16([(names[0], bf16_params[0])], lr=1e-3)
+    for _ in range(4):
+        opt_off.step()
+    assert opt_off._graph_plan is None
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

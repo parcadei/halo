@@ -2183,5 +2183,236 @@ def test_zero_drop_fused_philox_lora_kernels_match_reference_on_cuda():
         assert bm_s1 is not None and bm_s2 is not None and not torch.equal(bm_s1, bm_s2)
 
 
+def test_sparse_complement_lora_geom_skip_and_algebra_exact_parity():
+    """Geometric-Skip mask matches exact Bernoulli(p) drop statistics across odd/aligned widths, and the
+    Sparse-Complement algebraic identity matches direct masked autograd (forward, dX, dA, dB) plus float64
+    finite-difference ``gradcheck``."""
+    fl = fused_lora
+
+    # 1. Geometric-Skip distribution, determinism, and edge shapes (K=1, 7, 17, 64, 1024).
+    for p in (0.05, 0.15):
+        m_a = fl._sc_lora_geom_drop_mask_cpu(128, 1024, p, seed=42)
+        m_b = fl._sc_lora_geom_drop_mask_cpu(128, 1024, p, seed=42)
+        m_c = fl._sc_lora_geom_drop_mask_cpu(128, 1024, p, seed=43)
+        assert torch.equal(m_a, m_b)
+        assert not torch.equal(m_a, m_c)
+        emp_p = float(m_a.float().mean().item())
+        std_err = (p * (1.0 - p) / m_a.numel()) ** 0.5
+        assert abs(emp_p - p) < 4.5 * std_err, f"drop rate {emp_p:.5f} drifted from p={p}"
+    assert not fl._sc_lora_geom_drop_mask_cpu(8, 32, 0.0, seed=1).any()
+    for k_edge in (1, 7, 17, 64):
+        m_edge = fl._sc_lora_geom_drop_mask_cpu(5, k_edge, 0.15, seed=99 + k_edge)
+        assert m_edge.shape == (5, k_edge) and m_edge.dtype == torch.bool
+
+    # 2. Exact forward + backward (dX, dA, dB) parity vs direct masked autograd across B=1,2,3 and fp32/bf16.
+    torch.manual_seed(71)
+    for n_b in (1, 2, 3):
+        for p in (0.05, 0.15):
+            for dtype, atol, rtol in ((torch.float32, 1e-4, 1e-4), (torch.bfloat16, 4e-2, 4e-2)):
+                n_rows, in_f, out_f, rank = 24, 64, 32, 8
+                x = torch.randn((n_rows, in_f), dtype=dtype)
+                x[:, 0] = 0.0  # genuine zeros must keep exact nonzero gradients where keep=1
+                base_ws = [torch.randn((out_f, in_f), dtype=dtype) * 0.1 for _ in range(n_b)]
+                a_list = [torch.randn((rank, in_f), dtype=dtype) * 0.1 for _ in range(n_b)]
+                b_list = [torch.randn((out_f, rank), dtype=dtype) * 0.1 for _ in range(n_b)]
+                dy_list = [torch.randn((n_rows, out_f), dtype=dtype) * 0.1 for _ in range(n_b)]
+                scalings = [1.5 + 0.25 * j for j in range(n_b)]
+                drop_ps = [p] * n_b
+                masks_bar = [fl._sc_lora_geom_drop_mask_cpu(n_rows, in_f, p, seed=300 + 19 * j) for j in range(n_b)]
+
+                out_sc, dx_sc, da_sc, db_sc = fl._sc_lora_algebra_ref(
+                    x,
+                    a_list,
+                    b_list,
+                    dy_list,
+                    base_ws[0] if n_b == 1 else torch.stack(base_ws, dim=0),
+                    scalings,
+                    drop_ps,
+                    masks_bar,
+                )
+
+                # Direct masked reference via PyTorch autograd in FP32.
+                x_ref = x.float().detach().clone().requires_grad_(True)
+                a_refs = [a.float().detach().clone().requires_grad_(True) for a in a_list]
+                b_refs = [b.float().detach().clone().requires_grad_(True) for b in b_list]
+                loss = torch.zeros((), dtype=torch.float32)
+                for j in range(n_b):
+                    keep_f = (~masks_bar[j]).to(torch.float32) * (1.0 / (1.0 - p))
+                    y_j = F.linear(x_ref, base_ws[j].float()) + scalings[j] * F.linear(
+                        F.linear(x_ref * keep_f, a_refs[j]), b_refs[j]
+                    )
+                    torch.testing.assert_close(out_sc[j].float(), y_j, atol=atol, rtol=rtol)
+                    loss = loss + (y_j * dy_list[j].float()).sum()
+                loss.backward()
+                torch.testing.assert_close(dx_sc.float(), x_ref.grad, atol=atol, rtol=rtol)
+                for j in range(n_b):
+                    torch.testing.assert_close(da_sc[j].float(), a_refs[j].grad, atol=atol, rtol=rtol)
+                    torch.testing.assert_close(db_sc[j].float(), b_refs[j].grad, atol=atol, rtol=rtol)
+
+    # 3. Float64 finite-difference gradcheck on the exact Sparse-Complement identity.
+    torch.manual_seed(73)
+    m_bar = fl._sc_lora_geom_drop_mask_cpu(6, 10, 0.15, seed=901).to(torch.float64)
+    q = 1.0 / (1.0 - 0.15)
+    scale = 1.75
+    w_base = torch.randn((5, 10), dtype=torch.float64)
+    x64 = torch.randn((6, 10), dtype=torch.float64, requires_grad=True)
+    a64 = torch.randn((4, 10), dtype=torch.float64, requires_grad=True)
+    b64 = torch.randn((5, 4), dtype=torch.float64, requires_grad=True)
+
+    def _sc_identity(xt, at, bt):
+        h = (xt @ at.t() - (m_bar * xt) @ at.t()) * q
+        return xt @ w_base.t() + scale * (h @ bt.t())
+
+    assert torch.autograd.gradcheck(_sc_identity, (x64, a64, b64), eps=1e-6, atol=1e-5, rtol=1e-4)
+
+
+def test_sparse_complement_lora_gating_and_env_switches(monkeypatch):
+    """``_can_use_sparse_complement_lora`` gates strictly on ``p in [1e-4, 0.15]``, ``1 <= B <= 4``, ``1 <= R <= 128``,
+    non-deterministic mode, ``HALO_LORA_SPARSE_COMPLEMENT``, and ``HALO_LORA_ZERO_DROP`` override."""
+    fl = fused_lora
+
+    class _FakeCudaTensor:
+        def __init__(self, shape=(16, 64), dtype=torch.bfloat16, is_cuda=True):
+            self.shape = shape
+            self.dtype = dtype
+            self.is_cuda = is_cuda
+
+    monkeypatch.setattr(fl, "triton", object())
+    monkeypatch.delenv("HALO_LORA_SPARSE_COMPLEMENT", raising=False)
+    monkeypatch.delenv("HALO_LORA_ZERO_DROP", raising=False)
+
+    x_ok = _FakeCudaTensor()
+    assert fl.sparse_complement_lora_enabled() is True
+    assert fl._can_use_sparse_complement_lora(x_ok, [0.05, 0.05], rank=64, n_branches=2) is True
+    assert fl._can_use_sparse_complement_lora(x_ok, [0.15], rank=128, n_branches=1) is True
+    assert fl._can_use_sparse_complement_lora(x_ok, [0.16], rank=64, n_branches=1) is False
+    assert fl._can_use_sparse_complement_lora(x_ok, [0.0], rank=64, n_branches=1) is False
+    assert fl._can_use_sparse_complement_lora(x_ok, [0.05], rank=129, n_branches=1) is False
+    assert fl._can_use_sparse_complement_lora(x_ok, [0.05] * 5, rank=64, n_branches=5) is False
+    assert fl._can_use_sparse_complement_lora(_FakeCudaTensor(is_cuda=False), [0.05], rank=64, n_branches=1) is False
+
+    monkeypatch.setenv("HALO_LORA_SPARSE_COMPLEMENT", "0")
+    assert fl.sparse_complement_lora_enabled() is False
+    assert fl._can_use_sparse_complement_lora(x_ok, [0.05], rank=64, n_branches=1) is False
+
+    monkeypatch.setenv("HALO_LORA_SPARSE_COMPLEMENT", "1")
+    monkeypatch.setenv("HALO_LORA_ZERO_DROP", "1")
+    assert fl._can_use_sparse_complement_lora(x_ok, [0.05], rank=64, n_branches=1) is False
+
+    monkeypatch.delenv("HALO_LORA_ZERO_DROP", raising=False)
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
+    assert fl._can_use_sparse_complement_lora(x_ok, [0.05], rank=64, n_branches=1) is False
+
+
+def test_softcap_available_cuda_bytes_steady_tight_cache_and_capture_guard(monkeypatch):
+    """Steady-state tight VRAM skips redundant ``cudaMemGetInfo`` calls until ``alloc`` shifts by >=128 MiB, and
+    CUDA graph capture never invokes driver-level ``cudaMemGetInfo``."""
+    sce = softcap_cross_entropy
+    monkeypatch.setattr(sce, "_CUDA_MEM_BASELINE", {})
+    calls = 0
+    capturing = [False]
+    state = {"alloc": 136 * 1024**3, "res": 137 * 1024**3, "total": 140 * 1024**3, "non_torch": 1 * 1024**3}
+
+    def _fake_mem_get_info(device=None):
+        nonlocal calls
+        assert not capturing[0], "must never call cudaMemGetInfo while stream is capturing"
+        calls += 1
+        return (state["total"] - state["res"] - state["non_torch"], state["total"])
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", _fake_mem_get_info)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device=None: state["alloc"])
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: state["res"])
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
+
+    dev = torch.device("cuda:0")
+    avail1 = sce._available_cuda_bytes(dev)
+    assert calls == 1 and avail1 == 3 * 1024**3
+
+    # Steady tight VRAM (<128 MiB delta) MUST reuse cached non-torch baseline (zero extra cudaMemGetInfo sync!).
+    state["alloc"] += 32 * 1024**2
+    _ = sce._available_cuda_bytes(dev)
+    assert calls == 1
+
+    # Significant alloc shift (>=128 MiB) while tight DOES refresh baseline.
+    state["alloc"] += 256 * 1024**2
+    _ = sce._available_cuda_bytes(dev)
+    assert calls == 2
+
+    # During CUDA graph capture, even a huge tight shift MUST NOT call cudaMemGetInfo.
+    capturing[0] = True
+    state["alloc"] += 512 * 1024**2
+    avail_cap = sce._available_cuda_bytes(dev)
+    assert calls == 2 and avail_cap >= 0
+
+
+def test_sparse_complement_lora_cuda_kernels_match_reference_and_adjoint(monkeypatch):
+    """On CUDA, Triton Sparse-Complement LoRA kernels satisfy exact fwd/dA/dX adjoint identities, match GPU-seed
+    progression, and pass end-to-end single + packed autograd with zero saved dropout bitmasks."""
+    fl = fused_lora
+    if not torch.cuda.is_available() or fl.triton is None:
+        pytest.skip("CUDA + Triton required for Sparse-Complement LoRA kernel verification.")
+
+    monkeypatch.setenv("HALO_LORA_SPARSE_COMPLEMENT", "1")
+    monkeypatch.delenv("HALO_LORA_ZERO_DROP", raising=False)
+    monkeypatch.setattr(fl, "_LORA_LINEAR_TYPES", (_MockLoraLinear,))
+    device = torch.device("cuda")
+    torch.manual_seed(88)
+
+    for n_rows, in_f, rank, n_b in ((64, 256, 32, 1), (96, 512, 64, 2), (128, 384, 64, 3)):
+        x = torch.randn((n_rows, in_f), device=device, dtype=torch.bfloat16)
+        x[:, 0] = 0.0
+        a_list = [torch.randn((rank, in_f), device=device, dtype=torch.bfloat16) * 0.05 for _ in range(n_b)]
+        dh_list = [torch.randn((n_rows, rank), device=device, dtype=torch.bfloat16) * 0.05 for _ in range(n_b)]
+        dx_init = torch.randn((n_rows, in_f), device=device, dtype=torch.bfloat16)
+        ps = [0.05] * n_b
+        scales = [2.0] * n_b
+        seeds = [211 + 41 * i for i in range(n_b)]
+
+        h_list = fl._triton_sc_lora_fwd(x, a_list, ps, seeds=seeds)
+        da_list = fl._triton_sc_lora_da_bwd(x, dh_list, ps, scales, [torch.bfloat16] * n_b, seeds=seeds)
+        dx_got = dx_init.clone()
+        fl._triton_sc_lora_dx_bwd(dx_got, dh_list, a_list, ps, scales, seeds=seeds)
+        dx_lora = dx_got.float() - dx_init.float()
+
+        # Adjoint #1: <dX_lora, v> == sum_b s_b * <dH_b, h_b(v)> on an independent direction v (proves exact mask match!).
+        v = torch.randn_like(x)
+        hv_list = fl._triton_sc_lora_fwd(v, a_list, ps, seeds=seeds)
+        lhs_v = (dx_lora * v.float()).sum()
+        rhs_v = sum(sc * (dh_list[b].float() * hv_list[b].float()).sum() for b, sc in enumerate(scales))
+        torch.testing.assert_close(lhs_v, rhs_v, atol=5e-1, rtol=3e-2)
+
+        # Adjoint #2: <dA_b, A_b> == s_b * <dH_b, h_b(x)>.
+        for b in range(n_b):
+            lhs_a = (da_list[b].float() * a_list[b].float()).sum()
+            rhs_a = scales[b] * (dh_list[b].float() * h_list[b].float()).sum()
+            torch.testing.assert_close(lhs_a, rhs_a, atol=5e-1, rtol=3e-2)
+
+        # GPU-scalar seed progression yields distinct dropout outputs without CPU sync.
+        gpu_seed = torch.tensor(5, device=device, dtype=torch.int64)
+        h_g1 = fl._triton_sc_lora_fwd(x, a_list, ps, seeds=seeds, gpu_seed=gpu_seed)
+        gpu_seed.add_(1)
+        h_g2 = fl._triton_sc_lora_fwd(x, a_list, ps, seeds=seeds, gpu_seed=gpu_seed)
+        assert not torch.equal(h_g1[0], h_g2[0])
+
+    # End-to-end autograd + warm_fused_lora_kernels smoke with SC-LoRA active.
+    warm_fused_lora_kernels(device, torch.bfloat16, ranks=(32, 64), branch_counts=(1, 2, 3))
+    owner = nn.Module()
+    mods = tuple(
+        _MockLoraLinear(
+            256, 64, rank=64, scaling=2.0, dropout_p=0.05, base_dtype=torch.bfloat16, lora_dtype=torch.bfloat16
+        ).to(device)
+        for _ in range(3)
+    )
+    x_in = torch.randn((1, 64, 256), device=device, dtype=torch.bfloat16, requires_grad=True)
+    y_out = try_fused_packed_lora_linear(owner, "_sc_e2e", mods, x_in, return_packed=True)
+    assert y_out is not None
+    y_out.sum().backward()
+    assert x_in.grad is not None and torch.isfinite(x_in.grad).all()
+    for m in mods:
+        assert m.lora_A["default"].weight.grad is not None and torch.isfinite(m.lora_A["default"].weight.grad).all()
+        assert m.lora_B["default"].weight.grad is not None and torch.isfinite(m.lora_B["default"].weight.grad).all()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

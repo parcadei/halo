@@ -64,18 +64,19 @@ MIN_FREE_HEADROOM_FRACTION = 0.10
 # fragmentation (0.33 GiB at 107.27 GiB reserved); reserve 1.0% plus any excess Step-2 slack beyond 10% of peak.
 DENSE_FRAG_MARGIN_FRACTION = 0.01
 DENSE_CACHE_ABSORB_FRACTION = 0.10
-# Conservative credit on dry-run measured evictable bytes to absorb transient replay scratch and allocator rounding.
+# Conservative credit on dry-run measured evictable and offloaded bytes to absorb transient replay scratch and rounding.
 EVICTION_CREDIT_FACTOR = 0.95
+OFFLOAD_CREDIT_FACTOR = 0.95
+# 256-byte sub-tensor alignment inside packed per-layer host/GPU offload slots (keeps 128-bit CUDA/Triton loads aligned).
+OFFLOAD_ALIGN_BYTES = 256
 # Single-GPU host-only emergency brake: if live allocated bytes exceed this fraction during forward, downgrade
 # remaining layers to Tier-F immediately (leaves >15 GiB untouched on 140 GiB H200).
 SINGLE_GPU_EMERGENCY_FRACTION = 0.89
 # Steady-state VRAM ceiling when Tier-0 static CUDA Graphs are already captured (leaves >= max(12 GiB, 10%) free).
 GRAPH_STEADY_STATE_FRACTION = 0.90
-# Max simultaneous in-flight async D2H offload tensors before host-syncing the oldest D2H event so PyTorch's
-# CUDACachingAllocator reclaims ``record_stream`` blocks promptly instead of growing ``memory_reserved``.
-MAX_IN_FLIGHT_D2H_SMALL = 3
-MAX_IN_FLIGHT_D2H_LARGE = 2
-LARGE_D2H_THRESHOLD_BYTES = 1024**3
+# Min floor for byte-bounded in-flight async D2H offload backpressure so CUDACachingAllocator reclaims record_stream
+# blocks promptly without growing memory_reserved even when a layer offloads multiple large tensors.
+MIN_IN_FLIGHT_D2H_BYTES = 2 * 1024**3
 # Fixed-point scale for the int64 world reduction of reserved / allocated ratio (matches gradient_checkpointing_plan).
 RESERVED_RATIO_SCALE = 10**6
 # Calibration runs on forward #2 after step 1 warmup and lazy optimizer state initialization.
@@ -83,15 +84,16 @@ CALIBRATION_STEP = 2
 
 # Default Pareto work fractions per layer (used to construct the upper convex hull across Tier-F/2/Offload/1/0).
 # Dense FFN (H=6656, I=19968) puts ~24% of forward work in attention+FA and ~74% in MLP; Tier-1 replay costs ~3%,
-# and PCIe Gen5 slack-bounded gate_up offload costs ~3% extra slack margin so HBM Tier-1 is always preferred when fit.
+# and PCIe Gen5 slack-bounded full-T1 offload costs ~3% extra slack margin so HBM Tier-1 is always preferred when fit.
 DEFAULT_DENSE_ATTN_WORK_FRAC = 0.24
 DEFAULT_EP_ATTN_WORK_FRAC = 0.35
 DEFAULT_TIER1_WORK_FRAC = 0.97
 DEFAULT_TIER1_OFFLOAD_WORK_FRAC = 0.94
 
-# Bounded host pinned offload slab policy: cap per-rank slab to <=35% of MemAvailable / local_world_size and <=96 GiB.
-HOST_OFFLOAD_MEM_FRACTION = 0.35
-MAX_HOST_OFFLOAD_BYTES_PER_RANK = 96 * 1024**3
+# Bounded host pinned offload slab policy: cap per-rank slab to <=45% of MemAvailable / local_world_size and <=160 GiB
+# (leaves >=55% of host RAM untouched so the Linux OOM-killer never triggers while supporting full-T1 16k/32k offload).
+HOST_OFFLOAD_MEM_FRACTION = 0.45
+MAX_HOST_OFFLOAD_BYTES_PER_RANK = 160 * 1024**3
 
 _ENV_VAR = "HALO_TAPE_SAC"
 _OFFLOAD_ENV_VAR = "HALO_TAPE_SAC_OFFLOAD"
@@ -238,12 +240,16 @@ def _tensor_storage_key(tensor: torch.Tensor) -> tuple[int, int, torch.dtype]:
     return (int(storage.data_ptr()), int(storage.nbytes()), tensor.dtype)
 
 
-class _PinnedHostOffloadPool:
-    """Pre-allocated bounded pinned host slab + 2-slot double-buffered GPU staging ring for ``TIER_1_OFFLOAD``.
+def _align_up_offload(nbytes: int) -> int:
+    return ((nbytes + OFFLOAD_ALIGN_BYTES - 1) // OFFLOAD_ALIGN_BYTES) * OFFLOAD_ALIGN_BYTES
 
-    Allocates ONE flat pinned uint8 slab once (zero per-step ``cudaHostAlloc`` / ``pin_memory()`` stalls during
-    training steps) and synchronizes D2H/H2D transfers strictly with non-blocking CUDA events on dedicated streams.
-    Works synchronously on CPU devices as well for deterministic unit tests."""
+
+class _PinnedHostOffloadPool:
+    """Pre-allocated bounded pinned host slab + 2-slot double-buffered GPU staging ring for multi-tensor ``TIER_1_OFFLOAD``.
+
+    Packs all offloaded tensors of layer ``slot_id`` contiguously (256B-aligned) inside ``slab[slot_id]`` so forward
+    streams each tensor asynchronously D2H under byte-bounded backpressure and backward prefetches the entire layer
+    back to GPU in ONE single contiguous PCIe Gen5 H2D burst. Works synchronously on CPU for deterministic tests."""
 
     def __init__(self) -> None:
         self._device: torch.device | None = None
@@ -257,8 +263,11 @@ class _PinnedHostOffloadPool:
         self._d2h_events: list[Any] = []
         self._h2d_events: list[Any] = []
         self._slot_free_events: list[Any] = []
-        self._in_flight_d2h_slots: list[int] = []
-        self._records: dict[int, _OffloadedRecord] = {}
+        self._in_flight_d2h: list[tuple[Any, int]] = []
+        self._in_flight_d2h_bytes: int = 0
+        self._slot_records: dict[int, list[_OffloadedRecord]] = {}
+        self._slot_used_bytes: dict[int, int] = {}
+        self._slot_prefetched: set[int] = set()
 
     @property
     def slab_alloc_count(self) -> int:
@@ -269,7 +278,8 @@ class _PinnedHostOffloadPool:
         if num_slots <= 0 or slot_bytes <= 0:
             self.release_staging()
             return
-        total_bytes = num_slots * slot_bytes
+        aligned_slot = _align_up_offload(slot_bytes)
+        total_bytes = num_slots * aligned_slot
         is_cuda = device.type == "cuda" and torch.cuda.is_available()
         if self._slab is None or self._slab_bytes < total_bytes or self._device != device:
             self._slab = torch.empty(total_bytes, dtype=torch.uint8, pin_memory=is_cuda)
@@ -277,10 +287,10 @@ class _PinnedHostOffloadPool:
             self._alloc_count = getattr(self, "_alloc_count", 0) + 1
         if (
             len(self._staging_gpu) != 2
-            or self._staging_gpu[0].numel() < slot_bytes
+            or self._staging_gpu[0].numel() < aligned_slot
             or self._staging_gpu[0].device != device
         ):
-            self._staging_gpu = [torch.empty(slot_bytes, dtype=torch.uint8, device=device) for _ in range(2)]
+            self._staging_gpu = [torch.empty(aligned_slot, dtype=torch.uint8, device=device) for _ in range(2)]
         if is_cuda and (self._device != device or self._offload_stream is None):
             with torch.cuda.device(device):
                 self._offload_stream = torch.cuda.Stream(device=device)
@@ -294,60 +304,77 @@ class _PinnedHostOffloadPool:
                     self._d2h_events.append(torch.cuda.Event())
                     self._h2d_events.append(torch.cuda.Event())
         self._device = device
-        self._slot_bytes = slot_bytes
+        self._slot_bytes = aligned_slot
         self._num_slots = num_slots
 
     def release_staging(self) -> None:
         """Drop transient GPU staging buffers when a step has zero offload layers."""
         self._staging_gpu.clear()
-        self._in_flight_d2h_slots.clear()
-        self._records.clear()
+        self._in_flight_d2h.clear()
+        self._in_flight_d2h_bytes = 0
+        self._slot_records.clear()
+        self._slot_used_bytes.clear()
+        self._slot_prefetched.clear()
 
     def begin_step(self) -> None:
-        self._records.clear()
-        self._in_flight_d2h_slots.clear()
+        self._slot_records.clear()
+        self._slot_used_bytes.clear()
+        self._slot_prefetched.clear()
+        self._in_flight_d2h.clear()
+        self._in_flight_d2h_bytes = 0
         if self._device is not None and self._device.type == "cuda" and self._slot_free_events:
             stream = torch.cuda.current_stream(self._device)
             for evt in self._slot_free_events:
                 evt.record(stream)
 
-    def host_slice(self, slot_id: int, nbytes: int) -> torch.Tensor:
-        assert self._slab is not None and 0 <= slot_id < self._num_slots and nbytes <= self._slot_bytes
-        start = slot_id * self._slot_bytes
+    def host_sub_slice(self, slot_id: int, sub_offset: int, nbytes: int) -> torch.Tensor:
+        assert self._slab is not None and 0 <= slot_id < self._num_slots
+        assert sub_offset >= 0 and sub_offset + nbytes <= self._slot_bytes
+        start = slot_id * self._slot_bytes + sub_offset
         return self._slab[start : start + nbytes]
 
-    def launch_d2h(self, slot_id: int, tensor: torch.Tensor, expected_nbytes: int) -> torch.Tensor:
-        """Copy contiguous root GPU/CPU ``tensor`` asynchronously to pinned host slice ``slot_id``."""
+    def launch_d2h(self, slot_id: int, sub_offset: int, tensor: torch.Tensor, expected_nbytes: int) -> torch.Tensor:
+        """Copy contiguous root GPU/CPU ``tensor`` asynchronously into ``slab[slot_id][sub_offset : +nbytes]``."""
         nbytes = tensor.numel() * tensor.element_size()
         if nbytes != expected_nbytes:
             raise RuntimeError(
                 f"TapeSAC offload size mismatch for slot {slot_id}: tensor has {nbytes} B, expected {expected_nbytes} B."
             )
-        host_dst = self.host_slice(slot_id, nbytes)
+        host_dst = self.host_sub_slice(slot_id, sub_offset, nbytes)
         src_u8 = tensor.detach().contiguous().view(torch.uint8).reshape(-1)
         if tensor.is_cuda and self._offload_stream is not None:
-            # Bound in-flight D2H transfers to 2-3 layers ahead so CUDACachingAllocator reclaims record_stream blocks
-            # promptly while CPU stays multiple full layers ahead of GPU (zero GPU bubbles, bounded memory_reserved).
-            max_in_flight = MAX_IN_FLIGHT_D2H_LARGE if nbytes >= LARGE_D2H_THRESHOLD_BYTES else MAX_IN_FLIGHT_D2H_SMALL
-            while len(self._in_flight_d2h_slots) >= max_in_flight:
-                oldest_slot = self._in_flight_d2h_slots.pop(0)
-                self._d2h_events[oldest_slot].synchronize()
+            # Byte-bounded in-flight D2H backpressure: keeps <=2 full layer payloads in flight so CUDACachingAllocator
+            # reclaims record_stream blocks promptly even when 1 layer offloads 4-5 distinct tensors.
+            max_in_flight_bytes = max(2 * self._slot_bytes, MIN_IN_FLIGHT_D2H_BYTES)
+            while self._in_flight_d2h and self._in_flight_d2h[0][0].query():
+                _, freed_b = self._in_flight_d2h.pop(0)
+                self._in_flight_d2h_bytes = max(0, self._in_flight_d2h_bytes - freed_b)
+            while self._in_flight_d2h and (self._in_flight_d2h_bytes + nbytes > max_in_flight_bytes):
+                oldest_evt, oldest_b = self._in_flight_d2h.pop(0)
+                oldest_evt.synchronize()
+                self._in_flight_d2h_bytes = max(0, self._in_flight_d2h_bytes - oldest_b)
             compute_stream = torch.cuda.current_stream(tensor.device)
             ready_evt = torch.cuda.Event()
             ready_evt.record(compute_stream)
+            done_evt = torch.cuda.Event()
             offload_stream = self._offload_stream
             offload_stream.wait_event(ready_evt)
             with torch.cuda.stream(offload_stream):
                 host_dst.copy_(src_u8, non_blocking=True)
+                done_evt.record(offload_stream)
                 self._d2h_events[slot_id].record(offload_stream)
             tensor.record_stream(offload_stream)
-            self._in_flight_d2h_slots.append(slot_id)
+            self._in_flight_d2h.append((done_evt, nbytes))
+            self._in_flight_d2h_bytes += nbytes
         else:
             host_dst.copy_(src_u8)
         return host_dst
 
     def register_record(self, slot_id: int, record: _OffloadedRecord) -> None:
-        self._records[slot_id] = record
+        self._slot_records.setdefault(slot_id, []).append(record)
+        end = _align_up_offload(record.sub_offset + record.nbytes)
+        if end > self._slot_used_bytes.get(slot_id, 0):
+            self._slot_used_bytes[slot_id] = min(end, self._slot_bytes)
 
     def mark_ring_slot_free(self, ring_idx: int) -> None:
         """Record on ``compute_stream`` that backward finished all reads of ``staging_gpu[ring_idx]``."""
@@ -355,26 +382,38 @@ class _PinnedHostOffloadPool:
             self._slot_free_events[ring_idx & 1].record(torch.cuda.current_stream(self._device))
 
     def prefetch_slot(self, slot_id: int) -> None:
-        """Launch non-blocking H2D prefetch for ``slot_id`` into ``staging_gpu[slot_id & 1]`` on ``prefetch_stream``."""
-        record = self._records.get(slot_id)
-        if record is None or record.prefetched or record.host_slice is None:
+        """Launch ONE contiguous non-blocking H2D DMA burst for all offloaded tensors in layer ``slot_id``."""
+        if slot_id in self._slot_prefetched:
+            return
+        records = self._slot_records.get(slot_id)
+        used_bytes = self._slot_used_bytes.get(slot_id, 0)
+        if not records or used_bytes <= 0 or self._slab is None:
             return
         ring_idx = slot_id & 1
-        dst_u8 = self._staging_gpu[ring_idx][: record.nbytes]
-        if record.device.type == "cuda" and self._prefetch_stream is not None:
+        slot_base = slot_id * self._slot_bytes
+        host_src = self._slab[slot_base : slot_base + used_bytes]
+        dst_u8 = self._staging_gpu[ring_idx][:used_bytes]
+        dev = records[0].device
+        if dev.type == "cuda" and self._prefetch_stream is not None:
             pf_stream = self._prefetch_stream
             pf_stream.wait_event(self._d2h_events[slot_id])
             pf_stream.wait_event(self._slot_free_events[ring_idx])
             with torch.cuda.stream(pf_stream):
-                dst_u8.copy_(record.host_slice, non_blocking=True)
+                dst_u8.copy_(host_src, non_blocking=True)
                 self._h2d_events[slot_id].record(pf_stream)
         else:
-            dst_u8.copy_(record.host_slice)
-        record.gpu_view = dst_u8.view(record.dtype).as_strided(record.shape, record.stride, 0)
-        record.prefetched = True
+            dst_u8.copy_(host_src)
+        for rec in records:
+            sub_u8 = dst_u8[rec.sub_offset : rec.sub_offset + rec.nbytes]
+            typed_view = sub_u8.view(rec.dtype)
+            # ``as_strided`` takes an absolute element offset into ``_staging_gpu[ring_idx]``'s backing storage,
+            # NOT a relative offset from ``typed_view``; preserve ``typed_view.storage_offset()``!
+            rec.gpu_view = typed_view.as_strided(rec.shape, rec.stride, int(typed_view.storage_offset()))
+            rec.prefetched = True
+        self._slot_prefetched.add(slot_id)
 
     def materialize_slot(self, record: _OffloadedRecord) -> torch.Tensor:
-        """Wait on the H2D event (0.0 ms when prefetched 1 layer ahead) and return the GPU view."""
+        """Wait on the layer's H2D event (0.0 ms when prefetched 1 layer ahead) and return this tensor's GPU view."""
         if not record.prefetched:
             self.prefetch_slot(record.slot_id)
         assert record.gpu_view is not None
@@ -384,11 +423,12 @@ class _PinnedHostOffloadPool:
 
 
 class _OffloadedRecord:
-    """Shared handle for one offloaded tensor (e.g. ``gate_up``) consumed by both ``SwiGLU`` and ``down_in`` replay."""
+    """Shared handle for one offloaded sub-tensor packed at ``sub_offset`` inside layer ``slot_id``."""
 
     __slots__ = (
         "pool",
         "slot_id",
+        "sub_offset",
         "shape",
         "stride",
         "dtype",
@@ -403,6 +443,7 @@ class _OffloadedRecord:
         self,
         pool: _PinnedHostOffloadPool,
         slot_id: int,
+        sub_offset: int,
         shape: tuple[int, ...],
         stride: tuple[int, ...],
         dtype: torch.dtype,
@@ -411,6 +452,7 @@ class _OffloadedRecord:
     ) -> None:
         self.pool = pool
         self.slot_id = slot_id
+        self.sub_offset = sub_offset
         self.shape = shape
         self.stride = stride
         self.dtype = dtype
@@ -420,9 +462,10 @@ class _OffloadedRecord:
         self.gpu_view: torch.Tensor | None = None
         self.prefetched: bool = False
 
-    def ensure_d2h_launched(self, root_tensor: torch.Tensor) -> None:
+    def ensure_d2h_launched(self, root_tensor: torch.Tensor | None) -> None:
         if self.host_slice is None:
-            self.host_slice = self.pool.launch_d2h(self.slot_id, root_tensor, self.nbytes)
+            assert root_tensor is not None
+            self.host_slice = self.pool.launch_d2h(self.slot_id, self.sub_offset, root_tensor, self.nbytes)
             self.pool.register_record(self.slot_id, self)
 
     def materialize(self) -> torch.Tensor:
@@ -505,10 +548,10 @@ def _reapply_view(
     stride: tuple[int, ...],
     storage_offset: int,
 ) -> torch.Tensor:
-    """Return a view over ``base``'s storage matching the exact ``(shape, stride, storage_offset)`` saved in forward."""
-    if base.shape == shape and base.stride() == stride and base.storage_offset() == storage_offset:
+    """Return a view over ``base``'s storage matching ``(shape, stride, storage_offset)`` relative to ``base``'s start."""
+    if base.shape == shape and base.stride() == stride and storage_offset == 0:
         return base
-    return torch.as_strided(base, shape, stride, storage_offset)
+    return torch.as_strided(base, shape, stride, int(base.storage_offset()) + storage_offset)
 
 
 class _ReplayRecipe:
@@ -625,8 +668,10 @@ class TapeSACRegion:
         self.evict_enabled = not dry_run
         self._offload_pool = offload_pool
         self._offload_slot_id = offload_slot_id
+        self._offload_cursor: int = 0
+        self._auto_offload_min_bytes: int = 0
         self._registry: dict[tuple[int, int, torch.dtype], tuple[_ReplayRecipe | None, int]] = {}
-        self._offload_registry: dict[tuple[int, int, torch.dtype], tuple[_OffloadedRecord, torch.Tensor]] = {}
+        self._offload_registry: dict[tuple[int, int, torch.dtype], tuple[_OffloadedRecord, torch.Tensor | None]] = {}
         self._kept_keys: set[tuple[int, int, torch.dtype]] = set()
         self._live_refs: list[torch.Tensor] = []
         self._evicted_storages: set[int] = set()
@@ -643,36 +688,54 @@ class TapeSACRegion:
         self._kept_keys.add(_tensor_storage_key(tensor))
         self._live_refs.append(tensor)
 
+    @contextlib.contextmanager
+    def auto_offload_large(self, *, min_bytes: int) -> Iterator[None]:
+        """While active inside ``TIER_1_OFFLOAD``, automatically offload any newly-created large contiguous saved
+        tensor >= ``min_bytes`` (e.g. FlashAttention ``attn_out`` saved before returning to caller)."""
+        if self.dry_run or self._offload_pool is None or self._offload_slot_id < 0 or min_bytes <= 0:
+            yield
+            return
+        prev = self._auto_offload_min_bytes
+        self._auto_offload_min_bytes = int(min_bytes)
+        try:
+            yield
+        finally:
+            self._auto_offload_min_bytes = prev
+
     def register_offload(self, tensor: torch.Tensor) -> None:
-        """Mark a large contiguous intermediate (e.g. MLP ``gate_up``) as eligible for PCIe pinned-host offload.
-        In ``dry_run`` (Step-2 calibration), records its byte size without offloading; in ``TIER_1_OFFLOAD``,
-        registers an :class:`_OffloadedRecord` so ``_pack`` offloads it asynchronously and ``capture`` chains onto it."""
+        """Mark a large contiguous intermediate (e.g. ``qkvg``, ``attn_raw``, ``o_proj``, ``gate_up``, ``down_proj``)
+        as eligible for packed multi-tensor PCIe pinned-host offload. In ``dry_run`` (Step-2 calibration), accumulates
+        aligned byte size without offloading; in ``TIER_1_OFFLOAD``, packs sub-tensors sequentially inside the layer's
+        pinned slot so backward prefetches the whole layer in one contiguous H2D burst."""
         if tensor.numel() == 0 or not tensor.is_contiguous() or tensor.storage_offset() != 0:
             return
         storage_nbytes = int(tensor.untyped_storage().nbytes())
         if storage_nbytes != tensor.numel() * tensor.element_size():
             return
         key = (int(tensor.untyped_storage().data_ptr()), storage_nbytes, tensor.dtype)
-        if key in self._kept_keys:
+        if key in self._kept_keys or key in self._offload_registry:
             return
+        aligned_nbytes = _align_up_offload(storage_nbytes)
         if self.dry_run:
             if key[0] not in self._offload_storages:
                 self._offload_storages.add(key[0])
-                self.offloadable_bytes += storage_nbytes
+                self.offloadable_bytes += aligned_nbytes
             return
-        if self._offload_pool is None or self._offload_slot_id < 0 or self._offload_registry:
+        if self._offload_pool is None or self._offload_slot_id < 0:
             return
-        if storage_nbytes > self._offload_pool._slot_bytes:
+        if self._offload_cursor + aligned_nbytes > self._offload_pool._slot_bytes:
             return
         record = _OffloadedRecord(
             pool=self._offload_pool,
             slot_id=self._offload_slot_id,
+            sub_offset=self._offload_cursor,
             shape=tuple(tensor.shape),
             stride=tensor.stride(),
             dtype=tensor.dtype,
             nbytes=storage_nbytes,
             device=tensor.device,
         )
+        self._offload_cursor += aligned_nbytes
         self._offload_registry[key] = (record, tensor)
         self._live_refs.append(tensor)
 
@@ -754,6 +817,17 @@ class TapeSACRegion:
         if tensor.numel() == 0:
             return tensor
         key = _tensor_storage_key(tensor)
+        if (
+            self._auto_offload_min_bytes > 0
+            and key not in self._offload_registry
+            and key not in self._registry
+            and key not in self._kept_keys
+            and key[1] >= self._auto_offload_min_bytes
+            and tensor.is_contiguous()
+            and tensor.storage_offset() == 0
+            and key[1] == tensor.numel() * tensor.element_size()
+        ):
+            self.register_offload(tensor)
         offload_entry = self._offload_registry.get(key)
         if offload_entry is not None:
             offload_rec, root_tensor = offload_entry
@@ -822,10 +896,14 @@ class TapeSACRegion:
 
     def end_subblock(self) -> None:
         """Release completed sub-block tensor pins and registry entries while retaining ``_kept_keys`` (e.g. layer
-        residual) and already-created ``_PackedToken`` recipes. Frees Attention's evicted tensors before MLP runs."""
+        residual) and already-created ``_PackedToken`` recipes. Frees Attention's evicted and already-launched
+        offloaded tensors before MLP allocates ``gate_up``."""
         self._live_refs.clear()
         self._registry.clear()
         self._evicted_storages.clear()
+        for key, (rec, root_tensor) in list(self._offload_registry.items()):
+            if rec.host_slice is not None and root_tensor is not None:
+                self._offload_registry[key] = (rec, None)
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
         try:
@@ -1042,20 +1120,22 @@ def resolve_tape_sac_plan(
         counts=(n0, n1, n2, nf),
     )
 
-    # Slack-bounded PCIe Gen5 Tier-Offload: only considered when HBM alone cannot avoid recompute (nf > 0 or n2 > 0)
-    # and both host pinned budget and HBM staging headroom (2 * offload_bytes) exist.
-    offload_bytes = max(0, min(reading.layer_offload_bytes, delta_t1))
-    delta_t1_off = max(0, delta_t1 - offload_bytes)
-    staging_overhead = 2 * offload_bytes
+    # Slack-bounded PCIe Gen5 Full-T1 Tier-Offload: only considered when HBM alone cannot avoid recompute (nf > 0 or
+    # n2 > 0) and both host pinned budget and HBM staging headroom (2 * offload_slot_bytes) exist.
+    offload_slot_bytes = max(0, reading.layer_offload_bytes)
+    offload_credit = min(delta_t1, int(OFFLOAD_CREDIT_FACTOR * offload_slot_bytes))
+    delta_t1_off = max(0, delta_t1 - offload_credit)
+    staging_overhead = 2 * offload_slot_bytes
     if (
         (nf > 0 or n2 > 0)
         and tape_sac_offload_env_enabled()
-        and offload_bytes > 0
+        and offload_slot_bytes > 0
+        and offload_credit > 0
         and delta_t1_off < delta_t1
-        and reading.host_offload_budget_bytes >= offload_bytes
+        and reading.host_offload_budget_bytes >= offload_slot_bytes
         and extra_budget > staging_overhead
     ):
-        max_host_layers = reading.host_offload_budget_bytes // offload_bytes
+        max_host_layers = reading.host_offload_budget_bytes // offload_slot_bytes
         rem_o = extra_budget - staging_overhead
         n_off = (
             min(num_layers, max_host_layers, rem_o // delta_t1_off)
@@ -1079,11 +1159,12 @@ def resolve_tape_sac_plan(
             n2_o += move_f2
             rem_o -= move_f2 * delta_t2
         # If every layer avoids recompute (nf_o == n2_o == 0), upgrade Tier-Offload -> HBM Tier-1 with spare headroom.
-        if nf_o == 0 and n2_o == 0 and n_off > 0 and offload_bytes > 0:
+        upgrade_step = delta_t1 - delta_t1_off
+        if nf_o == 0 and n2_o == 0 and n_off > 0 and upgrade_step > 0:
             zero_recomp_base = max(reading.head_phase_peak, reading.backward_peak - reading.layer_t0_bytes)
             used_base = staging_overhead + n_off * delta_t1_off + n1_o * delta_t1
             spare = max(0, budget_bytes - zero_recomp_base - used_base)
-            upgrade = min(n_off, spare // offload_bytes)
+            upgrade = min(n_off, spare // upgrade_step)
             n_off -= upgrade
             n1_o += upgrade
 
@@ -1114,7 +1195,7 @@ def resolve_tape_sac_plan(
                     extra_bytes=extra_o,
                     counts=(0, n1_o, n2_o, nf_o),
                     n_offload=n_off,
-                    offload_slot_bytes=offload_bytes,
+                    offload_slot_bytes=offload_slot_bytes,
                 )
 
     return hbm_plan

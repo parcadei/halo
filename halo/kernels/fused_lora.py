@@ -68,6 +68,13 @@ _DX_FUSED_BK = 32
 _LORA_FUSED_NUM_WARPS = 4
 _LORA_FUSED_MAX_RANK = 128
 
+# Sparse-Complement LoRA (SC-LoRA) bounds: exact identity q*(M*X)@A^T = q*(X@A^T - (M_bar*X)@A^T) in FP32 accum,
+# keeping 100% of dense GEMMs on Hopper cuBLAS WGMMA and visiting only the <=15% dropped complement via Geometric-Skip
+# Philox4x32-7 (zero x_drop_b, zero dx_lora_b, zero saved bitmasks).
+_SC_MIN_DROPOUT_P = 1e-4
+_SC_MAX_DROPOUT_P = 0.15
+_SC_MAX_RANK = 128
+
 _graph_seed_tls = threading.local()
 # Cached per-(dev_idx, dtype, K, R, B) strategy tuple: (use_zero_drop_fwd_da, use_fused_dx).
 _LORA_STRATEGY_CACHE: dict[tuple[int, torch.dtype, int, int, int], tuple[bool, bool]] = {}
@@ -104,6 +111,35 @@ def _lora_zero_drop_env_mode() -> str:
     # at 1.5x-6.2x faster than fused Philox-LoRA across all 3 Glimmer projections (qkv_3b 0.337 vs 2.092ms,
     # gate_up_2b 0.251 vs 0.672ms, down_1b 0.447 vs 1.248ms). Opt in via HALO_LORA_ZERO_DROP=1|dx_only|auto.
     return os.environ.get("HALO_LORA_ZERO_DROP", "0").strip().lower()
+
+
+def sparse_complement_lora_enabled() -> bool:
+    """Opt-out switch for Sparse-Complement LoRA dropout (``HALO_LORA_SPARSE_COMPLEMENT``, enabled by default)."""
+    raw = os.environ.get("HALO_LORA_SPARSE_COMPLEMENT", "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
+def _can_use_sparse_complement_lora(
+    x_2d: torch.Tensor,
+    drop_ps: list[float],
+    rank: int,
+    n_branches: int,
+) -> bool:
+    if (
+        not sparse_complement_lora_enabled()
+        or _lora_zero_drop_env_mode() in ("1", "true", "on", "force")
+        or triton is None
+        or not x_2d.is_cuda
+        or x_2d.dtype not in _FUSED_DTYPES
+        or torch.are_deterministic_algorithms_enabled()
+        or not 1 <= n_branches <= _MAX_DROPOUT_BRANCHES
+        or not 1 <= rank <= _SC_MAX_RANK
+    ):
+        return False
+    n_rows, in_features = x_2d.shape
+    if n_rows <= 0 or in_features <= 0:
+        return False
+    return all(_SC_MIN_DROPOUT_P <= p <= _SC_MAX_DROPOUT_P for p in drop_ps)
 
 
 def _pad_rank_tc(rank: int) -> int:
@@ -1491,6 +1527,715 @@ if triton is not None:
 
         tl.store(dx_ptr + rows[:, None] * K_i64 + cols[None, :], dx_acc.to(dx_ptr.dtype.element_ty), mask=tile_mask)
 
+    @triton.jit
+    def _sc_resolve_seed(seed_i32, gpu_seed_ptr, USE_GPU_SEED: tl.constexpr):
+        s_t = tl.full([], 0, tl.int32) + seed_i32
+        if USE_GPU_SEED:
+            g_seed = tl.load(gpu_seed_ptr).to(tl.int32)
+            return ((g_seed * 0x9E3779B) ^ s_t) & 0x7FFFFFFF
+        return s_t
+
+    @triton.jit
+    def _sc_geom_skip_4(row_seed_i64, ctr_i32, inv_log1mp):
+        """Draw 4 exact i.i.d. Geometric(p) inter-arrival skips in one Philox4x32-7 call.
+
+        Uses top 24 bits + 1 -> exact integer in ``[1, 2^24]`` so ``U in [2^-24, 1.0]`` is exact in IEEE fp32
+        with strictly finite ``log(U)`` and zero NaN/inf risk."""
+        inv_2_24: tl.constexpr = 5.960464477539063e-08
+        r0, r1, r2, r3 = tl.randint4x(row_seed_i64, ctr_i32, n_rounds=7)
+        u0 = ((r0.to(tl.uint32, bitcast=True) >> 8).to(tl.int32) + 1).to(tl.float32) * inv_2_24
+        u1 = ((r1.to(tl.uint32, bitcast=True) >> 8).to(tl.int32) + 1).to(tl.float32) * inv_2_24
+        u2 = ((r2.to(tl.uint32, bitcast=True) >> 8).to(tl.int32) + 1).to(tl.float32) * inv_2_24
+        u3 = ((r3.to(tl.uint32, bitcast=True) >> 8).to(tl.int32) + 1).to(tl.float32) * inv_2_24
+        s0 = tl.maximum(tl.floor(tl.log(u0) * inv_log1mp).to(tl.int32), 0)
+        s1 = tl.maximum(tl.floor(tl.log(u1) * inv_log1mp).to(tl.int32), 0)
+        s2 = tl.maximum(tl.floor(tl.log(u2) * inv_log1mp).to(tl.int32), 0)
+        s3 = tl.maximum(tl.floor(tl.log(u3) * inv_log1mp).to(tl.int32), 0)
+        return s0, s1, s2, s3
+
+    @triton.jit(
+        do_not_specialize=[
+            "n_rows",
+            "in_features",
+            "seed0",
+            "seed1",
+            "seed2",
+            "seed3",
+            "inv_log1mp0",
+            "inv_log1mp1",
+            "inv_log1mp2",
+            "inv_log1mp3",
+            "inv_keep0",
+            "inv_keep1",
+            "inv_keep2",
+            "inv_keep3",
+        ]
+    )
+    def _sc_lora_fwd_sub_kernel(
+        x_ptr,
+        a_t_ptr,
+        h_dense_ptr,
+        h_out_ptr,
+        gpu_seed_ptr,
+        n_rows,
+        in_features,
+        seed0,
+        seed1,
+        seed2,
+        seed3,
+        inv_log1mp0,
+        inv_log1mp1,
+        inv_log1mp2,
+        inv_log1mp3,
+        inv_keep0,
+        inv_keep1,
+        inv_keep2,
+        inv_keep3,
+        N_BRANCHES: tl.constexpr,
+        R: tl.constexpr,
+        R_PAD: tl.constexpr,
+        USE_GPU_SEED: tl.constexpr,
+    ):
+        """Sparse-Complement forward correction: ``H_out[b, m] = inv_keep_b * (H_dense_fp32[m, b*R:(b+1)*R] - sum_{k in
+        dropped(b,m)} X[m, k] * A_t[k, b*R:(b+1)*R])`` computed in FP32 before final cast (zero cancellation)."""
+        row_id = tl.program_id(0).to(tl.int64)
+        b_id = tl.program_id(1)
+        b_i64 = b_id.to(tl.int64)
+        total_r: tl.constexpr = N_BRANCHES * R
+        K_i64 = tl.full([], 1, tl.int64) * in_features
+        r_offs = tl.arange(0, R_PAD).to(tl.int64)
+        r_mask = r_offs < R
+
+        s_raw = tl.where(b_id == 0, seed0, tl.where(b_id == 1, seed1, tl.where(b_id == 2, seed2, seed3)))
+        inv_log1mp = tl.where(
+            b_id == 0, inv_log1mp0, tl.where(b_id == 1, inv_log1mp1, tl.where(b_id == 2, inv_log1mp2, inv_log1mp3))
+        )
+        inv_keep = tl.where(
+            b_id == 0, inv_keep0, tl.where(b_id == 1, inv_keep1, tl.where(b_id == 2, inv_keep2, inv_keep3))
+        )
+        s_eff = _sc_resolve_seed(s_raw, gpu_seed_ptr, USE_GPU_SEED)
+        row_seed = (s_eff.to(tl.int64) << 32) | (row_id & 0xFFFFFFFF)
+
+        x_row_ptr = x_ptr + row_id * K_i64
+        a_col_base = a_t_ptr + b_i64 * R + r_offs
+        acc = tl.zeros((R_PAD,), dtype=tl.float32)
+
+        k = tl.full([], 0, tl.int32)
+        ctr = tl.full([], 0, tl.int32)
+        while k < in_features:
+            s0, s1, s2, s3 = _sc_geom_skip_4(row_seed, ctr, inv_log1mp)
+            k0 = k + s0
+            k1 = k0 + 1 + s1
+            k2 = k1 + 1 + s2
+            k3 = k2 + 1 + s3
+            m0 = k0 < in_features
+            m1 = k1 < in_features
+            m2 = k2 < in_features
+            m3 = k3 < in_features
+
+            x0 = tl.load(x_row_ptr + k0.to(tl.int64), mask=m0, other=0.0).to(tl.float32)
+            x1 = tl.load(x_row_ptr + k1.to(tl.int64), mask=m1, other=0.0).to(tl.float32)
+            x2 = tl.load(x_row_ptr + k2.to(tl.int64), mask=m2, other=0.0).to(tl.float32)
+            x3 = tl.load(x_row_ptr + k3.to(tl.int64), mask=m3, other=0.0).to(tl.float32)
+
+            a0 = tl.load(a_col_base + k0.to(tl.int64) * total_r, mask=r_mask & m0, other=0.0).to(tl.float32)
+            a1 = tl.load(a_col_base + k1.to(tl.int64) * total_r, mask=r_mask & m1, other=0.0).to(tl.float32)
+            a2 = tl.load(a_col_base + k2.to(tl.int64) * total_r, mask=r_mask & m2, other=0.0).to(tl.float32)
+            a3 = tl.load(a_col_base + k3.to(tl.int64) * total_r, mask=r_mask & m3, other=0.0).to(tl.float32)
+
+            acc = tl.fma(x0, a0, acc)
+            acc = tl.fma(x1, a1, acc)
+            acc = tl.fma(x2, a2, acc)
+            acc = tl.fma(x3, a3, acc)
+            k = k3 + 1
+            ctr = ctr + 1
+
+        h_dense = tl.load(h_dense_ptr + row_id * total_r + b_i64 * R + r_offs, mask=r_mask, other=0.0)
+        h_val = ((h_dense - acc) * inv_keep).to(h_out_ptr.dtype.element_ty)
+        h_stride_b = (tl.full([], 1, tl.int64) * n_rows) * R
+        tl.store(h_out_ptr + b_i64 * h_stride_b + row_id * R + r_offs, h_val, mask=r_mask)
+
+    @triton.jit(
+        do_not_specialize=[
+            "n_rows",
+            "in_features",
+            "seed0",
+            "seed1",
+            "seed2",
+            "seed3",
+            "inv_log1mp0",
+            "inv_log1mp1",
+            "inv_log1mp2",
+            "inv_log1mp3",
+        ]
+    )
+    def _sc_lora_da_sub_kernel(
+        x_ptr,
+        dh_cat_ptr,
+        da_t_fp32_ptr,
+        gpu_seed_ptr,
+        n_rows,
+        in_features,
+        seed0,
+        seed1,
+        seed2,
+        seed3,
+        inv_log1mp0,
+        inv_log1mp1,
+        inv_log1mp2,
+        inv_log1mp3,
+        N_BRANCHES: tl.constexpr,
+        R: tl.constexpr,
+        R_PAD: tl.constexpr,
+        USE_GPU_SEED: tl.constexpr,
+    ):
+        """Sparse-Complement ``dA`` correction: subtract ``X[m, k] * dH[m, b*R:(b+1)*R]`` in-place into L2-hot FP32
+        ``da_t_fp32[k, b*R:(b+1)*R]`` only at the dropped coordinates from the exact forward Philox stream."""
+        row_id = tl.program_id(0).to(tl.int64)
+        b_id = tl.program_id(1)
+        b_i64 = b_id.to(tl.int64)
+        total_r: tl.constexpr = N_BRANCHES * R
+        K_i64 = tl.full([], 1, tl.int64) * in_features
+        r_offs = tl.arange(0, R_PAD).to(tl.int64)
+        r_mask = r_offs < R
+
+        s_raw = tl.where(b_id == 0, seed0, tl.where(b_id == 1, seed1, tl.where(b_id == 2, seed2, seed3)))
+        inv_log1mp = tl.where(
+            b_id == 0, inv_log1mp0, tl.where(b_id == 1, inv_log1mp1, tl.where(b_id == 2, inv_log1mp2, inv_log1mp3))
+        )
+        s_eff = _sc_resolve_seed(s_raw, gpu_seed_ptr, USE_GPU_SEED)
+        row_seed = (s_eff.to(tl.int64) << 32) | (row_id & 0xFFFFFFFF)
+
+        dh_row = tl.load(dh_cat_ptr + row_id * total_r + b_i64 * R + r_offs, mask=r_mask, other=0.0).to(tl.float32)
+        x_row_ptr = x_ptr + row_id * K_i64
+        da_col_base = da_t_fp32_ptr + b_i64 * R + r_offs
+
+        k = tl.full([], 0, tl.int32)
+        ctr = tl.full([], 0, tl.int32)
+        while k < in_features:
+            s0, s1, s2, s3 = _sc_geom_skip_4(row_seed, ctr, inv_log1mp)
+            k0 = k + s0
+            k1 = k0 + 1 + s1
+            k2 = k1 + 1 + s2
+            k3 = k2 + 1 + s3
+            m0 = k0 < in_features
+            m1 = k1 < in_features
+            m2 = k2 < in_features
+            m3 = k3 < in_features
+
+            x0 = tl.load(x_row_ptr + k0.to(tl.int64), mask=m0, other=0.0).to(tl.float32)
+            x1 = tl.load(x_row_ptr + k1.to(tl.int64), mask=m1, other=0.0).to(tl.float32)
+            x2 = tl.load(x_row_ptr + k2.to(tl.int64), mask=m2, other=0.0).to(tl.float32)
+            x3 = tl.load(x_row_ptr + k3.to(tl.int64), mask=m3, other=0.0).to(tl.float32)
+
+            tl.atomic_add(da_col_base + k0.to(tl.int64) * total_r, -x0 * dh_row, mask=r_mask & m0)
+            tl.atomic_add(da_col_base + k1.to(tl.int64) * total_r, -x1 * dh_row, mask=r_mask & m1)
+            tl.atomic_add(da_col_base + k2.to(tl.int64) * total_r, -x2 * dh_row, mask=r_mask & m2)
+            tl.atomic_add(da_col_base + k3.to(tl.int64) * total_r, -x3 * dh_row, mask=r_mask & m3)
+            k = k3 + 1
+            ctr = ctr + 1
+
+    @triton.jit
+    def _sc_lora_dx_sub_branch(
+        dx_row_ptr,
+        dh_cat_row_ptr,
+        a_t_ptr,
+        gpu_seed_ptr,
+        row_id,
+        in_features,
+        seed_raw,
+        inv_log1mp,
+        eff_scale,
+        r_offs,
+        r_mask,
+        B_IDX: tl.constexpr,
+        TOTAL_R: tl.constexpr,
+        R: tl.constexpr,
+        USE_GPU_SEED: tl.constexpr,
+    ):
+        """Subtract ``eff_scale * (dH_b[m] . A_t_b[k])`` from ``dX[m, k]`` at branch ``B_IDX``'s dropped coords.
+        Because ``k0 < k1 < k2 < k3`` strictly, all 4 updates within an iteration are disjoint and race-free."""
+        s_eff = _sc_resolve_seed(seed_raw, gpu_seed_ptr, USE_GPU_SEED)
+        row_seed = (s_eff.to(tl.int64) << 32) | (row_id & 0xFFFFFFFF)
+        dh_row = tl.load(dh_cat_row_ptr + B_IDX * R + r_offs, mask=r_mask, other=0.0).to(tl.float32)
+        a_col_base = a_t_ptr + B_IDX * R + r_offs
+        dx_ty = dx_row_ptr.dtype.element_ty
+
+        k = tl.full([], 0, tl.int32)
+        ctr = tl.full([], 0, tl.int32)
+        while k < in_features:
+            s0, s1, s2, s3 = _sc_geom_skip_4(row_seed, ctr, inv_log1mp)
+            k0 = k + s0
+            k1 = k0 + 1 + s1
+            k2 = k1 + 1 + s2
+            k3 = k2 + 1 + s3
+            m0 = k0 < in_features
+            m1 = k1 < in_features
+            m2 = k2 < in_features
+            m3 = k3 < in_features
+
+            a0 = tl.load(a_col_base + k0.to(tl.int64) * TOTAL_R, mask=r_mask & m0, other=0.0).to(tl.float32)
+            a1 = tl.load(a_col_base + k1.to(tl.int64) * TOTAL_R, mask=r_mask & m1, other=0.0).to(tl.float32)
+            a2 = tl.load(a_col_base + k2.to(tl.int64) * TOTAL_R, mask=r_mask & m2, other=0.0).to(tl.float32)
+            a3 = tl.load(a_col_base + k3.to(tl.int64) * TOTAL_R, mask=r_mask & m3, other=0.0).to(tl.float32)
+
+            dot0 = tl.sum(dh_row * a0, axis=0)
+            dot1 = tl.sum(dh_row * a1, axis=0)
+            dot2 = tl.sum(dh_row * a2, axis=0)
+            dot3 = tl.sum(dh_row * a3, axis=0)
+
+            dx0 = tl.load(dx_row_ptr + k0.to(tl.int64), mask=m0, other=0.0).to(tl.float32)
+            dx1 = tl.load(dx_row_ptr + k1.to(tl.int64), mask=m1, other=0.0).to(tl.float32)
+            dx2 = tl.load(dx_row_ptr + k2.to(tl.int64), mask=m2, other=0.0).to(tl.float32)
+            dx3 = tl.load(dx_row_ptr + k3.to(tl.int64), mask=m3, other=0.0).to(tl.float32)
+
+            tl.store(dx_row_ptr + k0.to(tl.int64), (dx0 - eff_scale * dot0).to(dx_ty), mask=m0)
+            tl.store(dx_row_ptr + k1.to(tl.int64), (dx1 - eff_scale * dot1).to(dx_ty), mask=m1)
+            tl.store(dx_row_ptr + k2.to(tl.int64), (dx2 - eff_scale * dot2).to(dx_ty), mask=m2)
+            tl.store(dx_row_ptr + k3.to(tl.int64), (dx3 - eff_scale * dot3).to(dx_ty), mask=m3)
+            k = k3 + 1
+            ctr = ctr + 1
+
+    @triton.jit(
+        do_not_specialize=[
+            "in_features",
+            "seed0",
+            "seed1",
+            "seed2",
+            "seed3",
+            "inv_log1mp0",
+            "inv_log1mp1",
+            "inv_log1mp2",
+            "inv_log1mp3",
+            "eff_scale0",
+            "eff_scale1",
+            "eff_scale2",
+            "eff_scale3",
+        ]
+    )
+    def _sc_lora_dx_sub_kernel(
+        dx_ptr,
+        dh_cat_ptr,
+        a_t_ptr,
+        gpu_seed_ptr,
+        in_features,
+        seed0,
+        seed1,
+        seed2,
+        seed3,
+        inv_log1mp0,
+        inv_log1mp1,
+        inv_log1mp2,
+        inv_log1mp3,
+        eff_scale0,
+        eff_scale1,
+        eff_scale2,
+        eff_scale3,
+        N_BRANCHES: tl.constexpr,
+        R: tl.constexpr,
+        R_PAD: tl.constexpr,
+        USE_GPU_SEED: tl.constexpr,
+    ):
+        """Sparse-Complement ``dX`` correction across 1..4 branches sequentially per row CTA (zero data races even
+        when multiple branches drop the same ``(m, k)`` coordinate, zero ``dx_lora_b`` allocation)."""
+        row_id = tl.program_id(0).to(tl.int64)
+        total_r: tl.constexpr = N_BRANCHES * R
+        K_i64 = tl.full([], 1, tl.int64) * in_features
+        r_offs = tl.arange(0, R_PAD).to(tl.int64)
+        r_mask = r_offs < R
+
+        dx_row_ptr = dx_ptr + row_id * K_i64
+        dh_cat_row_ptr = dh_cat_ptr + row_id * total_r
+
+        _sc_lora_dx_sub_branch(
+            dx_row_ptr,
+            dh_cat_row_ptr,
+            a_t_ptr,
+            gpu_seed_ptr,
+            row_id,
+            in_features,
+            seed0,
+            inv_log1mp0,
+            eff_scale0,
+            r_offs,
+            r_mask,
+            0,
+            total_r,
+            R,
+            USE_GPU_SEED,
+        )
+        if N_BRANCHES >= 2:
+            _sc_lora_dx_sub_branch(
+                dx_row_ptr,
+                dh_cat_row_ptr,
+                a_t_ptr,
+                gpu_seed_ptr,
+                row_id,
+                in_features,
+                seed1,
+                inv_log1mp1,
+                eff_scale1,
+                r_offs,
+                r_mask,
+                1,
+                total_r,
+                R,
+                USE_GPU_SEED,
+            )
+        if N_BRANCHES >= 3:
+            _sc_lora_dx_sub_branch(
+                dx_row_ptr,
+                dh_cat_row_ptr,
+                a_t_ptr,
+                gpu_seed_ptr,
+                row_id,
+                in_features,
+                seed2,
+                inv_log1mp2,
+                eff_scale2,
+                r_offs,
+                r_mask,
+                2,
+                total_r,
+                R,
+                USE_GPU_SEED,
+            )
+        if N_BRANCHES >= 4:
+            _sc_lora_dx_sub_branch(
+                dx_row_ptr,
+                dh_cat_row_ptr,
+                a_t_ptr,
+                gpu_seed_ptr,
+                row_id,
+                in_features,
+                seed3,
+                inv_log1mp3,
+                eff_scale3,
+                r_offs,
+                r_mask,
+                3,
+                total_r,
+                R,
+                USE_GPU_SEED,
+            )
+
+
+def _mm_fp32_out(lhs: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
+    """Compute ``lhs @ rhs`` accumulating and returning FP32 on Hopper cuBLAS WGMMA (or CPU ``mm_fp32``)."""
+    if lhs.dtype in _TENSOR_CORE_DTYPES and lhs.is_cuda:
+        return torch.mm(lhs, rhs, out_dtype=torch.float32)
+    return mm_fp32(lhs, rhs)
+
+
+def _sc_pad_rank(rank: int) -> int:
+    return max(16, 1 << (rank - 1).bit_length())
+
+
+def _sc_num_warps(r_pad: int) -> int:
+    return 2 if r_pad <= 64 else 4
+
+
+def _sc_pack_branch_params(
+    drop_ps: list[float],
+    seeds: list[int],
+    eff_scales: list[float] | None = None,
+) -> tuple[
+    tuple[int, int, int, int],
+    tuple[float, float, float, float],
+    tuple[float, float, float, float],
+    tuple[float, float, float, float],
+]:
+    n_b = len(drop_ps)
+    s = (
+        seeds[0],
+        seeds[1] if n_b >= 2 else 0,
+        seeds[2] if n_b >= 3 else 0,
+        seeds[3] if n_b >= 4 else 0,
+    )
+    inv_l = (
+        1.0 / math.log(1.0 - drop_ps[0]),
+        (1.0 / math.log(1.0 - drop_ps[1])) if n_b >= 2 else -1.0,
+        (1.0 / math.log(1.0 - drop_ps[2])) if n_b >= 3 else -1.0,
+        (1.0 / math.log(1.0 - drop_ps[3])) if n_b >= 4 else -1.0,
+    )
+    inv_k = (
+        1.0 / (1.0 - drop_ps[0]),
+        (1.0 / (1.0 - drop_ps[1])) if n_b >= 2 else 1.0,
+        (1.0 / (1.0 - drop_ps[2])) if n_b >= 3 else 1.0,
+        (1.0 / (1.0 - drop_ps[3])) if n_b >= 4 else 1.0,
+    )
+    if eff_scales is None:
+        es = (0.0, 0.0, 0.0, 0.0)
+    else:
+        es = (
+            eff_scales[0],
+            eff_scales[1] if n_b >= 2 else 0.0,
+            eff_scales[2] if n_b >= 3 else 0.0,
+            eff_scales[3] if n_b >= 4 else 0.0,
+        )
+    return s, inv_l, inv_k, es
+
+
+def _triton_sc_lora_fwd(
+    x_2d: torch.Tensor,
+    a_t_cat: torch.Tensor,
+    drop_ps: list[float],
+    *,
+    rank: int,
+    seeds: list[int] | None = None,
+    gpu_seed: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, list[int], torch.Tensor | None]:
+    """Sparse-Complement LoRA forward: 1 Hopper cuBLAS WGMMA ``X @ A_cat^T`` (FP32 out) minus exact 5% dropped
+    complement accumulated in FP32 before final cast. Zero ``x_drop_b``, zero bitmask saved."""
+    n_branches = len(drop_ps)
+    assert 1 <= n_branches <= _MAX_DROPOUT_BRANCHES
+    n_rows, in_features = x_2d.shape
+    assert a_t_cat.shape == (in_features, n_branches * rank) and a_t_cat.is_contiguous()
+    device = x_2d.device
+    seeds, gpu_seed = _resolve_dropout_seeds(device, n_branches, seeds, gpu_seed)
+
+    h_dense_fp32 = _mm_fp32_out(x_2d, a_t_cat)
+    h_out = torch.empty((n_branches, n_rows, rank), device=device, dtype=x_2d.dtype)
+    r_pad = _sc_pad_rank(rank)
+    use_gpu_seed = gpu_seed is not None
+    gpu_seed_arg = gpu_seed if use_gpu_seed else x_2d
+    (s0, s1, s2, s3), (il0, il1, il2, il3), (ik0, ik1, ik2, ik3), _ = _sc_pack_branch_params(drop_ps, seeds)
+
+    _sc_lora_fwd_sub_kernel[(n_rows, n_branches)](
+        x_2d,
+        a_t_cat,
+        h_dense_fp32,
+        h_out,
+        gpu_seed_arg,
+        n_rows,
+        in_features,
+        s0,
+        s1,
+        s2,
+        s3,
+        il0,
+        il1,
+        il2,
+        il3,
+        ik0,
+        ik1,
+        ik2,
+        ik3,
+        N_BRANCHES=n_branches,
+        R=rank,
+        R_PAD=r_pad,
+        USE_GPU_SEED=use_gpu_seed,
+        num_warps=_sc_num_warps(r_pad),
+    )
+    return h_out, seeds, gpu_seed
+
+
+def _triton_sc_lora_da_bwd(
+    x_2d: torch.Tensor,
+    dh_cat: torch.Tensor,
+    drop_ps: list[float],
+    eff_scales: list[float],
+    seeds: list[int],
+    gpu_seed: torch.Tensor | None,
+    *,
+    rank: int,
+    target_dtypes: list[torch.dtype],
+    active_positions: list[int] | None = None,
+) -> list[torch.Tensor | None]:
+    """Sparse-Complement ``dA`` backward: 1 cuBLAS WGMMA ``X^T @ dH_cat`` (FP32) minus exact 5% dropped complement
+    replayed from forward seeds (zero saved bitmask, reads ``X`` once)."""
+    n_branches = len(drop_ps)
+    assert 1 <= n_branches <= _MAX_DROPOUT_BRANCHES
+    n_rows, in_features = x_2d.shape
+    dh_c = dh_cat.contiguous()
+    assert dh_c.shape == (n_rows, n_branches * rank)
+
+    da_t_fp32 = _mm_fp32_out(x_2d.t(), dh_c)
+    r_pad = _sc_pad_rank(rank)
+    use_gpu_seed = gpu_seed is not None
+    gpu_seed_arg = gpu_seed if use_gpu_seed else x_2d
+    (s0, s1, s2, s3), (il0, il1, il2, il3), _, _ = _sc_pack_branch_params(drop_ps, seeds)
+
+    _sc_lora_da_sub_kernel[(n_rows, n_branches)](
+        x_2d,
+        dh_c,
+        da_t_fp32,
+        gpu_seed_arg,
+        n_rows,
+        in_features,
+        s0,
+        s1,
+        s2,
+        s3,
+        il0,
+        il1,
+        il2,
+        il3,
+        N_BRANCHES=n_branches,
+        R=rank,
+        R_PAD=r_pad,
+        USE_GPU_SEED=use_gpu_seed,
+        num_warps=_sc_num_warps(r_pad),
+    )
+
+    active_set = set(range(n_branches)) if active_positions is None else set(active_positions)
+    out_list: list[torch.Tensor | None] = [None] * n_branches
+    for k in range(n_branches):
+        if k not in active_set:
+            continue
+        sl = da_t_fp32[:, k * rank : (k + 1) * rank].t()
+        if eff_scales[k] != 1.0:
+            sl = sl * eff_scales[k]
+        out_list[k] = (sl if sl.dtype == target_dtypes[k] else sl.to(target_dtypes[k])).contiguous()
+    return out_list
+
+
+def _triton_sc_lora_dx_bwd(
+    d_x_2d: torch.Tensor,
+    dh_cat: torch.Tensor,
+    a_t_cat: torch.Tensor,
+    drop_ps: list[float],
+    eff_scales: list[float],
+    seeds: list[int],
+    gpu_seed: torch.Tensor | None,
+    *,
+    rank: int,
+) -> None:
+    """Sparse-Complement ``dX`` backward: 1 cuBLAS ``addmm(dX, dH_cat, A_cat)`` plus exact 5% dropped-coord subtraction
+    in-place (zero ``dx_lora_b`` allocation, zero saved bitmask, race-free per row)."""
+    n_branches = len(drop_ps)
+    assert 1 <= n_branches <= _MAX_DROPOUT_BRANCHES
+    n_rows, in_features = d_x_2d.shape
+    if n_rows == 0 or in_features == 0:
+        return
+    dh_c = dh_cat.contiguous()
+    a_t_c = a_t_cat.contiguous()
+    assert dh_c.shape == (n_rows, n_branches * rank) and a_t_c.shape == (in_features, n_branches * rank)
+
+    if all(es == eff_scales[0] for es in eff_scales):
+        torch.addmm(d_x_2d, dh_c, a_t_c.t(), beta=1.0, alpha=eff_scales[0], out=d_x_2d)
+    else:
+        dh_scaled = torch.empty_like(dh_c)
+        for k, es in enumerate(eff_scales):
+            dh_scaled[:, k * rank : (k + 1) * rank].copy_(dh_c[:, k * rank : (k + 1) * rank] * es)
+        torch.addmm(d_x_2d, dh_scaled, a_t_c.t(), beta=1.0, alpha=1.0, out=d_x_2d)
+
+    r_pad = _sc_pad_rank(rank)
+    use_gpu_seed = gpu_seed is not None
+    gpu_seed_arg = gpu_seed if use_gpu_seed else d_x_2d
+    (s0, s1, s2, s3), (il0, il1, il2, il3), _, (es0, es1, es2, es3) = _sc_pack_branch_params(
+        drop_ps, seeds, eff_scales
+    )
+
+    _sc_lora_dx_sub_kernel[(n_rows,)](
+        d_x_2d,
+        dh_c,
+        a_t_c,
+        gpu_seed_arg,
+        in_features,
+        s0,
+        s1,
+        s2,
+        s3,
+        il0,
+        il1,
+        il2,
+        il3,
+        es0,
+        es1,
+        es2,
+        es3,
+        N_BRANCHES=n_branches,
+        R=rank,
+        R_PAD=r_pad,
+        USE_GPU_SEED=use_gpu_seed,
+        num_warps=_sc_num_warps(r_pad),
+    )
+
+
+def _sc_lora_geom_drop_mask_cpu(n_rows: int, in_features: int, dropout_p: float, seed: int) -> torch.Tensor:
+    """Exact CPU reference for Geometric-Skip Bernoulli(``dropout_p``) drop mask ``M_bar`` (``1`` where dropped)."""
+    mask_bar = torch.zeros((n_rows, in_features), dtype=torch.bool)
+    if dropout_p <= 0.0 or n_rows <= 0 or in_features <= 0:
+        return mask_bar
+    inv_log1mp = 1.0 / math.log(1.0 - dropout_p)
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(int(seed) & 0x7FFFFFFF)
+    inv_2_24 = 1.0 / (1 << 24)
+    for m in range(n_rows):
+        k = 0
+        while k < in_features:
+            u24 = torch.randint(1, (1 << 24) + 1, (4,), generator=gen, dtype=torch.int64).to(torch.float32) * inv_2_24
+            skips = torch.floor(torch.log(u24) * inv_log1mp).clamp(min=0).to(torch.int64).tolist()
+            for skip in skips:
+                k += skip
+                if k >= in_features:
+                    break
+                mask_bar[m, k] = True
+                k += 1
+    return mask_bar
+
+
+def _sc_lora_algebra_ref(
+    x_2d: torch.Tensor,
+    a_list: list[torch.Tensor],
+    b_list: list[torch.Tensor],
+    dy_list: list[torch.Tensor],
+    base_w: torch.Tensor,
+    scalings: list[float],
+    drop_ps: list[float],
+    drop_masks_bar: list[torch.Tensor],
+) -> tuple[list[torch.Tensor], torch.Tensor, list[torch.Tensor], list[torch.Tensor]]:
+    """Exact FP32-accumulated Sparse-Complement LoRA forward + backward algebra reference for parity testing."""
+    compute_dtype = x_2d.dtype
+    x_f32 = x_2d.float()
+    a_cat_f32 = torch.cat([a.float() for a in a_list], dim=0)
+    h_dense_f32 = x_f32 @ a_cat_f32.t()
+
+    h_list: list[torch.Tensor] = []
+    out_list: list[torch.Tensor] = []
+    da_list: list[torch.Tensor] = []
+    db_list: list[torch.Tensor] = []
+    dh_list: list[torch.Tensor] = []
+    r_off = 0
+    for j, (a, b, dy, s, p, m_bar) in enumerate(
+        zip(a_list, b_list, dy_list, scalings, drop_ps, drop_masks_bar, strict=True)
+    ):
+        rj = a.shape[0]
+        q = 1.0 / (1.0 - p)
+        m_f = m_bar.to(torch.float32)
+        h_sparse_f32 = (m_f * x_f32) @ a.float().t()
+        h_j = ((h_dense_f32[:, r_off : r_off + rj] - h_sparse_f32) * q).to(compute_dtype)
+        h_list.append(h_j)
+        r_off += rj
+
+        out_j = F.linear(x_2d, base_w if len(a_list) == 1 else base_w[j]) + s * (h_j @ b.to(compute_dtype).t())
+        out_list.append(out_j.to(compute_dtype))
+
+        db_j = (s * (dy.float().t() @ h_j.float())).to(b.dtype)
+        db_list.append(db_j)
+
+        dh_j = (dy.to(compute_dtype) @ b.to(compute_dtype)).to(compute_dtype)
+        dh_list.append(dh_j)
+
+        eff = s * q
+        da_dense = dh_j.float().t() @ x_f32
+        da_sparse = dh_j.float().t() @ (m_f * x_f32)
+        da_list.append((eff * (da_dense - da_sparse)).to(a.dtype))
+
+    base_dx = (
+        dy_list[0].to(compute_dtype) @ base_w.to(compute_dtype)
+        if len(a_list) == 1
+        else sum(dy.to(compute_dtype) @ bw.to(compute_dtype) for dy, bw in zip(dy_list, base_w, strict=True))
+    )
+    dx_f32 = base_dx.to(compute_dtype).float()
+    for dh_j, a, s, p, m_bar in zip(dh_list, a_list, scalings, drop_ps, drop_masks_bar, strict=True):
+        eff = s / (1.0 - p)
+        dense_dx_j = eff * (dh_j.float() @ a.float())
+        dx_f32 = (dx_f32 + dense_dx_j).to(compute_dtype).float()
+        dx_f32 = (dx_f32 - m_bar.to(torch.float32) * dense_dx_j).to(compute_dtype).float()
+    return out_list, dx_f32.to(compute_dtype), da_list, db_list
+
 
 def _resolve_dropout_seeds(
     device: torch.device,
@@ -2160,7 +2905,10 @@ def _fused_lora_linear_no_grad(
 
         out_2d = F.linear(x_2d, base_w_c, base_b_c)
         if training and dropout_p > 0.0:
-            if _can_use_fused_zero_drop_lora(x_2d, [dropout_p], a_c.shape[0], 1):
+            if _can_use_sparse_complement_lora(x_2d, [dropout_p], a_c.shape[0], 1):
+                h_b, _, _ = _triton_sc_lora_fwd(x_2d, a_c.t().contiguous(), [dropout_p], rank=a_c.shape[0])
+                h = h_b[0]
+            elif _can_use_fused_zero_drop_lora(x_2d, [dropout_p], a_c.shape[0], 1):
                 use_zero_drop, _ = _select_lora_dropout_strategy(x_2d, a_c.shape[0], 1)
                 if use_zero_drop:
                     h_b, _ = _triton_fused_philox_lora_a_fwd(x_2d, a_c.unsqueeze(0), [dropout_p], need_mask=False)
@@ -2210,6 +2958,8 @@ class _FusedLoraLinear(torch.autograd.Function):
         ctx.empty = n_rows == 0
         ctx.is_bitmask = False
         ctx.zero_drop_mode = False
+        ctx.sc_mode = False
+        ctx.sc_seeds = ()
         ctx.use_fused_dx = False
 
         if n_rows == 0:
@@ -2233,13 +2983,26 @@ class _FusedLoraLinear(torch.autograd.Function):
 
             use_dropout = training and dropout_p > 0.0
             mask_batched: torch.Tensor | None = None
+            a_saved = a_c
             region = active_tape_sac_region() if needs_a else None
+            use_sc = use_dropout and _can_use_sparse_complement_lora(x_2d, [dropout_p], a_c.shape[0], 1)
             use_zero_drop = False
             use_fused_dx = False
-            if use_dropout and _can_use_fused_zero_drop_lora(x_2d, [dropout_p], a_c.shape[0], 1):
+            if use_dropout and not use_sc and _can_use_fused_zero_drop_lora(x_2d, [dropout_p], a_c.shape[0], 1):
                 use_zero_drop, use_fused_dx = _select_lora_dropout_strategy(x_2d, a_c.shape[0], 1)
 
-            if use_dropout and use_zero_drop:
+            if use_sc:
+                a_t_c = a_c.t().contiguous()
+                h_b, sc_seeds, sc_gpu_seed = _triton_sc_lora_fwd(x_2d, a_t_c, [dropout_p], rank=a_c.shape[0])
+                h = h_b[0]
+                x_saved = x_2d
+                mask_batched = sc_gpu_seed
+                a_saved = a_t_c
+                ctx.sc_mode = True
+                ctx.sc_seeds = tuple(sc_seeds)
+                if region is not None and region.dry_run and region.is_registered(x_2d):
+                    region.record_dry_run_saved(x_2d)
+            elif use_dropout and use_zero_drop:
                 need_mask = needs_x or needs_a
                 h_b, mask_batched = _triton_fused_philox_lora_a_fwd(
                     x_2d, a_c.unsqueeze(0), [dropout_p], need_mask=need_mask
@@ -2289,9 +3052,11 @@ class _FusedLoraLinear(torch.autograd.Function):
         save_x = x_saved if needs_a else None
         save_h = h if needs_b else None
         save_mask = (
-            mask_batched if (mask_batched is not None and (needs_x or (ctx.zero_drop_mode and needs_a))) else None
+            mask_batched
+            if (mask_batched is not None and (needs_x or ((ctx.zero_drop_mode or ctx.sc_mode) and needs_a)))
+            else None
         )
-        ctx.save_for_backward(save_x, save_h, save_mask, base_w_c, a_c, b_c)
+        ctx.save_for_backward(save_x, save_h, save_mask, base_w_c, a_saved, b_c)
         return out_2d.view(*orig_shape[:-1], out_features)
 
     @staticmethod
@@ -2323,7 +3088,19 @@ class _FusedLoraLinear(torch.autograd.Function):
 
             d_a: torch.Tensor | None = None
             if needs_a:
-                if ctx.zero_drop_mode and mask_batched is not None:
+                if ctx.sc_mode:
+                    eff_scale = scaling / (1.0 - ctx.dropout_p)
+                    d_a = _triton_sc_lora_da_bwd(
+                        x_saved,
+                        d_h,
+                        [ctx.dropout_p],
+                        [eff_scale],
+                        list(ctx.sc_seeds),
+                        mask_batched,
+                        rank=d_h.shape[1],
+                        target_dtypes=[ctx.a_dtype],
+                    )[0]
+                elif ctx.zero_drop_mode and mask_batched is not None:
                     eff_scale = scaling / (1.0 - ctx.dropout_p)
                     d_a = _triton_fused_1bit_lora_da_bwd(
                         x_saved, d_h.unsqueeze(0), mask_batched, [eff_scale], ctx.a_dtype
@@ -2334,7 +3111,19 @@ class _FusedLoraLinear(torch.autograd.Function):
             d_x: torch.Tensor | None = None
             if needs_x:
                 d_x_2d = torch.mm(d_out_2d, base_w_c)
-                if mask_batched is not None:
+                if ctx.sc_mode:
+                    eff_scale = scaling / (1.0 - ctx.dropout_p)
+                    _triton_sc_lora_dx_bwd(
+                        d_x_2d,
+                        d_h,
+                        a_c,
+                        [ctx.dropout_p],
+                        [eff_scale],
+                        list(ctx.sc_seeds),
+                        mask_batched,
+                        rank=d_h.shape[1],
+                    )
+                elif mask_batched is not None:
                     eff_scale = scaling / (1.0 - ctx.dropout_p)
                     if ctx.use_fused_dx and _can_use_fused_dx_1bit(d_x_2d, a_c.shape[0], 1, ctx.is_bitmask):
                         _triton_fused_1bit_lora_dx_add_group(
@@ -2426,6 +3215,16 @@ def _fused_packed_lora_no_grad(
             for grp in _chunk_indices(drop_idx, _MAX_DROPOUT_BRANCHES):
                 drop_ps_list = [lora_meta[j][3] for j in grp]
                 equal_rank = len({a_cs[j].shape[0] for j in grp}) == 1
+                if equal_rank and _can_use_sparse_complement_lora(x_2d, drop_ps_list, a_cs[grp[0]].shape[0], len(grp)):
+                    a_t_cat = (
+                        a_cs[grp[0]].t().contiguous()
+                        if len(grp) == 1
+                        else torch.cat([a_cs[j] for j in grp], dim=0).t().contiguous()
+                    )
+                    h_b, _, _ = _triton_sc_lora_fwd(x_2d, a_t_cat, drop_ps_list, rank=a_cs[grp[0]].shape[0])
+                    for k, j in enumerate(grp):
+                        h_list[j] = h_b[k]
+                    continue
                 if equal_rank and _can_use_fused_zero_drop_lora(x_2d, drop_ps_list, a_cs[grp[0]].shape[0], len(grp)):
                     use_zero_drop, _ = _select_lora_dropout_strategy(x_2d, a_cs[grp[0]].shape[0], len(grp))
                     if use_zero_drop:
@@ -2503,6 +3302,8 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
         ctx.drop_groups = ()
         ctx.drop_is_bitmask = ()
         ctx.drop_zero_mode = ()
+        ctx.drop_sc_mode = ()
+        ctx.drop_sc_seeds = ()
         ctx.drop_use_fused_dx = ()
 
         if n_rows == 0:
@@ -2557,6 +3358,8 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
             bundled_in_a_group = [False] * n_lora
             drop_is_bitmask: list[bool] = []
             drop_zero_mode: list[bool] = []
+            drop_sc_mode: list[bool] = []
+            drop_sc_seeds: list[tuple[int, ...]] = []
             drop_use_fused_dx: list[bool] = []
             any_zero_drop_needs_a = False
             ranks = tuple(a.shape[0] for a in a_cs)
@@ -2590,6 +3393,37 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                     grp_needs_a = any(needs_a[j] for j in grp)
                     drop_ps_list = [lora_meta[j][3] for j in grp]
                     equal_rank = len({ranks[j] for j in grp}) == 1
+                    use_sc = equal_rank and _can_use_sparse_complement_lora(
+                        x_2d, drop_ps_list, ranks[grp[0]], len(grp)
+                    )
+                    if use_sc:
+                        a_t_cat = (
+                            a_cs[grp[0]].t().contiguous()
+                            if len(grp) == 1
+                            else torch.cat([a_cs[j] for j in grp], dim=0).t().contiguous()
+                        )
+                        h_b, sc_seeds, sc_gpu_seed = _triton_sc_lora_fwd(
+                            x_2d, a_t_cat, drop_ps_list, rank=ranks[grp[0]]
+                        )
+                        for k, j in enumerate(grp):
+                            h_list[j] = h_b[k]
+                            bundled_in_a_group[j] = True
+                        saved_a_groups.append(a_t_cat if needs_x else None)
+                        saved_x_drop_groups.append(None)
+                        saved_mask_groups.append(
+                            sc_gpu_seed if (sc_gpu_seed is not None and (needs_x or grp_needs_a)) else None
+                        )
+                        drop_is_bitmask.append(False)
+                        drop_zero_mode.append(False)
+                        drop_sc_mode.append(True)
+                        drop_sc_seeds.append(tuple(sc_seeds))
+                        drop_use_fused_dx.append(False)
+                        if grp_needs_a:
+                            any_zero_drop_needs_a = True
+                            if region is not None and region.dry_run and region.is_registered(x_2d):
+                                region.record_dry_run_saved(x_2d)
+                        continue
+
                     use_zero_drop = False
                     use_fused_dx = False
                     if equal_rank and _can_use_fused_zero_drop_lora(x_2d, drop_ps_list, ranks[grp[0]], len(grp)):
@@ -2610,6 +3444,8 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                         saved_mask_groups.append(mask_b if (mask_b is not None and (needs_x or grp_needs_a)) else None)
                         drop_is_bitmask.append(True)
                         drop_zero_mode.append(True)
+                        drop_sc_mode.append(False)
+                        drop_sc_seeds.append(())
                         drop_use_fused_dx.append(use_fused_dx)
                         if grp_needs_a:
                             any_zero_drop_needs_a = True
@@ -2627,6 +3463,8 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                     x_drop_b, mask_b, is_bitmask = _apply_dropout_group_fwd(x_2d, drop_ps_list, need_mask=need_mask)
                     drop_is_bitmask.append(is_bitmask)
                     drop_zero_mode.append(False)
+                    drop_sc_mode.append(False)
+                    drop_sc_seeds.append(())
                     drop_use_fused_dx.append(use_fused_dx and is_bitmask and equal_rank)
                     if can_evict_grp and region is not None and x_handle is not None:
                         if region.dry_run:
@@ -2672,6 +3510,8 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
         ctx.drop_groups = drop_groups
         ctx.drop_is_bitmask = tuple(drop_is_bitmask)
         ctx.drop_zero_mode = tuple(drop_zero_mode)
+        ctx.drop_sc_mode = tuple(drop_sc_mode)
+        ctx.drop_sc_seeds = tuple(drop_sc_seeds)
         ctx.drop_use_fused_dx = tuple(drop_use_fused_dx)
         ctx.nodrop_idx = tuple(nodrop_idx)
         ctx.ranks = ranks
@@ -2765,16 +3605,23 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                         parts.append(_as_contiguous_2d(g, n_rows, width, compute_dtype))
                 d_out_2d = torch.cat(parts, dim=-1)
 
-            # Pre-allocate contiguous (B, M, R) buffers for equal-rank dropout groups so torch.mm(..., out=dh_b[k])
-            # writes directly into the batched tensor, eliminating all torch.stack copies in backward.
+            # Pre-allocate contiguous buffers for equal-rank dropout groups so torch.mm(..., out=...) writes directly
+            # with zero stack/cat copies (2D [M, B*R] for SC-LoRA, 3D [B, M, R] for batched bmm).
             dh_groups: list[torch.Tensor | None] = [None] * n_drop_groups
             dh_targets: list[torch.Tensor | None] = [None] * n_lora
             for g_idx, grp in enumerate(ctx.drop_groups):
                 if len(grp) >= 2 and len({ranks[j] for j in grp}) == 1 and (needs_x or all(needs_a[j] for j in grp)):
-                    dh_b = torch.empty((len(grp), n_rows, ranks[grp[0]]), device=device, dtype=compute_dtype)
-                    dh_groups[g_idx] = dh_b
-                    for k, j in enumerate(grp):
-                        dh_targets[j] = dh_b[k]
+                    rj = ranks[grp[0]]
+                    if ctx.drop_sc_mode[g_idx]:
+                        dh_cat = torch.empty((n_rows, len(grp) * rj), device=device, dtype=compute_dtype)
+                        dh_groups[g_idx] = dh_cat
+                        for k, j in enumerate(grp):
+                            dh_targets[j] = dh_cat[:, k * rj : (k + 1) * rj]
+                    else:
+                        dh_b = torch.empty((len(grp), n_rows, rj), device=device, dtype=compute_dtype)
+                        dh_groups[g_idx] = dh_b
+                        for k, j in enumerate(grp):
+                            dh_targets[j] = dh_b[k]
 
             d_b_list: list[torch.Tensor | None] = [None] * n_lora
             d_h_list: list[torch.Tensor | None] = [None] * n_lora
@@ -2817,6 +3664,56 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                     if not active_positions:
                         continue
                     dh_b = dh_groups[g_idx]
+                    if ctx.drop_sc_mode[g_idx]:
+                        sc_gpu_seed = mask_groups[g_idx]
+                        sc_seeds = list(ctx.drop_sc_seeds[g_idx])
+                        assert shared_x is not None
+                        if len(grp) == 1:
+                            j = grp[0]
+                            eff = lora_meta[j][2] / (1.0 - lora_meta[j][3])
+                            d_a_list[j] = _triton_sc_lora_da_bwd(
+                                shared_x,
+                                d_h_list[j],
+                                [lora_meta[j][3]],
+                                [eff],
+                                sc_seeds,
+                                sc_gpu_seed,
+                                rank=ranks[j],
+                                target_dtypes=[ctx.a_dtypes[j]],
+                            )[0]
+                        elif dh_b is not None and (needs_x or len(active_positions) == len(grp)):
+                            drop_ps_g = [lora_meta[j][3] for j in grp]
+                            effs = [lora_meta[j][2] / (1.0 - lora_meta[j][3]) for j in grp]
+                            dts = [ctx.a_dtypes[j] for j in grp]
+                            da_res = _triton_sc_lora_da_bwd(
+                                shared_x,
+                                dh_b,
+                                drop_ps_g,
+                                effs,
+                                sc_seeds,
+                                sc_gpu_seed,
+                                rank=ranks[grp[0]],
+                                target_dtypes=dts,
+                                active_positions=active_positions,
+                            )
+                            for k in active_positions:
+                                d_a_list[grp[k]] = da_res[k]
+                        else:
+                            for k in active_positions:
+                                j = grp[k]
+                                eff = lora_meta[j][2] / (1.0 - lora_meta[j][3])
+                                d_a_list[j] = _triton_sc_lora_da_bwd(
+                                    shared_x,
+                                    d_h_list[j],
+                                    [lora_meta[j][3]],
+                                    [eff],
+                                    [sc_seeds[k]],
+                                    sc_gpu_seed,
+                                    rank=ranks[j],
+                                    target_dtypes=[ctx.a_dtypes[j]],
+                                )[0]
+                        continue
+
                     if ctx.drop_zero_mode[g_idx]:
                         mask_b = mask_groups[g_idx]
                         assert shared_x is not None and mask_b is not None
@@ -2894,10 +3791,25 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
 
                     for g_idx, grp in enumerate(ctx.drop_groups):
                         mask_b = mask_groups[g_idx]
-                        assert mask_b is not None
                         dh_b = dh_groups[g_idx]
                         a_b = a_groups[g_idx]
                         eff_scales = [lora_meta[j][2] / (1.0 - lora_meta[j][3]) for j in grp]
+                        if ctx.drop_sc_mode[g_idx]:
+                            assert a_b is not None
+                            dh_cat = d_h_list[grp[0]] if len(grp) == 1 else dh_b
+                            assert dh_cat is not None
+                            _triton_sc_lora_dx_bwd(
+                                d_x_2d,
+                                dh_cat,
+                                a_b,
+                                [lora_meta[j][3] for j in grp],
+                                eff_scales,
+                                list(ctx.drop_sc_seeds[g_idx]),
+                                mask_b,
+                                rank=ranks[grp[0]],
+                            )
+                            continue
+                        assert mask_b is not None
                         if ctx.drop_use_fused_dx[g_idx] and _can_use_fused_dx_1bit(
                             d_x_2d, ranks[grp[0]], len(grp), ctx.drop_is_bitmask[g_idx]
                         ):
@@ -3203,6 +4115,22 @@ def warm_fused_lora_kernels(
         assert bitmask_b is not None
         _triton_apply_bitmask_scale(x_aligned, bitmask_b, tuple(ps))
         _triton_multi_branch_masked_scale_add_1bit(dx_aligned, x_drop_b, bitmask_b, eff_scales)
+        if sparse_complement_lora_enabled():
+            for r in sorted(set(ranks)):
+                if not 1 <= r <= _SC_MAX_RANK:
+                    continue
+                a_t_cat = torch.empty((64, n_b * r), device=device, dtype=dtype)
+                dh_cat = torch.empty((32, n_b * r), device=device, dtype=dtype)
+                _, sc_seeds, _ = _triton_sc_lora_fwd(x_aligned, a_t_cat, ps, rank=r)
+                _triton_sc_lora_fwd(x_aligned, a_t_cat, ps, rank=r, gpu_seed=gpu_seed)
+                _triton_sc_lora_da_bwd(
+                    x_aligned, dh_cat, ps, eff_scales, sc_seeds, None, rank=r, target_dtypes=[dtype] * n_b
+                )
+                _triton_sc_lora_da_bwd(
+                    x_aligned, dh_cat, ps, eff_scales, sc_seeds, gpu_seed, rank=r, target_dtypes=[dtype] * n_b
+                )
+                _triton_sc_lora_dx_bwd(dx_aligned, dh_cat, a_t_cat, ps, eff_scales, sc_seeds, None, rank=r)
+                _triton_sc_lora_dx_bwd(dx_aligned, dh_cat, a_t_cat, ps, eff_scales, sc_seeds, gpu_seed, rank=r)
         if warm_zero_drop and dtype in _TENSOR_CORE_DTYPES:
             for r in sorted(set(ranks)):
                 if not 1 <= r <= _LORA_FUSED_MAX_RANK:

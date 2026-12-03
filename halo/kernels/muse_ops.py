@@ -2761,7 +2761,7 @@ class _CenteredRMSNormResidualAddAndNorm(torch.autograd.Function):
                 region.record_dry_run_saved(mid_2d)
             else:
                 res_handle = region.capture(res_2d)
-                x_ref = x_2d.detach()
+                x_handle = region.capture(x_2d)
                 w1_ref = w1.detach()
                 w2_ref = w2.detach()
                 pe1 = float(post_eps)
@@ -2770,15 +2770,15 @@ class _CenteredRMSNormResidualAddAndNorm(torch.autograd.Function):
                 region.register_many(
                     (mid_2d, ffn_2d),
                     lambda rh=res_handle,
-                    xr=x_ref,
+                    xh=x_handle,
                     a1=w1_ref,
                     e1=pe1,
                     a2=w2_ref,
                     e2=pe2,
                     ad=aiwd: centered_rms_norm_residual_add_and_norm(
-                        rh.materialize(), xr, a1, e1, a2, e2, add_in_weight_dtype=ad
+                        rh.materialize(), xh.materialize(), a1, e1, a2, e2, add_in_weight_dtype=ad
                     ),
-                    deps=(res_handle,),
+                    deps=(res_handle, x_handle),
                 )
 
         ctx.save_for_backward(x_2d, mid_2d, w1, w2, rstd1, rstd2)

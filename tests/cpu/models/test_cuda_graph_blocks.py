@@ -84,6 +84,7 @@ class _ToyGlimmerBackbone(nn.Module):
         *,
         all_tier_0: bool = True,
         full_layer_eligible: bool = False,
+        monolithic_eligible: bool = False,
     ) -> torch.Tensor:
         layers = list(self.layers)
 
@@ -137,12 +138,19 @@ class _ToyGlimmerBackbone(nn.Module):
             all_tier_0=all_tier_0,
             build_layer_fns=_build_fns,
             full_layer_eligible=full_layer_eligible,
+            monolithic_eligible=monolithic_eligible,
             build_full_layer_fn=_build_full_fn,
         ) as active:
             h = x
             for idx, layer in enumerate(self.layers):
                 assert isinstance(layer, _ToyGlimmerLayer)
                 c, s = (cos, sin) if layer.use_rope else (None, None)
+                if active is not None and active.is_monolithic_replaying:
+                    if idx > 0 and active.monolithic_step_active:
+                        continue
+                    if idx == 0 and active.can_replay_monolithic(h, c, s):
+                        h = active.replay_monolithic(h, c, s)
+                        continue
                 if (
                     active is not None
                     and active.is_full_layer_replaying
@@ -896,3 +904,268 @@ def test_static_graph_runner_full_layer_fallback_to_split_env_opt_out_and_hyster
         y_retry.sum().backward()
     assert not runner_hyst.is_captured
     assert events.count("cap_full_fwd:0") == 1
+
+
+def _install_mock_monolithic_two_phase_capture(
+    monkeypatch: pytest.MonkeyPatch,
+    event_log: list[str],
+    *,
+    simulate_fwd_pool_overwrite: bool = True,
+) -> None:
+    """Replace ``_capture_monolithic_two_phase`` with a faithful CPU executable mock capturing ALL L layers into ONE
+    forward graph and ONE backward graph, including adversarial forward mempool overwrite of parameter grad buffers."""
+
+    def _mock_mono_capture(
+        *,
+        layers,
+        sig,
+        build_full_layer_fn,
+        gpu_step_seed,
+        shared_cos,
+        shared_sin,
+        num_warmup_iters=2,
+    ):
+        del gpu_step_seed, num_warmup_iters
+        device = sig.device
+        layer_fns = []
+        all_mods = []
+        for idx, layer in enumerate(layers):
+            has_rope = sig.rope_mask[idx]
+            fn_full, mods_full = build_full_layer_fn(layer, has_rope)
+            all_mods.extend(mods_full)
+            layer_fns.append((fn_full, has_rope))
+        all_params = cgb._unique_trainable_params(all_mods)
+
+        static_x_0 = torch.zeros(sig.x_shape, device=device, dtype=sig.x_dtype, requires_grad=sig.x0_requires_grad)
+        uses_rope = any(sig.rope_mask) and shared_cos is not None and shared_sin is not None
+        u_in = (static_x_0, shared_cos, shared_sin) if uses_rope else (static_x_0,)
+
+        event_log.append("cap_mono_fwd")
+        h = static_x_0
+        for fn_full, has_rope in layer_fns:
+            h = fn_full(h, shared_cos, shared_sin) if (has_rope and uses_rope) else fn_full(h)
+        out_buf = h.detach().clone()
+
+        event_log.append("cap_mono_bwd")
+        go_last = torch.zeros_like(out_buf)
+        gi_list = (
+            torch.zeros_like(static_x_0) if static_x_0.requires_grad else None,
+            *((None,) * (len(u_in) - 1)),
+            *(torch.zeros_like(p) for p in all_params),
+        )
+        param_grad_bufs = [buf for buf in gi_list[len(u_in) :] if buf is not None]
+        saved: list[torch.Tensor | None] = [None]
+
+        def _run_fwd():
+            event_log.append("rep_mono_fwd")
+            if simulate_fwd_pool_overwrite:
+                for pbuf in param_grad_bufs:
+                    pbuf.fill_(999.0)
+            with torch.enable_grad():
+                cur = static_x_0
+                for fn_full, has_rope in layer_fns:
+                    cur = fn_full(cur, shared_cos, shared_sin) if (has_rope and uses_rope) else fn_full(cur)
+            saved[0] = cur
+            out_buf.copy_(cur.detach())
+
+        def _run_bwd():
+            event_log.append("rep_mono_bwd")
+            raw = saved[0]
+            assert raw is not None
+            surface = u_in + all_params
+            req = tuple(t for t in surface if t.requires_grad)
+            grads = torch.autograd.grad((raw,), req, (go_last,), only_inputs=True, allow_unused=True)
+            pos = 0
+            for t, dst in zip(surface, gi_list, strict=True):
+                if t.requires_grad:
+                    val = grads[pos]
+                    pos += 1
+                    if dst is not None and val is not None:
+                        dst.copy_(val.detach())
+            saved[0] = None
+
+        return _StaticGraphSlot(
+            fwd_graph=_MockGraph(_run_fwd),
+            bwd_graph=_MockGraph(_run_bwd),
+            static_user_inputs=u_in,
+            static_outputs=(out_buf,),
+            static_grad_outputs=(go_last,),
+            static_grad_inputs=gi_list,
+            trainable_params=all_params,
+            single_output=True,
+        )
+
+    monkeypatch.setattr(cgb, "_capture_monolithic_two_phase", _mock_mono_capture)
+
+
+def test_static_graph_runner_monolithic_full_backbone_parity_grad_accum_and_passthrough(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Monolithic full-backbone CUDA graph collapses all L layers into 1 fwd + 1 bwd replay, preserves exact
+    output/input-grad/param-grad parity under ``grad_accum > 1``, ``zero_grad(set_to_none=False)``, and adversarial
+    mempool overwrites, passes layers ``1..L-1`` through as no-ops, and falls back to eager on packed batches without
+    dropping the capture."""
+    events: list[str] = []
+    _install_mock_monolithic_two_phase_capture(monkeypatch, events, simulate_fwd_pool_overwrite=True)
+    _install_mock_full_layer_two_phase_capture(monkeypatch, events)
+    _install_mock_chained_two_phase_capture(monkeypatch, events)
+    torch.manual_seed(81)
+
+    model = _ToyGlimmerBackbone(rope_flags=(True, False, True), hidden=16)
+    ref = copy.deepcopy(model)
+    runner = StaticBlockGraphRunner(allow_cpu_for_test=True)
+
+    opt_m = torch.optim.SGD(model.parameters(), lr=0.05)
+    opt_r = torch.optim.SGD(ref.parameters(), lr=0.05)
+
+    for step in range(4):
+        opt_m.zero_grad(set_to_none=(step % 2 == 0))
+        opt_r.zero_grad(set_to_none=(step % 2 == 0))
+
+        for _micro in range(2):
+            x = torch.randn(2, 6, 16, requires_grad=True)
+            x_ref = x.detach().clone().requires_grad_(True)
+            cos = torch.randn(1, 6, 8)
+            sin = torch.randn(1, 6, 8)
+            target = torch.randn(2, 6, 16)
+
+            y_m = model.forward_with_runner(
+                runner, x, cos, sin, all_tier_0=True, full_layer_eligible=True, monolithic_eligible=True
+            )
+            y_r = ref.forward_eager(x_ref, cos, sin)
+            torch.testing.assert_close(y_m, y_r, atol=1e-5, rtol=1e-5)
+
+            ((y_m - target) ** 2).mean().backward()
+            ((y_r - target) ** 2).mean().backward()
+            torch.testing.assert_close(x.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
+
+        for (nm, pm), (nr, pr) in zip(model.named_parameters(), ref.named_parameters(), strict=True):
+            assert nm == nr
+            torch.testing.assert_close(pm.grad, pr.grad, atol=1e-5, rtol=1e-5)
+
+        opt_m.step()
+        opt_r.step()
+
+    assert runner.is_captured
+    assert runner._captured_sig is not None and runner._captured_sig.monolithic is True
+    assert runner._mono_slot is not None
+    assert runner._slots_full == () and runner._slots_a == () and runner._slots_b == ()
+    assert not runner.monolithic_step_active
+
+    assert [e for e in events if e.startswith("cap_")] == ["cap_mono_fwd", "cap_mono_bwd"]
+    assert runner._mono_slot.fwd_graph.replays == 7
+    assert runner._mono_slot.bwd_graph.replays == 7
+
+    # Non-uniform packed batch executes eager cleanly WITHOUT invalidating the monolithic graph.
+    x_packed = torch.randn(2, 6, 16, requires_grad=True)
+    x_packed_ref = x_packed.detach().clone().requires_grad_(True)
+    cos = torch.randn(1, 6, 8)
+    sin = torch.randn(1, 6, 8)
+    y_packed = model.forward_with_runner(
+        runner, x_packed, cos, sin, all_tier_0=True, full_layer_eligible=False, monolithic_eligible=False
+    )
+    torch.testing.assert_close(y_packed, ref.forward_eager(x_packed_ref, cos, sin), atol=1e-5, rtol=1e-5)
+    y_packed.sum().backward()
+    assert runner.is_captured and runner._mono_slot.fwd_graph.replays == 7
+
+    # Next uniform step resumes monolithic replay immediately.
+    x_u = torch.randn(2, 6, 16, requires_grad=True)
+    y_u = model.forward_with_runner(
+        runner, x_u, cos, sin, all_tier_0=True, full_layer_eligible=True, monolithic_eligible=True
+    )
+    y_u.sum().backward()
+    assert runner._mono_slot.fwd_graph.replays == 8
+
+
+def test_static_graph_runner_monolithic_cascade_token_cap_nope0_and_opt_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``HALO_STATIC_CUDA_GRAPHS_MONOLITHIC=0``, token cap (``>_MAX_MONOLITHIC_TOKENS``), NoPE-at-layer-0 with
+    later RoPE, and the 3-level failure cascade (monolithic -> per-layer full-layer -> split 2-subgraph)."""
+    events: list[str] = []
+    _install_mock_monolithic_two_phase_capture(monkeypatch, events)
+    _install_mock_full_layer_two_phase_capture(monkeypatch, events)
+    _install_mock_chained_two_phase_capture(monkeypatch, events)
+    torch.manual_seed(83)
+
+    model = _ToyGlimmerBackbone(rope_flags=(True, False), hidden=16)
+    ref = copy.deepcopy(model)
+    x = torch.randn(2, 6, 16, requires_grad=True)
+    cos = torch.randn(1, 6, 8)
+    sin = torch.randn(1, 6, 8)
+
+    # 1. HALO_STATIC_CUDA_GRAPHS_MONOLITHIC=0 drops straight to per-layer full-layer mode.
+    monkeypatch.setenv("HALO_STATIC_CUDA_GRAPHS_MONOLITHIC", "0")
+    r_opt = StaticBlockGraphRunner(allow_cpu_for_test=True)
+    for _ in range(2):
+        y = model.forward_with_runner(
+            r_opt,
+            x.detach().requires_grad_(True),
+            cos,
+            sin,
+            all_tier_0=True,
+            full_layer_eligible=True,
+            monolithic_eligible=True,
+        )
+        y.sum().backward()
+    assert r_opt.is_captured and r_opt._mono_slot is None and len(r_opt._slots_full) == 2
+
+    # 2. Token count exceeding _MAX_MONOLITHIC_TOKENS selects per-layer full-layer mode.
+    monkeypatch.setenv("HALO_STATIC_CUDA_GRAPHS_MONOLITHIC", "1")
+    monkeypatch.setattr(cgb, "_MAX_MONOLITHIC_TOKENS", 8)
+    r_cap = StaticBlockGraphRunner(allow_cpu_for_test=True)
+    for _ in range(2):
+        y = model.forward_with_runner(
+            r_cap,
+            x.detach().requires_grad_(True),
+            cos,
+            sin,
+            all_tier_0=True,
+            full_layer_eligible=True,
+            monolithic_eligible=True,
+        )
+        y.sum().backward()
+    assert r_cap.is_captured and r_cap._mono_slot is None and len(r_cap._slots_full) == 2
+
+    # 3. Layer 0 NoPE while Layer 1 is RoPE safely falls back to per-layer full-layer (layer 0 cannot copy shared RoPE).
+    monkeypatch.setattr(cgb, "_MAX_MONOLITHIC_TOKENS", 4096)
+    nope0_model = _ToyGlimmerBackbone(rope_flags=(False, True), hidden=16)
+    r_nope0 = StaticBlockGraphRunner(allow_cpu_for_test=True)
+    for _ in range(2):
+        y = nope0_model.forward_with_runner(
+            r_nope0,
+            x.detach().requires_grad_(True),
+            cos,
+            sin,
+            all_tier_0=True,
+            full_layer_eligible=True,
+            monolithic_eligible=True,
+        )
+        y.sum().backward()
+    assert r_nope0.is_captured and r_nope0._mono_slot is None and len(r_nope0._slots_full) == 2
+
+    # 4. Monolithic failure -> per-layer full-layer; both failing -> split 2-subgraph, with exact parity and _failed=False.
+    def _boom(**_kwargs):
+        raise RuntimeError("simulated capture failure")
+
+    monkeypatch.setattr(cgb, "_capture_monolithic_two_phase", _boom)
+    r_fb1 = StaticBlockGraphRunner(allow_cpu_for_test=True)
+    for _ in range(2):
+        xin = x.detach().clone().requires_grad_(True)
+        y = model.forward_with_runner(
+            r_fb1, xin, cos, sin, all_tier_0=True, full_layer_eligible=True, monolithic_eligible=True
+        )
+        torch.testing.assert_close(y, ref.forward_eager(xin.detach(), cos, sin), atol=1e-5, rtol=1e-5)
+        y.sum().backward()
+    assert r_fb1.is_captured and r_fb1._failed is False and r_fb1._mono_slot is None and len(r_fb1._slots_full) == 2
+
+    monkeypatch.setattr(cgb, "_capture_full_layer_two_phase", _boom)
+    r_fb2 = StaticBlockGraphRunner(allow_cpu_for_test=True)
+    for _ in range(2):
+        xin = x.detach().clone().requires_grad_(True)
+        y = model.forward_with_runner(
+            r_fb2, xin, cos, sin, all_tier_0=True, full_layer_eligible=True, monolithic_eligible=True
+        )
+        torch.testing.assert_close(y, ref.forward_eager(xin.detach(), cos, sin), atol=1e-5, rtol=1e-5)
+        y.sum().backward()
+    assert r_fb2.is_captured and r_fb2._failed is False and len(r_fb2._slots_a) == 2

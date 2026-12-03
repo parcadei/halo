@@ -308,9 +308,28 @@ def _build_attention_forward(upstream):
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
-        packed_qkvg = try_fused_packed_lora_linear(
-            self, _PACKED_QKVG_ATTR, (self.q_proj, self.k_proj, self.v_proj, self.gate_proj), hidden_states
-        )
+        region = active_tape_sac_region()
+        if region is not None:
+            packed_qkvg_raw = try_fused_packed_lora_linear(
+                self,
+                _PACKED_QKVG_ATTR,
+                (self.q_proj, self.k_proj, self.v_proj, self.gate_proj),
+                hidden_states,
+                return_packed=True,
+            )
+            if packed_qkvg_raw is not None:
+                region.register_offload(packed_qkvg_raw)
+                q_w = _proj_weight(self.q_proj).shape[0]
+                k_w = _proj_weight(self.k_proj).shape[0]
+                v_w = _proj_weight(self.v_proj).shape[0]
+                g_w = _proj_weight(self.gate_proj).shape[0]
+                packed_qkvg = packed_qkvg_raw.split((q_w, k_w, v_w, g_w), dim=-1)
+            else:
+                packed_qkvg = None
+        else:
+            packed_qkvg = try_fused_packed_lora_linear(
+                self, _PACKED_QKVG_ATTR, (self.q_proj, self.k_proj, self.v_proj, self.gate_proj), hidden_states
+            )
         if packed_qkvg is not None:
             q_flat, k_flat, v_flat, gate_logits = packed_qkvg
             q_bshd = q_flat.view(hidden_shape)
@@ -347,17 +366,18 @@ def _build_attention_forward(upstream):
                     region.record_dry_run_saved(query_states)
                     region.record_dry_run_saved(key_states)
                 else:
-                    qb_ref = q_bshd.detach()
-                    kb_ref = k_bshd.detach()
+                    qb_handle = region.capture(q_bshd)
+                    kb_handle = region.capture(k_bshd)
                     cos_ref = None if cos is None else cos.detach()
                     sin_ref = None if sin is None else sin.detach()
                     qk_scale = self.qk_scale_factor
                     qk_eps = self.qk_norm.eps
                     region.register_many(
                         (query_states, key_states),
-                        lambda qb=qb_ref, kb=kb_ref, c=cos_ref, s=sin_ref, sc=qk_scale, ep=qk_eps: (
-                            fused_qk_norm_scale_rope(qb, kb, c, s, sc, ep)
+                        lambda qb=qb_handle, kb=kb_handle, c=cos_ref, s=sin_ref, sc=qk_scale, ep=qk_eps: (
+                            fused_qk_norm_scale_rope(qb.materialize(), kb.materialize(), c, s, sc, ep)
                         ),
+                        deps=(qb_handle, kb_handle),
                     )
         else:
             query_states = self.qk_norm(q_bshd.transpose(1, 2)) * self.qk_scale_factor
@@ -375,17 +395,37 @@ def _build_attention_forward(upstream):
             self.config._attn_implementation, modeling_muse_glimmer.eager_attention_forward
         )
 
-        attn_output, attn_weights = attention_interface(
-            self,
-            query_states,
-            key_states,
-            value_states,
-            attention_mask,
-            dropout=self.attention_dropout if self.training else 0.0,
-            scaling=self.scaling,
-            sliding_window=self.sliding_window,
-            **kwargs,
+        fa_region = active_tape_sac_region()
+        min_attn_offload = (
+            q_bshd.numel() * q_bshd.element_size() // 2 if (fa_region is not None and cache is None) else 0
         )
+        if fa_region is not None and min_attn_offload > 0 and not fa_region.dry_run:
+            with fa_region.auto_offload_large(min_bytes=min_attn_offload):
+                attn_output, attn_weights = attention_interface(
+                    self,
+                    query_states,
+                    key_states,
+                    value_states,
+                    attention_mask,
+                    dropout=self.attention_dropout if self.training else 0.0,
+                    scaling=self.scaling,
+                    sliding_window=self.sliding_window,
+                    **kwargs,
+                )
+        else:
+            attn_output, attn_weights = attention_interface(
+                self,
+                query_states,
+                key_states,
+                value_states,
+                attention_mask,
+                dropout=self.attention_dropout if self.training else 0.0,
+                scaling=self.scaling,
+                sliding_window=self.sliding_window,
+                **kwargs,
+            )
+            if fa_region is not None and fa_region.dry_run and cache is None:
+                fa_region.register_offload(attn_output)
 
         if gate_logits is None:
             gate_logits = fused_lora_linear(self.gate_proj, hidden_states)
@@ -403,9 +443,13 @@ def _build_attention_forward(upstream):
                 if region.dry_run:
                     region.register(attn_output, None)
                 else:
-                    ao_ref = attn_raw.detach()
-                    gl_ref = gate_logits.detach()
-                    region.register(attn_output, lambda a=ao_ref, g=gl_ref: fused_sigmoid_mul(a, g))
+                    ao_handle = region.capture(attn_raw)
+                    gl_handle = region.capture(gate_logits)
+                    region.register(
+                        attn_output,
+                        lambda a=ao_handle, g=gl_handle: fused_sigmoid_mul(a.materialize(), g.materialize()),
+                        deps=(ao_handle, gl_handle),
+                    )
         else:
             attn_output = attn_output.reshape(*input_shape, -1).contiguous()
             attn_output = attn_output * torch.sigmoid(gate_logits)
@@ -729,6 +773,49 @@ def _build_glimmer_full_graph_layer_fn(layer: nn.Module, has_rope: bool):
     return _fn_full, mods_full
 
 
+def _is_single_row_unpadded_varlen(
+    batch_size: int,
+    seq_len: int,
+    attention_mask: torch.Tensor | None,
+    position_ids: torch.Tensor | None,
+    kwargs: dict,
+) -> bool:
+    """Zero-sync detector for single-row unpadded collator outputs (``single_row_varlen_kwargs`` / single-doc
+    flattening): those collators already verified all-ones ``attention_mask`` and zero position restarts on CPU before
+    emitting shared ``cu_seq_lens_q is cu_seq_lens_k`` of length 2 with Python-int ``max_length_q == seq_len``."""
+    cu_q = kwargs.get("cu_seq_lens_q")
+    cu_k = kwargs.get("cu_seq_lens_k")
+    max_q = kwargs.get("max_length_q")
+    max_k = kwargs.get("max_length_k")
+    if not (
+        batch_size == 1
+        and seq_len > 0
+        and isinstance(cu_q, torch.Tensor)
+        and cu_q.ndim == 1
+        and cu_q.numel() == 2
+        and (cu_k is None or cu_k is cu_q)
+        and type(max_q) is int
+        and max_q == seq_len
+        and (max_k is None or (type(max_k) is int and max_k == seq_len))
+    ):
+        return False
+    if attention_mask is not None:
+        if (
+            not isinstance(attention_mask, torch.Tensor)
+            or attention_mask.ndim != 2
+            or attention_mask.shape != (1, seq_len)
+        ):
+            return False
+        if not attention_mask.is_cuda and not bool((attention_mask != 0).all()):
+            return False
+    if position_ids is not None:
+        if not isinstance(position_ids, torch.Tensor) or position_ids.ndim != 2 or position_ids.shape != (1, seq_len):
+            return False
+        if not position_ids.is_cuda and seq_len > 1 and bool((position_ids[:, 1:] == 0).any()):
+            return False
+    return True
+
+
 def _is_glimmer_uniform_causal_batch(
     layers: Sequence[nn.Module],
     batch_size: int,
@@ -769,7 +856,13 @@ def _is_glimmer_uniform_causal_batch(
         ):
             return False
 
-    # Collect device-side boolean checks so CUDA batches pay at most ONE 1-byte sync before backbone forward.
+    if _is_single_row_unpadded_varlen(batch_size, seq_len, attention_mask, position_ids, kwargs):
+        return True
+
+    cu_q = kwargs.get("cu_seq_lens_q")
+    cu_k = kwargs.get("cu_seq_lens_k")
+
+    # Collect device-side boolean checks so arbitrary CUDA batches pay at most ONE 1-byte sync before backbone forward.
     device_checks: list[torch.Tensor] = []
 
     if attention_mask is not None:
@@ -781,8 +874,6 @@ def _is_glimmer_uniform_causal_batch(
             return False
         device_checks.append((attention_mask != 0).all())
 
-    cu_q = kwargs.get("cu_seq_lens_q")
-    cu_k = kwargs.get("cu_seq_lens_k")
     if cu_q is not None or cu_k is not None:
         if cu_q is None:
             return False
@@ -914,6 +1005,7 @@ def _build_decoder_layer_forward(upstream):
                     cal_ctx.mark_attention_end()
                 else:
                     region.end_subblock()
+                region.register_offload(hidden_states)
                 post_attn_norm = self.post_attention_layernorm
                 pre_ffn_norm = self.pre_feedforward_layernorm
                 if _supports_centered_norm_add_and_norm(post_attn_norm, pre_ffn_norm, residual, hidden_states):
@@ -942,6 +1034,7 @@ def _build_decoder_layer_forward(upstream):
                     _register_glimmer_centered_norm_recipe(region, pre_ffn_norm, residual, hidden_states)
 
                 hidden_states = self.mlp(hidden_states)
+                region.register_offload(hidden_states)
                 post_ffn_norm = self.post_feedforward_layernorm
                 if _supports_centered_norm_add(post_ffn_norm, residual, hidden_states):
                     hidden_states = centered_rms_norm_residual_add(
@@ -953,46 +1046,53 @@ def _build_decoder_layer_forward(upstream):
                 ctrl.attach_offload_backward_hook(self, hidden_states)
             return hidden_states
 
-        # Tier-0 static-shape CUDA Graph path: full-layer chained (including dense/sliding FA3) when uniform causal,
-        # else split Subgraph A -> eager varlen FlashAttention -> Subgraph B.
+        # Tier-0 static-shape CUDA Graph path: monolithic 1-fwd+1-bwd full-backbone graph (when uniform causal and
+        # <=4096 tokens), else per-layer full-layer chained graphs, else split Subgraph A -> eager FA -> Subgraph B.
         runner = active_static_graph_runner()
-        if (
-            runner is not None
-            and tier == LayerTier.TIER_0
-            and cal_ctx is None
-            and _can_use_glimmer_graph_split(self, hidden_states, position_embeddings, cache, kwargs)
-        ):
-            cos, sin = position_embeddings if position_embeddings is not None else (None, None)
+        if runner is not None and tier == LayerTier.TIER_0 and cal_ctx is None:
             layer_idx = runner.layer_index(self)
-            if runner.is_replaying and layer_idx is not None:
+            if runner.is_replaying and layer_idx is not None and runner.is_monolithic_replaying:
+                if layer_idx > 0 and runner.monolithic_step_active:
+                    return hidden_states
                 if (
-                    runner.is_full_layer_replaying
+                    layer_idx == 0
                     and (attention_mask is None or attention_mask.ndim == 2)
-                    and runner.can_replay_full_layer(layer_idx, hidden_states, cos, sin)
+                    and _can_use_glimmer_graph_split(self, hidden_states, position_embeddings, cache, kwargs)
                 ):
-                    return runner.replay_full_layer(layer_idx, hidden_states, cos, sin)
-                if runner.can_replay_layer(layer_idx, hidden_states, cos, sin):
+                    cos, sin = position_embeddings if position_embeddings is not None else (None, None)
+                    if runner.can_replay_monolithic(hidden_states, cos, sin):
+                        return runner.replay_monolithic(hidden_states, cos, sin)
+            if _can_use_glimmer_graph_split(self, hidden_states, position_embeddings, cache, kwargs):
+                cos, sin = position_embeddings if position_embeddings is not None else (None, None)
+                if runner.is_replaying and layer_idx is not None:
+                    if (
+                        runner.is_full_layer_replaying
+                        and (attention_mask is None or attention_mask.ndim == 2)
+                        and runner.can_replay_full_layer(layer_idx, hidden_states, cos, sin)
+                    ):
+                        return runner.replay_full_layer(layer_idx, hidden_states, cos, sin)
+                    if runner.can_replay_layer(layer_idx, hidden_states, cos, sin):
+                        fa_kwargs = dict(kwargs)
+                        if position_ids is not None and "position_ids" not in fa_kwargs:
+                            fa_kwargs["position_ids"] = position_ids
+                        q, k, v, gate_logits = runner.replay_subgraph_a(layer_idx, hidden_states, cos, sin)
+                        attn_out = _run_glimmer_attention_core(self.self_attn, q, k, v, attention_mask, **fa_kwargs)
+                        return runner.replay_subgraph_b(layer_idx, hidden_states, attn_out, gate_logits)
+                if runner.is_observing and layer_idx is not None:
                     fa_kwargs = dict(kwargs)
                     if position_ids is not None and "position_ids" not in fa_kwargs:
                         fa_kwargs["position_ids"] = position_ids
-                    q, k, v, gate_logits = runner.replay_subgraph_a(layer_idx, hidden_states, cos, sin)
+                    q, k, v, gate_logits = _run_glimmer_attn_pre(self, hidden_states, cos, sin)
                     attn_out = _run_glimmer_attention_core(self.self_attn, q, k, v, attention_mask, **fa_kwargs)
-                    return runner.replay_subgraph_b(layer_idx, hidden_states, attn_out, gate_logits)
-            if runner.is_observing and layer_idx is not None:
-                fa_kwargs = dict(kwargs)
-                if position_ids is not None and "position_ids" not in fa_kwargs:
-                    fa_kwargs["position_ids"] = position_ids
-                q, k, v, gate_logits = _run_glimmer_attn_pre(self, hidden_states, cos, sin)
-                attn_out = _run_glimmer_attention_core(self.self_attn, q, k, v, attention_mask, **fa_kwargs)
-                runner.record_observation(
-                    layer_idx,
-                    hidden_states=hidden_states,
-                    cos=cos,
-                    sin=sin,
-                    attn_out=attn_out,
-                    gate_logits=gate_logits,
-                )
-                return _run_glimmer_post_attn_mlp(self, hidden_states, attn_out, gate_logits)
+                    runner.record_observation(
+                        layer_idx,
+                        hidden_states=hidden_states,
+                        cos=cos,
+                        sin=sin,
+                        attn_out=attn_out,
+                        gate_logits=gate_logits,
+                    )
+                    return _run_glimmer_post_attn_mlp(self, hidden_states, attn_out, gate_logits)
 
         # Tier-0 (plain uncheckpointed) or Tier-F (outer GradientCheckpointingLayer checkpoints whole layer).
         residual = hidden_states
@@ -1144,6 +1244,11 @@ def _build_conditional_generation_forward(upstream):
                 full_eligible = _is_glimmer_uniform_causal_batch(
                     active_layers, bsz, slen, attention_mask, position_ids, model_kwargs
                 )
+                wants_hidden_states = bool(
+                    model_kwargs.get("output_hidden_states", False)
+                    or getattr(self.config, "output_hidden_states", False)
+                    or getattr(getattr(self.config, "text_config", None), "output_hidden_states", False)
+                )
                 with runner.step_scope(
                     active_layers,
                     batch_size=bsz,
@@ -1153,6 +1258,7 @@ def _build_conditional_generation_forward(upstream):
                     build_layer_fns=_build_glimmer_graph_layer_fns,
                     predicted_peak_bytes=step_plan.predicted_peak_bytes if step_plan is not None else 0,
                     full_layer_eligible=full_eligible,
+                    monolithic_eligible=full_eligible and not wants_hidden_states,
                     build_full_layer_fn=_build_glimmer_full_graph_layer_fn,
                 ) as active_runner:
                     outputs = self.model(
@@ -1161,7 +1267,9 @@ def _build_conditional_generation_forward(upstream):
                         image_grid_thw=image_grid_thw,
                         pixel_values_videos=pixel_values_videos,
                         video_grid_thw=video_grid_thw,
-                        attention_mask=attention_mask,
+                        # Verified uniform causal batches have no padding zeros; omitting 2D all-ones attention_mask
+                        # eliminates transformers' ``flash_attention_mask`` per-step ``attention_mask.all()`` D2H sync.
+                        attention_mask=None if full_eligible else attention_mask,
                         position_ids=position_ids,
                         cache=cache,
                         inputs_embeds=inputs_embeds,
@@ -1177,13 +1285,23 @@ def _build_conditional_generation_forward(upstream):
                     # Latch signature as abandoned when TapeSAC explicitly demoted it out of all_tier_0 so it
                     # never re-captures and ping-pongs on subsequent steps.
                     existing_runner.invalidate(abandon_sig=bool(step_plan is not None and not all_tier_0))
+                drop_trivial_mask = (
+                    not is_multimodal
+                    and cache is None
+                    and not use_cache
+                    and src is not None
+                    and src.ndim >= 2
+                    and _is_single_row_unpadded_varlen(
+                        int(src.shape[0]), int(src.shape[1]), attention_mask, position_ids, model_kwargs
+                    )
+                )
                 outputs = self.model(
                     input_ids=input_ids,
                     pixel_values=pixel_values,
                     image_grid_thw=image_grid_thw,
                     pixel_values_videos=pixel_values_videos,
                     video_grid_thw=video_grid_thw,
-                    attention_mask=attention_mask,
+                    attention_mask=None if drop_trivial_mask else attention_mask,
                     position_ids=position_ids,
                     cache=cache,
                     inputs_embeds=inputs_embeds,

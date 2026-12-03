@@ -41,10 +41,13 @@ def _round_down_pow2(value: int) -> int:
     return 1 << (value.bit_length() - 1) if value > 0 else 1
 
 
-# Cached per-device ``(total_bytes, non_torch_bytes)`` baseline so ``_available_cuda_bytes`` avoids a ~30 ms CUDA
-# driver ``cudaMemGetInfo`` stall on every training step while still refreshing whenever headroom looks tight (<6.2 GiB).
-_CUDA_MEM_BASELINE: dict[int, tuple[int, int]] = {}
+# Cached per-device ``(total_bytes, non_torch_bytes, last_tight_alloc)`` baseline so ``_available_cuda_bytes`` avoids
+# a ~10-30 ms CUDA driver ``cudaMemGetInfo`` stall on every training step (both when headroom is ample and during
+# steady-state tight-VRAM steps), while still refreshing on genuine allocation shifts (>128 MiB) and staying 100%
+# capture-safe (never querying the driver while a CUDA stream is capturing).
+_CUDA_MEM_BASELINE: dict[int, tuple[int, int, int]] = {}
 _TIGHT_AVAIL_REFRESH_BYTES = _LARGE_CHUNK_BUDGET_BYTES + _LARGE_CHUNK_HEADROOM_BYTES
+_TIGHT_REFRESH_ALLOC_DELTA_BYTES = 128 * 1024 * 1024
 
 
 def _available_cuda_bytes(device: torch.device) -> int | None:
@@ -54,15 +57,23 @@ def _available_cuda_bytes(device: torch.device) -> int | None:
     allocated = torch.cuda.memory_allocated(device)
     cached = _CUDA_MEM_BASELINE.get(dev_idx)
     if cached is not None:
-        total_bytes, non_torch = cached
+        total_bytes, non_torch, last_tight_alloc = cached
         est_avail = max(0, total_bytes - non_torch - allocated)
         if est_avail >= _TIGHT_AVAIL_REFRESH_BYTES:
             return est_avail
+        if last_tight_alloc >= 0 and abs(allocated - last_tight_alloc) < _TIGHT_REFRESH_ALLOC_DELTA_BYTES:
+            return est_avail
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return est_avail
+    elif torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return None
     free_bytes, total_bytes = torch.cuda.mem_get_info(device)
     reserved = torch.cuda.memory_reserved(device)
     non_torch = max(0, (total_bytes - free_bytes) - reserved)
-    _CUDA_MEM_BASELINE[dev_idx] = (total_bytes, non_torch)
-    return free_bytes + max(0, reserved - allocated)
+    avail = free_bytes + max(0, reserved - allocated)
+    tight_alloc = allocated if avail < _TIGHT_AVAIL_REFRESH_BYTES else -1
+    _CUDA_MEM_BASELINE[dev_idx] = (total_bytes, non_torch, tight_alloc)
+    return avail
 
 
 def choose_chunk_size(

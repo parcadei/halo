@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_WARMUP_ITERS = 2
 _MIN_FREE_HEADROOM_AFTER_CAPTURE_BYTES = 8 * 1024**3
+_MAX_MONOLITHIC_TOKENS = 4096
 _tls = threading.local()
 
 
@@ -49,6 +50,12 @@ def static_cuda_graphs_enabled() -> bool:
 def static_cuda_graphs_full_layer_enabled() -> bool:
     """Opt-out switch for full-layer chained CUDA Graphs capturing dense FlashAttention inside each layer."""
     raw = os.environ.get("HALO_STATIC_CUDA_GRAPHS_FULL_LAYER", "1").strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
+def static_cuda_graphs_monolithic_enabled() -> bool:
+    """Opt-out switch for monolithic full-backbone CUDA Graphs (all L layers in 1 fwd + 1 bwd graph)."""
+    raw = os.environ.get("HALO_STATIC_CUDA_GRAPHS_MONOLITHIC", "1").strip().lower()
     return raw not in {"0", "false", "off", "no"}
 
 
@@ -128,6 +135,7 @@ class CaptureSignature:
     autocast_dtype: torch.dtype | None
     device: torch.device
     full_layer: bool = False
+    monolithic: bool = False
 
 
 class _StaticGraphSlot:
@@ -262,6 +270,9 @@ def _estimate_extra_capture_bytes(
     param_grad_bytes = sum(
         p.numel() * p.element_size() for layer in layers for p in layer.parameters() if p.requires_grad
     )
+    if sig.monolithic:
+        # Monolithic full-backbone graph holds only 1 static_x_0 + 1 top grad_out + pool param grads (0 inter-layer d_x).
+        return 2 * x_bytes + param_grad_bytes
     if sig.full_layer:
         # Full-layer chained mode holds only 1 layer0 static_x + 1 top grad_out + chained d_x + param grads in pool.
         return (sig.num_layers + 2) * x_bytes + param_grad_bytes
@@ -287,6 +298,133 @@ def _has_capture_vram_headroom(
     return not (
         predicted_peak_bytes > 0
         and (total_bytes - (predicted_peak_bytes + extra)) < _MIN_FREE_HEADROOM_AFTER_CAPTURE_BYTES
+    )
+
+
+def _capture_monolithic_two_phase(
+    *,
+    layers: Sequence[nn.Module],
+    sig: CaptureSignature,
+    build_full_layer_fn: Callable[[nn.Module, bool], tuple[Callable[..., torch.Tensor], Sequence[nn.Module]]],
+    gpu_step_seed: torch.Tensor,
+    shared_cos: torch.Tensor | None,
+    shared_sin: torch.Tensor | None,
+    num_warmup_iters: int = _DEFAULT_WARMUP_ITERS,
+) -> _StaticGraphSlot:
+    """Capture ALL ``L`` decoder layers (including dense/sliding FlashAttention) into ONE monolithic forward graph and
+    ONE monolithic backward graph over ONE shared ``graph_pool_handle`` (``2`` launches instead of ``2L``/``4L`` and
+    zero inter-layer ``d_x`` retention across backward)."""
+    device = sig.device
+    mempool = torch.cuda.graph_pool_handle()
+    fwd_graph = torch.cuda.CUDAGraph()
+    bwd_graph = torch.cuda.CUDAGraph()
+
+    ac_ctx = (
+        torch.amp.autocast(
+            device_type="cuda",
+            enabled=True,
+            dtype=sig.autocast_dtype if sig.autocast_dtype is not None else torch.bfloat16,
+            cache_enabled=False,
+        )
+        if sig.autocast_enabled
+        else torch.amp.autocast(device_type="cuda", enabled=False)
+    )
+
+    layer_fns: list[tuple[Callable[..., torch.Tensor], tuple[nn.Parameter, ...], bool]] = []
+    all_mods: list[nn.Module] = []
+    for idx, layer in enumerate(layers):
+        has_rope = sig.rope_mask[idx]
+        fn_full, mods_full = build_full_layer_fn(layer, has_rope)
+        all_mods.extend(mods_full)
+        layer_fns.append((fn_full, _unique_trainable_params(mods_full), has_rope))
+    all_trainable_params = _unique_trainable_params(all_mods)
+
+    torch.cuda.synchronize(device)
+    capture_stream = torch.cuda.Stream(device=device)
+
+    warmup_indices: list[int] = []
+    seen_variants: set[tuple[bool, int | None]] = set()
+    for idx, layer in enumerate(layers):
+        attn = getattr(layer, "self_attn", None)
+        variant = (sig.rope_mask[idx], getattr(attn, "sliding_window", None))
+        if variant not in seen_variants:
+            seen_variants.add(variant)
+            warmup_indices.append(idx)
+
+    with torch.cuda.stream(capture_stream), ac_ctx:
+        warm_x = torch.zeros(sig.x_shape, device=device, dtype=sig.x_dtype, requires_grad=True)
+        for idx in warmup_indices:
+            fn_full, params_full, has_rope = layer_fns[idx]
+            u_warm = (
+                (warm_x, shared_cos, shared_sin)
+                if (has_rope and shared_cos is not None and shared_sin is not None)
+                else (warm_x,)
+            )
+            req_warm = tuple(t for t in (*u_warm, *params_full) if t.requires_grad)
+            for _ in range(num_warmup_iters):
+                with lora_graph_seed_context(gpu_step_seed, base_salt=idx * 1009 + 17):
+                    out_w = fn_full(*u_warm)
+                if out_w.requires_grad and req_warm:
+                    g_w = torch.autograd.grad(
+                        (out_w,), req_warm, (torch.zeros_like(out_w),), only_inputs=True, allow_unused=True
+                    )
+                    del g_w
+                del out_w
+        del warm_x
+
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+
+    static_x_0 = torch.zeros(sig.x_shape, device=device, dtype=sig.x_dtype, requires_grad=sig.x0_requires_grad)
+    uses_rope = any(sig.rope_mask) and shared_cos is not None and shared_sin is not None
+    u_in: tuple[torch.Tensor, ...] = (static_x_0, shared_cos, shared_sin) if uses_rope else (static_x_0,)
+
+    # Phase 1: Capture the entire L-layer forward stack in ONE CUDA graph over mempool.
+    with ac_ctx:
+        with torch.cuda.graph(fwd_graph, stream=capture_stream, pool=mempool):
+            h = static_x_0
+            for idx, (fn_full, _, has_rope) in enumerate(layer_fns):
+                with lora_graph_seed_context(gpu_step_seed, base_salt=idx * 1009 + 17):
+                    h = fn_full(h, shared_cos, shared_sin) if (has_rope and uses_rope) else fn_full(h)
+            out_last = h
+        det_out = out_last.detach()
+
+        # Phase 2: Capture the entire L-layer backward in ONE CUDA graph over the same mempool.
+        surface = u_in + all_trainable_params
+        req_inputs = tuple(t for t in surface if t.requires_grad)
+        go_last = torch.zeros_like(out_last) if out_last.requires_grad else None
+        raw_grads: tuple[torch.Tensor | None, ...] | None = None
+        if go_last is not None and req_inputs:
+            with torch.cuda.graph(bwd_graph, stream=capture_stream, pool=mempool):
+                raw_grads = torch.autograd.grad(
+                    outputs=(out_last,),
+                    inputs=req_inputs,
+                    grad_outputs=(go_last,),
+                    only_inputs=True,
+                    allow_unused=True,
+                )
+
+        padded_gi: list[torch.Tensor | None] = []
+        pos = 0
+        for t in surface:
+            if t.requires_grad and raw_grads is not None:
+                g_val = raw_grads[pos]
+                padded_gi.append(g_val.detach() if g_val is not None else None)
+                pos += 1
+            else:
+                padded_gi.append(None)
+        del out_last
+
+    torch.cuda.synchronize(device)
+    return _StaticGraphSlot(
+        fwd_graph=fwd_graph,
+        bwd_graph=bwd_graph,
+        static_user_inputs=u_in,
+        static_outputs=(det_out,),
+        static_grad_outputs=(go_last,),
+        static_grad_inputs=tuple(padded_gi),
+        trainable_params=all_trainable_params,
+        single_output=True,
     )
 
 
@@ -766,6 +904,7 @@ class StaticBlockGraphRunner:
         self._observing_ac_enabled: bool = False
         self._observing_ac_dtype: torch.dtype | None = None
         self._observing_full_layer: bool = False
+        self._observing_monolithic: bool = False
 
         self._captured_sig: CaptureSignature | None = None
         self._captured_pool_bytes: int = 0
@@ -775,11 +914,13 @@ class StaticBlockGraphRunner:
         self._slots_a: tuple[_StaticGraphSlot, ...] = ()
         self._slots_b: tuple[_StaticGraphSlot, ...] = ()
         self._slots_full: tuple[_StaticGraphSlot, ...] = ()
+        self._mono_slot: _StaticGraphSlot | None = None
         self._shared_cos: torch.Tensor | None = None
         self._shared_sin: torch.Tensor | None = None
         self._gpu_step_seed: torch.Tensor | None = None
 
         self._replaying_step: bool = False
+        self._monolithic_step_active: bool = False
         self._in_flight_replay: bool = False
         self._copied_cos_ref: torch.Tensor | None = None
         self._copied_sin_ref: torch.Tensor | None = None
@@ -799,6 +940,15 @@ class StaticBlockGraphRunner:
     @property
     def is_full_layer_replaying(self) -> bool:
         return self._replaying_step and self._captured and bool(self._slots_full)
+
+    @property
+    def is_monolithic_replaying(self) -> bool:
+        return self._replaying_step and self._captured and self._mono_slot is not None
+
+    @property
+    def monolithic_step_active(self) -> bool:
+        """Whether layer 0 executed the monolithic full-backbone graph during the active forward step."""
+        return self._monolithic_step_active and self.is_monolithic_replaying
 
     @property
     def is_observing(self) -> bool:
@@ -830,6 +980,7 @@ class StaticBlockGraphRunner:
             self._observed_sig = None
         self._captured = False
         self._replaying_step = False
+        self._monolithic_step_active = False
         self._in_flight_replay = False
         self._captured_sig = None
         self._captured_pool_bytes = 0
@@ -838,6 +989,7 @@ class StaticBlockGraphRunner:
         self._slots_a = ()
         self._slots_b = ()
         self._slots_full = ()
+        self._mono_slot = None
         self._shared_cos = None
         self._shared_sin = None
         self._gpu_step_seed = None
@@ -942,8 +1094,84 @@ class StaticBlockGraphRunner:
             autocast_dtype=self._observing_ac_dtype,
             device=obs0.device,
             full_layer=self._observing_full_layer,
+            monolithic=self._observing_monolithic,
         )
         self._observed_layers.clear()
+
+    def _try_capture_monolithic(
+        self,
+        layers: Sequence[nn.Module],
+        sig: CaptureSignature,
+        build_full_layer_fn: Callable[[nn.Module, bool], tuple[Callable[..., torch.Tensor], Sequence[nn.Module]]],
+        *,
+        predicted_peak_bytes: int = 0,
+    ) -> bool:
+        if sig.batch_size * sig.seq_len > _MAX_MONOLITHIC_TOKENS:
+            return False
+        if any(sig.rope_mask) and not sig.rope_mask[0]:
+            return False
+        if not self._allow_cpu_for_test and not _has_capture_vram_headroom(
+            layers, sig, predicted_peak_bytes=predicted_peak_bytes
+        ):
+            if is_global_main_process():
+                logger.info(
+                    "StaticBlockGraphRunner skipped monolithic capture for shape=%s (insufficient VRAM headroom).",
+                    sig.x_shape,
+                )
+            return False
+        t0 = time.perf_counter()
+        device = sig.device
+        is_cuda = device.type == "cuda" and torch.cuda.is_available()
+        pre_alloc = torch.cuda.memory_allocated(device) if is_cuda else 0
+        gpu_step_seed = torch.ones((), device=device, dtype=torch.int64)
+        shared_cos = (
+            torch.ones(sig.cos_shape, device=device, dtype=sig.cos_dtype)
+            if (any(sig.rope_mask) and sig.cos_dtype is not None)
+            else None
+        )
+        shared_sin = (
+            torch.zeros(sig.sin_shape, device=device, dtype=sig.sin_dtype)
+            if (any(sig.rope_mask) and sig.sin_dtype is not None)
+            else None
+        )
+        mono_slot = _capture_monolithic_two_phase(
+            layers=layers,
+            sig=sig,
+            build_full_layer_fn=build_full_layer_fn,
+            gpu_step_seed=gpu_step_seed,
+            shared_cos=shared_cos,
+            shared_sin=shared_sin,
+        )
+        est_extra = _estimate_extra_capture_bytes(layers, sig)
+        post_alloc = torch.cuda.memory_allocated(device) if is_cuda else 0
+        self._mono_slot = mono_slot
+        self._slots_full = ()
+        self._slots_a = ()
+        self._slots_b = ()
+        self._shared_cos = shared_cos
+        self._shared_sin = shared_sin
+        self._gpu_step_seed = gpu_step_seed
+        self._captured_sig = sig
+        self._captured_extra_bytes = est_extra
+        self._captured_pool_bytes = max(0, post_alloc - pre_alloc) if is_cuda else est_extra
+        self._param_guards = _all_layer_param_guards(layers)
+        self._captured = True
+        elapsed = time.perf_counter() - t0
+        if is_global_main_process():
+            gib = 1024.0**3
+            logger.info(
+                "StaticBlockGraphRunner captured 1 monolithic %d-layer CUDA graph pair (1 fwd + 1 bwd, rope=%d, "
+                "nope=%d) for shape=%s dtype=%s in %.2fs (pool=%.2fGiB, est_extra=%.2fGiB)",
+                len(layers),
+                sum(sig.rope_mask),
+                len(sig.rope_mask) - sum(sig.rope_mask),
+                sig.x_shape,
+                sig.x_dtype,
+                elapsed,
+                self._captured_pool_bytes / gib,
+                est_extra / gib,
+            )
+        return True
 
     def _try_capture_full_layer(
         self,
@@ -1038,6 +1266,26 @@ class StaticBlockGraphRunner:
             self._observed_sig = None
             return False
 
+        if sig.monolithic and sig.full_layer and build_full_layer_fn is not None:
+            try:
+                if self._try_capture_monolithic(
+                    layers, sig, build_full_layer_fn, predicted_peak_bytes=predicted_peak_bytes
+                ):
+                    return True
+            except Exception as exc:
+                self.invalidate()
+                if is_global_main_process():
+                    logger.warning(
+                        "StaticBlockGraphRunner monolithic capture failed (%s: %s); falling back to per-layer "
+                        "full-layer CUDA graphs.",
+                        type(exc).__name__,
+                        exc,
+                    )
+            sig = CaptureSignature(**{**sig.__dict__, "monolithic": False})
+            if sig in self._abandoned_sigs:
+                self._observed_sig = None
+                return False
+
         if sig.full_layer and build_full_layer_fn is not None:
             try:
                 if self._try_capture_full_layer(
@@ -1053,7 +1301,7 @@ class StaticBlockGraphRunner:
                         type(exc).__name__,
                         exc,
                     )
-            sig = CaptureSignature(**{**sig.__dict__, "full_layer": False})
+            sig = CaptureSignature(**{**sig.__dict__, "full_layer": False, "monolithic": False})
             if sig in self._abandoned_sigs:
                 self._observed_sig = None
                 return False
@@ -1138,14 +1386,15 @@ class StaticBlockGraphRunner:
         self._in_flight_replay = False
 
     def _detach_aliased_full_layer_param_grads(self) -> None:
-        """Clone any ``param.grad`` still aliasing a full-layer mempool grad slot before forward replay runs.
+        """Clone any ``param.grad`` still aliasing a full-layer or monolithic mempool grad slot before forward replay.
 
-        In full-layer mode, ``bwd_graphs`` return mempool-resident parameter gradient tensors directly (zero
-        ``copy_``). Because Phase 2 backward capture can reuse dead Phase 1 forward-activation memory inside the
+        In full-layer and monolithic modes, ``bwd_graph`` returns mempool-resident parameter gradient tensors directly
+        (zero ``copy_``). Because Phase 2 backward capture can reuse dead Phase 1 forward-activation memory inside the
         shared ``mempool``, a live ``param.grad`` aliasing ``g_buf`` (under ``grad_accum > 1`` or
         ``zero_grad(set_to_none=False)``) must be moved out of the pool before the next step's forward overwrites
         those addresses. Zero cost when ``param.grad`` is ``None`` or already outside the pool."""
-        for slot in self._slots_full:
+        slots = (self._mono_slot,) if self._mono_slot is not None else self._slots_full
+        for slot in slots:
             for param, g_buf in slot.param_grad_pairs:
                 if param.grad is not None and param.grad.data_ptr() == g_buf.data_ptr():
                     param.grad = param.grad.clone()
@@ -1184,6 +1433,7 @@ class StaticBlockGraphRunner:
         ],
         predicted_peak_bytes: int = 0,
         full_layer_eligible: bool = False,
+        monolithic_eligible: bool | None = None,
         build_full_layer_fn: Callable[[nn.Module, bool], tuple[Callable[..., torch.Tensor], Sequence[nn.Module]]]
         | None = None,
     ):
@@ -1204,6 +1454,13 @@ class StaticBlockGraphRunner:
         ac_dtype = torch.get_autocast_dtype("cuda") if ac_enabled else None
         want_full_layer = bool(
             full_layer_eligible and build_full_layer_fn is not None and static_cuda_graphs_full_layer_enabled()
+        )
+        mono_ok = full_layer_eligible if monolithic_eligible is None else bool(monolithic_eligible)
+        want_monolithic = bool(
+            want_full_layer
+            and mono_ok
+            and static_cuda_graphs_monolithic_enabled()
+            and (batch_size * seq_len) <= _MAX_MONOLITHIC_TOKENS
         )
 
         if any(
@@ -1232,13 +1489,15 @@ class StaticBlockGraphRunner:
                 and sig.autocast_enabled == ac_enabled
                 and sig.autocast_dtype == ac_dtype
                 and (not sig.full_layer or want_full_layer)
+                and (not sig.monolithic or want_monolithic)
                 and _validate_param_guards(self._param_guards)
             ):
-                if self._slots_full:
+                if self._mono_slot is not None or self._slots_full:
                     self._detach_aliased_full_layer_param_grads()
                 if self._gpu_step_seed is not None:
                     self._gpu_step_seed.add_(1)
                 self._replaying_step = True
+                self._monolithic_step_active = False
                 self._copied_cos_ref = None
                 self._copied_sin_ref = None
                 self._copied_a0_src_ptr = 0
@@ -1252,6 +1511,7 @@ class StaticBlockGraphRunner:
                 finally:
                     _tls.runner = prev
                     self._replaying_step = False
+                    self._monolithic_step_active = False
                     self._copied_cos_ref = None
                     self._copied_sin_ref = None
                     self._copied_a0_src_ptr = 0
@@ -1279,10 +1539,13 @@ class StaticBlockGraphRunner:
             and self._observed_sig.autocast_enabled == ac_enabled
             and self._observed_sig.autocast_dtype == ac_dtype
         ):
+            obs_full = bool(self._observed_sig.full_layer and want_full_layer)
+            obs_mono = bool(self._observed_sig.monolithic and want_monolithic and obs_full)
             capture_sig = CaptureSignature(
                 **{
                     **self._observed_sig.__dict__,
-                    "full_layer": bool(self._observed_sig.full_layer and want_full_layer),
+                    "full_layer": obs_full,
+                    "monolithic": obs_mono,
                 }
             )
             if self._try_capture(
@@ -1292,11 +1555,12 @@ class StaticBlockGraphRunner:
                 predicted_peak_bytes=predicted_peak_bytes,
                 build_full_layer_fn=build_full_layer_fn,
             ):
-                if self._slots_full:
+                if self._mono_slot is not None or self._slots_full:
                     self._detach_aliased_full_layer_param_grads()
                 if self._gpu_step_seed is not None:
                     self._gpu_step_seed.add_(1)
                 self._replaying_step = True
+                self._monolithic_step_active = False
                 self._copied_cos_ref = None
                 self._copied_sin_ref = None
                 self._copied_a0_src_ptr = 0
@@ -1310,6 +1574,7 @@ class StaticBlockGraphRunner:
                 finally:
                     _tls.runner = prev
                     self._replaying_step = False
+                    self._monolithic_step_active = False
                     self._copied_cos_ref = None
                     self._copied_sin_ref = None
                     self._copied_a0_src_ptr = 0
@@ -1328,6 +1593,7 @@ class StaticBlockGraphRunner:
         self._observing_ac_enabled = ac_enabled
         self._observing_ac_dtype = ac_dtype
         self._observing_full_layer = want_full_layer
+        self._observing_monolithic = want_monolithic
         self._step_layer_idx_by_id = {id(layer): idx for idx, layer in enumerate(layers)}
         prev = getattr(_tls, "runner", None)
         _tls.runner = self
@@ -1381,6 +1647,30 @@ class StaticBlockGraphRunner:
                 and sin.dtype == sig.sin_dtype
             )
         return True
+
+    def can_replay_monolithic(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+    ) -> bool:
+        if not self.is_monolithic_replaying or self._captured_sig is None or self._mono_slot is None:
+            return False
+        return self._matches_layer_io(0, hidden_states, cos, sin)
+
+    def replay_monolithic(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+    ) -> torch.Tensor:
+        slot = self._mono_slot
+        assert slot is not None
+        self._monolithic_step_active = True
+        if len(slot.static_user_inputs) == 3 and cos is not None and sin is not None:
+            cos_arg, sin_arg = self._copy_shared_rope(cos, sin)
+            return _StaticGraphSlotFn.apply(slot, 0, hidden_states, cos_arg, sin_arg, *slot.trainable_params)
+        return _StaticGraphSlotFn.apply(slot, 0, hidden_states, *slot.trainable_params)
 
     def can_replay_full_layer(
         self,
