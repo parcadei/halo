@@ -17,11 +17,13 @@ Design invariants (0 sensitive paths, 100% pure lossless BF16 math):
 
 from __future__ import annotations
 
+import ctypes
 import dataclasses
 import functools
 import inspect
 import logging
 import os
+import struct
 import sys
 import threading
 from collections.abc import Callable
@@ -61,7 +63,7 @@ _SHARED_RELU2_BLOCK = 1024
 _SHARED_RELU2_NUM_WARPS = 4
 _GATHER_REDUCE_BLOCK_H = 1024
 _PAD_ZERO_TAIL_BLOCK_H = 1024
-_CU_LPT_POOL_SLOTS = 8
+_CU_LPT_POOL_SLOTS = 64
 # 64-byte (16 int32) stride between packed cu_seqlens and lpt_perm satisfies TVM FFI's 16-byte tensor alignment
 # requirement for every expert count E (including E=16 where E+1=17 int32 = 68 bytes would otherwise misalign).
 _CU_LPT_ALIGN_I32 = 16
@@ -2094,14 +2096,26 @@ def get_quack_caps(device: torch.device, dtype: torch.dtype) -> QuackCaps:
     return caps
 
 
-class _CuLptStagingSlot:
-    """One reusable pinned+device int32 staging buffer pair for ``(cu_seqlens, lpt_perm)``."""
+_CU_LPT_STRUCT_CACHE: dict[int, Callable[..., None]] = {}
 
-    __slots__ = ("dev_buf", "event", "pinned_buf", "used")
+
+def _cu_lpt_pack_into(total_i32: int) -> Callable[..., None]:
+    packer = _CU_LPT_STRUCT_CACHE.get(total_i32)
+    if packer is None:
+        packer = struct.Struct(f"={total_i32}i").pack_into
+        _CU_LPT_STRUCT_CACHE[total_i32] = packer
+    return packer
+
+
+class _CuLptStagingSlot:
+    """One reusable pinned int32 staging buffer for ``(cu_seqlens, lpt_perm)``."""
+
+    __slots__ = ("_pinned_mv", "event", "pinned_buf", "used")
 
     def __init__(self, device: torch.device) -> None:
+        del device
         self.pinned_buf = torch.empty(_CU_LPT_MAX_I32, dtype=torch.int32, pin_memory=True)
-        self.dev_buf = torch.empty(_CU_LPT_MAX_I32, dtype=torch.int32, device=device)
+        self._pinned_mv = memoryview((ctypes.c_byte * (_CU_LPT_MAX_I32 * 4)).from_address(self.pinned_buf.data_ptr()))
         self.event = torch.cuda.Event()
         self.used = False
 
@@ -2206,7 +2220,7 @@ def _build_cu_and_lpt_fast(
         pool = _CuLptStagingPool(device)
         _CU_LPT_STAGING_POOLS[device] = pool
     slot = pool.acquire()
-    slot.pinned_buf[:total_i32].copy_(torch.tensor(packed, dtype=torch.int32))
+    _cu_lpt_pack_into(total_i32)(slot._pinned_mv, 0, *packed)
     # Copy into an independent tiny device buffer so subsequent layers in the same forward never overwrite saved
     # cu_offs/lpt_perm tensors before backward consumes them.
     dev_packed = torch.empty((total_i32,), device=device, dtype=torch.int32)
@@ -3069,6 +3083,7 @@ def _shared_relu2_bwd_fused(
     *,
     need_du: bool,
     need_a: bool,
+    use_arena: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Compute ``(du, a)`` for dense ``shared_experts`` in one Triton pass on CUDA or exact eager on CPU."""
     n_elements = u.numel()
@@ -3081,8 +3096,20 @@ def _shared_relu2_bwd_fused(
         and u.is_contiguous()
         and (da is None or da.is_contiguous())
     ):
-        du = torch.empty_like(u) if need_du else u
-        a_out = torch.empty_like(u) if need_a else u
+        if use_arena and u.ndim == 2:
+            du = (
+                _MOE_SCRATCH_ARENA.alloc_2d("shared_du", u.shape[0], u.shape[1], device=u.device, dtype=u.dtype)
+                if need_du
+                else u
+            )
+            a_out = (
+                _MOE_SCRATCH_ARENA.alloc_2d("shared_a", u.shape[0], u.shape[1], device=u.device, dtype=u.dtype)
+                if need_a
+                else u
+            )
+        else:
+            du = torch.empty_like(u) if need_du else u
+            a_out = torch.empty_like(u) if need_a else u
         da_arg = da if da is not None else u
         grid = (triton.cdiv(n_elements, _SHARED_RELU2_BLOCK),)
         _shared_relu2_bwd_kernel[grid](
@@ -3266,8 +3293,14 @@ def _deepep_dispatch_async(
     topk_weights: torch.Tensor,
     *,
     allow_async: bool,
+    on_captured: Callable[[], None] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Any, tuple[int, ...] | None, Any, tuple[Any, ...]]:
-    """Launch DeepEP dispatch asynchronously with ``allocate_on_comm_stream=True`` whenever supported."""
+    """Launch DeepEP dispatch asynchronously with ``allocate_on_comm_stream=True`` whenever supported.
+
+    When ``on_captured`` is provided on an async ``allocate_on_comm_stream`` path, it is invoked right after
+    ``buf.capture()`` and BEFORE ``buf.dispatch(...)`` so ``default_stream`` compute (e.g. ``shared_experts[:T0]``)
+    is already queued and executing on the GPU while DeepEP's C++ dispatch performs its host notify sync for
+    ``num_recv_tokens_per_expert_list``."""
     if dispatcher._noop:
         return x, topk_idx, topk_weights, None, None, None, ()
 
@@ -3288,6 +3321,9 @@ def _deepep_dispatch_async(
         spec = _inspect_buffer_async_spec(type(buf))
         if spec.can_async_dispatch and spec.dispatch_async_kw is not None:
             padded_x = _pad_for_elastic_wire(backend, x_c)
+            prev_evt = buf.capture()
+            if on_captured is not None and spec.dispatch_has_alloc_comm:
+                on_captured()
             kw: dict[str, Any] = {
                 "topk_idx": idx_c,
                 "topk_weights": w_c,
@@ -3295,7 +3331,7 @@ def _deepep_dispatch_async(
                 "num_max_tokens_per_rank": backend._arena.capacity,
                 "num_sms": backend._resolved_num_sms,
                 "num_qps": _deepep_num_qps(),
-                "previous_event": buf.capture(),
+                "previous_event": prev_evt,
                 spec.dispatch_async_kw: True,
             }
             if spec.dispatch_has_alloc_comm:
@@ -3309,8 +3345,12 @@ def _deepep_dispatch_async(
         spec = _inspect_buffer_async_spec(type(buf))
         if spec.can_async_dispatch and spec.dispatch_async_kw is not None:
             l_kw: dict[str, Any] = {}
+            prev_evt = None
             if spec.can_async_layout and spec.layout_async_kw is not None:
-                l_kw["previous_event"] = buf.capture()
+                prev_evt = buf.capture()
+                if on_captured is not None and spec.layout_has_alloc_comm and spec.dispatch_has_alloc_comm:
+                    on_captured()
+                l_kw["previous_event"] = prev_evt
                 l_kw[spec.layout_async_kw] = True
                 if spec.layout_has_alloc_comm:
                     l_kw["allocate_on_comm_stream"] = True
@@ -3716,12 +3756,18 @@ def _shared_mlp_half_fwd(
     x_half: torch.Tensor,
     w_up: torch.Tensor,
     w_down: torch.Tensor,
+    *,
+    y_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Forward half of dense ``NemotronHMLP`` (``ReLU^2``, biasless), returning ``(u_half, y_half)`` and freeing
-    ``a_half`` immediately."""
+    ``a_half`` immediately. When ``y_out`` is provided, writes directly into ``y_out`` to eliminate merge allocs."""
     u = torch.mm(x_half, w_up.t())
     a = fused_relu2_fwd(u)
-    y = torch.mm(a, w_down.t())
+    if y_out is not None:
+        torch.mm(a, w_down.t(), out=y_out)
+        y = y_out
+    else:
+        y = torch.mm(a, w_down.t())
     del a
     return u, y
 
@@ -3738,12 +3784,19 @@ def _shared_mlp_half_bwd(
     need_dw_down: bool,
     dw_up_acc: torch.Tensor | None = None,
     dw_down_acc: torch.Tensor | None = None,
+    dx_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Backward half of dense ``NemotronHMLP`` (``ReLU^2``, biasless), accumulating weight gradients in-place when
-    ``dw_up_acc`` / ``dw_down_acc`` are provided so the two halves require zero extra weight-grad memory."""
+    ``dw_up_acc`` / ``dw_down_acc`` are provided and reusing arena scratch slabs for strictly transient buffers."""
     need_du = need_dx or need_dw_up
-    da = torch.mm(dy_half, w_down) if need_du else None
-    du, a = _shared_relu2_bwd_fused(u_half, da, need_du=need_du, need_a=need_dw_down)
+    if need_du:
+        da = _MOE_SCRATCH_ARENA.alloc_2d(
+            "shared_da", dy_half.shape[0], w_down.shape[1], device=dy_half.device, dtype=dy_half.dtype
+        )
+        torch.mm(dy_half, w_down, out=da)
+    else:
+        da = None
+    du, a = _shared_relu2_bwd_fused(u_half, da, need_du=need_du, need_a=need_dw_down, use_arena=True)
     del da
 
     dw_down = dw_down_acc
@@ -3761,7 +3814,14 @@ def _shared_mlp_half_bwd(
         else:
             torch.addmm(dw_up, du.t(), x_half, beta=1.0, alpha=1.0, out=dw_up)
 
-    dx = torch.mm(du, w_up) if (need_dx and du is not None) else None
+    if need_dx and du is not None:
+        if dx_out is not None:
+            torch.mm(du, w_up, out=dx_out)
+            dx = dx_out
+        else:
+            dx = torch.mm(du, w_up)
+    else:
+        dx = None
     return dx, dw_up, dw_down
 
 
@@ -3830,11 +3890,30 @@ class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
         ctx.t0 = t0
 
         with torch.amp.autocast("cuda", enabled=False) if x_c.is_cuda else _null_ctx():
+            # Pre-allocate unified shared-expert output buffer on default_stream so both halves write directly into
+            # out[:t0] / out[t0:] and merge with combined_x via a single in-place add_ (zero extra [T, H] alloc).
+            out = torch.empty_like(x_c)
+            su0_holder: list[torch.Tensor] = []
+
+            def _launch_shared_first_half() -> None:
+                su0_local, _ = _shared_mlp_half_fwd(x0, wsu_c, wsd_c, y_out=out[:t0])
+                su0_holder.append(su0_local)
+
             # Window 1: DeepEP dispatch_async (22 SMs) || shared_experts[:T0] (110 SMs).
+            # Launch shared[:T0] right after buf.capture() and BEFORE buf.dispatch() so the GPU executes
+            # shared[:T0] while DeepEP C++ performs its host notify sync for num_recv_tokens_per_expert_list.
             recv_x, recv_idx, recv_w, handle, recv_counts, disp_evt, _keep_d = _deepep_dispatch_async(
-                dispatcher, x_c, topk_indices, topk_weights, allow_async=allow_async
+                dispatcher,
+                x_c,
+                topk_indices,
+                topk_weights,
+                allow_async=allow_async,
+                on_captured=_launch_shared_first_half,
             )
-            su0, sy0 = _shared_mlp_half_fwd(x0, wsu_c, wsd_c)
+            if su0_holder:
+                su0 = su0_holder[0]
+            else:
+                su0, _ = _shared_mlp_half_fwd(x0, wsu_c, wsd_c, y_out=out[:t0])
             _wait_deepep_event(disp_evt)
             _record_on_current_stream(recv_x, recv_idx, recv_w)
             del _keep_d
@@ -3939,16 +4018,14 @@ class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
                 allow_async=allow_async,
                 already_padded=padded_hidden is not None,
             )
-            su1, sy1 = _shared_mlp_half_fwd(x1, wsu_c, wsd_c)
+            su1, _ = _shared_mlp_half_fwd(x1, wsu_c, wsd_c, y_out=out[t0:])
             _wait_deepep_event(comb_evt)
             _record_on_current_stream(combined_x)
             del _keep_c, expert_out
 
-            # Merge into a default_stream output tensor so comm_stream's combined_x frees immediately.
-            out = torch.empty_like(x_c)
-            torch.add(combined_x[:t0], sy0, out=out[:t0])
-            torch.add(combined_x[t0:], sy1, out=out[t0:])
-            del combined_x, sy0, sy1
+            # Merge into the default_stream output tensor in one kernel so comm_stream's combined_x frees immediately.
+            out.add_(combined_x)
+            del combined_x
 
         ctx.save_for_backward(
             x_c,
@@ -4020,13 +4097,14 @@ class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
         handle = ctx.handle
 
         with torch.amp.autocast("cuda", enabled=False) if do_c.is_cuda else _null_ctx():
+            dx_s_buf = torch.empty_like(x_c) if need_dx else None
             # Window 3: DeepEP combine_bwd_async (22 SMs) || deferred dW1(L+1) + shared_experts_bwd[T0:] (110 SMs).
             d_expert_out, cb_evt, _keep_cb = _deepep_combine_bwd_async(
                 dispatcher, do_c, handle, allow_async=allow_async
             )
             # Execute prior layer's deferred dW1 concurrently with combine_bwd_async BEFORE Layer L touches arena["du"].
             flush_deferred_nemotron_dw1()
-            dx_s1, dwsu_acc, dwsd_acc = _shared_mlp_half_bwd(
+            _, dwsu_acc, dwsd_acc = _shared_mlp_half_bwd(
                 do1,
                 x1,
                 su1,
@@ -4035,6 +4113,7 @@ class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
                 need_dx=need_dx,
                 need_dw_up=need_dwsu,
                 need_dw_down=need_dwsd,
+                dx_out=dx_s_buf[t0:] if dx_s_buf is not None else None,
             )
             _wait_deepep_event(cb_evt)
             _record_on_current_stream(d_expert_out)
@@ -4212,7 +4291,7 @@ class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
                         del du
                         dw1 = dw1_c if dw1_c.dtype == ctx.w1_dtype else dw1_c.to(ctx.w1_dtype)
 
-            dx_s0, dwsu_c, dwsd_c = _shared_mlp_half_bwd(
+            _, dwsu_c, dwsd_c = _shared_mlp_half_bwd(
                 do0,
                 x0,
                 su0,
@@ -4223,6 +4302,7 @@ class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
                 need_dw_down=need_dwsd,
                 dw_up_acc=dwsu_acc,
                 dw_down_acc=dwsd_acc,
+                dx_out=dx_s_buf[:t0] if dx_s_buf is not None else None,
             )
 
             _wait_deepep_event(db_evt)
@@ -4230,12 +4310,9 @@ class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
             del _keep_db
 
             dx_out: torch.Tensor | None = None
-            if need_dx:
-                dx_out = torch.empty_like(x_c)
-                torch.add(dx_routed[:t0], dx_s0, out=dx_out[:t0])
-                torch.add(dx_routed[t0:], dx_s1, out=dx_out[t0:])
-                if dx_out.dtype != ctx.x_dtype:
-                    dx_out = dx_out.to(ctx.x_dtype)
+            if need_dx and dx_s_buf is not None:
+                dx_s_buf.add_(dx_routed)
+                dx_out = dx_s_buf if dx_s_buf.dtype == ctx.x_dtype else dx_s_buf.to(ctx.x_dtype)
 
             dtw_out = (
                 (d_topk_weights if d_topk_weights.dtype == ctx.w_dtype else d_topk_weights.to(ctx.w_dtype))

@@ -16,9 +16,13 @@ from halo.kernels.mamba2_ssd import (
     mamba2_ssd_reference_backward,
 )
 from halo.kernels.nemotron_sonic_moe import (
+    _CU_LPT_POOL_SLOTS,
     _DISABLED_QUACK_CAPS,
+    _cu_lpt_pack_into,
+    _deepep_dispatch_async,
     _deferred_dw1_tls,
     _invoke_quack_gemm_dact,
+    _pack_cu_and_lpt_i32,
     _probe_quack_gemm_dact,
     _sonic_bwd_da_and_relu2,
     flush_deferred_nemotron_dw1,
@@ -879,3 +883,188 @@ def test_adamw_bf16_step_pipelined_five_steps_bit_exact_with_clip_and_divisor() 
     assert len(opt_pipe._pipe_pending) == 3
     flush_all_pipelined_optimizers()
     assert not opt_pipe._pipe_pending
+
+
+def test_adamw_bf16_5bucket_coalesced_pipeline_and_struct_pack_layout():
+    """Verify 22 pipelined expert layers coalesce into 5 forward-order buckets, waiting on the first layer of a
+    bucket drains all sibling layers in that bucket, and _StaticChunkLayout's struct.pack_into refresh matches
+    _launch_tables bit-for-bit across changing grad pointers, seeds, and hyperparameters."""
+    from halo.optimizers.adamw_bf16 import (  # noqa: PLC0415
+        _build_pipeline_layer_buckets,
+        _FusedUpdate,
+        _launch_tables,
+        _StaticChunkLayout,
+    )
+
+    buckets_22 = _build_pipeline_layer_buckets(list(range(1, 23)))
+    assert buckets_22 == [
+        (1, 2),
+        (3, 4, 5, 6),
+        (7, 8, 9, 10),
+        (11, 12, 13, 14, 15, 16),
+        (17, 18, 19, 20, 21, 22),
+    ]
+    assert len(buckets_22) == 5
+
+    # Verify _StaticChunkLayout struct.pack_into refresh matches fresh _launch_tables bit-for-bit.
+    torch.manual_seed(909)
+    p0 = nn.Parameter(torch.randn(32, dtype=torch.bfloat16))
+    p1 = nn.Parameter(torch.randn(64, dtype=torch.bfloat16))
+    ea0, easq0 = torch.zeros_like(p0), torch.zeros_like(p0)
+    ea1, easq1 = torch.zeros_like(p1), torch.zeros_like(p1)
+    g0_a, g1_a = torch.randn_like(p0), torch.randn_like(p1)
+    hp_a = (0.9, 0.95, 1e-2, 0.2236068, 1e-8, 0.9999, 0.1, 0.05)
+    div = (True, True, True, True, True)
+    updates_a = [
+        _FusedUpdate(p0, (p0, g0_a, ea0, easq0), hp_a, 111, div),
+        _FusedUpdate(p1, (p1, g1_a, ea1, easq1), hp_a, 222, div),
+    ]
+    idx_a, h_a, nprog_a = _launch_tables(updates_a)
+    layout = _StaticChunkLayout(updates_a, idx_a, h_a, nprog_a)
+
+    # Step 2: fresh grad tensors (different addresses), new seeds, new uniform hparams.
+    g0_b, g1_b = torch.randn_like(p0), torch.randn_like(p1)
+    hp_b = (0.9, 0.95, 5e-3, 0.3122499, 1e-8, 0.99995, 0.1, 0.05)
+    updates_b = [
+        _FusedUpdate(p0, (p0, g0_b, ea0, easq0), hp_b, 333, div),
+        _FusedUpdate(p1, (p1, g1_b, ea1, easq1), hp_b, 444, div),
+    ]
+    ref_idx_b, ref_h_b, ref_nprog_b = _launch_tables(updates_b)
+    got_b = layout.try_refresh(updates_b)
+    assert got_b is not None
+    got_idx_b, got_h_b, got_nprog_b, got_packed_b = got_b
+    assert got_nprog_b == ref_nprog_b
+    assert torch.equal(got_idx_b, ref_idx_b)
+    assert torch.equal(got_h_b, ref_h_b)
+    assert got_packed_b.dtype == torch.int64
+
+    # Step 3: per-tensor distinct hparams.
+    hp_c0 = (0.9, 0.95, 4e-3, 0.35, 1e-8, 0.9999, 0.1, 0.05)
+    hp_c1 = (0.9, 0.95, 4e-3, 0.35, 1e-8, 1.0, 0.1, 0.05)
+    updates_c = [
+        _FusedUpdate(p0, (p0, g0_a, ea0, easq0), hp_c0, 555, div),
+        _FusedUpdate(p1, (p1, g1_a, ea1, easq1), hp_c1, 666, div),
+    ]
+    ref_idx_c, ref_h_c, _ = _launch_tables(updates_c)
+    got_c = layout.try_refresh(updates_c)
+    assert got_c is not None
+    assert torch.equal(got_c[0], ref_idx_c)
+    assert torch.equal(got_c[1], ref_h_c)
+
+
+def test_split_sandwich_pre_dispatch_overlap_and_culpt_pack():
+    """Verify (1) _CU_LPT_POOL_SLOTS >= 64 and _cu_lpt_pack_into writes exact 64B-aligned cu_seqlens/lpt_perm,
+    (2) _deepep_dispatch_async invokes on_captured strictly AFTER buf.capture() and BEFORE buf.dispatch() on
+    async allocate_on_comm_stream buffers, and (3) _NemotronSplitSandwichMoEFunction matches eager forward+backward."""
+    assert _CU_LPT_POOL_SLOTS >= 64
+    counts = (3, 0, 5, 2, 0, 4, 1, 2)
+    packed, cu_len, lpt_off, total_i32 = _pack_cu_and_lpt_i32(counts)
+    raw = bytearray(total_i32 * 4)
+    _cu_lpt_pack_into(total_i32)(raw, 0, *packed)
+    unpacked = torch.frombuffer(raw, dtype=torch.int32)
+    assert unpacked[:cu_len].tolist() == [0, 3, 3, 8, 10, 10, 14, 15, 17]
+    assert unpacked[lpt_off:total_i32].tolist() == [2, 5, 0, 3, 7, 6, 1, 4]
+
+    # Verify strict event ordering: capture() -> on_captured() -> dispatch().
+    call_order: list[str] = []
+
+    class _FakeElasticBuf:
+        def capture(self):
+            call_order.append("capture")
+            return "prev_evt"
+
+        def dispatch(
+            self,
+            x,
+            *,
+            topk_idx=None,
+            topk_weights=None,
+            num_experts=0,
+            num_max_tokens_per_rank=0,
+            num_sms=0,
+            num_qps=0,
+            previous_event=None,
+            async_finish=False,
+            allocate_on_comm_stream=False,
+        ):
+            assert previous_event == "prev_evt"
+            assert async_finish is True
+            assert allocate_on_comm_stream is True
+            call_order.append("dispatch")
+            handle = types.SimpleNamespace(num_recv_tokens_per_expert_list=[x.shape[0]])
+            return x, topk_idx, topk_weights, handle, None
+
+    fake_backend = types.SimpleNamespace(
+        buffer=_FakeElasticBuf(),
+        _arena=types.SimpleNamespace(capacity=64),
+        _resolved_num_sms=22,
+        _d=types.SimpleNamespace(num_experts=1),
+        _needs_pad=False,
+        _pad=lambda t: t,
+        _slice=lambda t: t,
+    )
+    fake_dispatcher = types.SimpleNamespace(_noop=False, backend=fake_backend)
+    x = torch.randn(4, 16, dtype=torch.bfloat16)
+    idx = torch.zeros(4, 1, dtype=torch.long)
+    w = torch.ones(4, 1, dtype=torch.float32)
+    _deepep_dispatch_async(
+        fake_dispatcher,
+        x,
+        idx,
+        w,
+        allow_async=True,
+        on_captured=lambda: call_order.append("shared_first_half"),
+    )
+    assert call_order == ["capture", "shared_first_half", "dispatch"]
+
+    # End-to-end forward + backward numerical parity on CPU noop dispatcher with unified out / dx_s_buf merge.
+    torch.manual_seed(77)
+    t_n, h_d, e_d, s_d, n_e, k_top = 8, 16, 12, 10, 2, 1
+    x_ss = torch.randn(t_n, h_d, dtype=torch.bfloat16, requires_grad=True)
+    w1_ss = torch.randn(n_e, h_d, e_d, dtype=torch.bfloat16, requires_grad=True)
+    w2_ss = torch.randn(n_e, e_d, h_d, dtype=torch.bfloat16, requires_grad=True)
+    wsu_ss = torch.randn(s_d, h_d, dtype=torch.bfloat16, requires_grad=True)
+    wsd_ss = torch.randn(h_d, s_d, dtype=torch.bfloat16, requires_grad=True)
+    e_idx = torch.randint(0, n_e, (t_n, k_top), dtype=torch.long)
+    e_w = torch.rand(t_n, k_top, dtype=torch.float32, requires_grad=True)
+
+    noop_disp = types.SimpleNamespace(_noop=True)
+    out_ss = nemotron_split_sandwich_moe_forward(
+        x_ss,
+        e_idx,
+        e_w,
+        w1_ss,
+        w2_ss,
+        wsu_ss,
+        wsd_ss,
+        noop_disp,
+        n_e,
+        1,
+        torch.bfloat16,
+        allow_async=False,
+        defer_dw1=False,
+    )
+    g_out = torch.randn_like(out_ss)
+    out_ss.backward(g_out)
+
+    x_ref = x_ss.detach().clone().requires_grad_(True)
+    w1_ref = w1_ss.detach().clone().requires_grad_(True)
+    w2_ref = w2_ss.detach().clone().requires_grad_(True)
+    wsu_ref = wsu_ss.detach().clone().requires_grad_(True)
+    wsd_ref = wsd_ss.detach().clone().requires_grad_(True)
+    ew_ref = e_w.detach().clone().requires_grad_(True)
+    shared_ref = (torch.relu(x_ref @ wsu_ref.t()).square()) @ wsd_ref.t()
+    routed_ref = torch.zeros_like(x_ref)
+    for tok in range(t_n):
+        ex = int(e_idx[tok, 0])
+        u_r = x_ref[tok : tok + 1] @ w1_ref[ex]
+        a_r = torch.relu(u_r).square()
+        y_r = a_r @ w2_ref[ex]
+        routed_ref[tok : tok + 1] = y_r * ew_ref[tok, 0].to(torch.bfloat16)
+    out_ref = shared_ref + routed_ref
+    out_ref.backward(g_out)
+
+    torch.testing.assert_close(out_ss, out_ref, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(x_ss.grad, x_ref.grad, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(wsu_ss.grad, wsu_ref.grad, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(wsd_ss.grad, wsd_ref.grad, atol=5e-2, rtol=5e-2)

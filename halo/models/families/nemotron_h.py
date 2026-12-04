@@ -1127,6 +1127,8 @@ def _patch_model_tape_sac() -> None:
             use_cache=use_cache,
             cache=effective_cache,
         ) as tiers:
+            # Do not reject non-None model-level attention_mask here: NemotronHModel resolves an all-ones SFT/LoRA
+            # padding mask to mamba_mask=None, and NemotronHMamba2Mixer.forward guards on the resolved per-mixer mask.
             use_mamba_graphs = (
                 self.training
                 and torch.is_grad_enabled()
@@ -1134,7 +1136,6 @@ def _patch_model_tape_sac() -> None:
                 and not use_cache
                 and token_tensor is not None
                 and token_tensor.ndim >= 2
-                and attention_mask is None
             )
             if use_mamba_graphs:
                 all_tier_0 = (tiers is not None and all(t == TIER_0 for t in tiers)) or (
