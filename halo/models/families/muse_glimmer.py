@@ -984,8 +984,14 @@ def _build_decoder_layer_forward(upstream):
                 else:
                     residual = residual + post_attn_norm(attn_out)
             if can_checkpoint_subblock(self, residual):
-                return self._gradient_checkpointing_func(functools.partial(_run_glimmer_mlp_subblock, self), residual)
-            return _run_glimmer_mlp_subblock(self, residual)
+                output = self._gradient_checkpointing_func(
+                    functools.partial(_run_glimmer_mlp_subblock, self), residual
+                )
+            else:
+                output = _run_glimmer_mlp_subblock(self, residual)
+            if ctrl is not None:
+                ctrl.attach_offload_backward_hook(self, output)
+            return output
 
         # Tier-1 / Tier-1-Offload (active eviction + optional async gate_up offload) or Step 2 dry-run calibration.
         region_ctx: TapeSACRegion | None = None
@@ -1226,7 +1232,7 @@ def _build_conditional_generation_forward(upstream):
         src = inputs_embeds if inputs_embeds is not None else input_ids
         text_cfg = self.config.text_config
         offload_priority = None
-        if (
+        offload_eligible = (
             not is_multimodal
             and src is not None
             and src.ndim >= 2
@@ -1237,8 +1243,8 @@ def _build_conditional_generation_forward(upstream):
             and (inputs_embeds is None or inputs_embeds.dtype == torch.bfloat16)
             and (not torch.is_autocast_enabled("cuda") or torch.get_autocast_dtype("cuda") == torch.bfloat16)
             and text_cfg._attn_implementation in _FLASH_GRAPH_IMPLS
-            and env_flag("HALO_MUSE_GLIMMER_OFFLOAD_TUNING", default=True)
-        ):
+        )
+        if offload_eligible and env_flag("HALO_MUSE_GLIMMER_OFFLOAD_TUNING", default=True):
             offload_priority = functools.partial(_uses_long_global_attention, seq_len=src.shape[1])
         with tape_sac.step_context(
             tokens=tokens,
@@ -1246,6 +1252,9 @@ def _build_conditional_generation_forward(upstream):
             graph_captured_bytes=graph_captured_bytes,
             graph_extra_bytes=graph_extra_bytes,
             offload_priority=offload_priority,
+            offload_deadlines=offload_priority is not None
+            and env_flag("HALO_MUSE_GLIMMER_OFFLOAD_DEADLINES", default=True),
+            bf16_archive=offload_eligible and env_flag("HALO_MUSE_GLIMMER_BF16_ARCHIVE", default=False),
         ) as step_plan:
             active_layers = tape_sac.active_layers
             all_tier_0 = bool(

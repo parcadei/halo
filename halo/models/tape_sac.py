@@ -35,6 +35,7 @@ import torch.nn as nn
 import torch.utils.checkpoint
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.models.bf16_archive import BF16Archive
 from halo.models.gradient_checkpointing import _declares_non_reentrant, in_backward_pass
 from halo.runtime.consensus import rank_max
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
@@ -281,6 +282,33 @@ class TapeSACPlan:
     offload_slot_bytes: int = 0
 
 
+class _OffloadDeadlineLedger:
+    """Spend the plan's spare HBM on the offloads with the least backward lead."""
+
+    def __init__(self, plan: TapeSACPlan, layers: list[GradientCheckpointingLayer], graph_bytes: int) -> None:
+        positions = [idx for idx, tier in enumerate(plan.tiers) if tier == LayerTier.TIER_1_OFFLOAD]
+        self.first_slot = len(positions) - 1
+        self.prefetch_at: dict[int, int] = {}
+        windows = []
+        for slot, reader in enumerate(positions):
+            if slot == self.first_slot:
+                windows.append(len(layers) - 1 - reader)
+                continue
+            # The preceding decoder output fires after the previous user of this ring buffer has finished.
+            launch = positions[slot + 2] - 1 if slot + 2 < len(positions) else positions[-1]
+            self.prefetch_at[id(layers[launch])] = slot
+            windows.append(launch - reader)
+
+        spare = max(0, plan.budget_bytes - plan.predicted_peak_bytes - graph_bytes)
+        self.retention: dict[int, int] = {}
+        for slot in sorted(range(len(positions)), key=lambda slot: (windows[slot], -slot)):
+            credit = min(spare, plan.offload_slot_bytes)
+            if not credit:
+                break
+            self.retention[slot] = credit
+            spare -= credit
+
+
 def tape_sac_env_enabled() -> bool:
     """Whether ``HALO_TAPE_SAC`` permits TapeSAC (enabled by default; set ``0``/``false``/``off`` to disable)."""
     raw = os.environ.get(_ENV_VAR, "1").strip().lower()
@@ -330,6 +358,8 @@ class _PinnedHostOffloadPool:
         self._device: torch.device | None = None
         self._slab: torch.Tensor | None = None
         self._slab_bytes: int = 0
+        self._archive_bounce: list[torch.Tensor] = []
+        self._archive_copies: list[Any] = [None, None]
         self._slot_bytes: int = 0
         self._num_slots: int = 0
         self._staging_gpu: list[torch.Tensor] = []
@@ -348,15 +378,27 @@ class _PinnedHostOffloadPool:
     def slab_alloc_count(self) -> int:
         return getattr(self, "_alloc_count", 0)
 
-    def ensure_capacity(self, *, num_slots: int, slot_bytes: int, device: torch.device) -> None:
-        """Ensure pinned slab holds ``num_slots * slot_bytes`` and 2 GPU staging slots hold ``slot_bytes`` each."""
+    def ensure_capacity(self, *, num_slots: int, slot_bytes: int, device: torch.device, archive: bool = False) -> None:
+        """Reserve host storage and two raw GPU staging slots for the step."""
         if num_slots <= 0 or slot_bytes <= 0:
             self.release_staging()
             return
         aligned_slot = _align_up_offload(slot_bytes)
         total_bytes = num_slots * aligned_slot
         is_cuda = device.type == "cuda" and torch.cuda.is_available()
-        if self._slab is None or self._slab_bytes < total_bytes or self._device != device:
+        self._wait_for_archive_copy(0)
+        self._wait_for_archive_copy(1)
+        if archive:
+            self._slab = None
+            self._slab_bytes = 0
+            if not self._archive_bounce or self._archive_bounce[0].numel() != aligned_slot or self._device != device:
+                self._archive_bounce.clear()
+                self._archive_bounce = [
+                    torch.empty(aligned_slot, dtype=torch.uint8, pin_memory=is_cuda) for _ in range(2)
+                ]
+        else:
+            self._archive_bounce.clear()
+        if not archive and (self._slab is None or self._slab_bytes < total_bytes or self._device != device):
             self._slab = torch.empty(total_bytes, dtype=torch.uint8, pin_memory=is_cuda)
             self._slab_bytes = total_bytes
             self._alloc_count = getattr(self, "_alloc_count", 0) + 1
@@ -384,6 +426,9 @@ class _PinnedHostOffloadPool:
 
     def release_staging(self) -> None:
         """Drop transient GPU staging buffers when a step has zero offload layers."""
+        self._wait_for_archive_copy(0)
+        self._wait_for_archive_copy(1)
+        self._archive_bounce.clear()
         self._staging_gpu.clear()
         self._in_flight_d2h.clear()
         self._in_flight_d2h_bytes = 0
@@ -408,15 +453,29 @@ class _PinnedHostOffloadPool:
         start = slot_id * self._slot_bytes + sub_offset
         return self._slab[start : start + nbytes]
 
-    def launch_d2h(self, slot_id: int, sub_offset: int, tensor: torch.Tensor, expected_nbytes: int) -> torch.Tensor:
-        """Copy contiguous root GPU/CPU ``tensor`` asynchronously into ``slab[slot_id][sub_offset : +nbytes]``."""
+    def _wait_for_archive_copy(self, ring_idx: int) -> None:
+        if (event := self._archive_copies[ring_idx]) is not None:
+            event.synchronize()
+            self._archive_copies[ring_idx] = None
+
+    def launch_d2h(
+        self, slot_id: int, sub_offset: int, tensor: torch.Tensor, expected_nbytes: int
+    ) -> torch.Tensor | bytes | BF16Archive:
+        """Save a contiguous root tensor in the raw slab or encode it on the host."""
         nbytes = tensor.numel() * tensor.element_size()
         if nbytes != expected_nbytes:
             raise RuntimeError(
                 f"TapeSAC offload size mismatch for slot {slot_id}: tensor has {nbytes} B, expected {expected_nbytes} B."
             )
-        host_dst = self.host_sub_slice(slot_id, sub_offset, nbytes)
         src_u8 = tensor.detach().contiguous().view(torch.uint8).reshape(-1)
+        if self._archive_bounce:
+            self._wait_for_archive_copy(0)
+            raw = self._archive_bounce[0][:nbytes]
+            raw.copy_(src_u8)
+            if tensor.dtype == torch.bfloat16:
+                return BF16Archive.pack(raw.numpy())
+            return raw.numpy().tobytes()
+        host_dst = self.host_sub_slice(slot_id, sub_offset, nbytes)
         if tensor.is_cuda and self._offload_stream is not None:
             # Byte-bounded in-flight D2H backpressure: keeps <=2 full layer payloads in flight so CUDACachingAllocator
             # reclaims record_stream blocks promptly even when 1 layer offloads 4-5 distinct tensors.
@@ -456,26 +515,41 @@ class _PinnedHostOffloadPool:
         if self._device is not None and self._device.type == "cuda" and self._slot_free_events:
             self._slot_free_events[ring_idx & 1].record(torch.cuda.current_stream(self._device))
 
-    def prefetch_slot(self, slot_id: int) -> None:
+    def prefetch_slot(self, slot_id: int, *, release_previous: bool = False) -> None:
         """Launch ONE contiguous non-blocking H2D DMA burst for all offloaded tensors in layer ``slot_id``."""
         if slot_id in self._slot_prefetched:
             return
         records = self._slot_records.get(slot_id)
         used_bytes = self._slot_used_bytes.get(slot_id, 0)
-        if not records or used_bytes <= 0 or self._slab is None:
+        if not records or used_bytes <= 0:
             return
         ring_idx = slot_id & 1
-        slot_base = slot_id * self._slot_bytes
-        host_src = self._slab[slot_base : slot_base + used_bytes]
+        if release_previous:
+            self.mark_ring_slot_free(ring_idx)
+        if self._archive_bounce:
+            self._wait_for_archive_copy(ring_idx)
+            host_src = self._archive_bounce[ring_idx][:used_bytes]
+            for rec in records:
+                dst = memoryview(host_src.numpy())[rec.sub_offset : rec.sub_offset + rec.nbytes]
+                if isinstance(rec.host_payload, BF16Archive):
+                    rec.host_payload.unpack_into(dst)
+                else:
+                    assert isinstance(rec.host_payload, bytes)
+                    dst[:] = rec.host_payload
+        else:
+            host_src = self.host_sub_slice(slot_id, 0, used_bytes)
         dst_u8 = self._staging_gpu[ring_idx][:used_bytes]
         dev = records[0].device
         if dev.type == "cuda" and self._prefetch_stream is not None:
             pf_stream = self._prefetch_stream
-            pf_stream.wait_event(self._d2h_events[slot_id])
+            if not self._archive_bounce:
+                pf_stream.wait_event(self._d2h_events[slot_id])
             pf_stream.wait_event(self._slot_free_events[ring_idx])
             with torch.cuda.stream(pf_stream):
                 dst_u8.copy_(host_src, non_blocking=True)
                 self._h2d_events[slot_id].record(pf_stream)
+            if self._archive_bounce:
+                self._archive_copies[ring_idx] = self._h2d_events[slot_id]
         else:
             dst_u8.copy_(host_src)
         for rec in records:
@@ -509,7 +583,7 @@ class _OffloadedRecord:
         "dtype",
         "nbytes",
         "device",
-        "host_slice",
+        "host_payload",
         "gpu_view",
         "prefetched",
     )
@@ -533,14 +607,14 @@ class _OffloadedRecord:
         self.dtype = dtype
         self.nbytes = nbytes
         self.device = device
-        self.host_slice: torch.Tensor | None = None
+        self.host_payload: torch.Tensor | bytes | BF16Archive | None = None
         self.gpu_view: torch.Tensor | None = None
         self.prefetched: bool = False
 
     def ensure_d2h_launched(self, root_tensor: torch.Tensor | None) -> None:
-        if self.host_slice is None:
+        if self.host_payload is None:
             assert root_tensor is not None
-            self.host_slice = self.pool.launch_d2h(self.slot_id, self.sub_offset, root_tensor, self.nbytes)
+            self.host_payload = self.pool.launch_d2h(self.slot_id, self.sub_offset, root_tensor, self.nbytes)
             self.pool.register_record(self.slot_id, self)
 
     def materialize(self) -> torch.Tensor:
@@ -989,7 +1063,7 @@ class TapeSACRegion:
         self._registry.clear()
         self._evicted_storages.clear()
         for key, (rec, root_tensor) in list(self._offload_registry.items()):
-            if rec.host_slice is not None and root_tensor is not None:
+            if rec.host_payload is not None and root_tensor is not None:
                 self._offload_registry[key] = (rec, None)
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
@@ -1431,11 +1505,7 @@ def can_checkpoint_subblock(layer: nn.Module, tensor_arg: torch.Tensor) -> bool:
     return _declares_non_reentrant(ckpt)
 
 
-def _prioritize_offloaded_layers(
-    plan: TapeSACPlan, layers: list[GradientCheckpointingLayer], priority: Callable[[nn.Module], bool]
-) -> TapeSACPlan:
-    if plan.counts[3] == 0:
-        return plan
+def _supports_offload_reordering(layers: list[GradientCheckpointingLayer]) -> bool:
     for layer in layers:
         checkpoint = inspect.unwrap(layer._gradient_checkpointing_func)
         if (
@@ -1445,8 +1515,15 @@ def _prioritize_offloaded_layers(
             or not checkpoint.keywords.get("preserve_rng_state", True)
             or "context_fn" in checkpoint.keywords
         ):
-            return plan
+            return False
+    return True
 
+
+def _prioritize_offloaded_layers(
+    plan: TapeSACPlan, layers: list[GradientCheckpointingLayer], priority: Callable[[nn.Module], bool]
+) -> TapeSACPlan:
+    if plan.counts[3] == 0:
+        return plan
     preferred = [priority(layer) for layer in layers]
     donors = (
         index for index, tier in enumerate(plan.tiers) if tier == LayerTier.TIER_1_OFFLOAD and not preferred[index]
@@ -1509,6 +1586,7 @@ class TapeSACController:
         self._offload_lead_layer_id: int = -1
         self._offload_last_slot_id: int = -1
         self._offload_slack_bytes: int | None = None
+        self._offload_deadlines: _OffloadDeadlineLedger | None = None
 
     @property
     def offload_pool(self) -> _PinnedHostOffloadPool:
@@ -1522,10 +1600,14 @@ class TapeSACController:
         """Create a :class:`TapeSACRegion` configured for ``layer``'s active tier (``TIER_1`` or ``TIER_1_OFFLOAD``)."""
         slot_id = layer_tape_sac_offload_slot(layer)
         if layer_tape_sac_tier(layer) == LayerTier.TIER_1_OFFLOAD and slot_id >= 0:
+            if self._offload_deadlines is not None:
+                retain = self._offload_deadlines.retention.get(slot_id, 0)
+            else:
+                retain = (self._offload_slack_bytes or 0) if slot_id == self._offload_last_slot_id else 0
             return TapeSACRegion(
                 offload_pool=self._offload_pool,
                 offload_slot_id=slot_id,
-                retain_offload_bytes=(self._offload_slack_bytes or 0) if slot_id == self._offload_last_slot_id else 0,
+                retain_offload_bytes=retain,
             )
         return TapeSACRegion(dry_run=False)
 
@@ -1535,6 +1617,23 @@ class TapeSACController:
             return
         pool = self._offload_pool
         slot_id = layer_tape_sac_offload_slot(layer)
+        if (deadlines := self._offload_deadlines) is not None:
+            if slot_id == deadlines.first_slot:
+                pool.prefetch_slot(slot_id)
+            ahead = deadlines.prefetch_at.get(id(layer), -1)
+            if slot_id >= 0 or ahead >= 0:
+                last = deadlines.first_slot
+
+                def _on_deadline_bwd(_grad):
+                    for slot in (slot_id, ahead):
+                        if slot >= 0:
+                            pool.prefetch_slot(slot, release_previous=slot + 2 <= last)
+                    return None
+
+                output.register_hook(_on_deadline_bwd)
+            return
+        if layer_tape_sac_tier(layer) == LayerTier.TIER_2:
+            return
         if slot_id >= 0:
             last_slot = self._offload_last_slot_id
             if slot_id == last_slot and self._offload_slack_bytes is not None:
@@ -1775,6 +1874,8 @@ class TapeSACController:
         graph_captured_bytes: int = 0,
         graph_extra_bytes: int = 0,
         offload_priority: Callable[[nn.Module], bool] | None = None,
+        offload_deadlines: bool = False,
+        bf16_archive: bool = False,
     ) -> Iterator[TapeSACPlan | None]:
         """Configure per-layer TapeSAC tiers for one training forward and unconditionally restore all flags on exit.
 
@@ -1784,6 +1885,8 @@ class TapeSACController:
 
         On a single rank, ``offload_priority`` enables tuning an existing host-offload plan. It identifies layers
         whose whole-layer recompute costs more than that of other layers in the same stack.
+        With that tuning active, ``offload_deadlines`` schedules copies before their backward readers.
+        ``bf16_archive`` permits host-side encoding when the raw plan leaves space for pinned bounce buffers.
         """
         if not self._model.training or not torch.is_grad_enabled() or self._disabled_reason is not None:
             yield None
@@ -1905,11 +2008,19 @@ class TapeSACController:
 
         if step_plan.n_offload > 0 and step_plan.offload_slot_bytes > 0:
             layer_dev = next((p.device for p in layers[0].parameters()), torch.device("cpu"))
+            # Keep the raw payload allowance plus two pinned slots and room for frame metadata.
+            archive = (
+                bf16_archive
+                and not is_multi_rank_run()
+                and (step_plan.n_offload + 3) * _align_up_offload(step_plan.offload_slot_bytes)
+                <= self._cal_reading.host_offload_budget_bytes
+            )
             try:
                 self._offload_pool.ensure_capacity(
                     num_slots=step_plan.n_offload,
                     slot_bytes=step_plan.offload_slot_bytes,
                     device=layer_dev,
+                    archive=archive,
                 )
                 self._offload_pool.begin_step()
             except Exception as exc:
@@ -1950,8 +2061,13 @@ class TapeSACController:
             self._offload_pool.release_staging()
 
         if offload_priority is not None and step_plan.n_offload > 0 and not is_multi_rank_run():
-            step_plan = _prioritize_offloaded_layers(step_plan, layers, offload_priority)
-            self._offload_slack_bytes = max(0, step_plan.budget_bytes - step_plan.predicted_peak_bytes)
+            can_reorder = (offload_deadlines or step_plan.counts[3] > 0) and _supports_offload_reordering(layers)
+            if can_reorder:
+                step_plan = _prioritize_offloaded_layers(step_plan, layers, offload_priority)
+            if offload_deadlines and can_reorder:
+                self._offload_deadlines = _OffloadDeadlineLedger(step_plan, layers, extra_graph_bytes)
+            else:
+                self._offload_slack_bytes = max(0, step_plan.budget_bytes - step_plan.predicted_peak_bytes)
 
         prev_ctrl = getattr(_tls, "active_controller", None)
         _tls.active_controller = self
@@ -1977,6 +2093,7 @@ class TapeSACController:
             self._active_layers = []
             self._active_graph_extra_bytes = 0
             self._offload_slack_bytes = None
+            self._offload_deadlines = None
             for layer, orig_flag in zip(layers, orig_flags, strict=True):
                 layer.gradient_checkpointing = orig_flag
                 setattr(layer, _TIER_ATTR, LayerTier.TIER_F)

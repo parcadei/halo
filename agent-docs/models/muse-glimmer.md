@@ -15,9 +15,11 @@ The checkpoint's keys are the module paths, so no conversion mapping is involved
 
 ## Activation offload
 
-For single-GPU BF16 text training on FlashAttention with a TapeSAC offload plan, the last offloaded layer keeps whole activation buffers on the GPU up to the plan's spare memory budget. The remaining buffers begin copying back as soon as that layer finishes its forward pass. The offload buffers keep their original dtype and layout.
+For single-GPU BF16 text training on FlashAttention, TapeSAC assigns existing offload slots to global attention layers before sliding-window layers when the sequence exceeds the sliding window and the plan needs whole-layer checkpoints. This placement requires non-reentrant checkpoints that preserve RNG state. Plans that fit entirely on the GPU keep their original placement.
 
-When a sequence exceeds the sliding window and the plan requires whole-layer checkpoints, TapeSAC assigns existing offload slots to global attention layers before sliding-window layers. This placement requires non-reentrant checkpoints that preserve RNG state. Plans that fit entirely on the GPU keep their original placement. See [Environment variables](../reference/configuration-reference.md#environment-variables) for the opt-out.
+TapeSAC uses the assigned slots to schedule copies before their backward readers. Each copy can start once the previous reader of its staging buffer finishes. The first copy starts after its layer's forward. The plan spends spare GPU bytes on whole activations with the shortest copy windows, estimated in layers rather than milliseconds.
+
+The optional host archive splits BF16 exponents from the other bits and stores incompressible tiles raw. Restores keep the original bits and layout. This mode needs room for pinned staging and uses blocking device-to-host copies plus CPU encoding and decoding; it does not reduce PCIe bytes. See [Environment variables](../reference/configuration-reference.md#environment-variables) for both switches.
 
 ## Loading
 

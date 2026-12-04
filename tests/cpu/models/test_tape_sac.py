@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import functools
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -1016,7 +1017,7 @@ def test_controller_opt_outs_and_exception_flag_restoration(monkeypatch):
 
     # 5. Eval / no_grad never advances step counter or mutates flags.
     ctrl_eval = TapeSACController(model, reader=reader)
-    with torch.no_grad(), ctrl_eval.step_context(tokens=16) as plan:
+    with torch.no_grad(), ctrl_eval.step_context(tokens=16, offload_deadlines=True, bf16_archive=True) as plan:
         assert plan is None
     assert ctrl_eval._step_count == 0
 
@@ -1326,9 +1327,12 @@ def test_step_context_subtracts_graph_captured_bytes_and_tolerates_graph_extra_h
         graph_captured_bytes=graph_pool,
         graph_extra_bytes=graph_extra,
         offload_priority=lambda _: pytest.fail("an all-Tier-0 plan must not inspect offload priorities"),
+        offload_deadlines=True,
+        bf16_archive=True,
     ) as plan_steady:
         assert plan_steady is not None
         assert plan_steady.counts == (52, 0, 0, 0)
+        assert ctrl.offload_pool.slab_alloc_count == 0
         # Emergency brake allows graph_extra_bytes headroom (120 GiB < 0.89*139.8 + 2.73 = 127.15 GiB).
         live_alloc[0] = int(120.0 * GIB)
         assert ctrl.maybe_trigger_emergency_brake(model.layers[0]) == LayerTier.TIER_0
@@ -1351,7 +1355,12 @@ def test_step_context_subtracts_graph_captured_bytes_and_tolerates_graph_extra_h
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("preserve_rng", [False, True])
-def test_offload_tuning_keeps_priority_layers_and_exact_backward(dtype, preserve_rng):
+@pytest.mark.parametrize(
+    "deadlines, archive, spare_host_slots", [(False, False, 3), (True, False, 3), (True, True, 3), (True, True, 2)]
+)
+def test_offload_tuning_keeps_priority_layers_and_exact_backward(
+    dtype, preserve_rng, deadlines, archive, spare_host_slots
+):
     class OffloadLayer(GradientCheckpointingLayer):
         def __init__(self, priority):
             super().__init__()
@@ -1394,23 +1403,24 @@ def test_offload_tuning_keeps_priority_layers_and_exact_backward(dtype, preserve
             return x + feature.sum(dim=-1, keepdim=True) / 16 + other.square() / 32 + overflow.square() / 32
 
     torch.manual_seed(77)
-    layers = [OffloadLayer(priority=index in (0, 3)) for index in range(6)]
+    layers = [OffloadLayer(priority=index in (0, 4)) for index in range(6)]
     model = _MiniBackboneModel(layers)
     install_recompute_scopes(model)
     ctrl = TapeSACController(model, reader=_make_mock_reader(alloc_fn=lambda: 0))
     whole, off, resident = LayerTier.TIER_F, LayerTier.TIER_1_OFFLOAD, LayerTier.TIER_1
     ctrl._calibrated = True
-    ctrl._cal_reading = _make_glimmer_reading()
+    slot_bytes = 2 * tape_sac.OFFLOAD_ALIGN_BYTES
+    ctrl._cal_reading = replace(_make_glimmer_reading(), host_offload_budget_bytes=(3 + spare_host_slots) * slot_bytes)
     ctrl._base_plan = tape_sac.TapeSACPlan(
-        tiers=(whole, whole, off, off, off, resident),
+        tiers=(whole, off, off, resident, off, whole),
         predicted_peak_bytes=4096,
         budget_bytes=4096 + tape_sac.OFFLOAD_ALIGN_BYTES,
         extra_bytes=2048,
         counts=(0, 1, 0, 2),
         n_offload=3,
-        offload_slot_bytes=2 * tape_sac.OFFLOAD_ALIGN_BYTES,
+        offload_slot_bytes=slot_bytes,
     )
-    expected_tiers = (off, whole, whole, off, off, resident) if preserve_rng else ctrl._base_plan.tiers
+    expected_tiers = (off, whole, off, resident, off, whole) if preserve_rng else ctrl._base_plan.tiers
     x0 = torch.randn(2, 16, dtype=dtype)
 
     def run(priority):
@@ -1419,12 +1429,20 @@ def test_offload_tuning_keeps_priority_layers_and_exact_backward(dtype, preserve
         for layer in layers:
             layer.calls = 0
         x = x0.clone().requires_grad_()
-        with ctrl.step_context(tokens=4096, offload_priority=priority) as plan:
+        with ctrl.step_context(
+            tokens=4096,
+            offload_priority=priority,
+            offload_deadlines=deadlines,
+            bf16_archive=archive and priority is not None,
+        ) as plan:
             if priority is None:
                 assert plan is ctrl._base_plan
             else:
                 assert plan.tiers == expected_tiers
             out = model(x, None, None)
+            archived = archive and priority is not None and spare_host_slots == 3
+            assert bool(ctrl.offload_pool._archive_bounce) == archived
+            assert (ctrl.offload_pool._slab is None) == archived
             latest_slot = plan.n_offload - 1
             assert ctrl.offload_pool._slot_prefetched == (set() if priority is None else {latest_slot})
         assert len(ctrl.offload_pool._slot_records[latest_slot]) == (2 if priority is None else 1)
@@ -1441,6 +1459,26 @@ def test_offload_tuning_keeps_priority_layers_and_exact_backward(dtype, preserve
     assert tuned_calls == (1 if preserve_rng else 2)
     for got, expected in zip(tuned, baseline, strict=True):
         assert torch.equal(got.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))
+
+
+def test_offload_deadlines_reserve_hbm_for_the_shortest_window():
+    off, resident = LayerTier.TIER_1_OFFLOAD, LayerTier.TIER_1
+    layers = [nn.Identity() for _ in range(8)]
+    slot_bytes = tape_sac.OFFLOAD_ALIGN_BYTES
+    plan = tape_sac.TapeSACPlan(
+        tiers=(off, resident, off, resident, off, resident, resident, resident),
+        predicted_peak_bytes=4096,
+        budget_bytes=4096 + 2 * slot_bytes,
+        extra_bytes=2048,
+        counts=(0, 5, 0, 0),
+        n_offload=3,
+        offload_slot_bytes=slot_bytes,
+    )
+    ledger = tape_sac._OffloadDeadlineLedger(plan, layers, graph_bytes=slot_bytes)
+    assert ledger.first_slot == 2
+    assert ledger.prefetch_at == {id(layers[3]): 0, id(layers[4]): 1}
+    # Slot 1 gets two layers of lead; slot 2 gets three forward layers before backward.
+    assert ledger.retention == {1: slot_bytes}
 
 
 def test_tier1_offload_multi_tensor_packed_slot_views_auto_offload_and_chaining_bitwise_parity():
