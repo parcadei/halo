@@ -89,20 +89,21 @@ def _tma_alloc_fn(size: int, alignment: int, _stream: int | None) -> torch.Tenso
 
 
 def _ensure_triton_tma_allocator() -> bool:
-    """Install a lightweight PyTorch CUDA scratch allocator required by Triton 3.x kernels with TMA/global scratch."""
+    """Install a lightweight PyTorch CUDA scratch allocator in the current ContextVar/thread.
+
+    Triton 3.x stores its runtime scratch allocator in a ``contextvars.ContextVar``, so PyTorch's
+    autograd backward thread starts with ``NullAllocator`` even after ``forward()`` installed one
+    on the main thread. Calling ``triton.set_allocator`` unconditionally (~30 ns) guarantees every
+    thread/context has a live allocator before any TMA/global-scratch kernel launch.
+    """
     global _TMA_ALLOCATOR_INSTALLED
     if triton is None or tl is None:
         return False
     set_alloc = getattr(triton, "set_allocator", None)
     if set_alloc is None:
         return False
-    # Re-install if another subsystem reset Triton's allocator back to NullAllocator.
-    alloc_mod = getattr(getattr(triton, "runtime", None), "_allocation", None)
-    cur_alloc = getattr(alloc_mod, "_allocator", None)
-    null_cls = getattr(alloc_mod, "NullAllocator", None)
-    if not _TMA_ALLOCATOR_INSTALLED or (null_cls is not None and isinstance(cur_alloc, null_cls)):
-        set_alloc(_tma_alloc_fn)
-        _TMA_ALLOCATOR_INSTALLED = True
+    set_alloc(_tma_alloc_fn)
+    _TMA_ALLOCATOR_INSTALLED = True
     return hasattr(tl, "make_tensor_descriptor")
 
 
