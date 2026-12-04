@@ -1,4 +1,4 @@
-"""CPU-prepared targets and attention layout for single-device causal SFT."""
+"""CPU-prepared targets and live attention layout checks for causal SFT."""
 
 from collections.abc import Mapping
 
@@ -14,28 +14,6 @@ _LAYOUT_FIELDS = ("attention_mask", "position_ids", "cu_seq_lens_q", "cu_seq_len
 
 def causal_batch_metadata_enabled() -> bool:
     return env_flag("HALO_CAUSAL_BATCH_METADATA")
-
-
-def causal_layout_signature(batch: Mapping) -> str:
-    """Describe the shape of the attention inputs without reading any tensor values."""
-    fields = []
-    for key in _LAYOUT_FIELDS:
-        value = batch.get(key)
-        if isinstance(value, torch.Tensor):
-            fields.append((tuple(value.shape), value.dtype))
-        elif value is None or type(value) is int:
-            fields.append(value)
-        else:
-            return ""
-    return repr(tuple(fields))
-
-
-def has_unmodified_causal_layout(batch: Mapping) -> bool:
-    """Whether the transferred attention inputs have not been edited in place."""
-    return all(
-        not isinstance(field, torch.Tensor) or not field.is_cuda or (not field.is_inference() and field._version == 0)
-        for field in (batch.get(key) for key in _LAYOUT_FIELDS)
-    )
 
 
 def is_uniform_causal_layout(batch: Mapping, batch_size: int, seq_len: int) -> bool:
@@ -96,9 +74,6 @@ class CausalBatchCollator:
             or not isinstance(input_ids, torch.Tensor)
             or labels.shape != input_ids.shape
             or batch.get("shift_labels") is not None
-            or any(
-                isinstance(batch.get(key), torch.Tensor) and batch[key].device.type != "cpu" for key in _LAYOUT_FIELDS
-            )
         ):
             return batch
         shifted = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:].contiguous()
@@ -107,8 +82,6 @@ class CausalBatchCollator:
             "shifted": shifted,
             "valid_idx": valid_idx,
             "labels_version": labels._version,
-            "layout": causal_layout_signature(batch),
-            "uniform": is_uniform_causal_layout(batch, *labels.shape),
         }
         return batch
 
@@ -116,7 +89,7 @@ class CausalBatchCollator:
 def resolve_causal_targets(
     metadata: object, labels: torch.Tensor | None, input_ids: torch.Tensor | None, ignore_index: int
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Use collator metadata only when the live label geometry still matches."""
+    """Use collator metadata only when it matches the live next-token supervision."""
     if (
         not isinstance(metadata, dict)
         or not isinstance(labels, torch.Tensor)
@@ -147,6 +120,12 @@ def resolve_causal_targets(
         or not shifted.is_contiguous()
         or not valid_idx.is_contiguous()
     ):
+        return None
+    if not torch.equal(shifted[:, :-1], labels[:, 1:]) or not bool((shifted[:, -1] == ignore_index).all()):
+        return None
+    # Compare the full index set before any gather, including order, bounds and completeness.
+    expected_idx = (shifted.flatten() != ignore_index).nonzero().flatten()
+    if not torch.equal(valid_idx, expected_idx):
         return None
     return shifted, valid_idx
 

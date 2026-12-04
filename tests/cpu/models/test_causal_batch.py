@@ -9,7 +9,7 @@ from halo.models.causal_batch import (
     CAUSAL_BATCH_KEY,
     CausalBatchCollator,
     build_causal_device_header,
-    causal_layout_signature,
+    is_uniform_causal_layout,
     resolve_causal_targets,
 )
 
@@ -45,9 +45,7 @@ def test_collated_targets_match_causal_shift(shape, layout, uniform):
     with torch.no_grad():
         batch = CausalBatchCollator(lambda _: source.copy())([])
     metadata = batch[CAUSAL_BATCH_KEY]
-    assert metadata["uniform"] is uniform
-    assert metadata["layout"] == causal_layout_signature(source)
-    assert metadata["layout"] != causal_layout_signature(dict(source, attention_mask=None))
+    assert is_uniform_causal_layout(batch, *shape) is uniform
     shifted, indices = resolve_causal_targets(metadata, labels, ids, LABEL_IGNORE_INDEX)
     expected = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[:, 1:].flatten()
     torch.testing.assert_close(shifted.flatten(), expected, rtol=0, atol=0)
@@ -73,6 +71,22 @@ def test_target_metadata_refuses_changed_shape_dtype_or_ignore_index():
         assert resolve_causal_targets(invalid, labels, labels, LABEL_IGNORE_INDEX) is None
     labels[0, 5] = 1
     assert resolve_causal_targets(metadata, labels, labels, LABEL_IGNORE_INDEX) is None
+
+
+def test_targets_reject_same_shape_all_ignored_replacement():
+    ids = torch.arange(17).view(1, -1)
+    batch = CausalBatchCollator(lambda _: {"input_ids": ids, "labels": ids.clone()})([])
+    replacement = torch.full_like(batch["labels"], LABEL_IGNORE_INDEX)
+    assert resolve_causal_targets(batch[CAUSAL_BATCH_KEY], replacement, ids, LABEL_IGNORE_INDEX) is None
+
+
+@pytest.mark.parametrize("bad_index", [-1, 17, 1])
+def test_targets_reject_out_of_bounds_or_duplicate_indices(bad_index):
+    ids = torch.arange(17).view(1, -1)
+    labels = ids.clone()
+    metadata = CausalBatchCollator(lambda _: {"input_ids": ids, "labels": labels})([])[CAUSAL_BATCH_KEY]
+    metadata["valid_idx"][0] = bad_index
+    assert resolve_causal_targets(metadata, labels, ids, LABEL_IGNORE_INDEX) is None
 
 
 def test_device_header_reuses_addresses_for_changing_loss_masks():

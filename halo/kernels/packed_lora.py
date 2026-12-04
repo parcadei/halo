@@ -3245,6 +3245,36 @@ def try_fused_multi_linear(
     return _FusedMultiLinearFunction.apply(x, compute_dtype, tuple(has_biases), *weights, *biases)
 
 
+def _warm_fused_lora_dx(
+    device: torch.device,
+    dtype: torch.dtype,
+    branch_counts: tuple[int, ...],
+    width: int,
+) -> None:
+    try:
+        if torch.cuda.get_device_capability(device)[0] != 9:
+            return
+        gen = torch.Generator(device=device).manual_seed(0)
+    except RuntimeError as exc:
+        logger.warning("Keeping separate packed LoRA dX GEMM and masked add on %s: %s", device, exc)
+        return
+    for n_b in (2, 3):
+        key = (device, n_b, _DX_FUSED_RANK, width)
+        if n_b not in branch_counts or key in _fused_dx_parity:
+            continue
+        dx = torch.randn((128, width), device=device, dtype=dtype, generator=gen)
+        dh = torch.randn((n_b, dx.shape[0], _DX_FUSED_RANK), device=device, dtype=dtype, generator=gen)
+        a = torch.randn((n_b, _DX_FUSED_RANK, width), device=device, dtype=dtype, generator=gen)
+        mask = torch.randint(0, 256, (n_b, dx.numel() // 8), device=device, dtype=torch.uint8, generator=gen)
+        try:
+            _verify_fused_lora_dx_1bit(dx, dh, a, mask, [2.0 / 0.95] * n_b)
+        except (RuntimeError, triton.CompilationError, triton.OutOfResources) as exc:
+            _fused_dx_parity[key] = False
+            logger.warning("Keeping separate packed LoRA dX GEMM and masked add for %s branches: %s", n_b, exc)
+        else:
+            _fused_dx_parity[key] = True
+
+
 def warm_packed_lora_kernels(
     device: torch.device,
     dtype: torch.dtype,
@@ -3278,24 +3308,8 @@ def warm_packed_lora_kernels(
         and fused_dx_width % 8 == 0
         and dtype == torch.bfloat16
         and env_flag("HALO_PACKED_LORA_FUSED_DX", True)
-        and torch.cuda.get_device_capability(device)[0] == 9
     ):
-        gen = torch.Generator(device=device).manual_seed(0)
-        for n_b in (2, 3):
-            key = (device, n_b, _DX_FUSED_RANK, fused_dx_width)
-            if n_b not in branch_counts or key in _fused_dx_parity:
-                continue
-            dx = torch.randn((128, fused_dx_width), device=device, dtype=dtype, generator=gen)
-            dh = torch.randn((n_b, dx.shape[0], _DX_FUSED_RANK), device=device, dtype=dtype, generator=gen)
-            a = torch.randn((n_b, _DX_FUSED_RANK, dx.shape[1]), device=device, dtype=dtype, generator=gen)
-            mask = torch.randint(0, 256, (n_b, dx.numel() // 8), device=device, dtype=torch.uint8, generator=gen)
-            try:
-                _verify_fused_lora_dx_1bit(dx, dh, a, mask, [2.0 / 0.95] * n_b)
-            except (RuntimeError, triton.CompilationError, triton.OutOfResources) as exc:
-                _fused_dx_parity[key] = False
-                logger.warning("Keeping separate packed LoRA dX GEMM and masked add for %s branches: %s", n_b, exc)
-            else:
-                _fused_dx_parity[key] = True
+        _warm_fused_lora_dx(device, dtype, branch_counts, fused_dx_width)
     if sc_lora_enabled():
         for rank in ranks_to_warm:
             if not 1 <= rank <= _SC_LORA_MAX_RANK:

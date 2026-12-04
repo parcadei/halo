@@ -41,7 +41,6 @@ except ImportError:  # pragma: no cover - CPU-only hosts without Triton
     tl = None
 
 from halo.env import env_flag
-from halo.hardware import is_hopper_gpu
 from halo.kernels.fp32_matmul import mm_fp32
 from halo.kernels.fused_glu import GluCombine, is_silu_activation
 from halo.kernels.moe_permute import gather_reduce_rows
@@ -51,11 +50,16 @@ from halo.runtime.ranks import is_global_main_process
 logger = logging.getLogger(__name__)
 
 _FAST_DTYPES = (torch.bfloat16, torch.float16)
+_SONIC_WARMUP_ERRORS = (
+    (RuntimeError, triton.CompilationError, triton.OutOfResources) if triton is not None else (RuntimeError,)
+)
 _SILU_COMBINE = GluCombine.silu()
 _PARITY_TOL = 6e-2
 _MAX_PREQUEUED_SHARED_ROWS = 2048
 _SCRATCH_BUCKET_ROWS = 256
 _MAX_SCRATCH_SLOT_BYTES = 128 * (1 << 20)  # Cap persistent scratch per slot at 128 MiB so 32k*max stays lean.
+
+_unsupported_triton_devices: set[torch.device] = set()
 
 
 class _QuackTileConfig(NamedTuple):
@@ -1275,7 +1279,6 @@ def probe_quack_capabilities(
     api_override: tuple[object, ...] | None = None,
     direct_override: tuple[Callable, Callable] | None = None,
     gated_override: tuple[object | None, object | None, object | None] | None = None,
-    require_hopper: bool = True,
 ) -> QuackCapabilities:
     """Probe and cache Hopper SM90 2-warpgroup QuACK capabilities once per ``(device, dtype)``.
     Prefers direct ``quack.gemm.gemm`` + ``run_gemm_plan`` (explicit 2-WG configs + symbolic plan caching across
@@ -1286,10 +1289,15 @@ def probe_quack_capabilities(
         return _DISABLED_CAPS
     if dtype not in _FAST_DTYPES:
         return _DISABLED_CAPS
-    if require_hopper and not has_override and not is_hopper_gpu():
-        return _DISABLED_CAPS
     if os.environ.get("HALO_QWEN3_5_QUACK", "1").strip().lower() in {"0", "false", "off", "no"}:
         return _DISABLED_CAPS
+    if not has_override:
+        try:
+            major = torch.cuda.get_device_capability(device)[0]
+        except RuntimeError:
+            return _DISABLED_CAPS
+        if major != 9:
+            return _DISABLED_CAPS
 
     dev_idx = (
         device.index if device.index is not None else (torch.cuda.current_device() if device.type == "cuda" else -1)
@@ -1299,11 +1307,7 @@ def probe_quack_capabilities(
         return _QUACK_CAPS_CACHE[key]
 
     # 1. Preferred path: direct quack.gemm.gemm + run_gemm_plan with explicit 2-WG SM90 _QuackTileConfig presets.
-    direct_fns = (
-        direct_override
-        if direct_override is not None
-        else (None if api_override is not None else _load_quack_direct())
-    )
+    direct_fns = direct_override if has_override else _load_quack_direct()
     if direct_fns is not None:
         best_m_cfg: _QuackTileConfig | None = None
         supports_m_a_idx = False
@@ -1377,7 +1381,7 @@ def probe_quack_capabilities(
             # Also probe fused gemm_gated / gemm_dgated alongside direct plan replay!
             if gated_override is not None:
                 g_fn, dg_fn, g_cfg_cls = gated_override
-            elif direct_override is None:
+            elif not has_override:
                 api_loaded = _load_quack_api()
                 g_fn, dg_fn, g_cfg_cls = (
                     (api_loaded[1], api_loaded[2], api_loaded[3]) if api_loaded else (None, None, None)
@@ -1428,7 +1432,7 @@ def probe_quack_capabilities(
             return _DISABLED_CAPS
 
     # 2. Fallback path: quack.gemm_interface.gemm + GemmConfig (for older builds or unit-test api_override).
-    loaded = api_override if api_override is not None else _load_quack_api()
+    loaded = api_override if has_override else _load_quack_api()
     if loaded is None:
         if not has_override:
             _QUACK_CAPS_CACHE[key] = _DISABLED_CAPS
@@ -1972,13 +1976,17 @@ if triton is not None:
             tl.store(du2_out_ptr + row * stride_du2 + cols, du2.to(du2_out_ptr.dtype.element_ty), mask=mask)
 
 
+def _supports_sonic_triton(operand: torch.Tensor) -> bool:
+    return triton is not None and operand.is_cuda and operand.device not in _unsupported_triton_devices
+
+
 def _zero_empty_expert_slices(dw: torch.Tensor, cu_seqlens: torch.Tensor) -> None:
     """Zero only empty expert slices of ``dw [E, ...]`` without touching populated experts or syncing CPU."""
     num_experts = dw.shape[0]
     slice_elems = dw.numel() // num_experts if num_experts > 0 else 0
     if num_experts == 0 or slice_elems == 0:
         return
-    if triton is not None and dw.is_cuda:
+    if _supports_sonic_triton(dw):
         block_e = 1024
         grid = (num_experts, triton.cdiv(slice_elems, block_e))
         _zero_empty_expert_slices_kernel[grid](dw, cu_seqlens, slice_elems, BLOCK_E=block_e, num_warps=4)
@@ -1995,7 +2003,7 @@ def _sonic_swiglu_fwd(gate_up: torch.Tensor) -> torch.Tensor:
     mid_dim = two_m // 2
     if n_rows == 0:
         return torch.empty((0, mid_dim), device=gate_up.device, dtype=gate_up.dtype)
-    if triton is not None and gate_up.is_cuda:
+    if _supports_sonic_triton(gate_up):
         gu = gate_up if gate_up.stride(-1) == 1 else gate_up.contiguous()
         out = torch.empty((n_rows, mid_dim), device=gu.device, dtype=gu.dtype)
         block_w = 512 if mid_dim <= 512 else 1024
@@ -2030,7 +2038,7 @@ def _sonic_dswiglu_ds_aprime(
     if n_rows == 0:
         return torch.empty((0,), device=gate_up.device, dtype=torch.float32)
 
-    if triton is not None and gate_up.is_cuda:
+    if _supports_sonic_triton(gate_up):
         gu = gate_up if gate_up.stride(-1) == 1 else gate_up.contiguous()
         da_t = da_tilde if da_tilde.stride(-1) == 1 else da_tilde.contiguous()
         w = sorted_weights.contiguous()
@@ -3068,7 +3076,7 @@ def _shared_sigmoid_gate_fwd(
             se.new_empty((0, 1), dtype=torch.float32),
             se.new_empty((0, hidden_dim), dtype=compute_dtype),
         )
-    if triton is not None and se.is_cuda:
+    if _supports_sonic_triton(se):
         se_c = se if se.stride(-1) == 1 else se.contiguous()
         sg_c = sg_logits if sg_logits.is_contiguous() else sg_logits.contiguous()
         s = torch.empty((n_rows, 1), device=se.device, dtype=torch.float32)
@@ -3105,7 +3113,7 @@ def _shared_sigmoid_gate_bwd(
             do_half.new_empty((0, hidden_dim), dtype=compute_dtype),
             do_half.new_empty((0, 1), dtype=compute_dtype),
         )
-    if triton is not None and do_half.is_cuda:
+    if _supports_sonic_triton(do_half):
         do_c = do_half if do_half.stride(-1) == 1 else do_half.contiguous()
         se_c = se if se.stride(-1) == 1 else se.contiguous()
         s_c = s if s.is_contiguous() else s.contiguous()
@@ -3147,7 +3155,7 @@ def _shared_swiglu_bwd_h(
     if n_rows == 0:
         empty = u1.new_empty((0, mid_dim), dtype=compute_dtype)
         return (empty if need_h else None), empty, empty
-    if triton is not None and u1.is_cuda:
+    if _supports_sonic_triton(u1):
         u1_c = u1 if u1.stride(-1) == 1 else u1.contiguous()
         u2_c = u2 if u2.stride(-1) == 1 else u2.contiguous()
         dh_c = dh if dh.stride(-1) == 1 else dh.contiguous()
@@ -4031,6 +4039,37 @@ def run_qwen3_5_sonic_moe(
     )
 
 
+def _warm_sonic_compute(
+    num_e: int,
+    hidden_dim: int,
+    mid_dim: int,
+    top_k: int,
+    compute_dt: torch.dtype,
+    param_dt: torch.dtype,
+    device: torch.device,
+) -> None:
+    with torch.inference_mode(False), torch.enable_grad():
+        n_tok = max(8, min(num_e, 16))
+        rx = torch.zeros((n_tok, hidden_dim), device=device, dtype=compute_dt, requires_grad=True)
+        w1_t = torch.zeros((num_e, hidden_dim, 2 * mid_dim), device=device, dtype=param_dt, requires_grad=True)
+        w2_t = torch.zeros((num_e, mid_dim, hidden_dim), device=device, dtype=param_dt, requires_grad=True)
+        experts = torch.arange(n_tok * top_k, device=device, dtype=torch.long).remainder(num_e).view(n_tok, top_k)
+        weights = torch.full(
+            (n_tok, top_k), 1.0 / max(top_k, 1), device=device, dtype=torch.float32, requires_grad=True
+        )
+        s_tok, s_w, _, offs, inv_map = sort_routing_by_expert(experts, weights, num_e, None)
+        out = _Qwen3_5SonicMoEFunction.apply(rx, w1_t, w2_t, s_w, s_tok, offs, inv_map, compute_dt)
+        torch.autograd.grad(out.sum(), (rx, w1_t, w2_t, weights), allow_unused=True)
+        # Warm fused shared-expert Triton kernels (sigmoid gate fwd/bwd + SwiGLU bwd with/without h recompute).
+        se_p = torch.zeros((4, hidden_dim), device=device, dtype=compute_dt)
+        sg_p = torch.zeros((4, 1), device=device, dtype=compute_dt)
+        s_p, _ = _shared_sigmoid_gate_fwd(se_p, sg_p, compute_dt)
+        _shared_sigmoid_gate_bwd(se_p, se_p, s_p, compute_dt)
+        u_p = torch.zeros((4, mid_dim), device=device, dtype=compute_dt)
+        _shared_swiglu_bwd_h(u_p, u_p, u_p, need_h=True, compute_dtype=compute_dt)
+        _shared_swiglu_bwd_h(u_p, u_p, u_p, need_h=False, compute_dtype=compute_dt)
+
+
 def warm_qwen3_5_sonic_moe_kernels(model: nn.Module) -> None:
     """Rank-local startup warmup probing 2-WG QuACK capabilities + 4-preset selection and compiling SonicMoE Triton
     kernels BEFORE the first DeepEP dispatch barrier."""
@@ -4150,23 +4189,12 @@ def warm_qwen3_5_sonic_moe_kernels(model: nn.Module) -> None:
                 out_dtype=dw1_out_dt,
             )
 
-        with torch.inference_mode(False), torch.enable_grad():
-            n_tok = max(8, min(num_e, 16))
-            rx = torch.zeros((n_tok, hidden_dim), device=device, dtype=compute_dt, requires_grad=True)
-            w1_t = torch.zeros((num_e, hidden_dim, 2 * mid_dim), device=device, dtype=param_dt, requires_grad=True)
-            w2_t = torch.zeros((num_e, mid_dim, hidden_dim), device=device, dtype=param_dt, requires_grad=True)
-            experts = torch.arange(n_tok * top_k, device=device, dtype=torch.long).remainder(num_e).view(n_tok, top_k)
-            weights = torch.full(
-                (n_tok, top_k), 1.0 / max(top_k, 1), device=device, dtype=torch.float32, requires_grad=True
-            )
-            s_tok, s_w, _, offs, inv_map = sort_routing_by_expert(experts, weights, num_e, None)
-            out = _Qwen3_5SonicMoEFunction.apply(rx, w1_t, w2_t, s_w, s_tok, offs, inv_map, compute_dt)
-            torch.autograd.grad(out.sum(), (rx, w1_t, w2_t, weights), allow_unused=True)
-            # Warm fused shared-expert Triton kernels (sigmoid gate fwd/bwd + SwiGLU bwd with/without h recompute).
-            se_p = torch.zeros((4, hidden_dim), device=device, dtype=compute_dt)
-            sg_p = torch.zeros((4, 1), device=device, dtype=compute_dt)
-            s_p, _ = _shared_sigmoid_gate_fwd(se_p, sg_p, compute_dt)
-            _shared_sigmoid_gate_bwd(se_p, se_p, s_p, compute_dt)
-            u_p = torch.zeros((4, mid_dim), device=device, dtype=compute_dt)
-            _shared_swiglu_bwd_h(u_p, u_p, u_p, need_h=True, compute_dtype=compute_dt)
-            _shared_swiglu_bwd_h(u_p, u_p, u_p, need_h=False, compute_dtype=compute_dt)
+        try:
+            _warm_sonic_compute(num_e, hidden_dim, mid_dim, top_k, compute_dt, param_dt, device)
+        except _SONIC_WARMUP_ERRORS as exc:
+            if device in _unsupported_triton_devices:
+                raise
+            # Switch only the local math so all EP ranks keep the same dispatch and combine schedule.
+            _unsupported_triton_devices.add(device)
+            logger.warning("Using Torch for Qwen3.5 SonicMoE pointwise kernels on %s: %s", device, exc)
+            _warm_sonic_compute(num_e, hidden_dim, mid_dim, top_k, compute_dt, param_dt, device)

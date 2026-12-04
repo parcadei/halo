@@ -561,6 +561,34 @@ def test_fused_packed_dx_requires_passed_device_probe_and_enabled_flag(monkeypat
     assert not _can_use_fused_lora_dx_1bit(dx, dh, a, True)
 
 
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3), None])
+def test_fused_dx_warmup_declines_blackwell_or_unavailable_operand_probe(monkeypatch, capability):
+    device = torch.device("cuda:1")
+    probed = []
+
+    def capability_on(operand=None):
+        probed.append(operand)
+        if operand != device:
+            return (9, 0)
+        if capability is None:
+            raise NotImplementedError("optional device probe unavailable")
+        return capability
+
+    monkeypatch.setattr(pl, "triton", object())
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capability_on)
+    monkeypatch.setattr(torch, "Generator", lambda **_: pytest.fail("fused dX must not start warming"))
+    monkeypatch.setattr(pl, "_fused_dx_parity", {})
+    monkeypatch.setattr(torch, "empty", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch, "ones", lambda *args, **kwargs: None)
+    monkeypatch.setattr(pl, "_triton_multi_branch_dropout_fwd", lambda *args, **kwargs: (None, object()))
+    monkeypatch.setattr(pl, "_triton_multi_branch_masked_scale_add_1bit", lambda *args: None)
+    monkeypatch.setattr(pl, "sc_lora_enabled", lambda: False)
+    monkeypatch.delenv("HALO_PACKED_LORA_FUSED_DX", raising=False)
+    pl.warm_packed_lora_kernels(device, torch.bfloat16, branch_counts=(2, 3), fused_dx_width=64)
+    assert probed == [device]
+    assert not pl._fused_dx_parity
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_fused_packed_dx_probe_checks_the_rounded_adapter_result(monkeypatch, dtype):
     def add_masked(output, adapter_dx, mask, scales):

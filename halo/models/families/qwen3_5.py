@@ -92,8 +92,6 @@ from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.causal_batch import (
     CAUSAL_BATCH_KEY,
     causal_batch_metadata_enabled,
-    causal_layout_signature,
-    has_unmodified_causal_layout,
     is_uniform_causal_layout,
     resolve_causal_targets,
 )
@@ -313,6 +311,7 @@ def _build_qwen3_5_moe_cg_forward(orig_forward):
         mm_encoder_outputs=None,
         **kwargs,
     ):
+        kwargs.pop(CAUSAL_BATCH_KEY, None)
         shift_labels = kwargs.get("shift_labels")
         skip_logits = kwargs.get("skip_logits")
         return_dict = kwargs.get("return_dict")
@@ -464,7 +463,6 @@ def _try_run_monolithic_qwen3_step(
     label_smoothing: float,
     call_kwargs: dict,
     precomputed_shifted: torch.Tensor | None = None,
-    uniform_layout: bool | None = None,
 ):
     """Run an entire single-GPU Qwen3 causal-LM step through 2 monolithic CUDA graphs (``Fwd+CE``, ``Bwd``) when
     eligible (plain uniform causal batch, ``B*S <= 4096``, frozen embed & lm_head, all Tier-0, zero hooks), or return
@@ -559,9 +557,7 @@ def _try_run_monolithic_qwen3_step(
             _log_monolithic_decline_once(model, "attn_not_direct_bshd_fa")
             return None
 
-    if not _is_plain_uniform_causal_batch(
-        layers, bsz, seq_len, attention_mask, position_ids, call_kwargs, uniform_layout=uniform_layout
-    ):
+    if not _is_plain_uniform_causal_batch(layers, bsz, seq_len, attention_mask, position_ids, call_kwargs):
         _log_monolithic_decline_once(model, "batch_not_plain_uniform_causal")
         return None
 
@@ -622,14 +618,14 @@ def _run_causal_lm_flce(
 
     metadata = call_kwargs.pop(CAUSAL_BATCH_KEY, None)
     targets = None
-    uniform_layout = None
-    if metadata is not None and shift_labels is None and inputs_embeds is None and causal_batch_metadata_enabled():
+    if (
+        not is_moe
+        and metadata is not None
+        and shift_labels is None
+        and inputs_embeds is None
+        and causal_batch_metadata_enabled()
+    ):
         targets = resolve_causal_targets(metadata, labels, input_ids, ignore_index)
-        if targets is not None and type(metadata.get("uniform")) is bool and isinstance(metadata.get("layout"), str):
-            attention_inputs = dict(call_kwargs, attention_mask=attention_mask, position_ids=position_ids)
-            layout = causal_layout_signature(attention_inputs)
-            if layout and metadata["layout"] == layout and has_unmodified_causal_layout(attention_inputs):
-                uniform_layout = metadata["uniform"]
 
     if not is_moe:
         monolithic = _try_run_monolithic_qwen3_step(
@@ -649,7 +645,6 @@ def _run_causal_lm_flce(
             label_smoothing=label_smoothing,
             call_kwargs=call_kwargs,
             precomputed_shifted=targets[0] if targets is not None else None,
-            uniform_layout=uniform_layout,
         )
         if monolithic is not None:
             return monolithic
@@ -663,11 +658,8 @@ def _run_causal_lm_flce(
     elif target_src is not None and target_src.is_cuda:
         shift_labels_1d, valid_idx, valid_targets = _prepare_compacted_targets(labels, shift_labels, ignore_index)
 
-    model_kwargs = dict(call_kwargs)
-    if uniform_layout is not None and getattr(type(self.model).forward, "_halo_tape_sac_backbone", False):
-        model_kwargs["halo_uniform_causal_layout"] = uniform_layout
     if is_moe:
-        model_kwargs["output_router_logits"] = False
+        call_kwargs["output_router_logits"] = False
     outputs = self.model(
         input_ids=input_ids,
         attention_mask=attention_mask,
@@ -675,7 +667,7 @@ def _run_causal_lm_flce(
         cache=cache,
         inputs_embeds=inputs_embeds,
         use_cache=use_cache,
-        **model_kwargs,
+        **call_kwargs,
     )
 
     hidden_states = outputs.last_hidden_state
@@ -761,6 +753,7 @@ def _build_qwen3_5_moe_causal_lm_forward(orig_forward):
         logits_to_keep: int | torch.Tensor = 0,
         **kwargs,
     ):
+        kwargs.pop(CAUSAL_BATCH_KEY, None)
         effective_router = (
             output_router_logits
             if output_router_logits is not None
@@ -1519,8 +1512,6 @@ def _is_plain_uniform_causal_batch(
     attention_mask: torch.Tensor | None,
     position_ids: torch.Tensor | None,
     kwargs: dict,
-    *,
-    uniform_layout: bool | None = None,
 ) -> bool:
     """Whether a ``Qwen3Model`` batch is strictly uniform dense causal (no padding zeros, no document resets, no
     sliding-window/softcap/s_aux/dropout/tree-attn) so dense FlashAttention can be captured inside full-layer graphs."""
@@ -1544,8 +1535,6 @@ def _is_plain_uniform_causal_batch(
         ):
             return False
 
-    if uniform_layout is not None:
-        return uniform_layout
     batch = dict(kwargs, attention_mask=attention_mask, position_ids=position_ids)
     return is_uniform_causal_layout(batch, batch_size, seq_len)
 
@@ -2933,8 +2922,6 @@ def _build_tape_sac_text_model_forward(orig_forward):
         use_cache: bool | None = None,
         **kwargs,
     ):
-        uniform_layout = kwargs.pop("halo_uniform_causal_layout", None)
-
         def _call_orig():
             return orig_forward(
                 self,
@@ -2987,7 +2974,7 @@ def _build_tape_sac_text_model_forward(orig_forward):
             runner = get_or_create_static_graph_runner(self)
             all_t0 = is_active_all_tier_0(layers)
             full_eligible = all_t0 and _is_plain_uniform_causal_batch(
-                layers, batch_size, seq_len, attention_mask, position_ids, kwargs, uniform_layout=uniform_layout
+                layers, batch_size, seq_len, attention_mask, position_ids, kwargs
             )
             with runner.step_scope(
                 layers,
@@ -3015,7 +3002,6 @@ def _build_tape_sac_text_model_forward(orig_forward):
             extract_output_tensor=_extract_backbone_hidden,
         )
 
-    forward._halo_tape_sac_backbone = True
     return forward
 
 

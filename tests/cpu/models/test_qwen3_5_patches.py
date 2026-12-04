@@ -710,6 +710,7 @@ def test_compacted_flce_bypass_gates_pre_backbone_order_and_router_signatures(mo
         logits_to_keep=0,
         **kw,
     ):
+        assert qwen3_5.CAUSAL_BATCH_KEY not in kw
         return "orig_moe"
 
     def orig_cg_fwd(
@@ -730,6 +731,7 @@ def test_compacted_flce_bypass_gates_pre_backbone_order_and_router_signatures(mo
         mm_encoder_outputs=None,
         **kw,
     ):
+        assert qwen3_5.CAUSAL_BATCH_KEY not in kw
         return "orig_cg"
 
     patched_q3 = _build_qwen3_causal_lm_forward(orig_qwen3_fwd)
@@ -752,6 +754,8 @@ def test_compacted_flce_bypass_gates_pre_backbone_order_and_router_signatures(mo
     # KTO call (labels=None) bypasses FLCE cleanly.
     assert patched_q3(m, input_ids=torch.zeros((2, 6), dtype=torch.long), labels=None) == "orig"
     assert orig_calls == [None]
+    assert patched_moe(m, labels=None, **{qwen3_5.CAUSAL_BATCH_KEY: object()}) == "orig_moe"
+    assert patched_cg(m, labels=None, **{qwen3_5.CAUSAL_BATCH_KEY: object()}) == "orig_cg"
 
 
 def test_fused_gdn_forward_passes_gate_beta_memo_and_bypasses_cpu_cache_and_tree(monkeypatch):

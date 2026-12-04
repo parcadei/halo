@@ -202,9 +202,7 @@ def test_quack_probe_verifies_capabilities_catches_stale_tma_and_empty_99_sentin
         post = (F.silu(g.float()) * u.float()).to(a.dtype)
         return pre, post
 
-    caps = sonic.probe_quack_capabilities(
-        dev, torch.bfloat16, api_override=(good_gemm, _good_gated, _MockGemmConfig), require_hopper=False
-    )
+    caps = sonic.probe_quack_capabilities(dev, torch.bfloat16, api_override=(good_gemm, _good_gated, _MockGemmConfig))
     assert caps.available
     assert caps.supports_varlen_m_a_idx is True
     assert caps.supports_varlen_k_a_idx is True
@@ -216,9 +214,7 @@ def test_quack_probe_verifies_capabilities_catches_stale_tma_and_empty_99_sentin
 
     # 2. Stale TMA cache bug (2nd distinct buffer returns 1st buffer's output) MUST be rejected!
     stale_gemm = _make_mock_quack_gemm(stale_tma_bug=True)
-    caps_stale = sonic.probe_quack_capabilities(
-        dev, torch.bfloat16, api_override=(stale_gemm, None, _MockGemmConfig), require_hopper=False
-    )
+    caps_stale = sonic.probe_quack_capabilities(dev, torch.bfloat16, api_override=(stale_gemm, None, _MockGemmConfig))
     assert not caps_stale.available
 
     # 3. Non-zeroing empty varlen_k (leaves 99.0 sentinel) + wrong interleaved gemm_gated MUST set exact flags!
@@ -236,7 +232,6 @@ def test_quack_probe_verifies_capabilities_catches_stale_tma_and_empty_99_sentin
         dev,
         torch.bfloat16,
         api_override=(dirty_k_gemm, _wrong_interleaved_gated, _MockGemmConfig),
-        require_hopper=False,
     )
     assert caps_dirty.available
     assert caps_dirty.supports_varlen_m_a_idx is True
@@ -332,9 +327,7 @@ def test_quack_direct_gemm_plan_replay_transposes_b_caches_dynamic_shapes_and_ex
         return _raw_gemm, _run_plan, lambda: (compile_calls, replay_calls)
 
     raw_gemm, run_plan, stats = _make_mock_direct()
-    caps = sonic.probe_quack_capabilities(
-        dev, torch.bfloat16, direct_override=(raw_gemm, run_plan), require_hopper=False
-    )
+    caps = sonic.probe_quack_capabilities(dev, torch.bfloat16, direct_override=(raw_gemm, run_plan))
     assert caps.available and caps.direct_fns == (raw_gemm, run_plan)
     assert caps.supports_varlen_m_a_idx is True
     assert caps.supports_varlen_m_lpt is True
@@ -376,10 +369,54 @@ def test_quack_direct_gemm_plan_replay_transposes_b_caches_dynamic_shapes_and_ex
     # A broken symbolic replay that fails on changing dynamic shapes MUST be rejected by the 3-call probe.
     sonic._reset_quack_caches()
     bad_raw, bad_run, _ = _make_mock_direct(fail_dynamic_replay=True)
-    bad_caps = sonic.probe_quack_capabilities(
-        dev, torch.bfloat16, direct_override=(bad_raw, bad_run), require_hopper=False
-    )
+    bad_caps = sonic.probe_quack_capabilities(dev, torch.bfloat16, direct_override=(bad_raw, bad_run))
     assert not bad_caps.available
+
+
+@pytest.mark.parametrize("minor", [0, 3])
+def test_quack_declines_blackwell_operand_before_loading(monkeypatch, minor):
+    hopper = torch.device("cuda:0")
+    blackwell = torch.device("cuda:1")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda device=hopper: (10, minor) if device == blackwell else (9, 0)
+    )
+    monkeypatch.delenv("HALO_QWEN3_5_QUACK", raising=False)
+    monkeypatch.setattr(sonic, "_load_quack_direct", lambda: pytest.fail("QuACK must not load on Blackwell"))
+    assert not sonic.probe_quack_capabilities(blackwell, torch.bfloat16).available
+
+
+def test_unsupported_sonic_warmup_retries_with_torch_pointwise_kernels(monkeypatch):
+    device = torch.device("cuda:1")
+
+    class _FakeCudaTensor(torch.Tensor):
+        is_cuda = True
+
+        @property
+        def device(self):
+            return device
+
+    moe = nn.Module()
+    moe.gate_up_proj = torch.zeros((2, 32, 64), dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
+    moe.down_proj = torch.zeros((2, 32, 32), dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
+    moe._use_grouped_mm = True
+    moe._fused_glu_mul = GluCombine.silu()
+    attempts = []
+
+    def warm_compute(*args):
+        uses_triton = sonic._supports_sonic_triton(moe.gate_up_proj)
+        attempts.append(uses_triton)
+        if uses_triton:
+            raise NotImplementedError("optional Triton kernel is unsupported")
+
+    monkeypatch.setattr(sonic, "triton", object())
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (10, 0))
+    monkeypatch.setattr(sonic, "_unsupported_triton_devices", set())
+    monkeypatch.setattr(sonic, "_warm_sonic_compute", warm_compute)
+    monkeypatch.delenv("HALO_QWEN3_5_SONIC_MOE", raising=False)
+    sonic.warm_qwen3_5_sonic_moe_kernels(moe)
+    assert attempts == [True, False]
 
 
 def test_supports_qwen3_5_sonic_moe_guard_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -586,7 +623,7 @@ def test_dw2_mmajor_probe_rejects_allocating_impl_and_compute_dw2_matches_refere
         return base_gemm(a, b, **kw)
 
     caps_no_mm = sonic.probe_quack_capabilities(
-        dev, torch.bfloat16, api_override=(_allocating_mmajor_gemm, None, _MockGemmConfig), require_hopper=False
+        dev, torch.bfloat16, api_override=(_allocating_mmajor_gemm, None, _MockGemmConfig)
     )
     assert caps_no_mm.available and caps_no_mm.supports_varlen_k_a_idx is True
     assert caps_no_mm.supports_dw2_mmajor is False
@@ -603,9 +640,7 @@ def test_dw2_mmajor_probe_rejects_allocating_impl_and_compute_dw2_matches_refere
     s_tok = torch.randint(0, n_recv, (total_m,), dtype=torch.long)
 
     ref_dw2 = sonic._ref_varlen_k_fp32(do, a_prime, cu, a_idx=s_tok).transpose(-2, -1).contiguous()
-    caps_mm = sonic.probe_quack_capabilities(
-        dev, torch.bfloat16, api_override=(base_gemm, None, _MockGemmConfig), require_hopper=False
-    )
+    caps_mm = sonic.probe_quack_capabilities(dev, torch.bfloat16, api_override=(base_gemm, None, _MockGemmConfig))
     assert caps_mm.supports_dw2_mmajor is True
 
     for caps_case, w2_dtype in (
@@ -912,7 +947,6 @@ def test_quack_varlen_k_fp32_out_probe_and_fallback(allow_fp32_out):
         torch.device("cpu"),
         torch.bfloat16,
         direct_override=(_raw_gemm, _run_plan),
-        require_hopper=False,
     )
     assert caps.available
     assert caps.supports_varlen_k_a_idx and caps.supports_dw2_mmajor
@@ -1090,7 +1124,6 @@ def test_quack_direct_fns_unlocks_gemm_gated_and_dgated_split_and_interleaved(mo
             torch.bfloat16,
             direct_override=direct_pair,
             gated_override=(_fake_gemm_gated, _fake_gemm_dgated, None),
-            require_hopper=False,
         )
         assert caps.available
         assert caps.direct_fns == direct_pair
