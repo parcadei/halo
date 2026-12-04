@@ -232,8 +232,36 @@ def _pop_deferred_dw1() -> _DeferredDW1Task | None:
     return task
 
 
+def _pop_pending_dw1_norm() -> tuple[Any, torch.Tensor, torch.Tensor] | None:
+    pending = getattr(_deferred_dw1_state, "pending_norm", None)
+    if pending is not None:
+        _deferred_dw1_state.pending_norm = None
+    return pending
+
+
+def _flush_pending_dw1_norm() -> None:
+    pending = _pop_pending_dw1_norm()
+    if pending is not None:
+        prev_owner, prev_w1, prev_dw1 = pending
+        _record_partial_expert_norm_sq(prev_owner, ((prev_w1, prev_dw1),), had_prior_grad=False)
+
+
+def _defer_or_record_dw1_norm_sq(owner: Any, w1: torch.Tensor, dw1: torch.Tensor, *, had_prior_grad: bool) -> None:
+    """Coalesce deferred ``dW1(L+1)``'s squared norm into Layer ``L``'s 4-tensor ``dispatch_backward_async`` norm
+    launch (removing norm work from ``combine_backward_async`` and halving direct-norm launches)."""
+    if owner is None or getattr(owner, "_sonic_norm_step_token", None) is None:
+        return
+    if getattr(owner, "_sonic_norm_acc", None) is None:
+        return
+    if had_prior_grad or getattr(owner, "_sonic_norm_failed", False):
+        owner._sonic_norm_failed = True
+        return
+    _flush_pending_dw1_norm()
+    _deferred_dw1_state.pending_norm = (owner, w1, dw1)
+
+
 def _execute_deferred_dw1(task: _DeferredDW1Task) -> None:
-    """Compute a deferred ``dW1`` GEMM, accumulate into ``w1.grad`` (grad-accum safe), and record its L2-warm norm."""
+    """Compute a deferred ``dW1`` GEMM, accumulate into ``w1.grad`` (grad-accum safe), and queue its L2-warm norm."""
     try:
         dw1, _ = _sonic_expert_backward_dw(
             task.recv_x,  # unused when need_dw2=False
@@ -260,18 +288,23 @@ def _execute_deferred_dw1(task: _DeferredDW1Task) -> None:
                 task.w1.grad = dw1
             else:
                 task.w1.grad.add_(dw1)
-            _record_partial_expert_norm_sq(task.owner, ((task.w1, dw1),), had_prior_grad=had_prior)
+            _defer_or_record_dw1_norm_sq(task.owner, task.w1, dw1, had_prior_grad=had_prior)
     finally:
         task.recv_x = None
         task.dh = None
 
 
 def _flush_deferred_dw1() -> None:
-    """Backward-end callback draining Layer 0's final deferred ``dW1`` before ``loss.backward()`` returns."""
+    """Backward-end callback draining Layer 0's final deferred ``dW1`` and pending norm before backward returns."""
     _deferred_dw1_state.callback_registered = False
     task = _pop_deferred_dw1()
-    if task is not None:
-        _execute_deferred_dw1(task)
+    try:
+        if task is not None:
+            _execute_deferred_dw1(task)
+        _flush_pending_dw1_norm()
+    except BaseException:
+        _pop_pending_dw1_norm()
+        raise
 
 
 def _enqueue_deferred_dw1(task: _DeferredDW1Task) -> None:
@@ -2658,9 +2691,11 @@ def _record_layer_expert_norm_sq(
     """Record this layer's L2-warm expert gradient squared norm when ``owner`` has an active single-microbatch
     step token and none of the expert parameters hold a prior accumulated gradient."""
     if owner is None:
+        _flush_pending_dw1_norm()
         return
     token = getattr(owner, "_sonic_norm_step_token", None)
     if token is None:
+        _flush_pending_dw1_norm()
         return
     pairs: list[tuple[torch.Tensor, torch.Tensor | None]] = [(w1, dw1), (w2, dw2)]
     if b1 is not None:
@@ -2670,8 +2705,51 @@ def _record_layer_expert_norm_sq(
     # Only safe when no gradient was accumulated from an earlier microbatch on any of these parameters.
     has_prior = any(grad is not None and param.grad is not None for param, grad in pairs)
     if getattr(owner, "_sonic_norm_acc", None) is not None:
+        pending_norm = _pop_pending_dw1_norm()
+        extra_shards: list[torch.Tensor] = []
+        if pending_norm is not None:
+            prev_owner, prev_w1, prev_dw1 = pending_norm
+            if (
+                getattr(prev_owner, "_sonic_norm_acc", None) is owner._sonic_norm_acc
+                and not getattr(prev_owner, "_sonic_norm_failed", False)
+                and not getattr(owner, "_sonic_norm_failed", False)
+                and not has_prior
+            ):
+                prev_seen = getattr(prev_owner, "_sonic_norm_seen_ids", None)
+                if prev_seen is None:
+                    prev_seen = set()
+                    prev_owner._sonic_norm_seen_ids = prev_seen
+                pid_prev = id(prev_w1)
+                if pid_prev in prev_seen:
+                    prev_owner._sonic_norm_failed = True
+                else:
+                    prev_seen.add(pid_prev)
+                    extra_shards.append(prev_dw1)
+            else:
+                _record_partial_expert_norm_sq(prev_owner, ((prev_w1, prev_dw1),), had_prior_grad=False)
+        if extra_shards:
+            # Merge prev_dw1 with this layer's (dw2, db1, db2) into one 4-tensor direct-norm launch.
+            acc = owner._sonic_norm_acc
+            seen_ids = getattr(owner, "_sonic_norm_seen_ids", None)
+            if seen_ids is None:
+                seen_ids = set()
+                owner._sonic_norm_seen_ids = seen_ids
+            shards = list(extra_shards)
+            for param, grad in pairs:
+                if grad is None:
+                    continue
+                pid = id(param)
+                if pid in seen_ids:
+                    owner._sonic_norm_failed = True
+                    accumulate_direct_grad_norm_sq(extra_shards, acc)
+                    return
+                seen_ids.add(pid)
+                shards.append(grad)
+            accumulate_direct_grad_norm_sq(shards, acc)
+            return
         _record_partial_expert_norm_sq(owner, pairs, had_prior_grad=has_prior)
         return
+    _flush_pending_dw1_norm()
     if has_prior:
         owner._sonic_norm_sq_record = None
         return
@@ -2682,6 +2760,67 @@ def _record_layer_expert_norm_sq(
         return
     norm_sq = fused_grad_norm_sq(shards, device=shards[0].device)
     owner._sonic_norm_sq_record = (token, param_ids, norm_sq)
+
+
+def _resolve_sonic_quack_epilogue(
+    device: torch.device,
+    dtype: torch.dtype,
+    *,
+    has_bias: bool,
+    bias_dtype: torch.dtype | None,
+    num_experts: int,
+    hidden: int,
+    intermediate: int,
+    alpha: float,
+    limit: float,
+    interleaved: bool,
+    quack_mode: str,
+    plan: _QuackBackendPlan | None,
+    n_sorted: int,
+):
+    """Resolve M-bucketed QuACK SM90 SwiGLU epilogues gated head-to-head against the real unfused baseline."""
+    if not (quack_mode.startswith("quack") and device.type == "cuda" and interleaved):
+        return None
+    cast_bf16_b1 = dtype == torch.bfloat16 and (not has_bias or bias_dtype == torch.bfloat16)
+
+    def _fc1_baseline(bx, bw1, bb1, boffs, bcu, bidx, beids):
+        gu = sonic_varlen_m_gemm(bx, bw1, boffs, bcu, A_idx_i32=bidx, mode=quack_mode, plan=plan, op_kind="fc1")
+        return _sonic_glu_bias_fwd(gu, bb1, beids, alpha, limit, cast_bf16_b1, interleaved=True)
+
+    def _dx2_baseline(bg, bw2, bpre, bb1, bscore, boffs, bcu, bidx, beids):
+        da = sonic_varlen_m_gemm(bg, bw2.mT, boffs, bcu, A_idx_i32=bidx, mode=quack_mode, plan=plan, op_kind="dx2")
+        return _sonic_dglu_ds_aprime_db1(
+            bpre,
+            bb1,
+            da,
+            bscore,
+            None,
+            beids,
+            boffs,
+            alpha,
+            limit,
+            cast_bf16_b1,
+            need_db1=has_bias,
+            need_ds=True,
+            interleaved=True,
+            preact_has_bias=False,
+        )
+
+    return resolve_gptoss_quack_epilogue(
+        device,
+        dtype,
+        has_bias=has_bias,
+        bias_dtype=bias_dtype,
+        num_experts=num_experts,
+        hidden=hidden,
+        intermediate=intermediate,
+        alpha=alpha,
+        limit=limit,
+        interleaved=interleaved,
+        n_sorted=n_sorted,
+        fc1_baseline_fn=_fc1_baseline,
+        dx2_baseline_fn=_dx2_baseline,
+    )
 
 
 def _sonic_expert_forward_body(
@@ -2753,21 +2892,20 @@ def _sonic_expert_forward_body(
         if (quack_mode.startswith("quack") and recv_x.is_cuda)
         else None
     )
-    epi_bundle = (
-        resolve_gptoss_quack_epilogue(
-            recv_x.device,
-            output_dtype,
-            has_bias=b1 is not None,
-            bias_dtype=b1.dtype if b1 is not None else None,
-            num_experts=num_experts,
-            hidden=hidden_dim,
-            intermediate=width,
-            alpha=alpha,
-            limit=limit,
-            interleaved=interleaved,
-        )
-        if (quack_mode.startswith("quack") and recv_x.is_cuda and interleaved)
-        else None
+    epi_bundle = _resolve_sonic_quack_epilogue(
+        recv_x.device,
+        output_dtype,
+        has_bias=b1 is not None,
+        bias_dtype=b1.dtype if b1 is not None else None,
+        num_experts=num_experts,
+        hidden=hidden_dim,
+        intermediate=width,
+        alpha=alpha,
+        limit=limit,
+        interleaved=interleaved,
+        quack_mode=quack_mode,
+        plan=plan,
+        n_sorted=n_sorted,
     )
 
     gated_buf = arena.get("gated_fwd", n_sorted, width, device=x_slice.device, dtype=output_dtype) if arena else None
@@ -2901,21 +3039,20 @@ def _sonic_expert_backward_dx_and_db(
         if (quack_mode.startswith("quack") and go_c.is_cuda)
         else None
     )
-    epi_bundle = (
-        resolve_gptoss_quack_epilogue(
-            go_c.device,
-            output_dtype,
-            has_bias=b1 is not None,
-            bias_dtype=b1.dtype if b1 is not None else None,
-            num_experts=num_experts,
-            hidden=hidden_dim,
-            intermediate=width,
-            alpha=alpha,
-            limit=limit,
-            interleaved=interleaved,
-        )
-        if (quack_mode.startswith("quack") and go_c.is_cuda and interleaved)
-        else None
+    epi_bundle = _resolve_sonic_quack_epilogue(
+        go_c.device,
+        output_dtype,
+        has_bias=b1 is not None,
+        bias_dtype=b1.dtype if b1 is not None else None,
+        num_experts=num_experts,
+        hidden=hidden_dim,
+        intermediate=width,
+        alpha=alpha,
+        limit=limit,
+        interleaved=interleaved,
+        quack_mode=quack_mode,
+        plan=plan,
+        n_sorted=n_sorted,
     )
 
     # Selective FC1-only rematerialization (zero comm, zero attention recompute) when forward dropped gate_up.
@@ -4156,7 +4293,10 @@ def warm_gptoss_sonic_kernels(
     mode = resolve_quack_mode(device, dtype, num_experts=num_experts, hidden=hidden, intermediate=intermediate)
     b_dtype = dtype if bias_dtype is None else bias_dtype
     if mode.startswith("quack") and interleaved:
-        resolve_gptoss_quack_epilogue(
+        warm_plan = _lookup_quack_plan(
+            device, dtype, num_experts=num_experts, hidden=hidden, intermediate=intermediate
+        )
+        _resolve_sonic_quack_epilogue(
             device,
             dtype,
             has_bias=has_gate_up_bias,
@@ -4167,6 +4307,9 @@ def warm_gptoss_sonic_kernels(
             alpha=alpha,
             limit=limit,
             interleaved=True,
+            quack_mode=mode,
+            plan=warm_plan,
+            n_sorted=max(num_tokens, 1) * max(top_k, 1),
         )
     # Warm the fused SonicMoE route-sort variant (WRITE_SONIC_META=True, int32 token_idx, int32 dest).
     sort_routing_by_expert_sonic(

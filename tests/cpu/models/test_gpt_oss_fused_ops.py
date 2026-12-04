@@ -4685,5 +4685,462 @@ def test_adamw_bf16_pipeline_vram_guard_uses_peak_allocated_to_protect_32k_ceili
     assert _select_pipeline_start_idx(24, eff_32k, pipe_grad, any_uninitialized=False) is None
 
 
+def test_quack_epilogue_m_bucket_selection_fail_closed_and_plan_reuse(monkeypatch):
+    """M-bucketed SM90 QuACK epilogue selection must reuse parity-verified plans across buckets without re-JIT,
+    include wide cooperative tiles in _SM90_EPI_TILE_SPECS, time sink finalization inside backward benchmarking,
+    and fail closed to unfused whenever the fastest epilogue does not beat 0.97x the unfused baseline."""
+    # Bucket boundaries map dynamic sorted-token counts onto stable benchmark buckets.
+    assert qe._quack_epilogue_m_bucket(256) == 2048
+    assert qe._quack_epilogue_m_bucket(3072) == 2048
+    assert qe._quack_epilogue_m_bucket(3073) == 4096
+    assert qe._quack_epilogue_m_bucket(4096) == 4096
+    assert qe._quack_epilogue_m_bucket(6144) == 4096
+    assert qe._quack_epilogue_m_bucket(6145) == 8192
+    assert qe._quack_epilogue_m_bucket(12288) == 8192
+    assert qe._quack_epilogue_m_bucket(12289) == 16384
+    assert qe._quack_epilogue_m_bucket(24576) == 16384
+    assert qe._quack_epilogue_m_bucket(24577) == 32768
+    assert qe._quack_epilogue_m_bucket(65536) == 32768
+
+    # Tile table includes both ping-pong and wide cooperative SM90 tiles satisfying acc_pair & gather_A contracts.
+    assert any(spec[5] for spec in qe._SM90_EPI_TILE_SPECS)
+    assert any(not spec[5] for spec in qe._SM90_EPI_TILE_SPECS)
+    for _name, _tm, tn, _cm, cn, _pp in qe._SM90_EPI_TILE_SPECS:
+        assert tn % 32 == 0 and cn == 1
+
+    monkeypatch.setattr(qe, "_VERIFIED_FWD_CACHE", {})
+    monkeypatch.setattr(qe, "_VERIFIED_BWD_CACHE", {})
+    monkeypatch.setattr(qe, "_EPILOGUE_BUNDLE_CACHE", {})
+    monkeypatch.setattr(qe, "_EPILOGUE_LOGGED", set())
+    monkeypatch.setattr(qe, "supports_gptoss_quack_epilogue", lambda *_a, **_k: True)
+    monkeypatch.setenv("HALO_GPTOSS_QUACK_EPILOGUE", "1")
+
+    sink_events: list[str] = []
+
+    class _FakeMod:
+        def _alloc_sinks(self, epi, lead, width, cfg, device, is_bwd, *, num_seqs):
+            sink_events.append("alloc")
+            sinks = {
+                "dscore": torch.zeros((lead[0], 1), device=device, dtype=torch.float32),
+                "dbias_g": torch.zeros((num_seqs, width), device=device, dtype=torch.float32),
+                "dbias_u": torch.zeros((num_seqs, width), device=device, dtype=torch.float32),
+            }
+            epi.update(sinks)
+            return sinks
+
+        def _finalize_sink(self, name, sink, cu_offs, plan):
+            sink_events.append(f"fin:{name}")
+            return sink.squeeze(-1) if name == "dscore" else sink
+
+    verify_calls = {"fwd_d": 0, "fwd_nod": 0, "bwd": 0}
+    last_call: list[tuple[str, int]] = []
+
+    def _fake_verify_fwd(*, has_bias, store_d, use_gather_a, device, dtype, bias_dtype, skip_reasons=None):
+        verify_calls["fwd_d" if store_d else "fwd_nod"] += 1
+        return (
+            qe._VerifiedEpiCandidate(
+                mod=_FakeMod(),
+                plan="fwd:128x128_pp",
+                config=None,
+                config_name="128x128_pp",
+                b_kn=True,
+                use_gather_a=use_gather_a,
+                has_bias=has_bias,
+                store_d=store_d,
+            ),
+            qe._VerifiedEpiCandidate(
+                mod=_FakeMod(),
+                plan="fwd:256x192_coop",
+                config=None,
+                config_name="256x192_coop",
+                b_kn=True,
+                use_gather_a=use_gather_a,
+                has_bias=has_bias,
+                store_d=store_d,
+            ),
+        )
+
+    def _fake_verify_bwd(*, has_bias, use_gather_a, device, dtype, skip_reasons=None):
+        verify_calls["bwd"] += 1
+        return (
+            qe._VerifiedEpiCandidate(
+                mod=_FakeMod(),
+                plan="bwd:128x128_pp",
+                config=None,
+                config_name="128x128_pp",
+                b_kn=False,
+                use_gather_a=use_gather_a,
+                has_bias=has_bias,
+                store_d=True,
+            ),
+            qe._VerifiedEpiCandidate(
+                mod=_FakeMod(),
+                plan="bwd:256x192_coop",
+                config=None,
+                config_name="256x192_coop",
+                b_kn=False,
+                use_gather_a=use_gather_a,
+                has_bias=has_bias,
+                store_d=True,
+            ),
+        )
+
+    def _fake_run_plan(plan, A, B, D, C, epi_vals, *, cu_seqlens_m, A_idx=None):
+        last_call.append((str(plan), int(cu_seqlens_m[-1].item())))
+
+    timings_us: dict[tuple[str, int], float] = {
+        # Small M (4096): ping-pong epilogue beats unfused baseline by > 3% -> ACTIVE.
+        ("fwd:128x128_pp", 4096): 220.0,
+        ("fwd:256x192_coop", 4096): 260.0,
+        ("base:fc1", 4096): 290.0,
+        ("bwd:128x128_pp", 4096): 330.0,
+        ("bwd:256x192_coop", 4096): 355.0,
+        ("base:dx2", 4096): 370.0,
+        # Large M (16384): even wide cooperative tile does not beat 0.97x unfused -> FAIL-CLOSED.
+        ("fwd:128x128_pp", 16384): 1080.0,
+        ("fwd:256x192_coop", 16384): 930.0,
+        ("base:fc1", 16384): 920.0,
+        ("bwd:128x128_pp", 16384): 755.0,
+        ("bwd:256x192_coop", 16384): 660.0,
+        ("base:dx2", 16384): 650.0,
+    }
+
+    def _fake_time(device, fn, *, warmup=2, iters=5):
+        last_call.clear()
+        fn()
+        assert last_call, "benchmark callback did not invoke target op"
+        return timings_us[last_call[-1]]
+
+    def _fc1_base(bx, bw1, bb1, boffs, bcu, bidx, beids):
+        last_call.append(("base:fc1", int(bcu[-1].item())))
+
+    def _dx2_base(bg, bw2, bpre, bb1, bscore, boffs, bcu, bidx, beids):
+        last_call.append(("base:dx2", int(bcu[-1].item())))
+
+    monkeypatch.setattr(qe, "_verify_fwd_candidates", _fake_verify_fwd)
+    monkeypatch.setattr(qe, "_verify_bwd_candidates", _fake_verify_bwd)
+    monkeypatch.setattr(qe, "_run_gemm_epi_plan", _fake_run_plan)
+    monkeypatch.setattr(qe, "_time_cuda_median_us", _fake_time)
+
+    common_kw = {
+        "has_bias": True,
+        "bias_dtype": torch.bfloat16,
+        "num_experts": 4,
+        "hidden": 64,
+        "intermediate": 32,
+        "alpha": 1.702,
+        "limit": 7.0,
+        "interleaved": True,
+        "fc1_baseline_fn": _fc1_base,
+        "dx2_baseline_fn": _dx2_base,
+    }
+
+    # Small M bucket (4096): both fc1_fwd and dx2_bwd win >3% over baseline and activate 128x128_pp.
+    b_small = qe.resolve_gptoss_quack_epilogue(torch.device("cpu"), torch.bfloat16, n_sorted=4096, **common_kw)
+    assert b_small is not None and b_small.m_bucket == 4096
+    assert b_small.fwd_store_d is not None and b_small.fwd_store_d.config_name == "128x128_pp"
+    assert b_small.bwd_dx2 is not None and b_small.bwd_dx2.config_name == "128x128_pp"
+    # Backward timing MUST include sink alloc + dscore/dbias_g/dbias_u finalization.
+    assert {"alloc", "fin:dscore", "fin:dbias_g", "fin:dbias_u"} <= set(sink_events)
+
+    # Large M bucket (16384): both ops fail closed (None) AND reuse cached verified candidates (ZERO re-JIT!).
+    b_large = qe.resolve_gptoss_quack_epilogue(torch.device("cpu"), torch.bfloat16, n_sorted=16384, **common_kw)
+    assert b_large is None
+    assert verify_calls == {"fwd_d": 1, "fwd_nod": 1, "bwd": 1}
+
+    # Explicit force override bypasses the speed gate and picks the fastest tile (256x192_coop) at M=16384.
+    qe._EPILOGUE_BUNDLE_CACHE.clear()
+    monkeypatch.setenv("HALO_GPTOSS_QUACK_EPILOGUE", "force")
+    b_forced = qe.resolve_gptoss_quack_epilogue(torch.device("cpu"), torch.bfloat16, n_sorted=16384, **common_kw)
+    assert b_forced is not None and b_forced.m_bucket == 16384
+    assert b_forced.fwd_store_d is not None and b_forced.fwd_store_d.config_name == "256x192_coop"
+    assert b_forced.bwd_dx2 is not None and b_forced.bwd_dx2.config_name == "256x192_coop"
+    assert verify_calls == {"fwd_d": 1, "fwd_nod": 1, "bwd": 1}
+
+
+def test_adamw_bf16_5bucket_packed_dma_and_sm_capped_persistent_dispatch(monkeypatch):
+    """Pipelined AdamWBF16 must coalesce 23 layers into 5 forward-order buckets, pack multi-chunk launch tables with
+    16-byte alignment in one DMA slot, cap pipelined CTAs via persistent grid-stride kernels covering every logical
+    pid exactly once, and synchronize/clear all sibling layer keys once per bucket."""
+    if adamw_bf16 is None or AdamWBF16 is None or _StaticChunkLayout is None:
+        pytest.skip("triton unavailable")
+
+    # 1. Forward-order exponential bucket coalescing: 23 layers (1..23) -> 5 buckets.
+    assert adamw_bf16._build_pipeline_layer_buckets(range(1, 24)) == [
+        (1, 2),
+        (3, 4, 5, 6),
+        (7, 8, 9, 10),
+        (11, 12, 13, 14, 15, 16),
+        (17, 18, 19, 20, 21, 22, 23),
+    ]
+    assert adamw_bf16._build_pipeline_layer_buckets([]) == []
+    assert adamw_bf16._build_pipeline_layer_buckets([1]) == [(1,)]
+    assert adamw_bf16._build_pipeline_layer_buckets(range(12, 24)) == [
+        (12, 13),
+        (14, 15, 16, 17),
+        (18, 19, 20, 21),
+        (22, 23),
+    ]
+
+    # 2. SM-capped CTA ceiling default and environment override.
+    monkeypatch.delenv("HALO_ADAMW_PIPE_MAX_PROGRAMS", raising=False)
+    monkeypatch.setattr(adamw_bf16, "_cached_sm_count", lambda _d: 132)
+    assert adamw_bf16._pipe_max_programs(torch.device("cpu")) == 44
+    monkeypatch.setattr(adamw_bf16, "_cached_sm_count", lambda _d: 60)
+    assert adamw_bf16._pipe_max_programs(torch.device("cpu")) == 24
+    monkeypatch.setenv("HALO_ADAMW_PIPE_MAX_PROGRAMS", "0")
+    assert adamw_bf16._pipe_max_programs(torch.device("cpu")) == 0
+    monkeypatch.setenv("HALO_ADAMW_PIPE_MAX_PROGRAMS", "36")
+    assert adamw_bf16._pipe_max_programs(torch.device("cpu")) == 36
+
+    # 3. _StaticChunkLayout struct.pack_into refresh + 16-byte-aligned multi-chunk _stage_packed_chunks packing.
+    torch.manual_seed(808)
+    group_a = {"lr": 1e-3, "betas": (0.9, 0.999), "eps": 1e-8, "weight_decay": 0.01}
+    group_b = {"lr": 2e-3, "betas": (0.9, 0.95), "eps": 1e-6, "weight_decay": 0.05}
+    pack_inputs: list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor | None]] = []
+    expected_tables: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for chunk_i, k in enumerate((1, 2, 3, 4, 5)):
+        params = [nn.Parameter(torch.randn(16 * (j + 1), dtype=torch.bfloat16)) for j in range(k)]
+        states = [{"step": 1, "exp_avg": torch.zeros_like(p), "exp_avg_sq": torch.zeros_like(p)} for p in params]
+        for p in params:
+            p.grad = torch.randn_like(p)
+        # Mix shared-hparam and heterogeneous-hparam chunks.
+        groups = [group_a if (chunk_i % 2 == 0 or j % 2 == 0) else group_b for j in range(k)]
+        upds1 = [
+            _fused_update(p, f"c{chunk_i}.p{j}", st, g)
+            for j, (p, st, g) in enumerate(zip(params, states, groups, strict=True))
+        ]
+        idx1, hp1, np1 = _launch_tables(upds1)
+        layout = _StaticChunkLayout(upds1, idx1, hp1, np1)
+        # Step 2: fresh grad allocations, incremented step/seeds, updated lr -> try_refresh must match _launch_tables bit-for-bit!
+        g2_a = {**group_a, "lr": 5e-4}
+        g2_b = {**group_b, "lr": 7e-4}
+        for p, st in zip(params, states, strict=True):
+            st["step"] = 2
+            p.grad = torch.randn_like(p)
+        groups2 = [g2_a if (chunk_i % 2 == 0 or j % 2 == 0) else g2_b for j in range(k)]
+        upds2 = [
+            _fused_update(p, f"c{chunk_i}.p{j}", st, g)
+            for j, (p, st, g) in enumerate(zip(params, states, groups2, strict=True))
+        ]
+        ref_idx2, ref_hp2, ref_np2 = _launch_tables(upds2)
+        refreshed = layout.try_refresh(upds2)
+        assert refreshed is not None
+        got_idx2, got_hp2, got_np2 = refreshed
+        assert got_np2 == ref_np2
+        assert torch.equal(got_idx2, ref_idx2)
+        assert torch.equal(got_hp2, ref_hp2)
+        pack_inputs.append((k, got_idx2, got_hp2, layout.packed if chunk_i % 2 == 0 else None))
+        expected_tables.append((ref_idx2, ref_hp2))
+
+    # Exercise the real CUDA multi-chunk packing path using a CPU-backed fake staging pool on device="cuda:0".
+    fake_cuda = torch.device("cuda", 0)
+    acquired_slots: list[object] = []
+
+    class _FakeSlot:
+        def __init__(self, cap: int):
+            _, _, _, total_i64 = adamw_bf16._packed_i64_layout(cap)
+            self.capacity = cap
+            self.pinned_packed = torch.empty(total_i64, dtype=torch.int64)
+            self.dev_packed = torch.empty(total_i64, dtype=torch.int64)
+            self.in_flight = True
+            self.used = False
+            self.event = SimpleNamespace(record=lambda *_a, **_k: None, query=lambda: True)
+
+    class _FakePool:
+        def acquire(self, needed: int):
+            slot = _FakeSlot(needed)
+            acquired_slots.append(slot)
+            return slot
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(adamw_bf16, "_staging_pools", {fake_cuda: _FakePool()})
+
+    views, slot = adamw_bf16._stage_packed_chunks(fake_cuda, pack_inputs)
+    assert len(acquired_slots) == 1 and slot is acquired_slots[0] and slot.in_flight is True
+    assert len(views) == len(expected_tables)
+    for (dev_idx, dev_hp), (exp_idx, exp_hp) in zip(views, expected_tables, strict=True):
+        assert dev_idx.data_ptr() % 16 == 0, f"unaligned index ptr: {dev_idx.data_ptr()}"
+        assert dev_hp.data_ptr() % 16 == 0, f"unaligned hparam ptr: {dev_hp.data_ptr()}"
+        assert torch.equal(dev_idx, exp_idx)
+        assert torch.equal(dev_hp, exp_hp)
+    # Abort unwind safety: bad chunk shape clears slot.in_flight instead of leaking an in-flight slot.
+    bad_idx = torch.zeros((2, 2), dtype=torch.int64)
+    with pytest.raises(RuntimeError):
+        adamw_bf16._stage_packed_chunks(fake_cuda, [(3, bad_idx, expected_tables[2][1], None)])
+    assert acquired_slots[-1].in_flight is False
+
+    # 4. Capped launcher routing & persistent grid-stride logical-pid coverage invariant.
+    launch_log: list[tuple[str, tuple[int, ...], int]] = []
+
+    def _make_kernel_spy(tag: str):
+        class _Spy:
+            def __getitem__(self, grid):
+                def _call(*args, **kwargs):
+                    # total_programs is arg index 7 for capped kernels.
+                    total_p = int(args[7]) if len(args) > 7 and isinstance(args[7], int) else -1
+                    launch_log.append((tag, tuple(grid), total_p))
+
+                return _call
+
+        return _Spy()
+
+    p0 = nn.Parameter(torch.randn(64, dtype=torch.bfloat16))
+    p0.grad = torch.randn_like(p0)
+    u_bf16 = _fused_update(
+        p0, "p0", {"step": 1, "exp_avg": torch.zeros_like(p0), "exp_avg_sq": torch.zeros_like(p0)}, group_a
+    )
+    idx_b, hp_b, _ = _launch_tables([u_bf16])
+    monkeypatch.setattr(adamw_bf16, "_adam_bf16_sr_streaming_capped_kernel", _make_kernel_spy("bf16_stream_cap"))
+    monkeypatch.setattr(adamw_bf16, "_adam_bf16_sr_capped_kernel", _make_kernel_spy("bf16_cap"))
+    monkeypatch.setattr(adamw_bf16, "_adam_fp32_capped_kernel", _make_kernel_spy("fp32_cap"))
+    monkeypatch.setattr(adamw_bf16, "_launch_fused", lambda *_a, **_k: launch_log.append(("bf16_uncap", (), 0)))
+    monkeypatch.setattr(adamw_bf16, "_launch_fused_fp32", lambda *_a, **_k: launch_log.append(("fp32_uncap", (), 0)))
+
+    monkeypatch.setattr(adamw_bf16, "_use_streaming_bf16_kernel", lambda _d: True)
+    adamw_bf16._launch_fused_capped([u_bf16], idx_b, hp_b, 200, 44, None, None, 256)
+    assert launch_log[-1] == ("bf16_stream_cap", (44,), 200)
+    monkeypatch.setattr(adamw_bf16, "_use_streaming_bf16_kernel", lambda _d: False)
+    adamw_bf16._launch_fused_capped([u_bf16], idx_b, hp_b, 200, 44, None, None, 256)
+    assert launch_log[-1] == ("bf16_cap", (44,), 200)
+    # Below cap or cap == 0 falls back cleanly to uncapped launcher.
+    adamw_bf16._launch_fused_capped([u_bf16], idx_b, hp_b, 32, 44, None, None, 256)
+    assert launch_log[-1][0] == "bf16_uncap"
+    adamw_bf16._launch_fused_capped([u_bf16], idx_b, hp_b, 200, 0, None, None, 256)
+    assert launch_log[-1][0] == "bf16_uncap"
+
+    pf = nn.Parameter(torch.randn(64, dtype=torch.float32))
+    pf.grad = torch.randn_like(pf)
+    u_f32 = adamw_bf16._fused_fp32_update(
+        pf, {"step": 1, "exp_avg": torch.zeros_like(pf), "exp_avg_sq": torch.zeros_like(pf)}, group_a
+    )
+    idx_f, hp_f, _ = _launch_tables([u_f32])
+    adamw_bf16._launch_fused_fp32_capped([u_f32], idx_f, hp_f, 150, 44, None, None, 256)
+    assert launch_log[-1] == ("fp32_cap", (44,), 150)
+    adamw_bf16._launch_fused_fp32_capped([u_f32], idx_f, hp_f, 40, 44, None, None, 256)
+    assert launch_log[-1][0] == "fp32_uncap"
+
+    # Persistent grid-stride coverage invariant: every logical pid in [0, total) visited once, no gaps or duplicates.
+    for total_progs in (45, 88, 133, 4096):
+        visited = [pid for cta in range(44) for pid in range(cta, total_progs, 44)]
+        assert len(visited) == total_progs and set(visited) == set(range(total_progs))
+
+    # 5. wait_for_layer waits ONCE per coalesced bucket and pops all sibling layer keys.
+    opt = AdamWBF16([{"params": [p0], "param_names": ["p0"]}], lr=1e-3, use_triton=False)
+    waited_events: list[object] = []
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda _d: SimpleNamespace(wait_event=lambda ev: waited_events.append(ev)),
+    )
+    keys = [object() for _ in range(4)]
+    sib_ids = tuple(id(k) for k in keys)
+    fake_evt = object()
+    entry = adamw_bf16._PendingPipelinedLayer(
+        device=fake_cuda, event=fake_evt, refs=(p0.grad,), sibling_key_ids=sib_ids
+    )
+    for kid in sib_ids:
+        opt._pending_pipe_layers[kid] = entry
+    assert opt.wait_for_layer(keys[0]) is True
+    assert waited_events == [fake_evt]
+    assert entry.refs == ()
+    assert not opt._pending_pipe_layers
+    for sib in keys[1:]:
+        assert opt.wait_for_layer(sib) is False
+    assert len(waited_events) == 1
+
+
+def test_deferred_dw1_coalesces_direct_norm_launches_and_matches_exact_sum(monkeypatch):
+    """Cross-layer deferred dW1 must defer Layer L+1's dW1 squared norm out of combine_backward_async(L) and merge it
+    into Layer L's 4-tensor dispatch_backward_async(L) direct-norm launch (halving launches from 2*L to L+1)."""
+    torch.manual_seed(809)
+    monkeypatch.setattr(ep_cfg_mod, "supports_grouped_mm", lambda: True)
+    cfg = _tiny_gptoss_config(num_hidden_layers=4, hidden_size=24, intermediate_size=16, num_local_experts=4)
+    model = GptOssForCausalLM(cfg)
+    ep_cfg = EPConfig(
+        1,
+        stage_world_size=1,
+        nvlink_domain_size=1,
+        experts_fsdp_managed=False,
+        use_grouped_gemm=True,
+    )
+    ep_cfg.finalize_expert_assignment(4)
+    layers = [EPGptOssMoELayer(model.model.layers[i].mlp, ep_cfg) for i in range(4)]
+
+    state = {"in_combine_bwd": False}
+    for lyr in layers:
+
+        class _SpyBackend:
+            wire_hidden = 32
+            needs_wire_pad = True
+
+            def dispatch_forward(self, x, topk_idx, topk_weights, *, keep_wire_width=False):
+                counts = tuple(int((topk_idx == e).sum().item()) for e in range(4))
+                recv_x = pad_last_dim_zero(x, self.wire_hidden) if keep_wire_width else x
+                return recv_x, topk_idx, topk_weights, {"n": x.shape[0]}, counts
+
+            def combine_forward(self, x, topk_weights, handle):
+                return x[:, :24]
+
+            def combine_backward(self, grad_combined_x, handle, *, keep_wire_width=False):
+                return pad_last_dim_zero(grad_combined_x, self.wire_hidden) if keep_wire_width else grad_combined_x
+
+            def combine_backward_async(self, grad_combined_x, handle, *, keep_wire_width=False):
+                state["in_combine_bwd"] = True
+                out = pad_last_dim_zero(grad_combined_x, self.wire_hidden) if keep_wire_width else grad_combined_x
+
+                class _CbEvt:
+                    def current_stream_wait(self, release_handle: bool = False):
+                        state["in_combine_bwd"] = False
+
+                return out, _CbEvt()
+
+            def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+                return grad_recv_x[:, :24], grad_recv_topk_weights, None
+
+        lyr.ep_size = 2
+        lyr.dispatcher._noop = False
+        lyr.dispatcher.backend = _SpyBackend()
+        lyr.dispatcher._ensure_buffer = lambda *_a, **_k: None
+
+    norm_calls: list[tuple[int, bool]] = []
+    orig_accum = gptoss_sonic_moe.accumulate_direct_grad_norm_sq
+
+    def _spy_accum(shards, acc):
+        norm_calls.append((len(shards), bool(state["in_combine_bwd"])))
+        return orig_accum(shards, acc)
+
+    monkeypatch.setattr(gptoss_sonic_moe, "accumulate_direct_grad_norm_sq", _spy_accum)
+    monkeypatch.setenv("HALO_GPTOSS_DEFER_DW1", "1")
+    monkeypatch.setenv("HALO_GPTOSS_SCRATCH_ARENA", "0")
+
+    shared_acc = torch.zeros((), dtype=torch.float32)
+    for lyr in layers:
+        lyr._sonic_norm_step_token = 77
+        lyr._sonic_norm_acc = shared_acc
+        lyr._sonic_norm_seen_ids = set()
+        lyr._sonic_norm_failed = False
+
+    h = (torch.randn(2, 6, 24) * 0.4).requires_grad_(True)
+    for lyr in layers:
+        h, _ = lyr(h)
+    h.backward(torch.randn(2, 6, 24) * 0.5)
+
+    # 4 layers -> 4 + 1 = 5 launches (3 for L3, merged 4-tensor for L2/L1/L0, final 1 for L0's dW1),
+    # and ZERO direct-norm launches inside combine_backward_async!
+    assert norm_calls == [(3, False), (4, False), (4, False), (4, False), (1, False)]
+    assert getattr(gptoss_sonic_moe._deferred_dw1_state, "task", None) is None
+    assert getattr(gptoss_sonic_moe._deferred_dw1_state, "pending_norm", None) is None
+
+    exp_params = [p for lyr in layers for _, p in lyr.expert_named_params() if p.grad is not None]
+    assert len(exp_params) == 16
+    all_seen = set().union(*(lyr._sonic_norm_seen_ids for lyr in layers))
+    assert all_seen == {id(p) for p in exp_params}
+    assert all(not lyr._sonic_norm_failed for lyr in layers)
+    expected_sq = sum(p.grad.float().pow(2).sum() for p in exp_params)
+    torch.testing.assert_close(shared_acc, expected_sq, rtol=1e-5, atol=1e-6)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

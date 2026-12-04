@@ -7,6 +7,7 @@ import functools
 import logging
 import math
 import os
+import struct
 import weakref
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
@@ -82,7 +83,9 @@ _PER_PROGRAM = SR_BLOCK_SIZE * _BLOCKS_PER_PROGRAM
 # sized so step-boundary layer-pipelined expert updates never stall waiting on in-flight slots.
 _STAGING_POOL_SLOTS = 128
 _PLAIN_TENSOR_TYPES = (Tensor, torch.nn.Parameter)
+_PACK_F32 = struct.Struct("=f").pack
 _inv_divisor_scalars: dict[tuple[torch.device, float], Tensor] = {}
+_sm_count_cache: dict[int, int] = {}
 # Active optimizers carrying in-flight step-boundary pipelined expert updates, plus O(1) lookup by layer key id.
 _ACTIVE_PIPELINED_OPTIMIZERS: weakref.WeakSet["AdamWBF16"] = weakref.WeakSet()
 _LAYER_KEY_TO_OPTIMIZER: dict[int, weakref.ReferenceType["AdamWBF16"]] = {}
@@ -91,13 +94,59 @@ _LAYER_KEY_TO_OPTIMIZER: dict[int, weakref.ReferenceType["AdamWBF16"]] = {}
 # full pipelining holds layers 1..L-1 grads alive into Step t+1 forward (~8.9 GiB on 20B EP2, ~2.2 GiB on EP8).
 _PIPE_FULL_HEADROOM_BYTES = 18 * (1024**3)
 _PIPE_HALF_HEADROOM_BYTES = 12 * (1024**3)
+# Exponentially growing forward-order bucket sizes coalescing 23 pipelined layers (1..23) into 5 launches
+# ([1..2], [3..6], [7..10], [11..16], [17..23]) so each bucket finishes well ahead of its first layer.
+_PIPELINE_BUCKET_SIZES: tuple[int, ...] = (2, 4, 4, 6)
+
+
+def _cached_sm_count(device: torch.device) -> int:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return 0
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    count = _sm_count_cache.get(idx)
+    if count is None:
+        count = int(torch.cuda.get_device_properties(idx).multi_processor_count)
+        _sm_count_cache[idx] = count
+    return count
+
+
+def _pipe_max_programs(device: torch.device) -> int:
+    """CTA cap for pipelined ``opt_stream`` launches so ``opt_stream`` overlaps concurrently with ``default_stream``
+    GEMMs, Attention, and DeepEP collectives instead of monopolizing every SM (``0`` disables capping)."""
+    raw = os.environ.get("HALO_ADAMW_PIPE_MAX_PROGRAMS")
+    if raw is not None and raw.strip() != "":
+        try:
+            return max(0, int(raw.strip()))
+        except ValueError:
+            pass
+    sm_count = _cached_sm_count(device)
+    if sm_count <= 0:
+        return 0
+    return max(24, sm_count // 3)
+
+
+def _build_pipeline_layer_buckets(layer_indices: Sequence[int]) -> list[tuple[int, ...]]:
+    """Group ordered pipelined layer indices into exponentially growing forward-order buckets."""
+    ordered = tuple(layer_indices)
+    if not ordered:
+        return []
+    buckets: list[tuple[int, ...]] = []
+    pos = 0
+    for size in _PIPELINE_BUCKET_SIZES:
+        if pos >= len(ordered):
+            break
+        buckets.append(ordered[pos : pos + size])
+        pos += size
+    if pos < len(ordered):
+        buckets.append(ordered[pos:])
+    return buckets
 
 
 class _PendingPipelinedLayer:
-    """In-flight per-layer expert optimizer update queued on the dedicated optimizer stream (or deferred on CPU test
+    """In-flight coalesced expert optimizer bucket queued on the dedicated optimizer stream (or deferred on CPU test
     mode). References to gradients, scales, and skip flags remain alive until the consumer stream waits on ``event``."""
 
-    __slots__ = ("cpu_callback", "device", "event", "refs")
+    __slots__ = ("cpu_callback", "device", "event", "refs", "sibling_key_ids")
 
     def __init__(
         self,
@@ -106,11 +155,13 @@ class _PendingPipelinedLayer:
         event: Any = None,
         refs: tuple[Any, ...] = (),
         cpu_callback: Any = None,
+        sibling_key_ids: tuple[int, ...] = (),
     ) -> None:
         self.device = device
         self.event = event
         self.refs = refs
         self.cpu_callback = cpu_callback
+        self.sibling_key_ids = sibling_key_ids
 
 
 def pipelined_expert_adamw_enabled() -> bool:
@@ -331,9 +382,92 @@ def _release_aborted_staging_slot(slot: _LaunchStagingSlot | None) -> None:
         slot.in_flight = False
 
 
+def _stage_packed_chunks(
+    device: torch.device,
+    chunks: Sequence[tuple[int, Tensor, Tensor, Tensor | None]],
+) -> tuple[list[tuple[Tensor, Tensor]], _LaunchStagingSlot | None]:
+    """Pack multiple launch tables (16-byte aligned) into ONE reusable pinned+device staging slot and upload them in
+    a single non-blocking H2D DMA on the current stream."""
+    if not chunks:
+        return [], None
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return [(idx.to(device), hp.to(device)) for _, idx, hp, _ in chunks], None
+    if torch.cuda.is_current_stream_capturing():
+        views = [
+            (idx.pin_memory().to(device, non_blocking=True), hp.pin_memory().to(device, non_blocking=True))
+            for _, idx, hp, _ in chunks
+        ]
+        return views, None
+
+    offsets: list[tuple[int, int, int, int, int, int]] = []
+    total_i64 = 0
+    for k, _, _, _ in chunks:
+        idx_i64, hp_off_i64, hp_i64, used_i64 = _packed_i64_layout(k)
+        # Round every chunk stride up to an even int64 count so every chunk base is 16-byte aligned.
+        stride_i64 = ((used_i64 + 1) // 2) * 2
+        offsets.append((total_i64, k, idx_i64, hp_off_i64, hp_i64, used_i64))
+        total_i64 += stride_i64
+
+    # Capacity in tensors: each tensor uses 11 int64 (7 index + 4 hparam); +2 margin guarantees >= total_i64.
+    needed_tensors = max(_MAX_TENSORS_PER_LAUNCH, (total_i64 + 10) // 11 + 2)
+    pool = _staging_pools.get(device)
+    if pool is None:
+        pool = _LaunchStagingPool(device)
+        _staging_pools[device] = pool
+    slot = pool.acquire(needed_tensors)
+    try:
+        pinned = slot.pinned_packed
+        for (base, k, idx_i64, hp_off_i64, hp_i64, used_i64), (_, idx, hp, packed) in zip(
+            offsets, chunks, strict=True
+        ):
+            if packed is not None and packed.numel() == used_i64:
+                pinned[base : base + used_i64].copy_(packed)
+            else:
+                pinned[base : base + idx_i64].view(_INDEX_ROWS, k).copy_(idx)
+                pinned[base + hp_off_i64 : base + hp_off_i64 + hp_i64].view(torch.float32).view(_HPARAM_ROWS, k).copy_(
+                    hp
+                )
+
+        slot.dev_packed[:total_i64].copy_(pinned[:total_i64], non_blocking=True)
+        dev_packed = slot.dev_packed
+        views = [
+            (
+                dev_packed[base : base + idx_i64].view(_INDEX_ROWS, k),
+                dev_packed[base + hp_off_i64 : base + hp_off_i64 + hp_i64].view(torch.float32).view(_HPARAM_ROWS, k),
+            )
+            for base, k, idx_i64, hp_off_i64, hp_i64, _ in offsets
+        ]
+        return views, slot
+    except Exception:
+        _release_aborted_staging_slot(slot)
+        raise
+
+
 @triton.constexpr_function
 def _halvings(size: int) -> int:
     return size.bit_length() - 1
+
+
+@triton.jit
+def _program_blocks_for_pid(
+    pid,
+    index_table,
+    num_tensors,
+    NUMEL_DIVISIBLE: tl.constexpr,
+    TABLE_SIZE: tl.constexpr,
+    BLOCKS_PER_PROGRAM: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """The tensor slot ``pid`` steps, its element count and the range ``[first, end)`` of its blocks."""
+    tensor = 0
+    for level in tl.static_range(_halvings(TABLE_SIZE)):
+        probe = tl.minimum(tensor + (TABLE_SIZE >> (level + 1)), num_tensors - 1)
+        tensor = tl.where(tl.load(index_table + probe) <= pid, probe, tensor)
+    n_elements = tl.load(index_table + _ROW_NUMEL * num_tensors + tensor)
+    if NUMEL_DIVISIBLE:
+        n_elements = tl.multiple_of(n_elements, _DIVISIBILITY)
+    first = (pid - tl.load(index_table + tensor)) * BLOCKS_PER_PROGRAM
+    return tensor, n_elements, first, tl.minimum(first + BLOCKS_PER_PROGRAM, tl.cdiv(n_elements, BLOCK_SIZE))
 
 
 @triton.jit
@@ -644,6 +778,289 @@ def _adam_fp32_kernel(
         tl.store(p_base + p_off + offsets, p, mask=mask, eviction_policy="evict_first")
 
 
+@triton.jit(do_not_specialize=["num_tensors", "total_programs"])
+def _adam_bf16_sr_streaming_capped_kernel(
+    p_base,
+    grad_base,
+    ea_base,
+    easq_base,
+    index_table,
+    hparam_table,
+    num_tensors,
+    total_programs,
+    grad_scale_ptr,
+    skip_ptr,
+    HAS_GRAD_SCALE: tl.constexpr,
+    HAS_SKIP: tl.constexpr,
+    NO_TAIL: tl.constexpr,
+    NUMEL_DIVISIBLE: tl.constexpr,
+    P_ALIGNED: tl.constexpr,
+    GRAD_ALIGNED: tl.constexpr,
+    EA_ALIGNED: tl.constexpr,
+    EASQ_ALIGNED: tl.constexpr,
+    TABLE_SIZE: tl.constexpr,
+    BLOCKS_PER_PROGRAM: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """SM-capped persistent grid-stride variant of :func:`_adam_bf16_sr_streaming_kernel` for ``opt_stream``
+    pipelined updates: executes every logical ``pid in [0, total_programs)`` bit-identically while capping active
+    CTAs so ``default_stream`` GEMMs, Attention, and collectives execute concurrently."""
+    QUARTER: tl.constexpr = BLOCK_SIZE // 4
+    if HAS_SKIP:  # noqa: SIM108 - Triton constexpr branch pruning
+        eff_total = tl.where(tl.load(skip_ptr), 0, total_programs)
+    else:
+        eff_total = total_programs
+    grid_size = tl.num_programs(0)
+    for pid in range(tl.program_id(0), eff_total, grid_size):
+        tensor, n_elements, first_block, end_block = _program_blocks_for_pid(
+            pid, index_table, num_tensors, NUMEL_DIVISIBLE, TABLE_SIZE, BLOCKS_PER_PROGRAM, BLOCK_SIZE
+        )
+        seed = tl.load(index_table + _ROW_SEED * num_tensors + tensor)
+        p_off = tl.load(index_table + _ROW_P * num_tensors + tensor)
+        grad_off = tl.load(index_table + _ROW_GRAD * num_tensors + tensor)
+        ea_off = tl.load(index_table + _ROW_EA * num_tensors + tensor)
+        easq_off = tl.load(index_table + _ROW_EASQ * num_tensors + tensor)
+        beta1 = tl.load(hparam_table + _ROW_BETA1 * num_tensors + tensor)
+        beta2 = tl.load(hparam_table + _ROW_BETA2 * num_tensors + tensor)
+        step_size = tl.load(hparam_table + _ROW_STEP_SIZE * num_tensors + tensor)
+        bc2_sqrt = tl.load(hparam_table + _ROW_BC2_SQRT * num_tensors + tensor)
+        eps = tl.load(hparam_table + _ROW_EPS * num_tensors + tensor)
+        wd_factor = tl.load(hparam_table + _ROW_WD_FACTOR * num_tensors + tensor)
+        if P_ALIGNED:
+            p_off = tl.multiple_of(p_off, _DIVISIBILITY // p_base.dtype.element_ty.itemsize)
+        if GRAD_ALIGNED:
+            grad_off = tl.multiple_of(grad_off, _DIVISIBILITY // grad_base.dtype.element_ty.itemsize)
+        if EA_ALIGNED:
+            ea_off = tl.multiple_of(ea_off, _DIVISIBILITY // ea_base.dtype.element_ty.itemsize)
+        if EASQ_ALIGNED:
+            easq_off = tl.multiple_of(easq_off, _DIVISIBILITY // easq_base.dtype.element_ty.itemsize)
+
+        for block in range(first_block, end_block):
+            lane = tl.arange(0, QUARTER)
+            offsets = block * BLOCK_SIZE + (lane[:, None] * 4 + tl.arange(0, 4)[None, :])
+
+            if NO_TAIL:
+                p = tl.load(p_base + p_off + offsets, eviction_policy="evict_first").to(tl.float32)
+                grad_raw = tl.load(grad_base + grad_off + offsets, eviction_policy="evict_first")
+                grad = grad_raw.to(tl.float32)
+                if HAS_GRAD_SCALE:
+                    scale = tl.load(grad_scale_ptr).to(grad_raw.dtype).to(tl.float32)
+                    grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)
+                ea = tl.load(ea_base + ea_off + offsets, eviction_policy="evict_first").to(tl.float32)
+                easq = tl.load(easq_base + easq_off + offsets, eviction_policy="evict_first").to(tl.float32)
+            else:
+                mask = offsets < n_elements
+                p = tl.load(p_base + p_off + offsets, mask=mask, eviction_policy="evict_first").to(tl.float32)
+                grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask, eviction_policy="evict_first")
+                grad = grad_raw.to(tl.float32)
+                if HAS_GRAD_SCALE:
+                    scale = tl.load(grad_scale_ptr).to(grad_raw.dtype).to(tl.float32)
+                    grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)
+                ea = tl.load(ea_base + ea_off + offsets, mask=mask, eviction_policy="evict_first").to(tl.float32)
+                easq = tl.load(easq_base + easq_off + offsets, mask=mask, eviction_policy="evict_first").to(tl.float32)
+
+            one_minus_beta1 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA1 * num_tensors + tensor)
+            one_minus_beta2 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA2 * num_tensors + tensor)
+            ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
+            easq = tl.fma(one_minus_beta2 * grad, grad, beta2 * easq)
+
+            if NO_TAIL:
+                tl.store(ea_base + ea_off + offsets, ea.to(tl.bfloat16), eviction_policy="evict_first")
+            else:
+                tl.store(ea_base + ea_off + offsets, ea.to(tl.bfloat16), mask=mask, eviction_policy="evict_first")
+
+            r0, r1, r2, r3 = tl.randint4x(seed, block * QUARTER + lane)
+            bits = tl.reshape(tl.join(tl.join(r0, r1), tl.join(r2, r3)), (QUARTER, 4)).to(tl.uint32, bitcast=True)
+            easq_noise = (bits >> 16).to(tl.int32)
+            rand_noise = (bits & 0xFFFF).to(tl.int32)
+
+            if NO_TAIL:
+                tl.store(
+                    easq_base + easq_off + offsets, sr_round_to_bf16(easq, easq_noise), eviction_policy="evict_first"
+                )
+            else:
+                tl.store(
+                    easq_base + easq_off + offsets,
+                    sr_round_to_bf16(easq, easq_noise),
+                    mask=mask,
+                    eviction_policy="evict_first",
+                )
+
+            p = p * wd_factor
+            denom = tl.math.sqrt(easq) / bc2_sqrt + eps
+            p = p - step_size * ea / denom
+            if NO_TAIL:
+                tl.store(p_base + p_off + offsets, sr_round_to_bf16(p, rand_noise), eviction_policy="evict_first")
+            else:
+                tl.store(
+                    p_base + p_off + offsets, sr_round_to_bf16(p, rand_noise), mask=mask, eviction_policy="evict_first"
+                )
+
+
+@triton.jit(do_not_specialize=["num_tensors", "total_programs"])
+def _adam_bf16_sr_capped_kernel(
+    p_base,
+    grad_base,
+    ea_base,
+    easq_base,
+    index_table,
+    hparam_table,
+    num_tensors,
+    total_programs,
+    grad_scale_ptr,
+    skip_ptr,
+    HAS_GRAD_SCALE: tl.constexpr,
+    HAS_SKIP: tl.constexpr,
+    NUMEL_DIVISIBLE: tl.constexpr,
+    P_ALIGNED: tl.constexpr,
+    GRAD_ALIGNED: tl.constexpr,
+    EA_ALIGNED: tl.constexpr,
+    EASQ_ALIGNED: tl.constexpr,
+    TABLE_SIZE: tl.constexpr,
+    BLOCKS_PER_PROGRAM: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """SM-capped persistent grid-stride variant of :func:`_adam_bf16_sr_kernel` for non-SM90 ``opt_stream`` steps."""
+    QUARTER: tl.constexpr = BLOCK_SIZE // 4
+    if HAS_SKIP:  # noqa: SIM108 - Triton constexpr branch pruning
+        eff_total = tl.where(tl.load(skip_ptr), 0, total_programs)
+    else:
+        eff_total = total_programs
+    grid_size = tl.num_programs(0)
+    for pid in range(tl.program_id(0), eff_total, grid_size):
+        tensor, n_elements, first_block, end_block = _program_blocks_for_pid(
+            pid, index_table, num_tensors, NUMEL_DIVISIBLE, TABLE_SIZE, BLOCKS_PER_PROGRAM, BLOCK_SIZE
+        )
+        seed = tl.load(index_table + _ROW_SEED * num_tensors + tensor)
+        p_off = tl.load(index_table + _ROW_P * num_tensors + tensor)
+        grad_off = tl.load(index_table + _ROW_GRAD * num_tensors + tensor)
+        ea_off = tl.load(index_table + _ROW_EA * num_tensors + tensor)
+        easq_off = tl.load(index_table + _ROW_EASQ * num_tensors + tensor)
+        beta1 = tl.load(hparam_table + _ROW_BETA1 * num_tensors + tensor)
+        beta2 = tl.load(hparam_table + _ROW_BETA2 * num_tensors + tensor)
+        step_size = tl.load(hparam_table + _ROW_STEP_SIZE * num_tensors + tensor)
+        bc2_sqrt = tl.load(hparam_table + _ROW_BC2_SQRT * num_tensors + tensor)
+        eps = tl.load(hparam_table + _ROW_EPS * num_tensors + tensor)
+        wd_factor = tl.load(hparam_table + _ROW_WD_FACTOR * num_tensors + tensor)
+        if P_ALIGNED:
+            p_off = tl.multiple_of(p_off, _DIVISIBILITY // p_base.dtype.element_ty.itemsize)
+        if GRAD_ALIGNED:
+            grad_off = tl.multiple_of(grad_off, _DIVISIBILITY // grad_base.dtype.element_ty.itemsize)
+        if EA_ALIGNED:
+            ea_off = tl.multiple_of(ea_off, _DIVISIBILITY // ea_base.dtype.element_ty.itemsize)
+        if EASQ_ALIGNED:
+            easq_off = tl.multiple_of(easq_off, _DIVISIBILITY // easq_base.dtype.element_ty.itemsize)
+
+        for block in range(first_block, end_block):
+            lane = tl.arange(0, QUARTER)
+            offsets = block * BLOCK_SIZE + (lane[:, None] * 4 + tl.arange(0, 4)[None, :])
+            mask = offsets < n_elements
+
+            p = tl.load(p_base + p_off + offsets, mask=mask).to(tl.float32)
+            grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask)
+            grad = grad_raw.to(tl.float32)
+            if HAS_GRAD_SCALE:
+                scale = tl.load(grad_scale_ptr).to(grad_raw.dtype).to(tl.float32)
+                grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)
+            ea = tl.load(ea_base + ea_off + offsets, mask=mask).to(tl.float32)
+            easq = tl.load(easq_base + easq_off + offsets, mask=mask).to(tl.float32)
+
+            one_minus_beta1 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA1 * num_tensors + tensor)
+            one_minus_beta2 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA2 * num_tensors + tensor)
+            ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
+            easq = tl.fma(one_minus_beta2 * grad, grad, beta2 * easq)
+            tl.store(ea_base + ea_off + offsets, ea.to(tl.bfloat16), mask=mask)
+
+            r0, r1, r2, r3 = tl.randint4x(seed, block * QUARTER + lane)
+            bits = tl.reshape(tl.join(tl.join(r0, r1), tl.join(r2, r3)), (QUARTER, 4)).to(tl.uint32, bitcast=True)
+            easq_noise = (bits >> 16).to(tl.int32)
+            rand_noise = (bits & 0xFFFF).to(tl.int32)
+            tl.store(easq_base + easq_off + offsets, sr_round_to_bf16(easq, easq_noise), mask=mask)
+
+            p = p * wd_factor
+            denom = tl.math.sqrt(easq) / bc2_sqrt + eps
+            p = p - step_size * ea / denom
+            tl.store(p_base + p_off + offsets, sr_round_to_bf16(p, rand_noise), mask=mask)
+
+
+@triton.jit(do_not_specialize=["num_tensors", "total_programs"])
+def _adam_fp32_capped_kernel(
+    p_base,
+    grad_base,
+    ea_base,
+    easq_base,
+    index_table,
+    hparam_table,
+    num_tensors,
+    total_programs,
+    grad_scale_ptr,
+    skip_ptr,
+    HAS_GRAD_SCALE: tl.constexpr,
+    HAS_SKIP: tl.constexpr,
+    NUMEL_DIVISIBLE: tl.constexpr,
+    P_ALIGNED: tl.constexpr,
+    GRAD_ALIGNED: tl.constexpr,
+    EA_ALIGNED: tl.constexpr,
+    EASQ_ALIGNED: tl.constexpr,
+    TABLE_SIZE: tl.constexpr,
+    BLOCKS_PER_PROGRAM: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """SM-capped persistent grid-stride variant of :func:`_adam_fp32_kernel` for ``opt_stream`` pipelined updates."""
+    if HAS_SKIP:  # noqa: SIM108 - Triton constexpr branch pruning
+        eff_total = tl.where(tl.load(skip_ptr), 0, total_programs)
+    else:
+        eff_total = total_programs
+    grid_size = tl.num_programs(0)
+    for pid in range(tl.program_id(0), eff_total, grid_size):
+        tensor, n_elements, first_block, end_block = _program_blocks_for_pid(
+            pid, index_table, num_tensors, NUMEL_DIVISIBLE, TABLE_SIZE, BLOCKS_PER_PROGRAM, BLOCK_SIZE
+        )
+        p_off = tl.load(index_table + _ROW_P * num_tensors + tensor)
+        grad_off = tl.load(index_table + _ROW_GRAD * num_tensors + tensor)
+        ea_off = tl.load(index_table + _ROW_EA * num_tensors + tensor)
+        easq_off = tl.load(index_table + _ROW_EASQ * num_tensors + tensor)
+        beta1 = tl.load(hparam_table + _ROW_BETA1 * num_tensors + tensor)
+        beta2 = tl.load(hparam_table + _ROW_BETA2 * num_tensors + tensor)
+        step_size = tl.load(hparam_table + _ROW_STEP_SIZE * num_tensors + tensor)
+        inv_bc2_sqrt = tl.load(hparam_table + _ROW_BC2_SQRT * num_tensors + tensor)
+        eps = tl.load(hparam_table + _ROW_EPS * num_tensors + tensor)
+        wd_factor = tl.load(hparam_table + _ROW_WD_FACTOR * num_tensors + tensor)
+        one_minus_beta1 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA1 * num_tensors + tensor)
+        one_minus_beta2 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA2 * num_tensors + tensor)
+        if P_ALIGNED:
+            p_off = tl.multiple_of(p_off, _DIVISIBILITY // p_base.dtype.element_ty.itemsize)
+        if GRAD_ALIGNED:
+            grad_off = tl.multiple_of(grad_off, _DIVISIBILITY // grad_base.dtype.element_ty.itemsize)
+        if EA_ALIGNED:
+            ea_off = tl.multiple_of(ea_off, _DIVISIBILITY // ea_base.dtype.element_ty.itemsize)
+        if EASQ_ALIGNED:
+            easq_off = tl.multiple_of(easq_off, _DIVISIBILITY // easq_base.dtype.element_ty.itemsize)
+
+        for block in range(first_block, end_block):
+            offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offsets < n_elements
+
+            p = tl.load(p_base + p_off + offsets, mask=mask, eviction_policy="evict_first")
+            grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask, eviction_policy="evict_first")
+            grad = grad_raw.to(tl.float32)
+            if HAS_GRAD_SCALE:
+                scale = tl.load(grad_scale_ptr).to(grad_raw.dtype).to(tl.float32)
+                grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)
+            ea = tl.load(ea_base + ea_off + offsets, mask=mask, eviction_policy="evict_first")
+            easq = tl.load(easq_base + easq_off + offsets, mask=mask, eviction_policy="evict_first")
+
+            ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
+            easq = tl.fma(one_minus_beta2, grad * grad, beta2 * easq)
+            tl.store(ea_base + ea_off + offsets, ea, mask=mask, eviction_policy="evict_first")
+            tl.store(easq_base + easq_off + offsets, easq, mask=mask, eviction_policy="evict_first")
+
+            p = p * wd_factor
+            denom = tl.sqrt_rn(easq) * inv_bc2_sqrt + eps
+            p = tl.fma(-step_size, tl.div_rn(ea, denom), p)
+            tl.store(p_base + p_off + offsets, p, mask=mask, eviction_policy="evict_first")
+
+
 class _FusedUpdate(NamedTuple):
     param: Tensor
     tensors: tuple[Tensor, Tensor, Tensor, Tensor]  # local p, grad, exp_avg, exp_avg_sq
@@ -938,6 +1355,114 @@ def _launch_fused_fp32(
     )
 
 
+def _launch_fused_capped(
+    updates: Sequence[_FusedUpdate],
+    index: Tensor,
+    hparams: Tensor,
+    num_programs: int,
+    max_programs: int,
+    grad_scale: Tensor | None,
+    skip: Tensor | None,
+    table_size: int,
+) -> None:
+    """SM-capped persistent grid-stride launch for pipelined ``opt_stream`` bf16 updates."""
+    if len(updates) > table_size or table_size & (table_size - 1):
+        raise ValueError(
+            f"a fused AdamWBF16 launch searches a power-of-two table no smaller than its tensors: got a table of "
+            f"{table_size} for {len(updates)} tensors"
+        )
+    if max_programs <= 0 or num_programs <= max_programs:
+        _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, table_size)
+        return
+    p, grad, exp_avg, exp_avg_sq = updates[0].tensors
+    grid = (max_programs,)
+    if _adam_bf16_sr_kernel is _ADAM_BF16_SR_KERNEL_ORIG and _use_streaming_bf16_kernel(p.device):
+        _adam_bf16_sr_streaming_capped_kernel[grid](
+            p,
+            grad,
+            exp_avg,
+            exp_avg_sq,
+            index,
+            hparams,
+            len(updates),
+            num_programs,
+            grad_scale if grad_scale is not None else grad,
+            skip if skip is not None else grad,
+            HAS_GRAD_SCALE=grad_scale is not None,
+            HAS_SKIP=skip is not None,
+            NO_TAIL=all(u.tensors[0].numel() % SR_BLOCK_SIZE == 0 for u in updates),
+            TABLE_SIZE=table_size,
+            BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
+            BLOCK_SIZE=SR_BLOCK_SIZE,
+            num_warps=_ADAM_NUM_WARPS,
+            maxnreg=_ADAM_MAX_REGISTERS,
+            **_specialization(update.divisible for update in updates),
+        )
+        return
+    _adam_bf16_sr_capped_kernel[grid](
+        p,
+        grad,
+        exp_avg,
+        exp_avg_sq,
+        index,
+        hparams,
+        len(updates),
+        num_programs,
+        grad_scale if grad_scale is not None else grad,
+        skip if skip is not None else grad,
+        HAS_GRAD_SCALE=grad_scale is not None,
+        HAS_SKIP=skip is not None,
+        TABLE_SIZE=table_size,
+        BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
+        BLOCK_SIZE=SR_BLOCK_SIZE,
+        num_warps=_ADAM_NUM_WARPS,
+        maxnreg=_ADAM_MAX_REGISTERS,
+        **_specialization(update.divisible for update in updates),
+    )
+
+
+def _launch_fused_fp32_capped(
+    updates: Sequence[_FusedUpdate],
+    index: Tensor,
+    hparams: Tensor,
+    num_programs: int,
+    max_programs: int,
+    grad_scale: Tensor | None,
+    skip: Tensor | None,
+    table_size: int,
+) -> None:
+    """SM-capped persistent grid-stride launch for pipelined ``opt_stream`` fp32 updates."""
+    if len(updates) > table_size or table_size & (table_size - 1):
+        raise ValueError(
+            f"a fused AdamWBF16 launch searches a power-of-two table no smaller than its tensors: got a table of "
+            f"{table_size} for {len(updates)} tensors"
+        )
+    if max_programs <= 0 or num_programs <= max_programs:
+        _launch_fused_fp32(updates, index, hparams, num_programs, grad_scale, skip, table_size)
+        return
+    p, grad, exp_avg, exp_avg_sq = updates[0].tensors
+    _adam_fp32_capped_kernel[(max_programs,)](
+        p,
+        grad,
+        exp_avg,
+        exp_avg_sq,
+        index,
+        hparams,
+        len(updates),
+        num_programs,
+        grad_scale if grad_scale is not None else grad,
+        skip if skip is not None else grad,
+        HAS_GRAD_SCALE=grad_scale is not None,
+        HAS_SKIP=skip is not None,
+        TABLE_SIZE=table_size,
+        BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
+        BLOCK_SIZE=SR_BLOCK_SIZE,
+        num_warps=_ADAM_NUM_WARPS,
+        enable_fp_fusion=False,
+        **_specialization(update.divisible for update in updates),
+    )
+
+
 @functools.cache
 def _tensors_per_launch(device: torch.device) -> int:
     if torch.cuda.get_device_capability(device) in _MULTI_TENSOR_LAUNCH_CAPABILITIES:
@@ -950,18 +1475,27 @@ class _StaticChunkLayout:
 
     Weights (``p``) and optimizer moments (``exp_avg``, ``exp_avg_sq``) retain fixed addresses and sizes across steps,
     so steady-state steps refresh only per-step ``grad`` element offsets, Philox seeds, and scalar hparams in place
-    before the single packed pinned H2D upload."""
+    inside one pre-packed int64 host buffer via zero-allocation ``struct.pack_into``."""
 
     __slots__ = (
+        "_buf",
+        "_grad_byte_off",
+        "_hp_byte_off",
+        "_hp_row_bytes",
+        "_pack_row_f32",
+        "_pack_row_i64",
+        "_seed_byte_off",
         "ea_ptrs",
         "easq_ptrs",
         "grad_elem_size",
         "hparams",
         "index",
         "last_hp0",
+        "last_hp_seq",
         "num_programs",
         "numels",
         "p_ptrs",
+        "packed",
         "param_ids",
     )
 
@@ -972,17 +1506,33 @@ class _StaticChunkLayout:
         hparams: Tensor,
         num_programs: int,
     ) -> None:
+        n_tensors = len(updates)
         self.param_ids = tuple(id(u.param) for u in updates)
         self.p_ptrs = tuple(u.tensors[0].data_ptr() for u in updates)
         self.ea_ptrs = tuple(u.tensors[2].data_ptr() for u in updates)
         self.easq_ptrs = tuple(u.tensors[3].data_ptr() for u in updates)
         self.numels = tuple(u.tensors[0].numel() for u in updates)
         self.grad_elem_size = updates[0].tensors[1].element_size()
-        self.index = index
-        self.hparams = hparams
+        idx_i64, hp_off_i64, hp_i64, used_i64 = _packed_i64_layout(n_tensors)
+        packed = torch.empty(used_i64, dtype=torch.int64)
+        idx_view = packed[:idx_i64].view(_INDEX_ROWS, n_tensors)
+        hp_view = packed[hp_off_i64 : hp_off_i64 + hp_i64].view(torch.float32).view(_HPARAM_ROWS, n_tensors)
+        idx_view.copy_(index)
+        hp_view.copy_(hparams)
+        self.packed = packed
+        self.index = idx_view
+        self.hparams = hp_view
+        self._buf = memoryview(packed.numpy()).cast("B")
+        self._seed_byte_off = _ROW_SEED.value * n_tensors * 8
+        self._grad_byte_off = _ROW_GRAD.value * n_tensors * 8
+        self._hp_byte_off = hp_off_i64 * 8
+        self._hp_row_bytes = n_tensors * 4
+        self._pack_row_i64 = struct.Struct(f"={n_tensors}q").pack_into
+        self._pack_row_f32 = struct.Struct(f"={n_tensors}f").pack_into
         self.num_programs = num_programs
         hp0 = updates[0].hparams
         self.last_hp0 = hp0 if all(u.hparams is hp0 for u in updates) else None
+        self.last_hp_seq = None if self.last_hp0 is not None else tuple(u.hparams for u in updates)
 
     def try_refresh(self, updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int] | None:
         n_tensors = len(updates)
@@ -1017,20 +1567,57 @@ class _StaticChunkLayout:
             grad_offs[i] = dg // sg
             seeds[i] = u.seed
 
-        idx_tbl = self.index
-        idx_tbl[_ROW_SEED.value] = torch.tensor(seeds, dtype=torch.int64)
-        idx_tbl[_ROW_GRAD.value] = torch.tensor(grad_offs, dtype=torch.int64)
+        buf = self._buf
+        pack_row = self._pack_row_i64
+        pack_row(buf, self._seed_byte_off, *seeds)
+        pack_row(buf, self._grad_byte_off, *grad_offs)
         hp0 = updates[0].hparams
         if all(u.hparams is hp0 for u in updates):
             if self.last_hp0 != hp0:
-                self.hparams.copy_(torch.tensor(hp0, dtype=torch.float32).unsqueeze(1).expand(_HPARAM_ROWS, n_tensors))
+                h_off = self._hp_byte_off
+                row_bytes = self._hp_row_bytes
+                pack_f32 = _PACK_F32
+                for r, val in enumerate(hp0):
+                    b = h_off + r * row_bytes
+                    buf[b : b + row_bytes] = pack_f32(val) * n_tensors
                 self.last_hp0 = hp0
+                self.last_hp_seq = None
         else:
-            self.hparams.copy_(
-                torch.tensor(list(zip(*(u.hparams for u in updates), strict=True)), dtype=torch.float32)
-            )
+            hp_seq = tuple(u.hparams for u in updates)
+            if self.last_hp_seq != hp_seq:
+                h_off = self._hp_byte_off
+                row_bytes = self._hp_row_bytes
+                pack_f32_row = self._pack_row_f32
+                for r in range(_HPARAM_ROWS):
+                    pack_f32_row(buf, h_off + r * row_bytes, *(h[r] for h in hp_seq))
+                self.last_hp_seq = hp_seq
             self.last_hp0 = None
-        return idx_tbl, self.hparams, self.num_programs
+        return self.index, self.hparams, self.num_programs
+
+
+def _resolve_chunk_tables_packed(
+    updates: Sequence[_FusedUpdate],
+    layout_cache: dict[tuple, _StaticChunkLayout] | None,
+    cache_key: tuple | None,
+    device: torch.device,
+) -> tuple[Tensor, Tensor, int, Tensor | None]:
+    if layout_cache is not None and cache_key is not None:
+        cached = layout_cache.get(cache_key)
+        if cached is not None:
+            refreshed = cached.try_refresh(updates)
+            if refreshed is not None:
+                index, hparams, num_programs = refreshed
+                if device.type != "cuda":
+                    return index.clone(), hparams.clone(), num_programs, None
+                return index, hparams, num_programs, cached.packed
+        index, hparams, num_programs = _launch_tables(updates)
+        layout = _StaticChunkLayout(updates, index, hparams, num_programs)
+        layout_cache[cache_key] = layout
+        if device.type != "cuda":
+            return layout.index.clone(), layout.hparams.clone(), num_programs, None
+        return layout.index, layout.hparams, num_programs, layout.packed
+    index, hparams, num_programs = _launch_tables(updates)
+    return index, hparams, num_programs, None
 
 
 def _resolve_chunk_tables(
@@ -1039,21 +1626,8 @@ def _resolve_chunk_tables(
     cache_key: tuple | None,
     device: torch.device,
 ) -> tuple[Tensor, Tensor, int]:
-    if layout_cache is not None and cache_key is not None:
-        cached = layout_cache.get(cache_key)
-        if cached is not None:
-            refreshed = cached.try_refresh(updates)
-            if refreshed is not None:
-                index, hparams, num_programs = refreshed
-                if device.type != "cuda":
-                    return index.clone(), hparams.clone(), num_programs
-                return index, hparams, num_programs
-        index, hparams, num_programs = _launch_tables(updates)
-        layout_cache[cache_key] = _StaticChunkLayout(updates, index, hparams, num_programs)
-        if device.type != "cuda":
-            return index.clone(), hparams.clone(), num_programs
-        return index, hparams, num_programs
-    return _launch_tables(updates)
+    index, hparams, num_programs, _ = _resolve_chunk_tables_packed(updates, layout_cache, cache_key, device)
+    return index, hparams, num_programs
 
 
 def _fused_adam_bf16_step(
@@ -1170,6 +1744,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._param_to_pipe_layer_idx: dict[int, int] = {}
         self._pending_pipe_layers: dict[int, _PendingPipelinedLayer] = {}
         self._pipe_streams: dict[torch.device, Any] = {}
+        self._pipe_ready_events: dict[tuple[torch.device, int], Any] = {}
+        self._pipe_bucket_events: dict[tuple[torch.device, int, int], Any] = {}
+        self._pipe_step_counter: int = 0
         self._pipe_layer_finalizers: list[Any] = []
         self._defer_eager_for_test: bool = False
 
@@ -1224,6 +1801,22 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             stream = torch.cuda.Stream(device=device, priority=0)
             self._pipe_streams[device] = stream
         return stream
+
+    def _get_pipe_ready_event(self, device: torch.device, ring_id: int):
+        key = (device, ring_id)
+        evt = self._pipe_ready_events.get(key)
+        if evt is None:
+            evt = torch.cuda.Event()
+            self._pipe_ready_events[key] = evt
+        return evt
+
+    def _get_pipe_bucket_event(self, device: torch.device, ring_id: int, bucket_idx: int):
+        key = (device, ring_id, bucket_idx)
+        evt = self._pipe_bucket_events.get(key)
+        if evt is None:
+            evt = torch.cuda.Event()
+            self._pipe_bucket_events[key] = evt
+        return evt
 
     def _resolve_pipeline_start_idx(self) -> int | None:
         n_layers = len(self._pipelined_layers)
@@ -1280,10 +1873,12 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         )
 
     def wait_for_layer(self, layer_key: Any) -> bool:
-        """Synchronize the current stream with ``layer_key``'s in-flight pipelined update and release its grad refs."""
+        """Synchronize the current stream with ``layer_key``'s coalesced pipelined bucket and release its grad refs."""
         pending = self._pending_pipe_layers.pop(id(layer_key), None)
         if pending is None:
             return False
+        for sibling_id in pending.sibling_key_ids:
+            self._pending_pipe_layers.pop(sibling_id, None)
         if pending.cpu_callback is not None:
             pending.cpu_callback()
         elif pending.event is not None and pending.device.type == "cuda":
@@ -1292,7 +1887,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         return True
 
     def flush_pipelined_steps(self) -> int:
-        """Synchronize all remaining in-flight pipelined layer updates onto the current stream."""
+        """Synchronize all remaining in-flight pipelined layer buckets onto the current stream."""
         if not self._pending_pipe_layers:
             return 0
         count = 0
@@ -1300,12 +1895,14 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             pending = self._pending_pipe_layers.pop(key_id, None)
             if pending is None:
                 continue
+            for sibling_id in pending.sibling_key_ids:
+                self._pending_pipe_layers.pop(sibling_id, None)
             if pending.cpu_callback is not None:
                 pending.cpu_callback()
             elif pending.event is not None and pending.device.type == "cuda":
                 torch.cuda.current_stream(pending.device).wait_event(pending.event)
             pending.refs = ()
-            count += 1
+            count += max(1, len(pending.sibling_key_ids))
         return count
 
     def state_dict(self):
@@ -1640,32 +2237,68 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     continue
                 _run_eager_fp32()
 
+        sync_cuda_chunks_by_dev: dict[torch.device, list[tuple[str, list[_FusedUpdate], tuple, Tensor | None]]] = (
+            defaultdict(list)
+        )
+        cuda_available = torch.cuda.is_available()
         for launch_key, launch in pending.items():
             if launch:
                 _, grad_divisor = launch_key
+                dev = launch[0].tensors[0].device
                 ord_key = ("bf16", launch_key)
                 ord_idx = chunk_ordinals[ord_key]
                 chunk_ordinals[ord_key] = ord_idx + 1
-                _fused_adam_bf16_step(
-                    launch,
-                    resolve_scale(launch[0].tensors[0].device, grad_divisor),
-                    skip,
-                    layout_cache=layout_cache,
-                    cache_key=(*ord_key, ord_idx),
-                )
+                eff_scale = resolve_scale(dev, grad_divisor)
+                if dev.type == "cuda" and cuda_available:
+                    sync_cuda_chunks_by_dev[dev].append(("bf16", launch, (*ord_key, ord_idx), eff_scale))
+                else:
+                    _fused_adam_bf16_step(
+                        launch,
+                        eff_scale,
+                        skip,
+                        layout_cache=layout_cache,
+                        cache_key=(*ord_key, ord_idx),
+                    )
         for launch_key, launch in pending_fp32.items():
             if launch:
                 _, grad_divisor = launch_key
+                dev = launch[0].tensors[0].device
                 ord_key = ("fp32", launch_key)
                 ord_idx = chunk_ordinals[ord_key]
                 chunk_ordinals[ord_key] = ord_idx + 1
-                _fused_adam_fp32_step(
-                    launch,
-                    resolve_scale(launch[0].tensors[0].device, grad_divisor),
-                    skip,
-                    layout_cache=layout_cache,
-                    cache_key=(*ord_key, ord_idx),
-                )
+                eff_scale = resolve_scale(dev, grad_divisor)
+                if dev.type == "cuda" and cuda_available:
+                    sync_cuda_chunks_by_dev[dev].append(("fp32", launch, (*ord_key, ord_idx), eff_scale))
+                else:
+                    _fused_adam_fp32_step(
+                        launch,
+                        eff_scale,
+                        skip,
+                        layout_cache=layout_cache,
+                        cache_key=(*ord_key, ord_idx),
+                    )
+        # Upload all synchronous tail chunks per CUDA device in ONE packed 16-byte-aligned H2D DMA.
+        for dev in sorted(sync_cuda_chunks_by_dev, key=lambda d: (-1 if d.index is None else d.index)):
+            dev_chunks = sync_cuda_chunks_by_dev[dev]
+            cap = launch_caps.get(dev)
+            if cap is None:
+                cap = _tensors_per_launch(dev)
+                launch_caps[dev] = cap
+            pack_inputs: list[tuple[int, Tensor, Tensor, Tensor | None]] = []
+            specs: list[tuple[str, list[_FusedUpdate], int, Tensor | None]] = []
+            for kind, sub, c_key, eff_scale in dev_chunks:
+                idx_tbl, hp_tbl, num_progs, packed = _resolve_chunk_tables_packed(sub, layout_cache, c_key, dev)
+                pack_inputs.append((len(sub), idx_tbl, hp_tbl, packed))
+                specs.append((kind, sub, num_progs, eff_scale))
+            sync_views, sync_slot = _stage_packed_chunks(dev, pack_inputs)
+            try:
+                for (kind, sub, num_progs, eff_scale), (dev_idx, dev_hp) in zip(specs, sync_views, strict=True):
+                    if kind == "bf16":
+                        _launch_fused(sub, dev_idx, dev_hp, num_progs, eff_scale, skip, cap)
+                    else:
+                        _launch_fused_fp32(sub, dev_idx, dev_hp, num_progs, eff_scale, skip, cap)
+            finally:
+                _finish_staging_slot(sync_slot, dev)
 
         if pipe_bf16 or pipe_fp32:
             self._enqueue_pipelined_cuda_layers(
@@ -1684,6 +2317,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     device=refs[0].device if refs else torch.device("cpu"),
                     refs=refs,
                     cpu_callback=lambda cbs=tuple(closures): [fn() for fn in cbs],
+                    sibling_key_ids=(id(layer_key),),
                 )
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
@@ -1698,106 +2332,137 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         skip: Tensor | None,
         layout_cache: dict[tuple, _StaticChunkLayout],
     ) -> None:
-        """Pre-stage all per-layer launch tables and scales on the default stream (zero allocations on the optimizer
-        stream), then launch layers ``pipe_start_idx..L-1`` in forward consumption order on ``opt_stream``."""
+        """Coalesce pipelined expert layers into exponentially growing forward-order buckets, upload all bucket
+        launch tables in ONE packed 16-byte-aligned H2D DMA on ``default_stream``, and launch SM-capped persistent
+        kernels inside ONE ``with torch.cuda.stream(opt_stream):`` block."""
         layer_indices = sorted(set(pipe_bf16.keys()) | set(pipe_fp32.keys()))
         if not layer_indices:
             return
-        # Stage all H2D tables and scalar scales on default_stream BEFORE recording the single handoff event.
-        staged_layers: list[
+        buckets = _build_pipeline_layer_buckets(layer_indices)
+        self._pipe_step_counter += 1
+        ring_id = self._pipe_step_counter & 1
+
+        all_pack_inputs: list[tuple[int, Tensor, Tensor, Tensor | None]] = []
+        staged_buckets: list[
             tuple[
                 int,
+                tuple[int, ...],
                 torch.device,
-                list[tuple[str, list[_FusedUpdate], Tensor, Tensor, int, Tensor | None, _LaunchStagingSlot | None]],
+                list[tuple[str, list[_FusedUpdate], int, int, Tensor | None]],
                 list[Any],
             ]
         ] = []
         pipe_device: torch.device | None = None
-        acquired_slots: list[_LaunchStagingSlot] = []
-        try:
-            for layer_idx in layer_indices:
-                chunks: list[
-                    tuple[str, list[_FusedUpdate], Tensor, Tensor, int, Tensor | None, _LaunchStagingSlot | None]
-                ] = []
-                scale_refs: list[Any] = []
-                layer_dev: torch.device | None = None
-                for kind, bucket in (("bf16", pipe_bf16.get(layer_idx)), ("fp32", pipe_fp32.get(layer_idx))):
-                    if not bucket:
+        cap_by_dev: dict[torch.device, int] = {}
+
+        for b_idx, b_layers in enumerate(buckets):
+            b_bf16: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+            b_fp32: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+            for layer_idx in b_layers:
+                for launch_key, updates in pipe_bf16.get(layer_idx, {}).items():
+                    b_bf16[launch_key].extend(updates)
+                for launch_key, updates in pipe_fp32.get(layer_idx, {}).items():
+                    b_fp32[launch_key].extend(updates)
+            b_chunks: list[tuple[str, list[_FusedUpdate], int, int, Tensor | None]] = []
+            scale_refs: list[Any] = []
+            bucket_dev: torch.device | None = None
+            for kind, bucket_map in (("bf16", b_bf16), ("fp32", b_fp32)):
+                for launch_key, updates in bucket_map.items():
+                    if not updates:
                         continue
-                    for launch_key, updates in bucket.items():
-                        if not updates:
-                            continue
-                        _, grad_divisor = launch_key
-                        dev = updates[0].tensors[0].device
-                        layer_dev = dev
-                        pipe_device = dev
+                    _, grad_divisor = launch_key
+                    dev = updates[0].tensors[0].device
+                    bucket_dev = dev
+                    pipe_device = dev
+                    cap = cap_by_dev.get(dev)
+                    if cap is None:
                         cap = _tensors_per_launch(dev)
-                        scale = resolve_scale(dev, grad_divisor)
-                        if scale is not None:
-                            scale_refs.append(scale)
-                        for part_idx, start in enumerate(range(0, len(updates), cap)):
-                            sub = updates[start : start + cap]
-                            cache_key = ("pipe", layer_idx, kind, launch_key, part_idx)
-                            idx_tbl, hp_tbl, num_progs = _resolve_chunk_tables(sub, layout_cache, cache_key, dev)
-                            dev_idx, dev_hp, slot = _stage_launch_tables(dev, idx_tbl, hp_tbl)
-                            if slot is not None:
-                                acquired_slots.append(slot)
-                            chunks.append((kind, sub, dev_idx, dev_hp, num_progs, scale, slot))
-                if chunks and layer_dev is not None:
-                    staged_layers.append((layer_idx, layer_dev, chunks, scale_refs))
+                        cap_by_dev[dev] = cap
+                    scale = resolve_scale(dev, grad_divisor)
+                    if scale is not None:
+                        scale_refs.append(scale)
+                    for part_idx, start in enumerate(range(0, len(updates), cap)):
+                        sub = updates[start : start + cap]
+                        cache_key = ("pipe_bkt", b_idx, kind, launch_key, part_idx)
+                        idx_tbl, hp_tbl, num_progs, packed = _resolve_chunk_tables_packed(
+                            sub, layout_cache, cache_key, dev
+                        )
+                        pack_idx = len(all_pack_inputs)
+                        all_pack_inputs.append((len(sub), idx_tbl, hp_tbl, packed))
+                        b_chunks.append((kind, sub, pack_idx, num_progs, scale))
+            if b_chunks and bucket_dev is not None:
+                staged_buckets.append((b_idx, b_layers, bucket_dev, b_chunks, scale_refs))
 
-            if not staged_layers or pipe_device is None:
-                return
+        if not staged_buckets or pipe_device is None:
+            return
 
+        # Upload ALL buckets' launch tables in ONE packed non-blocking H2D DMA before ready_evt.
+        dev_views, batch_slot = _stage_packed_chunks(pipe_device, all_pack_inputs)
+        try:
             default_stream = torch.cuda.current_stream(pipe_device)
             opt_stream = self._get_pipe_stream(pipe_device)
-            step_ready_evt = torch.cuda.Event()
+            step_ready_evt = self._get_pipe_ready_event(pipe_device, ring_id)
             step_ready_evt.record(default_stream)
             opt_stream.wait_event(step_ready_evt)
+            pipe_max_progs = _pipe_max_programs(pipe_device)
+            if skip is not None and skip.is_cuda and skip.device == pipe_device:
+                skip.record_stream(opt_stream)
 
             with torch.cuda.stream(opt_stream):
-                table_size_by_dev: dict[torch.device, int] = {}
-                for layer_idx, layer_dev, chunks, scale_refs in staged_layers:
-                    table_size = table_size_by_dev.get(layer_dev)
-                    if table_size is None:
-                        table_size = _tensors_per_launch(layer_dev)
-                        table_size_by_dev[layer_dev] = table_size
-                    recorded_ids: set[int] = set()
-                    for kind, sub, dev_idx, dev_hp, num_progs, scale, slot in chunks:
-                        try:
+                try:
+                    for b_idx, b_layers, bucket_dev, b_chunks, scale_refs in staged_buckets:
+                        table_size = cap_by_dev[bucket_dev]
+                        recorded_ids: set[int] = set()
+                        for kind, sub, pack_idx, num_progs, scale in b_chunks:
+                            dev_idx, dev_hp = dev_views[pack_idx]
                             if kind == "bf16":
-                                _launch_fused(sub, dev_idx, dev_hp, num_progs, scale, skip, table_size)
+                                if pipe_max_progs > 0 and num_progs > pipe_max_progs:
+                                    _launch_fused_capped(
+                                        sub, dev_idx, dev_hp, num_progs, pipe_max_progs, scale, skip, table_size
+                                    )
+                                else:
+                                    _launch_fused(sub, dev_idx, dev_hp, num_progs, scale, skip, table_size)
                             else:
-                                _launch_fused_fp32(sub, dev_idx, dev_hp, num_progs, scale, skip, table_size)
+                                if pipe_max_progs > 0 and num_progs > pipe_max_progs:
+                                    _launch_fused_fp32_capped(
+                                        sub, dev_idx, dev_hp, num_progs, pipe_max_progs, scale, skip, table_size
+                                    )
+                                else:
+                                    _launch_fused_fp32(sub, dev_idx, dev_hp, num_progs, scale, skip, table_size)
                             for upd in sub:
                                 local_g = upd.tensors[1]
                                 gid = id(local_g)
                                 if local_g.is_cuda and gid not in recorded_ids:
                                     local_g.record_stream(opt_stream)
                                     recorded_ids.add(gid)
-                        finally:
-                            _finish_staging_slot(slot, layer_dev, stream=opt_stream)
-                    done_evt = torch.cuda.Event()
-                    done_evt.record(opt_stream)
-                    layer_key = self._pipelined_layers[layer_idx][0]
-                    refs: list[Any] = list(pipe_grads[layer_idx])
-                    refs.extend(scale_refs)
-                    if skip is not None:
-                        refs.append(skip)
-                    for ref in refs:
-                        rid = id(ref)
-                        if isinstance(ref, Tensor) and ref.is_cuda and rid not in recorded_ids:
-                            ref.record_stream(opt_stream)
-                            recorded_ids.add(rid)
-                    self._pending_pipe_layers[id(layer_key)] = _PendingPipelinedLayer(
-                        device=layer_dev,
-                        event=done_evt,
-                        refs=tuple(refs),
-                    )
+                        done_evt = self._get_pipe_bucket_event(bucket_dev, ring_id, b_idx)
+                        done_evt.record(opt_stream)
+                        refs: list[Any] = []
+                        sibling_ids: list[int] = []
+                        for layer_idx in b_layers:
+                            refs.extend(pipe_grads[layer_idx])
+                            sibling_ids.append(id(self._pipelined_layers[layer_idx][0]))
+                        refs.extend(scale_refs)
+                        if skip is not None:
+                            refs.append(skip)
+                        for ref in refs:
+                            rid = id(ref)
+                            if isinstance(ref, Tensor) and ref.is_cuda and rid not in recorded_ids:
+                                ref.record_stream(opt_stream)
+                                recorded_ids.add(rid)
+                        pending_entry = _PendingPipelinedLayer(
+                            device=bucket_dev,
+                            event=done_evt,
+                            refs=tuple(refs),
+                            sibling_key_ids=tuple(sibling_ids),
+                        )
+                        for key_id in sibling_ids:
+                            self._pending_pipe_layers[key_id] = pending_entry
+                finally:
+                    _finish_staging_slot(batch_slot, pipe_device, stream=opt_stream)
         finally:
-            for slot in acquired_slots:
-                if slot.in_flight:
-                    _release_aborted_staging_slot(slot)
+            if batch_slot is not None and batch_slot.in_flight:
+                _release_aborted_staging_slot(batch_slot)
 
 
 def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_parameters: Sequence[str]):

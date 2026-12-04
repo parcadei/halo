@@ -120,8 +120,8 @@ except Exception:
     _QUACK_EPI_AVAILABLE = False
 
 
-# Valid SM90 2-warpgroup ping-pong candidates satisfying SM90 tile_n <= 192, acc_pair tile_n % 32 == 0,
-# and cluster_n == 1 required for gather_A (A_idx), across both 2x1 and 1x1 cluster shapes.
+# Valid SM90 2-warpgroup ping-pong and cooperative candidates satisfying SM90 acc_pair tile_n % 32 == 0
+# and cluster_n == 1 required for gather_A (A_idx).
 _SM90_EPI_TILE_SPECS: tuple[tuple[str, int, int, int, int, bool], ...] = (
     ("128x192_pp", 128, 192, 2, 1, True),
     ("128x160_pp", 128, 160, 2, 1, True),
@@ -129,12 +129,38 @@ _SM90_EPI_TILE_SPECS: tuple[tuple[str, int, int, int, int, bool], ...] = (
     ("128x192_1x1_pp", 128, 192, 1, 1, True),
     ("128x160_1x1_pp", 128, 160, 1, 1, True),
     ("128x128_1x1_pp", 128, 128, 1, 1, True),
+    ("128x256_coop", 128, 256, 2, 1, False),
+    ("256x192_coop", 256, 192, 2, 1, False),
+    ("256x160_coop", 256, 160, 2, 1, False),
+    ("256x128_coop", 256, 128, 2, 1, False),
 )
+
+# Minimum speedup margin required for a fused epilogue to beat the unfused plain-QuACK + Triton baseline at an
+# M-bucket; fail closed to unfused whenever the fused epilogue is not strictly faster by at least 3%.
+_EPILOGUE_WIN_RATIO = 0.97
 
 
 def quack_epilogue_enabled() -> bool:
     """Whether SM90 fused QuACK SwiGLU+bias epilogues are enabled (default on when QuACK epilogues are installed)."""
     return os.environ.get("HALO_GPTOSS_QUACK_EPILOGUE", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _quack_epilogue_forced() -> bool:
+    return os.environ.get("HALO_GPTOSS_QUACK_EPILOGUE", "1").strip().lower() == "force"
+
+
+def _quack_epilogue_m_bucket(n_sorted: int) -> int:
+    """Map dynamic sorted-token row count onto a representative M-bucket for head-to-head tile and baseline
+    selection (2048 -> 1K EP2, 4096 -> 2K EP2 / 8K EP8, 8192 -> 4K EP2, 16384 -> 8K EP2, 32768 -> 16K/32K)."""
+    if n_sorted <= 3072:
+        return 2048
+    if n_sorted <= 6144:
+        return 4096
+    if n_sorted <= 12288:
+        return 8192
+    if n_sorted <= 24576:
+        return 16384
+    return 32768
 
 
 def supports_gptoss_quack_epilogue(
@@ -161,6 +187,20 @@ def supports_gptoss_quack_epilogue(
 
 
 @dataclass(frozen=True)
+class _VerifiedEpiCandidate:
+    """Parity-verified compiled symbolic QuACK epilogue plan reusable across all M-buckets without re-JIT."""
+
+    mod: Any
+    plan: Any
+    config: Any
+    config_name: str
+    b_kn: bool
+    use_gather_a: bool
+    has_bias: bool
+    store_d: bool
+
+
+@dataclass(frozen=True)
 class _ResolvedEpiOp:
     """Cached compiled QuACK epilogue plan for one operation variant (independent of dynamic ``N_recv`` / ``total_M``)."""
 
@@ -177,17 +217,37 @@ class _ResolvedEpiOp:
 
 @dataclass
 class GptOssQuackEpilogueBundle:
-    """Startup-verified and benchmarked fused epilogue plans for GPT-OSS MoE forward FC1 and backward dX2."""
+    """Startup-verified and M-bucket-benchmarked fused epilogue plans for GPT-OSS MoE forward FC1 and backward dX2."""
 
     fwd_store_d: _ResolvedEpiOp | None = None
     fwd_no_d: _ResolvedEpiOp | None = None
     bwd_dx2: _ResolvedEpiOp | None = None
     fwd_verified: bool = False
     bwd_verified: bool = False
+    m_bucket: int = 2048
 
 
+_VERIFIED_FWD_CACHE: dict[tuple, tuple[_VerifiedEpiCandidate, ...]] = {}
+_VERIFIED_BWD_CACHE: dict[tuple, tuple[_VerifiedEpiCandidate, ...]] = {}
 _EPILOGUE_BUNDLE_CACHE: dict[tuple, GptOssQuackEpilogueBundle | None] = {}
 _EPILOGUE_LOGGED: set[tuple] = set()
+
+
+def _time_cuda_median_us(device: torch.device, fn, *, warmup: int = 2, iters: int = 5) -> float:
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize(device)
+    times: list[float] = []
+    for _ in range(iters):
+        s_evt = torch.cuda.Event(enable_timing=True)
+        e_evt = torch.cuda.Event(enable_timing=True)
+        s_evt.record()
+        fn()
+        e_evt.record()
+        torch.cuda.synchronize(device)
+        times.append(float(s_evt.elapsed_time(e_evt)) * 1000.0)
+    times.sort()
+    return times[len(times) // 2]
 
 
 def _ref_gptoss_swiglu_oai_interleaved(
@@ -288,7 +348,7 @@ def _ref_gptoss_dswiglu_oai_interleaved(
     return dh, a_prime, dscore, db1
 
 
-def _build_and_probe_fwd_op(
+def _verify_fwd_candidates(
     *,
     has_bias: bool,
     store_d: bool,
@@ -296,13 +356,10 @@ def _build_and_probe_fwd_op(
     device: torch.device,
     dtype: torch.dtype,
     bias_dtype: torch.dtype | None,
-    num_experts: int,
-    hidden: int,
-    intermediate: int,
     skip_reasons: list[str] | None = None,
-) -> _ResolvedEpiOp | None:
-    """Probe SM90 fused FC1 epilogue across distinct buffers, dynamic shapes (4x expansion), changing ``stride(0)``,
-    empty experts, and clamp boundaries."""
+) -> tuple[_VerifiedEpiCandidate, ...]:
+    """Compile and parity-verify SM90 fused FC1 epilogue candidates once per geometry across distinct buffers,
+    changing ``stride(0)``, 4x dynamic M expansion, empty experts, and clamp boundaries."""
     if store_d:
         mod = gptoss_swiglu_oai_bias_mod if has_bias else gptoss_swiglu_oai_nobias_mod
     else:
@@ -312,10 +369,8 @@ def _build_and_probe_fwd_op(
     if mod is None:
         if skip_reasons is not None:
             skip_reasons.append("mod_unavailable")
-        return None
-    wire_hidden = hidden + 16
-    # Exercise (0) strided wire_h=144 + empty expert, (1) contiguous stride=128 + distinct buffers,
-    # and (2) 4x dynamic M expansion (n_sorted=128) on the exact same compiled symbolic plan.
+        return ()
+
     specs = (
         (24, [16, 0, 16], 144),
         (24, [16, 0, 16], 128),
@@ -331,7 +386,6 @@ def _build_and_probe_fwd_op(
         offs = torch.tensor(counts, dtype=torch.int32, device=device).cumsum(0, dtype=torch.int32)
         cu_offs = F.pad(offs, (1, 0)).to(torch.int32)
         a_idx = ((torch.arange(total, dtype=torch.int32, device=device) * 7) % n_tokens).to(torch.int32)
-        # Keep matmul std moderate (~1.7 with bias, ~3.4 without) while spanning well past +-7.0 clamp limits.
         x_full = torch.randn((n_tokens, wire_h), device=device, dtype=dtype, generator=gen) * 0.5
         x_in = x_full[:, :probe_h]
         if not use_gather_a:
@@ -349,31 +403,10 @@ def _build_and_probe_fwd_op(
     atol = 6e-2 if dtype == torch.bfloat16 else 5e-3
     b_kn = True
 
-    # Real-size benchmark tensors for tile selection (256 tokens/expert = 2 M-tiles/expert for fair cluster_m=2 vs 1).
-    bench_per_e = 256
-    bench_total = bench_per_e * max(1, num_experts)
-    bench_tokens = max(512, bench_total)
-    bench_offs = torch.arange(1, num_experts + 1, device=device, dtype=torch.int32) * bench_per_e
-    bench_cu = F.pad(bench_offs, (1, 0)).to(torch.int32)
-    bench_idx = torch.arange(bench_total, device=device, dtype=torch.int32) % bench_tokens if use_gather_a else None
-    bench_x_full = torch.randn(
-        (bench_tokens if use_gather_a else bench_total, wire_hidden), device=device, dtype=dtype
-    )
-    bench_x = bench_x_full[:, :hidden] if use_gather_a else bench_x_full[:, :hidden].contiguous()
-    bench_w1 = torch.randn((num_experts, hidden, 2 * intermediate), device=device, dtype=dtype) * 0.02
-    bench_b1 = (
-        torch.randn((num_experts, 2 * intermediate), device=device, dtype=bias_dtype or dtype) * 0.02
-        if has_bias
-        else None
-    )
-    bench_d = torch.empty((bench_total, 2 * intermediate), device=device, dtype=dtype) if store_d else None
-    bench_post = torch.empty((bench_total, intermediate), device=device, dtype=dtype)
-
-    best: _ResolvedEpiOp | None = None
+    verified: list[_VerifiedEpiCandidate] = []
     for cfg_name, tm, tn, cm, cn, pp in _SM90_EPI_TILE_SPECS:
         try:
             cfg = _GemmConfig(tile_m=tm, tile_n=tn, cluster_m=cm, cluster_n=cn, pingpong=pp)
-            # Step 1: verify exact parity on probe cases using symbolic plan replay across distinct buffers & shapes.
             offs0, cu0, idx0, x0, w1_0, b1_0 = cases[0]
             total0 = int(cu0[-1].item())
             d0 = torch.empty((total0, 2 * probe_w), device=device, dtype=dtype) if store_d else None
@@ -420,7 +453,6 @@ def _build_and_probe_fwd_op(
                     cu_seqlens_m=cu_offs,
                     A_idx=a_idx,
                 )
-                # Keep raw matmul in fp32 before adding bias to match hardware fp32 WGMMA accumulation.
                 src = x_in.index_select(0, a_idx.long()) if a_idx is not None else x_in
                 ref_raw = torch.empty((total, 2 * probe_w), device=device, dtype=torch.float32)
                 start = 0
@@ -445,102 +477,184 @@ def _build_and_probe_fwd_op(
                     skip_reasons.append(f"{cfg_name}: {fail_reason}")
                 logger.debug("GptOss QuACK fwd epilogue candidate %s failed parity: %s", cfg_name, fail_reason)
                 continue
-
-            # Step 2: compile live-shape plan and micro-benchmark.
-            bench_epi: dict[str, Any] = {"postact": bench_post}
-            if has_bias:
-                bench_epi["bias"] = bench_b1
-            live_plan = mod.gemm(
-                bench_x,
-                bench_w1 if b_kn else bench_w1.mT,
-                bench_d,
-                None,
-                epi_args=bench_epi,
-                tile_M=cfg.tile_m,
-                tile_N=cfg.tile_n,
-                cluster_M=cfg.cluster_m,
-                cluster_N=cfg.cluster_n,
-                pingpong=cfg.pingpong,
-                persistent=True,
-                is_dynamic_persistent=False,
-                max_swizzle_size=cfg.max_swizzle_size,
-                cu_seqlens_m=bench_cu,
-                A_idx=bench_idx,
-                b_kn=b_kn,
-                use_tma_gather=cfg.use_tma_gather,
-                _launch=False,
-            )
-            for _ in range(2):
-                _run_gemm_epi_plan(
-                    live_plan,
-                    bench_x,
-                    bench_w1 if b_kn else bench_w1.mT,
-                    bench_d,
-                    None,
-                    bench_epi,
-                    cu_seqlens_m=bench_cu,
-                    A_idx=bench_idx,
+            verified.append(
+                _VerifiedEpiCandidate(
+                    mod=mod,
+                    plan=probe_plan,
+                    config=cfg,
+                    config_name=cfg_name,
+                    b_kn=b_kn,
+                    use_gather_a=use_gather_a,
+                    has_bias=has_bias,
+                    store_d=store_d,
                 )
-            torch.cuda.synchronize(device)
-            times = []
-            for _ in range(5):
-                s_evt = torch.cuda.Event(enable_timing=True)
-                e_evt = torch.cuda.Event(enable_timing=True)
-                s_evt.record()
-                _run_gemm_epi_plan(
-                    live_plan,
-                    bench_x,
-                    bench_w1 if b_kn else bench_w1.mT,
-                    bench_d,
-                    None,
-                    bench_epi,
-                    cu_seqlens_m=bench_cu,
-                    A_idx=bench_idx,
-                )
-                e_evt.record()
-                torch.cuda.synchronize(device)
-                times.append(s_evt.elapsed_time(e_evt) * 1000.0)
-            times.sort()
-            med_us = times[len(times) // 2]
-            cand = _ResolvedEpiOp(
-                mod=mod,
-                plan=live_plan,
-                config=cfg,
-                config_name=cfg_name,
-                b_kn=b_kn,
-                use_gather_a=use_gather_a,
-                has_bias=has_bias,
-                store_d=store_d,
-                median_us=med_us,
             )
-            if best is None or cand.median_us < best.median_us:
-                best = cand
         except Exception as exc:
             if skip_reasons is not None:
                 skip_reasons.append(f"{cfg_name}: {type(exc).__name__}: {exc}")
             logger.debug("GptOss QuACK fwd epilogue candidate %s skipped: %s", cfg_name, exc)
             continue
+    return tuple(verified)
+
+
+def _select_best_fwd_for_bucket(
+    candidates: tuple[_VerifiedEpiCandidate, ...],
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    bias_dtype: torch.dtype | None,
+    num_experts: int,
+    hidden: int,
+    intermediate: int,
+    m_bucket: int,
+    baseline_fn=None,
+    skip_reasons: list[str] | None = None,
+) -> tuple[_ResolvedEpiOp | None, float | None]:
+    """Benchmark parity-verified FC1 epilogue candidates at ``m_bucket`` head-to-head against ``baseline_fn`` and
+    fail closed to ``None`` unless the best epilogue beats the unfused baseline by ``_EPILOGUE_WIN_RATIO``."""
+    if not candidates:
+        return None, None
+    c0 = candidates[0]
+    use_gather_a = c0.use_gather_a
+    has_bias = c0.has_bias
+    store_d = c0.store_d
+    wire_hidden = hidden + 16
+    bench_per_e = max(32, m_bucket // max(1, num_experts))
+    bench_total = bench_per_e * max(1, num_experts)
+    bench_tokens = max(512, bench_total // 2) if use_gather_a else bench_total
+    bench_offs = torch.arange(1, num_experts + 1, device=device, dtype=torch.int32) * bench_per_e
+    bench_cu = F.pad(bench_offs, (1, 0)).to(torch.int32)
+    bench_eids = torch.arange(bench_total, device=device, dtype=torch.long) // bench_per_e
+    bench_idx = torch.arange(bench_total, device=device, dtype=torch.int32) % bench_tokens if use_gather_a else None
+    bench_x_full = torch.randn(
+        (bench_tokens if use_gather_a else bench_total, wire_hidden), device=device, dtype=dtype
+    )
+    bench_x = bench_x_full[:, :hidden] if use_gather_a else bench_x_full[:, :hidden].contiguous()
+    bench_w1 = torch.randn((num_experts, hidden, 2 * intermediate), device=device, dtype=dtype) * 0.02
+    bench_b1 = (
+        torch.randn((num_experts, 2 * intermediate), device=device, dtype=bias_dtype or dtype) * 0.02
+        if has_bias
+        else None
+    )
+    bench_d = torch.empty((bench_total, 2 * intermediate), device=device, dtype=dtype) if store_d else None
+    bench_post = torch.empty((bench_total, intermediate), device=device, dtype=dtype)
+    bench_epi: dict[str, Any] = {"postact": bench_post}
+    if has_bias:
+        bench_epi["bias"] = bench_b1
+
+    best: _ResolvedEpiOp | None = None
+    for cand in candidates:
+        try:
+            b_mat = bench_w1 if cand.b_kn else bench_w1.mT
+            med_us = _time_cuda_median_us(
+                device,
+                lambda _c=cand, _b=b_mat: _run_gemm_epi_plan(
+                    _c.plan,
+                    bench_x,
+                    _b,
+                    bench_d,
+                    None,
+                    bench_epi,
+                    cu_seqlens_m=bench_cu,
+                    A_idx=bench_idx,
+                ),
+            )
+            resolved = _ResolvedEpiOp(
+                mod=cand.mod,
+                plan=cand.plan,
+                config=cand.config,
+                config_name=cand.config_name,
+                b_kn=cand.b_kn,
+                use_gather_a=cand.use_gather_a,
+                has_bias=cand.has_bias,
+                store_d=cand.store_d,
+                median_us=med_us,
+            )
+            if best is None or resolved.median_us < best.median_us:
+                best = resolved
+        except Exception as exc:
+            if skip_reasons is not None:
+                skip_reasons.append(f"{cand.config_name}: {type(exc).__name__}: {exc}")
+            logger.debug("GptOss QuACK fwd epilogue bench %s skipped at M=%d: %s", cand.config_name, bench_total, exc)
+            continue
+
+    baseline_us: float | None = None
+    if best is not None and baseline_fn is not None:
+        try:
+            idx_base = (
+                bench_idx if bench_idx is not None else torch.arange(bench_total, device=device, dtype=torch.int32)
+            )
+            baseline_us = _time_cuda_median_us(
+                device,
+                lambda: baseline_fn(bench_x, bench_w1, bench_b1, bench_offs, bench_cu, idx_base, bench_eids),
+            )
+            if not _quack_epilogue_forced() and best.median_us >= _EPILOGUE_WIN_RATIO * baseline_us:
+                if skip_reasons is not None:
+                    skip_reasons.append(
+                        f"unfused_faster({best.config_name}={best.median_us:.0f}us vs unfused={baseline_us:.0f}us)"
+                    )
+                return None, baseline_us
+        except Exception as exc:
+            logger.debug("GptOss QuACK fwd baseline bench skipped: %s", exc)
+    return best, baseline_us
+
+
+def _build_and_probe_fwd_op(
+    *,
+    has_bias: bool,
+    store_d: bool,
+    use_gather_a: bool,
+    device: torch.device,
+    dtype: torch.dtype,
+    bias_dtype: torch.dtype | None,
+    num_experts: int,
+    hidden: int,
+    intermediate: int,
+    m_bucket: int = 4096,
+    baseline_fn=None,
+    skip_reasons: list[str] | None = None,
+) -> _ResolvedEpiOp | None:
+    """Probe SM90 fused FC1 epilogue across distinct buffers, dynamic shapes (4x expansion), changing ``stride(0)``,
+    empty experts, and clamp boundaries, then select the fastest tile at ``m_bucket``."""
+    verified = _verify_fwd_candidates(
+        has_bias=has_bias,
+        store_d=store_d,
+        use_gather_a=use_gather_a,
+        device=device,
+        dtype=dtype,
+        bias_dtype=bias_dtype,
+        skip_reasons=skip_reasons,
+    )
+    best, _ = _select_best_fwd_for_bucket(
+        verified,
+        device=device,
+        dtype=dtype,
+        bias_dtype=bias_dtype,
+        num_experts=num_experts,
+        hidden=hidden,
+        intermediate=intermediate,
+        m_bucket=m_bucket,
+        baseline_fn=baseline_fn,
+        skip_reasons=skip_reasons,
+    )
     return best
 
 
-def _build_and_probe_bwd_op(
+def _verify_bwd_candidates(
     *,
     has_bias: bool,
     use_gather_a: bool,
     device: torch.device,
     dtype: torch.dtype,
-    num_experts: int,
-    hidden: int,
-    intermediate: int,
     skip_reasons: list[str] | None = None,
-) -> _ResolvedEpiOp | None:
-    """Probe SM90 fused backward ``dswiglu_oai_moe_mod`` across distinct buffers, dynamic shapes (4x expansion),
-    changing ``stride(0)``, empty experts, and clamp boundaries (``|x| > 7.0``, ``|y| > 7.0``)."""
+) -> tuple[_VerifiedEpiCandidate, ...]:
+    """Compile and parity-verify SM90 fused backward ``dswiglu_oai_moe_mod`` candidates once per geometry across
+    distinct buffers, dynamic shapes (4x expansion), changing ``stride(0)``, empty experts, and clamp boundaries."""
     mod = gptoss_dswiglu_oai_moe_mod if has_bias else gptoss_dswiglu_oai_moe_nobias_mod
     if mod is None:
         if skip_reasons is not None:
             skip_reasons.append("mod_unavailable")
-        return None
+        return ()
     specs = (
         (24, [16, 0, 16], 144),
         (24, [16, 0, 16], 128),
@@ -561,7 +675,6 @@ def _build_and_probe_bwd_op(
         if not use_gather_a:
             g_in = g_in.index_select(0, a_idx.long()).contiguous()
         w2 = torch.randn((probe_experts, probe_w, probe_h), device=device, dtype=dtype, generator=gen) * 0.4
-        # Include saturated preact values well past +-7.0 to verify exact clamp gradient zeroing.
         preact = torch.randn((total, 2 * probe_w), device=device, dtype=dtype, generator=gen) * 6.0
         score = torch.rand((total,), device=device, dtype=torch.float32, generator=gen) * 0.8 + 0.1
         cases.append((offs, cu_offs, a_idx if use_gather_a else None, g_in, w2, preact, score))
@@ -570,26 +683,9 @@ def _build_and_probe_bwd_op(
     atol_act = 8e-2 if dtype == torch.bfloat16 else 8e-3
     rtol_red = 3e-2 if dtype == torch.bfloat16 else 1e-2
     atol_red = 2e-1 if dtype == torch.bfloat16 else 2e-2
-    # w2 is already physically stored as [E, N=intermediate, K=hidden] contiguous, matching b_kn=False directly.
     b_kn = False
 
-    bench_per_e = 256
-    bench_total = bench_per_e * max(1, num_experts)
-    bench_tokens = max(512, bench_total)
-    bench_offs = torch.arange(1, num_experts + 1, device=device, dtype=torch.int32) * bench_per_e
-    bench_cu = F.pad(bench_offs, (1, 0)).to(torch.int32)
-    bench_idx = torch.arange(bench_total, device=device, dtype=torch.int32) % bench_tokens if use_gather_a else None
-    bench_g_full = torch.randn(
-        (bench_tokens if use_gather_a else bench_total, hidden + 16), device=device, dtype=dtype
-    )
-    bench_g = bench_g_full[:, :hidden] if use_gather_a else bench_g_full[:, :hidden].contiguous()
-    bench_w2 = torch.randn((num_experts, intermediate, hidden), device=device, dtype=dtype) * 0.02
-    bench_pre = torch.randn((bench_total, 2 * intermediate), device=device, dtype=dtype)
-    bench_score = torch.rand((bench_total,), device=device, dtype=torch.float32)
-    bench_dh = torch.empty_like(bench_pre)
-    bench_aprime = torch.empty((bench_total, intermediate), device=device, dtype=dtype)
-
-    best: _ResolvedEpiOp | None = None
+    verified: list[_VerifiedEpiCandidate] = []
     for cfg_name, tm, tn, cm, cn, pp in _SM90_EPI_TILE_SPECS:
         try:
             cfg = _GemmConfig(tile_m=tm, tile_n=tn, cluster_m=cm, cluster_n=cn, pingpong=pp)
@@ -657,7 +753,6 @@ def _build_and_probe_bwd_op(
                     )
                     break
                 if has_bias and db1_got is not None and ref_db1 is not None:
-                    # Empty expert (index 1) MUST be exactly zero.
                     if db1_got[1].abs().max().item() != 0.0:
                         parity_ok = False
                         fail_reason = f"case{case_idx} empty_expert_db1={db1_got[1].abs().max().item():.4g}"
@@ -672,92 +767,225 @@ def _build_and_probe_bwd_op(
                     skip_reasons.append(f"{cfg_name}: {fail_reason}")
                 logger.debug("GptOss QuACK bwd epilogue candidate %s failed parity: %s", cfg_name, fail_reason)
                 continue
-
-            # Compile and benchmark at live EP geometry.
-            bench_epi: dict[str, Any] = {"postact": bench_aprime, "score": bench_score}
-            bench_sinks = mod._alloc_sinks(
-                bench_epi, (bench_total,), intermediate, cfg, device, False, num_seqs=num_experts
-            )
-            bench_b = bench_w2.transpose(-1, -2) if b_kn else bench_w2
-            live_plan = mod.gemm(
-                bench_g,
-                bench_b,
-                bench_dh,
-                bench_pre,
-                epi_args=bench_epi,
-                tile_M=cfg.tile_m,
-                tile_N=cfg.tile_n,
-                cluster_M=cfg.cluster_m,
-                cluster_N=cfg.cluster_n,
-                pingpong=cfg.pingpong,
-                persistent=True,
-                is_dynamic_persistent=False,
-                max_swizzle_size=cfg.max_swizzle_size,
-                cu_seqlens_m=bench_cu,
-                A_idx=bench_idx,
-                b_kn=b_kn,
-                use_tma_gather=cfg.use_tma_gather,
-                _launch=False,
-            )
-            for _ in range(2):
-                _run_gemm_epi_plan(
-                    live_plan,
-                    bench_g,
-                    bench_b,
-                    bench_dh,
-                    bench_pre,
-                    bench_epi,
-                    cu_seqlens_m=bench_cu,
-                    A_idx=bench_idx,
+            verified.append(
+                _VerifiedEpiCandidate(
+                    mod=mod,
+                    plan=probe_plan,
+                    config=cfg,
+                    config_name=cfg_name,
+                    b_kn=b_kn,
+                    use_gather_a=use_gather_a,
+                    has_bias=has_bias,
+                    store_d=True,
                 )
-                mod._finalize_sink("dscore", bench_sinks["dscore"], bench_cu, live_plan)
-                if has_bias:
-                    mod._finalize_sink("dbias_g", bench_sinks["dbias_g"], bench_cu, live_plan)
-                    mod._finalize_sink("dbias_u", bench_sinks["dbias_u"], bench_cu, live_plan)
-            torch.cuda.synchronize(device)
-            times = []
-            for _ in range(5):
-                s_evt = torch.cuda.Event(enable_timing=True)
-                e_evt = torch.cuda.Event(enable_timing=True)
-                s_evt.record()
-                _run_gemm_epi_plan(
-                    live_plan,
-                    bench_g,
-                    bench_b,
-                    bench_dh,
-                    bench_pre,
-                    bench_epi,
-                    cu_seqlens_m=bench_cu,
-                    A_idx=bench_idx,
-                )
-                mod._finalize_sink("dscore", bench_sinks["dscore"], bench_cu, live_plan)
-                if has_bias:
-                    mod._finalize_sink("dbias_g", bench_sinks["dbias_g"], bench_cu, live_plan)
-                    mod._finalize_sink("dbias_u", bench_sinks["dbias_u"], bench_cu, live_plan)
-                e_evt.record()
-                torch.cuda.synchronize(device)
-                times.append(s_evt.elapsed_time(e_evt) * 1000.0)
-            times.sort()
-            med_us = times[len(times) // 2]
-            cand = _ResolvedEpiOp(
-                mod=mod,
-                plan=live_plan,
-                config=cfg,
-                config_name=cfg_name,
-                b_kn=b_kn,
-                use_gather_a=use_gather_a,
-                has_bias=has_bias,
-                store_d=True,
-                median_us=med_us,
             )
-            if best is None or cand.median_us < best.median_us:
-                best = cand
         except Exception as exc:
             if skip_reasons is not None:
                 skip_reasons.append(f"{cfg_name}: {type(exc).__name__}: {exc}")
             logger.debug("GptOss QuACK bwd epilogue candidate %s skipped: %s", cfg_name, exc)
             continue
+    return tuple(verified)
+
+
+def _select_best_bwd_for_bucket(
+    candidates: tuple[_VerifiedEpiCandidate, ...],
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    bias_dtype: torch.dtype | None,
+    num_experts: int,
+    hidden: int,
+    intermediate: int,
+    m_bucket: int,
+    baseline_fn=None,
+    skip_reasons: list[str] | None = None,
+) -> tuple[_ResolvedEpiOp | None, float | None]:
+    """Benchmark parity-verified backward epilogue candidates (including sink finalize + bias interleave) at
+    ``m_bucket`` head-to-head against ``baseline_fn`` and fail closed unless strictly faster."""
+    if not candidates:
+        return None, None
+    c0 = candidates[0]
+    use_gather_a = c0.use_gather_a
+    has_bias = c0.has_bias
+    bench_per_e = max(32, m_bucket // max(1, num_experts))
+    bench_total = bench_per_e * max(1, num_experts)
+    bench_tokens = max(512, bench_total // 2) if use_gather_a else bench_total
+    bench_offs = torch.arange(1, num_experts + 1, device=device, dtype=torch.int32) * bench_per_e
+    bench_cu = F.pad(bench_offs, (1, 0)).to(torch.int32)
+    bench_eids = torch.arange(bench_total, device=device, dtype=torch.long) // bench_per_e
+    bench_idx = torch.arange(bench_total, device=device, dtype=torch.int32) % bench_tokens if use_gather_a else None
+    bench_g_full = torch.randn(
+        (bench_tokens if use_gather_a else bench_total, hidden + 16), device=device, dtype=dtype
+    )
+    bench_g = bench_g_full[:, :hidden] if use_gather_a else bench_g_full[:, :hidden].contiguous()
+    bench_w2 = torch.randn((num_experts, intermediate, hidden), device=device, dtype=dtype) * 0.02
+    bench_b1 = (
+        torch.randn((num_experts, 2 * intermediate), device=device, dtype=bias_dtype or dtype) * 0.02
+        if has_bias
+        else None
+    )
+    bench_pre = torch.randn((bench_total, 2 * intermediate), device=device, dtype=dtype)
+    bench_score = torch.rand((bench_total,), device=device, dtype=torch.float32)
+    bench_dh = torch.empty_like(bench_pre)
+    bench_aprime = torch.empty((bench_total, intermediate), device=device, dtype=dtype)
+
+    best: _ResolvedEpiOp | None = None
+    for cand in candidates:
+        try:
+            bench_b = bench_w2.transpose(-1, -2) if cand.b_kn else bench_w2
+
+            def _run_one(_c=cand, _b=bench_b):
+                epi_vals: dict[str, Any] = {"postact": bench_aprime, "score": bench_score}
+                sinks = _c.mod._alloc_sinks(
+                    epi_vals, (bench_total,), intermediate, _c.config, device, False, num_seqs=num_experts
+                )
+                _run_gemm_epi_plan(
+                    _c.plan,
+                    bench_g,
+                    _b,
+                    bench_dh,
+                    bench_pre,
+                    epi_vals,
+                    cu_seqlens_m=bench_cu,
+                    A_idx=bench_idx,
+                )
+                _c.mod._finalize_sink("dscore", sinks["dscore"], bench_cu, _c.plan)
+                if has_bias:
+                    dbg = _c.mod._finalize_sink("dbias_g", sinks["dbias_g"], bench_cu, _c.plan)
+                    dbu = _c.mod._finalize_sink("dbias_u", sinks["dbias_u"], bench_cu, _c.plan)
+                    torch.stack((dbg, dbu), dim=-1).flatten(-2, -1)
+
+            med_us = _time_cuda_median_us(device, _run_one)
+            resolved = _ResolvedEpiOp(
+                mod=cand.mod,
+                plan=cand.plan,
+                config=cand.config,
+                config_name=cand.config_name,
+                b_kn=cand.b_kn,
+                use_gather_a=cand.use_gather_a,
+                has_bias=cand.has_bias,
+                store_d=True,
+                median_us=med_us,
+            )
+            if best is None or resolved.median_us < best.median_us:
+                best = resolved
+        except Exception as exc:
+            if skip_reasons is not None:
+                skip_reasons.append(f"{cand.config_name}: {type(exc).__name__}: {exc}")
+            logger.debug("GptOss QuACK bwd epilogue bench %s skipped at M=%d: %s", cand.config_name, bench_total, exc)
+            continue
+
+    baseline_us: float | None = None
+    if best is not None and baseline_fn is not None:
+        try:
+            idx_base = (
+                bench_idx if bench_idx is not None else torch.arange(bench_total, device=device, dtype=torch.int32)
+            )
+            baseline_us = _time_cuda_median_us(
+                device,
+                lambda: baseline_fn(
+                    bench_g, bench_w2, bench_pre, bench_b1, bench_score, bench_offs, bench_cu, idx_base, bench_eids
+                ),
+            )
+            if not _quack_epilogue_forced() and best.median_us >= _EPILOGUE_WIN_RATIO * baseline_us:
+                if skip_reasons is not None:
+                    skip_reasons.append(
+                        f"unfused_faster({best.config_name}={best.median_us:.0f}us vs unfused={baseline_us:.0f}us)"
+                    )
+                return None, baseline_us
+        except Exception as exc:
+            logger.debug("GptOss QuACK bwd baseline bench skipped: %s", exc)
+    return best, baseline_us
+
+
+def _build_and_probe_bwd_op(
+    *,
+    has_bias: bool,
+    use_gather_a: bool,
+    device: torch.device,
+    dtype: torch.dtype,
+    num_experts: int,
+    hidden: int,
+    intermediate: int,
+    m_bucket: int = 4096,
+    bias_dtype: torch.dtype | None = None,
+    baseline_fn=None,
+    skip_reasons: list[str] | None = None,
+) -> _ResolvedEpiOp | None:
+    """Probe SM90 fused backward ``dswiglu_oai_moe_mod`` across distinct buffers, dynamic shapes (4x expansion),
+    changing ``stride(0)``, empty experts, and clamp boundaries, then select the fastest tile at ``m_bucket``."""
+    verified = _verify_bwd_candidates(
+        has_bias=has_bias,
+        use_gather_a=use_gather_a,
+        device=device,
+        dtype=dtype,
+        skip_reasons=skip_reasons,
+    )
+    best, _ = _select_best_bwd_for_bucket(
+        verified,
+        device=device,
+        dtype=dtype,
+        bias_dtype=bias_dtype,
+        num_experts=num_experts,
+        hidden=hidden,
+        intermediate=intermediate,
+        m_bucket=m_bucket,
+        baseline_fn=baseline_fn,
+        skip_reasons=skip_reasons,
+    )
     return best
+
+
+def _get_verified_fwd_candidates(
+    geom_key: tuple,
+    *,
+    has_bias: bool,
+    store_d: bool,
+    use_gather_a: bool,
+    device: torch.device,
+    dtype: torch.dtype,
+    bias_dtype: torch.dtype | None,
+    skip_reasons: list[str] | None = None,
+) -> tuple[_VerifiedEpiCandidate, ...]:
+    ckey = (geom_key, store_d, use_gather_a)
+    cached = _VERIFIED_FWD_CACHE.get(ckey)
+    if cached is not None:
+        return cached
+    verified = _verify_fwd_candidates(
+        has_bias=has_bias,
+        store_d=store_d,
+        use_gather_a=use_gather_a,
+        device=device,
+        dtype=dtype,
+        bias_dtype=bias_dtype,
+        skip_reasons=skip_reasons,
+    )
+    _VERIFIED_FWD_CACHE[ckey] = verified
+    return verified
+
+
+def _get_verified_bwd_candidates(
+    geom_key: tuple,
+    *,
+    has_bias: bool,
+    use_gather_a: bool,
+    device: torch.device,
+    dtype: torch.dtype,
+    skip_reasons: list[str] | None = None,
+) -> tuple[_VerifiedEpiCandidate, ...]:
+    ckey = (geom_key, use_gather_a)
+    cached = _VERIFIED_BWD_CACHE.get(ckey)
+    if cached is not None:
+        return cached
+    verified = _verify_bwd_candidates(
+        has_bias=has_bias,
+        use_gather_a=use_gather_a,
+        device=device,
+        dtype=dtype,
+        skip_reasons=skip_reasons,
+    )
+    _VERIFIED_BWD_CACHE[ckey] = verified
+    return verified
 
 
 def resolve_gptoss_quack_epilogue(
@@ -772,78 +1000,106 @@ def resolve_gptoss_quack_epilogue(
     alpha: float,
     limit: float,
     interleaved: bool,
+    n_sorted: int = 2048,
+    fc1_baseline_fn=None,
+    dx2_baseline_fn=None,
 ) -> GptOssQuackEpilogueBundle | None:
-    """Resolve and cache verified SM90 fused QuACK epilogue plans for the given GPT-OSS expert geometry."""
+    """Resolve and cache M-bucketed, baseline-gated SM90 fused QuACK epilogue plans for GPT-OSS experts."""
     if not supports_gptoss_quack_epilogue(device, dtype, alpha, limit, interleaved=interleaved):
         return None
-    key = (device, dtype, has_bias, bias_dtype if has_bias else None, num_experts, hidden, intermediate)
+    m_bucket = _quack_epilogue_m_bucket(n_sorted)
+    geom_key = (device, dtype, has_bias, bias_dtype if has_bias else None, num_experts, hidden, intermediate)
+    key = (geom_key, m_bucket)
     if key in _EPILOGUE_BUNDLE_CACHE:
         return _EPILOGUE_BUNDLE_CACHE[key]
 
     fwd_reasons: list[str] = []
-    # Probe gather_A=True first (eliminates input gather copy); fall back to gather_A=False if gather_A fails.
-    fwd_store_d = _build_and_probe_fwd_op(
+    fwd_cands = _get_verified_fwd_candidates(
+        geom_key,
         has_bias=has_bias,
         store_d=True,
         use_gather_a=True,
         device=device,
         dtype=dtype,
         bias_dtype=bias_dtype,
-        num_experts=num_experts,
-        hidden=hidden,
-        intermediate=intermediate,
         skip_reasons=fwd_reasons,
     )
-    if fwd_store_d is None:
-        fwd_store_d = _build_and_probe_fwd_op(
+    if not fwd_cands:
+        fwd_cands = _get_verified_fwd_candidates(
+            geom_key,
             has_bias=has_bias,
             store_d=True,
             use_gather_a=False,
             device=device,
             dtype=dtype,
             bias_dtype=bias_dtype,
-            num_experts=num_experts,
-            hidden=hidden,
-            intermediate=intermediate,
             skip_reasons=fwd_reasons,
         )
+    fwd_store_d, fwd_base_us = _select_best_fwd_for_bucket(
+        fwd_cands,
+        device=device,
+        dtype=dtype,
+        bias_dtype=bias_dtype,
+        num_experts=num_experts,
+        hidden=hidden,
+        intermediate=intermediate,
+        m_bucket=m_bucket,
+        baseline_fn=fc1_baseline_fn,
+        skip_reasons=fwd_reasons,
+    )
 
     fwd_no_d = None
     if fwd_store_d is not None:
-        fwd_no_d = _build_and_probe_fwd_op(
+        nod_cands = _get_verified_fwd_candidates(
+            geom_key,
             has_bias=has_bias,
             store_d=False,
             use_gather_a=fwd_store_d.use_gather_a,
             device=device,
             dtype=dtype,
             bias_dtype=bias_dtype,
+        )
+        fwd_no_d, _ = _select_best_fwd_for_bucket(
+            nod_cands,
+            device=device,
+            dtype=dtype,
+            bias_dtype=bias_dtype,
             num_experts=num_experts,
             hidden=hidden,
             intermediate=intermediate,
+            m_bucket=m_bucket,
         )
 
     bwd_reasons: list[str] = []
-    bwd_dx2 = _build_and_probe_bwd_op(
+    bwd_cands = _get_verified_bwd_candidates(
+        geom_key,
         has_bias=has_bias,
         use_gather_a=True,
         device=device,
         dtype=dtype,
-        num_experts=num_experts,
-        hidden=hidden,
-        intermediate=intermediate,
         skip_reasons=bwd_reasons,
     )
-    if bwd_dx2 is None:
-        bwd_dx2 = _build_and_probe_bwd_op(
+    if not bwd_cands:
+        bwd_cands = _get_verified_bwd_candidates(
+            geom_key,
             has_bias=has_bias,
             use_gather_a=False,
             device=device,
             dtype=dtype,
-            num_experts=num_experts,
-            hidden=hidden,
-            intermediate=intermediate,
             skip_reasons=bwd_reasons,
         )
+    bwd_dx2, bwd_base_us = _select_best_bwd_for_bucket(
+        bwd_cands,
+        device=device,
+        dtype=dtype,
+        bias_dtype=bias_dtype,
+        num_experts=num_experts,
+        hidden=hidden,
+        intermediate=intermediate,
+        m_bucket=m_bucket,
+        baseline_fn=dx2_baseline_fn,
+        skip_reasons=bwd_reasons,
+    )
 
     bundle = GptOssQuackEpilogueBundle(
         fwd_store_d=fwd_store_d,
@@ -851,47 +1107,39 @@ def resolve_gptoss_quack_epilogue(
         bwd_dx2=bwd_dx2,
         fwd_verified=fwd_store_d is not None,
         bwd_verified=bwd_dx2 is not None,
+        m_bucket=m_bucket,
     )
-    if not bundle.fwd_verified and not bundle.bwd_verified:
-        _EPILOGUE_BUNDLE_CACHE[key] = None
-        if key not in _EPILOGUE_LOGGED:
-            _EPILOGUE_LOGGED.add(key)
-            logger.warning(
-                "GptOss QuACK fused SM90 SwiGLU epilogue unavailable on %s (E=%d, H=%d, M=%d, bias=%s): "
-                "fc1_fwd=[%s], dx2_bwd=[%s]",
-                dtype,
-                num_experts,
-                hidden,
-                intermediate,
-                has_bias,
-                "; ".join(fwd_reasons[:2]),
-                "; ".join(bwd_reasons[:2]),
-            )
-        return None
-    _EPILOGUE_BUNDLE_CACHE[key] = bundle
     if key not in _EPILOGUE_LOGGED:
         _EPILOGUE_LOGGED.add(key)
+        fwd_cmp = f" vs unfused {fwd_base_us:.0f}us" if fwd_base_us is not None else ""
+        bwd_cmp = f" vs unfused {bwd_base_us:.0f}us" if bwd_base_us is not None else ""
         fwd_desc = (
             f"{'gather' if fwd_store_d.use_gather_a else 'plain'}:{fwd_store_d.config_name} "
-            f"({fwd_store_d.median_us:.0f}us)"
+            f"({fwd_store_d.median_us:.0f}us{fwd_cmp})"
             if fwd_store_d is not None
-            else f"off ({'; '.join(fwd_reasons[:2]) or 'skipped'})"
+            else f"off ({'; '.join(fwd_reasons[-1:]) or 'skipped'})"
         )
         bwd_desc = (
-            f"{'gather' if bwd_dx2.use_gather_a else 'plain'}:{bwd_dx2.config_name} ({bwd_dx2.median_us:.0f}us)"
+            f"{'gather' if bwd_dx2.use_gather_a else 'plain'}:{bwd_dx2.config_name} "
+            f"({bwd_dx2.median_us:.0f}us{bwd_cmp})"
             if bwd_dx2 is not None
-            else f"off ({'; '.join(bwd_reasons[:2]) or 'skipped'})"
+            else f"off ({'; '.join(bwd_reasons[-1:]) or 'skipped'})"
         )
         logger.info(
-            "GptOss QuACK fused SM90 SwiGLU epilogue active on %s (E=%d, H=%d, M=%d, bias=%s): fc1_fwd=%s, dx2_bwd=%s",
+            "GptOss QuACK SM90 SwiGLU epilogue on %s (E=%d, H=%d, M=%d, bias=%s, bucket_m=%d): fc1_fwd=%s, dx2_bwd=%s",
             dtype,
             num_experts,
             hidden,
             intermediate,
             has_bias,
+            m_bucket,
             fwd_desc,
             bwd_desc,
         )
+    if not bundle.fwd_verified and not bundle.bwd_verified:
+        _EPILOGUE_BUNDLE_CACHE[key] = None
+        return None
+    _EPILOGUE_BUNDLE_CACHE[key] = bundle
     return bundle
 
 
