@@ -6685,13 +6685,13 @@ def test_wave8_inkling2_quack_epilogue_math_layouts_and_sonic_wiring(monkeypatch
             torch.testing.assert_close(tw_o.grad, tw_b.grad, rtol=1e-4, atol=1e-4)
 
 
-def test_wave9_prefetch_batch_flags_caches_and_detects_ignored():
-    """``_prefetch_batch_flags`` batches ignored-label, unpadded-mask, and packed-position checks into one transfer
-    and caches ``_MASK_ALL_ONES_ATTR`` / ``_RESTARTS_ATTR`` while respecting ``_halo_graph_force_pos``."""
+def test_prefetch_batch_metadata_caches_and_compacts(monkeypatch):
+    """The previous flag-only path compacts labels and leaves forced graph positions uncached."""
+    monkeypatch.setenv("HALO_INKLING2_FULL_ATTENTION_GRAPHS", "0")
     labels_dense = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
     mask_full = torch.ones((1, 4), dtype=torch.long)
     pos_single = torch.arange(4, dtype=torch.long).unsqueeze(0)
-    assert inkling2_family._prefetch_batch_flags(labels_dense, mask_full, pos_single) is False
+    assert inkling2_family._prefetch_batch_metadata(labels_dense, mask_full, pos_single) is None
     assert getattr(mask_full, inkling2_family._MASK_ALL_ONES_ATTR) is True
     assert getattr(pos_single, inkling2_family._RESTARTS_ATTR) is False
     assert inkling2_family._attention_mask_is_unpadded(mask_full) is True
@@ -6699,7 +6699,8 @@ def test_wave9_prefetch_batch_flags_caches_and_detects_ignored():
     labels_masked = torch.tensor([[1, -100, 3, 4]], dtype=torch.long)
     mask_padded = torch.tensor([[1, 1, 1, 0]], dtype=torch.long)
     pos_packed = torch.tensor([[0, 1, 0, 1]], dtype=torch.long)
-    assert inkling2_family._prefetch_batch_flags(labels_masked, mask_padded, pos_packed) is True
+    idx = inkling2_family._prefetch_batch_metadata(labels_masked, mask_padded, pos_packed)
+    torch.testing.assert_close(idx, torch.tensor([1, 2]), rtol=0, atol=0)
     assert getattr(mask_padded, inkling2_family._MASK_ALL_ONES_ATTR) is False
     assert getattr(pos_packed, inkling2_family._RESTARTS_ATTR) is True
     assert inkling2_family._attention_mask_is_unpadded(mask_padded) is False
@@ -6707,7 +6708,7 @@ def test_wave9_prefetch_batch_flags_caches_and_detects_ignored():
     # Static CUDA-graph position buffer marked _halo_graph_force_pos must NOT be cached.
     pos_forced = torch.tensor([[0, 1, 0, 1]], dtype=torch.long)
     pos_forced._halo_graph_force_pos = True
-    assert inkling2_family._prefetch_batch_flags(labels_dense, None, pos_forced) is False
+    assert inkling2_family._prefetch_batch_metadata(labels_dense, None, pos_forced) is None
     assert not hasattr(pos_forced, inkling2_family._RESTARTS_ATTR)
 
 

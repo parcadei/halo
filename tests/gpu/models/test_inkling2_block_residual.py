@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import torch
 from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentionResidual
 
+from halo.kernels.inkling2_residual import inkling2_attention_residual, inkling2_attention_residual_history_scope
 from halo.models.families.inkling2 import UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD, _block_attention_residual_forward
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
@@ -62,11 +63,43 @@ def check_matches_upstream_in_no_more_memory(num_queries: int) -> None:
     assert toolkit[3] <= upstream[3], f"the toolkit residual peaks at {toolkit[3]:.2f} GiB, upstream {upstream[3]:.2f}"
 
 
+def check_history_parity() -> None:
+    generator = torch.Generator(device=DEV).manual_seed(42)
+    blocks = torch.randn(1, 64, 3, 2304, device=DEV, dtype=torch.bfloat16, generator=generator).requires_grad_()
+    first = torch.randn(1, 64, 2304, device=DEV, generator=generator).requires_grad_()
+    second = torch.randn(1, 64, 2304, device=DEV, generator=generator).requires_grad_()
+    query = torch.randn(3, 2304, device=DEV, generator=generator).requires_grad_()
+    norm = torch.randn(3, 2304, device=DEV, dtype=torch.bfloat16, generator=generator).requires_grad_()
+
+    def pair(enabled: bool):
+        with inkling2_attention_residual_history_scope(enabled=enabled):
+            outputs = tuple(
+                inkling2_attention_residual(
+                    blocks,
+                    partial,
+                    query,
+                    1e-6,
+                    norm_weights=norm,
+                    norm_eps=1e-6,
+                    out_dtype=torch.bfloat16,
+                    q_first=True,
+                )
+                for partial in (first, second)
+            )
+        grads = torch.autograd.grad(
+            sum(o.float().square().sum() for o in outputs), (blocks, first, second, query, norm)
+        )
+        return outputs, grads
+
+    torch.testing.assert_close(pair(True), pair(False), rtol=0, atol=0)
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_block_residual", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     record_check(checks, "one_query", lambda: check_matches_upstream_in_no_more_memory(1))
     record_check(checks, "three_queries", lambda: check_matches_upstream_in_no_more_memory(3))
+    record_check(checks, "history_parity", check_history_parity)
     return {"checks": checks}
 
 

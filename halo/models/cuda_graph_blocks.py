@@ -44,6 +44,7 @@ _DEFAULT_WARMUP_ITERS = 2
 _DEFAULT_MIN_FREE_GB = 20.0
 _DEFAULT_MAX_TOKENS = 4096
 _DEFAULT_MONOLITHIC_MAX_TOKENS = 8192
+INKLING2_SEAM_MAX_TOKENS = 4096
 _EST_POOL_PER_X_BYTES_MULT = 50
 # Measured live on Hopper H200 (139.8 GiB) Inkling-2-Mini 48-call eager TIER_0: 29.43 GiB at 4k (~34.9x sum(x_bytes))
 # and 54.91 GiB at 8k (~32.5x sum(x_bytes)). Monolithic / segment capture eliminates the 96 piecewise d_block_states
@@ -1499,6 +1500,97 @@ class MonolithicBackboneSignature:
     device: torch.device
 
 
+class Inkling2SeamGraph:
+    """One optional graph pair with exact signatures and bounded lifetime."""
+
+    def __init__(self, name: str, *, single_output: bool = True) -> None:
+        self._name = name
+        self._single_output = single_output
+        self._signature: object = None
+        self._slot: _StaticGraphSlot | None = None
+        self._capture_fn: Callable | None = None
+        self._attempted = False
+        self._in_flight = False
+        self._generation = 0
+
+    def try_run(
+        self,
+        signature: object,
+        fn: Callable[..., torch.Tensor | tuple[torch.Tensor, ...]],
+        inputs: tuple[torch.Tensor, ...],
+        params: tuple[nn.Parameter, ...] = (),
+        *,
+        linked: int = 0,
+        extra_bytes: int = 0,
+    ) -> torch.Tensor | tuple[torch.Tensor, ...] | None:
+        device = inputs[0].device
+        if (
+            device.type != "cuda"
+            or self._in_flight
+            or not torch.is_grad_enabled()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        ac = torch.is_autocast_enabled("cuda")
+        ac_dtype = torch.get_autocast_dtype("cuda") if ac else None
+        capture_key = (signature, ac, ac_dtype)
+        if self._slot is None and not self._attempted:
+            self._attempted = True
+            try:
+                free, _ = torch.cuda.mem_get_info(device)
+                if free < _min_free_capture_bytes() + extra_bytes:
+                    return None
+                static = tuple(
+                    (t.detach() if idx < linked else t.detach().clone()).requires_grad_(t.requires_grad)
+                    for idx, t in enumerate(inputs)
+                )
+                (self._slot,) = _capture_slots_two_phase(
+                    specs=((fn, static, params, self._single_output),),
+                    autocast_enabled=ac,
+                    autocast_dtype=ac_dtype,
+                    device=device,
+                )
+                self._signature = capture_key
+                self._capture_fn = fn
+            except Exception as exc:
+                logger.warning("Inkling 2 %s graph capture failed; using eager execution: %s", self._name, exc)
+                return None
+        slot = self._slot
+        if slot is None or capture_key != self._signature or len(inputs) != len(slot.static_user_inputs):
+            return None
+        if any(
+            live.shape != static.shape
+            or live.dtype != static.dtype
+            or live.device != static.device
+            or live.requires_grad != static.requires_grad
+            or (idx < linked and live.data_ptr() != static.data_ptr())
+            for idx, (live, static) in enumerate(zip(inputs, slot.static_user_inputs, strict=True))
+        ):
+            return None
+        result = _StaticGraphSlotFn.apply(slot, (1 << linked) - 1, *inputs, *params)
+        if self._single_output:
+            return result
+
+        # Unlinked outputs can outlive the caller and are overwritten on the next replay.
+        loss, accuracy = result
+        if loss.grad_fn is not None:
+            self._generation += 1
+            generation = self._generation
+            self._in_flight = True
+            weakref.finalize(loss.grad_fn, self._release, generation)
+            loss.register_hook(lambda _grad: self._release_after_backward(generation))
+        return loss.clone(), accuracy.detach().clone()
+
+    def _release(self, generation: int) -> None:
+        if generation == self._generation:
+            self._in_flight = False
+
+    def _release_after_backward(self, generation: int) -> None:
+        if generation != self._generation:
+            raise RuntimeError("Inkling 2 head graph backward cannot reuse a step overwritten by a later replay.")
+        torch.autograd.Variable._execution_engine.queue_callback(lambda: self._release(generation))
+
+
 @dataclass(frozen=True)
 class MonolithicBuildPlan:
     """Segment specs, zero-copy carry links, and optional eager full-attention seams built for one backbone."""
@@ -1513,7 +1605,7 @@ class MonolithicBuildPlan:
         ...,
     ]
     fwd_input_links: dict[int, tuple[tuple[int, int, int], ...]]
-    seam_runners: tuple[Callable[..., torch.Tensor], ...]
+    seam_runners: tuple[Callable[[torch.Tensor], Callable[..., torch.Tensor]], ...]
     seam_carry_counts: tuple[int, ...]
     num_calls: int
     compressed_calls: tuple[int, ...]
@@ -1550,7 +1642,7 @@ class Inkling2MonolithicBackboneRunner:
 
         self._param_guards: tuple[tuple[nn.Parameter | torch.Tensor, int, bool], ...] = ()
         self._slots: tuple[_StaticGraphSlot, ...] = ()
-        self._seam_runners: tuple[Callable[..., torch.Tensor], ...] = ()
+        self._seam_runners: tuple[Callable[[torch.Tensor], Callable[..., torch.Tensor]], ...] = ()
         self._seam_carry_counts: tuple[int, ...] = ()
         self._shared_pos_ids: torch.Tensor | None = None
         self._shared_pos_i32: torch.Tensor | None = None
@@ -1786,17 +1878,18 @@ class Inkling2MonolithicBackboneRunner:
         return True
 
     def _replay_captured(self, inputs_embeds: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        seams = tuple(prepare(position_ids) for prepare in self._seam_runners)
         pos_arg = self._copy_shared_pos(position_ids)
         slots = self._slots
         slot0 = slots[0]
         # Segment 0: user inputs are (inputs_embeds, pos_arg); pos_arg already copied in-place (skip bit 1).
         out = _StaticGraphSlotFn.apply(slot0, 1 << 1, inputs_embeds, pos_arg, *slot0.trainable_params)
 
-        for seam_idx, seam_fn in enumerate(self._seam_runners):
+        for seam_idx, seam_fn in enumerate(seams):
             assert isinstance(out, tuple) and len(out) >= 5
             q_s, k_s, v_s, r_s, sinks = out[0], out[1], out[2], out[3], out[4]
             carry = out[5:]
-            attn_out = seam_fn(q_s, k_s, v_s, r_s, sinks, position_ids)
+            attn_out = seam_fn(q_s, k_s, v_s, r_s, sinks)
             next_slot = slots[seam_idx + 1]
             # Segment seam_idx + 1 inputs: (attn_out, *carry, pos_arg). Carry tensors + pos_arg are zero-copy linked!
             n_carry = len(carry)

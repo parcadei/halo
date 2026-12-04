@@ -6,6 +6,7 @@ runs atomic-free bitwise-deterministic ``dQ``/``dR``/``dP``/``dK``/``dV`` backwa
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import importlib
 import inspect
 import logging
@@ -16,6 +17,7 @@ from dataclasses import dataclass
 import torch
 from torch.autograd.function import once_differentiable
 
+from halo.env import env_flag
 from halo.kernels.fp32_matmul import mm_fp32
 from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
 
@@ -41,6 +43,7 @@ _RECOMPUTE_BIAS_MIN_HEADROOM_BYTES = 8 << 30
 _RECOMPUTE_BIAS_HEADROOM_FRACTION = 0.12
 _BOUNDS_CACHE_ATTR = "_inkling2_relative_attn_bounds"
 _DISTANT_PLAN_CACHE_ATTR = "_inkling2_relative_attn_distant_plan"
+_DOCUMENT_STARTS_ATTR = "_inkling2_relative_attn_document_starts"
 _VALID_K_CACHE_ATTR = "_inkling2_relative_attn_valid_k"
 _DISTANT_FA_ENV = "HALO_INKLING2_DISTANT_FA"
 _CUTE_REL_ATTN_ENV = "HALO_INKLING2_CUTE_REL_ATTN"
@@ -189,6 +192,27 @@ class _DistantDocPlan:
 _EMPTY_DISTANT_PLAN = _DistantDocPlan("none", None, None, None, 0, 0)
 
 
+def inkling2_full_attention_graphs_enabled() -> bool:
+    return env_flag("HALO_INKLING2_FULL_ATTENTION_GRAPHS", default=True)
+
+
+def cache_inkling2_document_starts(position_ids: torch.Tensor, restart_flags: list[bool]) -> None:
+    """Store the host restart indices from the batch metadata transfer."""
+    width = position_ids.shape[-1] - 1
+    starts = ((),) * position_ids.shape[0]
+    if width > 0:
+        starts = tuple(
+            tuple(i + 1 for i, restart in enumerate(restart_flags[start : start + width]) if restart)
+            for start in range(0, len(restart_flags), width)
+        )
+    previous = getattr(position_ids, _DOCUMENT_STARTS_ATTR, None)
+    if previous is not None and previous[0] != position_ids._version:
+        position_ids.__dict__.pop(_BOUNDS_CACHE_ATTR, None)
+        position_ids.__dict__.pop(_DISTANT_PLAN_CACHE_ATTR, None)
+    position_ids._inkling2_restarts = any(starts)
+    setattr(position_ids, _DOCUMENT_STARTS_ATTR, (position_ids._version, starts))
+
+
 def _distant_doc_plan(
     position_ids: torch.Tensor,
     extent: int,
@@ -198,40 +222,50 @@ def _distant_doc_plan(
     """Derive and cache the distant-prefix plan for ``position_ids`` matching :func:`_document_bounds`."""
     if batch == 0 or seq_len <= extent:
         return _EMPTY_DISTANT_PLAN
-    cache = getattr(position_ids, _DISTANT_PLAN_CACHE_ATTR, None)
-    if cache is None:
-        cache = {}
+    version = position_ids._version if not position_ids.is_inference() else None
+    entry = getattr(position_ids, _DISTANT_PLAN_CACHE_ATTR, None)
+    if entry is None or entry[0] != version:
+        entry = (version, {})
         with contextlib.suppress(AttributeError, RuntimeError):
-            setattr(position_ids, _DISTANT_PLAN_CACHE_ATTR, cache)
+            setattr(position_ids, _DISTANT_PLAN_CACHE_ATTR, entry)
+    cache = entry[1]
     key = (extent, batch, seq_len)
     cached = cache.get(key)
     if cached is not None:
         return cached
 
     device = position_ids.device
-    # Reuse cached restart flag set by inkling2's short-convolution planner to avoid a second host sync.
-    if getattr(position_ids, "_inkling2_restarts", None) is False:
+    cached_starts = getattr(position_ids, _DOCUMENT_STARTS_ATTR, None)
+    starts = cached_starts[1] if cached_starts is not None and cached_starts[0] == version else None
+    if (starts is not None and not any(starts)) or (
+        cached_starts is None and getattr(position_ids, "_inkling2_restarts", None) is False
+    ):
         plan = _DistantDocPlan("dense", None, None, None, seq_len - extent, batch * (seq_len - extent))
         cache[key] = plan
         return plan
-    pos = position_ids.expand(batch, seq_len)
-    reset_mask = pos[:, 1:] == 0
-    if not bool(reset_mask.any().item()):
-        with contextlib.suppress(AttributeError, RuntimeError):
-            position_ids._inkling2_restarts = False
-        plan = _DistantDocPlan("dense", None, None, None, seq_len - extent, batch * (seq_len - extent))
-        cache[key] = plan
-        return plan
+    if starts is None:
+        reset_mask = position_ids.expand(batch, seq_len)[:, 1:] == 0
+        if not bool(reset_mask.any().item()):
+            with contextlib.suppress(AttributeError, RuntimeError):
+                position_ids._inkling2_restarts = False
+            plan = _DistantDocPlan("dense", None, None, None, seq_len - extent, batch * (seq_len - extent))
+            cache[key] = plan
+            return plan
+        starts = tuple(tuple(i + 1 for i in reset_row.nonzero().flatten().tolist()) for reset_row in reset_mask)
+        non_blocking = False
+    else:
+        non_blocking = True
+        if len(starts) == 1:
+            starts = starts * batch
 
     q_parts: list[torch.Tensor] = []
     kv_parts: list[torch.Tensor] = []
     cu_list = [0]
     max_dist = 0
-    for b in range(batch):
-        row_resets = torch.nonzero(reset_mask[b], as_tuple=False).squeeze(-1)
-        starts = [0] + [int(x) + 1 for x in row_resets.tolist()] + [seq_len]
+    for b, row_starts in enumerate(starts):
+        boundaries = (0, *row_starts, seq_len)
         row_offset = b * seq_len
-        for doc_start, doc_end in zip(starts[:-1], starts[1:], strict=True):
+        for doc_start, doc_end in zip(boundaries[:-1], boundaries[1:], strict=True):
             doc_len = doc_end - doc_start
             if doc_len <= extent:
                 continue
@@ -244,9 +278,9 @@ def _distant_doc_plan(
     if not q_parts:
         plan = _DistantDocPlan("none", None, None, None, 0, 0)
     else:
-        q_idx = torch.cat(q_parts).to(device=device, non_blocking=False)
-        kv_idx = torch.cat(kv_parts).to(device=device, non_blocking=False)
-        cu_seqlens = torch.tensor(cu_list, dtype=torch.int32, device=device)
+        q_idx = torch.cat(q_parts).to(device=device, non_blocking=non_blocking)
+        kv_idx = torch.cat(kv_parts).to(device=device, non_blocking=non_blocking)
+        cu_seqlens = torch.tensor(cu_list, dtype=torch.int32).to(device=device, non_blocking=non_blocking)
         plan = _DistantDocPlan("varlen", q_idx, kv_idx, cu_seqlens, max_dist, int(cu_list[-1]))
     cache[key] = plan
     return plan
@@ -6020,6 +6054,20 @@ class _Inkling2DistantPrefixRelativeAttention(torch.autograd.Function):
         )
 
 
+def _apply_distant_plan(
+    inputs: tuple[torch.Tensor, ...],
+    plan: _DistantDocPlan,
+    backend: _DistantFlashBackend | None,
+    scaling: float,
+    in_recompute: bool,
+    is_single_doc: bool,
+) -> torch.Tensor:
+    if plan.mode == "none":
+        return _Inkling2RelativeAttention.apply(*inputs, None, scaling, False, in_recompute, is_single_doc)
+    assert backend is not None
+    return _Inkling2DistantPrefixRelativeAttention.apply(*inputs, plan, backend, scaling, in_recompute)
+
+
 def inkling2_relative_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -6068,39 +6116,16 @@ def inkling2_relative_attention(
 
     if sliding_window is None and attention_mask is None and query.dtype in _DISTANT_FA_DTYPES:
         plan = _distant_doc_plan(position_ids, extent, b_size, seq_len)
-        if plan.mode == "none":
+        backend = None if plan.mode == "none" else _resolve_distant_flash_backend(query.device, query.dtype)
+        if plan.mode == "none" or backend is not None:
             first_key, last_query = _document_bounds(position_ids, extent, b_size, seq_len)
-            return _Inkling2RelativeAttention.apply(
-                query,
-                key,
-                value,
-                relative_states,
-                proj,
-                sinks,
-                first_key,
-                last_query,
-                None,
-                float(scaling),
-                False,
-                in_recompute,
-                is_single_doc,
-            )
-        backend = _resolve_distant_flash_backend(query.device, query.dtype)
-        if backend is not None:
-            first_local, last_local = _document_bounds(position_ids, extent, b_size, seq_len)
-            return _Inkling2DistantPrefixRelativeAttention.apply(
-                query,
-                key,
-                value,
-                relative_states,
-                proj,
-                sinks,
-                first_local,
-                last_local,
+            return _apply_distant_plan(
+                (query, key, value, relative_states, proj, sinks, first_key, last_query),
                 plan,
                 backend,
                 float(scaling),
                 in_recompute,
+                is_single_doc,
             )
 
     first_key, last_query = _document_bounds(position_ids, sliding_window, b_size, seq_len)
@@ -6121,6 +6146,63 @@ def inkling2_relative_attention(
         in_recompute,
         is_single_doc,
     )
+
+
+def prepare_inkling2_full_attention_graph(
+    position_ids: torch.Tensor,
+    proj: torch.Tensor,
+    scaling: float,
+    *,
+    seq_len: int,
+    dtype: torch.dtype,
+):
+    """Return the exact FA3 launch signature, device descriptors and graph callable, or None."""
+    if (
+        position_ids.shape != (1, seq_len)
+        or dtype not in _DISTANT_FA_DTYPES
+        or seq_len <= proj.shape[1]
+        or proj.is_inference()
+        or position_ids.is_inference()
+        or getattr(position_ids, "_halo_graph_force_pos", False)
+    ):
+        return None
+    staged = getattr(position_ids, _DOCUMENT_STARTS_ATTR, None)
+    if staged is None:
+        if getattr(position_ids, "_inkling2_restarts", None) is not False:
+            return None
+    elif staged[0] != position_ids._version:
+        return None
+    extent = proj.shape[1]
+    plan = _distant_doc_plan(position_ids, extent, 1, seq_len)
+    backend = None if plan.mode == "none" else _resolve_distant_flash_backend(position_ids.device, dtype)
+    if plan.mode != "none" and (backend is None or backend.name != "flash_attention_3"):
+        return None
+    first, last = _document_bounds(position_ids, extent, 1, seq_len)
+    tensors = (first, last)
+    if plan.mode == "varlen":
+        assert plan.q_idx is not None and plan.kv_idx is not None and plan.cu_seqlens is not None
+        tensors += (plan.q_idx, plan.kv_idx, plan.cu_seqlens)
+
+    # FA3 specializes its launch to these host sizes. The restart locations themselves are graph input data.
+    signature = (
+        plan.mode,
+        plan.max_seqlen,
+        plan.total_dist,
+        tuple(t.shape for t in tensors),
+        proj.data_ptr(),
+        proj._version if not proj.requires_grad else None,
+    )
+    plan = dataclasses.replace(plan, q_idx=None, kv_idx=None, cu_seqlens=None)
+
+    def run(q, k, v, relative, sinks, first, last, *packed):
+        live_plan = (
+            dataclasses.replace(plan, q_idx=packed[0], kv_idx=packed[1], cu_seqlens=packed[2]) if packed else plan
+        )
+        return _apply_distant_plan(
+            (q, k, v, relative, proj, sinks, first, last), live_plan, backend, scaling, False, False
+        )
+
+    return signature, tensors, run
 
 
 def warm_inkling2_relative_attn_kernels(

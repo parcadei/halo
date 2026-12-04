@@ -32,6 +32,67 @@ _LOG2E = tl.constexpr(1.4426950408889634) if triton is not None else 1.442695040
 _LN2 = tl.constexpr(0.6931471805599453) if triton is not None else 0.6931471805599453
 
 
+class SoftcapCESlab:
+    """Reusable fixed-shape scratch for one full-vocabulary softcap CE call.
+
+    The logits slab is bounded by ``chunk_rows`` instead of the complete token count. A caller may keep one
+    instance beside a CUDA graph so replay reuses all head work buffers. The slab is single-use until the matching
+    autograd backward releases it; a concurrent call falls back to the eager allocation path.
+    """
+
+    def __init__(
+        self,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+        hidden_dim: int,
+        vocab_size: int,
+        n_rows: int,
+    ) -> None:
+        device = torch.device(device)
+        if device.type == "meta" or hidden_dim < 0 or vocab_size < 0 or n_rows < 0:
+            raise ValueError("SoftcapCESlab dimensions must be non-negative on a real device")
+        self.device = device
+        self.dtype = dtype
+        self.hidden_dim = int(hidden_dim)
+        self.vocab_size = int(vocab_size)
+        self.n_rows = int(n_rows)
+        self.chunk_rows = min(_chunk_rows_for_vocab(vocab_size), self.n_rows)
+        v_pad = aligned_vocab_stride(self.vocab_size)
+        self.logits = torch.empty((self.chunk_rows, v_pad), device=self.device, dtype=dtype)
+        self.row_losses = torch.empty((self.chunk_rows,), device=self.device, dtype=torch.float32)
+        self.row_correct = torch.empty((self.chunk_rows,), device=self.device, dtype=torch.float32)
+        self.d_hidden_unscaled = torch.empty((self.n_rows, self.hidden_dim), device=self.device, dtype=dtype)
+        self._busy = False
+
+    def matches(
+        self,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+        hidden_dim: int,
+        vocab_size: int,
+        n_rows: int,
+    ) -> bool:
+        """Return whether this slab can serve a call without changing its math or shape."""
+        return (
+            not self._busy
+            and self.device == device
+            and self.dtype == dtype
+            and self.hidden_dim == hidden_dim
+            and self.vocab_size == vocab_size
+            and self.n_rows == n_rows
+        )
+
+    def acquire(self) -> None:
+        """Mark the slab live until :meth:`release` is called by the matching backward."""
+        self._busy = True
+
+    def release(self) -> None:
+        """Allow the slab to serve the next call."""
+        self._busy = False
+
+
 def supports_softcap_cross_entropy() -> bool:
     """Whether the Triton backend for softcapped cross-entropy is importable."""
     return triton is not None
@@ -178,6 +239,7 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
         compute_dtype: torch.dtype,
         compute_d_hidden: bool,
         compute_d_weight: bool,
+        slab: SoftcapCESlab | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         device = hidden_states.device
         b_size, s_size, hidden_dim = hidden_states.shape
@@ -232,6 +294,22 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
             triton is not None and hidden_states.is_cuda and weight.is_cuda and compute_dtype in FUSED_CE_DTYPES
         )
         compute_any_grad = compute_d_hidden or compute_d_weight
+        active_slab = None
+        if (
+            slab is not None
+            and not compute_d_weight
+            and slab.matches(
+                device=device,
+                dtype=compute_dtype,
+                hidden_dim=hidden_dim,
+                vocab_size=vocab_size,
+                n_rows=n_work,
+            )
+        ):
+            active_slab = slab
+            active_slab.acquire()
+            chunk_rows = min(active_slab.chunk_rows, n_work)
+        ctx.slab = active_slab
         autocast_ctx = (
             torch.autocast(device.type, enabled=False) if device.type in ("cuda", "cpu") else contextlib.nullcontext()
         )
@@ -246,9 +324,17 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
             weight_main_t = weight_main.t()
             weight_tail = weight_proj[v_main:vocab_size] if split_tail else None
             weight_tail_t = weight_tail.t() if weight_tail is not None else None
-            logits_buf = torch.empty((chunk_rows, v_pad), device=device, dtype=compute_dtype)
+            logits_buf = (
+                active_slab.logits
+                if active_slab is not None
+                else torch.empty((chunk_rows, v_pad), device=device, dtype=compute_dtype)
+            )
             d_hidden_unscaled = (
-                torch.empty((n_work, hidden_dim), device=device, dtype=compute_dtype) if compute_d_hidden else None
+                active_slab.d_hidden_unscaled
+                if active_slab is not None and compute_d_hidden
+                else (
+                    torch.empty((n_work, hidden_dim), device=device, dtype=compute_dtype) if compute_d_hidden else None
+                )
             )
             d_weight_fp32 = (
                 torch.empty((vocab_size, hidden_dim), device=device, dtype=torch.float32)
@@ -260,8 +346,16 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
             correct_sum = torch.zeros((), device=device, dtype=torch.float32)
 
             if use_triton:
-                row_losses = torch.empty((chunk_rows,), device=device, dtype=torch.float32)
-                row_correct = torch.empty((chunk_rows,), device=device, dtype=torch.float32)
+                row_losses = (
+                    active_slab.row_losses
+                    if active_slab is not None
+                    else torch.empty((chunk_rows,), device=device, dtype=torch.float32)
+                )
+                row_correct = (
+                    active_slab.row_correct
+                    if active_slab is not None
+                    else torch.empty((chunk_rows,), device=device, dtype=torch.float32)
+                )
                 block_v = _block_v_for_vocab(vocab_size)
                 num_warps = 8 if block_v >= 1024 else 4
 
@@ -354,12 +448,16 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
 
         ctx.save_for_backward(d_hidden_unscaled, d_weight_fp32, compact_idx, safe_inv_denom)
         ctx.mark_non_differentiable(token_accuracy)
+        if active_slab is not None and not compute_any_grad:
+            active_slab.release()
+            ctx.slab = None
         return loss, token_accuracy
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_loss: torch.Tensor, _grad_accuracy: torch.Tensor | None):
         d_hidden_unscaled, d_weight_fp32, compact_idx, safe_inv_denom = ctx.saved_tensors
+        slab = getattr(ctx, "slab", None)
         scale = grad_loss.to(torch.float32) * safe_inv_denom
         b_size, s_size, hidden_dim = ctx.hidden_shape
 
@@ -388,7 +486,9 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
             else:
                 d_weight = torch.zeros((ctx.weight_rows, hidden_dim), device=grad_loss.device, dtype=ctx.weight_dtype)
 
-        return d_hidden, d_weight, None, None, None, None, None, None, None, None, None
+        if slab is not None:
+            slab.release()
+        return d_hidden, d_weight, None, None, None, None, None, None, None, None, None, None
 
 
 def softcap_linear_cross_entropy(
@@ -401,6 +501,7 @@ def softcap_linear_cross_entropy(
     ignore_index: int = LABEL_IGNORE_INDEX,
     num_items_in_batch: int | torch.Tensor | None = None,
     valid_idx: torch.Tensor | None = None,
+    slab: SoftcapCESlab | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Shifted softcapped LM-head cross-entropy ``(loss, token_accuracy)`` over ``hidden_states`` ``[B, S, H]``,
     ``weight`` ``[W_V, H]``, and ``labels`` ``[B, S]`` with logical ``vocab_size <= W_V`` and
@@ -435,6 +536,7 @@ def softcap_linear_cross_entropy(
         compute_dtype,
         compute_d_hidden,
         compute_d_weight,
+        slab,
     )
 
 

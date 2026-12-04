@@ -7,10 +7,15 @@ from __future__ import annotations
 
 import math
 import os
+import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
 from torch.autograd.function import once_differentiable
 
+from halo.env import env_flag
 from halo.kernels.inkling2_norms_gates import eager_rmsnorm_cast, inkling2_rmsnorm_cast
 
 try:
@@ -31,6 +36,32 @@ _SINGLE_PASS_MAX_M = 4
 _SINGLE_PASS_MAX_H = 4096
 _STREAM_M8_MAX_M = 8
 _STREAM_M8_MAX_Q = 4
+_history_rstd: ContextVar[dict | None] = ContextVar("inkling2_history_rstd", default=None)
+
+
+@contextmanager
+def inkling2_attention_residual_history_scope(*, enabled: bool = True) -> Iterator[None]:
+    """Share immutable history statistics within one forward segment, never across graph generations."""
+    token = _history_rstd.set({} if enabled and env_flag("HALO_INKLING2_ATTNRES_HISTORY", default=True) else None)
+    try:
+        yield
+    finally:
+        _history_rstd.reset(token)
+
+
+def _history_rstd_entry(
+    block_states: torch.Tensor, profile: tuple, current: torch.Tensor
+) -> tuple[torch.Tensor, int, bool]:
+    cache = _history_rstd.get()
+    if cache is None or block_states.is_inference():
+        return current, 0, False
+    key = (id(block_states), profile)
+    entry = cache.get(key)
+    version = block_states._version
+    if entry is not None and entry[0]() is block_states and entry[1] == version:
+        return entry[2], 1, True
+    cache[key] = (weakref.ref(block_states), version, current)
+    return current, 0, True
 
 
 def supports_inkling2_residual() -> bool:
@@ -271,7 +302,7 @@ if triton is not None:
             tl.store(d_p_ptr + n * H + h_offs, dx.to(d_p_ptr.dtype.element_ty), mask=h_mask)
 
     @triton.jit(
-        do_not_specialize=["S", "K", "Q"],
+        do_not_specialize=["S", "K", "Q", "history_live"],
     )
     def _attn_res_single_pass_fwd_kernel(
         bs_ptr,
@@ -282,6 +313,8 @@ if triton is not None:
         rstd_ptr,
         weights_ptr,
         rstd_out_ptr,
+        history_rstd_ptr,
+        history_live,
         S,
         K,
         Q,
@@ -300,6 +333,7 @@ if triton is not None:
         Q_PAD: tl.constexpr,
         BLOCK_H: tl.constexpr,
         FUSE_NORM: tl.constexpr,
+        CACHE_HISTORY: tl.constexpr,
     ):
         """Single-pass register-resident attention residual (+ optional fused Gemma-mode RMSNorm + cast) for
         ``M_PAD <= 4, H <= 4096``: reads ``block_states`` and ``partial_state`` from HBM exactly once."""
@@ -326,8 +360,17 @@ if triton is not None:
         x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
         x = tl.where(is_p[:, None], x_p[None, :], x_bs)
 
-        sq_sum = tl.sum(x * x, axis=1)
+        if CACHE_HISTORY:
+            # Keep the original reduction tile for the changing partial and for cache misses.
+            from_history = (history_live != 0) & is_bs
+            rms_input = tl.where(from_history[:, None], 0.0, x)
+        else:
+            rms_input = x
+        sq_sum = tl.sum(rms_input * rms_input, axis=1)
         rstd = tl.where(m_valid, tl.rsqrt(sq_sum / H + eps), 0.0)
+        if CACHE_HISTORY:
+            cached = tl.load(history_rstd_ptr + n * m_total + m_idx, mask=from_history, other=0.0)
+            rstd = tl.where(from_history, cached, rstd)
         tl.store(rstd_ptr + n * m_total + m_idx, rstd, mask=m_valid)
         u = x * rstd[:, None]
 
@@ -1609,6 +1652,9 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
         if _can_single_pass(m_pad, hidden):
             block_h = max(16, triton.next_power_of_2(hidden))
             num_warps = 8 if block_h >= 1024 else 4
+            history, history_live, cache_history = _history_rstd_entry(
+                block_states, (eps, q_count, q_first, partial.dtype, queries.dtype, None), rstd
+            )
             _attn_res_single_pass_fwd_kernel[(n_rows,)](
                 bs,
                 partial,
@@ -1618,6 +1664,8 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
                 rstd,
                 weights,
                 rstd,
+                history,
+                history_live,
                 s_size,
                 k_blocks,
                 q_count,
@@ -1636,6 +1684,7 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
                 Q_PAD=q_pad,
                 BLOCK_H=block_h,
                 FUSE_NORM=False,
+                CACHE_HISTORY=cache_history,
                 num_warps=num_warps,
             )
         elif _can_m8_stream(m_pad, q_pad, hidden):
@@ -1950,9 +1999,18 @@ class _Inkling2AttentionResidualFusedNorm(torch.autograd.Function):
             block_h = max(16, triton.next_power_of_2(hidden))
             num_warps = 8 if block_h >= 1024 else 4
             fwd_kernel = _attn_res_single_pass_fwd_kernel
+            history_args = _history_rstd_entry(
+                block_states,
+                (eps, q_count, q_first, partial.dtype, queries.dtype, (norm_eps, norm_w.dtype, out_dtype)),
+                rstd,
+            )
+            capture_args = history_args[:2]
+            capture_options = {"CACHE_HISTORY": history_args[2]}
         else:
             block_h, num_warps = _m8_stream_block_cfg(hidden)
             fwd_kernel = _attn_res_m8_stream_fwd_kernel
+            capture_args = ()
+            capture_options = {}
 
         fwd_kernel[(n_rows,)](
             bs,
@@ -1963,6 +2021,7 @@ class _Inkling2AttentionResidualFusedNorm(torch.autograd.Function):
             rstd,
             weights,
             rstd_out,
+            *capture_args,
             s_size,
             k_blocks,
             q_count,
@@ -1982,6 +2041,7 @@ class _Inkling2AttentionResidualFusedNorm(torch.autograd.Function):
             BLOCK_H=block_h,
             FUSE_NORM=True,
             num_warps=num_warps,
+            **capture_options,
         )
         ctx.save_for_backward(bs, partial, queries, norm_w, rstd, weights, rstd_out)
         return out
@@ -2187,6 +2247,10 @@ def warm_inkling2_residual_kernels(
             out = inkling2_attention_residual(bs, partial, queries, eps)
             targets = [bs, partial, queries] if needs_query_grad else [bs, partial]
             torch.autograd.grad(out.sum(), targets)
+            if k_val > 0 and _can_single_pass(triton.next_power_of_2(k_val + 1), hidden_size):
+                with inkling2_attention_residual_history_scope():
+                    inkling2_attention_residual(bs, partial, queries, eps)
+                    inkling2_attention_residual(bs, partial, queries, eps)
 
             if (
                 norm_weight_dtype is not None
@@ -2213,3 +2277,9 @@ def warm_inkling2_residual_kernels(
                 )
                 n_targets = list(targets) + ([nw] if needs_norm_weight_grad else [])
                 torch.autograd.grad(out_n.sum(), n_targets)
+                if _can_single_pass(triton.next_power_of_2(k_val + 1), hidden_size):
+                    with inkling2_attention_residual_history_scope():
+                        for _ in range(2):
+                            inkling2_attention_residual(
+                                bs, partial, queries, eps, norm_weights=nw, norm_eps=eps, out_dtype=bs_dtype
+                            )

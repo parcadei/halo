@@ -22,6 +22,7 @@ from torch.autograd.function import once_differentiable
 from transformers.modeling_outputs import CausalLMOutputWithPast, MoeModelOutputWithPast
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.env import env_flag
 from halo.kernels.fp32_matmul import GEMM_ALIGNMENT, mm_fp32
 from halo.kernels.inkling2_norms_gates import (
     FUSED_NORM_GATE_DTYPES,
@@ -47,14 +48,18 @@ from halo.kernels.inkling2_relative_attn import (
     MAX_REL_EXTENT,
     REL_BIAS_DIM,
     RelativePositionBiasFactors,
+    cache_inkling2_document_starts,
+    inkling2_full_attention_graphs_enabled,
     inkling2_relative_attention,
     is_supported_relative_attn_call,
+    prepare_inkling2_full_attention_graph,
     supports_inkling2_relative_attn,
 )
 from halo.kernels.inkling2_residual import (
     FUSED_RESIDUAL_DTYPES,
     MAX_FUSED_RESIDUAL_BLOCKS,
     inkling2_attention_residual,
+    inkling2_attention_residual_history_scope,
     supports_inkling2_residual,
     warm_inkling2_residual_kernels,
 )
@@ -86,19 +91,23 @@ from halo.kernels.inkling2_swiglu import (
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.softcap_cross_entropy import (
     FUSED_CE_DTYPES,
+    SoftcapCESlab,
     softcap_linear_cross_entropy,
     supports_softcap_cross_entropy,
     warm_softcap_ce_kernels,
 )
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.cuda_graph_blocks import (
+    INKLING2_SEAM_MAX_TOKENS,
     CallObservation,
+    Inkling2SeamGraph,
     MonolithicBackboneSignature,
     MonolithicBuildPlan,
     active_inkling2_graph_runner,
     get_or_create_inkling2_graph_runner,
     get_or_create_inkling2_monolithic_runner,
     monolithic_cuda_graphs_enabled,
+    static_cuda_graphs_enabled,
     unique_trainable_params,
 )
 from halo.models.gradient_checkpointing import in_backward_pass, patch_layer_forward, scoped_checkpoint_func
@@ -112,6 +121,7 @@ from halo.models.tape_sac import (
     get_or_create_tape_sac_controller,
 )
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
+from halo.runtime.ranks import is_multi_rank_run
 
 try:
     from peft.tuners.lora.layer import Linear as _PeftLoraLinear
@@ -1262,19 +1272,16 @@ def _resolve_fused_lm_head_softcap(
     return float(softcap)
 
 
-def _prefetch_batch_flags(
+def _prefetch_batch_metadata(
     labels: torch.Tensor,
     attention_mask: object,
     position_ids: object,
-) -> bool:
-    """Batch up to 3 per-batch CUDA boolean checks (ignored labels, unpadded ``attention_mask``, packed
-    ``position_ids`` restarts) into ONE single tiny D2H transfer before the backbone launches.
-
-    Caches ``_MASK_ALL_ONES_ATTR`` on ``attention_mask`` and ``_RESTARTS_ATTR`` on ``position_ids`` so neither
-    ``_attention_mask_is_unpadded`` nor mid-backbone full-attention seams stall the GPU queue. Returns ``True``
-    when ``labels[:, 1:]`` contains any ``LABEL_IGNORE_INDEX`` token."""
+) -> torch.Tensor | None:
+    """Stage unpadded-mask and restart metadata, and return the shifted loss's compact row indices if needed."""
     device = labels.device
-    flags: list[torch.Tensor] = [(labels[:, 1:] == LABEL_IGNORE_INDEX).any()]
+    valid = (labels[:, 1:] != LABEL_IGNORE_INDEX).flatten()
+    stage_descriptors = inkling2_full_attention_graphs_enabled()
+    flags: list[torch.Tensor] = [valid.all()]
     mask_idx = -1
     if (
         isinstance(attention_mask, torch.Tensor)
@@ -1284,23 +1291,118 @@ def _prefetch_batch_flags(
         mask_idx = len(flags)
         flags.append((attention_mask != 0).all())
     pos_idx = -1
+    restart_flags = None
     if (
         isinstance(position_ids, torch.Tensor)
         and position_ids.device == device
         and not getattr(position_ids, "_halo_graph_force_pos", False)
-        and getattr(position_ids, _RESTARTS_ATTR, None) is None
     ):
-        pos_idx = len(flags)
-        flags.append((position_ids[..., 1:] == 0).any())
+        if stage_descriptors and position_ids.ndim == 2 and not position_ids.is_inference():
+            restart_flags = (position_ids[:, 1:] == 0).flatten()
+        elif getattr(position_ids, _RESTARTS_ATTR, None) is None:
+            pos_idx = len(flags)
+            flags.append((position_ids[..., 1:] == 0).any())
 
-    vals = torch.stack(flags).tolist()
+    metadata = torch.stack(flags)
+    if stage_descriptors:
+        fields = (metadata, valid) if restart_flags is None else (metadata, valid, restart_flags)
+        metadata = torch.cat(fields).cpu()
+    vals = metadata[: len(flags)].tolist()
     if mask_idx >= 0:
         with contextlib.suppress(AttributeError, RuntimeError):
             setattr(attention_mask, _MASK_ALL_ONES_ATTR, bool(vals[mask_idx]))
     if pos_idx >= 0:
         with contextlib.suppress(AttributeError, RuntimeError):
             setattr(position_ids, _RESTARTS_ATTR, bool(vals[pos_idx]))
-    return bool(vals[0])
+    elif restart_flags is not None:
+        assert isinstance(position_ids, torch.Tensor)
+        cache_inkling2_document_starts(position_ids, metadata[len(flags) + valid.numel() :].tolist())
+    if vals[0]:
+        return None
+    if stage_descriptors:
+        return metadata[len(flags) : len(flags) + valid.numel()].nonzero().flatten().to(device, non_blocking=True)
+    return valid.nonzero().flatten()
+
+
+def _try_softcap_head_graph(
+    lm_head: nn.Linear,
+    hidden: torch.Tensor,
+    labels: torch.Tensor,
+    softcap: float,
+    vocab: int,
+    valid_idx: torch.Tensor | None,
+    num_items: int | torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    weight = lm_head.weight
+    n_rows = hidden.shape[1] - 1 if valid_idx is None else valid_idx.numel()
+    if (
+        not env_flag("HALO_INKLING2_SOFTCAP_HEAD_GRAPHS", default=True)
+        or not static_cuda_graphs_enabled()
+        or not torch.is_grad_enabled()
+        or is_multi_rank_run()
+        or weight.requires_grad
+        or weight.is_inference()
+        or weight.dtype != torch.bfloat16
+        or hidden.device.type != "cuda"
+        or hidden.dtype != torch.bfloat16
+        or (torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") != torch.bfloat16)
+        or not hidden.requires_grad
+        or hidden.is_leaf
+        or hidden.retains_grad
+        or not hidden.is_contiguous()
+        or not weight.is_contiguous()
+        or labels.device != hidden.device
+        or labels.ndim != 2
+        or labels.shape != hidden.shape[:2]
+        or hidden.shape[0] != 1
+        or hidden.shape[1] > INKLING2_SEAM_MAX_TOKENS
+        or n_rows <= 0
+        or vocab <= 0
+    ):
+        return None
+    denominator = num_items
+    if isinstance(denominator, torch.Tensor):
+        if denominator.device != hidden.device or denominator.ndim != 0 or denominator.requires_grad:
+            return None
+    elif denominator is not None:
+        denominator = torch.full((), float(denominator), device=hidden.device, dtype=torch.float32)
+    inputs = (hidden, labels)
+    if valid_idx is not None:
+        inputs += (valid_idx,)
+    if denominator is not None:
+        inputs += (denominator,)
+
+    graph = getattr(lm_head, "_halo_inkling2_head_graph", None)
+    if graph is None:
+        graph = Inkling2SeamGraph("softcap head", single_output=False)
+        lm_head._halo_inkling2_head_graph = graph
+    compact = valid_idx is not None
+    explicit_denom = denominator is not None
+    signature = (weight.data_ptr(), weight._version, vocab, softcap, n_rows, compact, explicit_denom)
+    slab = None
+
+    def run(head_input: torch.Tensor, targets: torch.Tensor, *metadata: torch.Tensor):
+        nonlocal slab
+        if slab is None:
+            slab = SoftcapCESlab(
+                device=head_input.device,
+                dtype=head_input.dtype,
+                hidden_dim=head_input.shape[-1],
+                vocab_size=vocab,
+                n_rows=n_rows,
+            )
+        return softcap_linear_cross_entropy(
+            head_input,
+            weight,
+            targets,
+            softcap,
+            vocab_size=vocab,
+            num_items_in_batch=metadata[-1] if explicit_denom else None,
+            valid_idx=metadata[0] if compact else None,
+            slab=slab,
+        )
+
+    return graph.try_run(signature, run, inputs, extra_bytes=weight.nbytes + 4 * hidden.nbytes)
 
 
 def _conditional_generation_forward(upstream, output_cls):
@@ -1325,17 +1427,13 @@ def _conditional_generation_forward(upstream, output_cls):
         if softcap is None:
             return upstream(self, *args, **kwargs)
 
-        # Prefetch all per-batch boolean flags in ONE tiny D2H transfer before launching the backbone, and only pay
-        # the ``torch.nonzero`` sync when ``labels`` actually contains ignored tokens.
         valid_idx: torch.Tensor | None = None
         if labels.ndim == 2 and labels.shape[1] > 1 and labels.is_cuda:
-            has_ignored = _prefetch_batch_flags(
+            valid_idx = _prefetch_batch_metadata(
                 labels,
                 call_kwargs.get("attention_mask"),
                 call_kwargs.get("position_ids"),
             )
-            if has_ignored:
-                valid_idx = torch.nonzero(labels[:, 1:].reshape(-1) != LABEL_IGNORE_INDEX, as_tuple=False).squeeze(-1)
 
         model_kwargs = {k: v for k, v in call_kwargs.items() if k not in _HEAD_ONLY_KWARGS}
         model_kwargs["return_dict"] = True
@@ -1371,15 +1469,21 @@ def _conditional_generation_forward(upstream, output_cls):
         if unpadded is not None and unpadded < weight.shape[0]:
             logical_vocab = int(unpadded)
 
-        loss, token_accuracy = softcap_linear_cross_entropy(
-            hidden_states,
-            weight,
-            labels,
-            softcap,
-            vocab_size=logical_vocab,
-            num_items_in_batch=call_kwargs.get("num_items_in_batch"),
-            valid_idx=valid_idx,
+        num_items = call_kwargs.get("num_items_in_batch")
+        head_out = _try_softcap_head_graph(
+            self.lm_head, hidden_states, labels, softcap, logical_vocab, valid_idx, num_items
         )
+        if head_out is None:
+            head_out = softcap_linear_cross_entropy(
+                hidden_states,
+                weight,
+                labels,
+                softcap,
+                vocab_size=logical_vocab,
+                num_items_in_batch=num_items,
+                valid_idx=valid_idx,
+            )
+        loss, token_accuracy = head_out
         out_kwargs = {"loss": loss, "logits": None}
         for field_name in _OUTPUT_PASSTHROUGH_FIELDS:
             if field_name in output_fields:
@@ -3062,7 +3166,7 @@ def _build_inkling2_monolithic_plan(
         ]
     ] = []
     fwd_input_links: dict[int, tuple[tuple[int, int, int], ...]] = {}
-    seam_runners: list[Callable[..., torch.Tensor]] = []
+    seam_runners: list[Callable[[torch.Tensor], Callable[..., torch.Tensor]]] = []
     seam_carry_counts: list[int] = []
     all_covered_ids: set[int] = set()
     any_upstream_grad = sig.x_requires_grad
@@ -3206,29 +3310,39 @@ def _build_inkling2_monolithic_plan(
             def _make_seam_runner(
                 _proj: torch.Tensor = end_proj,
                 _scaling: float = float(end_attn.scaling),
-            ) -> Callable[..., torch.Tensor]:
-                def _seam(
-                    q_s: torch.Tensor,
-                    k_s: torch.Tensor,
-                    v_s: torch.Tensor,
-                    r_s: torch.Tensor,
-                    sinks: torch.Tensor,
-                    live_pos: torch.Tensor,
-                ) -> torch.Tensor:
-                    return inkling2_relative_attention(
-                        q_s,
-                        k_s,
-                        v_s,
-                        r_s,
-                        _proj,
-                        sinks,
-                        _scaling,
-                        position_ids=live_pos,
-                        attention_mask=None,
-                        sliding_window=None,
+            ) -> Callable[[torch.Tensor], Callable[..., torch.Tensor]]:
+                graph = Inkling2SeamGraph("full attention")
+                params = (_proj,) if _proj.requires_grad else ()
+
+                def _prepare(live_pos: torch.Tensor) -> Callable[..., torch.Tensor]:
+                    prepared = (
+                        prepare_inkling2_full_attention_graph(
+                            live_pos, _proj, _scaling, seq_len=sig.seq_len, dtype=out_dtype
+                        )
+                        if live_pos.is_cuda
+                        and sig.seq_len <= INKLING2_SEAM_MAX_TOKENS
+                        and inkling2_full_attention_graphs_enabled()
+                        else None
                     )
 
-                return _seam
+                    def _seam(q_s, k_s, v_s, r_s, sinks) -> torch.Tensor:
+                        if (
+                            prepared is not None
+                            and q_s.dtype == out_dtype
+                            and is_supported_relative_attn_call(q_s, k_s, v_s, r_s, _proj, sinks)
+                        ):
+                            signature, metadata, graph_fn = prepared
+                            args = (q_s, k_s, v_s, r_s, sinks)
+                            captured = graph.try_run(signature, graph_fn, args + metadata, params, linked=len(args))
+                            if isinstance(captured, torch.Tensor):
+                                return captured
+                        return inkling2_relative_attention(
+                            q_s, k_s, v_s, r_s, _proj, sinks, _scaling, position_ids=live_pos
+                        )
+
+                    return _seam
+
+                return _prepare
 
             seam_runners.append(_make_seam_runner())
             e_has_msg, e_need_pre, e_need_prev = end_flags
@@ -3246,6 +3360,7 @@ def _build_inkling2_monolithic_plan(
             s_has_msg, s_need_pre, s_need_prev = _start_flags
             e_has_msg, e_need_pre, e_need_prev = _end_flags
 
+            @inkling2_attention_residual_history_scope(enabled=device.type == "cuda" and not compress_calls)
             def _fn(*seg_args: torch.Tensor):
                 pos = seg_args[-1]
                 pre_h: torch.Tensor | None = None
