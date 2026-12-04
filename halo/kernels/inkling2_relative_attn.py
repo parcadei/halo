@@ -83,23 +83,27 @@ class _RelAttnProfile:
 _TMA_ALLOCATOR_INSTALLED = False
 
 
+def _tma_alloc_fn(size: int, alignment: int, _stream: int | None) -> torch.Tensor:
+    del alignment
+    return torch.empty(size, device="cuda", dtype=torch.int8)
+
+
 def _ensure_triton_tma_allocator() -> bool:
-    """Install a lightweight PyTorch CUDA scratch allocator required by Triton 3.x ``tl.make_tensor_descriptor``."""
+    """Install a lightweight PyTorch CUDA scratch allocator required by Triton 3.x kernels with TMA/global scratch."""
     global _TMA_ALLOCATOR_INSTALLED
-    if triton is None or tl is None or not hasattr(tl, "make_tensor_descriptor"):
+    if triton is None or tl is None:
         return False
-    if not _TMA_ALLOCATOR_INSTALLED:
-        set_alloc = getattr(triton, "set_allocator", None)
-        if set_alloc is None:
-            return False
-
-        def _alloc_fn(size: int, alignment: int, _stream: int | None) -> torch.Tensor:
-            del alignment
-            return torch.empty(size, device="cuda", dtype=torch.int8)
-
-        set_alloc(_alloc_fn)
+    set_alloc = getattr(triton, "set_allocator", None)
+    if set_alloc is None:
+        return False
+    # Re-install if another subsystem reset Triton's allocator back to NullAllocator.
+    alloc_mod = getattr(getattr(triton, "runtime", None), "_allocation", None)
+    cur_alloc = getattr(alloc_mod, "_allocator", None)
+    null_cls = getattr(alloc_mod, "NullAllocator", None)
+    if not _TMA_ALLOCATOR_INSTALLED or (null_cls is not None and isinstance(cur_alloc, null_cls)):
+        set_alloc(_tma_alloc_fn)
         _TMA_ALLOCATOR_INSTALLED = True
-    return True
+    return hasattr(tl, "make_tensor_descriptor")
 
 
 def _tensor_supports_tma_2d(tensor: torch.Tensor, b_dim: int, h_dim: int, s_dim: int) -> bool:
@@ -3157,11 +3161,11 @@ def _select_rel_attn_profile(dtype: torch.dtype, device: torch.device, head_dim:
             if cfg != default.fwd_cfg:
                 fwd_cands.append((cfg, False, False))
     if allow_tma:
+        # Note: Triton 3.6's warp_specialize=True triggers an MLIR scf.for destruction error
+        # on _rel_attn_fwd_kernel; keep only the clean 2D TMA configs here.
         fwd_cands.extend(
             [
                 ((128, 64, 8, 3), True, False),
-                ((128, 64, 8, 3), True, True),
-                ((128, 64, 4, 3), True, True),
                 ((128, 128, 8, 3), True, False),
             ]
         )
@@ -4829,9 +4833,10 @@ def _launch_local_fwd(
             return
     use_aligned_base = profile.use_aligned_bias and (extent % 8 == 0) and (q_chunk % 8 == 0)
     p_shifted = _cached_p_shifted(p_rev) if use_aligned_base else None
+    tma_alloc_ok = _ensure_triton_tma_allocator()
     use_tma_fwd = (
         profile.use_tma_fwd
-        and _ensure_triton_tma_allocator()
+        and tma_alloc_ok
         and _tensor_supports_tma_2d(key, 0, 1, 2)
         and _tensor_supports_tma_2d(value, 0, 1, 2)
     )
@@ -4962,7 +4967,7 @@ def _launch_local_bwd(
     p_rev_t = p_rev.t() if needs_r else None
     use_aligned_base = use_aligned_bias and (extent % 8 == 0) and (q_chunk % 8 == 0)
     p_shifted = _cached_p_shifted(p_rev) if use_aligned_base else None
-    tma_alloc_ok = (use_tma_dq or (use_split_q and use_tma_dkdv)) and _ensure_triton_tma_allocator()
+    tma_alloc_ok = _ensure_triton_tma_allocator()
     run_tma_dq = (
         use_tma_dq
         and tma_alloc_ok
