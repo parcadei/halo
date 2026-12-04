@@ -80,10 +80,17 @@ class DeepEPDispatchFunction(torch.autograd.Function):
         dispatcher,
         keep_wire_width: bool = False,
     ):
-        x = x.contiguous()
-        topk_idx = topk_idx.contiguous().to(deep_ep().topk_idx_t)
+        x = x if x.is_contiguous() else x.contiguous()
+        idx_t = deep_ep().topk_idx_t
+        if topk_idx.dtype is not idx_t:
+            topk_idx = topk_idx.to(idx_t)
+        if not topk_idx.is_contiguous():
+            topk_idx = topk_idx.contiguous()
         # DeepEP asserts contiguous float32 top-k weights.
-        topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
+        if topk_weights.dtype is not torch.float32:
+            topk_weights = topk_weights.to(dtype=torch.float32)
+        if not topk_weights.is_contiguous():
+            topk_weights = topk_weights.contiguous()
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.backend.dispatch_forward(
             x, topk_idx, topk_weights, keep_wire_width=keep_wire_width
         )
@@ -103,8 +110,11 @@ class DeepEPCombineFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher):
-        x = x.contiguous()
-        topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
+        x = x if x.is_contiguous() else x.contiguous()
+        if topk_weights.dtype is not torch.float32:
+            topk_weights = topk_weights.to(dtype=torch.float32)
+        if not topk_weights.is_contiguous():
+            topk_weights = topk_weights.contiguous()
         combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
         ctx.dispatcher = dispatcher
         ctx.handle = handle
@@ -241,8 +251,10 @@ class DeepEPDispatcher:
 
     def _ensure_buffer(self, num_tokens: int, num_topk: int) -> None:
         """COLLECTIVE over the EP group."""
-        _release_uninitialized_memory_fill()
-        self.backend.ensure(num_tokens, num_topk, deterministic=_deterministic_dispatch())
+        deterministic = _deterministic_dispatch()
+        if deterministic:
+            _release_uninitialized_memory_fill()
+        self.backend.ensure(num_tokens, num_topk, deterministic=deterministic)
         if not self._live:
             _live_dispatchers[id(self)] = self
             self._live = True

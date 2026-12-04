@@ -160,6 +160,19 @@ def _quack_epilogue_m_bucket(n_sorted: int) -> int:
     return 32768
 
 
+_DEVICE_CAP_MAJOR_CACHE: dict[int, int] = {}
+
+
+def _device_cap_major(device: torch.device) -> int:
+    """Return cached SM major capability for ``device`` (hardware capability never changes mid-process)."""
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    cap = _DEVICE_CAP_MAJOR_CACHE.get(dev_idx)
+    if cap is None:
+        cap = int(torch.cuda.get_device_capability(dev_idx)[0])
+        _DEVICE_CAP_MAJOR_CACHE[dev_idx] = cap
+    return cap
+
+
 def supports_gptoss_quack_epilogue(
     device: torch.device,
     dtype: torch.dtype,
@@ -180,7 +193,7 @@ def supports_gptoss_quack_epilogue(
         return False
     if not torch.cuda.is_available():
         return False
-    return torch.cuda.get_device_capability(device)[0] >= 9
+    return _device_cap_major(device) >= 9
 
 
 @dataclass(frozen=True)
@@ -985,6 +998,38 @@ def _get_verified_bwd_candidates(
     return verified
 
 
+def peek_cached_gptoss_quack_epilogue(
+    device: torch.device,
+    dtype: torch.dtype,
+    *,
+    has_bias: bool,
+    bias_dtype: torch.dtype | None,
+    num_experts: int,
+    hidden: int,
+    intermediate: int,
+    alpha: float,
+    limit: float,
+    interleaved: bool,
+    n_sorted: int = 2048,
+) -> tuple[bool, GptOssQuackEpilogueBundle | None]:
+    """O(1) fast-path cache lookup avoiding baseline-closure allocation and device-property queries on steady-state
+    layers. Returns ``(True, bundle_or_none)`` on a hit or unsupported config, ``(False, None)`` on a cache miss."""
+    if not _QUACK_EPI_AVAILABLE or not quack_epilogue_enabled() or not interleaved:
+        return True, None
+    if device.type != "cuda" or dtype not in (torch.bfloat16, torch.float16):
+        return True, None
+    if not (
+        math.isclose(float(alpha), _GPTOSS_DEFAULT_ALPHA, rel_tol=0.0, abs_tol=1e-6)
+        and math.isclose(float(limit), _GPTOSS_DEFAULT_LIMIT, rel_tol=0.0, abs_tol=1e-6)
+    ):
+        return True, None
+    m_bucket = _quack_epilogue_m_bucket(n_sorted)
+    key = ((device, dtype, has_bias, bias_dtype if has_bias else None, num_experts, hidden, intermediate), m_bucket)
+    if key in _EPILOGUE_BUNDLE_CACHE:
+        return True, _EPILOGUE_BUNDLE_CACHE[key]
+    return False, None
+
+
 def resolve_gptoss_quack_epilogue(
     device: torch.device,
     dtype: torch.dtype,
@@ -1187,7 +1232,11 @@ def run_gptoss_fc1_swiglu_epilogue(
         a_mat = _ensure_quack_2d_row_major(x)
         idx_arg = _ensure_quack_i32_1d(a_idx_i32) if a_idx_i32 is not None else None
     else:
-        a_mat = x.index_select(0, a_idx_i32.long()) if a_idx_i32 is not None else x
+        a_mat = (
+            x.index_select(0, a_idx_i32 if a_idx_i32.dtype in (torch.int32, torch.int64) else a_idx_i32.long())
+            if a_idx_i32 is not None
+            else x
+        )
         a_mat = _ensure_quack_2d_row_major(a_mat)
         idx_arg = None
 
@@ -1261,7 +1310,11 @@ def run_gptoss_dx2_dswiglu_epilogue(
         a_mat = _ensure_quack_2d_row_major(grad_out)
         idx_arg = _ensure_quack_i32_1d(a_idx_i32) if a_idx_i32 is not None else None
     else:
-        a_mat = grad_out.index_select(0, a_idx_i32.long()) if a_idx_i32 is not None else grad_out
+        a_mat = (
+            grad_out.index_select(0, a_idx_i32 if a_idx_i32.dtype in (torch.int32, torch.int64) else a_idx_i32.long())
+            if a_idx_i32 is not None
+            else grad_out
+        )
         a_mat = _ensure_quack_2d_row_major(a_mat)
         idx_arg = None
 

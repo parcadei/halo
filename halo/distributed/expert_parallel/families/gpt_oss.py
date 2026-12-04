@@ -134,7 +134,8 @@ class EPGptOssMoELayer(EPMoELayerBase):
 
     def _gate_weights_at(self, router_logits: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
         """``GptOssTopKRouter`` weights at ``indices``: the softmax over the selected logits."""
-        return F.softmax(router_logits.float().gather(-1, indices), dim=-1)
+        logits_f32 = router_logits if router_logits.dtype is torch.float32 else router_logits.float()
+        return F.softmax(logits_f32.gather(-1, indices), dim=-1)
 
     def _route_with_bias(self, router_input: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Balanced routing through the adopted native ``router.bias``, entering via ``F.linear`` as at serving, so
@@ -143,9 +144,11 @@ class EPGptOssMoELayer(EPMoELayerBase):
         # ep1+fsdp_shard_ep1_experts the router computes in bf16, so cast at the read. ``None``-safe for a
         # transient-fallback route on a bias-less router.
         bias = self.router.bias
-        logits = F.linear(router_input, self.router.weight, bias if bias is None else bias.to(router_input.dtype))
+        bias_c = bias if (bias is None or bias.dtype is router_input.dtype) else bias.to(router_input.dtype)
+        logits = F.linear(router_input, self.router.weight, bias_c)
         experts, weights = self._biased_route(logits)
-        return logits, weights, experts.long()
+        experts_l = experts if experts.dtype is torch.long else experts.long()
+        return logits, weights, experts_l
 
     def forward(self, hidden_states: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
         B, S, H = hidden_states.shape

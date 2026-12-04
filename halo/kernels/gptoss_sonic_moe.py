@@ -29,6 +29,7 @@ from halo.kernels.gptoss_moe_fused import (
     _gptoss_glu_bias_fwd_kernel,
 )
 from halo.kernels.gptoss_quack_epilogue import (
+    peek_cached_gptoss_quack_epilogue,
     resolve_gptoss_quack_epilogue,
     run_gptoss_dx2_dswiglu_epilogue,
     run_gptoss_fc1_swiglu_epilogue,
@@ -166,6 +167,7 @@ class _DeferredDW1Task:
         "offs_i32",
         "output_dtype",
         "owner",
+        "plan",
         "quack_mode",
         "recv_x",
         "dh",
@@ -188,6 +190,7 @@ class _DeferredDW1Task:
         empty_experts: tuple[int, ...] | None,
         lpt_perm: torch.Tensor | None,
         quack_mode: str,
+        plan: _QuackBackendPlan | None = None,
     ) -> None:
         self.w1 = w1
         self.owner = owner
@@ -202,12 +205,22 @@ class _DeferredDW1Task:
         self.empty_experts = empty_experts
         self.lpt_perm = lpt_perm
         self.quack_mode = quack_mode
+        self.plan = plan
 
 
 _deferred_dw1_state = threading.local()
+_UNSET = object()
 
 
-def _can_defer_dw1(w1: torch.Tensor, n_rows: int, two_m: int, elem_size: int, owner: Any) -> bool:
+def _can_defer_dw1(
+    w1: torch.Tensor,
+    n_rows: int,
+    two_m: int,
+    elem_size: int,
+    owner: Any,
+    *,
+    remat_active: bool | None = None,
+) -> bool:
     """Return True when ``w1`` can safely defer its ``dW1`` GEMM by one layer across ``combine_backward_async``."""
     if not _defer_dw1_enabled() or torch.are_deterministic_algorithms_enabled():
         return False
@@ -222,6 +235,8 @@ def _can_defer_dw1(w1: torch.Tensor, n_rows: int, two_m: int, elem_size: int, ow
     if _scratch_arena_enabled():
         return False
     # Under 32K selective remat pressure, do not keep an extra layer's recv_x + dh alive across layer boundaries.
+    if remat_active is not None:
+        return not remat_active
     return not _should_remat_gate_up(n_rows, two_m, elem_size, w1.device)
 
 
@@ -281,6 +296,7 @@ def _execute_deferred_dw1(task: _DeferredDW1Task) -> None:
             quack_mode=task.quack_mode,
             need_dw1=True,
             need_dw2=False,
+            plan=task.plan,
         )
         if dw1 is not None:
             had_prior = task.w1.grad is not None
@@ -613,7 +629,11 @@ def _make_direct_quack_runner(
 def _ref_varlen_m(
     A: torch.Tensor, B: torch.Tensor, offs: torch.Tensor, A_idx: torch.Tensor | None = None
 ) -> torch.Tensor:
-    src = A.index_select(0, A_idx.long()) if A_idx is not None else A
+    if A_idx is not None:
+        idx = A_idx if A_idx.dtype in (torch.int32, torch.int64) else A_idx.long()
+        src = A.index_select(0, idx)
+    else:
+        src = A
     n_rows = src.shape[0]
     out_n = B.shape[-1]
     if n_rows == 0:
@@ -648,7 +668,8 @@ def _ref_varlen_k(
         return B_kn.new_zeros(out_shape)
     src_rows = A_m_major.T  # [N_src, M]
     if A_idx is not None:
-        src_rows = src_rows.index_select(0, A_idx.long())
+        idx = A_idx if A_idx.dtype in (torch.int32, torch.int64) else A_idx.long()
+        src_rows = src_rows.index_select(0, idx)
     if src_rows.is_cuda and hasattr(F, "grouped_mm"):
         if transpose_out:
             return F.grouped_mm(B_kn.transpose(0, 1), src_rows, offs=offs)
@@ -1476,7 +1497,8 @@ def sonic_varlen_m_gemm(
         a_src = A
         a_idx_use = A_idx_i32
         if op_mode == "plain" and a_idx_use is not None:
-            a_src = a_src.index_select(0, a_idx_use.long())
+            idx = a_idx_use if a_idx_use.dtype in (torch.int32, torch.int64) else a_idx_use.long()
+            a_src = a_src.index_select(0, idx)
             a_idx_use = None
         align_elems = max(1, 16 // max(1, a_src.element_size()))
         if (
@@ -2119,6 +2141,31 @@ if triton is not None:
         val = tl.load(grad_sw_ptr + idx, mask=valid, other=0.0).to(tl.float32)
         tl.store(out_ptr + offs, val, mask=mask)
 
+    @triton.jit(do_not_specialize=["n_slots", "n_valid", "n_tiles"])
+    def _gather_reduce_grad_weights_kernel(
+        partial_ds_ptr,
+        dest_ptr,
+        out_ptr,
+        n_slots,
+        n_valid,
+        n_tiles,
+        BLOCK: tl.constexpr,
+    ):
+        """Fused ``shared_partial_ds.sum(dim=0)`` + zero-pad ``dest`` gather into ``[N_recv, top_k]`` fp32.
+        Eliminates the standalone ``sum(dim=0)`` kernel launch and ``[N_sorted]`` buffer before
+        ``dispatch_backward_async`` while reading the small L2-resident ``[n_tiles, n_valid]`` partial slab."""
+        offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_slots
+        n_valid_i64 = tl.cast(n_valid, tl.int64)
+        idx = tl.load(dest_ptr + offs, mask=mask, other=n_valid).to(tl.int64)
+        valid = mask & (idx < n_valid_i64)
+        acc = tl.zeros((BLOCK,), dtype=tl.float32)
+        ptr_off = idx
+        for _ in range(0, n_tiles):
+            acc += tl.load(partial_ds_ptr + ptr_off, mask=valid, other=0.0).to(tl.float32)
+            ptr_off += n_valid_i64
+        tl.store(out_ptr + offs, acc, mask=mask)
+
     @triton.jit(do_not_specialize=["num_splits", "total_elems"])
     def _reduce_splits_to_dtype_kernel(
         partial_ptr,
@@ -2450,6 +2497,7 @@ def _sonic_dglu_ds_aprime_db1(
     shared_partial_ds: torch.Tensor | None = None,
     partial_ds_row_offset: int = 0,
     defer_split_reduce: bool = False,
+    defer_ds_reduce: bool = False,
     interleaved: bool = False,
     preact_has_bias: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
@@ -2629,6 +2677,8 @@ def _sonic_dglu_ds_aprime_db1(
     ds = None
     if need_ds:
         if shared_partial_ds is not None:
+            if defer_ds_reduce and shared_partial_ds.shape[0] > 1:
+                return dh, a_prime, db1, shared_partial_ds
             ds_f = shared_partial_ds[0] if shared_partial_ds.shape[0] == 1 else shared_partial_ds.sum(dim=0)
         else:
             ds_f = partial_ds_write[0] if n_col_tiles == 1 else partial_ds_write.sum(dim=0)
@@ -2781,6 +2831,21 @@ def _resolve_sonic_quack_epilogue(
     """Resolve M-bucketed QuACK SM90 SwiGLU epilogues gated head-to-head against the real unfused baseline."""
     if not (quack_mode.startswith("quack") and device.type == "cuda" and interleaved):
         return None
+    hit, cached_bundle = peek_cached_gptoss_quack_epilogue(
+        device,
+        dtype,
+        has_bias=has_bias,
+        bias_dtype=bias_dtype,
+        num_experts=num_experts,
+        hidden=hidden,
+        intermediate=intermediate,
+        alpha=alpha,
+        limit=limit,
+        interleaved=interleaved,
+        n_sorted=n_sorted,
+    )
+    if hit:
+        return cached_bundle
     cast_bf16_b1 = dtype == torch.bfloat16 and (not has_bias or bias_dtype == torch.bfloat16)
 
     def _fc1_baseline(bx, bw1, bb1, boffs, bcu, bidx, beids):
@@ -2846,6 +2911,8 @@ def _sonic_expert_forward_body(
     lpt_perm: torch.Tensor | None = None,
     interleaved: bool = False,
     remat_gate_up: bool = False,
+    plan: _QuackBackendPlan | None = None,
+    epi_bundle: Any = _UNSET,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor | None,
@@ -2859,13 +2926,15 @@ def _sonic_expert_forward_body(
     """Run SonicMoE forward returning ``(out, gate_up_or_none, cu_offs, lpt_perm, a_idx_i32, has_empty,
     empty_experts, preact_has_bias)`` without retaining ``sorted_tokens``, ``gated``, or ``down_out``."""
     x_slice = recv_x[:, :hidden_dim]
-    if x_slice.dtype != output_dtype:
+    if x_slice.dtype is not output_dtype:
         x_slice = x_slice.to(output_dtype)
-    w1_c = w1 if w1.dtype == output_dtype else w1.to(output_dtype)
-    w2_c = w2 if w2.dtype == output_dtype else w2.to(output_dtype)
+    w1_c = w1 if w1.dtype is output_dtype else w1.to(output_dtype)
+    w2_c = w2 if w2.dtype is output_dtype else w2.to(output_dtype)
     offs_i32 = offs_i32 if offs_i32.dtype is torch.int32 else offs_i32.to(torch.int32)
     if cu_offs is None:
-        cu_offs = F.pad(offs_i32, (1, 0)).to(torch.int32)
+        cu_offs = F.pad(offs_i32, (1, 0))
+        if cu_offs.dtype is not torch.int32:
+            cu_offs = cu_offs.to(torch.int32)
     elif cu_offs.dtype is not torch.int32:
         cu_offs = cu_offs.to(torch.int32)
     empty_experts = _empty_expert_indices(counts)
@@ -2881,32 +2950,30 @@ def _sonic_expert_forward_body(
     n_sorted = int(a_idx_i32.shape[0])
     width = w2_c.shape[1]
     num_experts = int(w1_c.shape[0])
-    plan = (
-        _lookup_quack_plan(
+    if plan is None and quack_mode.startswith("quack") and recv_x.is_cuda:
+        plan = _lookup_quack_plan(
             recv_x.device,
             output_dtype,
             num_experts=num_experts,
             hidden=hidden_dim,
             intermediate=width,
         )
-        if (quack_mode.startswith("quack") and recv_x.is_cuda)
-        else None
-    )
-    epi_bundle = _resolve_sonic_quack_epilogue(
-        recv_x.device,
-        output_dtype,
-        has_bias=b1 is not None,
-        bias_dtype=b1.dtype if b1 is not None else None,
-        num_experts=num_experts,
-        hidden=hidden_dim,
-        intermediate=width,
-        alpha=alpha,
-        limit=limit,
-        interleaved=interleaved,
-        quack_mode=quack_mode,
-        plan=plan,
-        n_sorted=n_sorted,
-    )
+    if epi_bundle is _UNSET:
+        epi_bundle = _resolve_sonic_quack_epilogue(
+            recv_x.device,
+            output_dtype,
+            has_bias=b1 is not None,
+            bias_dtype=b1.dtype if b1 is not None else None,
+            num_experts=num_experts,
+            hidden=hidden_dim,
+            intermediate=width,
+            alpha=alpha,
+            limit=limit,
+            interleaved=interleaved,
+            quack_mode=quack_mode,
+            plan=plan,
+            n_sorted=n_sorted,
+        )
 
     gated_buf = arena.get("gated_fwd", n_sorted, width, device=x_slice.device, dtype=output_dtype) if arena else None
     preact_has_bias = False
@@ -3013,47 +3080,48 @@ def _sonic_expert_backward_dx_and_db(
     need_db2: bool,
     slot_suffix: str = "",
     defer_bias_reduce: bool = False,
+    defer_ds_reduce: bool = False,
     interleaved: bool = False,
     preact_has_bias: bool = False,
+    plan: _QuackBackendPlan | None = None,
+    epi_bundle: Any = _UNSET,
 ) -> tuple[
     torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None
 ]:
     """Compute ``(dx_recv, grad_sorted_weights, dh, a_prime, db1, db2)`` FIRST so ``dispatch_backward_async``
     can launch ahead of ``dW2`` and ``dW1``. Rematerializes ``gate_up`` (FC1 only, zero comm) when dropped in forward."""
-    go_c = grad_out if grad_out.dtype == output_dtype else grad_out.to(output_dtype)
-    w1_c = w1 if w1.dtype == output_dtype else w1.to(output_dtype)
-    w2_c = w2 if w2.dtype == output_dtype else w2.to(output_dtype)
+    go_c = grad_out if grad_out.dtype is output_dtype else grad_out.to(output_dtype)
+    w1_c = w1 if w1.dtype is output_dtype else w1.to(output_dtype)
+    w2_c = w2 if w2.dtype is output_dtype else w2.to(output_dtype)
     n_sorted = int(a_idx_i32.shape[0])
     num_experts = int(w1_c.shape[0])
     two_m = int(w1_c.shape[-1])
     width = two_m // 2
     arena = _get_scratch_arena(go_c.device) if _scratch_arena_enabled() else None
-    plan = (
-        _lookup_quack_plan(
+    if plan is None and quack_mode.startswith("quack") and go_c.is_cuda:
+        plan = _lookup_quack_plan(
             go_c.device,
             output_dtype,
             num_experts=num_experts,
             hidden=hidden_dim,
             intermediate=width,
         )
-        if (quack_mode.startswith("quack") and go_c.is_cuda)
-        else None
-    )
-    epi_bundle = _resolve_sonic_quack_epilogue(
-        go_c.device,
-        output_dtype,
-        has_bias=b1 is not None,
-        bias_dtype=b1.dtype if b1 is not None else None,
-        num_experts=num_experts,
-        hidden=hidden_dim,
-        intermediate=width,
-        alpha=alpha,
-        limit=limit,
-        interleaved=interleaved,
-        quack_mode=quack_mode,
-        plan=plan,
-        n_sorted=n_sorted,
-    )
+    if epi_bundle is _UNSET:
+        epi_bundle = _resolve_sonic_quack_epilogue(
+            go_c.device,
+            output_dtype,
+            has_bias=b1 is not None,
+            bias_dtype=b1.dtype if b1 is not None else None,
+            num_experts=num_experts,
+            hidden=hidden_dim,
+            intermediate=width,
+            alpha=alpha,
+            limit=limit,
+            interleaved=interleaved,
+            quack_mode=quack_mode,
+            plan=plan,
+            n_sorted=n_sorted,
+        )
 
     # Selective FC1-only rematerialization (zero comm, zero attention recompute) when forward dropped gate_up.
     if gate_up is None:
@@ -3200,6 +3268,7 @@ def _sonic_expert_backward_dx_and_db(
             shared_partial_ds=shared_partial_ds,
             partial_ds_row_offset=partial_ds_offset,
             defer_split_reduce=defer_bias_reduce,
+            defer_ds_reduce=defer_ds_reduce,
             interleaved=interleaved,
             preact_has_bias=preact_has_bias,
         )
@@ -3251,21 +3320,19 @@ def _sonic_expert_backward_dw(
     need_dw2: bool,
     accum_dw1: torch.Tensor | None = None,
     accum_dw2: torch.Tensor | None = None,
+    plan: _QuackBackendPlan | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Deferred weight gradients ``dW2 = (A')^T @ dO[tok]`` and ``dW1 = X[tok]^T @ dH``, designed to execute on
     the compute stream concurrently with async DeepEP ``dispatch_backward``."""
-    intermediate = int(dh.shape[1]) // 2
-    plan = (
-        _lookup_quack_plan(
+    if plan is None and quack_mode.startswith("quack") and recv_x.is_cuda:
+        intermediate = int(dh.shape[1]) // 2
+        plan = _lookup_quack_plan(
             recv_x.device,
             output_dtype,
             num_experts=int(offs_i32.shape[0]),
             hidden=hidden_dim,
             intermediate=intermediate,
         )
-        if (quack_mode.startswith("quack") and recv_x.is_cuda)
-        else None
-    )
     dw2 = accum_dw2
     if need_dw2:
         go_c = grad_out if grad_out.dtype == output_dtype else grad_out.to(output_dtype)
@@ -3351,8 +3418,35 @@ class GptOssSonicExpertFFN(torch.autograd.Function):
         if owner is not None:
             wait_for_pipelined_layer(owner)
         wire_hidden = recv_x.shape[-1]
-        remat = _should_remat_gate_up(
-            int(sorted_token_idx.shape[0]), int(w1.shape[-1]), output_dtype.itemsize, recv_x.device
+        n_sorted = int(sorted_token_idx.shape[0])
+        num_experts = int(w1.shape[0])
+        width = int(w2.shape[1])
+        remat = _should_remat_gate_up(n_sorted, int(w1.shape[-1]), output_dtype.itemsize, recv_x.device)
+        plan = (
+            _lookup_quack_plan(
+                recv_x.device,
+                output_dtype,
+                num_experts=num_experts,
+                hidden=hidden_dim,
+                intermediate=width,
+            )
+            if (quack_mode.startswith("quack") and recv_x.is_cuda)
+            else None
+        )
+        epi_bundle = _resolve_sonic_quack_epilogue(
+            recv_x.device,
+            output_dtype,
+            has_bias=b1 is not None,
+            bias_dtype=b1.dtype if b1 is not None else None,
+            num_experts=num_experts,
+            hidden=hidden_dim,
+            intermediate=width,
+            alpha=alpha,
+            limit=limit,
+            interleaved=interleaved,
+            quack_mode=quack_mode,
+            plan=plan,
+            n_sorted=n_sorted,
         )
         out, gate_up, cu_offs, lpt_perm, a_idx_i32, has_empty, empty_experts, preact_has_bias = (
             _sonic_expert_forward_body(
@@ -3375,6 +3469,8 @@ class GptOssSonicExpertFFN(torch.autograd.Function):
                 quack_mode,
                 interleaved=interleaved,
                 remat_gate_up=remat,
+                plan=plan,
+                epi_bundle=epi_bundle,
             )
         )
         ctx.hidden_dim = hidden_dim
@@ -3390,6 +3486,8 @@ class GptOssSonicExpertFFN(torch.autograd.Function):
         ctx.has_b2 = b2 is not None
         ctx.interleaved = interleaved
         ctx.preact_has_bias = preact_has_bias
+        ctx.plan = plan
+        ctx.epi_bundle = epi_bundle
         ctx.save_for_backward(
             recv_x,
             gate_up,
@@ -3455,6 +3553,8 @@ class GptOssSonicExpertFFN(torch.autograd.Function):
             need_db2=ctx.has_b2 and need[5],
             interleaved=ctx.interleaved,
             preact_has_bias=ctx.preact_has_bias,
+            plan=ctx.plan,
+            epi_bundle=ctx.epi_bundle,
         )
         dw1, dw2 = _sonic_expert_backward_dw(
             grad_out,
@@ -3474,6 +3574,7 @@ class GptOssSonicExpertFFN(torch.autograd.Function):
             quack_mode=ctx.quack_mode,
             need_dw1=need[2],
             need_dw2=need[3],
+            plan=ctx.plan,
         )
         if ctx.owner is not None:
             _record_layer_expert_norm_sq(ctx.owner, w1, w2, b1, b2, dw1, dw2, db1, db2)
@@ -3502,9 +3603,12 @@ class GptOssSonicExpertFFN(torch.autograd.Function):
 def _record_comm_outputs(*tensors: torch.Tensor | None) -> None:
     """Record the compute stream on tensors allocated on DeepEP's communication stream so PyTorch's caching
     allocator can reclaim them cleanly without cross-stream hazard or segment stalls."""
+    stream = None
     for t in tensors:
         if t is not None and t.is_cuda:
-            t.record_stream(torch.cuda.current_stream(t.device))
+            if stream is None:
+                stream = torch.cuda.current_stream(t.device)
+            t.record_stream(stream)
 
 
 def _resolve_two_wave_backward(
@@ -3526,14 +3630,14 @@ def _resolve_two_wave_backward(
     mode = _two_wave_bwd_mode()
     if mode in ("0", "false", "no", "off"):
         return False
+    if mode != "force" and ep_size < 8:
+        return False
     if torch.are_deterministic_algorithms_enabled():
         return False
     if not hasattr(dispatcher.backend, "combine_backward_async"):
         return False
     if mode == "force":
         return num_tokens >= 2
-    if ep_size < 8:
-        return False
     threshold_tokens = max(2048, (2048 * max(experts_per_rank, 1) + max(top_k, 1) - 1) // max(top_k, 1))
     group = getattr(dispatcher, "dispatch_group", None)
     if group is None or not dist.is_available() or not dist.is_initialized():
@@ -3559,7 +3663,8 @@ def _resolve_two_wave_backward(
 def _pack_grad_recv_weights(
     grad_sw: torch.Tensor | None, dest: torch.Tensor, recv_weights_shape: tuple[int, ...]
 ) -> torch.Tensor | None:
-    """Gather ``grad_sw`` back into ``[N_recv, top_k]`` fp32 without ``F.pad`` allocation/copy."""
+    """Gather ``grad_sw`` (1D ``[N_sorted]`` or deferred 2D ``[n_tiles, N_sorted]`` partial slab) back into
+    ``[N_recv, top_k]`` fp32 without ``F.pad`` allocation/copy."""
     if grad_sw is None:
         return None
     n_slots = int(dest.numel())
@@ -3569,6 +3674,18 @@ def _pack_grad_recv_weights(
         grad_sw_c = grad_sw if grad_sw.is_contiguous() else grad_sw.contiguous()
         dest_c = dest if dest.is_contiguous() else dest.contiguous()
         out = torch.empty(recv_weights_shape, device=grad_sw_c.device, dtype=torch.float32)
+        if grad_sw_c.ndim == 2:
+            _gather_reduce_grad_weights_kernel[(triton.cdiv(n_slots, 1024),)](
+                grad_sw_c,
+                dest_c,
+                out,
+                n_slots,
+                int(grad_sw_c.shape[1]),
+                int(grad_sw_c.shape[0]),
+                BLOCK=1024,
+                num_warps=4,
+            )
+            return out
         _gather_grad_weights_kernel[(triton.cdiv(n_slots, 1024),)](
             grad_sw_c,
             dest_c,
@@ -3579,7 +3696,8 @@ def _pack_grad_recv_weights(
             num_warps=4,
         )
         return out
-    grad_sw_f32 = grad_sw if grad_sw.dtype is torch.float32 else grad_sw.to(torch.float32)
+    grad_sw_1d = grad_sw.sum(dim=0) if grad_sw.ndim == 2 else grad_sw
+    grad_sw_f32 = grad_sw_1d if grad_sw_1d.dtype is torch.float32 else grad_sw_1d.to(torch.float32)
     dest_idx = dest if dest.dtype is torch.long else dest.long()
     out = F.pad(grad_sw_f32, (0, 1)).gather(0, dest_idx).view(recv_weights_shape)
     return out if out.is_contiguous() else out.contiguous()
@@ -3609,8 +3727,35 @@ def _run_sonic_wave_compute(
         sort_routing_by_expert_sonic(recv_topk_idx, recv_topk_weights, owner.experts_per_rank, counts)
     )
     wire_hidden = recv_x.shape[-1]
-    remat = _should_remat_gate_up(
-        int(sorted_token_idx.shape[0]), int(w1.shape[-1]), output_dtype.itemsize, recv_x.device
+    n_sorted = int(sorted_token_idx.shape[0])
+    num_experts = int(w1.shape[0])
+    width = int(w2.shape[1])
+    remat = _should_remat_gate_up(n_sorted, int(w1.shape[-1]), output_dtype.itemsize, recv_x.device)
+    plan = (
+        _lookup_quack_plan(
+            recv_x.device,
+            output_dtype,
+            num_experts=num_experts,
+            hidden=owner.hidden_dim,
+            intermediate=width,
+        )
+        if (quack_mode.startswith("quack") and recv_x.is_cuda)
+        else None
+    )
+    epi_bundle = _resolve_sonic_quack_epilogue(
+        recv_x.device,
+        output_dtype,
+        has_bias=b1 is not None,
+        bias_dtype=b1.dtype if b1 is not None else None,
+        num_experts=num_experts,
+        hidden=owner.hidden_dim,
+        intermediate=width,
+        alpha=owner._gptoss_alpha,
+        limit=owner._gptoss_limit,
+        interleaved=interleaved,
+        quack_mode=quack_mode,
+        plan=plan,
+        n_sorted=n_sorted,
     )
     expert_out, gate_up, cu_offs, lpt_perm, a_idx_i32, has_empty, empty_experts, preact_has_bias = (
         _sonic_expert_forward_body(
@@ -3635,9 +3780,20 @@ def _run_sonic_wave_compute(
             lpt_perm=lpt_s if quack_mode.startswith("quack") else None,
             interleaved=interleaved,
             remat_gate_up=remat,
+            plan=plan,
+            epi_bundle=epi_bundle,
         )
     )
-    meta = (handle, recv_topk_weights.shape, wire_hidden, has_empty, empty_experts, preact_has_bias)
+    meta = (
+        handle,
+        recv_topk_weights.shape,
+        wire_hidden,
+        has_empty,
+        empty_experts,
+        preact_has_bias,
+        plan,
+        epi_bundle,
+    )
     tensors = (
         recv_x,
         gate_up,
@@ -3744,17 +3900,20 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
 
         dispatcher._ensure_buffer(x_contig.shape[0], topk_idx.shape[1])
         keep_wire = dispatcher.needs_wire_pad
-        is_comm_timer = getattr(owner._perf, "__name__", "") == "time_phase" or (
-            getattr(getattr(owner._perf, "__self__", None), "__class__", None).__name__ == "EPSpanTimer"
-        )
-        two_wave = (not is_comm_timer) and _resolve_two_wave_backward(
-            dispatcher,
-            x_contig.shape[0],
-            topk_idx.shape[1],
-            owner.experts_per_rank,
-            owner.ep_size,
-            x_contig.device,
-        )
+        if owner.ep_size < 8 and _two_wave_bwd_mode() != "force":
+            two_wave = False
+        else:
+            is_comm_timer = getattr(owner._perf, "__name__", "") == "time_phase" or (
+                getattr(getattr(owner._perf, "__self__", None), "__class__", None).__name__ == "EPSpanTimer"
+            )
+            two_wave = (not is_comm_timer) and _resolve_two_wave_backward(
+                dispatcher,
+                x_contig.shape[0],
+                topk_idx.shape[1],
+                owner.experts_per_rank,
+                owner.ep_size,
+                x_contig.device,
+            )
 
         ctx.owner = owner
         ctx.input_dtype = flat_x.dtype
@@ -3782,13 +3941,15 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
                 keep_wire,
                 interleaved=interleaved,
             )
-            handle, recv_w_shape, wire_hidden, has_empty, empty_experts, preact_has_bias = meta
+            handle, recv_w_shape, wire_hidden, has_empty, empty_experts, preact_has_bias, plan, epi_bundle = meta
             ctx.handle = handle
             ctx.recv_weights_shape = recv_w_shape
             ctx.wire_hidden = wire_hidden
             ctx.has_empty = has_empty
             ctx.empty_experts = empty_experts
             ctx.preact_has_bias = preact_has_bias
+            ctx.plan = plan
+            ctx.epi_bundle = epi_bundle
             ctx.save_for_backward(w1, w2, b1, b2, *wave_tensors)
             return combined
 
@@ -3967,15 +4128,23 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
                 need_db1=need_db1,
                 need_db2=need_db2,
                 defer_bias_reduce=True,
+                defer_ds_reduce=True,
                 interleaved=ctx.interleaved,
                 preact_has_bias=ctx.preact_has_bias,
+                plan=ctx.plan,
+                epi_bundle=ctx.epi_bundle,
             )
 
             grad_recv_w = _pack_grad_recv_weights(grad_sw, dest, ctx.recv_weights_shape) if need_ds else None
             del grad_sw
 
             defer_dw1 = need_dw1 and _can_defer_dw1(
-                w1, int(a_idx_i32.shape[0]), int(w1.shape[-1]), ctx.output_dtype.itemsize, owner
+                w1,
+                int(a_idx_i32.shape[0]),
+                int(w1.shape[-1]),
+                ctx.output_dtype.itemsize,
+                owner,
+                remat_active=gate_up is None,
             )
 
             # Launch async DeepEP dispatch_backward FIRST, then run dW2 (+ dW1 if not deferred) + bias reduces +
@@ -4002,6 +4171,7 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
                     quack_mode=ctx.quack_mode,
                     need_dw1=need_dw1 and not defer_dw1,
                     need_dw2=need_dw2,
+                    plan=ctx.plan,
                 )
                 del a_prime, grad_out
                 db1 = _finalize_deferred_bias(db1, b1.dtype if b1 is not None else None)
@@ -4023,6 +4193,7 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
                             empty_experts=ctx.empty_experts,
                             lpt_perm=lpt_perm,
                             quack_mode=ctx.quack_mode,
+                            plan=ctx.plan,
                         )
                     )
                 else:
@@ -4090,8 +4261,8 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
             dest1,
         ) = saved[15:26]
         (
-            (handle0, rw_shape0, wh0, has_empty0, empty0, pre_bias0),
-            (handle1, rw_shape1, wh1, has_empty1, empty1, pre_bias1),
+            (handle0, rw_shape0, wh0, has_empty0, empty0, pre_bias0, plan0, epi0),
+            (handle1, rw_shape1, wh1, has_empty1, empty1, pre_bias1, plan1, epi1),
         ) = ctx.wave_metas
         mid = ctx.split_mid
         gc_contig = grad_combined if grad_combined.is_contiguous() else grad_combined.contiguous()
@@ -4134,8 +4305,11 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
                 need_db1=need_db1,
                 need_db2=need_db2,
                 slot_suffix="_0",
+                defer_ds_reduce=True,
                 interleaved=ctx.interleaved,
                 preact_has_bias=pre_bias0,
+                plan=plan0,
+                epi_bundle=epi0,
             )
             grad_rw0 = _pack_grad_recv_weights(grad_sw0, dest0, rw_shape0) if need_ds else None
             del grad_sw0
@@ -4178,8 +4352,11 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
                 need_db1=need_db1,
                 need_db2=need_db2,
                 slot_suffix="_1",
+                defer_ds_reduce=True,
                 interleaved=ctx.interleaved,
                 preact_has_bias=pre_bias1,
+                plan=plan1,
+                epi_bundle=epi1,
             )
             grad_rw1 = _pack_grad_recv_weights(grad_sw1, dest1, rw_shape1) if need_ds else None
             del grad_sw1
@@ -4202,6 +4379,7 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
                 quack_mode=ctx.quack_mode,
                 need_dw1=need_dw1,
                 need_dw2=need_dw2,
+                plan=plan0,
             )
             del grad_out0, dh0, a_prime0
         finally:
@@ -4233,6 +4411,7 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
                 need_dw2=need_dw2,
                 accum_dw1=dw1,
                 accum_dw2=dw2,
+                plan=plan1,
             )
             del grad_out1, dh1, a_prime1
             db1 = (db1_0 + db1_1) if (db1_0 is not None and db1_1 is not None) else (db1_0 or db1_1)
@@ -4373,11 +4552,13 @@ def warm_gptoss_sonic_kernels(
         if b2 is not None:
             norm_shards.append(b2.detach())
         accumulate_direct_grad_norm_sq(norm_shards, norm_acc)
-        # Warm fused weight-grad gather (both int32 and int64 dest) and fused split-partial reduction.
+        # Warm fused weight-grad gather (1D + 2D deferred partial slab, int32 and int64 dest) and split-partial reduction.
         sw_d = sw.detach()
+        sw_2d = torch.zeros((2, rows), device=device, dtype=torch.float32)
         for dest_dt in (torch.int32, torch.long):
             dest_d = torch.zeros((max(num_tokens, 1) * top_k,), device=device, dtype=dest_dt)
             _pack_grad_recv_weights(sw_d, dest_d, (max(num_tokens, 1), top_k))
+            _pack_grad_recv_weights(sw_2d, dest_d, (max(num_tokens, 1), top_k))
         if has_down_bias or has_gate_up_bias:
             _reduce_splits_to_dtype(torch.zeros((2, num_experts, hidden), device=device, dtype=torch.float32), b_dtype)
         if has_down_bias:

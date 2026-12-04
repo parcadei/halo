@@ -182,6 +182,26 @@ if triton is not None:
             dx_f32 += tl.load(dh_out_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         tl.store(dx_ptr + offs, dx_f32.to(dx_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
 
+    @triton.jit(do_not_specialize=["num_blocks"])
+    def _reduce_partial_dw_kernel(
+        partial_dw_ptr,
+        out_dw_ptr,
+        num_blocks,
+        D: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        """Deterministic fp32 reduction of ``[num_blocks, D]`` partial weight grads directly into ``out_dw`` dtype
+        (eliminates the separate ``aten::sum`` + ``aten::to`` launch pair on every decoder layer backward)."""
+        cols = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        mask = cols < D
+        acc = tl.zeros((BLOCK,), dtype=tl.float32)
+        row_off = cols
+        d_stride = tl.cast(D, tl.int64)
+        for _ in range(0, num_blocks):
+            acc += tl.load(partial_dw_ptr + row_off, mask=mask, other=0.0)
+            row_off += d_stride
+        tl.store(out_dw_ptr + cols, acc.to(out_dw_ptr.dtype.element_ty), mask=mask)
+
 
 def fused_add_rmsnorm_eager(
     residual: torch.Tensor,
@@ -322,11 +342,18 @@ class _FusedAddRMSNormFunction(torch.autograd.Function):
                 COMPUTE_DW=True,
                 num_warps=num_warps,
             )
-            out_dw = (
-                partial_dw.sum(dim=0, dtype=torch.float32).to(ctx.w_dtype)
-                if has_dy
-                else torch.zeros_like(w_c, dtype=ctx.w_dtype)
-            )
+            if has_dy:
+                out_dw = torch.empty((width,), device=w_c.device, dtype=ctx.w_dtype)
+                _reduce_partial_dw_kernel[(triton.cdiv(width, 1024),)](
+                    partial_dw,
+                    out_dw,
+                    num_blocks,
+                    D=width,
+                    BLOCK=1024,
+                    num_warps=4,
+                )
+            else:
+                out_dw = torch.zeros_like(w_c, dtype=ctx.w_dtype)
 
         return (
             dx if need_res else None,
