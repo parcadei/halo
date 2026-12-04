@@ -1,7 +1,8 @@
-"""CPU coverage of SonicMoE launch order and BF16 gradient accumulation."""
+"""CPU coverage of SonicMoE backend selection, warmup, launch order and BF16 gradient accumulation."""
 
+import sys
 from contextlib import contextmanager
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -9,6 +10,69 @@ import torch
 pytest.importorskip("triton")
 
 from halo.kernels import gptoss_sonic_moe as sonic
+
+
+@pytest.mark.parametrize("minor", [0, 3])
+@pytest.mark.parametrize("config_raises", [False, True], ids=["missing-config", "raising-config"])
+def test_blackwell_falls_back_before_constructing_a_quack_probe(monkeypatch, minor, config_raises):
+    config = ModuleType("quack.gemm_config")
+    if config_raises:
+
+        def default_config(device):
+            raise RuntimeError(f"No QuACK tile for {device}")
+
+        config.default_config = default_config
+    monkeypatch.setitem(sys.modules, "quack.gemm_config", config)
+    monkeypatch.setenv("HALO_GPTOSS_QUACK", "1")
+    monkeypatch.setenv("HALO_GPTOSS_QUACK_CONFIG", "auto")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (10, minor))
+    monkeypatch.setattr(sonic, "_quack_mode_cache", {})
+    monkeypatch.setattr(sonic, "_quack_plan_cache", {})
+    monkeypatch.setattr(sonic, "_load_quack_direct", lambda: (object(), object()))
+
+    def unexpected_runner(cfg, **kwargs):
+        pytest.fail(f"Constructed a QuACK probe with {cfg.name} on SM10{minor}")
+
+    monkeypatch.setattr(sonic, "_make_direct_quack_runner", unexpected_runner)
+    assert sonic.resolve_quack_mode(torch.device("cuda:0"), torch.bfloat16) == "grouped_mm"
+
+
+def test_sonic_warmup_with_zero_tokens_builds_indexable_maps(monkeypatch):
+    def cpu_factory(factory):
+        def allocate(*args, device, **kwargs):
+            return factory(*args, device="cpu", **kwargs)
+
+        return allocate
+
+    def expert_forward(recv_x, sw, w1, w2, b1, b2, token_idx, eids, offs, inv_map, *args):
+        assert inv_map.shape == (recv_x.shape[0], 2)
+        assert inv_map[0, 0].item() == 0
+        return recv_x[token_idx].sum() + sw.sum() + w1.sum() + w2.sum()
+
+    for name in ("zeros", "arange", "full"):
+        monkeypatch.setattr(torch, name, cpu_factory(getattr(torch, name)))
+    monkeypatch.setattr(sonic, "resolve_quack_mode", lambda *args, **kwargs: "grouped_mm")
+    monkeypatch.setattr(sonic, "sort_routing_by_expert_sonic", lambda *args: None)
+    monkeypatch.setattr(sonic, "triton", None)
+    monkeypatch.setattr(sonic.GptOssSonicExpertFFN, "apply", expert_forward)
+
+    assert (
+        sonic.warm_gptoss_sonic_kernels(
+            num_tokens=0,
+            num_experts=2,
+            hidden=8,
+            wire_hidden=8,
+            intermediate=4,
+            top_k=2,
+            has_gate_up_bias=False,
+            has_down_bias=False,
+            alpha=1.702,
+            limit=7.0,
+            device=torch.device("cuda:0"),
+            dtype=torch.bfloat16,
+        )
+        == "grouped_mm"
+    )
 
 
 @pytest.mark.parametrize(
@@ -154,3 +218,7 @@ def test_transposed_dw2_keeps_the_rounded_add_without_copy(monkeypatch, dtype):
     assert len(copies) == (0 if dtype is torch.bfloat16 else 1)
     torch.testing.assert_close(accum, baseline, rtol=0, atol=0)
     assert torch.equal(accum[1], first_wave[1])
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

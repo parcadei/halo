@@ -21,6 +21,7 @@ In the BF16 SonicMoE two-wave forward on an EP8 group within one NVLink domain, 
 before polling for wave 1's exact receive counts. The single-wave EP2 path keeps the original dispatch order.
 When a verified QuACK plan writes wave 1's down-projection gradient in transposed layout, Halo adds the BF16
 result directly into the contiguous gradient accumulator instead of copying it first.
+On non-Hopper GPUs, SonicMoE uses `grouped_mm` if QuACK cannot supply a default tile for the device.
 
 ## Packing needs a flash backend
 

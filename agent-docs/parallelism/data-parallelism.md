@@ -76,13 +76,6 @@ memory is about `dp_size` times smaller than DDP's full per-rank replication. Se
 membership, because a plain set's membership test triggers tensor `__eq__` on a hash collision and
 raises when comparing EP's fused 3D expert weights against standard 2D weights.
 
-The opt-in `ParameterLeaseBook` in `halo/optimizers/fsdp_parameter_lease.py` is a standalone reader-deadline
-seam for callers that already own a parameter-ready event. It publishes a version only after the step's clip and
-skip verdict, retains an older version while a reader holds it, and leaves state-dict metadata free of transient
-readers. The caller must not mutate or overwrite borrowed storage and keeps it alive until the reader releases it. It
-does not install FSDP hooks or change collective ordering; the default-disabled flag therefore keeps the synchronous
-path unchanged.
-
 ### Shard groups
 
 Under ZeRO-2 (the default) each shard group is one unit of two consecutive decoder layers (`LAYERS_PER_UNIT`,

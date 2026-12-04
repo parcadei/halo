@@ -471,7 +471,7 @@ def _load_quack_direct() -> tuple[Callable, Callable] | None:
     return _quack_direct_fns
 
 
-def _default_tile_config_for_device(device: torch.device) -> _QuackTileConfig:
+def _default_tile_config_for_device(device: torch.device) -> _QuackTileConfig | None:
     cap = torch.cuda.get_device_capability(device)[0]
     if cap == 9:
         return _SM90_QUACK_BY_NAME["128x192_pp"]
@@ -491,7 +491,7 @@ def _default_tile_config_for_device(device: torch.device) -> _QuackTileConfig:
             max_swizzle_size=int(cfg.max_swizzle_size),
         )
     except Exception:
-        return _SM90_QUACK_BY_NAME["128x192_pp"]
+        return None
 
 
 def _run_quack_direct_cached(
@@ -1181,7 +1181,10 @@ def _select_best_quack_plan(
         else:
             candidates = _SM90_QUACK_CANDIDATES
     else:
-        candidates = (_default_tile_config_for_device(device),)
+        cfg = _default_tile_config_for_device(device)
+        if cfg is None:
+            return _QuackBackendPlan("grouped_mm", None, None), "no QuACK default tile for this device"
+        candidates = (cfg,)
 
     # Single explicit config or missing direct API: skip benchmark and verify directly.
     if direct_fns is None or len(candidates) == 1:
@@ -4503,6 +4506,7 @@ def warm_gptoss_sonic_kernels(
     if device.type != "cuda":
         return "grouped_mm"
     mode = resolve_quack_mode(device, dtype, num_experts=num_experts, hidden=hidden, intermediate=intermediate)
+    num_tokens = max(1, num_tokens)
     if _uses_dw2_strided_add(mode, dtype):
         # Load ATen's strided add kernel before the first overlapped backward.
         delta = torch.zeros((2, 8, 16), device=device, dtype=dtype)
@@ -4525,21 +4529,21 @@ def warm_gptoss_sonic_kernels(
             interleaved=True,
             quack_mode=mode,
             plan=warm_plan,
-            n_sorted=max(num_tokens, 1) * max(top_k, 1),
+            n_sorted=num_tokens * max(top_k, 1),
         )
     # Warm the fused SonicMoE route-sort variant (WRITE_SONIC_META=True, int32 token_idx, int32 dest).
     sort_routing_by_expert_sonic(
-        torch.zeros((max(num_tokens, 1), top_k), dtype=torch.long, device=device),
-        torch.zeros((max(num_tokens, 1), top_k), dtype=torch.float32, device=device),
+        torch.zeros((num_tokens, top_k), dtype=torch.long, device=device),
+        torch.zeros((num_tokens, top_k), dtype=torch.float32, device=device),
         num_experts,
-        (max(num_tokens, 1) * top_k,) + (0,) * (num_experts - 1),
+        (num_tokens * top_k,) + (0,) * (num_experts - 1),
     )
     rows_per_expert = max(1, (num_tokens + num_experts - 1) // max(num_experts, 1))
     rows = rows_per_expert * num_experts
-    sorted_token_idx = torch.arange(rows, device=device) % max(num_tokens, 1)
+    sorted_token_idx = torch.arange(rows, device=device) % num_tokens
     sorted_token_idx_i32 = sorted_token_idx.to(torch.int32)
     inv_map = torch.full((num_tokens, top_k), rows, dtype=torch.long, device=device)
-    if num_tokens > 0 and top_k > 0:
+    if top_k > 0:
         inv_map[:, 0] = torch.arange(num_tokens, device=device)
     eids = torch.arange(rows, device=device) // rows_per_expert
     offs = (torch.arange(1, num_experts + 1, device=device, dtype=torch.int32) * rows_per_expert).to(torch.int32)
@@ -4593,9 +4597,9 @@ def warm_gptoss_sonic_kernels(
         sw_d = sw.detach()
         sw_2d = torch.zeros((2, rows), device=device, dtype=torch.float32)
         for dest_dt in (torch.int32, torch.long):
-            dest_d = torch.zeros((max(num_tokens, 1) * top_k,), device=device, dtype=dest_dt)
-            _pack_grad_recv_weights(sw_d, dest_d, (max(num_tokens, 1), top_k))
-            _pack_grad_recv_weights(sw_2d, dest_d, (max(num_tokens, 1), top_k))
+            dest_d = torch.zeros((num_tokens * top_k,), device=device, dtype=dest_dt)
+            _pack_grad_recv_weights(sw_d, dest_d, (num_tokens, top_k))
+            _pack_grad_recv_weights(sw_2d, dest_d, (num_tokens, top_k))
         if has_down_bias or has_gate_up_bias:
             _reduce_splits_to_dtype(torch.zeros((2, num_experts, hidden), device=device, dtype=torch.float32), b_dtype)
         if has_down_bias:

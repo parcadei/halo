@@ -181,8 +181,3 @@ def is_accelerate_fsdp_launch() -> bool:
 def is_accelerate_launch() -> bool:
     """``accelerate launch`` sets ``ACCELERATE_MIXED_PRECISION`` for every config; torchrun never does."""
     return env_str("ACCELERATE_MIXED_PRECISION") is not None or is_accelerate_fsdp_launch()
-
-
-def fsdp_parameter_lease_enabled() -> bool:
-    """Whether FSDP parameter reader leases may retain an updated version across a reader deadline."""
-    return env_flag("HALO_FSDP_PARAMETER_LEASE", False)
