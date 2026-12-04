@@ -21,8 +21,7 @@ Per-axis support: [Compatibility matrix](README.md#compatibility-matrix).
 On the async BF16 EP path, Gemma 4 records the routing inputs and queues the dense branch's independent work
 before ElasticBuffer polls the host for receive counts. The opt-in device counts path launches dispatch
 first, then queues the dense work. It keeps one unexpanded dispatch and uses DeepEP's device prefixes
-to sort and reduce only live assignments. The group votes on support once; legacy transport, unsupported
-expert kernels and large receive buffers keep exact host counts. See [Environment variables](../reference/configuration-reference.md#environment-variables).
+to sort and reduce only live assignments. See [Device-owned receive counts](#device-owned-receive-counts).
 
 The opt-in FSDP2 graph runner can replay local regions against live weights without copying them.
 It admits up to two layers in the first shard group, provided their weights stay unsharded from
@@ -64,10 +63,12 @@ ETP only shards the expert FFN weights (gate/up/down), leaving attention untouch
 
 ### Device-owned receive counts
 
-The [device-count switch](../reference/configuration-reference.md#environment-variables) requires
-async ElasticBuffer within one NVLink domain, direct QuACK expert plans without gated epilogues,
-and an unpadded wire width. Bulk dispatch accepts up to 384 MiB of worst-case received activations
-and saved preactivations per layer.
+Set the [device-count switch](../reference/configuration-reference.md#environment-variables) identically
+on all ranks. When enabled, the EP group must agree on eligibility and capacity before each dispatch
+or use exact host counts. Device counts require async ElasticBuffer within one NVLink domain, an unpadded
+wire width, and direct Hopper SM90 QuACK expert plans without gated epilogues. Outside SM90, Gemma 4 uses
+`F.grouped_mm` without probing the Hopper plans or epilogues. Bulk dispatch accepts up to 384 MiB of
+worst-case received activations and saved preactivations per layer.
 
 Above that guard, the parallel dense and expert forward can use two waves of 256-row cells with
 contiguous BF16 expert weights and autograd off. The 256 MiB transient payload budget reserves

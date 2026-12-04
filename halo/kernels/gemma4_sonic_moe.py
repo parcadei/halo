@@ -92,7 +92,6 @@ _warmed_device_count_keys: set[tuple[int, torch.dtype, int, int, int, int]] = se
 _warmed_device_count_transport: WeakKeyDictionary = WeakKeyDictionary()
 # Per-device 256-row bucketed scratch arenas for purely transient default-stream buffers.
 _moe_scratch_arenas: dict[int, _MoEScratchArena] = {}
-_device_count_agreement: WeakKeyDictionary = WeakKeyDictionary()
 
 
 def sonic_moe_enabled() -> bool:
@@ -1999,6 +1998,8 @@ def _select_quack_direct_caps(
         return _QuackCaps(probe_errors=("override=grouped_mm",))
 
     cap_major = torch.cuda.get_device_capability(device)[0] if device.type == "cuda" else 9
+    if cap_major != 9:
+        return _DISABLED_QUACK_CAPS
     if override != "auto" and override in _SM90_QUACK_BY_NAME:
         ov_cfg = _SM90_QUACK_BY_NAME[override]
         gather_candidates: tuple[_QuackTileConfig, ...] = (ov_cfg,) if ov_cfg.cluster_n == 1 else ()
@@ -2006,15 +2007,10 @@ def _select_quack_direct_caps(
         vk_candidates: tuple[_QuackTileConfig, ...] = (
             (ov_cfg,) if (ov_cfg.cluster_n == 1 and not ov_cfg.use_tma_gather) else ()
         )
-    elif cap_major == 9:
+    else:
         gather_candidates = _SM90_QUACK_GATHER_CANDIDATES
         plain_candidates = tuple(c for c in _SM90_QUACK_CANDIDATES if not c.use_tma_gather)
         vk_candidates = tuple(c for c in _SM90_QUACK_GATHER_CANDIDATES if not c.use_tma_gather)
-    else:
-        fallback_cfg = _SM90_QUACK_BY_NAME["128x192_pp"]
-        gather_candidates = (fallback_cfg,)
-        plain_candidates = (fallback_cfg,)
-        vk_candidates = (fallback_cfg,)
 
     # Parity cache avoids re-verifying the same (cfg, family) across shapes.
     vm_parity_cache: dict[tuple[_QuackTileConfig, bool], tuple[bool, bool]] = {}
@@ -3854,7 +3850,7 @@ def _get_quack_caps(
     hidden_size: int = 2816,
     intermediate_size: int = 704,
 ) -> _QuackCaps:
-    """Return cached QuACK capabilities for ``(device, dtype)``, probing once on SM90+ CUDA.
+    """Return cached QuACK capabilities for ``(device, dtype)``, probing once on SM90 CUDA.
 
     Prefers direct ``quack.gemm.gemm`` + ``quack.gemm.run_gemm_plan`` (bypassing ``gemm_interface``'s
     ``pass_config=False`` and dynamic-shape plan cache misses) and falls back to ``gemm_interface`` if absent.
@@ -3868,7 +3864,7 @@ def _get_quack_caps(
         return cached
     try:
         major, _ = torch.cuda.get_device_capability(idx)
-        if major < 9:
+        if major != 9:
             _quack_caps_cache[key] = _DISABLED_QUACK_CAPS
             return _DISABLED_QUACK_CAPS
         direct_fns = _load_quack_direct()
@@ -4655,57 +4651,6 @@ def _supports_device_count_math(caps: _QuackCaps) -> bool:
     )
 
 
-def _agree_device_counts(
-    dispatcher: Any,
-    x: torch.Tensor,
-    top_k: int,
-    intermediate: int,
-    num_local_experts: int,
-    *,
-    allow_async: bool,
-    bounded_rows: int = 0,
-) -> bool:
-    """Once per EP group and expert layout, agree on the capacity-shaped dispatch ABI."""
-    if not x.is_cuda or dispatcher.spans_domains:
-        return False
-    group = dispatcher.dispatch_group
-    if group is None:
-        return False
-    backend = dispatcher.backend
-    if not _is_elastic_backend(backend):
-        return False
-    if bounded_rows > backend._arena.capacity:
-        return False
-    receive_capacity = (bounded_rows or backend._arena.capacity) * dispatcher.ep_size
-    saved_bytes = receive_capacity * (x.shape[-1] + 2 * intermediate * top_k) * x.element_size()
-    if not bounded_rows and not 0 < saved_bytes <= _MAX_DEVICE_COUNT_SAVE_BYTES:
-        return False
-
-    agreed = _device_count_agreement.setdefault(group, {})
-    key = (x.dtype, x.shape[-1], intermediate, top_k, num_local_experts, bool(bounded_rows))
-    if key not in agreed:
-        spec = _inspect_buffer_async_spec(type(backend.buffer))
-        eligible = (
-            env_flag("HALO_GEMMA4_DEVICE_RECV_COUNTS")
-            and allow_async
-            and not getattr(backend, "_needs_pad", True)
-            and (x.device.index, x.dtype, x.shape[-1], intermediate, num_local_experts, top_k)
-            in _warmed_device_count_keys
-            and spec.can_async_dispatch
-            and spec.can_async_combine
-            and spec.dispatch_has_alloc_comm
-            and spec.combine_has_alloc_comm
-            and spec.dispatch_has_cpu_sync
-            and (not bounded_rows or callable(getattr(backend.buffer, "get_comm_stream", None)))
-        )
-        veto = torch.tensor(int(not eligible), dtype=torch.int32, device=x.device)
-        group.allreduce([veto]).wait()
-        agreed[key] = veto.item() == 0
-        if env_flag("HALO_GEMMA4_DEVICE_RECV_COUNTS") and not agreed[key]:
-            logger.info("Gemma 4 device receive counts unavailable on this EP group; using exact host counts")
-    return agreed[key] and allow_async
-
-
 def _device_count_cell_fits(ep_size: int, hidden: int, intermediate: int, top_k: int, local_experts: int) -> bool:
     rows = _DEVICE_COUNT_CELL_ROWS
     received = ep_size * rows
@@ -4735,6 +4680,82 @@ def _resolve_device_count_waves(
     cells = _cdiv(capacity, rows)
     boundary = _cdiv(cells, 2) * rows
     return range(0, boundary, rows), range(boundary, cells * rows, rows)
+
+
+def _agree_device_counts(
+    dispatcher: Any,
+    x: torch.Tensor,
+    top_k: int,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    local_experts: int,
+    caps: _QuackCaps,
+    *,
+    allow_async: bool,
+    allow_bounded: bool,
+) -> tuple[bool, tuple[range, range] | None]:
+    """Collectively admit an identical bulk or fixed-cell device-count contract, or use host counts."""
+    backend = dispatcher.backend
+    hidden, intermediate = x.shape[-1], w2.shape[1]
+    ep_size = dispatcher.ep_size
+    contract = (0,) * 13
+    waves = None
+    if (
+        x.is_cuda
+        and allow_async
+        and not dispatcher.spans_domains
+        and not torch.cuda.is_current_stream_capturing()
+        and _is_elastic_backend(backend)
+        and not getattr(backend, "_needs_pad", True)
+        and (x.device.index, x.dtype, hidden, intermediate, local_experts, top_k) in _warmed_device_count_keys
+        and _supports_device_count_math(caps)
+    ):
+        spec = _inspect_buffer_async_spec(type(backend.buffer))
+        if (
+            spec.can_async_dispatch
+            and spec.can_async_combine
+            and spec.dispatch_has_alloc_comm
+            and spec.combine_has_alloc_comm
+            and spec.dispatch_has_cpu_sync
+        ):
+            capacity = backend._arena.capacity
+            saved_bytes = capacity * ep_size * (hidden + 2 * intermediate * top_k) * x.element_size()
+            bulk = 0 < saved_bytes <= _MAX_DEVICE_COUNT_SAVE_BYTES
+            if (
+                not bulk
+                and allow_bounded
+                and x.dtype == w1.dtype == w2.dtype == torch.bfloat16
+                and w1.is_contiguous()
+                and w2.is_contiguous()
+                and callable(getattr(backend.buffer, "get_comm_stream", None))
+            ):
+                waves = _resolve_device_count_waves(capacity, ep_size, hidden, intermediate, top_k, local_experts)
+            if bulk or waves is not None:
+                contract = (
+                    1 if bulk else 2,
+                    capacity,
+                    _DEVICE_COUNT_CELL_ROWS if waves is not None else 0,
+                    waves[1].start if waves is not None else 0,
+                    ep_size,
+                    hidden,
+                    intermediate,
+                    top_k,
+                    local_experts,
+                    backend._d.num_experts,
+                    backend._resolved_num_sms,
+                    _deepep_num_qps(),
+                    int(spec.dispatch_async_kw == "async_finish") + 2 * int(spec.combine_async_kw == "async_finish"),
+                )
+
+    # MAX over each field and its negation gives both ends of the range in one collective.
+    vote = torch.tensor([contract, [-value for value in contract]], dtype=torch.int64, device=x.device)
+    options = torch.distributed.AllreduceOptions()
+    options.reduceOp = torch.distributed.ReduceOp.MAX
+    dispatcher.dispatch_group.allreduce([vote], options).wait()
+    maximum, neg_minimum = vote.tolist()
+    if maximum[0] and maximum == [-value for value in neg_minimum]:
+        return True, waves
+    return False, None
 
 
 def _deepep_dispatch_async(
@@ -5708,71 +5729,39 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
                 torch.mm(act_full, wd_c.T, out=mlp_out)
 
         caps = _get_quack_caps(experts_in.device, compute_dtype)
-        if (
-            use_async
-            and experts_in.is_cuda
-            and not dispatcher.spans_domains
-            and _is_elastic_backend(dispatcher.backend)
-            and not torch.cuda.is_current_stream_capturing()
-        ):
-            hidden, intermediate, top_k = experts_in.shape[-1], w2.shape[1], top_k_index.shape[1]
-            if _device_count_cell_fits(
-                dispatcher.ep_size, hidden, intermediate, top_k, num_local_experts
-            ) and _agree_device_counts(
+        device_counts, waves = False, None
+        # This launch-wide opt-in must be identical on all ranks; per-call eligibility is voted below.
+        if has_ep and env_flag("HALO_GEMMA4_DEVICE_RECV_COUNTS"):
+            device_counts, waves = _agree_device_counts(
                 dispatcher,
                 experts_in,
-                top_k,
-                intermediate,
+                top_k_index.shape[1],
+                w1,
+                w2,
                 num_local_experts,
-                allow_async=(
-                    compute_dtype == w1.dtype == w2.dtype == torch.bfloat16
-                    and w1.is_contiguous()
-                    and w2.is_contiguous()
-                    and _supports_device_count_math(caps)
-                ),
-                bounded_rows=_DEVICE_COUNT_CELL_ROWS,
-            ):
-                _warm_device_count_transport(dispatcher, experts_in, top_k)
-                waves = (
-                    _resolve_device_count_waves(
-                        dispatcher.backend._arena.capacity,
-                        dispatcher.ep_size,
-                        hidden,
-                        intermediate,
-                        top_k,
-                        num_local_experts,
-                    )
-                    if allow_bounded
-                    else None
-                )
-            else:
-                waves = None
-            if waves is not None:
-                dense_head()
-                if pre_expert_gemm_hook is not None:
-                    pre_expert_gemm_hook()
-                combined_x = _run_bounded_device_count_forward(
-                    dispatcher,
-                    experts_in,
-                    top_k_index,
-                    top_k_weights,
-                    w1,
-                    w2,
-                    caps,
-                    num_local_experts,
-                    waves,
-                )
-                dense_tail()
-                return combined_x, mlp_out
+                caps,
+                allow_async=use_async,
+                allow_bounded=allow_bounded,
+            )
+        if waves is not None:
+            _warm_device_count_transport(dispatcher, experts_in, top_k_index.shape[1])
+            dense_head()
+            if pre_expert_gemm_hook is not None:
+                pre_expert_gemm_hook()
+            combined_x = _run_bounded_device_count_forward(
+                dispatcher,
+                experts_in,
+                top_k_index,
+                top_k_weights,
+                w1,
+                w2,
+                caps,
+                num_local_experts,
+                waves,
+            )
+            dense_tail()
+            return combined_x, mlp_out
 
-        device_counts = has_ep and _agree_device_counts(
-            dispatcher,
-            experts_in,
-            top_k_index.shape[1],
-            w2.shape[1],
-            num_local_experts,
-            allow_async=use_async,
-        )
         if has_ep:
             with perf("ep.dispatch"):
                 recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts, dispatch_evt, d_keep = (

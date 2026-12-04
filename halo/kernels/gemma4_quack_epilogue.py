@@ -109,7 +109,7 @@ def supports_gemma4_quack_epilogue(device: torch.device, dtype: torch.dtype) -> 
         return False
     if not torch.cuda.is_available():
         return False
-    return torch.cuda.get_device_capability(device)[0] >= 9
+    return torch.cuda.get_device_capability(device)[0] == 9
 
 
 @dataclass(frozen=True)

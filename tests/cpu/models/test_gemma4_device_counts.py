@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from halo.kernels import gemma4_quack_epilogue as epilogue
 from halo.kernels import gemma4_sonic_moe as sonic
 
 
@@ -113,37 +114,154 @@ def test_dense_prefix_dispatch_order(monkeypatch, early_dense, device_counts, or
     assert counts == (None if device_counts else (2, 0))
 
 
-@pytest.mark.parametrize(
-    ("enabled", "local_ready", "peer_ready"),
-    [(True, False, True), (True, True, False), (True, True, True), (False, True, True)],
-)
-def test_device_count_admission_is_rank_uniform_and_cached(monkeypatch, enabled, local_ready, peer_ready):
-    monkeypatch.setenv("HALO_GEMMA4_DEVICE_RECV_COUNTS", str(int(enabled)))
-    x = SimpleNamespace(
-        is_cuda=True, device=torch.device("cuda", 0), dtype=torch.bfloat16, shape=(3, 16), element_size=lambda: 2
-    )
-    key = (0, x.dtype, 16, 32, 2, 2)
-    dispatcher = _dispatcher(_ElasticBuffer([], object()))
-    votes = []
-    original_tensor = torch.tensor
-    monkeypatch.setattr(sonic, "_warmed_device_count_keys", {key} if local_ready else set())
-    monkeypatch.setattr(sonic.torch, "tensor", lambda data, *, dtype, device: original_tensor(data, dtype=dtype))
+@pytest.mark.parametrize("minor", [0, 3])
+def test_blackwell_skips_hopper_quack_probes(monkeypatch, minor):
+    device = torch.device("cuda", 0)
+    dtype = torch.bfloat16
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (10, minor))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(sonic, "sonic_quack_enabled", lambda: True)
+    monkeypatch.setattr(sonic, "_quack_caps_cache", {})
+    monkeypatch.setattr(sonic, "_quack_config_override", lambda: "128x192_pp")
+    monkeypatch.setattr(epilogue, "_QUACK_EPI_AVAILABLE", True)
+    monkeypatch.setattr(epilogue, "gemma4_quack_epilogue_enabled", lambda: True)
+    monkeypatch.setattr(epilogue, "_EPILOGUE_BUNDLE_CACHE", {})
 
-    def allreduce(tensors):
-        [veto] = tensors
-        votes.append(veto.item())
-        veto.add_(int(not peer_ready))
+    calls = []
+
+    def unexpected_probe(*args, **kwargs):
+        calls.append("Hopper probe")
+        raise AssertionError("Blackwell must not reach a Hopper probe")
+
+    monkeypatch.setattr(sonic, "_load_quack_direct", unexpected_probe)
+    monkeypatch.setattr(sonic, "_verify_quack_direct_varlen_m", unexpected_probe)
+    monkeypatch.setattr(epilogue, "_build_and_probe_fwd_split_op", unexpected_probe)
+    caps = sonic._get_quack_caps(device, dtype)
+    assert caps is sonic._DISABLED_QUACK_CAPS
+    assert not calls  # The capability resolver catches probe exceptions.
+    assert sonic._select_quack_direct_caps(device, dtype, (None, None)) is sonic._DISABLED_QUACK_CAPS
+    assert epilogue.resolve_gemma4_quack_epilogue(device, dtype, num_experts=2, hidden=16, intermediate=32) is None
+
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    grouped_mm_output = torch.empty((2, 4), dtype=dtype)
+    monkeypatch.setattr(sonic.F, "grouped_mm", lambda a, b, *, offs: grouped_mm_output)
+    assert (
+        sonic._varlen_m_gemm(
+            torch.empty((2, 4), dtype=dtype),
+            torch.empty((1, 4, 4), dtype=dtype),
+            torch.tensor([2], dtype=torch.int32),
+            None,
+            None,
+            caps,
+        )
+        is grouped_mm_output
+    )
+
+
+@pytest.fixture
+def dispatch_candidate(monkeypatch):
+    x = torch.zeros((3, 16), dtype=torch.bfloat16)
+    w1 = torch.empty((2, 16, 64), dtype=x.dtype)
+    w2 = torch.empty((2, 32, 16), dtype=x.dtype)
+    dispatcher = _dispatcher(_ElasticBuffer([], object()))
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(sonic, "_warmed_device_count_keys", {(None, x.dtype, 16, 32, 2, 2)})
+    monkeypatch.setattr(sonic, "_supports_device_count_math", lambda _: True)
+    monkeypatch.setattr(sonic, "_deepep_num_qps", lambda: 0)
+    return dispatcher, x, w1, w2
+
+
+@pytest.mark.parametrize("change", ["async", "capture", "backend", "capacity", "math", "peer_veto"])
+def test_device_count_admission_rechecks_every_rank(monkeypatch, dispatch_candidate, change):
+    dispatcher, x, w1, w2 = dispatch_candidate
+    votes = []
+
+    def allreduce(tensors, options):
+        assert options.reduceOp == torch.distributed.ReduceOp.MAX
+        [vote] = tensors
+        votes.append(vote.clone())
+        if len(votes) > 1:
+            peer_vote = torch.zeros_like(vote) if change == "peer_veto" else votes[0]
+            vote.copy_(torch.maximum(vote, peer_vote))
+        return SimpleNamespace(wait=lambda: None)
+
+    def agree(allow_async=True):
+        return sonic._agree_device_counts(
+            dispatcher,
+            x,
+            2,
+            w1,
+            w2,
+            2,
+            sonic._DISABLED_QUACK_CAPS,
+            allow_async=allow_async,
+            allow_bounded=False,
+        )
+
+    dispatcher.dispatch_group.allreduce = allreduce
+    assert agree() == (True, None)
+    if change == "backend":
+        dispatcher.backend = None
+    elif change == "capacity":
+        dispatcher.backend._arena.capacity += 1
+    elif change == "capture":
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    elif change == "math":
+        monkeypatch.setattr(sonic, "_supports_device_count_math", lambda _: False)
+    assert agree(allow_async=change != "async") == (False, None)
+    assert len(votes) == 2
+
+
+@pytest.mark.parametrize(("enabled", "allow_bounded"), [(False, True), (True, False), (True, True)])
+def test_fixed_cell_transport_warmup_requires_admission(monkeypatch, dispatch_candidate, enabled, allow_bounded):
+    dispatcher, x, w1, w2 = dispatch_candidate
+    dispatcher.backend._arena.capacity = 1024
+    dispatcher.backend.buffer.get_comm_stream = lambda: None
+    monkeypatch.setenv("HALO_GEMMA4_DEVICE_RECV_COUNTS", str(int(enabled)))
+    monkeypatch.setattr(sonic, "_MAX_DEVICE_COUNT_SAVE_BYTES", 1)
+    votes = []
+
+    def allreduce(tensors, options=None):
+        votes.append(tensors[0].clone())
         return SimpleNamespace(wait=lambda: None)
 
     dispatcher.dispatch_group.allreduce = allreduce
-    for _ in range(2):
-        assert sonic._agree_device_counts(dispatcher, x, 2, 32, 2, allow_async=True) is (
-            enabled and local_ready and peer_ready
+
+    class DispatchReached(Exception):
+        pass
+
+    def dispatch(*args, device_counts, **kwargs):
+        assert not device_counts
+        raise DispatchReached("host counts")
+
+    def warm(*args):
+        raise DispatchReached("fixed cells")
+
+    monkeypatch.setattr(sonic, "_deepep_dispatch_async", dispatch)
+    monkeypatch.setattr(sonic, "_warm_device_count_transport", warm)
+    dense_weight = torch.ones((16, 16), dtype=x.dtype)
+    ids = torch.zeros((3, 2), dtype=torch.long)
+    expected = "fixed cells" if enabled and allow_bounded else "host counts"
+    with pytest.raises(DispatchReached, match=expected):
+        sonic._Gemma4ParallelFFNFunction.forward(
+            None,
+            x,
+            x,
+            ids,
+            ids.float(),
+            dense_weight,
+            dense_weight,
+            dense_weight,
+            w1,
+            w2,
+            dispatcher,
+            2,
+            True,
+            None,
+            allow_bounded=allow_bounded,
         )
-    assert votes == [int(not (enabled and local_ready))]
-    dispatcher.backend._arena.capacity *= 10000
-    assert not sonic._agree_device_counts(dispatcher, x, 2, 32, 2, allow_async=True)
-    assert votes == [int(not (enabled and local_ready))]
+    assert len(votes) == int(enabled)
 
 
 def test_device_count_ep8_waves_fit_both_credits():
@@ -260,3 +378,7 @@ def test_device_count_route_is_exact_with_poisoned_capacity_tail(monkeypatch, re
     )
     torch.testing.assert_close(scattered[:real_rows], exact_scattered, atol=0, rtol=0)
     assert (scattered[real_rows:] == 0).all()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
