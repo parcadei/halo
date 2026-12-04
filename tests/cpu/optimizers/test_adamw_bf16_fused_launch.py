@@ -1057,7 +1057,7 @@ for skip_val in (False, True):
     idx_f, hp_f, nprog_f = adamw_bf16._launch_tables(u_full)
     idx_c, hp_c, nprog_c = adamw_bf16._launch_tables(u_cap)
     assert nprog_f == nprog_c and nprog_c > 3
-    table_sz = adamw_bf16._table_size(len(u_full))
+    table_sz = 1 << (len(u_full) - 1).bit_length()
     spec_f = adamw_bf16._specialization(u.divisible for u in u_full)
     spec_c = adamw_bf16._specialization(u.divisible for u in u_cap)
     adamw_bf16._adam_bf16_sr_streaming_kernel[(nprog_f,)](
@@ -1097,7 +1097,7 @@ for skip_val in (False, True):
         u_cap.append(adamw_bf16._FusedUpdate(p1, (p1, g1, ea1, easq1), hp_f32, 0, div1))
     idx_f, hp_f, nprog_f = adamw_bf16._launch_tables(u_full)
     idx_c, hp_c, nprog_c = adamw_bf16._launch_tables(u_cap)
-    table_sz = adamw_bf16._table_size(len(u_full))
+    table_sz = 1 << (len(u_full) - 1).bit_length()
     spec_f = adamw_bf16._specialization(u.divisible for u in u_full)
     spec_c = adamw_bf16._specialization(u.divisible for u in u_cap)
     adamw_bf16._adam_fp32_kernel[(nprog_f,)](
