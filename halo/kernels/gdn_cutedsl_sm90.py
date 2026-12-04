@@ -67,6 +67,9 @@ def _import_cutedsl():
         from cuda.bindings.driver import CUstream as cu_stream_cls  # noqa: PLC0415
     except Exception:
         cu_stream_cls = None
+    # Bind cutlass/cute in module globals so cute.compile resolves stringified annotations under __future__.annotations.
+    globals()["cutlass"] = cutlass
+    globals()["cute"] = cute
     return cutlass, cute, warpgroup, from_dlpack, SmemAllocator, cu_stream_cls
 
 

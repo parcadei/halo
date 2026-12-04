@@ -2791,10 +2791,10 @@ class _CoalescedEPGradAllReduceCoordinator:
 
         if self._inflight:
             for grads, flat, buf, work, comm_stream, device in self._inflight:
-                if work is not None:
-                    work.wait()
                 if comm_stream is not None:
                     with torch.cuda.stream(comm_stream):
+                        if work is not None:
+                            work.wait()
                         if self.divisor > 1:
                             buf.div_(self.divisor)
                         if buf is not flat:
@@ -2811,6 +2811,8 @@ class _CoalescedEPGradAllReduceCoordinator:
                     for g in grads:
                         g.record_stream(torch.cuda.current_stream(device))
                 else:
+                    if work is not None:
+                        work.wait()
                     if self.divisor > 1:
                         buf.div_(self.divisor)
                     if buf is not flat:

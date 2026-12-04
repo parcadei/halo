@@ -2292,7 +2292,7 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
                     refs = []
                     model._halo_pipelined_opt_refs = refs
                 refs.append(opt_ref)
-                model._register_state_dict_pre_hook(lambda *_a, _r=opt_ref, **_kw: _flush_weak_opt(_r))
+                model.register_state_dict_pre_hook(lambda *_a, _r=opt_ref, **_kw: _flush_weak_opt(_r))
                 if is_global_main_process():
                     logger.info(
                         f"✓ AdamWBF16 step-boundary pipelining armed for {n_pipe}/{len(ep_layer_params)} "

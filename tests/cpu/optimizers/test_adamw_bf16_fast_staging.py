@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import types
+
 import pytest
 import torch
 import torch.nn as nn
@@ -633,3 +635,56 @@ def test_adamw_captured_graph_top_of_step_fast_replay_bit_exact_and_guards() -> 
     unused_p.grad = None
     params[0].grad = params[0].grad.clone()
     assert not cap_graph.matches(groups, state_map, torch.tensor(1.0), torch.tensor(False))
+
+
+def test_adamw_bf16_optimizer_from_args_ep_pipelining_and_state_dict_hook(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``adamw_bf16_optimizer_from_args`` on a multi-layer EP8 MoE model (Qwen3.5-35B-A3B layout) must arm
+    step-boundary pipelining via ``nn.Module.register_state_dict_pre_hook`` and drain pending stages on
+    ``model.state_dict()``."""
+    monkeypatch.setenv("HALO_STEP_PIPE_EXPERT_ADAMW", "1")
+    torch.manual_seed(2026)
+
+    class _EPQwen3_5MoEStub(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ep_size = 8
+            self.gate_up_proj = torch.nn.Parameter(torch.randn(4, 8, 16, dtype=torch.float32))
+            self.down_proj = torch.nn.Parameter(torch.randn(4, 8, 8, dtype=torch.float32))
+
+    class _Qwen3_5EP8ModelStub(torch.nn.Module):
+        def __init__(self, num_layers: int = 3) -> None:
+            super().__init__()
+            self.embed = torch.nn.Parameter(torch.randn(16, 8, dtype=torch.bfloat16))
+            self.layers = torch.nn.ModuleList([_EPQwen3_5MoEStub() for _ in range(num_layers)])
+
+    model = _Qwen3_5EP8ModelStub(num_layers=3)
+    args = types.SimpleNamespace(
+        learning_rate=1.0e-5,
+        adam_beta1=0.9,
+        adam_beta2=0.999,
+        adam_epsilon=1.0e-8,
+        weight_decay=0.0,
+    )
+    opt = adamw_bf16.adamw_bf16_optimizer_from_args(model, args, decay_parameters=[])
+    assert len(opt._pipe_param_to_stage) == 4  # L1 + L2 (2 expert params each); L0 stays synchronous
+    assert not hasattr(model.layers[0], "_halo_pipelined_opt")
+    assert hasattr(model.layers[1], "_halo_pipelined_opt")
+    assert hasattr(model.layers[2], "_halo_pipelined_opt")
+
+    # Snapshot L1/L2 weights, run a step, verify L1/L2 stay deferred until model.state_dict() triggers the pre-hook.
+    l0_before = model.layers[0].gate_up_proj.detach().clone()
+    l1_before = model.layers[1].gate_up_proj.detach().clone()
+    l2_before = model.layers[2].down_proj.detach().clone()
+    for p in model.parameters():
+        p.grad = torch.randn_like(p)
+    opt.step()
+
+    assert not torch.equal(model.layers[0].gate_up_proj, l0_before)
+    assert opt.has_pending_pipelined_steps()
+    assert torch.equal(model.layers[1].gate_up_proj, l1_before)
+    assert torch.equal(model.layers[2].down_proj, l2_before)
+
+    sd = model.state_dict()
+    assert not opt.has_pending_pipelined_steps()
+    assert not torch.equal(sd["layers.1.gate_up_proj"], l1_before)
+    assert not torch.equal(sd["layers.2.down_proj"], l2_before)
