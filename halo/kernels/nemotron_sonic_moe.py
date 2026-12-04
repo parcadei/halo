@@ -76,6 +76,9 @@ _QUACK_PROBE_ATOL_FP16 = 2e-3
 _QUACK_MAX_REGRESSION_RATIO = 1.02
 # Minimum token count for 4/4 Split-Sandwich (T/2 >= 256 keeps cuBLAS WGMMA saturated).
 _SPLIT_SANDWICH_MIN_TOKENS = 512
+# Leave completion headroom when admitting the receive slab and its live-row copies.
+_MAX_DEVICE_COUNT_BYTES = 256 * 1024**2
+_DEVICE_COUNT_PROGRESS_LANE_BYTES = 32 * 1024**2
 
 
 class _QuackTileConfig(NamedTuple):
@@ -3310,7 +3313,90 @@ def _counts_from_inclusive_prefix(prefix: list[int] | tuple[int, ...]) -> tuple[
     return counts
 
 
-_deepep_count_streams: dict[torch.device, torch.cuda.Stream] = {}
+@dataclass
+class _DeviceCountProgressLane:
+    """A dedicated count-copy stream and one receive credit per device."""
+
+    stream: torch.cuda.Stream
+    retired: torch.cuda.Event | None = None
+
+    def wait_for_credit(self) -> None:
+        if self.retired is not None and not self.retired.query():
+            self.retired.synchronize()
+
+    def record_retirement(self) -> None:
+        event = torch.cuda.Event(blocking=True)
+        event.record(torch.cuda.current_stream(self.stream.device))
+        self.retired = event
+
+
+_device_count_lanes: dict[torch.device, _DeviceCountProgressLane] = {}
+
+
+def _device_count_credit_bytes(
+    dispatcher: Any,
+    x: torch.Tensor,
+    topk_idx: torch.Tensor,
+) -> int | None:
+    """Estimate one dispatch's receive slab from the arena's already-negotiated communicator geometry."""
+    backend = getattr(dispatcher, "backend", None)
+    arena = getattr(backend, "_arena", None)
+    capacity = getattr(arena, "capacity", None)
+    if not isinstance(capacity, int) or capacity <= 0:
+        return None
+    ep_size = getattr(dispatcher, "ep_size", None)
+    group = getattr(arena, "group", None)
+    group_size = group.size() if callable(getattr(group, "size", None)) else None
+    if not isinstance(ep_size, int) or ep_size <= 0 or group_size != ep_size:
+        return None
+    if len(x.shape) != 2 or len(topk_idx.shape) != 2:
+        return None
+    rows = capacity * ep_size
+    top_k = getattr(arena, "num_topk", None)
+    hidden = getattr(arena, "padded_hidden", None)
+    if not (
+        isinstance(hidden, int)
+        and hidden >= x.shape[-1]
+        and isinstance(top_k, int)
+        and 0 < top_k == topk_idx.shape[-1]
+    ):
+        return None
+    # Wire data, top-k IDs/FP32 weights, and (top-k + 2) int32 source fields. Copies share the slab's peak.
+    per_row = hidden * x.element_size() + top_k * (topk_idx.element_size() + 4) + 4 * (top_k + 2)
+    return 2 * rows * per_row
+
+
+def _device_count_dispatch_allowed(
+    dispatcher: Any,
+    x: torch.Tensor,
+    topk_idx: torch.Tensor,
+    *,
+    spec: _BufferAsyncSpec,
+) -> bool:
+    """Return a geometry-bounded admission decision for the opt-in device-count dispatch path.
+
+    The arena capacity, padded width, top-k, and EP group size were agreed by ``backend.ensure`` before this call, so
+    this guard adds no per-step collective whose local result could make peers choose different dispatch flags.
+    """
+    backend = getattr(dispatcher, "backend", None)
+    if not device_receive_counts_enabled():
+        return False
+    if not (
+        spec.can_async_dispatch
+        and spec.dispatch_has_cpu_sync
+        and spec.dispatch_has_alloc_comm
+        and getattr(getattr(backend, "_d", None), "spans_domains", None) is False
+        and getattr(getattr(backend, "buffer", None), "num_scaleout_ranks", None) == 1
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+    num_sms = getattr(backend, "_resolved_num_sms", None)
+    if not isinstance(num_sms, int) or num_sms < 2:
+        return False
+    credit_bytes = _device_count_credit_bytes(dispatcher, x, topk_idx)
+    return credit_bytes is not None and credit_bytes + _DEVICE_COUNT_PROGRESS_LANE_BYTES <= _MAX_DEVICE_COUNT_BYTES
 
 
 @dataclass
@@ -3320,6 +3406,7 @@ class _DeferredReceiveCounts:
     host_payload: torch.Tensor
     ready: torch.cuda.Event
     handle: Any
+    progress_lane: _DeviceCountProgressLane | None = None
 
     def resolve(self) -> tuple[tuple[int, ...], int]:
         self.ready.synchronize()
@@ -3343,12 +3430,12 @@ def _resolve_deferred_receive_rows(
     recv_counts.handle.recv_src_metadata = metadata[:num_recv_tokens].clone()
     recv_counts.handle.num_recv_tokens = num_recv_tokens
     recv_counts.handle.num_recv_tokens_per_expert_list = list(counts)
-    return (
-        recv_x[:num_recv_tokens].clone(),
-        recv_idx[:num_recv_tokens].clone(),
-        recv_w[:num_recv_tokens].clone(),
-        counts,
-    )
+    live_x = recv_x[:num_recv_tokens].clone()
+    live_idx = recv_idx[:num_recv_tokens].clone()
+    live_w = recv_w[:num_recv_tokens].clone()
+    if recv_counts.progress_lane is not None:
+        recv_counts.progress_lane.record_retirement()
+    return live_x, live_idx, live_w, counts
 
 
 def _stage_device_receive_counts(handle: Any, event: Any) -> _DeferredReceiveCounts:
@@ -3366,19 +3453,20 @@ def _stage_device_receive_counts(handle: Any, event: Any) -> _DeferredReceiveCou
         raise RuntimeError("DeepEP dispatch lacks its device receive total")
     if event is None or getattr(event, "event", None) is None:
         raise RuntimeError("DeepEP dispatch did not return an async completion event")
-    stream = _deepep_count_streams.get(prefix.device)
-    if stream is None:
-        stream = torch.cuda.Stream(device=prefix.device)
-        _deepep_count_streams[prefix.device] = stream
+    lane = _device_count_lanes.get(prefix.device)
+    if lane is None:
+        # Keep count retirement on one dedicated stream so at most one prefix copy is in flight per device.
+        lane = _DeviceCountProgressLane(torch.cuda.Stream(device=prefix.device, priority=-1))
+        _device_count_lanes[prefix.device] = lane
     host_payload = torch.empty(prefix.numel() + 1, dtype=prefix.dtype, device="cpu", pin_memory=True)
     ready = torch.cuda.Event(blocking=True)
-    with torch.cuda.stream(stream):
+    with torch.cuda.stream(lane.stream):
         _wait_deepep_event(event)
         _record_on_current_stream(prefix, rank_prefix)
         host_payload[:-1].copy_(prefix, non_blocking=True)
         host_payload[-1:].copy_(rank_prefix[-1:], non_blocking=True)
         ready.record()
-    return _DeferredReceiveCounts(host_payload, ready, handle)
+    return _DeferredReceiveCounts(host_payload, ready, handle, lane)
 
 
 def _deepep_dispatch_async(
@@ -3434,17 +3522,11 @@ def _deepep_dispatch_async(
                 "previous_event": prev_evt,
                 spec.dispatch_async_kw: True,
             }
-            use_device_counts = (
-                device_receive_counts_enabled()
-                and spec.dispatch_has_cpu_sync
-                and spec.dispatch_has_alloc_comm
-                and getattr(backend._d, "spans_domains", None) is False
-                and getattr(buf, "num_scaleout_ranks", None) == 1
-                and x.is_cuda
-                and x.dtype == torch.bfloat16
-                and not torch.cuda.is_current_stream_capturing()
-            )
+            use_device_counts = _device_count_dispatch_allowed(dispatcher, x, idx_c, spec=spec)
             if use_device_counts:
+                lane = _device_count_lanes.get(x.device)
+                if lane is not None:
+                    lane.wait_for_credit()
                 kw["do_cpu_sync"] = False
             elif on_captured is not None and spec.dispatch_has_alloc_comm:
                 on_captured()

@@ -114,6 +114,11 @@ def step_pipelined_adamw_enabled() -> bool:
     return env_flag("HALO_STEP_PIPELINED_ADAMW", True)
 
 
+def adamw_bf16_launch_plan_reuse_enabled() -> bool:
+    """Whether AdamWBF16 may reuse validated launch tables between steps."""
+    return env_flag("HALO_ADAMW_BF16_LAUNCH_PLAN_REUSE", False)
+
+
 def wait_pipelined_param_updates(param: Tensor) -> None:
     """Wait on the current stream for any in-flight step-pipelined expert AdamW update targeting ``param``."""
     if not _pipelined_param_registry:
@@ -865,6 +870,13 @@ def _tensors_per_launch(device: torch.device) -> int:
     return 1
 
 
+def _launch_signature(update: _FusedUpdate) -> tuple:
+    return (
+        update.divisible,
+        *((tensor.device, tensor.dtype, tensor.numel(), tensor.is_contiguous()) for tensor in update.tensors),
+    )
+
+
 class _StaticChunkLayout:
     """Cached static host index/hparam layout for one multi-tensor chunk across steady-state steps.
 
@@ -881,6 +893,9 @@ class _StaticChunkLayout:
         "_pack_row_f32",
         "_pack_row_i64",
         "_seed_byte_off",
+        "last_grad_offs",
+        "last_seeds",
+        "signatures",
         "ea_ptrs",
         "easq_ptrs",
         "grad_elem_size",
@@ -901,6 +916,8 @@ class _StaticChunkLayout:
         index: Tensor,
         hparams: Tensor,
         num_programs: int,
+        *,
+        reuse_dynamic: bool = False,
     ) -> None:
         n_tensors = len(updates)
         self.param_ids = tuple(id(u.param) for u in updates)
@@ -909,6 +926,7 @@ class _StaticChunkLayout:
         self.easq_ptrs = tuple(u.tensors[3].data_ptr() for u in updates)
         self.numels = tuple(u.tensors[0].numel() for u in updates)
         self.grad_elem_size = updates[0].tensors[1].element_size()
+        self.signatures = tuple(_launch_signature(u) for u in updates) if reuse_dynamic else None
         idx_i64, hp_off_i64, hp_i64, used_i64 = _packed_i64_layout(n_tensors)
         raw_buf = bytearray(used_i64 * 8)
         packed = torch.frombuffer(raw_buf, dtype=torch.int64)
@@ -926,14 +944,21 @@ class _StaticChunkLayout:
         self._hp_row_bytes = n_tensors * 4
         self._pack_row_i64 = struct.Struct(f"={n_tensors}q").pack_into
         self._pack_row_f32 = struct.Struct(f"={n_tensors}f").pack_into
+        self.last_grad_offs: list[int] | None = None
+        self.last_seeds: list[int] | None = None
         self.num_programs = num_programs
         hp0 = updates[0].hparams
         self.last_hp0 = hp0 if all(u.hparams is hp0 for u in updates) else None
         self.last_hp_seq = None if self.last_hp0 is not None else tuple(u.hparams for u in updates)
 
-    def try_refresh(self, updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int, Tensor] | None:
+    def try_refresh(
+        self, updates: Sequence[_FusedUpdate], *, reuse_dynamic: bool = False
+    ) -> tuple[Tensor, Tensor, int, Tensor] | None:
         n_tensors = len(updates)
         if n_tensors != len(self.param_ids):
+            return None
+        signatures = self.signatures if reuse_dynamic else None
+        if reuse_dynamic and signatures is None:
             return None
         p_ptrs = self.p_ptrs
         ea_ptrs = self.ea_ptrs
@@ -946,6 +971,8 @@ class _StaticChunkLayout:
         seeds = [0] * n_tensors
         for i, u in enumerate(updates):
             if id(u.param) != param_ids[i]:
+                return None
+            if signatures is not None and _launch_signature(u) != signatures[i]:
                 return None
             tp, tg, tea, teasq = u.tensors
             n = numels[i]
@@ -966,8 +993,12 @@ class _StaticChunkLayout:
 
         buf = self._buf
         pack_i64 = self._pack_row_i64
-        pack_i64(buf, self._seed_byte_off, *seeds)
-        pack_i64(buf, self._grad_byte_off, *grad_offs)
+        if not reuse_dynamic or self.last_seeds != seeds:
+            pack_i64(buf, self._seed_byte_off, *seeds)
+        if not reuse_dynamic or self.last_grad_offs != grad_offs:
+            pack_i64(buf, self._grad_byte_off, *grad_offs)
+        self.last_seeds = seeds if reuse_dynamic else None
+        self.last_grad_offs = grad_offs if reuse_dynamic else None
         hp0 = updates[0].hparams
         if all(u.hparams is hp0 for u in updates):
             if self.last_hp0 != hp0:
@@ -997,18 +1028,20 @@ def _resolve_chunk_tables(
     layout_cache: dict[tuple, _StaticChunkLayout] | None,
     cache_key: tuple | None,
     device: torch.device,
+    *,
+    reuse_dynamic: bool = False,
 ) -> tuple[Tensor, Tensor, int, Tensor | None]:
     if layout_cache is not None and cache_key is not None:
         cached = layout_cache.get(cache_key)
         if cached is not None:
-            refreshed = cached.try_refresh(updates)
+            refreshed = cached.try_refresh(updates, reuse_dynamic=reuse_dynamic)
             if refreshed is not None:
                 index, hparams, num_programs, packed = refreshed
                 if device.type != "cuda":
                     return index.clone(), hparams.clone(), num_programs, None
                 return index, hparams, num_programs, packed
         index, hparams, num_programs = _launch_tables(updates)
-        layout = _StaticChunkLayout(updates, index, hparams, num_programs)
+        layout = _StaticChunkLayout(updates, index, hparams, num_programs, reuse_dynamic=reuse_dynamic)
         layout_cache[cache_key] = layout
         if device.type != "cuda":
             return layout.index.clone(), layout.hparams.clone(), num_programs, None
@@ -1024,10 +1057,13 @@ def _fused_adam_bf16_step(
     *,
     layout_cache: dict[tuple, _StaticChunkLayout] | None = None,
     cache_key: tuple | None = None,
+    reuse_dynamic: bool = False,
 ) -> None:
     """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
     device = updates[0].tensors[0].device
-    index, hparams, num_programs, packed = _resolve_chunk_tables(updates, layout_cache, cache_key, device)
+    index, hparams, num_programs, packed = _resolve_chunk_tables(
+        updates, layout_cache, cache_key, device, reuse_dynamic=reuse_dynamic
+    )
     dev_index, dev_hparams, slot = _stage_launch_tables(device, index, hparams, packed=packed)
     try:
         _launch_fused(updates, dev_index, dev_hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
@@ -1042,10 +1078,13 @@ def _fused_adam_fp32_step(
     *,
     layout_cache: dict[tuple, _StaticChunkLayout] | None = None,
     cache_key: tuple | None = None,
+    reuse_dynamic: bool = False,
 ) -> None:
     """Step non-empty fp32 ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one launch."""
     device = updates[0].tensors[0].device
-    index, hparams, num_programs, packed = _resolve_chunk_tables(updates, layout_cache, cache_key, device)
+    index, hparams, num_programs, packed = _resolve_chunk_tables(
+        updates, layout_cache, cache_key, device, reuse_dynamic=reuse_dynamic
+    )
     dev_index, dev_hparams, slot = _stage_launch_tables(device, index, hparams, packed=packed)
     try:
         _launch_fused_fp32(
@@ -1334,6 +1373,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         pending_fp32: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         chunk_ordinals: dict[tuple, int] = defaultdict(int)
         layout_cache = self._static_chunk_layouts
+        reuse_dynamic = adamw_bf16_launch_plan_reuse_enabled()
         param_idx_cache = self._param_index_cache
         fused_params = []
         plain_types = _PLAIN_TENSOR_TYPES
@@ -1442,6 +1482,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                                 skip,
                                 layout_cache=layout_cache,
                                 cache_key=(ord_key, ord_idx),
+                                reuse_dynamic=reuse_dynamic,
                             )
                             launch.clear()
                         continue
@@ -1505,6 +1546,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                                 skip,
                                 layout_cache=layout_cache,
                                 cache_key=(ord_key, ord_idx),
+                                reuse_dynamic=reuse_dynamic,
                             )
                             launch.clear()
                         continue
@@ -1590,6 +1632,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     skip,
                     layout_cache=layout_cache,
                     cache_key=(ord_key, ord_idx),
+                    reuse_dynamic=reuse_dynamic,
                 )
         for launch_key, launch in pending_fp32.items():
             if launch:
@@ -1603,6 +1646,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     skip,
                     layout_cache=layout_cache,
                     cache_key=(ord_key, ord_idx),
+                    reuse_dynamic=reuse_dynamic,
                 )
 
         # Launch pipelined expert layers (1..L-1) coalesced into 5 forward-order buckets onto low-priority opt_stream
@@ -1652,11 +1696,21 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                             c_key = ("pipe_bucket", bucket_idx, kind, launch_key, start)
                             if kind == "bf16":
                                 _fused_adam_bf16_step(
-                                    chunk, eff_scale, skip, layout_cache=layout_cache, cache_key=c_key
+                                    chunk,
+                                    eff_scale,
+                                    skip,
+                                    layout_cache=layout_cache,
+                                    cache_key=c_key,
+                                    reuse_dynamic=reuse_dynamic,
                                 )
                             else:
                                 _fused_adam_fp32_step(
-                                    chunk, eff_scale, skip, layout_cache=layout_cache, cache_key=c_key
+                                    chunk,
+                                    eff_scale,
+                                    skip,
+                                    layout_cache=layout_cache,
+                                    cache_key=c_key,
+                                    reuse_dynamic=reuse_dynamic,
                                 )
                     ev_done = torch.cuda.Event()
                     ev_done.record(opt_stream)

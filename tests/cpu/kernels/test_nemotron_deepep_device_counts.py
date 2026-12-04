@@ -30,14 +30,23 @@ def test_receive_prefix_rejects_non_monotonic_device_data():
         _counts_from_inclusive_prefix((3, 2))
 
 
-def test_deferred_receive_rows_compacts_capacity_and_updates_cached_handle():
+def test_deferred_receive_rows_compacts_capacity_and_updates_cached_handle(monkeypatch):
     ready = _SynchronousEvent()
+    retirement = []
+    clone = torch.Tensor.clone
+
+    def track_clone(tensor, *args, **kwargs):
+        retirement.append(tensor.dtype)
+        return clone(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "clone", track_clone)
     recv_metadata = torch.arange(30, dtype=torch.int32).view(10, 3)
     handle = SimpleNamespace(recv_src_metadata=recv_metadata)
     deferred = _DeferredReceiveCounts(
         host_payload=torch.tensor([4, 4, 10, 7], dtype=torch.int32),
         ready=ready,
         handle=handle,
+        progress_lane=SimpleNamespace(record_retirement=lambda: retirement.append("retired")),
     )
     recv_x = torch.arange(80, dtype=torch.bfloat16).view(10, 8)
     recv_idx = torch.arange(20, dtype=torch.long).view(10, 2)
@@ -46,6 +55,7 @@ def test_deferred_receive_rows_compacts_capacity_and_updates_cached_handle():
     got_x, got_idx, got_w, counts = _resolve_deferred_receive_rows(recv_x, recv_idx, recv_w, deferred)
 
     assert ready.synchronized
+    assert retirement == [torch.int32, torch.bfloat16, torch.int64, torch.float32, "retired"]
     assert counts == (4, 0, 6)
     assert got_x.shape == (7, 8)
     assert got_idx.shape == (7, 2)
@@ -65,7 +75,14 @@ def test_dispatch_queues_shared_work_after_staging_only_with_direct_device_count
     launches = []
     pending = object()
     handle = SimpleNamespace(num_recv_tokens_per_expert_list=[1])
-    x = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, is_contiguous=lambda: True)
+    x = SimpleNamespace(
+        is_cuda=True,
+        device=torch.device("cuda", 0),
+        dtype=torch.bfloat16,
+        shape=(1, 8),
+        element_size=lambda: 2,
+        is_contiguous=lambda: True,
+    )
     indices = torch.zeros((1, 1), dtype=torch.long)
     weights = torch.ones((1, 1))
 
@@ -95,7 +112,7 @@ def test_dispatch_queues_shared_work_after_staging_only_with_direct_device_count
 
     backend = SimpleNamespace(
         buffer=ElasticBuffer(),
-        _arena=SimpleNamespace(capacity=256),
+        _arena=SimpleNamespace(capacity=256, padded_hidden=8, num_topk=1, group=SimpleNamespace(size=lambda: 1)),
         _d=SimpleNamespace(spans_domains=False, num_experts=1),
         _resolved_num_sms=14,
         _pad=lambda tensor: tensor,
@@ -106,7 +123,7 @@ def test_dispatch_queues_shared_work_after_staging_only_with_direct_device_count
     monkeypatch.setattr(nemotron_sonic_moe, "_stage_device_receive_counts", stage)
 
     *_, result, event, keepalive = nemotron_sonic_moe._deepep_dispatch_async(
-        SimpleNamespace(_noop=False, backend=backend),
+        SimpleNamespace(_noop=False, backend=backend, ep_size=1),
         x,
         indices,
         weights,
@@ -120,3 +137,129 @@ def test_dispatch_queues_shared_work_after_staging_only_with_direct_device_count
     else:
         assert launches == ["shared", ("dispatch", None)]
         assert result == (1,)
+
+
+def test_device_count_credit_requires_a_bounded_arena_and_progress_lane(monkeypatch):
+    class ElasticBuffer:
+        num_scaleout_ranks = 1
+
+        def capture(self):
+            return object()
+
+        def dispatch(
+            self,
+            _input,
+            *,
+            previous_event,
+            async_with_compute_stream,
+            allocate_on_comm_stream,
+            do_cpu_sync=None,
+            **_kwargs,
+        ):
+            return _input, None, None, None, None
+
+    backend = SimpleNamespace(
+        buffer=ElasticBuffer(),
+        _arena=SimpleNamespace(
+            capacity=1 << 20, padded_hidden=4096, num_topk=8, group=SimpleNamespace(size=lambda: 8)
+        ),
+        _resolved_num_sms=8,
+        _d=SimpleNamespace(spans_domains=False, num_experts=64),
+    )
+    dispatcher = SimpleNamespace(_noop=False, backend=backend, ep_size=8)
+    x = SimpleNamespace(
+        is_cuda=True,
+        dtype=torch.bfloat16,
+        shape=(256, 4096),
+        element_size=lambda: 2,
+    )
+    idx = torch.zeros((256, 8), dtype=torch.int32)
+    monkeypatch.setenv("HALO_NEMOTRON_DEVICE_RECEIVE_COUNTS", "1")
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    spec = nemotron_sonic_moe._inspect_buffer_async_spec(ElasticBuffer)
+
+    assert not nemotron_sonic_moe._device_count_dispatch_allowed(dispatcher, x, idx, spec=spec)
+
+    # The slab alone fits at this capacity, but not with the completion headroom.
+    backend._arena.capacity = 1800
+    assert not nemotron_sonic_moe._device_count_dispatch_allowed(dispatcher, x, idx, spec=spec)
+
+    backend._arena.capacity = 256
+    assert nemotron_sonic_moe._device_count_dispatch_allowed(dispatcher, x, idx, spec=spec)
+    backend._resolved_num_sms = 1
+    assert not nemotron_sonic_moe._device_count_dispatch_allowed(dispatcher, x, idx, spec=spec)
+
+
+def test_device_count_is_disabled_before_cuda_geometry_when_flag_is_off(monkeypatch):
+    monkeypatch.setenv("HALO_NEMOTRON_DEVICE_RECEIVE_COUNTS", "0")
+
+    class Buffer:
+        num_scaleout_ranks = 1
+
+    dispatcher = SimpleNamespace(_noop=False, backend=SimpleNamespace(buffer=Buffer()))
+    spec = SimpleNamespace(can_async_dispatch=True, dispatch_has_cpu_sync=True, dispatch_has_alloc_comm=True)
+    assert not nemotron_sonic_moe._device_count_dispatch_allowed(dispatcher, object(), object(), spec=spec)
+
+
+def test_next_device_count_dispatch_waits_for_retirement_before_allocating(monkeypatch):
+    calls = []
+
+    class ElasticBuffer:
+        num_scaleout_ranks = 1
+
+        def capture(self):
+            return object()
+
+        def dispatch(
+            self,
+            value,
+            *,
+            previous_event,
+            async_with_compute_stream,
+            allocate_on_comm_stream,
+            do_cpu_sync=None,
+            **_kwargs,
+        ):
+            assert do_cpu_sync is False
+            calls.append("dispatch")
+            return value, indices, weights, handle, object()
+
+    handle = SimpleNamespace(num_recv_tokens_per_expert_list=[1])
+    indices = torch.zeros((1, 1), dtype=torch.long)
+    weights = torch.ones((1, 1))
+    device = torch.device("cuda", 0)
+    x = SimpleNamespace(
+        is_cuda=True,
+        device=device,
+        dtype=torch.bfloat16,
+        shape=(1, 8),
+        element_size=lambda: 2,
+        is_contiguous=lambda: True,
+    )
+    backend = SimpleNamespace(
+        buffer=ElasticBuffer(),
+        _arena=SimpleNamespace(capacity=256, padded_hidden=8, num_topk=1, group=SimpleNamespace(size=lambda: 1)),
+        _resolved_num_sms=14,
+        _d=SimpleNamespace(spans_domains=False, num_experts=1),
+        _pad=lambda value: value,
+        _slice=lambda value: value,
+    )
+    dispatcher = SimpleNamespace(_noop=False, backend=backend, ep_size=1)
+    retired = SimpleNamespace(query=lambda: False, synchronize=lambda: calls.append("retired"))
+    lane = nemotron_sonic_moe._DeviceCountProgressLane(stream=None, retired=retired)
+    monkeypatch.setitem(nemotron_sonic_moe._device_count_lanes, device, lane)
+    monkeypatch.setenv("HALO_NEMOTRON_DEVICE_RECEIVE_COUNTS", "1")
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        nemotron_sonic_moe, "_stage_device_receive_counts", lambda *_: calls.append("stage") or object()
+    )
+
+    nemotron_sonic_moe._deepep_dispatch_async(
+        dispatcher,
+        x,
+        indices,
+        weights,
+        allow_async=True,
+    )
+
+    assert calls == ["retired", "dispatch", "stage"]

@@ -43,8 +43,10 @@ from halo.optimizers.adamw_bf16 import (
     _launch_fused_fp32,
     _launch_tables,
     _specialization,
+    _StaticChunkLayout,
     _supports_fused_fp32,
     _tensors_per_launch,
+    adamw_bf16_launch_plan_reuse_enabled,
     adamw_bf16_optimizer_from_args,
 )
 from halo.optimizers.stochastic_rounding import SR_BLOCK_SIZE, sr_param_index, sr_seed_pair
@@ -247,6 +249,73 @@ def test_tables_keep_per_tensor_scalars_and_seeds():
     assert index.tolist()[_ROW_SEED] == [5, 6]
     assert torch.equal(hparams[:, 0], torch.tensor(first.hparams, dtype=torch.float32))
     assert torch.equal(hparams[:, 1], torch.tensor(second.hparams, dtype=torch.float32))
+
+
+def test_launch_plan_dynamic_refresh_reuse_is_opt_in(monkeypatch):
+    p = _CudaParameter(torch.ones(32, dtype=torch.bfloat16))
+    p.grad = torch.ones_like(p)
+    optimizer = AdamWBF16([("weight", p)])
+    caches = []
+    monkeypatch.setattr(adamw_bf16, "_tensors_per_launch", lambda _device: 1)
+    monkeypatch.setattr(
+        adamw_bf16,
+        "_fused_adam_bf16_step",
+        lambda _updates, _scale, _skip, **kwargs: caches.append(kwargs["reuse_dynamic"]),
+    )
+
+    monkeypatch.delenv("HALO_ADAMW_BF16_LAUNCH_PLAN_REUSE", raising=False)
+    assert not adamw_bf16_launch_plan_reuse_enabled()
+    optimizer.step()
+    assert caches[-1] is False
+
+    optimizer.zero_grad()
+    p.grad = torch.ones_like(p)
+    monkeypatch.setenv("HALO_ADAMW_BF16_LAUNCH_PLAN_REUSE", "1")
+    assert adamw_bf16_launch_plan_reuse_enabled()
+    optimizer.step()
+    assert caches[-1] is True
+
+
+def test_static_layout_skips_unchanged_dynamic_rows_when_enabled():
+    update = _update(torch.zeros(32, dtype=torch.bfloat16), 7)
+    index, hparams, num_programs = _launch_tables([update])
+    layout = _StaticChunkLayout([update], index, hparams, num_programs, reuse_dynamic=True)
+    packer = layout._pack_row_i64
+    calls = []
+
+    def count_packs(buffer, offset, *values):
+        calls.append(offset)
+        return packer(buffer, offset, *values)
+
+    layout._pack_row_i64 = count_packs
+    layout.try_refresh([update], reuse_dynamic=True)
+    assert len(calls) == 2
+    calls.clear()
+    layout.try_refresh([update], reuse_dynamic=True)
+    assert calls == []
+
+
+def test_launch_plan_matches_fresh_tables_when_step_data_changes():
+    grads = torch.zeros(96, dtype=torch.bfloat16)
+    first = _update(torch.zeros_like(grads[:32]), 5, grad=grads[:32])
+    second = _update(torch.zeros_like(grads[:32]), 6, grad=grads[32:64])
+    updates = [first, second]
+    layout = _StaticChunkLayout(updates, *_launch_tables(updates), reuse_dynamic=True)
+
+    p, _, exp_avg, exp_avg_sq = second.tensors
+    updates[1] = second._replace(tensors=(p, grads[64:], exp_avg, exp_avg_sq), seed=7, hparams=(0.8, *_HPARAMS[1:]))
+    refreshed = layout.try_refresh(updates, reuse_dynamic=True)
+    assert refreshed is not None
+    index, hparams, programs, _ = refreshed
+    expected_index, expected_hparams, expected_programs = _launch_tables(updates)
+    assert torch.equal(index, expected_index)
+    assert torch.equal(hparams.view(torch.int32), expected_hparams.view(torch.int32))
+    assert programs == expected_programs
+
+    updates[1] = second._replace(tensors=(p, grads[64:], exp_avg.clone(), exp_avg_sq))
+    assert layout.try_refresh(updates, reuse_dynamic=True) is None
+    updates[1] = second._replace(tensors=(p, grads[64:].float(), exp_avg, exp_avg_sq))
+    assert layout.try_refresh(updates, reuse_dynamic=True) is None
 
 
 @pytest.mark.parametrize(

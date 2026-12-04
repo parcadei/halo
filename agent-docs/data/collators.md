@@ -30,6 +30,15 @@ Gemma 4 processors read a flat list as one row's images and refuse a batch of se
 
 `select_data_collator()` picks one from the YAML config, so you rarely construct these directly.
 
+## Staging a final CPU batch
+
+`PinnedBatchStaging` in `halo/data/collators/target_metadata.py` is for a rank-local loader that owns
+device placement. The stock SFT loader still lets Accelerate place each batch. Call `stage` after collation
+and target compaction. It returns no staged batch when the deadline, layout, or host slot budget prevents
+admission; take the stock transfer in that case. Otherwise call `consume` on the stream that uses the
+batch. The consumer waits on the copy event without blocking the host. The helper counts admission
+misses and copies still pending at handoff. The loader bounds how many staged device batches it keeps.
+
 ## Collator classes
 
 Constructor notes that matter when you build one directly:

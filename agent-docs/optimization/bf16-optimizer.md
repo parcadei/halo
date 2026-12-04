@@ -35,6 +35,10 @@ On sm_100 and sm_103 (B200, B300) one launch steps up to 256 bf16 parameters tha
 
 A per-step table, copied to the device pinned and non-blocking, holds one row per tensor: its local-shard offsets, element count, scalars, seed and first program. Each program steps up to 16 consecutive 1024-element blocks of one tensor, which it finds by binary search over the first-program column (8 probes at the cap). The block's index within its tensor keys the Philox counter, so every element draws the noise a launch over its tensor alone would, and the result is bit-identical to stepping each tensor in its own launch.
 
+The opt-in launch plan checks the current shard layout before reusing a table. It rewrites the gradient
+offset and seed rows only when their values change. Pipelined launches keep the full grid.
+See [Environment variables](../reference/configuration-reference.md#environment-variables).
+
 Every launch on a device searches a table of that device's launch width and leaves its tensor count unspecialized, so the number of tensors in a launch selects no kernel variant. A step whose set of gradient-bearing tensors changes, such as an EP rank whose local experts get no tokens in a layer, compiles a variant mid-run only for a grad dtype, divisibility or clip/skip mode no earlier step launched.
 
 The kernel is capped at a lone launch's 32 registers, so an SM holds as many of its programs as of a lone launch's. Each tensor gets the specialization Triton's launcher would give it alone: whether its element count is a multiple of 16, and which of its four local tensors start 16-byte aligned. It therefore compiles to its lone launch's per-element code, with the same vector widths and register layout.

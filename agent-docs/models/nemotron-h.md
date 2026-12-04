@@ -118,9 +118,11 @@ At 8,192 the Mamba layers take 64.8% of that step, MoE 32.6%, attention 1.6% and
 - **Layouts.** `ep8` is the production shape on 8 GPUs, 64 experts per rank. `ep4` on 8 GPUs is rejected by the [single-domain rule](../parallelism/README.md#supported-combinations). By arithmetic `ep2` fits LoRA only. A dispatch across NVLink domains is bounded by the [DeepEP token ceiling](../infrastructure/deepep.md#dispatch-token-ceiling). Pure ETP and EP+ETP (`up_proj` split on its intermediate axis) run on tiny models; on one node EP+ETP's expert share equals `ep8`'s.
 
 On single-node ElasticBuffer, the opt-in device-count path submits fresh BF16 dispatch without polling host
-counters. It stages the device prefixes while queuing the first half of the shared experts, then waits for the
-counts before grouped GEMM. It copies the live rows out of the bounded receive allocation so backward does not
-retain the full slab. This path is for GPU A/B runs; see
+counters. It budgets for worst-case receive rows and the compact copies before choosing that path. Oversize
+dispatches keep the host-count path. A dedicated stream stages the device prefixes while the first half
+of the shared experts runs. A new device-count dispatch claims the credit only after the preceding
+slab's live-row copies finish. Grouped GEMM still waits for the counts, and backward retains only the live rows.
+Set the switch uniformly across the EP group for GPU A/B runs. See
 [Environment variables](../reference/configuration-reference.md#environment-variables).
 
 FSDP2 alone, at its default ZeRO-2 analog, cannot hold the model: about 241 GB gathered plus 93 GB of sharded gradients and moments per GPU.
