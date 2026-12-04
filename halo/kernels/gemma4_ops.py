@@ -1013,11 +1013,18 @@ if triton is not None:
         COS_SIN_ALIGNED: tl.constexpr,
         OUT_STRIDES_ALIGNED: tl.constexpr,
         EXACT_HALF_D: tl.constexpr,
+        EXACT_T: tl.constexpr,
+        ALL_ACTIVE: tl.constexpr,
         BLOCK_T: tl.constexpr,
         BLOCK_HALF_D: tl.constexpr,
     ):
         """Strided, zero-copy 2D-tiled Q/K/V RMSNorm + RoPE backward handling both ``[B, H, S, D]`` and ``[B, S, H, D]``
-        incoming attention gradients without intermediate transpose copies."""
+        incoming attention gradients without intermediate transpose copies.
+
+        Accumulates ``dwq``/``dwk`` in 2D registers across contiguous per-CTA token spans and runs a single post-loop
+        cross-warp reduction (eliminating 2x per-iteration shared-memory barriers), with compile-time branch pruning
+        under ``ALL_ACTIVE`` and unmasked 128-bit loads/stores under ``EXACT_T and EXACT_HALF_D``.
+        """
         zero64 = tl.full((), 0, tl.int64)
         cta_t = tl.program_id(0)
         cta_t64 = zero64 + cta_t
@@ -1071,6 +1078,12 @@ if triton is not None:
         inv_d = 1.0 / head_dim
         t_lane = tl.arange(0, BLOCK_T)
         n_t_blocks = (n_tokens + BLOCK_T - 1) // BLOCK_T
+        # Balanced contiguous partition of token blocks across num_ctas_t for sequential L2/DRAM prefetcher locality.
+        base_blocks = n_t_blocks // num_ctas_t
+        rem_blocks = n_t_blocks % num_ctas_t
+        tb_start = cta_t * base_blocks + tl.minimum(cta_t, rem_blocks)
+        tb_end = tb_start + base_blocks + tl.where(cta_t < rem_blocks, 1, 0)
+        UNMASKED: tl.constexpr = EXACT_T and EXACT_HALF_D
 
         has_dq_out = (flags & 1) != 0
         has_dk_out = (flags & 2) != 0
@@ -1083,19 +1096,24 @@ if triton is not None:
 
         if pid_h < hq64:
             h = pid_h
-            w1 = tl.load(wq_ptr + offs, mask=d_mask, other=0.0).to(tl.float32)
-            w2 = tl.load(wq_ptr + half_d64 + offs, mask=d_mask, other=0.0).to(tl.float32)
-            acc_dw1 = tl.zeros((BLOCK_HALF_D,), dtype=tl.float32)
-            acc_dw2 = tl.zeros((BLOCK_HALF_D,), dtype=tl.float32)
-            for tb in range(cta_t, n_t_blocks, num_ctas_t):
+            if EXACT_HALF_D:
+                w1 = tl.load(wq_ptr + offs).to(tl.float32)
+                w2 = tl.load(wq_ptr + half_d64 + offs).to(tl.float32)
+            else:
+                w1 = tl.load(wq_ptr + offs, mask=d_mask, other=0.0).to(tl.float32)
+                w2 = tl.load(wq_ptr + half_d64 + offs, mask=d_mask, other=0.0).to(tl.float32)
+            acc_dw1_2d = tl.zeros((BLOCK_T, BLOCK_HALF_D), dtype=tl.float32)
+            acc_dw2_2d = tl.zeros((BLOCK_T, BLOCK_HALF_D), dtype=tl.float32)
+            for tb in range(tb_start, tb_end):
                 t_offs = (zero64 + tb) * BLOCK_T + t_lane
-                t_mask = t_offs < n_tokens
-                if EXACT_HALF_D:  # noqa: SIM108 - Triton constexpr branch pruning
-                    mask_2d = t_mask[:, None]
-                else:
-                    mask_2d = t_mask[:, None] & d_mask[None, :]
+                if not UNMASKED:
+                    t_mask = t_offs < n_tokens
+                    if EXACT_HALF_D:  # noqa: SIM108 - Triton constexpr branch pruning
+                        mask_2d = t_mask[:, None]
+                    else:
+                        mask_2d = t_mask[:, None] & d_mask[None, :]
                 in_base = (t_offs * hq64 + h) * d64
-                if has_dq_out:
+                if ALL_ACTIVE or has_dq_out:
                     if BATCH_ONE:
                         out_base = h * dq_hs + t_offs * dq_ss
                         cos_base = t_offs * cos_s_s
@@ -1106,126 +1124,37 @@ if triton is not None:
                         out_base = b * dq_bs + h * dq_hs + s * dq_ss
                         cos_base = b * cos_b_s + s * cos_s_s
                         sin_base = b * sin_b_s + s * sin_s_s
-                    dy1 = tl.load(
-                        dq_out_ptr + out_base[:, None] + offs[None, :],
-                        mask=mask_2d,
-                        other=0.0,
-                        eviction_policy="evict_first",
-                    ).to(tl.float32)
-                    dy2 = tl.load(
-                        dq_out_ptr + out_base[:, None] + half_d64 + offs[None, :],
-                        mask=mask_2d,
-                        other=0.0,
-                        eviction_policy="evict_first",
-                    ).to(tl.float32)
-                    # Tighten cos/sin live ranges so c1, s1, s2, c2 never overlap in Hopper's register file.
-                    c1 = tl.load(cos_ptr + cos_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
-                    dn1 = dy1 * c1
-                    s1 = tl.load(sin_ptr + sin_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
-                    dn2 = -dy1 * s1
-                    s2 = tl.load(sin_ptr + sin_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0).to(
-                        tl.float32
-                    )
-                    dn1 = dn1 + dy2 * s2
-                    c2 = tl.load(cos_ptr + cos_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0).to(
-                        tl.float32
-                    )
-                    dn2 = dn2 + dy2 * c2
-
-                    x1 = tl.load(
-                        q_in_ptr + in_base[:, None] + offs[None, :],
-                        mask=mask_2d,
-                        other=0.0,
-                        eviction_policy="evict_first",
-                    ).to(tl.float32)
-                    x2 = tl.load(
-                        q_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
-                        mask=mask_2d,
-                        other=0.0,
-                        eviction_policy="evict_first",
-                    ).to(tl.float32)
-                    r = tl.load(rstd_q_ptr + (t_offs * hq64 + h), mask=t_mask, other=0.0).to(tl.float32)
-                    u1 = x1 * r[:, None]
-                    u2 = x2 * r[:, None]
-                    if write_dwq:
-                        acc_dw1 = acc_dw1 + tl.sum(dn1 * u1, axis=0)
-                        acc_dw2 = acc_dw2 + tl.sum(dn2 * u2, axis=0)
-                    if write_dq:
-                        gu1 = dn1 * w1[None, :]
-                        gu2 = dn2 * w2[None, :]
-                        dot = tl.sum(gu1 * u1 + gu2 * u2, axis=1) * inv_d
-                        dx1 = r[:, None] * (gu1 - u1 * dot[:, None])
-                        dx2 = r[:, None] * (gu2 - u2 * dot[:, None])
-                        tl.store(
-                            dq_in_ptr + in_base[:, None] + offs[None, :],
-                            dx1.to(dq_in_ptr.dtype.element_ty),
-                            mask=mask_2d,
-                            eviction_policy="evict_first",
-                        )
-                        tl.store(
-                            dq_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
-                            dx2.to(dq_in_ptr.dtype.element_ty),
-                            mask=mask_2d,
-                            eviction_policy="evict_first",
-                        )
-                elif write_dq:
-                    zeros = tl.zeros((BLOCK_T, BLOCK_HALF_D), dtype=dq_in_ptr.dtype.element_ty)
-                    tl.store(
-                        dq_in_ptr + in_base[:, None] + offs[None, :],
-                        zeros,
-                        mask=mask_2d,
-                        eviction_policy="evict_first",
-                    )
-                    tl.store(
-                        dq_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
-                        zeros,
-                        mask=mask_2d,
-                        eviction_policy="evict_first",
-                    )
-            if write_dwq:
-                p_base = (cta_t64 * hq64 + h) * d64
-                tl.store(pdwq_ptr + p_base + offs, acc_dw1, mask=d_mask)
-                tl.store(pdwq_ptr + p_base + half_d64 + offs, acc_dw2, mask=d_mask)
-        elif HAS_KV:
-            if pid_h < hq64 + hkv64:
-                h = pid_h - hq64
-                w1 = tl.load(wk_ptr + offs, mask=d_mask, other=0.0).to(tl.float32)
-                w2 = tl.load(wk_ptr + half_d64 + offs, mask=d_mask, other=0.0).to(tl.float32)
-                acc_dw1 = tl.zeros((BLOCK_HALF_D,), dtype=tl.float32)
-                acc_dw2 = tl.zeros((BLOCK_HALF_D,), dtype=tl.float32)
-                for tb in range(cta_t, n_t_blocks, num_ctas_t):
-                    t_offs = (zero64 + tb) * BLOCK_T + t_lane
-                    t_mask = t_offs < n_tokens
-                    if EXACT_HALF_D:  # noqa: SIM108 - Triton constexpr branch pruning
-                        mask_2d = t_mask[:, None]
-                    else:
-                        mask_2d = t_mask[:, None] & d_mask[None, :]
-                    if not BATCH_ONE:
-                        b = t_offs // seq64
-                        s = t_offs % seq64
-                    in_base = (t_offs * hkv64 + h) * d64
-
-                    # Live-range splitting: run dk_out + cos/sin RoPE backward FIRST so dy1, dy2, c1, s1, s2, c2 die
-                    # BEFORE loading x1, x2 -> u1, u2 (eliminates D=512 K=V register spills on Hopper!).
-                    dn1 = tl.zeros((BLOCK_T, BLOCK_HALF_D), dtype=tl.float32)
-                    dn2 = tl.zeros((BLOCK_T, BLOCK_HALF_D), dtype=tl.float32)
-                    if has_dk_out:
-                        if BATCH_ONE:
-                            k_out_base = h * dk_hs + t_offs * dk_ss
-                            cos_base = t_offs * cos_s_s
-                            sin_base = t_offs * sin_s_s
-                        else:
-                            k_out_base = b * dk_bs + h * dk_hs + s * dk_ss
-                            cos_base = b * cos_b_s + s * cos_s_s
-                            sin_base = b * sin_b_s + s * sin_s_s
+                    if UNMASKED:
                         dy1 = tl.load(
-                            dk_out_ptr + k_out_base[:, None] + offs[None, :],
+                            dq_out_ptr + out_base[:, None] + offs[None, :], eviction_policy="evict_first"
+                        ).to(tl.float32)
+                        dy2 = tl.load(
+                            dq_out_ptr + out_base[:, None] + half_d64 + offs[None, :], eviction_policy="evict_first"
+                        ).to(tl.float32)
+                        c1 = tl.load(cos_ptr + cos_base[:, None] + offs[None, :]).to(tl.float32)
+                        dn1 = dy1 * c1
+                        s1 = tl.load(sin_ptr + sin_base[:, None] + offs[None, :]).to(tl.float32)
+                        dn2 = -dy1 * s1
+                        s2 = tl.load(sin_ptr + sin_base[:, None] + half_d64 + offs[None, :]).to(tl.float32)
+                        dn1 = dn1 + dy2 * s2
+                        c2 = tl.load(cos_ptr + cos_base[:, None] + half_d64 + offs[None, :]).to(tl.float32)
+                        dn2 = dn2 + dy2 * c2
+                        x1 = tl.load(q_in_ptr + in_base[:, None] + offs[None, :], eviction_policy="evict_first").to(
+                            tl.float32
+                        )
+                        x2 = tl.load(
+                            q_in_ptr + in_base[:, None] + half_d64 + offs[None, :], eviction_policy="evict_first"
+                        ).to(tl.float32)
+                        r = tl.load(rstd_q_ptr + (t_offs * hq64 + h)).to(tl.float32)
+                    else:
+                        dy1 = tl.load(
+                            dq_out_ptr + out_base[:, None] + offs[None, :],
                             mask=mask_2d,
                             other=0.0,
                             eviction_policy="evict_first",
                         ).to(tl.float32)
                         dy2 = tl.load(
-                            dk_out_ptr + k_out_base[:, None] + half_d64 + offs[None, :],
+                            dq_out_ptr + out_base[:, None] + half_d64 + offs[None, :],
                             mask=mask_2d,
                             other=0.0,
                             eviction_policy="evict_first",
@@ -1246,36 +1175,359 @@ if triton is not None:
                             cos_ptr + cos_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0
                         ).to(tl.float32)
                         dn2 = dn2 + dy2 * c2
+                        x1 = tl.load(
+                            q_in_ptr + in_base[:, None] + offs[None, :],
+                            mask=mask_2d,
+                            other=0.0,
+                            eviction_policy="evict_first",
+                        ).to(tl.float32)
+                        x2 = tl.load(
+                            q_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
+                            mask=mask_2d,
+                            other=0.0,
+                            eviction_policy="evict_first",
+                        ).to(tl.float32)
+                        r = tl.load(rstd_q_ptr + (t_offs * hq64 + h), mask=t_mask, other=0.0).to(tl.float32)
+                    u1 = x1 * r[:, None]
+                    u2 = x2 * r[:, None]
+                    if ALL_ACTIVE or write_dwq:
+                        acc_dw1_2d = acc_dw1_2d + dn1 * u1
+                        acc_dw2_2d = acc_dw2_2d + dn2 * u2
+                    if ALL_ACTIVE or write_dq:
+                        gu1 = dn1 * w1[None, :]
+                        gu2 = dn2 * w2[None, :]
+                        dot = tl.sum(gu1 * u1 + gu2 * u2, axis=1) * inv_d
+                        dx1 = r[:, None] * (gu1 - u1 * dot[:, None])
+                        dx2 = r[:, None] * (gu2 - u2 * dot[:, None])
+                        if UNMASKED:
+                            tl.store(
+                                dq_in_ptr + in_base[:, None] + offs[None, :],
+                                dx1.to(dq_in_ptr.dtype.element_ty),
+                                eviction_policy="evict_first",
+                            )
+                            tl.store(
+                                dq_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
+                                dx2.to(dq_in_ptr.dtype.element_ty),
+                                eviction_policy="evict_first",
+                            )
+                        else:
+                            tl.store(
+                                dq_in_ptr + in_base[:, None] + offs[None, :],
+                                dx1.to(dq_in_ptr.dtype.element_ty),
+                                mask=mask_2d,
+                                eviction_policy="evict_first",
+                            )
+                            tl.store(
+                                dq_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
+                                dx2.to(dq_in_ptr.dtype.element_ty),
+                                mask=mask_2d,
+                                eviction_policy="evict_first",
+                            )
+                elif write_dq:
+                    zeros = tl.zeros((BLOCK_T, BLOCK_HALF_D), dtype=dq_in_ptr.dtype.element_ty)
+                    if UNMASKED:
+                        tl.store(dq_in_ptr + in_base[:, None] + offs[None, :], zeros, eviction_policy="evict_first")
+                        tl.store(
+                            dq_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
+                            zeros,
+                            eviction_policy="evict_first",
+                        )
+                    else:
+                        tl.store(
+                            dq_in_ptr + in_base[:, None] + offs[None, :],
+                            zeros,
+                            mask=mask_2d,
+                            eviction_policy="evict_first",
+                        )
+                        tl.store(
+                            dq_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
+                            zeros,
+                            mask=mask_2d,
+                            eviction_policy="evict_first",
+                        )
+            if ALL_ACTIVE or write_dwq:
+                acc_dw1 = tl.sum(acc_dw1_2d, axis=0)
+                acc_dw2 = tl.sum(acc_dw2_2d, axis=0)
+                p_base = (cta_t64 * hq64 + h) * d64
+                if EXACT_HALF_D:
+                    tl.store(pdwq_ptr + p_base + offs, acc_dw1)
+                    tl.store(pdwq_ptr + p_base + half_d64 + offs, acc_dw2)
+                else:
+                    tl.store(pdwq_ptr + p_base + offs, acc_dw1, mask=d_mask)
+                    tl.store(pdwq_ptr + p_base + half_d64 + offs, acc_dw2, mask=d_mask)
+        elif HAS_KV:
+            if pid_h < hq64 + hkv64:
+                h = pid_h - hq64
+                if EXACT_HALF_D:
+                    w1 = tl.load(wk_ptr + offs).to(tl.float32)
+                    w2 = tl.load(wk_ptr + half_d64 + offs).to(tl.float32)
+                else:
+                    w1 = tl.load(wk_ptr + offs, mask=d_mask, other=0.0).to(tl.float32)
+                    w2 = tl.load(wk_ptr + half_d64 + offs, mask=d_mask, other=0.0).to(tl.float32)
+                acc_dw1_2d = tl.zeros((BLOCK_T, BLOCK_HALF_D), dtype=tl.float32)
+                acc_dw2_2d = tl.zeros((BLOCK_T, BLOCK_HALF_D), dtype=tl.float32)
+                for tb in range(tb_start, tb_end):
+                    t_offs = (zero64 + tb) * BLOCK_T + t_lane
+                    if not UNMASKED:
+                        t_mask = t_offs < n_tokens
+                        if EXACT_HALF_D:  # noqa: SIM108 - Triton constexpr branch pruning
+                            mask_2d = t_mask[:, None]
+                        else:
+                            mask_2d = t_mask[:, None] & d_mask[None, :]
+                    if not BATCH_ONE:
+                        b = t_offs // seq64
+                        s = t_offs % seq64
+                    in_base = (t_offs * hkv64 + h) * d64
 
-                    x1 = tl.load(
-                        k_in_ptr + in_base[:, None] + offs[None, :],
-                        mask=mask_2d,
-                        other=0.0,
-                        eviction_policy="evict_first",
-                    ).to(tl.float32)
-                    x2 = tl.load(
-                        k_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
-                        mask=mask_2d,
-                        other=0.0,
-                        eviction_policy="evict_first",
-                    ).to(tl.float32)
-                    r = tl.load(rstd_k_ptr + (t_offs * hkv64 + h), mask=t_mask, other=0.0).to(tl.float32)
+                    # Live-range splitting: run dk_out + cos/sin RoPE backward FIRST so dy1, dy2, c1, s1, s2, c2 die
+                    # BEFORE loading x1, x2 -> u1, u2 (eliminates D=512 K=V register spills on Hopper).
+                    if ALL_ACTIVE:
+                        if BATCH_ONE:
+                            k_out_base = h * dk_hs + t_offs * dk_ss
+                            cos_base = t_offs * cos_s_s
+                            sin_base = t_offs * sin_s_s
+                        else:
+                            k_out_base = b * dk_bs + h * dk_hs + s * dk_ss
+                            cos_base = b * cos_b_s + s * cos_s_s
+                            sin_base = b * sin_b_s + s * sin_s_s
+                        if UNMASKED:
+                            dy1 = tl.load(
+                                dk_out_ptr + k_out_base[:, None] + offs[None, :], eviction_policy="evict_first"
+                            ).to(tl.float32)
+                            dy2 = tl.load(
+                                dk_out_ptr + k_out_base[:, None] + half_d64 + offs[None, :],
+                                eviction_policy="evict_first",
+                            ).to(tl.float32)
+                            c1 = tl.load(cos_ptr + cos_base[:, None] + offs[None, :]).to(tl.float32)
+                            dn1 = dy1 * c1
+                            s1 = tl.load(sin_ptr + sin_base[:, None] + offs[None, :]).to(tl.float32)
+                            dn2 = -dy1 * s1
+                            s2 = tl.load(sin_ptr + sin_base[:, None] + half_d64 + offs[None, :]).to(tl.float32)
+                            dn1 = dn1 + dy2 * s2
+                            c2 = tl.load(cos_ptr + cos_base[:, None] + half_d64 + offs[None, :]).to(tl.float32)
+                            dn2 = dn2 + dy2 * c2
+                        else:
+                            dy1 = tl.load(
+                                dk_out_ptr + k_out_base[:, None] + offs[None, :],
+                                mask=mask_2d,
+                                other=0.0,
+                                eviction_policy="evict_first",
+                            ).to(tl.float32)
+                            dy2 = tl.load(
+                                dk_out_ptr + k_out_base[:, None] + half_d64 + offs[None, :],
+                                mask=mask_2d,
+                                other=0.0,
+                                eviction_policy="evict_first",
+                            ).to(tl.float32)
+                            c1 = tl.load(cos_ptr + cos_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(
+                                tl.float32
+                            )
+                            dn1 = dy1 * c1
+                            s1 = tl.load(sin_ptr + sin_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(
+                                tl.float32
+                            )
+                            dn2 = -dy1 * s1
+                            s2 = tl.load(
+                                sin_ptr + sin_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0
+                            ).to(tl.float32)
+                            dn1 = dn1 + dy2 * s2
+                            c2 = tl.load(
+                                cos_ptr + cos_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0
+                            ).to(tl.float32)
+                            dn2 = dn2 + dy2 * c2
+                    else:
+                        dn1 = tl.zeros((BLOCK_T, BLOCK_HALF_D), dtype=tl.float32)
+                        dn2 = tl.zeros((BLOCK_T, BLOCK_HALF_D), dtype=tl.float32)
+                        if has_dk_out:
+                            if BATCH_ONE:
+                                k_out_base = h * dk_hs + t_offs * dk_ss
+                                cos_base = t_offs * cos_s_s
+                                sin_base = t_offs * sin_s_s
+                            else:
+                                k_out_base = b * dk_bs + h * dk_hs + s * dk_ss
+                                cos_base = b * cos_b_s + s * cos_s_s
+                                sin_base = b * sin_b_s + s * sin_s_s
+                            if UNMASKED:
+                                dy1 = tl.load(
+                                    dk_out_ptr + k_out_base[:, None] + offs[None, :], eviction_policy="evict_first"
+                                ).to(tl.float32)
+                                dy2 = tl.load(
+                                    dk_out_ptr + k_out_base[:, None] + half_d64 + offs[None, :],
+                                    eviction_policy="evict_first",
+                                ).to(tl.float32)
+                                c1 = tl.load(cos_ptr + cos_base[:, None] + offs[None, :]).to(tl.float32)
+                                dn1 = dy1 * c1
+                                s1 = tl.load(sin_ptr + sin_base[:, None] + offs[None, :]).to(tl.float32)
+                                dn2 = -dy1 * s1
+                                s2 = tl.load(sin_ptr + sin_base[:, None] + half_d64 + offs[None, :]).to(tl.float32)
+                                dn1 = dn1 + dy2 * s2
+                                c2 = tl.load(cos_ptr + cos_base[:, None] + half_d64 + offs[None, :]).to(tl.float32)
+                                dn2 = dn2 + dy2 * c2
+                            else:
+                                dy1 = tl.load(
+                                    dk_out_ptr + k_out_base[:, None] + offs[None, :],
+                                    mask=mask_2d,
+                                    other=0.0,
+                                    eviction_policy="evict_first",
+                                ).to(tl.float32)
+                                dy2 = tl.load(
+                                    dk_out_ptr + k_out_base[:, None] + half_d64 + offs[None, :],
+                                    mask=mask_2d,
+                                    other=0.0,
+                                    eviction_policy="evict_first",
+                                ).to(tl.float32)
+                                c1 = tl.load(cos_ptr + cos_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(
+                                    tl.float32
+                                )
+                                dn1 = dy1 * c1
+                                s1 = tl.load(sin_ptr + sin_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(
+                                    tl.float32
+                                )
+                                dn2 = -dy1 * s1
+                                s2 = tl.load(
+                                    sin_ptr + sin_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0
+                                ).to(tl.float32)
+                                dn1 = dn1 + dy2 * s2
+                                c2 = tl.load(
+                                    cos_ptr + cos_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0
+                                ).to(tl.float32)
+                                dn2 = dn2 + dy2 * c2
+
+                    if UNMASKED:
+                        x1 = tl.load(k_in_ptr + in_base[:, None] + offs[None, :], eviction_policy="evict_first").to(
+                            tl.float32
+                        )
+                        x2 = tl.load(
+                            k_in_ptr + in_base[:, None] + half_d64 + offs[None, :], eviction_policy="evict_first"
+                        ).to(tl.float32)
+                        r = tl.load(rstd_k_ptr + (t_offs * hkv64 + h)).to(tl.float32)
+                    else:
+                        x1 = tl.load(
+                            k_in_ptr + in_base[:, None] + offs[None, :],
+                            mask=mask_2d,
+                            other=0.0,
+                            eviction_policy="evict_first",
+                        ).to(tl.float32)
+                        x2 = tl.load(
+                            k_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
+                            mask=mask_2d,
+                            other=0.0,
+                            eviction_policy="evict_first",
+                        ).to(tl.float32)
+                        r = tl.load(rstd_k_ptr + (t_offs * hkv64 + h), mask=t_mask, other=0.0).to(tl.float32)
                     u1 = x1 * r[:, None]
                     u2 = x2 * r[:, None]
 
-                    if has_dk_out and write_dwk:
-                        acc_dw1 = acc_dw1 + tl.sum(dn1 * u1, axis=0)
-                        acc_dw2 = acc_dw2 + tl.sum(dn2 * u2, axis=0)
+                    if ALL_ACTIVE or (has_dk_out and write_dwk):
+                        acc_dw1_2d = acc_dw1_2d + dn1 * u1
+                        acc_dw2_2d = acc_dw2_2d + dn2 * u2
 
-                    if write_dk:
+                    if ALL_ACTIVE or write_dk:
                         gu1 = dn1 * w1[None, :]
                         gu2 = dn2 * w2[None, :]
                         if K_EQ_V:  # noqa: SIM102 - Triton constexpr branch pruning
-                            if has_dv_out:
+                            if ALL_ACTIVE or has_dv_out:
                                 if BATCH_ONE:  # noqa: SIM108 - Triton constexpr branch pruning
                                     v_out_base = h * dv_hs + t_offs * dv_ss
                                 else:
                                     v_out_base = b * dv_bs + h * dv_hs + s * dv_ss
+                                if UNMASKED:
+                                    dv1 = tl.load(
+                                        dv_out_ptr + v_out_base[:, None] + offs[None, :],
+                                        eviction_policy="evict_first",
+                                    ).to(tl.float32)
+                                    dv2 = tl.load(
+                                        dv_out_ptr + v_out_base[:, None] + half_d64 + offs[None, :],
+                                        eviction_policy="evict_first",
+                                    ).to(tl.float32)
+                                else:
+                                    dv1 = tl.load(
+                                        dv_out_ptr + v_out_base[:, None] + offs[None, :],
+                                        mask=mask_2d,
+                                        other=0.0,
+                                        eviction_policy="evict_first",
+                                    ).to(tl.float32)
+                                    dv2 = tl.load(
+                                        dv_out_ptr + v_out_base[:, None] + half_d64 + offs[None, :],
+                                        mask=mask_2d,
+                                        other=0.0,
+                                        eviction_policy="evict_first",
+                                    ).to(tl.float32)
+                                gu1 = gu1 + dv1
+                                gu2 = gu2 + dv2
+                        dot = tl.sum(gu1 * u1 + gu2 * u2, axis=1) * inv_d
+                        dx1 = r[:, None] * (gu1 - u1 * dot[:, None])
+                        dx2 = r[:, None] * (gu2 - u2 * dot[:, None])
+                        if UNMASKED:
+                            tl.store(
+                                dk_in_ptr + in_base[:, None] + offs[None, :],
+                                dx1.to(dk_in_ptr.dtype.element_ty),
+                                eviction_policy="evict_first",
+                            )
+                            tl.store(
+                                dk_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
+                                dx2.to(dk_in_ptr.dtype.element_ty),
+                                eviction_policy="evict_first",
+                            )
+                        else:
+                            tl.store(
+                                dk_in_ptr + in_base[:, None] + offs[None, :],
+                                dx1.to(dk_in_ptr.dtype.element_ty),
+                                mask=mask_2d,
+                                eviction_policy="evict_first",
+                            )
+                            tl.store(
+                                dk_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
+                                dx2.to(dk_in_ptr.dtype.element_ty),
+                                mask=mask_2d,
+                                eviction_policy="evict_first",
+                            )
+                if ALL_ACTIVE or write_dwk:
+                    acc_dw1 = tl.sum(acc_dw1_2d, axis=0)
+                    acc_dw2 = tl.sum(acc_dw2_2d, axis=0)
+                    p_base = (cta_t64 * hkv64 + h) * d64
+                    if EXACT_HALF_D:
+                        tl.store(pdwk_ptr + p_base + offs, acc_dw1)
+                        tl.store(pdwk_ptr + p_base + half_d64 + offs, acc_dw2)
+                    else:
+                        tl.store(pdwk_ptr + p_base + offs, acc_dw1, mask=d_mask)
+                        tl.store(pdwk_ptr + p_base + half_d64 + offs, acc_dw2, mask=d_mask)
+            elif not K_EQ_V:
+                h = pid_h - hq64 - hkv64
+                for tb in range(tb_start, tb_end):
+                    t_offs = (zero64 + tb) * BLOCK_T + t_lane
+                    if not UNMASKED:
+                        t_mask = t_offs < n_tokens
+                        if EXACT_HALF_D:  # noqa: SIM108 - Triton constexpr branch pruning
+                            mask_2d = t_mask[:, None]
+                        else:
+                            mask_2d = t_mask[:, None] & d_mask[None, :]
+                    in_base = (t_offs * hkv64 + h) * d64
+                    if ALL_ACTIVE or write_dv:
+                        if ALL_ACTIVE or has_dv_out:
+                            if BATCH_ONE:
+                                v_out_base = h * dv_hs + t_offs * dv_ss
+                            else:
+                                b = t_offs // seq64
+                                s = t_offs % seq64
+                                v_out_base = b * dv_bs + h * dv_hs + s * dv_ss
+                            if UNMASKED:
+                                dv1 = tl.load(
+                                    dv_out_ptr + v_out_base[:, None] + offs[None, :], eviction_policy="evict_first"
+                                ).to(tl.float32)
+                                dv2 = tl.load(
+                                    dv_out_ptr + v_out_base[:, None] + half_d64 + offs[None, :],
+                                    eviction_policy="evict_first",
+                                ).to(tl.float32)
+                                x1 = tl.load(
+                                    v_in_ptr + in_base[:, None] + offs[None, :], eviction_policy="evict_first"
+                                ).to(tl.float32)
+                                x2 = tl.load(
+                                    v_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
+                                    eviction_policy="evict_first",
+                                ).to(tl.float32)
+                                r = tl.load(rstd_v_ptr + (t_offs * hkv64 + h)).to(tl.float32)
+                            else:
                                 dv1 = tl.load(
                                     dv_out_ptr + v_out_base[:, None] + offs[None, :],
                                     mask=mask_2d,
@@ -1288,101 +1540,72 @@ if triton is not None:
                                     other=0.0,
                                     eviction_policy="evict_first",
                                 ).to(tl.float32)
-                                gu1 = gu1 + dv1
-                                gu2 = gu2 + dv2
-                        dot = tl.sum(gu1 * u1 + gu2 * u2, axis=1) * inv_d
-                        dx1 = r[:, None] * (gu1 - u1 * dot[:, None])
-                        dx2 = r[:, None] * (gu2 - u2 * dot[:, None])
-                        tl.store(
-                            dk_in_ptr + in_base[:, None] + offs[None, :],
-                            dx1.to(dk_in_ptr.dtype.element_ty),
-                            mask=mask_2d,
-                            eviction_policy="evict_first",
-                        )
-                        tl.store(
-                            dk_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
-                            dx2.to(dk_in_ptr.dtype.element_ty),
-                            mask=mask_2d,
-                            eviction_policy="evict_first",
-                        )
-                if write_dwk:
-                    p_base = (cta_t64 * hkv64 + h) * d64
-                    tl.store(pdwk_ptr + p_base + offs, acc_dw1, mask=d_mask)
-                    tl.store(pdwk_ptr + p_base + half_d64 + offs, acc_dw2, mask=d_mask)
-            elif not K_EQ_V:
-                h = pid_h - hq64 - hkv64
-                for tb in range(cta_t, n_t_blocks, num_ctas_t):
-                    t_offs = (zero64 + tb) * BLOCK_T + t_lane
-                    t_mask = t_offs < n_tokens
-                    if EXACT_HALF_D:  # noqa: SIM108 - Triton constexpr branch pruning
-                        mask_2d = t_mask[:, None]
-                    else:
-                        mask_2d = t_mask[:, None] & d_mask[None, :]
-                    in_base = (t_offs * hkv64 + h) * d64
-                    if write_dv:
-                        if has_dv_out:
-                            if BATCH_ONE:
-                                v_out_base = h * dv_hs + t_offs * dv_ss
-                            else:
-                                b = t_offs // seq64
-                                s = t_offs % seq64
-                                v_out_base = b * dv_bs + h * dv_hs + s * dv_ss
-                            dv1 = tl.load(
-                                dv_out_ptr + v_out_base[:, None] + offs[None, :],
-                                mask=mask_2d,
-                                other=0.0,
-                                eviction_policy="evict_first",
-                            ).to(tl.float32)
-                            dv2 = tl.load(
-                                dv_out_ptr + v_out_base[:, None] + half_d64 + offs[None, :],
-                                mask=mask_2d,
-                                other=0.0,
-                                eviction_policy="evict_first",
-                            ).to(tl.float32)
-                            x1 = tl.load(
-                                v_in_ptr + in_base[:, None] + offs[None, :],
-                                mask=mask_2d,
-                                other=0.0,
-                                eviction_policy="evict_first",
-                            ).to(tl.float32)
-                            x2 = tl.load(
-                                v_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
-                                mask=mask_2d,
-                                other=0.0,
-                                eviction_policy="evict_first",
-                            ).to(tl.float32)
-                            r = tl.load(rstd_v_ptr + (t_offs * hkv64 + h), mask=t_mask, other=0.0).to(tl.float32)
+                                x1 = tl.load(
+                                    v_in_ptr + in_base[:, None] + offs[None, :],
+                                    mask=mask_2d,
+                                    other=0.0,
+                                    eviction_policy="evict_first",
+                                ).to(tl.float32)
+                                x2 = tl.load(
+                                    v_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
+                                    mask=mask_2d,
+                                    other=0.0,
+                                    eviction_policy="evict_first",
+                                ).to(tl.float32)
+                                r = tl.load(rstd_v_ptr + (t_offs * hkv64 + h), mask=t_mask, other=0.0).to(tl.float32)
                             u1 = x1 * r[:, None]
                             u2 = x2 * r[:, None]
                             dot = tl.sum(dv1 * u1 + dv2 * u2, axis=1) * inv_d
                             dx1 = r[:, None] * (dv1 - u1 * dot[:, None])
                             dx2 = r[:, None] * (dv2 - u2 * dot[:, None])
-                            tl.store(
-                                dv_in_ptr + in_base[:, None] + offs[None, :],
-                                dx1.to(dv_in_ptr.dtype.element_ty),
-                                mask=mask_2d,
-                                eviction_policy="evict_first",
-                            )
-                            tl.store(
-                                dv_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
-                                dx2.to(dv_in_ptr.dtype.element_ty),
-                                mask=mask_2d,
-                                eviction_policy="evict_first",
-                            )
+                            if UNMASKED:
+                                tl.store(
+                                    dv_in_ptr + in_base[:, None] + offs[None, :],
+                                    dx1.to(dv_in_ptr.dtype.element_ty),
+                                    eviction_policy="evict_first",
+                                )
+                                tl.store(
+                                    dv_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
+                                    dx2.to(dv_in_ptr.dtype.element_ty),
+                                    eviction_policy="evict_first",
+                                )
+                            else:
+                                tl.store(
+                                    dv_in_ptr + in_base[:, None] + offs[None, :],
+                                    dx1.to(dv_in_ptr.dtype.element_ty),
+                                    mask=mask_2d,
+                                    eviction_policy="evict_first",
+                                )
+                                tl.store(
+                                    dv_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
+                                    dx2.to(dv_in_ptr.dtype.element_ty),
+                                    mask=mask_2d,
+                                    eviction_policy="evict_first",
+                                )
                         else:
                             zeros = tl.zeros((BLOCK_T, BLOCK_HALF_D), dtype=dv_in_ptr.dtype.element_ty)
-                            tl.store(
-                                dv_in_ptr + in_base[:, None] + offs[None, :],
-                                zeros,
-                                mask=mask_2d,
-                                eviction_policy="evict_first",
-                            )
-                            tl.store(
-                                dv_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
-                                zeros,
-                                mask=mask_2d,
-                                eviction_policy="evict_first",
-                            )
+                            if UNMASKED:
+                                tl.store(
+                                    dv_in_ptr + in_base[:, None] + offs[None, :], zeros, eviction_policy="evict_first"
+                                )
+                                tl.store(
+                                    dv_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
+                                    zeros,
+                                    eviction_policy="evict_first",
+                                )
+                            else:
+                                tl.store(
+                                    dv_in_ptr + in_base[:, None] + offs[None, :],
+                                    zeros,
+                                    mask=mask_2d,
+                                    eviction_policy="evict_first",
+                                )
+                                tl.store(
+                                    dv_in_ptr + in_base[:, None] + half_d64 + offs[None, :],
+                                    zeros,
+                                    mask=mask_2d,
+                                    eviction_policy="evict_first",
+                                )
 
     @triton.jit(do_not_specialize=["n_rows"])
     def _router_softmax_scale_fwd_kernel(
@@ -2530,6 +2753,15 @@ class _QKNormRopeFunction(torch.autograd.Function):
             | (64 if needs_wq else 0)
             | (128 if needs_wk else 0)
         )
+        all_active = (
+            dq_out is not None
+            and needs_q
+            and needs_wq
+            and (
+                not has_kv
+                or (dk_out is not None and dv_out is not None and needs_k and needs_wk and (k_eq_v or needs_v))
+            )
+        )
         _qk_norm_rope_bwd_kernel[(num_ctas_t, total_heads)](
             q_c,
             k_c if k_c is not None else q_c,
@@ -2589,6 +2821,8 @@ class _QKNormRopeFunction(torch.autograd.Function):
                 and dv_s_s % 16 == 0
             ),
             EXACT_HALF_D=(half_d == block_half_d),
+            EXACT_T=(n_tokens % block_t == 0),
+            ALL_ACTIVE=all_active,
             BLOCK_T=block_t,
             BLOCK_HALF_D=block_half_d,
             num_warps=num_warps,

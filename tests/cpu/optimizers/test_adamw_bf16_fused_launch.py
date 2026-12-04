@@ -825,5 +825,308 @@ def test_staging_pool_reuses_bounded_slots_and_syncs_pending_events(monkeypatch)
     assert len(created_slots) == ring_size
 
 
+def test_adamw_bf16_sm_capped_pipeline_launch_and_env_override(monkeypatch):
+    """Pipelined opt_stream launches cap grid CTAs via _pipe_max_programs while preserving uncapped fallthrough."""
+    fake_dev = torch.device("cuda", 0)
+    monkeypatch.delenv("HALO_ADAMW_PIPE_MAX_PROGRAMS", raising=False)
+    monkeypatch.setattr(adamw_bf16, "_cached_sm_count", lambda _dev: 132)
+    assert adamw_bf16._pipe_max_programs(fake_dev) == 44
+
+    monkeypatch.setattr(adamw_bf16, "_cached_sm_count", lambda _dev: 40)
+    assert adamw_bf16._pipe_max_programs(fake_dev) == 24
+
+    monkeypatch.setenv("HALO_ADAMW_PIPE_MAX_PROGRAMS", "32")
+    assert adamw_bf16._pipe_max_programs(fake_dev) == 32
+
+    monkeypatch.setenv("HALO_ADAMW_PIPE_MAX_PROGRAMS", "0")
+    assert adamw_bf16._pipe_max_programs(fake_dev) == 0
+
+    # Verify _launch_fused_capped and _launch_fused_fp32_capped cap grid=(max_programs,) and pass total_programs.
+    bf16_calls = []
+    fp32_calls = []
+
+    class _MockKernel:
+        def __init__(self, log):
+            self._log = log
+
+        def __getitem__(self, grid):
+            def _invoke(*args, **kwargs):
+                self._log.append((grid, args, kwargs))
+
+            return _invoke
+
+    monkeypatch.setattr(adamw_bf16, "_use_streaming_bf16_kernel", lambda _dev: True)
+    monkeypatch.setattr(adamw_bf16, "_adam_bf16_sr_streaming_capped_kernel", _MockKernel(bf16_calls))
+    monkeypatch.setattr(adamw_bf16, "_adam_fp32_capped_kernel", _MockKernel(fp32_calls))
+
+    p_bf = torch.randn(4096, dtype=torch.bfloat16)
+    g_bf = torch.randn(4096, dtype=torch.bfloat16)
+    ea_bf = torch.zeros_like(p_bf)
+    easq_bf = torch.zeros_like(p_bf)
+    u_bf = _FusedUpdate(p_bf, (p_bf, g_bf, ea_bf, easq_bf), _HPARAMS, 123, _divisibility((p_bf, g_bf, ea_bf, easq_bf)))
+    idx_bf, hp_bf, _ = _launch_tables([u_bf])
+
+    adamw_bf16._launch_fused_capped([u_bf], idx_bf, hp_bf, 200, 44, None, None, 256)
+    assert len(bf16_calls) == 1
+    assert bf16_calls[0][0] == (44,)
+    assert bf16_calls[0][1][7] == 200  # total_programs passed to capped grid-stride loop
+
+    p_f32 = torch.randn(4096, dtype=torch.float32)
+    g_f32 = torch.randn(4096, dtype=torch.float32)
+    ea_f32 = torch.zeros_like(p_f32)
+    easq_f32 = torch.zeros_like(p_f32)
+    u_f32 = _FusedUpdate(
+        p_f32, (p_f32, g_f32, ea_f32, easq_f32), _HPARAMS, 0, _divisibility((p_f32, g_f32, ea_f32, easq_f32))
+    )
+    idx_f32, hp_f32, _ = _launch_tables([u_f32])
+
+    adamw_bf16._launch_fused_fp32_capped([u_f32], idx_f32, hp_f32, 180, 44, None, None, 256)
+    assert len(fp32_calls) == 1
+    assert fp32_calls[0][0] == (44,)
+    assert fp32_calls[0][1][7] == 180
+
+    # When max_programs <= 0 or num_programs <= max_programs, fall through to the uncapped launch path.
+    uncapped = []
+    monkeypatch.setattr(adamw_bf16, "_launch_fused", lambda *a: uncapped.append(("bf16", a[3])))
+    monkeypatch.setattr(adamw_bf16, "_launch_fused_fp32", lambda *a: uncapped.append(("fp32", a[3])))
+    adamw_bf16._launch_fused_capped([u_bf], idx_bf, hp_bf, 20, 44, None, None, 256)
+    adamw_bf16._launch_fused_fp32_capped([u_f32], idx_f32, hp_f32, 20, 0, None, None, 256)
+    assert uncapped == [("bf16", 20), ("fp32", 20)]
+
+
+def test_adamw_bf16_peak_vram_guard_in_flight_pool_and_mixed_group_packing(monkeypatch):
+    """Peak-VRAM (max_memory_allocated) gates opt_stream pipelining for tight long-context steps, in_flight
+    prevents consecutive staging-slot aliasing, and _StaticChunkLayout packs mixed param groups with zero allocs."""
+    gib = 1024**3
+
+    class _FourLayerMoE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList()
+            for _ in range(5):
+                lyr = nn.Module()
+                lyr.dense = nn.Parameter(torch.randn(8, dtype=torch.bfloat16))
+                lyr.experts = nn.Module()
+                lyr.experts.gate_up_proj = nn.Parameter(torch.randn(8, dtype=torch.bfloat16))
+                self.layers.append(lyr)
+
+    model = _FourLayerMoE()
+    named = list(model.named_parameters())
+    opt = AdamWBF16(
+        [{"params": [p for _, p in named], "param_names": [n for n, _ in named]}],
+        lr=1e-2,
+        weight_decay=0.01,
+        use_triton=False,
+    )
+    assert opt.configure_expert_pipeline(model, min_layer_idx=1, min_step_to_pipeline=1) == 4
+
+    def _run_step_with_vram(cur_alloc_gib: int, peak_alloc_gib: int) -> int:
+        for p in model.parameters():
+            p.grad = torch.ones_like(p) * 0.1
+        # Simulate CUDA VRAM telemetry while keeping actual parameter tensors on CPU so the step executes cleanly.
+        orig_is_cuda = torch.Tensor.is_cuda
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+        monkeypatch.setattr(adamw_bf16, "_cached_total_device_memory", lambda _d: 140 * gib)
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: cur_alloc_gib * gib)
+        monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _d: peak_alloc_gib * gib)
+        monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _self: True))
+        try:
+            opt.step()
+        finally:
+            monkeypatch.setattr(torch.Tensor, "is_cuda", orig_is_cuda)
+        pending = len(opt._pending_pipelined)
+        opt.flush_pipelined_steps(sync_host=False)
+        return pending
+
+    # 1. Tight 32K profile: post-backward cur_alloc=85 GiB looks roomy, but peak_alloc=121 GiB (free=19 GiB < 24 GiB)
+    #    MUST disable pipelining completely so opt_stream never fragments VRAM.
+    assert _run_step_with_vram(cur_alloc_gib=85, peak_alloc_gib=121) == 0
+
+    # 2. Moderate headroom (peak=113 GiB -> free=27 GiB in [24, 30) GiB): pipelines only the first half (2/4 layers).
+    assert _run_step_with_vram(cur_alloc_gib=85, peak_alloc_gib=113) == 2
+
+    # 3. Ample headroom (peak=102 GiB -> free=38 GiB >= 30 GiB): pipelines all 4 layers.
+    assert _run_step_with_vram(cur_alloc_gib=85, peak_alloc_gib=102) == 4
+
+    # 4. Explicit set_model_expert_pipeline_enabled(model, False) overrides even ample VRAM; True re-enables.
+    adamw_bf16.set_model_expert_pipeline_enabled(model, False)
+    assert _run_step_with_vram(cur_alloc_gib=85, peak_alloc_gib=102) == 0
+    adamw_bf16.set_model_expert_pipeline_enabled(model, True)
+    assert _run_step_with_vram(cur_alloc_gib=85, peak_alloc_gib=102) == 4
+
+    # 5. _LaunchStagingPool.in_flight prevents two back-to-back acquires before _finish_staging_slot from aliasing.
+    class _DoneEvent:
+        def __init__(self):
+            self.recorded = 0
+
+        def query(self):
+            return True
+
+        def synchronize(self):
+            return None
+
+        def record(self, _stream):
+            self.recorded += 1
+
+    class _TrackedSlot:
+        def __init__(self, _dev, cap):
+            self.capacity = cap
+            self.event = _DoneEvent()
+            self.used = False
+            self.in_flight = False
+
+    monkeypatch.setattr(adamw_bf16, "_LaunchStagingSlot", _TrackedSlot)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _dev: None)
+    pool = adamw_bf16._LaunchStagingPool(torch.device("cpu"))
+    s1 = pool.acquire(16)
+    s2 = pool.acquire(16)
+    assert s1 is not s2
+    assert s1.in_flight is True and s2.in_flight is True
+    # Finishing s1 releases it for reuse while s2 remains protected in_flight.
+    adamw_bf16._finish_staging_slot(s1, torch.device("cpu"))
+    assert s1.in_flight is False and s1.used is True and s1.event.recorded == 1
+    s3 = pool.acquire(16)
+    assert s3 is s1 and s3 is not s2 and s2.in_flight is True
+
+    # 6. _StaticChunkLayout packs mixed param-group hparams (different weight_decay) directly with zero torch.tensor().
+    p0 = torch.randn(32, dtype=torch.bfloat16)
+    p1 = torch.randn(32, dtype=torch.bfloat16)
+    g0 = torch.randn(32, dtype=torch.bfloat16)
+    g1 = torch.randn(32, dtype=torch.bfloat16)
+    ea0, easq0 = torch.zeros_like(p0), torch.zeros_like(p0)
+    ea1, easq1 = torch.zeros_like(p1), torch.zeros_like(p1)
+    hp_decay = (0.9, 0.999, 1e-3, 0.0316, 1e-8, 0.99999, 0.1, 0.001)
+    hp_nodecay = (0.9, 0.999, 1e-3, 0.0316, 1e-8, 1.0, 0.1, 0.001)
+    u0 = _FusedUpdate(p0, (p0, g0, ea0, easq0), hp_decay, 11, _divisibility((p0, g0, ea0, easq0)))
+    u1 = _FusedUpdate(p1, (p1, g1, ea1, easq1), hp_nodecay, 22, _divisibility((p1, g1, ea1, easq1)))
+    idx0, hpt0, nprog0 = _launch_tables([u0, u1])
+    layout = adamw_bf16._StaticChunkLayout([u0, u1], idx0, hpt0, nprog0)
+
+    hp_decay_2 = (0.9, 0.999, 2e-3, 0.0447, 1e-8, 0.99998, 0.1, 0.001)
+    hp_nodecay_2 = (0.9, 0.999, 2e-3, 0.0447, 1e-8, 1.0, 0.1, 0.001)
+    g0_2 = torch.randn(32, dtype=torch.bfloat16)
+    g1_2 = torch.randn(32, dtype=torch.bfloat16)
+    u0_2 = _FusedUpdate(p0, (p0, g0_2, ea0, easq0), hp_decay_2, 33, _divisibility((p0, g0_2, ea0, easq0)))
+    u1_2 = _FusedUpdate(p1, (p1, g1_2, ea1, easq1), hp_nodecay_2, 44, _divisibility((p1, g1_2, ea1, easq1)))
+    exp_idx, exp_hp, exp_nprog = _launch_tables([u0_2, u1_2])
+
+    tensor_calls = []
+    orig_tensor = torch.tensor
+    monkeypatch.setattr(torch, "tensor", lambda *a, **kw: (tensor_calls.append(1), orig_tensor(*a, **kw))[1])
+    refreshed = layout.try_refresh([u0_2, u1_2])
+    assert refreshed is not None
+    got_idx, got_hp, got_nprog, _ = refreshed
+    assert tensor_calls == []
+    assert got_nprog == exp_nprog
+    assert torch.equal(got_idx, exp_idx)
+    assert torch.equal(got_hp, exp_hp)
+
+
+_CAPPED_MARKER = "CAPPED_ADAMW_MISMATCHES:"
+_CAPPED_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+from halo.optimizers import adamw_bf16
+
+mismatches = []
+gen = torch.Generator().manual_seed(907)
+per_prog = adamw_bf16._PER_PROGRAM
+specs = ((2 * per_prog + 777, 111), (per_prog + 512, 222), (777, 333))
+hp_bf = (0.9, 0.999, 2e-3, 0.5, 1e-8, 0.999, 0.1, 0.001)
+hp_f32 = (0.9, 0.999, 2e-3, 2.0, 1e-8, 0.999, 0.1, 0.001)
+scale = torch.tensor(0.375, dtype=torch.float32)
+
+# 1. BF16 streaming capped (max_programs=3) vs uncapped streaming full-grid (including skip=False & skip=True).
+for skip_val in (False, True):
+    skip_t = torch.tensor(skip_val, dtype=torch.bool)
+    u_full, u_cap = [], []
+    before_cap = []
+    for n, seed in specs:
+        p0 = torch.randn(n, generator=gen, dtype=torch.bfloat16)
+        g0 = torch.randn(n, generator=gen, dtype=torch.bfloat16) * 0.5
+        ea0 = torch.randn(n, generator=gen, dtype=torch.bfloat16) * 0.1
+        easq0 = torch.rand(n, generator=gen, dtype=torch.bfloat16) * 0.05
+        p1, g1, ea1, easq1 = p0.clone(), g0.clone(), ea0.clone(), easq0.clone()
+        before_cap.append((p1.clone(), ea1.clone(), easq1.clone()))
+        div0 = adamw_bf16._divisibility((p0, g0, ea0, easq0))
+        div1 = adamw_bf16._divisibility((p1, g1, ea1, easq1))
+        u_full.append(adamw_bf16._FusedUpdate(p0, (p0, g0, ea0, easq0), hp_bf, seed, div0))
+        u_cap.append(adamw_bf16._FusedUpdate(p1, (p1, g1, ea1, easq1), hp_bf, seed, div1))
+    idx_f, hp_f, nprog_f = adamw_bf16._launch_tables(u_full)
+    idx_c, hp_c, nprog_c = adamw_bf16._launch_tables(u_cap)
+    assert nprog_f == nprog_c and nprog_c > 3
+    table_sz = adamw_bf16._table_size(len(u_full))
+    spec_f = adamw_bf16._specialization(u.divisible for u in u_full)
+    spec_c = adamw_bf16._specialization(u.divisible for u in u_cap)
+    adamw_bf16._adam_bf16_sr_streaming_kernel[(nprog_f,)](
+        *u_full[0].tensors, idx_f, hp_f, len(u_full), scale, skip_t,
+        HAS_GRAD_SCALE=True, HAS_SKIP=True, NO_TAIL=False,
+        TABLE_SIZE=table_sz, BLOCKS_PER_PROGRAM=adamw_bf16._BLOCKS_PER_PROGRAM,
+        BLOCK_SIZE=adamw_bf16.SR_BLOCK_SIZE, **spec_f,
+    )
+    adamw_bf16._adam_bf16_sr_streaming_capped_kernel[(3,)](
+        *u_cap[0].tensors, idx_c, hp_c, len(u_cap), nprog_c, scale, skip_t,
+        HAS_GRAD_SCALE=True, HAS_SKIP=True, NO_TAIL=False,
+        TABLE_SIZE=table_sz, BLOCKS_PER_PROGRAM=adamw_bf16._BLOCKS_PER_PROGRAM,
+        BLOCK_SIZE=adamw_bf16.SR_BLOCK_SIZE, **spec_c,
+    )
+    for i, (uf, uc, (pb, eab, easqb)) in enumerate(zip(u_full, u_cap, before_cap)):
+        for role_idx, role_name in ((0, "p"), (2, "ea"), (3, "easq")):
+            if not torch.equal(uf.tensors[role_idx], uc.tensors[role_idx]):
+                mismatches.append(f"bf16 skip={{skip_val}} t={{i}} {{role_name}}")
+        if skip_val and not (torch.equal(uc.tensors[0], pb) and torch.equal(uc.tensors[2], eab) and torch.equal(uc.tensors[3], easqb)):
+            mismatches.append(f"bf16 skip=True mutated t={{i}}")
+
+# 2. FP32 capped (max_programs=3) vs uncapped fp32 full-grid (skip=False & skip=True).
+for skip_val in (False, True):
+    skip_t = torch.tensor(skip_val, dtype=torch.bool)
+    u_full, u_cap = [], []
+    before_cap = []
+    for n, _ in specs:
+        p0 = torch.randn(n, generator=gen, dtype=torch.float32)
+        g0 = torch.randn(n, generator=gen, dtype=torch.float32) * 0.5
+        ea0 = torch.randn(n, generator=gen, dtype=torch.float32) * 0.1
+        easq0 = torch.rand(n, generator=gen, dtype=torch.float32) * 0.05
+        p1, g1, ea1, easq1 = p0.clone(), g0.clone(), ea0.clone(), easq0.clone()
+        before_cap.append((p1.clone(), ea1.clone(), easq1.clone()))
+        div0 = adamw_bf16._divisibility((p0, g0, ea0, easq0))
+        div1 = adamw_bf16._divisibility((p1, g1, ea1, easq1))
+        u_full.append(adamw_bf16._FusedUpdate(p0, (p0, g0, ea0, easq0), hp_f32, 0, div0))
+        u_cap.append(adamw_bf16._FusedUpdate(p1, (p1, g1, ea1, easq1), hp_f32, 0, div1))
+    idx_f, hp_f, nprog_f = adamw_bf16._launch_tables(u_full)
+    idx_c, hp_c, nprog_c = adamw_bf16._launch_tables(u_cap)
+    table_sz = adamw_bf16._table_size(len(u_full))
+    spec_f = adamw_bf16._specialization(u.divisible for u in u_full)
+    spec_c = adamw_bf16._specialization(u.divisible for u in u_cap)
+    adamw_bf16._adam_fp32_kernel[(nprog_f,)](
+        *u_full[0].tensors, idx_f, hp_f, len(u_full), scale, skip_t,
+        HAS_GRAD_SCALE=True, HAS_SKIP=True,
+        TABLE_SIZE=table_sz, BLOCKS_PER_PROGRAM=adamw_bf16._BLOCKS_PER_PROGRAM,
+        BLOCK_SIZE=adamw_bf16.SR_BLOCK_SIZE, **spec_f,
+    )
+    adamw_bf16._adam_fp32_capped_kernel[(3,)](
+        *u_cap[0].tensors, idx_c, hp_c, len(u_cap), nprog_c, scale, skip_t,
+        HAS_GRAD_SCALE=True, HAS_SKIP=True,
+        TABLE_SIZE=table_sz, BLOCKS_PER_PROGRAM=adamw_bf16._BLOCKS_PER_PROGRAM,
+        BLOCK_SIZE=adamw_bf16.SR_BLOCK_SIZE, **spec_c,
+    )
+    for i, (uf, uc, (pb, eab, easqb)) in enumerate(zip(u_full, u_cap, before_cap)):
+        for role_idx, role_name in ((0, "p"), (2, "ea"), (3, "easq")):
+            if not torch.equal(uf.tensors[role_idx], uc.tensors[role_idx]):
+                mismatches.append(f"fp32 skip={{skip_val}} t={{i}} {{role_name}}")
+        if skip_val and not (torch.equal(uc.tensors[0], pb) and torch.equal(uc.tensors[2], eab) and torch.equal(uc.tensors[3], easqb)):
+            mismatches.append(f"fp32 skip=True mutated t={{i}}")
+
+print({_CAPPED_MARKER!r} + "|".join(mismatches))
+"""
+
+
+def test_adamw_bf16_capped_kernels_match_full_grid_interpreted():
+    """SM-capped persistent grid-stride bf16 streaming & fp32 kernels match full-grid bit-for-bit (incl. skip)."""
+    assert probe_findings(_CAPPED_PROBE, _CAPPED_MARKER) == []
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

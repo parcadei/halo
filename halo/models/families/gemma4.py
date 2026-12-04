@@ -62,11 +62,18 @@ from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify
 from halo.runtime.ranks import is_global_main_process
 
 try:
-    from halo.optimizers.adamw_bf16 import flush_model_expert_pipeline, wait_pipelined_expert_layer
+    from halo.optimizers.adamw_bf16 import (
+        flush_model_expert_pipeline,
+        set_model_expert_pipeline_enabled,
+        wait_pipelined_expert_layer,
+    )
 except ImportError:
 
     def flush_model_expert_pipeline(_model: nn.Module, *, sync_host: bool = False) -> int:
         return 0
+
+    def set_model_expert_pipeline_enabled(_model: nn.Module, _enabled: bool) -> None:
+        return None
 
     def wait_pipelined_expert_layer(_layer: nn.Module, *, sync_host: bool = False) -> bool:
         return False
@@ -599,7 +606,8 @@ def _prepare_expert_pipeline_for_forward(
     input_ids: torch.Tensor | None,
     inputs_embeds: torch.Tensor | None,
 ) -> None:
-    """Drain any pending step-pipelined expert updates before eval/no_grad or tight long-context (>8K) steps."""
+    """Drain any pending step-pipelined expert updates before eval/no_grad or tight long-context (>8K) steps,
+    and disable ``opt_stream`` deferral for >8K-token runs so their CachingAllocator pool stays unified."""
     if not (model.training and torch.is_grad_enabled()):
         flush_model_expert_pipeline(model, sync_host=False)
         return
@@ -609,7 +617,10 @@ def _prepare_expert_pipeline_for_forward(
         and ref.ndim >= 2
         and int(ref.shape[0]) * int(ref.shape[1]) > _PIPELINE_FLUSH_MAX_TOKENS
     ):
+        set_model_expert_pipeline_enabled(model, False)
         flush_model_expert_pipeline(model, sync_host=False)
+    else:
+        set_model_expert_pipeline_enabled(model, True)
 
 
 def _static_graph_step_context(

@@ -5,6 +5,7 @@ invisible to ATen and the low-precision weight cache keys on the counter."""
 import functools
 import logging
 import math
+import os
 import struct
 import weakref
 from collections import defaultdict
@@ -88,15 +89,17 @@ _PACK_F32 = struct.Struct("=f").pack
 _inv_divisor_scalars: dict[tuple[torch.device, float], Tensor] = {}
 _EXPERT_OPT_PIPELINE_ATTR = "_halo_step_pipelined_expert_opt"
 _MODEL_OPT_PIPELINE_ATTR = "_halo_model_expert_opt_pipeline"
-# Tiered HBM headroom gates for step-boundary expert pipelining (29 local EP2 expert layers hold ~20.6 GiB grads
-# at Layer 0, dropping linearly as Step t+1 Forward progresses): >=24 GiB pipelines all L1..L-1; 14..24 GiB pipelines
-# the first half; <14 GiB stays synchronous.
-_PIPELINE_FULL_FREE_BYTES = 24 * (1024**3)
-_PIPELINE_MIN_FREE_BYTES = 14 * (1024**3)
+# Peak-VRAM headroom gates for step-boundary expert pipelining (evaluated against max(memory_allocated,
+# max_memory_allocated) so tight long-context runs such as 32K never split the CachingAllocator across
+# default_stream and opt_stream): >=30 GiB pipelines all L1..L-1; 24..30 GiB pipelines the first half;
+# <24 GiB stays 100% synchronous.
+_PIPELINE_FULL_FREE_BYTES = 30 * (1024**3)
+_PIPELINE_MIN_FREE_BYTES = 24 * (1024**3)
 # Exponentially growing forward-order bucket sizes coalescing 29 pipelined expert layers into 5 multi-tensor Triton
 # launches ([1..2], [3..6], [7..12], [13..20], [21..29]) while every bucket finishes well ahead of its first layer.
 _PIPELINE_BUCKET_SIZES: tuple[int, ...] = (2, 4, 6, 8)
 _total_device_mem_cache: dict[int, int] = {}
+_sm_count_cache: dict[int, int] = {}
 
 
 def step_pipelined_expert_opt_enabled() -> bool:
@@ -113,6 +116,32 @@ def _cached_total_device_memory(device: torch.device) -> int:
         total = int(torch.cuda.get_device_properties(idx).total_memory)
         _total_device_mem_cache[idx] = total
     return total
+
+
+def _cached_sm_count(device: torch.device) -> int:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return 0
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    count = _sm_count_cache.get(idx)
+    if count is None:
+        count = int(torch.cuda.get_device_properties(idx).multi_processor_count)
+        _sm_count_cache[idx] = count
+    return count
+
+
+def _pipe_max_programs(device: torch.device) -> int:
+    """CTA cap for pipelined ``opt_stream`` launches so ``opt_stream`` overlaps concurrently with ``default_stream``
+    GEMMs/Attention/DeepEP instead of monopolizing every SM at the step boundary (``0`` disables capping)."""
+    raw = os.environ.get("HALO_ADAMW_PIPE_MAX_PROGRAMS")
+    if raw is not None and raw.strip() != "":
+        try:
+            return max(0, int(raw.strip()))
+        except ValueError:
+            pass
+    sm_count = _cached_sm_count(device)
+    if sm_count <= 0:
+        return 0
+    return max(24, sm_count // 3)
 
 
 def _discover_expert_decoder_layers(model: torch.nn.Module) -> list[torch.nn.Module]:
@@ -201,6 +230,16 @@ def flush_model_expert_pipeline(model: torch.nn.Module, *, sync_host: bool = Fal
     return int(opt.flush_pipelined_steps(sync_host=sync_host))
 
 
+def set_model_expert_pipeline_enabled(model: torch.nn.Module, enabled: bool) -> None:
+    """Toggle step-boundary pipelining on the optimizer attached to ``model`` (e.g. off for >8K-token runs)."""
+    opt_ref = getattr(model, _MODEL_OPT_PIPELINE_ATTR, None)
+    if opt_ref is None:
+        return
+    opt = opt_ref() if isinstance(opt_ref, weakref.ReferenceType) else opt_ref
+    if opt is not None:
+        opt._pipeline_step_allowed = bool(enabled)
+
+
 @functools.cache
 def _cached_sr_param_index(name: str) -> int:
     """Cache deterministic blake2b parameter index across training steps."""
@@ -244,6 +283,7 @@ class _LaunchStagingSlot:
         "dev_index",
         "dev_packed",
         "event",
+        "in_flight",
         "pinned_hparams",
         "pinned_index",
         "pinned_packed",
@@ -262,6 +302,7 @@ class _LaunchStagingSlot:
         self.dev_hparams = self.dev_packed[hp_off_i64 : hp_off_i64 + hp_i64].view(torch.float32)
         self.event = torch.cuda.Event()
         self.used = False
+        self.in_flight = False
 
 
 class _LaunchStagingPool:
@@ -276,31 +317,54 @@ class _LaunchStagingPool:
 
     def acquire(self, num_tensors: int) -> _LaunchStagingSlot:
         needed = max(_MAX_TENSORS_PER_LAUNCH, num_tensors)
-        # Reuse any already-completed slot BEFORE growing the pool so pin_memory() (cudaHostAlloc)
-        # never stalls the CUDA context on Steps 2..N while backward/clip drains on GPU.
+        if needed > _MAX_TENSORS_PER_LAUNCH:
+            needed = 1 << (needed - 1).bit_length()
+        # Reuse any already-completed, non-in-flight slot BEFORE growing the pool so pin_memory() (cudaHostAlloc)
+        # never stalls the CUDA context on Steps 2..N and consecutive pre-staging calls can never alias a slot.
         n_slots = len(self._slots)
         for offset in range(n_slots):
             idx = (self._cursor + offset) % n_slots
             slot = self._slots[idx]
+            if getattr(slot, "in_flight", False) and not slot.used:
+                continue
             if not slot.used or slot.event.query():
                 self._cursor = (idx + 1) % n_slots
                 if slot.capacity < needed:
                     slot = _LaunchStagingSlot(self._device, needed)
                     self._slots[idx] = slot
+                slot.used = False
+                slot.in_flight = True
                 return slot
         if n_slots < _STAGING_POOL_SLOTS:
             slot = _LaunchStagingSlot(self._device, needed)
+            slot.used = False
+            slot.in_flight = True
             self._slots.append(slot)
             self._cursor = 0
             return slot
-        idx = self._cursor
-        slot = self._slots[idx]
-        self._cursor = (idx + 1) % n_slots
+        # Pool full: prefer wrapping to any submitted/non-in-flight slot so actively staging slots never alias.
+        wrap_idx: int | None = None
+        for offset in range(n_slots):
+            idx = (self._cursor + offset) % n_slots
+            cand = self._slots[idx]
+            if not (getattr(cand, "in_flight", False) and not cand.used):
+                wrap_idx = idx
+                break
+        if wrap_idx is None:
+            # Every pooled slot is actively in-flight and unsubmitted: return an overflow slot instead of aliasing.
+            slot = _LaunchStagingSlot(self._device, needed)
+            slot.used = False
+            slot.in_flight = True
+            return slot
+        slot = self._slots[wrap_idx]
+        self._cursor = (wrap_idx + 1) % n_slots
         if slot.used and not slot.event.query():
             slot.event.synchronize()
         if slot.capacity < needed:
             slot = _LaunchStagingSlot(self._device, needed)
-            self._slots[idx] = slot
+            self._slots[wrap_idx] = slot
+        slot.used = False
+        slot.in_flight = True
         return slot
 
 
@@ -357,6 +421,7 @@ def _finish_staging_slot(slot: _LaunchStagingSlot | None, device: torch.device) 
     if slot is not None:
         slot.event.record(torch.cuda.current_stream(device))
         slot.used = True
+        slot.in_flight = False
 
 
 def _stage_packed_chunks(
@@ -390,9 +455,6 @@ def _stage_packed_chunks(
         pool = _LaunchStagingPool(device)
         _staging_pools[device] = pool
     slot = pool.acquire(needed_tensors)
-    while slot.pinned_packed.numel() < total_i64:
-        needed_tensors += 8
-        slot = pool.acquire(needed_tensors)
 
     pinned = slot.pinned_packed
     for (base, k, idx_i64, hp_off_i64, hp_i64, used_i64), (_, idx, hp, packed) in zip(offsets, chunks, strict=True):
@@ -420,7 +482,8 @@ def _halvings(size: int) -> int:
 
 
 @triton.jit
-def _program_blocks(
+def _program_blocks_for_pid(
+    pid,
     index_table,
     num_tensors,
     NUMEL_DIVISIBLE: tl.constexpr,
@@ -428,9 +491,8 @@ def _program_blocks(
     BLOCKS_PER_PROGRAM: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """The tensor slot this program steps, its element count and the range ``[first, end)`` of its blocks. The slot is
+    """The tensor slot ``pid`` steps, its element count and the range ``[first, end)`` of its blocks. The slot is
     binary-searched in the sorted first-program row; a probe past ``num_tensors`` reads the last tensor's entry."""
-    pid = tl.program_id(0)
     tensor = 0
     for level in tl.static_range(_halvings(TABLE_SIZE)):
         probe = tl.minimum(tensor + (TABLE_SIZE >> (level + 1)), num_tensors - 1)
@@ -441,6 +503,21 @@ def _program_blocks(
         n_elements = tl.multiple_of(n_elements, _DIVISIBILITY)
     first = (pid - tl.load(index_table + tensor)) * BLOCKS_PER_PROGRAM
     return tensor, n_elements, first, tl.minimum(first + BLOCKS_PER_PROGRAM, tl.cdiv(n_elements, BLOCK_SIZE))
+
+
+@triton.jit
+def _program_blocks(
+    index_table,
+    num_tensors,
+    NUMEL_DIVISIBLE: tl.constexpr,
+    TABLE_SIZE: tl.constexpr,
+    BLOCKS_PER_PROGRAM: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """The tensor slot this program steps, its element count and the range ``[first, end)`` of its blocks."""
+    return _program_blocks_for_pid(
+        tl.program_id(0), index_table, num_tensors, NUMEL_DIVISIBLE, TABLE_SIZE, BLOCKS_PER_PROGRAM, BLOCK_SIZE
+    )
 
 
 @triton.jit(do_not_specialize=["num_tensors"])
@@ -727,6 +804,289 @@ def _adam_fp32_kernel(
         tl.store(p_base + p_off + offsets, p, mask=mask, eviction_policy="evict_first")
 
 
+@triton.jit(do_not_specialize=["num_tensors", "total_programs"])
+def _adam_bf16_sr_streaming_capped_kernel(
+    p_base,
+    grad_base,
+    ea_base,
+    easq_base,
+    index_table,
+    hparam_table,
+    num_tensors,
+    total_programs,
+    grad_scale_ptr,
+    skip_ptr,
+    HAS_GRAD_SCALE: tl.constexpr,
+    HAS_SKIP: tl.constexpr,
+    NO_TAIL: tl.constexpr,
+    NUMEL_DIVISIBLE: tl.constexpr,
+    P_ALIGNED: tl.constexpr,
+    GRAD_ALIGNED: tl.constexpr,
+    EA_ALIGNED: tl.constexpr,
+    EASQ_ALIGNED: tl.constexpr,
+    TABLE_SIZE: tl.constexpr,
+    BLOCKS_PER_PROGRAM: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """SM-capped persistent grid-stride variant of :func:`_adam_bf16_sr_streaming_kernel` for ``opt_stream``
+    pipelined updates: executes every logical ``pid in [0, total_programs)`` bit-identically while capping active
+    CTAs so ``default_stream`` GEMMs, Attention, and collectives execute concurrently."""
+    QUARTER: tl.constexpr = BLOCK_SIZE // 4
+    if HAS_SKIP:  # noqa: SIM108 - Triton constexpr branch pruning
+        eff_total = tl.where(tl.load(skip_ptr), 0, total_programs)
+    else:
+        eff_total = total_programs
+    grid_size = tl.num_programs(0)
+    for pid in range(tl.program_id(0), eff_total, grid_size):
+        tensor, n_elements, first_block, end_block = _program_blocks_for_pid(
+            pid, index_table, num_tensors, NUMEL_DIVISIBLE, TABLE_SIZE, BLOCKS_PER_PROGRAM, BLOCK_SIZE
+        )
+        seed = tl.load(index_table + _ROW_SEED * num_tensors + tensor)
+        p_off = tl.load(index_table + _ROW_P * num_tensors + tensor)
+        grad_off = tl.load(index_table + _ROW_GRAD * num_tensors + tensor)
+        ea_off = tl.load(index_table + _ROW_EA * num_tensors + tensor)
+        easq_off = tl.load(index_table + _ROW_EASQ * num_tensors + tensor)
+        beta1 = tl.load(hparam_table + _ROW_BETA1 * num_tensors + tensor)
+        beta2 = tl.load(hparam_table + _ROW_BETA2 * num_tensors + tensor)
+        step_size = tl.load(hparam_table + _ROW_STEP_SIZE * num_tensors + tensor)
+        bc2_sqrt = tl.load(hparam_table + _ROW_BC2_SQRT * num_tensors + tensor)
+        eps = tl.load(hparam_table + _ROW_EPS * num_tensors + tensor)
+        wd_factor = tl.load(hparam_table + _ROW_WD_FACTOR * num_tensors + tensor)
+        if P_ALIGNED:
+            p_off = tl.multiple_of(p_off, _DIVISIBILITY // p_base.dtype.element_ty.itemsize)
+        if GRAD_ALIGNED:
+            grad_off = tl.multiple_of(grad_off, _DIVISIBILITY // grad_base.dtype.element_ty.itemsize)
+        if EA_ALIGNED:
+            ea_off = tl.multiple_of(ea_off, _DIVISIBILITY // ea_base.dtype.element_ty.itemsize)
+        if EASQ_ALIGNED:
+            easq_off = tl.multiple_of(easq_off, _DIVISIBILITY // easq_base.dtype.element_ty.itemsize)
+
+        for block in range(first_block, end_block):
+            lane = tl.arange(0, QUARTER)
+            offsets = block * BLOCK_SIZE + (lane[:, None] * 4 + tl.arange(0, 4)[None, :])
+
+            if NO_TAIL:
+                p = tl.load(p_base + p_off + offsets, eviction_policy="evict_first").to(tl.float32)
+                grad_raw = tl.load(grad_base + grad_off + offsets, eviction_policy="evict_first")
+                grad = grad_raw.to(tl.float32)
+                if HAS_GRAD_SCALE:
+                    scale = tl.load(grad_scale_ptr).to(grad_raw.dtype).to(tl.float32)
+                    grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)
+                ea = tl.load(ea_base + ea_off + offsets, eviction_policy="evict_first").to(tl.float32)
+                easq = tl.load(easq_base + easq_off + offsets, eviction_policy="evict_first").to(tl.float32)
+            else:
+                mask = offsets < n_elements
+                p = tl.load(p_base + p_off + offsets, mask=mask, eviction_policy="evict_first").to(tl.float32)
+                grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask, eviction_policy="evict_first")
+                grad = grad_raw.to(tl.float32)
+                if HAS_GRAD_SCALE:
+                    scale = tl.load(grad_scale_ptr).to(grad_raw.dtype).to(tl.float32)
+                    grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)
+                ea = tl.load(ea_base + ea_off + offsets, mask=mask, eviction_policy="evict_first").to(tl.float32)
+                easq = tl.load(easq_base + easq_off + offsets, mask=mask, eviction_policy="evict_first").to(tl.float32)
+
+            one_minus_beta1 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA1 * num_tensors + tensor)
+            one_minus_beta2 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA2 * num_tensors + tensor)
+            ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
+            easq = tl.fma(one_minus_beta2 * grad, grad, beta2 * easq)
+
+            if NO_TAIL:
+                tl.store(ea_base + ea_off + offsets, ea.to(tl.bfloat16), eviction_policy="evict_first")
+            else:
+                tl.store(ea_base + ea_off + offsets, ea.to(tl.bfloat16), mask=mask, eviction_policy="evict_first")
+
+            r0, r1, r2, r3 = tl.randint4x(seed, block * QUARTER + lane)
+            bits = tl.reshape(tl.join(tl.join(r0, r1), tl.join(r2, r3)), (QUARTER, 4)).to(tl.uint32, bitcast=True)
+            easq_noise = (bits >> 16).to(tl.int32)
+            rand_noise = (bits & 0xFFFF).to(tl.int32)
+
+            if NO_TAIL:
+                tl.store(
+                    easq_base + easq_off + offsets, sr_round_to_bf16(easq, easq_noise), eviction_policy="evict_first"
+                )
+            else:
+                tl.store(
+                    easq_base + easq_off + offsets,
+                    sr_round_to_bf16(easq, easq_noise),
+                    mask=mask,
+                    eviction_policy="evict_first",
+                )
+
+            p = p * wd_factor
+            denom = tl.math.sqrt(easq) / bc2_sqrt + eps
+            p = p - step_size * ea / denom
+            if NO_TAIL:
+                tl.store(p_base + p_off + offsets, sr_round_to_bf16(p, rand_noise), eviction_policy="evict_first")
+            else:
+                tl.store(
+                    p_base + p_off + offsets, sr_round_to_bf16(p, rand_noise), mask=mask, eviction_policy="evict_first"
+                )
+
+
+@triton.jit(do_not_specialize=["num_tensors", "total_programs"])
+def _adam_bf16_sr_capped_kernel(
+    p_base,
+    grad_base,
+    ea_base,
+    easq_base,
+    index_table,
+    hparam_table,
+    num_tensors,
+    total_programs,
+    grad_scale_ptr,
+    skip_ptr,
+    HAS_GRAD_SCALE: tl.constexpr,
+    HAS_SKIP: tl.constexpr,
+    NUMEL_DIVISIBLE: tl.constexpr,
+    P_ALIGNED: tl.constexpr,
+    GRAD_ALIGNED: tl.constexpr,
+    EA_ALIGNED: tl.constexpr,
+    EASQ_ALIGNED: tl.constexpr,
+    TABLE_SIZE: tl.constexpr,
+    BLOCKS_PER_PROGRAM: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """SM-capped persistent grid-stride variant of :func:`_adam_bf16_sr_kernel` for non-SM90 ``opt_stream`` steps."""
+    QUARTER: tl.constexpr = BLOCK_SIZE // 4
+    if HAS_SKIP:  # noqa: SIM108 - Triton constexpr branch pruning
+        eff_total = tl.where(tl.load(skip_ptr), 0, total_programs)
+    else:
+        eff_total = total_programs
+    grid_size = tl.num_programs(0)
+    for pid in range(tl.program_id(0), eff_total, grid_size):
+        tensor, n_elements, first_block, end_block = _program_blocks_for_pid(
+            pid, index_table, num_tensors, NUMEL_DIVISIBLE, TABLE_SIZE, BLOCKS_PER_PROGRAM, BLOCK_SIZE
+        )
+        seed = tl.load(index_table + _ROW_SEED * num_tensors + tensor)
+        p_off = tl.load(index_table + _ROW_P * num_tensors + tensor)
+        grad_off = tl.load(index_table + _ROW_GRAD * num_tensors + tensor)
+        ea_off = tl.load(index_table + _ROW_EA * num_tensors + tensor)
+        easq_off = tl.load(index_table + _ROW_EASQ * num_tensors + tensor)
+        beta1 = tl.load(hparam_table + _ROW_BETA1 * num_tensors + tensor)
+        beta2 = tl.load(hparam_table + _ROW_BETA2 * num_tensors + tensor)
+        step_size = tl.load(hparam_table + _ROW_STEP_SIZE * num_tensors + tensor)
+        bc2_sqrt = tl.load(hparam_table + _ROW_BC2_SQRT * num_tensors + tensor)
+        eps = tl.load(hparam_table + _ROW_EPS * num_tensors + tensor)
+        wd_factor = tl.load(hparam_table + _ROW_WD_FACTOR * num_tensors + tensor)
+        if P_ALIGNED:
+            p_off = tl.multiple_of(p_off, _DIVISIBILITY // p_base.dtype.element_ty.itemsize)
+        if GRAD_ALIGNED:
+            grad_off = tl.multiple_of(grad_off, _DIVISIBILITY // grad_base.dtype.element_ty.itemsize)
+        if EA_ALIGNED:
+            ea_off = tl.multiple_of(ea_off, _DIVISIBILITY // ea_base.dtype.element_ty.itemsize)
+        if EASQ_ALIGNED:
+            easq_off = tl.multiple_of(easq_off, _DIVISIBILITY // easq_base.dtype.element_ty.itemsize)
+
+        for block in range(first_block, end_block):
+            lane = tl.arange(0, QUARTER)
+            offsets = block * BLOCK_SIZE + (lane[:, None] * 4 + tl.arange(0, 4)[None, :])
+            mask = offsets < n_elements
+
+            p = tl.load(p_base + p_off + offsets, mask=mask).to(tl.float32)
+            grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask)
+            grad = grad_raw.to(tl.float32)
+            if HAS_GRAD_SCALE:
+                scale = tl.load(grad_scale_ptr).to(grad_raw.dtype).to(tl.float32)
+                grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)
+            ea = tl.load(ea_base + ea_off + offsets, mask=mask).to(tl.float32)
+            easq = tl.load(easq_base + easq_off + offsets, mask=mask).to(tl.float32)
+
+            one_minus_beta1 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA1 * num_tensors + tensor)
+            one_minus_beta2 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA2 * num_tensors + tensor)
+            ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
+            easq = tl.fma(one_minus_beta2 * grad, grad, beta2 * easq)
+            tl.store(ea_base + ea_off + offsets, ea.to(tl.bfloat16), mask=mask)
+
+            r0, r1, r2, r3 = tl.randint4x(seed, block * QUARTER + lane)
+            bits = tl.reshape(tl.join(tl.join(r0, r1), tl.join(r2, r3)), (QUARTER, 4)).to(tl.uint32, bitcast=True)
+            easq_noise = (bits >> 16).to(tl.int32)
+            rand_noise = (bits & 0xFFFF).to(tl.int32)
+            tl.store(easq_base + easq_off + offsets, sr_round_to_bf16(easq, easq_noise), mask=mask)
+
+            p = p * wd_factor
+            denom = tl.math.sqrt(easq) / bc2_sqrt + eps
+            p = p - step_size * ea / denom
+            tl.store(p_base + p_off + offsets, sr_round_to_bf16(p, rand_noise), mask=mask)
+
+
+@triton.jit(do_not_specialize=["num_tensors", "total_programs"])
+def _adam_fp32_capped_kernel(
+    p_base,
+    grad_base,
+    ea_base,
+    easq_base,
+    index_table,
+    hparam_table,
+    num_tensors,
+    total_programs,
+    grad_scale_ptr,
+    skip_ptr,
+    HAS_GRAD_SCALE: tl.constexpr,
+    HAS_SKIP: tl.constexpr,
+    NUMEL_DIVISIBLE: tl.constexpr,
+    P_ALIGNED: tl.constexpr,
+    GRAD_ALIGNED: tl.constexpr,
+    EA_ALIGNED: tl.constexpr,
+    EASQ_ALIGNED: tl.constexpr,
+    TABLE_SIZE: tl.constexpr,
+    BLOCKS_PER_PROGRAM: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """SM-capped persistent grid-stride variant of :func:`_adam_fp32_kernel` for ``opt_stream`` pipelined updates."""
+    if HAS_SKIP:  # noqa: SIM108 - Triton constexpr branch pruning
+        eff_total = tl.where(tl.load(skip_ptr), 0, total_programs)
+    else:
+        eff_total = total_programs
+    grid_size = tl.num_programs(0)
+    for pid in range(tl.program_id(0), eff_total, grid_size):
+        tensor, n_elements, first_block, end_block = _program_blocks_for_pid(
+            pid, index_table, num_tensors, NUMEL_DIVISIBLE, TABLE_SIZE, BLOCKS_PER_PROGRAM, BLOCK_SIZE
+        )
+        p_off = tl.load(index_table + _ROW_P * num_tensors + tensor)
+        grad_off = tl.load(index_table + _ROW_GRAD * num_tensors + tensor)
+        ea_off = tl.load(index_table + _ROW_EA * num_tensors + tensor)
+        easq_off = tl.load(index_table + _ROW_EASQ * num_tensors + tensor)
+        beta1 = tl.load(hparam_table + _ROW_BETA1 * num_tensors + tensor)
+        beta2 = tl.load(hparam_table + _ROW_BETA2 * num_tensors + tensor)
+        step_size = tl.load(hparam_table + _ROW_STEP_SIZE * num_tensors + tensor)
+        inv_bc2_sqrt = tl.load(hparam_table + _ROW_BC2_SQRT * num_tensors + tensor)
+        eps = tl.load(hparam_table + _ROW_EPS * num_tensors + tensor)
+        wd_factor = tl.load(hparam_table + _ROW_WD_FACTOR * num_tensors + tensor)
+        one_minus_beta1 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA1 * num_tensors + tensor)
+        one_minus_beta2 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA2 * num_tensors + tensor)
+        if P_ALIGNED:
+            p_off = tl.multiple_of(p_off, _DIVISIBILITY // p_base.dtype.element_ty.itemsize)
+        if GRAD_ALIGNED:
+            grad_off = tl.multiple_of(grad_off, _DIVISIBILITY // grad_base.dtype.element_ty.itemsize)
+        if EA_ALIGNED:
+            ea_off = tl.multiple_of(ea_off, _DIVISIBILITY // ea_base.dtype.element_ty.itemsize)
+        if EASQ_ALIGNED:
+            easq_off = tl.multiple_of(easq_off, _DIVISIBILITY // easq_base.dtype.element_ty.itemsize)
+
+        for block in range(first_block, end_block):
+            offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offsets < n_elements
+
+            p = tl.load(p_base + p_off + offsets, mask=mask, eviction_policy="evict_first")
+            grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask, eviction_policy="evict_first")
+            grad = grad_raw.to(tl.float32)
+            if HAS_GRAD_SCALE:
+                scale = tl.load(grad_scale_ptr).to(grad_raw.dtype).to(tl.float32)
+                grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)
+            ea = tl.load(ea_base + ea_off + offsets, mask=mask, eviction_policy="evict_first")
+            easq = tl.load(easq_base + easq_off + offsets, mask=mask, eviction_policy="evict_first")
+
+            ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
+            easq = tl.fma(one_minus_beta2, grad * grad, beta2 * easq)
+            tl.store(ea_base + ea_off + offsets, ea, mask=mask, eviction_policy="evict_first")
+            tl.store(easq_base + easq_off + offsets, easq, mask=mask, eviction_policy="evict_first")
+
+            p = p * wd_factor
+            denom = tl.sqrt_rn(easq) * inv_bc2_sqrt + eps
+            p = tl.fma(-step_size, tl.div_rn(ea, denom), p)
+            tl.store(p_base + p_off + offsets, p, mask=mask, eviction_policy="evict_first")
+
+
 class _FusedUpdate(NamedTuple):
     param: Tensor
     tensors: tuple[Tensor, Tensor, Tensor, Tensor]  # local p, grad, exp_avg, exp_avg_sq
@@ -998,6 +1358,114 @@ def _launch_fused_fp32(
     )
 
 
+def _launch_fused_capped(
+    updates: Sequence[_FusedUpdate],
+    index: Tensor,
+    hparams: Tensor,
+    num_programs: int,
+    max_programs: int,
+    grad_scale: Tensor | None,
+    skip: Tensor | None,
+    table_size: int,
+) -> None:
+    """SM-capped persistent grid-stride launch for pipelined ``opt_stream`` bf16 updates."""
+    if len(updates) > table_size or table_size & (table_size - 1):
+        raise ValueError(
+            f"a fused AdamWBF16 launch searches a power-of-two table no smaller than its tensors: got a table of "
+            f"{table_size} for {len(updates)} tensors"
+        )
+    if max_programs <= 0 or num_programs <= max_programs:
+        _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, table_size)
+        return
+    p, grad, exp_avg, exp_avg_sq = updates[0].tensors
+    grid = (max_programs,)
+    if _adam_bf16_sr_kernel is _ADAM_BF16_SR_KERNEL_ORIG and _use_streaming_bf16_kernel(p.device):
+        _adam_bf16_sr_streaming_capped_kernel[grid](
+            p,
+            grad,
+            exp_avg,
+            exp_avg_sq,
+            index,
+            hparams,
+            len(updates),
+            num_programs,
+            grad_scale if grad_scale is not None else grad,
+            skip if skip is not None else grad,
+            HAS_GRAD_SCALE=grad_scale is not None,
+            HAS_SKIP=skip is not None,
+            NO_TAIL=all(u.tensors[0].numel() % SR_BLOCK_SIZE == 0 for u in updates),
+            TABLE_SIZE=table_size,
+            BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
+            BLOCK_SIZE=SR_BLOCK_SIZE,
+            num_warps=_ADAM_NUM_WARPS,
+            maxnreg=_ADAM_MAX_REGISTERS,
+            **_specialization(update.divisible for update in updates),
+        )
+        return
+    _adam_bf16_sr_capped_kernel[grid](
+        p,
+        grad,
+        exp_avg,
+        exp_avg_sq,
+        index,
+        hparams,
+        len(updates),
+        num_programs,
+        grad_scale if grad_scale is not None else grad,
+        skip if skip is not None else grad,
+        HAS_GRAD_SCALE=grad_scale is not None,
+        HAS_SKIP=skip is not None,
+        TABLE_SIZE=table_size,
+        BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
+        BLOCK_SIZE=SR_BLOCK_SIZE,
+        num_warps=_ADAM_NUM_WARPS,
+        maxnreg=_ADAM_MAX_REGISTERS,
+        **_specialization(update.divisible for update in updates),
+    )
+
+
+def _launch_fused_fp32_capped(
+    updates: Sequence[_FusedUpdate],
+    index: Tensor,
+    hparams: Tensor,
+    num_programs: int,
+    max_programs: int,
+    grad_scale: Tensor | None,
+    skip: Tensor | None,
+    table_size: int,
+) -> None:
+    """SM-capped persistent grid-stride launch for pipelined ``opt_stream`` fp32 updates."""
+    if len(updates) > table_size or table_size & (table_size - 1):
+        raise ValueError(
+            f"a fused AdamWBF16 launch searches a power-of-two table no smaller than its tensors: got a table of "
+            f"{table_size} for {len(updates)} tensors"
+        )
+    if max_programs <= 0 or num_programs <= max_programs:
+        _launch_fused_fp32(updates, index, hparams, num_programs, grad_scale, skip, table_size)
+        return
+    p, grad, exp_avg, exp_avg_sq = updates[0].tensors
+    _adam_fp32_capped_kernel[(max_programs,)](
+        p,
+        grad,
+        exp_avg,
+        exp_avg_sq,
+        index,
+        hparams,
+        len(updates),
+        num_programs,
+        grad_scale if grad_scale is not None else grad,
+        skip if skip is not None else grad,
+        HAS_GRAD_SCALE=grad_scale is not None,
+        HAS_SKIP=skip is not None,
+        TABLE_SIZE=table_size,
+        BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
+        BLOCK_SIZE=SR_BLOCK_SIZE,
+        num_warps=_ADAM_NUM_WARPS,
+        enable_fp_fusion=False,
+        **_specialization(update.divisible for update in updates),
+    )
+
+
 @functools.cache
 def _tensors_per_launch(device: torch.device) -> int:
     if torch.cuda.get_device_capability(device) in _MULTI_TENSOR_LAUNCH_CAPABILITIES:
@@ -1019,6 +1487,7 @@ class _StaticChunkLayout:
         "_grad_byte_off",
         "_hp_byte_off",
         "_hp_row_bytes",
+        "_pack_row_f32",
         "_pack_row_i64",
         "_seed_byte_off",
         "ea_ptrs",
@@ -1027,6 +1496,7 @@ class _StaticChunkLayout:
         "hparams",
         "index",
         "last_hp0",
+        "last_hp_seq",
         "num_programs",
         "numels",
         "p_ptrs",
@@ -1052,6 +1522,7 @@ class _StaticChunkLayout:
 
         self._buf = buf
         self._pack_row_i64 = struct.Struct(f"={n_tensors}q").pack_into
+        self._pack_row_f32 = struct.Struct(f"={n_tensors}f").pack_into
         self._seed_byte_off = _ROW_SEED.value * n_tensors * 8
         self._grad_byte_off = _ROW_GRAD.value * n_tensors * 8
         self._hp_byte_off = hp_off_i64 * 8
@@ -1068,7 +1539,12 @@ class _StaticChunkLayout:
         self.grad_elem_size = updates[0].tensors[1].element_size()
         self.num_programs = num_programs
         hp0 = updates[0].hparams
-        self.last_hp0 = hp0 if all(u.hparams is hp0 for u in updates) else None
+        if all(u.hparams is hp0 for u in updates):
+            self.last_hp0 = hp0
+            self.last_hp_seq = None
+        else:
+            self.last_hp0 = None
+            self.last_hp_seq = tuple(u.hparams for u in updates)
 
     def try_refresh(self, updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int, Tensor] | None:
         n_tensors = len(updates)
@@ -1117,10 +1593,16 @@ class _StaticChunkLayout:
                     b = h_off + r * row_bytes
                     buf[b : b + row_bytes] = pack_f32(val) * n_tensors
                 self.last_hp0 = hp0
+                self.last_hp_seq = None
         else:
-            self.hparams.copy_(
-                torch.tensor(list(zip(*(u.hparams for u in updates), strict=True)), dtype=torch.float32)
-            )
+            hp_seq = tuple(u.hparams for u in updates)
+            if self.last_hp_seq != hp_seq:
+                h_off = self._hp_byte_off
+                row_bytes = self._hp_row_bytes
+                pack_f32_row = self._pack_row_f32
+                for r in range(_HPARAM_ROWS):
+                    pack_f32_row(buf, h_off + r * row_bytes, *(h[r] for h in hp_seq))
+                self.last_hp_seq = hp_seq
             self.last_hp0 = None
         return self.index, self.hparams, self.num_programs, self.packed
 
@@ -1277,6 +1759,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._pipeline_steps_seen: int = 0
         self._pipeline_min_step: int = 2
         self._pipeline_min_free_bytes: int = _PIPELINE_MIN_FREE_BYTES
+        self._pipeline_step_allowed: bool = True
         self._pipeline_state_hook: Any = None
 
     def configure_expert_pipeline(
@@ -1479,22 +1962,25 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         fused_params: list[Tensor] = []
         flagged_operands: dict[tuple[torch.dtype, float, float, float, float], tuple[Tensor, ...]] = {}
 
-        for (
-            p,
-            name,
-            grad,
-            state,
-            step,
-            grad_divisor,
-            beta1,
-            beta2,
-            lr,
-            eps,
-            wd,
-            wd_factor,
-            omb1,
-            omb2,
-        ) in records:
+        for rec in records:
+            (
+                p,
+                name,
+                grad,
+                state,
+                step,
+                grad_divisor,
+                beta1,
+                beta2,
+                lr,
+                eps,
+                wd,
+                wd_factor,
+                omb1,
+                omb2,
+            ) = rec[:14]
+            cached_hp = rec[14] if len(rec) > 14 else None
+            cached_step_mix = rec[15] if len(rec) > 15 else None
             pid = id(p)
             if use_triton and p.is_cuda:
                 p_dtype = p.dtype
@@ -1593,16 +2079,21 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         if not n:
                             continue
                         hp = (
-                            beta1,
-                            beta2,
-                            lr / (1.0 - beta1**step),
-                            math.sqrt(1.0 - beta2**step),
-                            eps,
-                            wd_factor,
-                            omb1,
-                            omb2,
+                            cached_hp
+                            if cached_hp is not None
+                            else (
+                                beta1,
+                                beta2,
+                                lr / (1.0 - beta1**step),
+                                math.sqrt(1.0 - beta2**step),
+                                eps,
+                                wd_factor,
+                                omb1,
+                                omb2,
+                            )
                         )
-                        seed = splitmix_fn(splitmix_fn(_SR_KEY ^ step) ^ meta[22]) & seed_mask
+                        step_mix = cached_step_mix if cached_step_mix is not None else splitmix_fn(_SR_KEY ^ step)
+                        seed = splitmix_fn(step_mix ^ meta[22]) & seed_mask
                         div = (meta[10], meta[11], local_g.data_ptr() % divisor == 0, meta[12], meta[13])
                         key = (meta[15], (local_g.device, local_g.dtype), meta[16], meta[17], div)
                         launch_key = (key, grad_divisor)
@@ -1641,14 +2132,18 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         if not n:
                             continue
                         hp_f32 = (
-                            beta1,
-                            beta2,
-                            lr / (1.0 - beta1**step),
-                            1.0 / math.sqrt(1.0 - beta2**step),
-                            eps,
-                            wd_factor,
-                            omb1,
-                            omb2,
+                            cached_hp
+                            if cached_hp is not None
+                            else (
+                                beta1,
+                                beta2,
+                                lr / (1.0 - beta1**step),
+                                1.0 / math.sqrt(1.0 - beta2**step),
+                                eps,
+                                wd_factor,
+                                omb1,
+                                omb2,
+                            )
                         )
                         div = (meta[10], meta[11], local_g.data_ptr() % divisor == 0, meta[12], meta[13])
                         key = (meta[15], (local_g.device, local_g.dtype), meta[16], meta[17], div)
@@ -1783,6 +2278,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         pipelined_map = self._pipelined_param_to_layer
         can_pipeline = (
             bool(pipelined_map)
+            and self._pipeline_step_allowed
             and step_pipelined_expert_opt_enabled()
             and self._pipeline_steps_seen >= self._pipeline_min_step
         )
@@ -1796,23 +2292,32 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             )
             if first_cuda_dev is not None:
                 total_mem = _cached_total_device_memory(first_cuda_dev)
-                alloc_mem = int(torch.cuda.memory_allocated(first_cuda_dev))
+                # Gate on peak allocated VRAM (not post-backward residual allocated) so tight long-context steps
+                # (e.g. 32K) never create a second CachingAllocator stream pool on opt_stream.
+                peak_alloc = max(
+                    int(torch.cuda.memory_allocated(first_cuda_dev)),
+                    int(torch.cuda.max_memory_allocated(first_cuda_dev)),
+                )
                 if total_mem > 0:
-                    free_est = total_mem - alloc_mem
+                    free_est = total_mem - peak_alloc
                     if free_est < self._pipeline_min_free_bytes:
                         can_pipeline = False
                     elif free_est < _PIPELINE_FULL_FREE_BYTES and len(self._pipelined_layer_order) >= 2:
-                        # Under moderate headroom (14..24 GiB), pipeline only the first half of expert layers to cap
+                        # Under moderate headroom (24..30 GiB), pipeline only the first half of expert layers to cap
                         # cross-step grad residency while still hiding ~half of expert AdamW behind Step t+1 Forward.
                         half_n = max(1, len(self._pipelined_layer_order) // 2)
                         pipe_max_layer_idx = self._pipelined_layer_order[half_n - 1]
 
         deferred_by_layer: dict[int, list[tuple[Any, ...]]] = defaultdict(list)
 
-        # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         pending_fp32: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+        sync_cuda_chunks_by_dev: dict[
+            torch.device,
+            list[tuple[str, list[_FusedUpdate], tuple, Tensor | None]],
+        ] = defaultdict(list)
         chunk_ordinals: dict[tuple, int] = defaultdict(int)
+        cuda_available = torch.cuda.is_available()
         layout_cache = self._static_chunk_layouts
         fast_meta = self._param_fast_meta
         fused_params = []
@@ -1859,8 +2364,42 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     pipe_layer = pipelined_map.get(pid)
                     if pipe_layer is not None and (pipe_max_layer_idx is None or pipe_layer <= pipe_max_layer_idx):
                         # Detach p.grad immediately after capturing the reference so optimizer.zero_grad() cannot
-                        # mutate or zero a gradient currently being consumed by opt_stream.
+                        # mutate or zero a gradient currently being consumed by opt_stream. Reuse the per-(group, step)
+                        # cached hp tuple and step_mix so pipelined buckets hit _StaticChunkLayout's fast path.
                         p.grad = None
+                        p_dt = p.dtype
+                        cached_hp: tuple[float, float, float, float, float, float, float, float] | None = None
+                        cached_mix: int | None = None
+                        if p_dt == torch.bfloat16:
+                            cached_hp = bf16_hp_cache.get(step)
+                            if cached_hp is None:
+                                cached_hp = (
+                                    beta1,
+                                    beta2,
+                                    lr / (1.0 - beta1**step),
+                                    math.sqrt(1.0 - beta2**step),
+                                    eps,
+                                    wd_factor,
+                                    omb1,
+                                    omb2,
+                                )
+                                bf16_hp_cache[step] = cached_hp
+                                step_mix_cache[step] = splitmix_fn(_SR_KEY ^ step)
+                            cached_mix = step_mix_cache[step]
+                        elif p_dt == torch.float32:
+                            cached_hp = fp32_hp_cache.get(step)
+                            if cached_hp is None:
+                                cached_hp = (
+                                    beta1,
+                                    beta2,
+                                    lr / (1.0 - beta1**step),
+                                    1.0 / math.sqrt(1.0 - beta2**step),
+                                    eps,
+                                    wd_factor,
+                                    omb1,
+                                    omb2,
+                                )
+                                fp32_hp_cache[step] = cached_hp
                         deferred_by_layer[pipe_layer].append(
                             (
                                 p,
@@ -1877,6 +2416,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                                 wd_factor,
                                 omb1,
                                 omb2,
+                                cached_hp,
+                                cached_mix,
                             )
                         )
                         continue
@@ -2011,13 +2552,19 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                                 ord_key = ("bf16", launch_key)
                                 ord_idx = chunk_ordinals[ord_key]
                                 chunk_ordinals[ord_key] = ord_idx + 1
-                                _fused_adam_bf16_step(
-                                    launch,
-                                    resolve_scale(dev, grad_divisor),
-                                    skip,
-                                    layout_cache=layout_cache,
-                                    cache_key=(ord_key, ord_idx),
-                                )
+                                eff_scale = resolve_scale(dev, grad_divisor)
+                                if dev.type == "cuda" and cuda_available:
+                                    sync_cuda_chunks_by_dev[dev].append(
+                                        ("bf16", list(launch), (ord_key, ord_idx), eff_scale)
+                                    )
+                                else:
+                                    _fused_adam_bf16_step(
+                                        launch,
+                                        eff_scale,
+                                        skip,
+                                        layout_cache=layout_cache,
+                                        cache_key=(ord_key, ord_idx),
+                                    )
                                 launch.clear()
                             continue
 
@@ -2058,13 +2605,19 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                                 ord_key = ("fp32", launch_key)
                                 ord_idx = chunk_ordinals[ord_key]
                                 chunk_ordinals[ord_key] = ord_idx + 1
-                                _fused_adam_fp32_step(
-                                    launch,
-                                    resolve_scale(dev, grad_divisor),
-                                    skip,
-                                    layout_cache=layout_cache,
-                                    cache_key=(ord_key, ord_idx),
-                                )
+                                eff_scale = resolve_scale(dev, grad_divisor)
+                                if dev.type == "cuda" and cuda_available:
+                                    sync_cuda_chunks_by_dev[dev].append(
+                                        ("fp32", list(launch), (ord_key, ord_idx), eff_scale)
+                                    )
+                                else:
+                                    _fused_adam_fp32_step(
+                                        launch,
+                                        eff_scale,
+                                        skip,
+                                        layout_cache=layout_cache,
+                                        cache_key=(ord_key, ord_idx),
+                                    )
                                 launch.clear()
                             continue
                 step_size = lr / (1.0 - beta1**step)
@@ -2116,26 +2669,56 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 ord_key = ("bf16", launch_key)
                 ord_idx = chunk_ordinals[ord_key]
                 chunk_ordinals[ord_key] = ord_idx + 1
-                _fused_adam_bf16_step(
-                    launch,
-                    resolve_scale(dev, launch_key[1]),
-                    skip,
-                    layout_cache=layout_cache,
-                    cache_key=(ord_key, ord_idx),
-                )
+                eff_scale = resolve_scale(dev, launch_key[1])
+                if dev.type == "cuda" and cuda_available:
+                    sync_cuda_chunks_by_dev[dev].append(("bf16", launch, (ord_key, ord_idx), eff_scale))
+                else:
+                    _fused_adam_bf16_step(
+                        launch,
+                        eff_scale,
+                        skip,
+                        layout_cache=layout_cache,
+                        cache_key=(ord_key, ord_idx),
+                    )
         for launch_key, launch in pending_fp32.items():
             if launch:
                 dev = launch[0].tensors[0].device
                 ord_key = ("fp32", launch_key)
                 ord_idx = chunk_ordinals[ord_key]
                 chunk_ordinals[ord_key] = ord_idx + 1
-                _fused_adam_fp32_step(
-                    launch,
-                    resolve_scale(dev, launch_key[1]),
-                    skip,
-                    layout_cache=layout_cache,
-                    cache_key=(ord_key, ord_idx),
-                )
+                eff_scale = resolve_scale(dev, launch_key[1])
+                if dev.type == "cuda" and cuda_available:
+                    sync_cuda_chunks_by_dev[dev].append(("fp32", launch, (ord_key, ord_idx), eff_scale))
+                else:
+                    _fused_adam_fp32_step(
+                        launch,
+                        eff_scale,
+                        skip,
+                        layout_cache=layout_cache,
+                        cache_key=(ord_key, ord_idx),
+                    )
+        # Upload ALL synchronous chunks per CUDA device in ONE packed 16-byte-aligned H2D DMA + single staging slot.
+        for dev in sorted(sync_cuda_chunks_by_dev, key=lambda d: (-1 if d.index is None else d.index)):
+            dev_chunks = sync_cuda_chunks_by_dev[dev]
+            cap = launch_caps.get(dev)
+            if cap is None:
+                cap = _tensors_per_launch(dev)
+                launch_caps[dev] = cap
+            sync_pack_inputs: list[tuple[int, Tensor, Tensor, Tensor | None]] = []
+            sync_specs: list[tuple[str, list[_FusedUpdate], int, Tensor | None]] = []
+            for kind, sub, c_key, eff_scale in dev_chunks:
+                idx_tbl, hp_tbl, num_progs, packed = _resolve_chunk_tables(sub, layout_cache, c_key, dev)
+                sync_pack_inputs.append((len(sub), idx_tbl, hp_tbl, packed))
+                sync_specs.append((kind, sub, num_progs, eff_scale))
+            sync_views, sync_slot = _stage_packed_chunks(dev, sync_pack_inputs)
+            try:
+                for (kind, sub, num_progs, eff_scale), (dev_idx, dev_hp) in zip(sync_specs, sync_views, strict=True):
+                    if kind == "bf16":
+                        _launch_fused(sub, dev_idx, dev_hp, num_progs, eff_scale, skip, cap)
+                    else:
+                        _launch_fused_fp32(sub, dev_idx, dev_hp, num_progs, eff_scale, skip, cap)
+            finally:
+                _finish_staging_slot(sync_slot, dev)
         if deferred_by_layer:
             buckets = _build_pipeline_layer_buckets(sorted(deferred_by_layer))
             ring_id = self._pipeline_steps_seen & 1
@@ -2206,7 +2789,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                             wd_factor,
                             omb1,
                             omb2,
-                        ) = rec
+                        ) = rec[:14]
+                        cached_hp = rec[14] if len(rec) > 14 else None
+                        cached_mix = rec[15] if len(rec) > 15 else None
                         b_keepalive.append(grad)
                         pid = id(p)
                         p_dtype = p.dtype
@@ -2306,16 +2891,21 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                                 if not n:
                                     continue
                                 hp = (
-                                    beta1,
-                                    beta2,
-                                    lr / (1.0 - beta1**step),
-                                    math.sqrt(1.0 - beta2**step),
-                                    eps,
-                                    wd_factor,
-                                    omb1,
-                                    omb2,
+                                    cached_hp
+                                    if cached_hp is not None
+                                    else (
+                                        beta1,
+                                        beta2,
+                                        lr / (1.0 - beta1**step),
+                                        math.sqrt(1.0 - beta2**step),
+                                        eps,
+                                        wd_factor,
+                                        omb1,
+                                        omb2,
+                                    )
                                 )
-                                seed = splitmix_fn(splitmix_fn(_SR_KEY ^ step) ^ meta[22]) & seed_mask
+                                step_mix = cached_mix if cached_mix is not None else splitmix_fn(_SR_KEY ^ step)
+                                seed = splitmix_fn(step_mix ^ meta[22]) & seed_mask
                                 div = (meta[10], meta[11], local_g.data_ptr() % divisor == 0, meta[12], meta[13])
                                 key = (meta[15], (local_g.device, local_g.dtype), meta[16], meta[17], div)
                                 b_pending_bf16[(key, grad_divisor)].append(
@@ -2335,14 +2925,18 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                                 if not n:
                                     continue
                                 hp_f32 = (
-                                    beta1,
-                                    beta2,
-                                    lr / (1.0 - beta1**step),
-                                    1.0 / math.sqrt(1.0 - beta2**step),
-                                    eps,
-                                    wd_factor,
-                                    omb1,
-                                    omb2,
+                                    cached_hp
+                                    if cached_hp is not None
+                                    else (
+                                        beta1,
+                                        beta2,
+                                        lr / (1.0 - beta1**step),
+                                        1.0 / math.sqrt(1.0 - beta2**step),
+                                        eps,
+                                        wd_factor,
+                                        omb1,
+                                        omb2,
+                                    )
                                 )
                                 div = (meta[10], meta[11], local_g.data_ptr() % divisor == 0, meta[12], meta[13])
                                 key = (meta[15], (local_g.device, local_g.dtype), meta[16], meta[17], div)
@@ -2389,15 +2983,26 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 if skip is not None and skip.is_cuda and skip.device == dev:
                     skip.record_stream(opt_stream)
 
+                pipe_max_progs = _pipe_max_programs(dev)
                 with torch.cuda.stream(opt_stream):
                     try:
                         for b_idx, b_layers, b_chunks, b_eager_fallback, b_keepalive in staged_bucket_specs:
                             for kind, sub, pack_idx, num_progs, eff_scale in b_chunks:
                                 dev_idx, dev_hp = dev_views[pack_idx]
                                 if kind == "bf16":
-                                    _launch_fused(sub, dev_idx, dev_hp, num_progs, eff_scale, skip, cap)
+                                    if pipe_max_progs > 0 and num_progs > pipe_max_progs:
+                                        _launch_fused_capped(
+                                            sub, dev_idx, dev_hp, num_progs, pipe_max_progs, eff_scale, skip, cap
+                                        )
+                                    else:
+                                        _launch_fused(sub, dev_idx, dev_hp, num_progs, eff_scale, skip, cap)
                                 else:
-                                    _launch_fused_fp32(sub, dev_idx, dev_hp, num_progs, eff_scale, skip, cap)
+                                    if pipe_max_progs > 0 and num_progs > pipe_max_progs:
+                                        _launch_fused_fp32_capped(
+                                            sub, dev_idx, dev_hp, num_progs, pipe_max_progs, eff_scale, skip, cap
+                                        )
+                                    else:
+                                        _launch_fused_fp32(sub, dev_idx, dev_hp, num_progs, eff_scale, skip, cap)
                             if b_eager_fallback:
                                 fb_fused = self._step_deferred_layer_records(
                                     layer_idx=b_layers[0],

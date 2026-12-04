@@ -40,6 +40,12 @@ import torch
 import torch.nn.functional as F
 
 from halo.env import env_flag
+from halo.kernels.gemma4_quack_epilogue import (
+    Gemma4QuackEpilogueBundle,
+    resolve_gemma4_quack_epilogue,
+    run_gemma4_dx2_dgeglu_epilogue,
+    run_gemma4_fc1_geglu_epilogue,
+)
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 
 try:
@@ -160,7 +166,7 @@ class _MoEScratchArena:
         total_bytes = 0
         new_specs: dict[str, tuple[int, int, int, torch.dtype]] = {}
         for slot_name, (_old_off, cap_rows, cols, dtype) in self._slot_specs.items():
-            elem_size = torch.empty((), dtype=dtype).element_size()
+            elem_size = dtype.itemsize
             need = self._align_up(cap_rows * cols * elem_size)
             new_specs[slot_name] = (total_bytes, cap_rows, cols, dtype)
             total_bytes += need
@@ -175,21 +181,22 @@ class _MoEScratchArena:
         self._cursor_bytes = total_bytes
         self._slots.clear()
         for slot_name, (off, cap_rows, cols, dtype) in new_specs.items():
-            elem_size = torch.empty((), dtype=dtype).element_size()
+            elem_size = dtype.itemsize
             nbytes = cap_rows * cols * elem_size
             self._slots[slot_name] = slab[off : off + nbytes].view(dtype).view(cap_rows, cols)
 
     def get(self, slot: str, rows: int, cols: int, dtype: torch.dtype) -> torch.Tensor:
         if rows <= 0:
             return torch.empty((0, cols), device=self.device, dtype=dtype)
-        if self.device.type == "cuda" and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        is_cuda = self.device.type == "cuda"
+        if is_cuda and torch.cuda.is_current_stream_capturing():
             return torch.empty((rows, cols), device=self.device, dtype=dtype)
-        if self.device.type == "cuda":
+        if is_cuda:
             buf = self._slots.get(slot)
             if buf is not None and buf.dtype == dtype and buf.shape[1] == cols and buf.shape[0] >= rows:
                 return buf[:rows]
             cap_rows = self._cuda_cap_rows(rows)
-            elem_size = torch.empty((), dtype=dtype).element_size()
+            elem_size = dtype.itemsize
             need = self._align_up(cap_rows * cols * elem_size)
             if (
                 slot not in self._slot_specs
@@ -855,7 +862,7 @@ def _sort_routing_gemma4(
         offs = torch.empty((num_local_experts,), dtype=torch.int32, device=device)
         compute_lpt = bool(need_lpt and n_valid > 0)
         lpt_perm = torch.empty((num_local_experts,), dtype=torch.int32, device=device) if compute_lpt else None
-        ok = torch.empty((1,), dtype=torch.int32, device=device)
+        ok = _scratch_tensor(device, "sort_ok", 1, 1, torch.int32).reshape(1)
 
         block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
         _gemma4_route_hist_kernel[(n_blocks,)](experts_c, hist, n_rows, num_local_experts, **block)
@@ -1100,7 +1107,7 @@ def _geglu_tanh_bwd_ds_aprime(
             else sorted_weights.to(torch.float32).contiguous()
         )
         dh = _scratch_tensor(device, dh_slot, n_rows, two_m, dtype)
-        ds = torch.empty((n_rows,), device=device, dtype=torch.float32) if compute_ds else None
+        ds = _scratch_tensor(device, "ds_f32", n_rows, 1, torch.float32).squeeze(-1) if compute_ds else None
         a_prime = _scratch_tensor(device, aprime_slot, n_rows, m, dtype) if compute_aprime else None
         single_pass = m <= 1024
         block_m = _next_power_of_2(m) if single_pass else (512 if preact_interleaved else 1024)
@@ -1352,6 +1359,7 @@ class _QuackCaps:
     gemm_dgated_cfg: Any = None
     gemm_dgated_concat_layout: tuple[str, ...] | None = None
     gemm_dgated_use_gather: bool = True
+    epilogue_bundle: Gemma4QuackEpilogueBundle | None = None
     gated_probe_errors: tuple[str, ...] = ()
     bench_summary: str = ""
 
@@ -1390,28 +1398,46 @@ class _QuackCaps:
     def need_tok_i32(self) -> bool:
         if not self.active:
             return False
-        vm_gather = (
-            (
-                self.varlen_m_gather_a_ok
-                and (self.effective_vm_mode("fc1") == "gather" or self.effective_vm_mode("dx2") == "gather")
-            )
-            or (self.gemm_gated_fn is not None and self.gemm_gated_use_gather)
-            or (self.gemm_dgated_fn is not None and self.gemm_dgated_use_gather)
-        )
+        if self.epilogue_bundle is not None and self.epilogue_bundle.fwd_fc1 is not None:
+            fc1_gather = self.epilogue_bundle.fwd_fc1.gate_op.use_gather_a
+        elif self.gemm_gated_fn is not None:
+            fc1_gather = self.gemm_gated_use_gather
+        else:
+            fc1_gather = self.varlen_m_gather_a_ok and self.effective_vm_mode("fc1") == "gather"
+
+        if self.epilogue_bundle is not None and self.epilogue_bundle.bwd_dx2 is not None:
+            dx2_gather = self.epilogue_bundle.bwd_dx2.use_gather_a
+        elif self.gemm_dgated_fn is not None:
+            dx2_gather = self.gemm_dgated_use_gather
+        else:
+            dx2_gather = self.varlen_m_gather_a_ok and self.effective_vm_mode("dx2") == "gather"
+
         vk_gather = self.varlen_k_gather_a_ok and (self.use_quack_dw1 or self.use_quack_dw2)
-        return vm_gather or vk_gather
+        return fc1_gather or dx2_gather or vk_gather
 
     @property
     def need_tok_i64(self) -> bool:
         """True only if any forward/backward op falls back to ``torch.index_select`` (requiring int64 indices)."""
         if not self.active:
             return True
-        if self.gemm_gated_fn is not None and not self.gemm_gated_use_gather:
+        if self.epilogue_bundle is not None and self.epilogue_bundle.fwd_fc1 is not None:
+            fc1_gather = self.epilogue_bundle.fwd_fc1.gate_op.use_gather_a
+        elif self.gemm_gated_fn is not None:
+            fc1_gather = self.gemm_gated_use_gather
+        else:
+            fc1_gather = self.effective_vm_mode("fc1") == "gather"
+        if not fc1_gather:
             return True
-        if self.gemm_dgated_fn is not None and not self.gemm_dgated_use_gather:
+
+        if self.epilogue_bundle is not None and self.epilogue_bundle.bwd_dx2 is not None:
+            dx2_gather = self.epilogue_bundle.bwd_dx2.use_gather_a
+        elif self.gemm_dgated_fn is not None:
+            dx2_gather = self.gemm_dgated_use_gather
+        else:
+            dx2_gather = self.effective_vm_mode("dx2") == "gather"
+        if not dx2_gather:
             return True
-        if self.effective_vm_mode("fc1") != "gather" or self.effective_vm_mode("dx2") != "gather":
-            return True
+
         if not (self.use_quack_dw1 and self.varlen_k_gather_a_ok):
             return True
         return not (
@@ -2206,8 +2232,95 @@ def _select_quack_direct_caps(
     fc1_mode = selected_mode.get("fc1", "gmm")
     dx2_mode = selected_mode.get("dx2", "gmm")
 
-    # Probe & empirically arbitrate QuACK fused gemm_gated (tanh-GeGLU) / gemm_dgated against
-    # (fc1_winner + _geglu_tanh_fwd) and (dx2_winner + _geglu_tanh_bwd_ds_aprime) on live hardware.
+    # Measure unfused baselines for (fc1 + _geglu_tanh_fwd) and (dx2 + _geglu_tanh_bwd_ds_aprime) so custom SM90
+    # @gemm_epilogue fusion (gemma4_quack_epilogue) and optional gemm_gated activate ONLY when strictly faster.
+    base_fc1_us: float | None = None
+    base_dx2_us: float | None = None
+    if selected_ok["fc1"] and selected_cfg["fc1"] is not None:
+        _fc1_cfg_b = selected_cfg["fc1"]
+
+        def _run_fc1_unfused_base() -> None:
+            if fc1_mode == "gather":
+                _run_quack_direct_cached(
+                    _fc1_cfg_b,
+                    x_tok,
+                    w1,
+                    out_2m,
+                    cu_seqlens_m=cu,
+                    a_idx=tok_i32,
+                    batch_idx_permute=lpt if vm_bperm_ok else None,
+                    direct_fns=direct_fns,
+                )
+            else:
+                torch.index_select(x_tok, 0, tok_long, out=x_gathered_buf)
+                _run_quack_direct_cached(
+                    _fc1_cfg_b,
+                    x_gathered_buf,
+                    w1,
+                    out_2m,
+                    cu_seqlens_m=cu,
+                    a_idx=None,
+                    batch_idx_permute=lpt if vm_bperm_ok else None,
+                    direct_fns=direct_fns,
+                )
+            _geglu_tanh_fwd(out_2m, scratch_slot="gated")
+
+        base_fc1_us = _time_cuda_callable_us(_run_fc1_unfused_base, device=device)
+
+    if selected_ok["dx2"] and selected_cfg["dx2"] is not None:
+        _dx2_cfg_b = selected_cfg["dx2"]
+        _w2_t_b = w2.transpose(1, 2)
+        _s_bench = torch.rand((total_rows,), device=device, dtype=torch.float32)
+
+        def _run_dx2_unfused_base() -> None:
+            if dx2_mode == "gather":
+                _run_quack_direct_cached(
+                    _dx2_cfg_b,
+                    x_tok,
+                    _w2_t_b,
+                    out_m,
+                    cu_seqlens_m=cu,
+                    a_idx=tok_i32,
+                    batch_idx_permute=lpt if vm_bperm_ok else None,
+                    direct_fns=direct_fns,
+                )
+            else:
+                torch.index_select(x_tok, 0, tok_long, out=x_gathered_buf)
+                _run_quack_direct_cached(
+                    _dx2_cfg_b,
+                    x_gathered_buf,
+                    _w2_t_b,
+                    out_m,
+                    cu_seqlens_m=cu,
+                    a_idx=None,
+                    batch_idx_permute=lpt if vm_bperm_ok else None,
+                    direct_fns=direct_fns,
+                )
+            _geglu_tanh_bwd_ds_aprime(
+                out_2m,
+                out_m,
+                _s_bench,
+                compute_ds=True,
+                compute_aprime=True,
+                dh_slot="dh",
+                aprime_slot="a_prime",
+            )
+
+        base_dx2_us = _time_cuda_callable_us(_run_dx2_unfused_base, device=device)
+
+    epi_bundle = resolve_gemma4_quack_epilogue(
+        device,
+        dtype,
+        num_experts=e_bench,
+        hidden=h_bench,
+        intermediate=m_bench,
+        baseline_fc1_us=base_fc1_us,
+        baseline_dx2_us=base_dx2_us,
+    )
+    if epi_bundle is not None and epi_bundle.summary:
+        tags.append(epi_bundle.summary)
+
+    # Probe & empirically arbitrate QuACK gemm_gated / gemm_dgated only if custom epilogue did not already win both.
     gated_fn_ok: Callable[..., Any] | None = None
     gated_act = "geglu"
     gated_concat: tuple[str, ...] | None = None
@@ -2218,136 +2331,117 @@ def _select_quack_direct_caps(
     dgated_concat: tuple[str, ...] | None = None
     dgated_use_gather = dx2_mode == "gather"
     _g_errs: list[str] = []
-    try:
-        import quack.gemm_interface as _quack_gi  # noqa: PLC0415
+    if epi_bundle is None or not (epi_bundle.fwd_verified and epi_bundle.bwd_verified):
+        try:
+            import quack.gemm_interface as _quack_gi  # noqa: PLC0415
 
-        _gg_fn = getattr(_quack_gi, "gemm_gated", None) or getattr(_quack_gi, "gemm_gated_tuned", None)
-        _gdg_fn = getattr(_quack_gi, "gemm_dgated", None) or getattr(_quack_gi, "gemm_dgated_tuned", None)
-        if _gg_fn is None:
-            _g_errs.append("quack.gemm_interface exposes no gemm_gated")
-        if _gg_fn is not None or _gdg_fn is not None:
-            _probe_offs = _as_i32(torch.tensor([0, 16, 16, 48], device=device, dtype=torch.int32))
-            _probe_cu = _as_i32(torch.tensor([0, 0, 16, 16, 48], device=device, dtype=torch.int32))
-            _probe_lpt = _as_i32(torch.tensor([3, 1, 0, 2], device=device, dtype=torch.int32)) if vm_bperm_ok else None
-            _probe_tok = _as_i32(torch.arange(48, device=device, dtype=torch.int32) % 24)
-            # Probe gather mode first, then plain mode, and pick the fastest verified candidate vs baseline.
-            best_g_us: float | None = None
-            if selected_ok["fc1"] and selected_cfg["fc1"] is not None:
-                _fc1_cfg = selected_cfg["fc1"]
-
-                def _run_fc1_base() -> None:
-                    if fc1_mode == "gather":
-                        _run_quack_direct_cached(
-                            _fc1_cfg,
-                            x_tok,
-                            w1,
-                            out_2m,
-                            cu_seqlens_m=cu,
-                            a_idx=tok_i32,
-                            batch_idx_permute=lpt if vm_bperm_ok else None,
-                            direct_fns=direct_fns,
+            _gg_fn = getattr(_quack_gi, "gemm_gated", None) or getattr(_quack_gi, "gemm_gated_tuned", None)
+            _gdg_fn = getattr(_quack_gi, "gemm_dgated", None) or getattr(_quack_gi, "gemm_dgated_tuned", None)
+            if _gg_fn is None:
+                _g_errs.append("quack.gemm_interface exposes no gemm_gated")
+            if _gg_fn is not None or _gdg_fn is not None:
+                _probe_offs = _as_i32(torch.tensor([0, 16, 16, 48], device=device, dtype=torch.int32))
+                _probe_cu = _as_i32(torch.tensor([0, 0, 16, 16, 48], device=device, dtype=torch.int32))
+                _probe_lpt = (
+                    _as_i32(torch.tensor([3, 1, 0, 2], device=device, dtype=torch.int32)) if vm_bperm_ok else None
+                )
+                _probe_tok = _as_i32(torch.arange(48, device=device, dtype=torch.int32) % 24)
+                best_g_us: float | None = base_fc1_us
+                if base_fc1_us is not None:
+                    for try_gather in (True, False):
+                        (
+                            _cand_fn,
+                            _cand_act,
+                            _cand_concat,
+                            _cand_inter,
+                            _cand_post_first,
+                            _cand_dg,
+                            _cand_dg_concat,
+                        ) = _probe_quack_gated_epilogue(
+                            _gg_fn,
+                            _gdg_fn,
+                            device=device,
+                            dtype=dtype,
+                            cfg=None,
+                            cu=_probe_cu,
+                            offs=_probe_offs,
+                            tok_idx=_probe_tok,
+                            lpt=_probe_lpt,
+                            use_gather_a=try_gather,
+                            errors=_g_errs,
                         )
-                    else:
-                        torch.index_select(x_tok, 0, tok_long, out=x_gathered_buf)
-                        _run_quack_direct_cached(
-                            _fc1_cfg,
-                            x_gathered_buf,
-                            w1,
-                            out_2m,
-                            cu_seqlens_m=cu,
-                            a_idx=None,
-                            batch_idx_permute=lpt if vm_bperm_ok else None,
-                            direct_fns=direct_fns,
-                        )
-                    _geglu_tanh_fwd(out_2m, scratch_slot="gated")
+                        if _cand_fn is not None and (epi_bundle is None or not epi_bundle.fwd_verified):
+                            _g_names, _g_var = _inspect_fn_kwargs(_cand_fn)
+                            _g_bperm = _g_var or "batch_idx_permute" in _g_names
 
-                base_fc1_us = _time_cuda_callable_us(_run_fc1_base, device=device)
-                best_g_us = base_fc1_us
-                for try_gather in (True, False):
-                    (
-                        _cand_fn,
-                        _cand_act,
-                        _cand_concat,
-                        _cand_inter,
-                        _cand_post_first,
-                        _cand_dg,
-                        _cand_dg_concat,
-                    ) = _probe_quack_gated_epilogue(
-                        _gg_fn,
-                        _gdg_fn,
-                        device=device,
-                        dtype=dtype,
-                        cfg=None,
-                        cu=_probe_cu,
-                        offs=_probe_offs,
-                        tok_idx=_probe_tok,
-                        lpt=_probe_lpt,
-                        use_gather_a=try_gather,
-                        errors=_g_errs,
-                    )
-                    if _cand_fn is not None:
-                        _g_names, _g_var = _inspect_fn_kwargs(_cand_fn)
-                        _g_bperm = _g_var or "batch_idx_permute" in _g_names
+                            def _run_gg(
+                                _fn=_cand_fn,
+                                _act=_cand_act,
+                                _cl=_cand_concat,
+                                _ug=try_gather,
+                                _bp=_g_bperm,
+                            ) -> None:
+                                _kw: dict[str, Any] = {
+                                    "activation": _act,
+                                    "store_preact": True,
+                                    "cu_seqlens_m": cu,
+                                }
+                                if _ug:
+                                    _a_use = x_tok
+                                    _kw["A_idx"] = tok_i32
+                                else:
+                                    torch.index_select(x_tok, 0, tok_long, out=x_gathered_buf)
+                                    _a_use = x_gathered_buf
+                                if _bp and vm_bperm_ok:
+                                    _kw["batch_idx_permute"] = lpt
+                                if _cl is not None:
+                                    _kw["concat_layout"] = _cl
+                                _fn(_a_use, w1, **_kw)
 
-                        def _run_gg(
-                            _fn=_cand_fn,
-                            _act=_cand_act,
-                            _cl=_cand_concat,
-                            _ug=try_gather,
-                            _bp=_g_bperm,
-                        ) -> None:
-                            _kw: dict[str, Any] = {
-                                "activation": _act,
-                                "store_preact": True,
-                                "cu_seqlens_m": cu,
-                            }
-                            if _ug:
-                                _a_use = x_tok
-                                _kw["A_idx"] = tok_i32
-                            else:
-                                torch.index_select(x_tok, 0, tok_long, out=x_gathered_buf)
-                                _a_use = x_gathered_buf
-                            if _bp and vm_bperm_ok:
-                                _kw["batch_idx_permute"] = lpt
-                            if _cl is not None:
-                                _kw["concat_layout"] = _cl
-                            _fn(_a_use, w1, **_kw)
-
-                        g_mode_lbl = "gather" if try_gather else "plain"
-                        try:
-                            gg_us = _time_cuda_callable_us(_run_gg, device=device)
-                            if gg_us < best_g_us:
-                                best_g_us = gg_us
-                                gated_fn_ok = _cand_fn
-                                gated_act = _cand_act
-                                gated_concat = _cand_concat
-                                gated_interleaved = _cand_inter
-                                gated_post_first = _cand_post_first
-                                gated_use_gather = try_gather
-                            else:
+                            g_mode_lbl = "gather" if try_gather else "plain"
+                            try:
+                                gg_us = _time_cuda_callable_us(_run_gg, device=device)
+                                if best_g_us is not None and gg_us < best_g_us:
+                                    best_g_us = gg_us
+                                    gated_fn_ok = _cand_fn
+                                    gated_act = _cand_act
+                                    gated_concat = _cand_concat
+                                    gated_interleaved = _cand_inter
+                                    gated_post_first = _cand_post_first
+                                    gated_use_gather = try_gather
+                                else:
+                                    _g_errs.append(
+                                        f"gemm_gated({g_mode_lbl},{_cand_act}): slower "
+                                        f"({gg_us:.0f}us>={base_fc1_us:.0f}us)"
+                                    )
+                            except Exception as exc:
                                 _g_errs.append(
-                                    f"gemm_gated({g_mode_lbl},{_cand_act}): slower "
-                                    f"({gg_us:.0f}us>={base_fc1_us:.0f}us)"
+                                    f"gemm_gated(bench,{g_mode_lbl},{_cand_act}): {type(exc).__name__}: {exc}"
                                 )
-                        except Exception as exc:
-                            _g_errs.append(f"gemm_gated(bench,{g_mode_lbl},{_cand_act}): {type(exc).__name__}: {exc}")
-                    if _cand_dg is not None and dgated_fn_ok is None:
-                        dgated_fn_ok = _cand_dg
-                        dgated_concat = _cand_dg_concat
-                        dgated_use_gather = try_gather
-                if gated_fn_ok is not None and best_g_us is not None:
-                    g_mode = "gather" if gated_use_gather else "plain"
-                    ilv = "ilv" if gated_interleaved else "cat"
-                    tags.append(f"fc1_gated={g_mode}_{ilv}({best_g_us:.0f}us<{base_fc1_us:.0f}us)")
-            else:
-                _g_errs.append("fc1 not on quack direct")
-    except Exception as exc:
-        _g_errs.append(f"gemm_gated(init): {type(exc).__name__}: {exc}")
+                        if (
+                            _cand_dg is not None
+                            and dgated_fn_ok is None
+                            and (epi_bundle is None or not epi_bundle.bwd_verified)
+                        ):
+                            dgated_fn_ok = _cand_dg
+                            dgated_concat = _cand_dg_concat
+                            dgated_use_gather = try_gather
+                    if gated_fn_ok is not None and best_g_us is not None:
+                        g_mode = "gather" if gated_use_gather else "plain"
+                        ilv = "ilv" if gated_interleaved else "cat"
+                        tags.append(f"fc1_gated={g_mode}_{ilv}({best_g_us:.0f}us<{base_fc1_us:.0f}us)")
+                else:
+                    _g_errs.append("fc1 not on quack direct")
+        except Exception as exc:
+            _g_errs.append(f"gemm_gated(init): {type(exc).__name__}: {exc}")
 
     return _QuackCaps(
         direct_fns=direct_fns,
         varlen_m_ok=any_vm_ok,
-        varlen_m_gather_a_ok=(fc1_mode == "gather") or (dx2_mode == "gather"),
+        varlen_m_gather_a_ok=(fc1_mode == "gather")
+        or (dx2_mode == "gather")
+        or (epi_bundle is not None and epi_bundle.fwd_fc1 is not None and epi_bundle.fwd_fc1.gate_op.use_gather_a)
+        or (epi_bundle is not None and epi_bundle.bwd_dx2 is not None and epi_bundle.bwd_dx2.use_gather_a),
         varlen_k_gather_a_ok=any_vk_ok,
         varlen_k_dw2_view_ok=dw2_view_ok,
         varlen_k_dw2_tbuf_ok=dw2_tbuf_ok,
@@ -2378,6 +2472,7 @@ def _select_quack_direct_caps(
         gemm_dgated_fn=dgated_fn_ok,
         gemm_dgated_concat_layout=dgated_concat,
         gemm_dgated_use_gather=dgated_use_gather,
+        epilogue_bundle=epi_bundle,
         gated_probe_errors=tuple(dict.fromkeys(_g_errs)),
         bench_summary=" | ".join(tags),
     )
@@ -2791,8 +2886,8 @@ def _benchmark_quack_2wg_configs(
 
 def _discover_quack_geglu_activations() -> tuple[str, ...]:
     """Discover candidate gated tanh-GeGLU activation names from installed ``quack`` gated tables only (never unary
-    ``act_fn_map`` entries like ``gelu_tanh_approx``, prioritizing tanh-explicit gated names first)."""
-    preferred = ("geglu_tanh", "gelu_tanh_glu", "gelu_tanh_gated", "geglu")
+    ``act_fn_map`` entries like ``gelu_tanh_approx``; when gated tables are present, query only real table entries)."""
+    preferred = ("geglu", "geglu_tanh", "gelu_tanh_glu", "gelu_tanh_gated")
     discovered: list[str] = []
     for mod_name in ("quack.activation", "quack.gemm_act", "quack.gemm_interface"):
         try:
@@ -2809,11 +2904,12 @@ def _discover_quack_geglu_activations() -> tuple[str, ...]:
                             item not in discovered
                         ):
                             discovered.append(item)
+    pool = tuple(discovered) if discovered else preferred
     ordered: list[str] = []
-    for cand in (*discovered, *preferred):
+    for cand in pool:
         if "tanh" in cand.lower() and cand not in ordered:
             ordered.append(cand)
-    for cand in (*discovered, *preferred):
+    for cand in pool:
         if cand not in ordered:
             ordered.append(cand)
     return tuple(ordered)
@@ -2888,8 +2984,8 @@ def _probe_quack_gated_epilogue(
     act_candidates = (
         activation_candidates if activation_candidates is not None else _discover_quack_geglu_activations()
     )
-    # Test concat_layout=("B",) first (QuACK's native adapter for concatenated [gate, up] weights), then ("B", "D"), None.
-    layout_candidates: list[tuple[str, ...] | None] = [("B",), ("B", "D"), None] if has_concat else [None]
+    # Test concat_layout=("B",) first (QuACK's native adapter for concatenated [gate, up] weights), then ("B", "out"), None.
+    layout_candidates: list[tuple[str, ...] | None] = [("B",), ("B", "out"), None] if has_concat else [None]
     matched_act: str | None = None
     matched_concat: tuple[str, ...] | None = None
     matched_interleaved: bool | None = None
@@ -3847,6 +3943,35 @@ def _varlen_m_fc1_geglu(
 ) -> tuple[torch.Tensor, torch.Tensor, bool]:
     """Compute ``(gate_up, gated, gate_up_interleaved)`` for ``fc1 -> GeGLU``, fusing into ``quack.gemm_gated`` when
     verified and empirically faster (handling both concatenated and interleaved ``preact`` with zero reorder copy)."""
+    if (
+        caps.epilogue_bundle is not None
+        and caps.epilogue_bundle.fwd_fc1 is not None
+        and cu_seqlens is not None
+        and (w1_c.shape[-1] // 2) * w1_c.element_size() % 16 == 0
+        and recv_x.shape[-1] * recv_x.element_size() % 16 == 0
+        and (not caps.epilogue_bundle.fwd_fc1.gate_op.use_gather_a or sorted_token_idx_i32 is not None)
+    ):
+        use_g = caps.epilogue_bundle.fwd_fc1.gate_op.use_gather_a
+        if use_g:
+            a_in = recv_x
+            idx_arg = sorted_token_idx_i32
+            n_sorted = int(sorted_token_idx_i32.shape[0]) if sorted_token_idx_i32 is not None else int(recv_x.shape[0])
+        else:
+            a_in = _gather_rows_scratch(recv_x, sorted_token_idx, sorted_token_idx_i32, scratch_slot="gather_a")
+            idx_arg = None
+            n_sorted = int(a_in.shape[0])
+        gated_buf = _scratch_tensor(recv_x.device, "gated", n_sorted, w1_c.shape[-1] // 2, recv_x.dtype)
+        gate_up, gated = run_gemma4_fc1_geglu_epilogue(
+            caps.epilogue_bundle.fwd_fc1,
+            a_in,
+            w1_c,
+            cu_seqlens,
+            idx_arg,
+            preact_out=None,
+            postact_out=gated_buf,
+        )
+        return gate_up, gated, False
+
     if caps.use_quack_fc1 and caps.gemm_gated_fn is not None and cu_seqlens is not None:
         use_g = caps.gemm_gated_use_gather and sorted_token_idx_i32 is not None
         a_in = (
@@ -3910,6 +4035,42 @@ def _varlen_m_dx2_dgeglu(
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Compute ``(dH, ds, A_prime)`` for ``fc2_dX -> SonicMoE adjoint dGeGLU``, fusing into ``quack.gemm_dgated``
     when verified, else running QuACK ``dx2`` + interleaved-aware ``_geglu_tanh_bwd_ds_aprime``."""
+    if (
+        not preact_interleaved
+        and caps.epilogue_bundle is not None
+        and caps.epilogue_bundle.bwd_dx2 is not None
+        and cu_seqlens is not None
+        and (gate_up.shape[-1] // 2) * gate_up.element_size() % 16 == 0
+        and d_o.shape[-1] * d_o.element_size() % 16 == 0
+        and (not caps.epilogue_bundle.bwd_dx2.use_gather_a or sorted_token_idx_i32 is not None)
+    ):
+        use_g = caps.epilogue_bundle.bwd_dx2.use_gather_a
+        if use_g:
+            a_in = d_o
+            idx_arg = sorted_token_idx_i32
+        else:
+            a_in = _gather_rows_scratch(d_o, sorted_token_idx, sorted_token_idx_i32, scratch_slot="gather_a")
+            idx_arg = None
+        n_sorted = int(gate_up.shape[0])
+        two_m = int(gate_up.shape[-1])
+        width = two_m // 2
+        dh_buf = _scratch_tensor(d_o.device, "dh", n_sorted, two_m, gate_up.dtype)
+        ap_buf = _scratch_tensor(d_o.device, "a_prime", n_sorted, width, gate_up.dtype)
+        dh, ds_out, ap_out = run_gemma4_dx2_dgeglu_epilogue(
+            caps.epilogue_bundle.bwd_dx2,
+            a_in,
+            w2_c,
+            gate_up,
+            sorted_weights,
+            cu_seqlens,
+            idx_arg,
+            dh_out=dh_buf,
+            a_prime_out=ap_buf,
+        )
+        ds = ds_out if compute_ds else None
+        a_prime = ap_out if compute_aprime else None
+        return dh, ds, a_prime
+
     if caps.use_quack_dx2 and caps.gemm_dgated_fn is not None and cu_seqlens is not None:
         use_g = caps.gemm_dgated_use_gather and sorted_token_idx_i32 is not None
         a_in = (
@@ -5272,6 +5433,7 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
         ctx.t0 = t0
         ctx.do_split = do_split
         ctx.gate_up_interleaved = gate_up_interleaved
+        ctx.quack_caps = caps
         return combined_x, mlp_out
 
     @staticmethod
@@ -5438,7 +5600,9 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
             del db_keep
         else:
             d_o = _materialize_grad_out(d_o if d_o.dtype == compute_dtype else d_o.to(compute_dtype))
-            caps = _get_quack_caps(recv_x.device, compute_dtype)
+            caps = getattr(ctx, "quack_caps", None)
+            if caps is None:
+                caps = _get_quack_caps(recv_x.device, compute_dtype)
             w1_c = w1 if w1.dtype == compute_dtype else w1.to(compute_dtype)
             w2_c = w2 if w2.dtype == compute_dtype else w2.to(compute_dtype)
             may_have_empty = (0 in ctx.recv_counts) if ctx.recv_counts is not None else True
@@ -5744,6 +5908,7 @@ def gemma4_parallel_ffn_forward(
         experts_in = experts._rank_uniform_dispatch_input(experts_in, top_k_w_f32)
 
     is_default_perf = perf is torch.profiler.record_function
+    eff_perf = None if (is_default_perf and not torch.autograd._profiler_enabled()) else perf
     allow_async = (
         experts_in.is_cuda
         and not dispatcher._noop
@@ -5773,7 +5938,7 @@ def gemma4_parallel_ffn_forward(
         dispatcher,
         num_local_experts,
         allow_async,
-        perf,
+        eff_perf,
         split_dense,
         pre_expert_gemm_hook,
     )
@@ -5816,6 +5981,7 @@ def gemma4_sonic_ep_moe_forward(
 
     # Disable async overlap when determinism or an EPSpanTimer (--comm_profile) is active.
     is_default_perf = perf is torch.profiler.record_function
+    eff_perf = None if (is_default_perf and not torch.autograd._profiler_enabled()) else perf
     allow_async = (
         hidden_states.is_cuda
         and not dispatcher._noop
@@ -5830,7 +5996,8 @@ def gemma4_sonic_ep_moe_forward(
     mlp_out = None
     if overlap_mlp_fn is not None:
         if not dispatcher._noop:
-            with perf("ep.dispatch"), torch.no_grad():
+            perf_ctx = eff_perf if eff_perf is not None else contextlib.nullcontext
+            with perf_ctx("ep.dispatch"), torch.no_grad():
                 pre_dispatch = _deepep_dispatch_async(
                     dispatcher, hidden_states, top_k_idx_long, top_k_w_f32, allow_async=allow_async
                 )
@@ -5846,7 +6013,7 @@ def gemma4_sonic_ep_moe_forward(
         num_local_experts,
         pre_dispatch,
         allow_async,
-        perf,
+        eff_perf,
     )
     return moe_out, mlp_out
 

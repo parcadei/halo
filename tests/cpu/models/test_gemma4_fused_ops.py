@@ -5434,5 +5434,240 @@ def test_gemma4_wave7c_coalesced_5bucket_pipelined_adamw_and_gated_discovery(mon
         assert torch.equal(got_hp, exp_hp)
 
 
+def test_gemma4_wave8_quack_epilogue_normalization_parity_and_host_cleanup(monkeypatch):
+    """Verify SM90 QuACK epilogue operand normalization, tanh-GeGLU fwd/bwd autograd parity, exact tanh-vs-erf
+    discrimination, mock-plan zero-copy dispatch, >8K pipeline disable, and scratch/profiler overhead cleanup."""
+    from contextlib import nullcontext  # noqa: PLC0415
+
+    from halo.kernels import gemma4_quack_epilogue as epi_mod  # noqa: PLC0415
+    from halo.optimizers import adamw_bf16 as adamw_mod  # noqa: PLC0415
+
+    # 1. Operand normalization: broadcast (0, 0), transposed, and unaligned inputs contiguize; valid 16B slices stay zero-copy.
+    bcast = torch.tensor(1.5, dtype=torch.bfloat16).expand(8, 16)
+    bcast_n = epi_mod._ensure_quack_2d_row_major(bcast)
+    assert bcast_n.is_contiguous() and bcast_n.stride() == (16, 1) and torch.equal(bcast_n, bcast)
+
+    transp = torch.randn((16, 32), dtype=torch.bfloat16).T
+    transp_n = epi_mod._ensure_quack_2d_row_major(transp)
+    assert transp_n.is_contiguous() and transp_n.stride() == (16, 1) and torch.equal(transp_n, transp)
+
+    unaligned = torch.randn((8, 10), dtype=torch.bfloat16)[:, :8]
+    unaligned_n = epi_mod._ensure_quack_2d_row_major(unaligned)
+    assert unaligned_n.is_contiguous() and torch.equal(unaligned_n, unaligned)
+
+    wire_full = torch.randn((8, 144), dtype=torch.bfloat16)
+    wire_slice = wire_full[:, :128]
+    wire_n = epi_mod._ensure_quack_2d_row_major(wire_slice)
+    assert wire_n.data_ptr() == wire_slice.data_ptr() and wire_n.stride() == (144, 1)
+
+    w1_full = torch.randn((3, 64, 256), dtype=torch.bfloat16)
+    w1_g = w1_full[:, :, :128]
+    w1_u = w1_full[:, :, 128:]
+    w1_g_n = epi_mod._ensure_quack_3d_row_major(w1_g)
+    w1_u_n = epi_mod._ensure_quack_3d_row_major(w1_u)
+    assert w1_g_n.data_ptr() == w1_g.data_ptr() and w1_u_n.data_ptr() == w1_u.data_ptr()
+    w1_bad = w1_full.transpose(1, 2)
+    w1_bad_n = epi_mod._ensure_quack_3d_row_major(w1_bad)
+    assert w1_bad_n.is_contiguous() and torch.equal(w1_bad_n, w1_bad)
+
+    i32_ok = torch.arange(16, dtype=torch.int32)
+    assert epi_mod._ensure_quack_i32_1d(i32_ok).data_ptr() == i32_ok.data_ptr()
+    i64_in = torch.arange(16, dtype=torch.int64)[::2]
+    i32_out = epi_mod._ensure_quack_i32_1d(i64_in)
+    assert i32_out.dtype is torch.int32 and i32_out.is_contiguous() and torch.equal(i32_out, i64_in.to(torch.int32))
+
+    # 2. Exact autograd parity for concatenated [gate, up] tanh-GeGLU forward & backward (including empty expert).
+    gen = torch.Generator().manual_seed(808)
+    counts = [16, 0, 16]
+    total = sum(counts)
+    offs = torch.tensor(counts, dtype=torch.int32).cumsum(0, dtype=torch.int32)
+    cu_offs = F.pad(offs, (1, 0)).to(torch.int32)
+    a_idx = ((torch.arange(total, dtype=torch.int32) * 5) % 24).to(torch.int32)
+    x_raw = torch.randn((24, 32), dtype=torch.float32, generator=gen) * 0.3
+    w1_raw = torch.randn((3, 32, 32), dtype=torch.float32, generator=gen) * 0.3
+    w2_raw = torch.randn((3, 16, 32), dtype=torch.float32, generator=gen) * 0.3
+    score_raw = torch.rand((total,), dtype=torch.float32, generator=gen) * 0.7 + 0.2
+    grad_o_raw = torch.randn((24, 32), dtype=torch.float32, generator=gen) * 0.3
+
+    pre_ref, post_ref = epi_mod._ref_gemma4_fc1_geglu_concat(x_raw, w1_raw, offs, a_idx, target_dtype=torch.float32)
+    dh_ref, ap_ref, ds_ref = epi_mod._ref_gemma4_dgeglu_concat(grad_o_raw, w2_raw, pre_ref, score_raw, offs, a_idx)
+
+    # Differentiate through exact PyTorch F.gelu(..., approximate="tanh") to prove adjoint math.
+    pre_ag = pre_ref.detach().clone().requires_grad_(True)
+    score_ag = score_raw.detach().clone().requires_grad_(True)
+    gated_ag = F.gelu(pre_ag[:, :16], approximate="tanh") * pre_ag[:, 16:]
+    a_prime_ag = gated_ag * score_ag.unsqueeze(-1)
+    y_sorted = torch.empty((total, 32), dtype=torch.float32)
+    s0 = 0
+    for e, e0 in enumerate(offs.tolist()):
+        if e0 > s0:
+            y_sorted[s0:e0] = a_prime_ag[s0:e0] @ w2_raw[e]
+        s0 = e0
+    grad_rows = grad_o_raw.index_select(0, a_idx.long())
+    loss = (y_sorted * grad_rows).sum()
+    dh_ag, ds_ag = torch.autograd.grad(loss, (pre_ag, score_ag))
+    assert (post_ref - gated_ag.detach()).abs().max().item() <= 1e-6
+    assert (dh_ref - dh_ag).abs().max().item() <= 1e-5
+    assert (ap_ref - a_prime_ag.detach()).abs().max().item() <= 1e-6
+    assert (ds_ref - ds_ag).abs().max().item() <= 1e-5
+
+    # 3. Exact tanh-vs-erf discrimination point (-2.6875 * 64 -> tanh=-0.5898 vs erf=-0.6172).
+    dx = torch.zeros((4, 16), dtype=torch.bfloat16)
+    dx[:, 0] = 1.0
+    dw1 = torch.zeros((1, 16, 32), dtype=torch.bfloat16)
+    dw1[:, 0, :16] = -2.6875
+    dw1[:, 0, 16:] = 64.0
+    doffs = torch.tensor([4], dtype=torch.int32)
+    dpre_t, dpost_t = epi_mod._ref_gemma4_fc1_geglu_concat(dx, dw1, doffs, None, target_dtype=torch.bfloat16)
+    dpost_erf = (F.gelu(dpre_t[:, :16].float(), approximate="none") * dpre_t[:, 16:].float()).to(torch.bfloat16)
+    assert (dpost_t.float() - dpost_erf.float()).abs().max().item() > 0.02
+
+    # 4. Dispatch tests for run_gemma4_fc1_geglu_epilogue & run_gemma4_dx2_dgeglu_epilogue with mock _run_gemm_epi_plan.
+    recorded_calls = []
+
+    def _mock_run_plan(plan, A, B, D, C, epi_values, *, cu_seqlens_m=None, A_idx=None):
+        recorded_calls.append((plan, A.stride(), B.shape, D.data_ptr(), C is not None, sorted(epi_values.keys())))
+        src = A.index_select(0, A_idx.long()) if A_idx is not None else A
+        cu_list = cu_seqlens_m.tolist()
+        acc = torch.empty((int(src.shape[0]), int(D.shape[1])), dtype=torch.float32)
+        for g in range(len(cu_list) - 1):
+            st, en = cu_list[g], cu_list[g + 1]
+            if en > st:
+                b_g = B[g].float() if plan in ("up", "gate") else B[g].float().T
+                acc[st:en] = src[st:en].float() @ b_g
+        if plan == "up":
+            D.copy_(acc.to(D.dtype))
+        elif plan == "gate":
+            D.copy_(acc.to(D.dtype))
+            epi_values["postact"].copy_((F.gelu(acc, approximate="tanh") * C.float()).to(D.dtype))
+        elif plan == "dx2":
+            g_t = C.float()
+            u_t = epi_values["up"].float()
+            s_t = epi_values["score"].float().unsqueeze(-1)
+            c1 = 0.7978845608028654
+            th = torch.tanh(c1 * (g_t + 0.044715 * g_t * g_t * g_t))
+            gelu_g = 0.5 * g_t * (1.0 + th)
+            out_t = gelu_g * u_t
+            da = acc * s_t
+            dgelu = 0.5 * (1.0 + th) + 0.5 * g_t * (1.0 - th * th) * c1 * (1.0 + 0.134145 * g_t * g_t)
+            D.copy_((da * u_t * dgelu).to(D.dtype))
+            epi_values["dup"].copy_((da * gelu_g).to(D.dtype))
+            epi_values["postact"].copy_((out_t * s_t).to(D.dtype))
+            epi_values["_dscore_sink"].copy_((out_t * acc).sum(dim=-1))
+
+    class _MockBwdMod:
+        def _alloc_sinks(self, epi_vals, m_shape, _w, _cfg, device, _is_bwd, num_seqs=0):
+            sink = torch.zeros(m_shape, device=device, dtype=torch.float32)
+            epi_vals["_dscore_sink"] = sink
+            return {"dscore": sink}
+
+        def _finalize_sink(self, _name, sink, _cu, _plan):
+            return sink
+
+    monkeypatch.setattr(epi_mod, "_run_gemm_epi_plan", _mock_run_plan)
+    fake_fc1_op = epi_mod._ResolvedGemma4Fc1SplitOp(
+        up_op=epi_mod._ResolvedGemma4EpiOp("up_m", "up", None, "128x176_1x1_pp", True, True, 180.0),
+        gate_op=epi_mod._ResolvedGemma4EpiOp("gate_m", "gate", None, "128x176_1x1_pp", True, True, 200.0),
+        median_us=380.0,
+    )
+    fake_dx2_op = epi_mod._ResolvedGemma4EpiOp(_MockBwdMod(), "dx2", None, "128x176_1x1_pp", False, True, 240.0)
+
+    x_bf = x_raw.to(torch.bfloat16)
+    w1_bf = w1_raw.to(torch.bfloat16)
+    w2_bf = w2_raw.to(torch.bfloat16)
+    go_bf = grad_o_raw.to(torch.bfloat16)
+    pre_out = torch.empty((total, 32), dtype=torch.bfloat16)
+    post_out = torch.empty((total, 16), dtype=torch.bfloat16)
+    got_pre, got_post = epi_mod.run_gemma4_fc1_geglu_epilogue(
+        fake_fc1_op, x_bf, w1_bf, cu_offs, a_idx, preact_out=pre_out, postact_out=post_out
+    )
+    assert got_pre is pre_out and got_post is post_out
+    exp_pre_bf, exp_post_bf = epi_mod._ref_gemma4_fc1_geglu_concat(
+        x_bf, w1_bf, offs, a_idx, target_dtype=torch.bfloat16
+    )
+    assert torch.equal(got_pre, exp_pre_bf)
+    post_ok, _, _ = epi_mod._check_parity(got_post, exp_post_bf, rtol=2e-2, atol=2e-3)
+    assert post_ok
+
+    dh_out = torch.empty((total, 32), dtype=torch.bfloat16)
+    ap_out = torch.empty((total, 16), dtype=torch.bfloat16)
+    got_dh, got_ds, got_ap = epi_mod.run_gemma4_dx2_dgeglu_epilogue(
+        fake_dx2_op, go_bf, w2_bf, got_pre, score_raw, cu_offs, a_idx, dh_out=dh_out, a_prime_out=ap_out
+    )
+    assert got_dh is dh_out and got_ap is ap_out
+    exp_dh_bf, exp_ap_bf, exp_ds_bf = epi_mod._ref_gemma4_dgeglu_concat(go_bf, w2_bf, got_pre, score_raw, offs, a_idx)
+    assert torch.equal(got_dh, exp_dh_bf)
+    assert torch.equal(got_ap, exp_ap_bf)
+    assert torch.allclose(got_ds, exp_ds_bf, atol=1e-5, rtol=1e-5)
+
+    # 5. _prepare_expert_pipeline_for_forward disables pipelining for >8K tokens and re-enables for <=8K tokens.
+    m_pipe = nn.Module()
+    m_pipe.layers = nn.ModuleList([nn.Module(), nn.Module()])
+    m_pipe.layers[1].experts = nn.Module()
+    m_pipe.layers[1].experts.gate_up_proj = nn.Parameter(torch.randn(4, dtype=torch.bfloat16))
+    opt_pipe = adamw_mod.AdamWBF16(
+        [{"params": [m_pipe.layers[1].experts.gate_up_proj], "param_names": ["layers.1.experts.gate_up_proj"]}],
+        use_triton=False,
+    )
+    opt_pipe.configure_expert_pipeline(m_pipe, min_layer_idx=1, min_step_to_pipeline=1)
+    m_pipe.train()
+    gemma4_family._prepare_expert_pipeline_for_forward(
+        m_pipe, input_ids=torch.zeros((1, 16384), dtype=torch.long), inputs_embeds=None
+    )
+    assert opt_pipe._pipeline_step_allowed is False
+    gemma4_family._prepare_expert_pipeline_for_forward(
+        m_pipe, input_ids=torch.zeros((1, 4096), dtype=torch.long), inputs_embeds=None
+    )
+    assert opt_pipe._pipeline_step_allowed is True
+
+    # 6. _MoEScratchArena avoids torch.empty(()) dtype probes, and gemma4_parallel_ffn_forward skips record_function
+    #    when profiler is inactive.
+    empty_scalar_calls = []
+    orig_empty = torch.empty
+
+    def _spy_empty(*size, **kw):
+        if len(size) == 1 and size[0] == ():
+            empty_scalar_calls.append(1)
+        return orig_empty(*size, **kw)
+
+    monkeypatch.setattr(torch, "empty", _spy_empty)
+    arena = sonic_moe_mod._MoEScratchArena(torch.device("cpu"))
+    t1 = arena.get("gated", 16, 32, torch.bfloat16)
+    t2 = arena.get("dh", 16, 64, torch.bfloat16)
+    assert t1.shape == (16, 32) and t2.shape == (16, 64)
+    assert empty_scalar_calls == []
+
+    monkeypatch.setattr(torch, "empty", orig_empty)
+    prof_calls = []
+    monkeypatch.setattr(torch.autograd, "_profiler_enabled", lambda: False)
+    monkeypatch.setattr(torch.profiler, "record_function", lambda *a, **kw: (prof_calls.append(a), nullcontext())[1])
+
+    class _MiniMLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = nn.Linear(8, 4, bias=False, dtype=torch.bfloat16)
+            self.up_proj = nn.Linear(8, 4, bias=False, dtype=torch.bfloat16)
+            self.down_proj = nn.Linear(4, 8, bias=False, dtype=torch.bfloat16)
+
+    class _MiniExperts(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.dispatcher = types.SimpleNamespace(_noop=True)
+            self.experts_per_rank = 2
+            self.ep_size = 1
+            self.gate_up_proj = nn.Parameter(torch.randn((2, 8, 8), dtype=torch.bfloat16) * 0.1)
+            self.down_proj = nn.Parameter(torch.randn((2, 4, 8), dtype=torch.bfloat16) * 0.1)
+
+    sonic_moe_mod.gemma4_parallel_ffn_forward(
+        _MiniMLP(),
+        _MiniExperts(),
+        torch.randn((4, 8), dtype=torch.bfloat16),
+        torch.randn((4, 8), dtype=torch.bfloat16),
+        torch.zeros((4, 1), dtype=torch.long),
+        torch.ones((4, 1), dtype=torch.float32),
+    )
+    assert prof_calls == []
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
