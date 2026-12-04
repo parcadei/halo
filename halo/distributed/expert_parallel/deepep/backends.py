@@ -8,6 +8,7 @@ import itertools
 import logging
 import os
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from functools import lru_cache
 from types import ModuleType
 from typing import TYPE_CHECKING, Self, get_args
@@ -32,6 +33,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
+from halo.env import env_flag
 from halo.kernels.gptoss_moe_fused import pad_last_dim_zero
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
@@ -254,11 +256,20 @@ class DeepEPBackend(ABC):
         """Dispatch → ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts)``; ``recv_counts`` is the
         host-side (token, expert) slots per local expert, exact at DeepEP's default ``expert_alignment`` of 1."""
 
-    def dispatch_forward_async(self, x, topk_idx, topk_weights, *, keep_wire_width: bool = False):
+    def dispatch_forward_async(
+        self,
+        x,
+        topk_idx,
+        topk_weights,
+        *,
+        keep_wire_width: bool = False,
+        enqueue_before_wait: Callable[[], None] | None = None,
+    ):
         """Launch a dispatch forward asynchronously when supported, returning
         ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts, event, keepalive)``.
 
-        Default synchronous fallback returns ``event=None, keepalive=()`` so backends without overlap remain compatible.
+        If supported, enqueue independent compute after recording input readiness but before polling receive counts.
+        The synchronous fallback does not run the callback and returns ``event=None, keepalive=()``.
         """
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatch_forward(
             x, topk_idx, topk_weights, keep_wire_width=keep_wire_width
@@ -436,20 +447,25 @@ class _ElasticBackend(DeepEPBackend):
             recv_counts,
         )
 
-    def dispatch_forward_async(self, x, topk_idx, topk_weights, *, keep_wire_width: bool = False):
-        """Launch DeepEP V2 ``dispatch`` on its communication stream so Wave 1 dispatch overlaps Wave 0 expert
-        compute on ``default_stream`` (strictly 2 streams, zero extra compute streams)."""
-        if (
-            os.environ.get("HALO_EP_ASYNC_FORWARD", "1").strip().lower() in ("0", "false", "no", "off")
-            or torch.are_deterministic_algorithms_enabled()
-        ):
+    def dispatch_forward_async(
+        self,
+        x,
+        topk_idx,
+        topk_weights,
+        *,
+        keep_wire_width: bool = False,
+        enqueue_before_wait: Callable[[], None] | None = None,
+    ):
+        if not env_flag("HALO_EP_ASYNC_FORWARD", True) or torch.are_deterministic_algorithms_enabled():
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatch_forward(
                 x, topk_idx, topk_weights, keep_wire_width=keep_wire_width
             )
             return recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts, None, ()
-        # Pad BEFORE buffer.capture() so comm_stream waits for _pad_last_dim_zero_kernel to finish before reading.
         padded_x = self._pad(x)
+        # Wait for wire inputs, not for the independent compute enqueued after the event.
         prev_evt = self.buffer.capture()
+        if enqueue_before_wait is not None:
+            enqueue_before_wait()
         recv_x, recv_topk_idx, recv_topk_weights, handle, evt = self.buffer.dispatch(
             padded_x,
             topk_idx=topk_idx,

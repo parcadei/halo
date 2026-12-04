@@ -20,6 +20,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
+from halo.env import env_flag
 from halo.kernels.fused_grad_norm import accumulate_direct_grad_norm_sq, fused_grad_norm_sq
 from halo.kernels.gptoss_moe_fused import (
     _BLOCK_H,
@@ -1545,6 +1546,10 @@ def sonic_varlen_m_gemm(
     return res
 
 
+def _uses_dw2_strided_add(mode: str, dtype: torch.dtype) -> bool:
+    return mode == "quack_nmajor_dw2" and dtype is torch.bfloat16 and env_flag("HALO_GPTOSS_DW2_STRIDED_ADD", True)
+
+
 def sonic_varlen_k_gemm(
     A_m_major: torch.Tensor,
     B_kn: torch.Tensor,
@@ -1690,7 +1695,17 @@ def sonic_varlen_k_gemm(
                 batch_idx_permute=vk_perm,
                 direct_fns=direct,
             )
-            res = out_t.transpose(-1, -2).contiguous()
+            res = out_t.transpose(-1, -2)
+            add_strided = (
+                op_kind == "dw2"
+                and accum_into is not None
+                and accum_into.dtype == out_t.dtype
+                and accum_into.is_contiguous()
+                and _uses_dw2_strided_add(mode, out_t.dtype)
+            )
+            # Add the BF16-rounded GEMM result without writing a second, transposed gradient slab.
+            if not add_strided:
+                res = res.contiguous()
             if accum_into is not None:
                 accum_into.add_(res)
                 return accum_into
@@ -3967,16 +3982,12 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
             recv_x0, ridx0, rw0, handle0, rcounts0 = backend.dispatch_forward(x0, idx0, w0, keep_wire_width=keep_wire)
         counts0 = owner._require_recv_counts(rcounts0)
 
-        # Stage F2: launch dispatch_forward_async(1) FIRST on comm_stream, then run Wave 0 compute on default_stream.
-        if use_async_fwd:
-            recv_x1, ridx1, rw1, handle1, rcounts1, d1_evt, d1_keep = backend.dispatch_forward_async(
-                x1, idx1, w1_t, keep_wire_width=keep_wire
-            )
-        else:
-            d1_evt, d1_keep = None, ()
-        try:
+        wave0 = None
+
+        def enqueue_wave0() -> None:
+            nonlocal wave0
             with owner._perf("ep.expert_compute"):
-                out0, meta0, t0 = _run_sonic_wave_compute(
+                wave0 = _run_sonic_wave_compute(
                     recv_x0,
                     ridx0,
                     rw0,
@@ -3991,11 +4002,33 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
                     quack_mode,
                     interleaved=interleaved,
                 )
+
+        if use_async_fwd:
+            enqueue_first = (
+                owner.ep_size == 8
+                and getattr(dispatcher, "spans_domains", None) is False
+                and output_dtype is torch.bfloat16
+                and env_flag("HALO_GPTOSS_EP8_COMPUTE_BEFORE_COUNTS", True)
+            )
+            recv_x1, ridx1, rw1, handle1, rcounts1, d1_evt, d1_keep = backend.dispatch_forward_async(
+                x1,
+                idx1,
+                w1_t,
+                keep_wire_width=keep_wire,
+                **({"enqueue_before_wait": enqueue_wave0} if enqueue_first else {}),
+            )
+        else:
+            d1_evt, d1_keep = None, ()
+        try:
+            if wave0 is None:
+                enqueue_wave0()
         finally:
             if d1_evt is not None:
                 d1_evt.current_stream_wait(release_handle=True)
                 _record_comm_outputs(recv_x1, ridx1, rw1)
             del d1_keep
+        out0, meta0, t0 = wave0
+        del wave0
 
         if not use_async_fwd:
             with owner._perf("ep.dispatch"):
@@ -4470,6 +4503,10 @@ def warm_gptoss_sonic_kernels(
     if device.type != "cuda":
         return "grouped_mm"
     mode = resolve_quack_mode(device, dtype, num_experts=num_experts, hidden=hidden, intermediate=intermediate)
+    if _uses_dw2_strided_add(mode, dtype):
+        # Load ATen's strided add kernel before the first overlapped backward.
+        delta = torch.zeros((2, 8, 16), device=device, dtype=dtype)
+        torch.zeros((2, 16, 8), device=device, dtype=dtype).add_(delta.transpose(-1, -2))
     b_dtype = dtype if bias_dtype is None else bias_dtype
     if mode.startswith("quack") and interleaved:
         warm_plan = _lookup_quack_plan(

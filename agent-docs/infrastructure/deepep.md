@@ -316,6 +316,10 @@ takes the group offsets from its own histogram, so no count is copied to the dev
 ([Grouped GEMM](../optimization/grouped-gemm.md)). The per-expert loop (`use_grouped_gemm: false`) selects
 each local expert's slots with a `nonzero_static` of that expert's count.
 
+The elastic backend can record the next wave's input dependencies and let [GPT-OSS](../models/gpt-oss.md#ep-layer)
+enqueue the first wave's expert kernels before it enters the count poll. The backend still returns exact receive
+counts and the same dispatch handle.
+
 Counts that disagree with the received ids where a path reads them, the sum on the grouped path and each count on
 the loop, trip a device-side assert (`torch._assert_async`, checked before any slot is placed). On CUDA it surfaces as
 a `device-side assert triggered` at the rank's next synchronizing call, and its peers then wait out DeepEP's

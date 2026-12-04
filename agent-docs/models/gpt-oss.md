@@ -17,6 +17,11 @@ Every axis runs on both sizes ([Compatibility matrix](README.md#compatibility-ma
 
     All three paths read `alpha`/`limit` off `GptOssExperts` and reproduce its one fixed formula, so none needs the activation probe that arms the plain-SwiGLU kernel ([GLM-4](glm4.md#fused-swiglu)). GptOss owns these compute paths and never reaches the base `_glu_combine` seam.
 
+In the BF16 SonicMoE two-wave forward on an EP8 group within one NVLink domain, Halo enqueues wave 0's experts
+before polling for wave 1's exact receive counts. The single-wave EP2 path keeps the original dispatch order.
+When a verified QuACK plan writes wave 1's down-projection gradient in transposed layout, Halo adds the BF16
+result directly into the contiguous gradient accumulator instead of copying it first.
+
 ## Packing needs a flash backend
 
 `select_data_collator` refuses `packing: true` on eager, SDPA and flex attention for this family.

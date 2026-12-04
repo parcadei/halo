@@ -4,6 +4,8 @@ pads to 3072; the EP correctness tests all run models whose hidden divides 256."
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -12,6 +14,46 @@ from halo.distributed.expert_parallel.deepep.capacity import DEEPEP_HIDDEN_ALIGN
 
 # The first pads (GptOss), the rest already conform.
 GPTOSS_HIDDEN = 2880
+
+
+@pytest.mark.parametrize("async_enabled, deterministic", [(True, False), (False, False), (True, True)])
+def test_async_dispatch_enqueues_compute_after_wire_ready_before_counts(monkeypatch, async_enabled, deterministic):
+    monkeypatch.setenv("HALO_EP_ASYNC_FORWARD", str(int(async_enabled)))
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: deterministic)
+    overlap = async_enabled and not deterministic
+    steps = []
+    ready, completion = object(), object()
+    backend = _backend(GPTOSS_HIDDEN)
+    backend._d.num_experts = 2
+    x = torch.ones(2, GPTOSS_HIDDEN, dtype=torch.bfloat16)
+    idx = torch.zeros(2, 1, dtype=torch.long)
+    weights = torch.ones(2, 1)
+    handle = SimpleNamespace(num_recv_tokens_per_expert_list=[2, 0])
+
+    def capture():
+        steps.append("inputs ready")
+        return ready
+
+    def dispatch(wire, **kwargs):
+        steps.append("poll counts")
+        assert wire.shape == (2, 3072)
+        assert torch.equal(wire[:, :GPTOSS_HIDDEN], x)
+        assert torch.count_nonzero(wire[:, GPTOSS_HIDDEN:]) == 0
+        assert kwargs.get("previous_event") is (ready if overlap else None)
+        assert kwargs.get("allocate_on_comm_stream", False) is overlap
+        assert kwargs.get("do_cpu_sync", True)
+        return wire, idx, weights, handle, completion
+
+    backend._arena = SimpleNamespace(buffer=SimpleNamespace(capture=capture, dispatch=dispatch), capacity=256)
+    result = backend.dispatch_forward_async(
+        x, idx, weights, enqueue_before_wait=lambda: steps.append("expert kernels")
+    )
+
+    assert steps == (["inputs ready", "expert kernels", "poll counts"] if overlap else ["poll counts"])
+    assert torch.equal(result[0], x)
+    assert result[3] is handle
+    assert result[4] == (2, 0)
+    assert result[5] is (completion if overlap else None)
 
 
 class _StubDispatcher:
