@@ -812,11 +812,14 @@ def test_monolithic_full_iter_graph_runner_grad_accum_guards_and_parity(monkeypa
         assert p_m.grad is not None and p_m.grad.data_ptr() == g_buf.data_ptr()
         torch.testing.assert_close(p_m.grad, p_e.weight.grad)
 
-    # 3. grad_accum == 2: second microstep without zero_grad accumulates exact g1 + g2 without corrupting g_buf!
+    # 3. The same capture uses pre-shifted labels for the second microstep.
     ids2 = torch.randint(0, vocab, (bsz, seq_len))
     lbl2 = ids2.clone()
     l_e2, _ = m_eager.eager_loss(ids2, lbl2, num_items=20)
     (l_e2 * 0.5).backward()
+    static_targets = runner._state.static_targets
+    precomputed_shifted = torch.full_like(lbl2, -100)
+    precomputed_shifted[:, :-1].copy_(lbl2[:, 1:])
 
     out2 = runner.try_run_step(
         layers=list(m_mono.layers),
@@ -834,9 +837,15 @@ def test_monolithic_full_iter_graph_runner_grad_accum_guards_and_parity(monkeypa
         tape_sac_calibrated=True,
         run_full_layer_fn=m_mono.run_layer,
         run_static_ce_fn=run_static_compacted_ce,
+        precomputed_shifted=precomputed_shifted,
     )
     assert out2 is not None
-    (out2[0] * 0.5).backward()
+    assert runner._state.static_targets is static_targets
+    torch.testing.assert_close(static_targets.view_as(lbl2), precomputed_shifted, rtol=0, atol=0)
+    weighted_loss = out2[0] * 0.5
+    del out2
+    assert runner._in_flight_replay
+    weighted_loss.backward()
     for ly_m, ly_e in zip(m_mono.layers, m_eager.layers, strict=True):
         torch.testing.assert_close(ly_m.weight.grad, ly_e.weight.grad)
 

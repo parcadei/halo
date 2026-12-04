@@ -24,6 +24,7 @@ import torch.distributed as dist
 import torch.nn as nn
 
 from halo.kernels.packed_lora import lora_graph_seed_context
+from halo.models.causal_batch import build_causal_device_header, causal_batch_metadata_enabled
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -1167,6 +1168,7 @@ class _MonolithicFwdCEFn(torch.autograd.Function):
         ctx.runner = runner
         ctx.state = state
         ctx.replay_token = replay_token
+        weakref.finalize(ctx, runner._mark_replay_complete, replay_token)
         state.fwd_graph.replay()
         loss_out = state.static_loss.clone()
         acc_out = state.static_token_accuracy.clone()
@@ -1318,15 +1320,19 @@ class MonolithicFullIterGraphRunner:
             bwd_graph = torch.cuda.CUDAGraph()
 
             static_input_ids = torch.zeros((bsz, seq_len), device=device, dtype=sig.input_ids_dtype)
-            static_pos_ids = (
-                torch.arange(seq_len, device=device, dtype=torch.long).unsqueeze(0).expand(bsz, seq_len).contiguous()
-            )
-            static_targets = torch.zeros((bsz * seq_len,), device=device, dtype=torch.long)
-            if seq_len > 0:
+            if causal_batch_metadata_enabled():
+                static_pos_ids, static_targets, static_denom, gpu_step_seed = build_causal_device_header(
+                    bsz, seq_len, sig.ignore_index, device
+                )
+            else:
+                static_pos_ids = (
+                    torch.arange(seq_len, device=device, dtype=torch.long).expand(bsz, seq_len).contiguous()
+                )
+                static_targets = torch.zeros((bsz * seq_len,), device=device, dtype=torch.long)
                 static_targets.view(bsz, seq_len)[:, -1].fill_(sig.ignore_index)
-            static_denom = torch.tensor(-1.0, device=device, dtype=torch.float32)
+                static_denom = torch.tensor(-1.0, device=device, dtype=torch.float32)
+                gpu_step_seed = torch.ones((), device=device, dtype=torch.int64)
             static_grad_loss = torch.ones((), device=device, dtype=torch.float32)
-            gpu_step_seed = torch.ones((), device=device, dtype=torch.int64)
 
             ac_ctx = (
                 torch.amp.autocast(
@@ -1445,13 +1451,16 @@ class MonolithicFullIterGraphRunner:
         ignore_index: int,
         num_items_in_batch: int | float | torch.Tensor | None,
         return_token_accuracy: bool,
+        precomputed_shifted: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         bsz, seq_len = input_ids.shape
         if state.static_input_ids.data_ptr() != input_ids.data_ptr():
             state.static_input_ids.copy_(input_ids, non_blocking=True)
 
         targets_2d = state.static_targets.view(bsz, seq_len)
-        if shift_labels is None:
+        if precomputed_shifted is not None:
+            targets_2d.copy_(precomputed_shifted, non_blocking=True)
+        elif shift_labels is None:
             assert labels is not None
             if seq_len > 1:
                 targets_2d[:, :-1].copy_(labels[:, 1:], non_blocking=True)
@@ -1473,7 +1482,6 @@ class MonolithicFullIterGraphRunner:
         self._in_flight_replay = True
         assert self._anchor is not None
         loss, tok_acc = _MonolithicFwdCEFn.apply(self, state, token, self._anchor)
-        weakref.finalize(loss, self._mark_replay_complete, token)
         return loss, (tok_acc if return_token_accuracy else None)
 
     def try_run_step(
@@ -1494,6 +1502,7 @@ class MonolithicFullIterGraphRunner:
         tape_sac_calibrated: bool,
         run_full_layer_fn: Callable[[nn.Module, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
         run_static_ce_fn: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+        precomputed_shifted: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
         """Attempt monolithic 2-graph (``Fwd+CE``, ``Bwd``) execution; return ``None`` to fall back seamlessly."""
         if not all_tier_0:
@@ -1511,6 +1520,14 @@ class MonolithicFullIterGraphRunner:
             return None
 
         device = input_ids.device
+        if precomputed_shifted is not None and (
+            not isinstance(precomputed_shifted, torch.Tensor)
+            or precomputed_shifted.shape != input_ids.shape
+            or precomputed_shifted.device != device
+            or precomputed_shifted.dtype != torch.long
+            or not precomputed_shifted.is_contiguous()
+        ):
+            return None
         ac_enabled = bool(torch.is_autocast_enabled("cuda")) if device.type == "cuda" else False
         ac_dtype = torch.get_autocast_dtype("cuda") if ac_enabled else None
         sig = MonolithicCaptureSignature(
@@ -1537,6 +1554,7 @@ class MonolithicFullIterGraphRunner:
                     ignore_index=ignore_index,
                     num_items_in_batch=num_items_in_batch,
                     return_token_accuracy=return_token_accuracy,
+                    precomputed_shifted=precomputed_shifted,
                 )
             if not _validate_param_guards(self._param_guards):
                 self.invalidate(abandon_current=True)
@@ -1571,6 +1589,7 @@ class MonolithicFullIterGraphRunner:
             ignore_index=ignore_index,
             num_items_in_batch=num_items_in_batch,
             return_token_accuracy=return_token_accuracy,
+            precomputed_shifted=precomputed_shifted,
         )
 
 

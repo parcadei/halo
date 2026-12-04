@@ -3,6 +3,7 @@
 
 import logging
 
+from torch.utils.data import IterableDataset
 from trl import SFTConfig
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
@@ -75,9 +76,10 @@ from halo.models.attention.tree import (
     resolve_tree_full_form,
     resolve_tree_plan_options,
 )
+from halo.models.causal_batch import CausalBatchCollator, causal_batch_metadata_enabled
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import agree_probe_across_ranks
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import get_global_world_size, is_global_main_process
 from halo.trainers.sft import DistributedSFTTrainer
 from halo.trainers.sft_rules import (
     reject_unsupported_mtp_options,
@@ -534,6 +536,17 @@ def main():
         callbacks=callbacks,
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
+    if (
+        causal_batch_metadata_enabled()
+        and not is_vlm
+        and not token_run
+        and not args.tree_packing
+        and not isinstance(train_dataset, IterableDataset)
+        and get_global_world_size() == 1
+        and not sft_config.accelerator_config.dispatch_batches
+        and getattr(type(model).forward, "_halo_causal_batch_metadata", False)
+    ):
+        trainer.data_collator = CausalBatchCollator(trainer.data_collator)
     run_trainer(trainer, context, method_name="SFT", extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"])
 
 

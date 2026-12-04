@@ -318,6 +318,64 @@ def test_static_chunk_layout_zero_alloc_packed_bytearray_refresh(monkeypatch: py
     )
 
 
+def test_launch_plan_reuses_device_geometry_and_refreshes_dynamic_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Event:
+        ready = False
+
+        def query(self) -> bool:
+            return self.ready
+
+    monkeypatch.setattr(torch.cuda, "Event", _Event)
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *args, pin_memory=False, **kwargs: empty(*args, **kwargs))
+    p = torch.zeros(17 * adamw_bf16._PER_PROGRAM + 1, dtype=torch.bfloat16)
+    moments = torch.zeros_like(p), torch.zeros_like(p)
+    hp = (0.9, 0.999, 0.001, 0.05, 1e-8, 1.0, 0.1, 0.001)
+    tensors = (p, torch.ones_like(p), *moments)
+    first = adamw_bf16._FusedUpdate(p, tensors, hp, 17, adamw_bf16._divisibility(tensors))
+    second_tensors = tuple(torch.zeros_like(t) for t in tensors)
+    second = adamw_bf16._FusedUpdate(
+        second_tensors[0], second_tensors, (*hp[:7], 0.002), 19, adamw_bf16._divisibility(second_tensors)
+    )
+    updates = [first, second]
+    index, hparams, programs = adamw_bf16._launch_tables(updates)
+    layout = adamw_bf16._StaticChunkLayout(updates, index, hparams, programs)
+    # More than 32 programs, even though the launch has only two parameter rows.
+    assert programs == sum((u.param.numel() + adamw_bf16._PER_PROGRAM - 1) // adamw_bf16._PER_PROGRAM for u in updates)
+
+    pool = adamw_bf16._LaunchStagingPool(torch.device("cpu"))
+    slot = pool.acquire(len(updates))
+    slot.stage_packed(layout.packed, len(updates), reuse_plan=True)
+    slot.used = True
+    spare = pool.acquire(len(updates), packed_plan=layout.packed)
+    assert spare is not slot
+    slot.event.ready = True
+    assert pool.acquire(len(updates)) is slot
+    assert pool.acquire(len(updates), packed_plan=layout.packed) is slot
+    full_bytes = layout.packed.numel()
+    copied = []
+    copy = torch.Tensor.copy_
+
+    def track_copy(dst, src, **kwargs):
+        if dst.untyped_storage().data_ptr() == slot.dev_raw.data_ptr():
+            copied.append(dst.numel())
+        return copy(dst, src, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", track_copy)
+    fresh = [first._replace(seed=31, tensors=(p, torch.full_like(p, 2), *moments)), second]
+    assert layout.try_refresh(fresh) is not None
+    slot.stage_packed(layout.packed, len(updates), reuse_plan=True)
+    assert copied == [full_bytes - adamw_bf16._ROW_SEED.value * len(updates) * 8]
+    assert torch.equal(slot.dev_raw[:full_bytes], layout.packed)
+
+    new_plan = layout.packed.clone()
+    new_plan[0] ^= 1
+    slot.stage_packed(new_plan, len(updates), reuse_plan=True)
+    slot.stage_packed(new_plan, len(updates), reuse_plan=False)
+    assert copied[-2:] == [full_bytes, full_bytes]
+    assert torch.equal(slot.dev_raw[:full_bytes], new_plan)
+
+
 def test_step_pipelined_expert_adamw_5step_bit_exact_and_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
     """5-step bit-exact parity of Step-Boundary Layer-Pipelined Expert AdamW against serial AdamWBF16, including
     per-layer forward waits, ``zero_grad(set_to_none=True/False)``, ``state_dict()`` flush, deferred clip scale +

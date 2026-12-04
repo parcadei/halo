@@ -19,6 +19,7 @@ import triton.language as tl
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 
+from halo.env import env_flag
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -156,7 +157,7 @@ def _staging_byte_layout(num_tensors: int) -> tuple[int, int, int]:
 class _LaunchStagingSlot:
     """One reusable packed pinned+device staging buffer (index + 16B-aligned hparams) guarded by a CUDA event."""
 
-    __slots__ = ("capacity", "dev_raw", "event", "pinned_raw", "used")
+    __slots__ = ("capacity", "dev_raw", "event", "packed_plan", "pinned_raw", "used")
 
     def __init__(self, device: torch.device, capacity: int):
         self.capacity = capacity
@@ -164,7 +165,19 @@ class _LaunchStagingSlot:
         self.pinned_raw = torch.empty(total_bytes, dtype=torch.uint8, pin_memory=True)
         self.dev_raw = torch.empty(total_bytes, dtype=torch.uint8, device=device)
         self.event = torch.cuda.Event()
+        self.packed_plan: weakref.ReferenceType[Tensor] | None = None
         self.used = False
+
+    def stage_packed(self, packed: Tensor, num_tensors: int, *, reuse_plan: bool) -> None:
+        same_plan = reuse_plan and self.packed_plan is not None and self.packed_plan() is packed
+        # The prefix ends at the first dynamic row; keep one contiguous DMA for everything after it.
+        start = _ROW_SEED.value * num_tensors * 8 if same_plan else 0
+        end = packed.numel()
+        self.packed_plan = None
+        self.pinned_raw[start:end].copy_(packed[start:end])
+        self.dev_raw[start:end].copy_(self.pinned_raw[start:end], non_blocking=True)
+        if reuse_plan:
+            self.packed_plan = weakref.ref(packed)
 
 
 class _LaunchStagingPool:
@@ -177,11 +190,21 @@ class _LaunchStagingPool:
         self._slots: list[_LaunchStagingSlot] = []
         self._cursor = 0
 
-    def acquire(self, num_tensors: int) -> _LaunchStagingSlot:
+    def acquire(self, num_tensors: int, *, packed_plan: Tensor | None = None) -> _LaunchStagingSlot:
         needed = max(_MAX_TENSORS_PER_LAUNCH, num_tensors)
         # Reuse any already-completed slot BEFORE growing the pool so pin_memory() (cudaHostAlloc)
         # never stalls the CUDA context on Steps 2..N while backward drains on GPU.
         n_slots = len(self._slots)
+        if packed_plan is not None:
+            for idx, slot in enumerate(self._slots):
+                if (
+                    slot.packed_plan is not None
+                    and slot.packed_plan() is packed_plan
+                    and slot.capacity >= needed
+                    and (not slot.used or slot.event.query())
+                ):
+                    self._cursor = (idx + 1) % n_slots
+                    return slot
         for offset in range(n_slots):
             idx = (self._cursor + offset) % n_slots
             slot = self._slots[idx]
@@ -235,15 +258,17 @@ def _stage_launch_tables(
         pool = _LaunchStagingPool(device)
         _staging_pools[device] = pool
     k = index.shape[1]
-    slot = pool.acquire(k)
     idx_bytes, hp_off, hp_end = _staging_byte_layout(k)
+    reuse_plan = env_flag("HALO_ADAMW_REUSE_LAUNCH_PLAN")
+    slot = pool.acquire(k, packed_plan=packed if reuse_plan else None)
+    slot.dev_raw.record_stream(torch.cuda.current_stream(device))
     if packed is not None and packed.dtype == torch.uint8 and packed.numel() == hp_end:
-        slot.pinned_raw[:hp_end].copy_(packed)
+        slot.stage_packed(packed, k, reuse_plan=reuse_plan)
     else:
+        slot.packed_plan = None
         slot.pinned_raw[:idx_bytes].view(torch.int64).view(_INDEX_ROWS, k).copy_(index)
         slot.pinned_raw[hp_off:hp_end].view(torch.float32).view(_HPARAM_ROWS, k).copy_(hparams)
-    slot.dev_raw.record_stream(torch.cuda.current_stream(device))
-    slot.dev_raw[:hp_end].copy_(slot.pinned_raw[:hp_end], non_blocking=True)
+        slot.dev_raw[:hp_end].copy_(slot.pinned_raw[:hp_end], non_blocking=True)
     dev_index = slot.dev_raw[:idx_bytes].view(torch.int64).view(_INDEX_ROWS, k)
     dev_hparams = slot.dev_raw[hp_off:hp_end].view(torch.float32).view(_HPARAM_ROWS, k)
     return dev_index, dev_hparams, slot
@@ -1447,6 +1472,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self.flush_pipelined_steps()
         self._invalidate_adam_graph()
         self._param_fast_meta.clear()
+        self._static_chunk_layouts.clear()
         return super().load_state_dict(state_dict)
 
     def settle_step(self, skipped: bool) -> None:

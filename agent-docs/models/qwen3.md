@@ -22,6 +22,12 @@ matmul with the 1-bit dropout mask and add. The kernel rounds the adapter gradie
 the mask and add, and keeps the separate cuBLAS path if the startup parity check fails. It works
 inside the existing CUDA graphs without changing the dropout seeds.
 
+Set `HALO_CAUSAL_BATCH_METADATA=1` for single-GPU text SFT to prepare the shifted labels, valid rows and
+attention layout in the CPU collator. Compacted cross-entropy uses those rows instead of CUDA `nonzero()`.
+The dense CUDA graph updates masked targets in a fixed buffer and uses the collator's layout check without a
+device readback. Padding zeros and packed document resets do not enter the dense graph. The segmented attention
+path still handles those rows, and missing or mismatched metadata keeps the original path.
+
 ### Configs
 
 | Config | Method | Base model |

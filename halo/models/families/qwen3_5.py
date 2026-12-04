@@ -89,6 +89,14 @@ from halo.models.attention.selection import (
 )
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
+from halo.models.causal_batch import (
+    CAUSAL_BATCH_KEY,
+    causal_batch_metadata_enabled,
+    causal_layout_signature,
+    has_unmodified_causal_layout,
+    is_uniform_causal_layout,
+    resolve_causal_targets,
+)
 from halo.models.cuda_graph_blocks import (
     active_static_graph_runner,
     get_or_create_monolithic_graph_runner,
@@ -455,6 +463,8 @@ def _try_run_monolithic_qwen3_step(
     ignore_index: int,
     label_smoothing: float,
     call_kwargs: dict,
+    precomputed_shifted: torch.Tensor | None = None,
+    uniform_layout: bool | None = None,
 ):
     """Run an entire single-GPU Qwen3 causal-LM step through 2 monolithic CUDA graphs (``Fwd+CE``, ``Bwd``) when
     eligible (plain uniform causal batch, ``B*S <= 4096``, frozen embed & lm_head, all Tier-0, zero hooks), or return
@@ -549,7 +559,9 @@ def _try_run_monolithic_qwen3_step(
             _log_monolithic_decline_once(model, "attn_not_direct_bshd_fa")
             return None
 
-    if not _is_plain_uniform_causal_batch(layers, bsz, seq_len, attention_mask, position_ids, call_kwargs):
+    if not _is_plain_uniform_causal_batch(
+        layers, bsz, seq_len, attention_mask, position_ids, call_kwargs, uniform_layout=uniform_layout
+    ):
         _log_monolithic_decline_once(model, "batch_not_plain_uniform_causal")
         return None
 
@@ -569,6 +581,7 @@ def _try_run_monolithic_qwen3_step(
         tape_sac_calibrated=bool(ctrl.calibrated),
         run_full_layer_fn=_run_qwen3_full_layer_dense_fa,
         run_static_ce_fn=run_static_compacted_ce,
+        precomputed_shifted=precomputed_shifted,
     )
     if out is None:
         return None
@@ -607,6 +620,17 @@ def _run_causal_lm_flce(
     ignore_index = int(call_kwargs.pop("ignore_index", LABEL_IGNORE_INDEX))
     label_smoothing = float(call_kwargs.pop("label_smoothing", 0.0))
 
+    metadata = call_kwargs.pop(CAUSAL_BATCH_KEY, None)
+    targets = None
+    uniform_layout = None
+    if metadata is not None and shift_labels is None and inputs_embeds is None and causal_batch_metadata_enabled():
+        targets = resolve_causal_targets(metadata, labels, input_ids, ignore_index)
+        if targets is not None and type(metadata.get("uniform")) is bool and isinstance(metadata.get("layout"), str):
+            attention_inputs = dict(call_kwargs, attention_mask=attention_mask, position_ids=position_ids)
+            layout = causal_layout_signature(attention_inputs)
+            if layout and metadata["layout"] == layout and has_unmodified_causal_layout(attention_inputs):
+                uniform_layout = metadata["uniform"]
+
     if not is_moe:
         monolithic = _try_run_monolithic_qwen3_step(
             self,
@@ -624,16 +648,24 @@ def _run_causal_lm_flce(
             ignore_index=ignore_index,
             label_smoothing=label_smoothing,
             call_kwargs=call_kwargs,
+            precomputed_shifted=targets[0] if targets is not None else None,
+            uniform_layout=uniform_layout,
         )
         if monolithic is not None:
             return monolithic
 
     target_src = shift_labels if shift_labels is not None else labels
     shift_labels_1d = valid_idx = valid_targets = None
-    if target_src is not None and target_src.is_cuda:
+    if targets is not None:
+        shifted, valid_idx = targets
+        shift_labels_1d = shifted.flatten()
+        valid_targets = shift_labels_1d.index_select(0, valid_idx)
+    elif target_src is not None and target_src.is_cuda:
         shift_labels_1d, valid_idx, valid_targets = _prepare_compacted_targets(labels, shift_labels, ignore_index)
 
     model_kwargs = dict(call_kwargs)
+    if uniform_layout is not None and getattr(type(self.model).forward, "_halo_tape_sac_backbone", False):
+        model_kwargs["halo_uniform_causal_layout"] = uniform_layout
     if is_moe:
         model_kwargs["output_router_logits"] = False
     outputs = self.model(
@@ -797,6 +829,7 @@ def _build_qwen3_causal_lm_forward(orig_forward):
             skip_logits=kwargs.get("skip_logits"),
             return_dict=kwargs.get("return_dict"),
         ):
+            kwargs.pop(CAUSAL_BATCH_KEY, None)
             return orig_forward(
                 self,
                 input_ids=input_ids,
@@ -823,6 +856,7 @@ def _build_qwen3_causal_lm_forward(orig_forward):
         )
 
     forward._halo_compacted_flce = True
+    forward._halo_causal_batch_metadata = True
     return forward
 
 
@@ -1485,6 +1519,8 @@ def _is_plain_uniform_causal_batch(
     attention_mask: torch.Tensor | None,
     position_ids: torch.Tensor | None,
     kwargs: dict,
+    *,
+    uniform_layout: bool | None = None,
 ) -> bool:
     """Whether a ``Qwen3Model`` batch is strictly uniform dense causal (no padding zeros, no document resets, no
     sliding-window/softcap/s_aux/dropout/tree-attn) so dense FlashAttention can be captured inside full-layer graphs."""
@@ -1508,68 +1544,10 @@ def _is_plain_uniform_causal_batch(
         ):
             return False
 
-    # Collect device-side boolean checks so CUDA batches pay at most ONE 1-byte sync instead of up to 5.
-    device_checks: list[torch.Tensor] = []
-
-    if attention_mask is not None:
-        if (
-            not isinstance(attention_mask, torch.Tensor)
-            or attention_mask.ndim != 2
-            or attention_mask.shape != (batch_size, seq_len)
-        ):
-            return False
-        device_checks.append((attention_mask != 0).all())
-
-    cu_q = kwargs.get("cu_seq_lens_q")
-    cu_k = kwargs.get("cu_seq_lens_k")
-    if cu_q is not None or cu_k is not None:
-        if cu_q is None:
-            return False
-        if not isinstance(cu_q, torch.Tensor) or cu_q.ndim != 1 or cu_q.numel() != batch_size + 1:
-            return False
-        if cu_k is not None and (
-            not isinstance(cu_k, torch.Tensor) or cu_k.ndim != 1 or cu_k.numel() != batch_size + 1
-        ):
-            return False
-        for m_val in (kwargs.get("max_length_q"), kwargs.get("max_length_k")):
-            if m_val is None:
-                continue
-            if isinstance(m_val, torch.Tensor):
-                device_checks.append((m_val == seq_len).all())
-            elif int(m_val) != seq_len:
-                return False
-        expected = torch.arange(0, (batch_size + 1) * seq_len, seq_len, device=cu_q.device, dtype=cu_q.dtype)
-        device_checks.append((cu_q == expected).all())
-        if cu_k is not None and cu_k is not cu_q:
-            expected_k = (
-                expected
-                if (cu_k.device == expected.device and cu_k.dtype == expected.dtype)
-                else torch.arange(0, (batch_size + 1) * seq_len, seq_len, device=cu_k.device, dtype=cu_k.dtype)
-            )
-            device_checks.append((cu_k == expected_k).all())
-
-    if position_ids is not None:
-        if (
-            not isinstance(position_ids, torch.Tensor)
-            or position_ids.ndim != 2
-            or position_ids.shape[-1] != seq_len
-            or position_ids.shape[0] not in (1, batch_size)
-        ):
-            return False
-        device_checks.append((position_ids[:, 0] == 0).all())
-        if seq_len > 1:
-            device_checks.append((position_ids[:, 1:] == position_ids[:, :-1] + 1).all())
-
-    if device_checks:
-        by_device: dict[torch.device, list[torch.Tensor]] = {}
-        for chk in device_checks:
-            by_device.setdefault(chk.device, []).append(chk.reshape(()))
-        for chks in by_device.values():
-            combined = chks[0] if len(chks) == 1 else torch.stack(chks).all()
-            if not bool(combined.item()):
-                return False
-
-    return True
+    if uniform_layout is not None:
+        return uniform_layout
+    batch = dict(kwargs, attention_mask=attention_mask, position_ids=position_ids)
+    return is_uniform_causal_layout(batch, batch_size, seq_len)
 
 
 def _supports_qwen3_static_graphs(layers: list[nn.Module]) -> bool:
@@ -2955,6 +2933,8 @@ def _build_tape_sac_text_model_forward(orig_forward):
         use_cache: bool | None = None,
         **kwargs,
     ):
+        uniform_layout = kwargs.pop("halo_uniform_causal_layout", None)
+
         def _call_orig():
             return orig_forward(
                 self,
@@ -3007,7 +2987,7 @@ def _build_tape_sac_text_model_forward(orig_forward):
             runner = get_or_create_static_graph_runner(self)
             all_t0 = is_active_all_tier_0(layers)
             full_eligible = all_t0 and _is_plain_uniform_causal_batch(
-                layers, batch_size, seq_len, attention_mask, position_ids, kwargs
+                layers, batch_size, seq_len, attention_mask, position_ids, kwargs, uniform_layout=uniform_layout
             )
             with runner.step_scope(
                 layers,
