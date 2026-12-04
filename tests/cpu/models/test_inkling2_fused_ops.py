@@ -6693,7 +6693,7 @@ def test_prefetch_batch_metadata_caches_and_compacts(monkeypatch):
     pos_single = torch.arange(4, dtype=torch.long).unsqueeze(0)
     assert inkling2_family._prefetch_batch_metadata(labels_dense, mask_full, pos_single) is None
     assert getattr(mask_full, inkling2_family._MASK_ALL_ONES_ATTR) is True
-    assert getattr(pos_single, inkling2_family._RESTARTS_ATTR) is False
+    assert inkling2_family.get_inkling2_position_restarts(pos_single) is False
     assert inkling2_family._attention_mask_is_unpadded(mask_full) is True
 
     labels_masked = torch.tensor([[1, -100, 3, 4]], dtype=torch.long)
@@ -6702,14 +6702,14 @@ def test_prefetch_batch_metadata_caches_and_compacts(monkeypatch):
     idx = inkling2_family._prefetch_batch_metadata(labels_masked, mask_padded, pos_packed)
     torch.testing.assert_close(idx, torch.tensor([1, 2]), rtol=0, atol=0)
     assert getattr(mask_padded, inkling2_family._MASK_ALL_ONES_ATTR) is False
-    assert getattr(pos_packed, inkling2_family._RESTARTS_ATTR) is True
+    assert inkling2_family.get_inkling2_position_restarts(pos_packed) is True
     assert inkling2_family._attention_mask_is_unpadded(mask_padded) is False
 
     # Static CUDA-graph position buffer marked _halo_graph_force_pos must NOT be cached.
     pos_forced = torch.tensor([[0, 1, 0, 1]], dtype=torch.long)
     pos_forced._halo_graph_force_pos = True
     assert inkling2_family._prefetch_batch_metadata(labels_dense, None, pos_forced) is None
-    assert not hasattr(pos_forced, inkling2_family._RESTARTS_ATTR)
+    assert inkling2_family.get_inkling2_position_restarts(pos_forced) is None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for bf16 Tensor-Core out_dtype=float32 GEMM")

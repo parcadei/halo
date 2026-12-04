@@ -36,7 +36,7 @@ class SoftcapCESlab:
     """Reusable fixed-shape scratch for one full-vocabulary softcap CE call.
 
     The logits slab is bounded by ``chunk_rows`` instead of the complete token count. A caller may keep one
-    instance beside a CUDA graph so replay reuses all head work buffers. The slab is single-use until the matching
+    instance beside a CUDA graph so replay reuses head scratch. The slab is single-use until the matching
     autograd backward releases it; a concurrent call falls back to the eager allocation path.
     """
 
@@ -62,7 +62,6 @@ class SoftcapCESlab:
         self.logits = torch.empty((self.chunk_rows, v_pad), device=self.device, dtype=dtype)
         self.row_losses = torch.empty((self.chunk_rows,), device=self.device, dtype=torch.float32)
         self.row_correct = torch.empty((self.chunk_rows,), device=self.device, dtype=torch.float32)
-        self.d_hidden_unscaled = torch.empty((self.n_rows, self.hidden_dim), device=self.device, dtype=dtype)
         self._busy = False
 
     def matches(
@@ -329,12 +328,9 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
                 if active_slab is not None
                 else torch.empty((chunk_rows, v_pad), device=device, dtype=compute_dtype)
             )
+            # A retained backward can read this after another forward reuses the slab.
             d_hidden_unscaled = (
-                active_slab.d_hidden_unscaled
-                if active_slab is not None and compute_d_hidden
-                else (
-                    torch.empty((n_work, hidden_dim), device=device, dtype=compute_dtype) if compute_d_hidden else None
-                )
+                torch.empty((n_work, hidden_dim), device=device, dtype=compute_dtype) if compute_d_hidden else None
             )
             d_weight_fp32 = (
                 torch.empty((vocab_size, hidden_dim), device=device, dtype=torch.float32)
@@ -488,6 +484,7 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
 
         if slab is not None:
             slab.release()
+            ctx.slab = None
         return d_hidden, d_weight, None, None, None, None, None, None, None, None, None, None
 
 

@@ -49,7 +49,10 @@ from halo.kernels.inkling2_relative_attn import (
     REL_BIAS_DIM,
     RelativePositionBiasFactors,
     cache_inkling2_document_starts,
+    cache_inkling2_position_restarts,
+    get_inkling2_position_restarts,
     inkling2_full_attention_graphs_enabled,
+    inkling2_position_cache_version,
     inkling2_relative_attention,
     is_supported_relative_attn_call,
     prepare_inkling2_full_attention_graph,
@@ -138,10 +141,8 @@ UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAtten
 UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
 
-# Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
-# whether a row restarts.
+# Convolution taps that cross a document start, keyed by kernel size on position_ids.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
-_RESTARTS_ATTR = "_inkling2_restarts"
 _HALF_LORA_DTYPES = (torch.bfloat16, torch.float16)
 _FAST_LORA_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _RMS_NORM_CLASSES = (
@@ -1295,11 +1296,11 @@ def _prefetch_batch_metadata(
     if (
         isinstance(position_ids, torch.Tensor)
         and position_ids.device == device
-        and not getattr(position_ids, "_halo_graph_force_pos", False)
+        and inkling2_position_cache_version(position_ids) is not None
     ):
-        if stage_descriptors and position_ids.ndim == 2 and not position_ids.is_inference():
+        if stage_descriptors and position_ids.ndim == 2:
             restart_flags = (position_ids[:, 1:] == 0).flatten()
-        elif getattr(position_ids, _RESTARTS_ATTR, None) is None:
+        elif get_inkling2_position_restarts(position_ids) is None:
             pos_idx = len(flags)
             flags.append((position_ids[..., 1:] == 0).any())
 
@@ -1312,8 +1313,7 @@ def _prefetch_batch_metadata(
         with contextlib.suppress(AttributeError, RuntimeError):
             setattr(attention_mask, _MASK_ALL_ONES_ATTR, bool(vals[mask_idx]))
     if pos_idx >= 0:
-        with contextlib.suppress(AttributeError, RuntimeError):
-            setattr(position_ids, _RESTARTS_ATTR, bool(vals[pos_idx]))
+        cache_inkling2_position_restarts(position_ids, bool(vals[pos_idx]))
     elif restart_flags is not None:
         assert isinstance(position_ids, torch.Tensor)
         cache_inkling2_document_starts(position_ids, metadata[len(flags) + valid.numel() :].tolist())
@@ -1972,8 +1972,7 @@ def _text_model_tape_sac_forward(upstream):
                     pos_ids = position_ids
                 else:
                     pos_ids = torch.arange(embeds.shape[1], device=embeds.device).unsqueeze(0)
-                    with contextlib.suppress(AttributeError, RuntimeError):
-                        setattr(pos_ids, _RESTARTS_ATTR, False)
+                    cache_inkling2_position_restarts(pos_ids, False)
                 mono_out = mono_runner.try_run_backbone(
                     self,
                     embeds,
@@ -4049,12 +4048,14 @@ def _decoder_layer_forward(upstream, *, is_full: bool, is_loop: bool):
 def crossing_taps(position_ids: torch.Tensor, kernel_size: int) -> tuple[tuple[int, torch.Tensor], ...]:
     """Per lag, the tokens of a one-row ``position_ids`` whose tap at that lag reaches into the previous document:
     ``position < lag <= token index``. Empty on a row holding one document."""
-    force_live = bool(getattr(position_ids, "_halo_graph_force_pos", False))
-    cache = None if force_live else getattr(position_ids, _CROSSING_TAPS_ATTR, None)
-    if not force_live:
-        if cache is None:
-            cache = {}
-            setattr(position_ids, _CROSSING_TAPS_ATTR, cache)
+    version = inkling2_position_cache_version(position_ids)
+    cache = None
+    if version is not None:
+        entry = getattr(position_ids, _CROSSING_TAPS_ATTR, None)
+        if entry is None or entry[0] != version:
+            entry = (version, {})
+            setattr(position_ids, _CROSSING_TAPS_ATTR, entry)
+        cache = entry[1]
         if kernel_size in cache:
             return cache[kernel_size]
     positions = position_ids[0]
@@ -4071,12 +4072,10 @@ def crossing_taps(position_ids: torch.Tensor, kernel_size: int) -> tuple[tuple[i
 
 
 def _has_restart(position_ids: torch.Tensor) -> bool:
-    if getattr(position_ids, "_halo_graph_force_pos", False):
-        return positions_restart(position_ids)
-    restarts = getattr(position_ids, _RESTARTS_ATTR, None)
+    restarts = get_inkling2_position_restarts(position_ids)
     if restarts is None:
         restarts = positions_restart(position_ids)
-        setattr(position_ids, _RESTARTS_ATTR, restarts)
+        cache_inkling2_position_restarts(position_ids, restarts)
     return restarts
 
 

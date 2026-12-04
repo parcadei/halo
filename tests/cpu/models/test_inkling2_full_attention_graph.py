@@ -79,3 +79,78 @@ def test_full_attention_graph_declines_unstaged_packed_rows():
     proj = torch.zeros((16, 3), dtype=torch.bfloat16)
     pos = _positions(2, 6, 4)
     assert relative.prepare_inkling2_full_attention_graph(pos, proj, 1.0, seq_len=12, dtype=proj.dtype) is None
+
+
+@pytest.mark.parametrize("mode", [torch.no_grad, torch.inference_mode])
+@pytest.mark.parametrize("graph_owned", [False, True])
+def test_document_plan_and_bounds_follow_in_place_position_edits(mode, graph_owned):
+    with mode():
+        pos = _positions(16)
+        pos._halo_graph_force_pos = graph_owned
+        assert relative._distant_doc_plan(pos, 4, 1, 16).mode == "dense"
+        first, last = relative._document_bounds(pos, 4, 1, 16)
+        assert first[0, 8] == 5
+        assert last[0, 7] == 10
+
+        pos[:, 8:].copy_(torch.arange(8))
+        assert relative._distant_doc_plan(pos, 4, 1, 16).mode == "varlen"
+        first, last = relative._document_bounds(pos, 4, 1, 16)
+        assert first[0, 8] == 8
+        assert last[0, 7] == 7
+
+
+def test_inference_positions_decline_prefetched_document_starts():
+    with torch.inference_mode():
+        pos = _positions(8, 8)
+        relative.cache_inkling2_document_starts(pos, [False] * 15)
+        assert relative._distant_doc_plan(pos, 4, 1, 16).mode == "varlen"
+
+
+def test_inference_does_not_cache_training_descriptors():
+    pos = _positions(8, 8)
+    with torch.inference_mode():
+        relative._distant_doc_plan(pos, 4, 1, 16)
+        relative._document_bounds(pos, 4, 1, 16)
+
+    plan = relative._distant_doc_plan(pos, 4, 1, 16)
+    first, last = relative._document_bounds(pos, 4, 1, 16)
+    assert not any(t.is_inference() for t in (plan.q_idx, plan.kv_idx, plan.cu_seqlens, first, last))
+
+
+def test_flag_only_prefetch_and_convolution_follow_position_edits(monkeypatch):
+    monkeypatch.setenv("HALO_INKLING2_FULL_ATTENTION_GRAPHS", "0")
+    pos = _positions(16)
+    inkling2._prefetch_batch_metadata(torch.zeros_like(pos), None, pos)
+    assert not inkling2._has_restart(pos)
+    assert inkling2.crossing_taps(pos, 2) == ()
+
+    pos[:, 8:].copy_(torch.arange(8))
+    assert inkling2._has_restart(pos)
+    ((lag, tokens),) = inkling2.crossing_taps(pos, 2)
+    assert lag == 1
+    torch.testing.assert_close(tokens, torch.tensor([8]))
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("search", ["0", "1"])
+def test_blackwell_profile_uses_generic_tiles_without_tma(monkeypatch, dtype, head_dim, search):
+    monkeypatch.setattr(relative, "_device_capability", lambda _: (10, 0))
+    monkeypatch.setattr(relative, "triton", object())
+    monkeypatch.delenv("TRITON_INTERPRET", raising=False)
+    monkeypatch.setenv("HALO_INKLING2_REL_ATTN_AUTO", search)
+    monkeypatch.setenv("HALO_INKLING2_REL_ATTN_BENCH", search)
+    monkeypatch.setenv("HALO_INKLING2_REL_ATTN_TMA", "1")
+    monkeypatch.setenv("HALO_INKLING2_REL_ATTN_ALIGNED_BIAS", "1")
+    monkeypatch.setattr(relative, "_REL_ATTN_PROFILE_CACHE", {})
+    monkeypatch.setattr(relative, "_REL_ATTN_PROFILE_LOGGED", set())
+    monkeypatch.setattr(relative, "_is_cuda_graph_capturing", lambda: False)
+
+    def reject_tma():
+        pytest.fail("Blackwell must not enter the Hopper TMA search")
+
+    monkeypatch.setattr(relative, "_ensure_triton_tma_allocator", reject_tma)
+    tile = (64, 64, 4, 2)
+    assert relative._select_rel_attn_profile(dtype, torch.device("cuda:0"), head_dim) == relative._RelAttnProfile(
+        tile, tile, tile
+    )

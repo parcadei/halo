@@ -14,6 +14,7 @@ Per-axis support: [Compatibility matrix](README.md#compatibility-matrix). EP run
 - **Router.** `Inkling2TopKRouter` selects top-8 on `sigmoid(logits) + e_score_correction_bias`, gathers the unbiased scores, renormalizes them and scales by `route_scale` (8). The bias steers selection only. Transformers pins the router weight and the bias to fp32.
 - **Attention.** Five sliding-window layers (window 1024) to one full layer. Position enters as a learned relative-logits bias (no RoPE), and every attention layer adds a query-conditioned sink logit. No stock kernel takes either term, so on CUDA every load not pinned to `eager` runs Halo's `inkling2_relative_flex` (the family spec's `toolkit_attention`; `halo/models/attention/inkling2_relative_flex.py`). It is compiled FlexAttention whose `score_mod` reads the relative logits at their `[batch, heads, q_len, rel_extent]` size, with the sinks applied from the softmax normalizer.
 - **Attention kernel.** Each batch row runs alone, padded past one 128-token tile, under a block mask compiled from its document starts, window and padding, so no `[q_len, kv_len]` mask is built. Every call records a graph with all inputs requiring grad (a frozen input joins as a detached leaf) or runs under `no_grad`, so the kernel compiles a training and a forward-only graph per attention signature, both in `warm_attention_kernels` at load. Another requested `attn_implementation` is overridden with a warning; `attn_implementation: eager` keeps the eager path, which CPU runs take. Under a KV cache (`model.generate`) the prefill runs the kernel and each decode step the eager attention.
+- **Triton relative attention.** The tuned preset and optional TMA profile search run only on Hopper. Other architectures use generic Triton tiles without TMA.
 - **Short convolutions.** Depthwise causal convolutions on the projected K/V (dynamic per-token taps on the full layers) and after each attention and MLP sublayer.
 - **Attention residuals.** Decoder layers sum into blocks of `n_layers_per_attn_res_block` (6). Each sublayer's input, and the final norm's, is an attention with a learned query over the finished blocks plus the partial one. The family's patch (`halo/models/families/inkling2.py`) computes it as two matmuls and a softmax over the blocks. Upstream routes it through the attention interface, which for this family runs the eager attention, the same two matmuls. Every decoder layer's backward runs two of these calls, one at a time.
 - **Attention residual cost.** On transformers 5.24.1 both peak at 8.02 GiB, and the patch takes 14.6 ms against upstream's 17.4 ms. Both numbers come from one call with three queries (a full-attention layer's attention input) over eight blocks at width 4608 and 8,192 tokens, forward and backward on one B300, in two runs. `tests/gpu/models/test_inkling2_block_residual.py` holds the patch's outputs and input gradients to upstream's and its peak to no higher.
@@ -41,15 +42,6 @@ The release layout, per layer and projection (`w13_weight` is the interleaved ga
 The family spec declares the layout once (`INKLING2.frozen_expert_slots` with `AMAX_DENOMINATOR_SIDECARS`, `halo/models/moe/family_specs.py`); the loader and the EP layer both read it. The packed weight takes the weight's own name, its scale transformers' `<weight>_scale_inv` target (de-interleaved by row with the weight), and NVFP4's sidecars `w13_weight_amax` / `w13_weight_outer_scale_denominator` (and `w2_…`). An NVFP4 bank's per-expert global scale is `amax / outer_scale_denominator`.
 
 The banks take no gradient. Expert adapters take each bank's logical `[E, K, N]` shape in bf16. Every non-expert tensor loads as `from_pretrained` loads it. `tests/gpu/parallelism/ep/test_lazy_load_inkling2_frozen.py` pins a tiny release-layout checkpoint against its bf16 dequantization: the banks, the loss, and an adapter step that leaves the banks unchanged.
-
-## BF16 weight archive
-
-`HALO_INKLING2_BF16_ARCHIVE=1` enables exponent splitting in the archive helper for frozen BF16 tensors.
-It stores sign and fraction bits alongside three-bit exponent codes, with raw-word escapes for
-exponents outside the codebook. If the encoding is not smaller, it stores the raw bits.
-
-The helper does not change how Halo loads or runs Inkling 2. It does not compress the release's packed
-NVFP4 or MXFP8 experts, and there is no fused archive decoder in the expert GEMM.
 
 ## What is refused
 

@@ -72,3 +72,25 @@ def test_logits_slab_reuses_the_same_storage_across_chunks():
     torch.testing.assert_close(
         torch.autograd.grad(actual[0], hidden), torch.autograd.grad(expected[0], hidden), rtol=0, atol=0
     )
+
+
+def test_retained_backward_survives_a_second_forward_on_the_same_slab():
+    torch.manual_seed(47)
+    first = torch.randn(1, 16, 8, requires_grad=True)
+    second = torch.randn_like(first, requires_grad=True)
+    weight = torch.randn(19, 8)
+    labels = torch.randint(0, 19, (1, 16))
+    slab = SoftcapCESlab(device=first.device, dtype=first.dtype, hidden_dim=8, vocab_size=19, n_rows=15)
+
+    first_loss, _ = softcap_linear_cross_entropy(first, weight, labels, 2.0, slab=slab)
+    first_loss.backward(retain_graph=True)
+    first_grad = first.grad.clone()
+    first.grad = None
+
+    second_loss, _ = softcap_linear_cross_entropy(second, weight, labels, 2.0, slab=slab)
+    first_loss.backward()
+    assert slab._busy
+    second_loss.backward()
+    torch.testing.assert_close(first.grad, first_grad, rtol=0, atol=0)
+    expected, _ = softcap_linear_cross_entropy(second, weight, labels, 2.0)
+    torch.testing.assert_close(second.grad, torch.autograd.grad(expected, second)[0], rtol=0, atol=0)

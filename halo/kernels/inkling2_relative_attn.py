@@ -44,6 +44,7 @@ _RECOMPUTE_BIAS_HEADROOM_FRACTION = 0.12
 _BOUNDS_CACHE_ATTR = "_inkling2_relative_attn_bounds"
 _DISTANT_PLAN_CACHE_ATTR = "_inkling2_relative_attn_distant_plan"
 _DOCUMENT_STARTS_ATTR = "_inkling2_relative_attn_document_starts"
+_RESTARTS_ATTR = "_inkling2_restarts"
 _VALID_K_CACHE_ATTR = "_inkling2_relative_attn_valid_k"
 _DISTANT_FA_ENV = "HALO_INKLING2_DISTANT_FA"
 _CUTE_REL_ATTN_ENV = "HALO_INKLING2_CUTE_REL_ATTN"
@@ -68,7 +69,7 @@ _RECOMPUTE_EPHEMERAL_OBSERVER: Callable[[int], None] | None = None
 
 @dataclass(frozen=True)
 class _RelAttnProfile:
-    """Empirically selected SM90+ relative-attention tile configs, TMA/warp-spec, split-Q GQA backward, and bias
+    """Relative-attention tile configs, TMA/warp-spec, split-Q GQA backward, and bias
     layout for ``(device, dtype, head_dim)``."""
 
     fwd_cfg: tuple[int, int, int, int]
@@ -196,8 +197,58 @@ def inkling2_full_attention_graphs_enabled() -> bool:
     return env_flag("HALO_INKLING2_FULL_ATTENTION_GRAPHS", default=True)
 
 
+def inkling2_position_cache_version(position_ids: torch.Tensor) -> int | None:
+    """Return the mutation version when position metadata can be cached."""
+    # Inference results must not enter caches later consumed by autograd.
+    if (
+        torch.is_inference_mode_enabled()
+        or position_ids.is_inference()
+        or getattr(position_ids, "_halo_graph_force_pos", False)
+    ):
+        return None
+    return position_ids._version
+
+
+def get_inkling2_position_restarts(position_ids: torch.Tensor) -> bool | None:
+    """Read the restart flag only if it describes the current positions."""
+    version = inkling2_position_cache_version(position_ids)
+    entry = getattr(position_ids, _RESTARTS_ATTR, None)
+    if version is not None and isinstance(entry, tuple) and entry[0] == version:
+        return entry[1]
+    return None
+
+
+def cache_inkling2_position_restarts(position_ids: torch.Tensor, restarts: bool) -> None:
+    """Store a restart flag for the current positions if cacheable."""
+    version = inkling2_position_cache_version(position_ids)
+    if version is not None:
+        with contextlib.suppress(AttributeError, RuntimeError):
+            setattr(position_ids, _RESTARTS_ATTR, (version, restarts))
+
+
+def _position_cache(position_ids: torch.Tensor, attr: str, version: int | None) -> dict:
+    if version is None:
+        return {}
+    entry = getattr(position_ids, attr, None)
+    if entry is None or entry[0] != version:
+        entry = (version, {})
+        with contextlib.suppress(AttributeError, RuntimeError):
+            setattr(position_ids, attr, entry)
+    return entry[1]
+
+
+def _cached_document_starts(position_ids: torch.Tensor, version: int | None) -> tuple[tuple[int, ...], ...] | None:
+    entry = getattr(position_ids, _DOCUMENT_STARTS_ATTR, None)
+    if version is not None and entry is not None and entry[0] == version:
+        return entry[1]
+    return None
+
+
 def cache_inkling2_document_starts(position_ids: torch.Tensor, restart_flags: list[bool]) -> None:
     """Store the host restart indices from the batch metadata transfer."""
+    version = inkling2_position_cache_version(position_ids)
+    if version is None:
+        return
     width = position_ids.shape[-1] - 1
     starts = ((),) * position_ids.shape[0]
     if width > 0:
@@ -205,12 +256,8 @@ def cache_inkling2_document_starts(position_ids: torch.Tensor, restart_flags: li
             tuple(i + 1 for i, restart in enumerate(restart_flags[start : start + width]) if restart)
             for start in range(0, len(restart_flags), width)
         )
-    previous = getattr(position_ids, _DOCUMENT_STARTS_ATTR, None)
-    if previous is not None and previous[0] != position_ids._version:
-        position_ids.__dict__.pop(_BOUNDS_CACHE_ATTR, None)
-        position_ids.__dict__.pop(_DISTANT_PLAN_CACHE_ATTR, None)
-    position_ids._inkling2_restarts = any(starts)
-    setattr(position_ids, _DOCUMENT_STARTS_ATTR, (position_ids._version, starts))
+    cache_inkling2_position_restarts(position_ids, any(starts))
+    setattr(position_ids, _DOCUMENT_STARTS_ATTR, (version, starts))
 
 
 def _distant_doc_plan(
@@ -222,23 +269,17 @@ def _distant_doc_plan(
     """Derive and cache the distant-prefix plan for ``position_ids`` matching :func:`_document_bounds`."""
     if batch == 0 or seq_len <= extent:
         return _EMPTY_DISTANT_PLAN
-    version = position_ids._version if not position_ids.is_inference() else None
-    entry = getattr(position_ids, _DISTANT_PLAN_CACHE_ATTR, None)
-    if entry is None or entry[0] != version:
-        entry = (version, {})
-        with contextlib.suppress(AttributeError, RuntimeError):
-            setattr(position_ids, _DISTANT_PLAN_CACHE_ATTR, entry)
-    cache = entry[1]
+    version = inkling2_position_cache_version(position_ids)
+    cache = _position_cache(position_ids, _DISTANT_PLAN_CACHE_ATTR, version)
     key = (extent, batch, seq_len)
     cached = cache.get(key)
     if cached is not None:
         return cached
 
     device = position_ids.device
-    cached_starts = getattr(position_ids, _DOCUMENT_STARTS_ATTR, None)
-    starts = cached_starts[1] if cached_starts is not None and cached_starts[0] == version else None
+    starts = _cached_document_starts(position_ids, version)
     if (starts is not None and not any(starts)) or (
-        cached_starts is None and getattr(position_ids, "_inkling2_restarts", None) is False
+        starts is None and get_inkling2_position_restarts(position_ids) is False
     ):
         plan = _DistantDocPlan("dense", None, None, None, seq_len - extent, batch * (seq_len - extent))
         cache[key] = plan
@@ -246,8 +287,7 @@ def _distant_doc_plan(
     if starts is None:
         reset_mask = position_ids.expand(batch, seq_len)[:, 1:] == 0
         if not bool(reset_mask.any().item()):
-            with contextlib.suppress(AttributeError, RuntimeError):
-                position_ids._inkling2_restarts = False
+            cache_inkling2_position_restarts(position_ids, False)
             plan = _DistantDocPlan("dense", None, None, None, seq_len - extent, batch * (seq_len - extent))
             cache[key] = plan
             return plan
@@ -824,19 +864,13 @@ def _document_bounds(
     batch: int,
     length: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Cached ``(first_key, last_query)`` int32 ``[B, S]`` document/window bounds keyed on ``position_ids`` (bypasses
-    attribute caching for static CUDA-graph ``position_ids`` buffers mutated in place across steps)."""
-    force_live = bool(getattr(position_ids, "_halo_graph_force_pos", False))
-    cache = None if force_live else getattr(position_ids, _BOUNDS_CACHE_ATTR, None)
+    """Return int32 ``[B, S]`` document/window bounds for the current positions."""
+    version = inkling2_position_cache_version(position_ids)
+    cache = _position_cache(position_ids, _BOUNDS_CACHE_ATTR, version)
     key = (window, batch, length)
-    if not force_live:
-        if cache is None:
-            cache = {}
-            with contextlib.suppress(AttributeError, RuntimeError):
-                setattr(position_ids, _BOUNDS_CACHE_ATTR, cache)
-        cached = cache.get(key)
-        if cached is not None:
-            return cached
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
 
     device = position_ids.device
     pos = position_ids.expand(batch, -1)
@@ -855,8 +889,7 @@ def _document_bounds(
         last_query = torch.minimum(last_query, (index + (window - 1)).clamp(max=max(length - 1, 0)))
 
     result = (first_key.contiguous(), last_query.contiguous())
-    if cache is not None:
-        cache[key] = result
+    cache[key] = result
     return result
 
 
@@ -3102,23 +3135,23 @@ def _default_rel_attn_profile(dtype: torch.dtype, device: torch.device, head_dim
     if dtype == torch.float32:
         return _RelAttnProfile((32, 32, 4, 2), (32, 32, 4, 2), (32, 32, 4, 2), False)
     major, _ = _device_capability(device)
-    if major >= 9:
+    if major == 9:
         env_aligned = os.environ.get(_REL_ATTN_ALIGNED_BIAS_ENV, "0").strip().lower()
         use_aligned = env_aligned in ("1", "true", "yes", "on")
-        # Live-verified Hopper SM90 winners for D=128 and D=64 (eliminates ~103 s cold micro-search).
+        # Hopper's verified tiles avoid a cold search.
         dk_cfg = (64, 64, 4, 3) if head_dim <= 64 else (64, 64, 8, 2)
         return _RelAttnProfile((128, 64, 8, 3), (128, 64, 8, 3), dk_cfg, use_aligned)
     return _RelAttnProfile((64, 64, 4, 2), (64, 64, 4, 2), (64, 64, 4, 2), False)
 
 
 def _rel_attn_bench_enabled() -> bool:
-    """Whether full online SM90+ relative-attention tile grid search is opted in via
+    """Whether full online Hopper relative-attention tile grid search is opted in via
     ``HALO_INKLING2_REL_ATTN_BENCH=1``."""
     return os.environ.get(_REL_ATTN_BENCH_ENV, "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _rel_attn_auto_enabled() -> bool:
-    """Whether the fast SM90+ variant parity+speed gate (TMA, warp specialization, GQA split-Q backward, and
+    """Whether the fast Hopper variant parity+speed gate (TMA, warp specialization, GQA split-Q backward, and
     aligned bias vs the zero-search incumbent) is enabled (default on; opt out via ``HALO_INKLING2_REL_ATTN_AUTO=0``)."""
     return os.environ.get(_REL_ATTN_AUTO_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
 
@@ -3151,7 +3184,7 @@ def _verify_cuda_graph_capture_ok(device: torch.device, fn: Callable[[], None]) 
 
 
 def _select_rel_attn_profile(dtype: torch.dtype, device: torch.device, head_dim: int) -> _RelAttnProfile:
-    """Select the fastest parity-verified SM90+ relative-attention kernel profile once per
+    """Select the fastest parity-verified Hopper relative-attention kernel profile once per
     ``(device, dtype, head_dim)``: compares the zero-search incumbent against Hopper TMA, warp specialization,
     GQA split-Q ``dK/dV`` + deterministic reduction, and 16-byte-aligned 8-residue bias."""
     default = _default_rel_attn_profile(dtype, device, head_dim)
@@ -3163,7 +3196,7 @@ def _select_rel_attn_profile(dtype: torch.dtype, device: torch.device, head_dim:
     ):
         return default
     major, _ = _device_capability(device)
-    if major < 9:
+    if major != 9:
         return default
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     bench_enabled = _rel_attn_bench_enabled()
@@ -3178,7 +3211,7 @@ def _select_rel_attn_profile(dtype: torch.dtype, device: torch.device, head_dim:
             if key not in _REL_ATTN_PROFILE_LOGGED:
                 _REL_ATTN_PROFILE_LOGGED.add(key)
                 logger.info(
-                    f"Inkling 2 relative-attn SM90+ zero-search default on (cuda:{dev_idx}, {dtype}, D={head_dim}): "
+                    f"Inkling 2 relative-attn SM90 zero-search default on (cuda:{dev_idx}, {dtype}, D={head_dim}): "
                     f"fwd={default.fwd_cfg}, bwd_dq={default.dq_cfg}, bwd_dkdv={default.dk_cfg}, "
                     f"aligned_bias={default.use_aligned_bias}."
                 )
@@ -4502,7 +4535,7 @@ def _select_rel_attn_profile(dtype: torch.dtype, device: torch.device, head_dim:
     if key not in _REL_ATTN_PROFILE_LOGGED:
         _REL_ATTN_PROFILE_LOGGED.add(key)
         logger.info(
-            f"Inkling 2 relative-attn SM90+ profile on (cuda:{dev_idx}, {dtype}, D={head_dim}): "
+            f"Inkling 2 relative-attn SM90 profile on (cuda:{dev_idx}, {dtype}, D={head_dim}): "
             f"fwd={profile.fwd_cfg}(tma={profile.use_tma_fwd},ws={profile.use_warp_spec_fwd}), "
             f"bwd_dq={profile.dq_cfg}(tma={profile.use_tma_dq}), "
             f"bwd_dkdv={profile.dk_split_cfg if profile.use_split_q_dkdv else profile.dk_cfg}"
@@ -6099,14 +6132,10 @@ def inkling2_relative_attention(
         )
     b_size, _, seq_len, _ = query.shape
     extent = proj.shape[1]
-    force_live_pos = position_ids is not None and bool(getattr(position_ids, "_halo_graph_force_pos", False))
-    is_single_doc = (not force_live_pos) and (
-        position_ids is None or getattr(position_ids, "_inkling2_restarts", None) is False
-    )
+    is_single_doc = position_ids is None or get_inkling2_position_restarts(position_ids) is False
     if position_ids is None:
         position_ids = torch.arange(seq_len, device=query.device).unsqueeze(0)
-        with contextlib.suppress(AttributeError, RuntimeError):
-            position_ids._inkling2_restarts = False
+        cache_inkling2_position_restarts(position_ids, False)
     # Checked outside Function.forward because autograd disables grad inside Function.forward.
     in_recompute = (
         torch.is_grad_enabled()
@@ -6157,20 +6186,19 @@ def prepare_inkling2_full_attention_graph(
     dtype: torch.dtype,
 ):
     """Return the exact FA3 launch signature, device descriptors and graph callable, or None."""
+    version = inkling2_position_cache_version(position_ids)
     if (
         position_ids.shape != (1, seq_len)
         or dtype not in _DISTANT_FA_DTYPES
         or seq_len <= proj.shape[1]
         or proj.is_inference()
-        or position_ids.is_inference()
-        or getattr(position_ids, "_halo_graph_force_pos", False)
+        or version is None
     ):
         return None
-    staged = getattr(position_ids, _DOCUMENT_STARTS_ATTR, None)
-    if staged is None:
-        if getattr(position_ids, "_inkling2_restarts", None) is not False:
-            return None
-    elif staged[0] != position_ids._version:
+    if (
+        _cached_document_starts(position_ids, version) is None
+        and get_inkling2_position_restarts(position_ids) is not False
+    ):
         return None
     extent = proj.shape[1]
     plan = _distant_doc_plan(position_ids, extent, 1, seq_len)
