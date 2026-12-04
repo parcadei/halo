@@ -8,7 +8,7 @@ Qwen3.5 / Qwen3.6 share the name prefix but use a different `Qwen3_5*` class hie
 
 ## Qwen3 dense
 
-Standard transformer with GQA, RoPE, SwiGLU MLP. Stock `Qwen3ForCausalLM`, no patching.
+Standard transformer with GQA, RoPE, and a SwiGLU MLP. Halo keeps the `Qwen3ForCausalLM` class and patches eligible forwards.
 
 - FSDP2 is the default under torchrun; under `accelerate launch` the `--config_file` decides.
 - TP runs HF's native `tp_plan="auto"`, which shards attention and MLP.
@@ -16,6 +16,11 @@ Standard transformer with GQA, RoPE, SwiGLU MLP. Stock `Qwen3ForCausalLM`, no pa
 - PP is registered for the dense family; the tie gate refuses the tied 0.6B, 1.7B and 4B checkpoints, and 8B and
   up split ([Pipeline Parallelism](../parallelism/pipeline-parallelism.md#model-support)).
 - LoRA runs under FSDP/DP and CP and is rejected at construction under TP ([PEFT](../optimization/peft.md#parallelism-compatibility)).
+
+On Hopper, the packed QKV and gate/up LoRA backward can fuse the rank-64 adapter input-gradient
+matmul with the 1-bit dropout mask and add. The kernel rounds the adapter gradient to BF16 before
+the mask and add, and keeps the separate cuBLAS path if the startup parity check fails. It works
+inside the existing CUDA graphs without changing the dropout seeds.
 
 ### Configs
 

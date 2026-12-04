@@ -20,6 +20,7 @@ import torch
 import torch.nn as nn
 from torch.autograd.function import once_differentiable
 
+from halo.env import env_flag
 from halo.kernels.fp32_matmul import bmm_fp32, mm_fp32
 
 logger = logging.getLogger(__name__)
@@ -58,7 +59,7 @@ _DX_FUSED_BM = 32
 _DX_FUSED_BN = 64
 _DX_FUSED_BK = 32
 _DX_FUSED_NUM_WARPS = 4
-_DX_FUSED_MAX_RANK = 128
+_DX_FUSED_RANK = 64
 
 _SPLIT3_BLOCK_C = 1024
 _SPLIT3_ROWS = 4
@@ -71,6 +72,7 @@ _SC_LORA_DEFAULT_MAX_P = 0.15
 _SC_LORA_MAX_RANK = 128
 
 _graph_seed_tls = threading.local()
+_fused_dx_parity: dict[tuple[torch.device, int, int, int], bool] = {}
 
 
 def sc_lora_enabled() -> bool:
@@ -808,7 +810,9 @@ if triton is not None:
         )
         bits_u8 = tl.reshape((mb[:, :, None] >> bit_shifts[None, None, :]) & 1, (BM, BN))
         keep = bits_u8 != 0
-        return dx_acc + tl.where(keep, acc * eff_scale, 0.0)
+        # The separate cuBLAS GEMM rounds before the mask, scale and FP32 adds.
+        adapter_dx = acc.to(dh_b_ptr.dtype.element_ty).to(tl.float32)
+        return dx_acc + tl.where(keep, adapter_dx * eff_scale, 0.0)
 
     @triton.jit(
         do_not_specialize=[
@@ -1554,10 +1558,10 @@ def _can_use_fused_lora_dx_1bit(
         not is_bitmask
         or triton is None
         or not d_x_2d.is_cuda
-        or d_x_2d.device.type != "cuda"
-        or d_x_2d.dtype not in _TENSOR_CORE_DTYPES
+        or d_x_2d.dtype != torch.bfloat16
         or dh_batched.dtype != d_x_2d.dtype
         or a_batched.dtype != d_x_2d.dtype
+        or not env_flag("HALO_PACKED_LORA_FUSED_DX", True)
     ):
         return False
     n_rows, in_features = d_x_2d.shape
@@ -1567,8 +1571,7 @@ def _can_use_fused_lora_dx_1bit(
         n_rows > 0
         and in_features > 0
         and in_features % 8 == 0
-        and 1 <= n_branches <= _MAX_DROPOUT_BRANCHES
-        and 1 <= rank <= _DX_FUSED_MAX_RANK
+        and _fused_dx_parity.get((d_x_2d.device, n_branches, rank, in_features), False)
     )
 
 
@@ -1652,6 +1655,22 @@ def _triton_multi_branch_masked_scale_add_1bit(
         BLOCK_LANES=_DROPOUT_BLOCK_LANES,
         num_warps=_DROPOUT_NUM_WARPS,
     )
+
+
+def _verify_fused_lora_dx_1bit(
+    base_dx: torch.Tensor,
+    dh: torch.Tensor,
+    a: torch.Tensor,
+    mask: torch.Tensor,
+    scales: list[float],
+) -> None:
+    """Raise if the fused epilogue differs from the existing rounded GEMM and masked add."""
+    expected = base_dx.clone()
+    actual = base_dx.clone()
+    _triton_multi_branch_masked_scale_add_1bit(expected, torch.bmm(dh, a), mask, scales)
+    _triton_fused_lora_dx_masked_add_1bit(actual, dh, a, mask, scales)
+    if not torch.equal(actual, expected):
+        raise RuntimeError("fused adapter dX differs from cuBLAS followed by the 1-bit masked add")
 
 
 def _triton_multi_branch_masked_scale_add_u8(
@@ -2785,8 +2804,11 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                             dh_b = dh_b_groups[g_idx]
                             a_b = a_b_groups[g_idx]
                             assert dh_b is not None and a_b is not None
-                            dx_lora_b = torch.bmm(dh_b, a_b)
-                            _apply_dx_lora_masked_add(d_x_2d, dx_lora_b, mask_b, eff_scales, is_bitmask=is_bitmask)
+                            if _can_use_fused_lora_dx_1bit(d_x_2d, dh_b, a_b, is_bitmask):
+                                _triton_fused_lora_dx_masked_add_1bit(d_x_2d, dh_b, a_b, mask_b, eff_scales)
+                            else:
+                                dx_lora_b = torch.bmm(dh_b, a_b)
+                                _apply_dx_lora_masked_add(d_x_2d, dx_lora_b, mask_b, eff_scales, is_bitmask=is_bitmask)
                         else:
                             dx_lora_b = torch.empty(
                                 (len(grp), n_rows, in_features), device=device, dtype=compute_dtype
@@ -3230,6 +3252,7 @@ def warm_packed_lora_kernels(
     branch_counts: tuple[int, ...] = (1, 2, 3, 4),
     split3_dims: tuple[tuple[int, int, int], ...] = (),
     lora_ranks: tuple[int, ...] = (),
+    fused_dx_width: int | None = None,
 ) -> None:
     """Compile the 1-bit multi-branch dropout (host-seed + GPU-seed), ``masked_scale_add``, fused ``dX`` masked-add
     epilogue, and optional 3-way split Triton kernels at load time so step 1 compiles nothing."""
@@ -3249,6 +3272,30 @@ def warm_packed_lora_kernels(
         assert bitmask_b is not None
         _triton_multi_branch_masked_scale_add_1bit(dx_aligned, x_drop_b, bitmask_b, eff_scales)
     ranks_to_warm = tuple(sorted(set(lora_ranks))) if lora_ranks else (16,)
+    if (
+        fused_dx_width is not None
+        and fused_dx_width > 0
+        and fused_dx_width % 8 == 0
+        and dtype == torch.bfloat16
+        and env_flag("HALO_PACKED_LORA_FUSED_DX", True)
+        and torch.cuda.get_device_capability(device)[0] == 9
+    ):
+        gen = torch.Generator(device=device).manual_seed(0)
+        for n_b in (2, 3):
+            key = (device, n_b, _DX_FUSED_RANK, fused_dx_width)
+            if n_b not in branch_counts or key in _fused_dx_parity:
+                continue
+            dx = torch.randn((128, fused_dx_width), device=device, dtype=dtype, generator=gen)
+            dh = torch.randn((n_b, dx.shape[0], _DX_FUSED_RANK), device=device, dtype=dtype, generator=gen)
+            a = torch.randn((n_b, _DX_FUSED_RANK, dx.shape[1]), device=device, dtype=dtype, generator=gen)
+            mask = torch.randint(0, 256, (n_b, dx.numel() // 8), device=device, dtype=torch.uint8, generator=gen)
+            try:
+                _verify_fused_lora_dx_1bit(dx, dh, a, mask, [2.0 / 0.95] * n_b)
+            except (RuntimeError, triton.CompilationError, triton.OutOfResources) as exc:
+                _fused_dx_parity[key] = False
+                logger.warning("Keeping separate packed LoRA dX GEMM and masked add for %s branches: %s", n_b, exc)
+            else:
+                _fused_dx_parity[key] = True
     if sc_lora_enabled():
         for rank in ranks_to_warm:
             if not 1 <= rank <= _SC_LORA_MAX_RANK:

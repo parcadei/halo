@@ -40,6 +40,7 @@ except ImportError:  # pragma: no cover - CPU-only hosts without Triton
     triton = None
     tl = None
 
+from halo.env import env_flag
 from halo.hardware import is_hopper_gpu
 from halo.kernels.fp32_matmul import mm_fp32
 from halo.kernels.fused_glu import GluCombine, is_silu_activation
@@ -52,6 +53,7 @@ logger = logging.getLogger(__name__)
 _FAST_DTYPES = (torch.bfloat16, torch.float16)
 _SILU_COMBINE = GluCombine.silu()
 _PARITY_TOL = 6e-2
+_MAX_PREQUEUED_SHARED_ROWS = 2048
 _SCRATCH_BUCKET_ROWS = 256
 _MAX_SCRATCH_SLOT_BYTES = 128 * (1 << 20)  # Cap persistent scratch per slot at 128 MiB so 32k*max stays lean.
 
@@ -2658,6 +2660,7 @@ class _BufferAsyncSpec:
     dispatch_has_prev: bool = False
     combine_has_prev: bool = False
     dispatch_has_alloc_comm: bool = False
+    dispatch_has_cpu_sync: bool = False
     combine_has_alloc_comm: bool = False
     layout_async_kw: str | None = None
     layout_has_prev: bool = False
@@ -2704,6 +2707,7 @@ def _inspect_buffer_async_spec(buf_cls: type) -> _BufferAsyncSpec:
         dispatch_has_prev="previous_event" in dp,
         combine_has_prev="previous_event" in cp,
         dispatch_has_alloc_comm="allocate_on_comm_stream" in dp,
+        dispatch_has_cpu_sync="do_cpu_sync" in dp,
         combine_has_alloc_comm="allocate_on_comm_stream" in cp,
         layout_async_kw=_async_kw(lp),
         layout_has_prev="previous_event" in lp,
@@ -2781,6 +2785,7 @@ def _deepep_dispatch_async(
     topk_weights: torch.Tensor,
     *,
     allow_async: bool,
+    before_recv_wait: Callable[[], None] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Any, tuple[int, ...] | None, Any, tuple[Any, ...]]:
     """Launch DeepEP dispatch asynchronously on ``comm_stream`` with ``allocate_on_comm_stream=True`` when available."""
     if getattr(dispatcher, "_noop", False):
@@ -2815,6 +2820,18 @@ def _deepep_dispatch_async(
             }
             if spec.dispatch_has_alloc_comm:
                 kw["allocate_on_comm_stream"] = True
+            if (
+                before_recv_wait is not None
+                and spec.dispatch_async_kw == "async_with_compute_stream"
+                and spec.dispatch_has_alloc_comm
+                and spec.dispatch_has_cpu_sync
+                and getattr(buf, "num_nvlink_ranks", None) == 8
+                and kw["previous_event"] is not None
+                and env_flag("HALO_QWEN3_5_EP_PREQUEUE_SHARED", True)
+            ):
+                # Capture the dispatch inputs before submitting work that dispatch does not depend on.
+                before_recv_wait()
+                kw["do_cpu_sync"] = True
             recv_x, recv_idx, recv_w, handle, event = buf.dispatch(padded_x, **kw)
             recv_counts = tuple(handle.num_recv_tokens_per_expert_list)
             return backend._slice(recv_x), recv_idx, recv_w, handle, recv_counts, event, (x_c, padded_x, idx_c, w_c)
@@ -3341,15 +3358,38 @@ class _Qwen3_5SplitSandwichMoEFunction(torch.autograd.Function):
         ctx.t0 = t0
 
         with torch.amp.autocast(device_type=device.type, enabled=False):
-            # Window 1: Launch DeepEP dispatch_async IMMEDIATELY (comm_stream) || cast FP32 weights + shared[:t0] (default_stream).
+            shared_first = None
+
+            def submit_shared_first() -> None:
+                nonlocal shared_first
+                g_c = shared_gate_w.to(compute_dtype)
+                u_c = shared_up_w.to(compute_dtype)
+                d_c = shared_down_w.to(compute_dtype)
+                sg_c = shared_sgate_w.to(compute_dtype)
+                shared_first = (
+                    g_c,
+                    u_c,
+                    d_c,
+                    sg_c,
+                    _shared_gated_swiglu_half_fwd(x0, g_c, u_c, d_c, sg_c, compute_dtype),
+                )
+
             recv_x, recv_idx, recv_w, handle, recv_counts, disp_evt, _keep_d = _deepep_dispatch_async(
-                dispatcher, x_c, topk_indices, topk_weights, allow_async=allow_async
+                dispatcher,
+                x_c,
+                topk_indices,
+                topk_weights,
+                allow_async=allow_async,
+                before_recv_wait=(
+                    submit_shared_first
+                    if ep_size == 8 and compute_dtype == torch.bfloat16 and 0 < t0 <= _MAX_PREQUEUED_SHARED_ROWS
+                    else None
+                ),
             )
-            g_c = shared_gate_w if shared_gate_w.dtype == compute_dtype else shared_gate_w.to(compute_dtype)
-            u_c = shared_up_w if shared_up_w.dtype == compute_dtype else shared_up_w.to(compute_dtype)
-            d_c = shared_down_w if shared_down_w.dtype == compute_dtype else shared_down_w.to(compute_dtype)
-            sg_c = shared_sgate_w if shared_sgate_w.dtype == compute_dtype else shared_sgate_w.to(compute_dtype)
-            u1_0, u2_0, se_0, s_0, sy0 = _shared_gated_swiglu_half_fwd(x0, g_c, u_c, d_c, sg_c, compute_dtype)
+            if shared_first is None:
+                submit_shared_first()
+            assert shared_first is not None
+            g_c, u_c, d_c, sg_c, (u1_0, u2_0, se_0, s_0, sy0) = shared_first
             # Fence any step-boundary pipelined expert AdamW update right before touching expert weights!
             if pre_expert_weight_fence is not None:
                 pre_expert_weight_fence()

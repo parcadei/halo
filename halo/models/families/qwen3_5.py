@@ -2196,6 +2196,7 @@ def warm_qwen3_5_kernels(model: nn.Module) -> None:
     for head_dim, dtype, device in sorted(fa3_probe_layouts, key=str):
         _probe_hopper_fa3(head_dim, dtype, device)
 
+    model_types = set(config_model_types(getattr(model, "config", None)))
     for device, dtype in sorted(lora_warm_targets, key=str):
         warm_packed_lora_kernels(
             device,
@@ -2203,6 +2204,7 @@ def warm_qwen3_5_kernels(model: nn.Module) -> None:
             branch_counts=(1, 2, 3, 4),
             split3_dims=tuple(sorted(split3_dims_by_key.get((device, dtype), ()))),
             lora_ranks=tuple(sorted(lora_ranks_by_key.get((device, dtype), ()))),
+            fused_dx_width=getattr(text_cfg, "hidden_size", None) if "qwen3" in model_types else None,
         )
         # Warm packed and unpacked SwiGLU Triton kernels for both <=1024 and >1024 tile buckets.
         if dtype in _LORA_FAST_DTYPES:
@@ -2213,7 +2215,6 @@ def warm_qwen3_5_kernels(model: nn.Module) -> None:
                 probe_u = torch.zeros((4, glu_w), device=device, dtype=dtype, requires_grad=True)
                 _SILU_COMBINE(probe_g, probe_u).sum().backward()
 
-    model_types = set(config_model_types(getattr(model, "config", None)))
     if "qwen3" in model_types or any(mt.startswith("qwen3_5") for mt in model_types):
         lm_head = getattr(model, "lm_head", None)
         w = getattr(lm_head, "weight", None)

@@ -1187,7 +1187,10 @@ def test_expert_bf16_weight_cache_version_reuse_ring_downgrade_and_fence(monkeyp
             events.append(f"wait:{self.tag}")
 
     class _MockBuf:
+        num_nvlink_ranks = 8
+
         def capture(self):
+            events.append("capture")
             return _MockEvt("prev")
 
         def dispatch(
@@ -1202,12 +1205,14 @@ def test_expert_bf16_weight_cache_version_reuse_ring_downgrade_and_fence(monkeyp
             num_qps=None,
             handle=None,
             previous_event=None,
-            async_finish=False,
+            async_with_compute_stream=False,
             allocate_on_comm_stream=False,
+            do_cpu_sync=None,
         ):
-            del num_max_tokens_per_rank, num_sms, num_qps, previous_event, async_finish, allocate_on_comm_stream
+            assert previous_event.tag == "prev" and async_with_compute_stream and allocate_on_comm_stream
             if handle is None:
                 events.append("dispatch_async")
+                assert do_cpu_sync == expected_sync
                 counts = [int((topk_idx == e).sum().item()) for e in range(num_experts)]
                 h = types.SimpleNamespace(num_recv_tokens_per_expert_list=counts)
                 return x_in.clone(), topk_idx.clone(), topk_weights.clone(), h, _MockEvt("dispatch")
@@ -1251,27 +1256,30 @@ def test_expert_bf16_weight_cache_version_reuse_ring_downgrade_and_fence(monkeyp
     sd = torch.randn((16, 8), dtype=torch.bfloat16)
     ssg = torch.randn((1, 16), dtype=torch.bfloat16)
 
-    out = sonic.qwen3_5_split_sandwich_moe_forward(
-        x,
-        top_idx,
-        top_w,
-        ew1,
-        ew2,
-        sg,
-        su,
-        sd,
-        ssg,
-        mock_dispatcher,
-        2,
-        1,
-        torch.bfloat16,
-        allow_async=True,
-        pre_expert_weight_fence=lambda: events.append("fence"),
-    )
-    assert out.shape == (8, 16)
-    assert (
-        events.index("dispatch_async")
-        < events.index("shared_half")
-        < events.index("fence")
-        < events.index("expert_weight")
-    )
+    upstream = torch.randn_like(x)
+    results = []
+    for flag, nvlink_ranks, prequeued in (("0", 8, False), ("1", 8, True), ("1", 4, False)):
+        monkeypatch.setenv("HALO_QWEN3_5_EP_PREQUEUE_SHARED", flag)
+        mock_dispatcher.backend.buffer.num_nvlink_ranks = nvlink_ranks
+        expected_sync = True if prequeued else None
+        events.clear()
+        inputs = [t.detach().clone().requires_grad_() for t in (x, top_w, ew1, ew2, sg, su, sd, ssg)]
+        out = sonic.qwen3_5_split_sandwich_moe_forward(
+            inputs[0],
+            top_idx,
+            *inputs[1:],
+            mock_dispatcher,
+            2,
+            8,
+            torch.bfloat16,
+            allow_async=True,
+            pre_expert_weight_fence=lambda: events.append("fence"),
+        )
+        expected_order = ["shared_half", "dispatch_async"] if prequeued else ["dispatch_async", "shared_half"]
+        assert events[:5] == ["capture", *expected_order, "fence", "expert_weight"]
+        assert events.count("shared_half") == 2
+        assert out.shape == (8, 16)
+        results.append((out, *torch.autograd.grad(out, inputs, upstream)))
+    for result in results[1:]:
+        for actual, expected in zip(result, results[0], strict=True):
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)

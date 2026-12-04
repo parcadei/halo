@@ -316,6 +316,12 @@ takes the group offsets from its own histogram, so no count is copied to the dev
 ([Grouped GEMM](../optimization/grouped-gemm.md)). The per-expert loop (`use_grouped_gemm: false`) selects
 each local expert's slots with a `nonzero_static` of that expert's count.
 
+The Qwen3.5 BF16 EP8 Split-Sandwich path with an eight-rank ElasticBuffer on NVLink records the dispatch input
+event before submitting the first half of the shared expert. DeepEP waits on that event, so the
+shared work is already queued when the host starts polling. Routed compute still uses the exact
+receive counts. See [Environment variables](../reference/configuration-reference.md#environment-variables)
+to restore dispatch-first submission.
+
 Counts that disagree with the received ids where a path reads them, the sum on the grouped path and each count on
 the loop, trip a device-side assert (`torch._assert_async`, checked before any slot is placed). On CUDA it surfaces as
 a `device-side assert triggered` at the rank's next synchronizing call, and its peers then wait out DeepEP's

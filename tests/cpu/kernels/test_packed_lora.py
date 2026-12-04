@@ -5,6 +5,7 @@ full-SFT fused shared-input multi-linear projections, and interpreted Triton exe
 from __future__ import annotations
 
 import copy
+from types import SimpleNamespace
 
 import peft.tuners.lora.layer as peft_lora_layer
 import pytest
@@ -138,6 +139,20 @@ for n_b, r_val, k_val in ((1, 16, 64), (2, 48, 72), (3, 64, 128)):
     if not torch.allclose(dx_got, dx_ref, rtol=1e-3, atol=1e-3):
         err = (dx_got - dx_ref).abs().max().item()
         findings.append(f"fused_dx nb={{n_b}} r={{r_val}} k={{k_val}} err={{err:.2e}}")
+
+# The first adapter GEMM lands exactly halfway between two fp16 values. Its rounded
+# result cancels the base dX only if the cast precedes the add.
+dh = torch.zeros((2, 1, 64), dtype=torch.float16)
+dh[:, :, :2] = 1
+a = torch.zeros((2, 64, 64), dtype=torch.float16)
+a[0, 0] = 1
+a[0, 1] = 2**-11
+a[1, 0] = 2
+mask = torch.tensor([[0x55] * 8, [0xAA] * 8], dtype=torch.uint8)
+dx = torch.full((1, 64), -1.0, dtype=torch.float16)
+_triton_fused_lora_dx_masked_add_1bit(dx, dh, a, mask, [1.0, 1.0])
+if not torch.equal(dx, torch.tensor([[0, 1] * 32], dtype=torch.float16)):
+    findings.append("fused_dx changed the adapter GEMM rounding or mask order")
 
 print({_INTERPRET_MARKER!r} + "|".join(findings))
 """
@@ -524,6 +539,55 @@ def test_lora_graph_seed_context_and_fused_dx_guards():
 def test_packed_lora_triton_kernels_match_reference_interpreted():
     pytest.importorskip("triton")
     assert probe_findings(_INTERPRET_PROBE, _INTERPRET_MARKER) == []
+
+
+def test_fused_packed_dx_requires_passed_device_probe_and_enabled_flag(monkeypatch):
+    device = torch.device("cuda:0")
+    dx = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, device=device, shape=(5, 24))
+    dh = torch.zeros((2, 5, 64), dtype=torch.bfloat16)
+    a = torch.zeros((2, 64, 24), dtype=torch.bfloat16)
+    monkeypatch.setattr(pl, "triton", object())
+    monkeypatch.setattr(pl, "_fused_dx_parity", {})
+    monkeypatch.delenv("HALO_PACKED_LORA_FUSED_DX", raising=False)
+    assert not _can_use_fused_lora_dx_1bit(dx, dh, a, True)
+    pl._fused_dx_parity[(device, 2, 64, 24)] = True
+    assert _can_use_fused_lora_dx_1bit(dx, dh, a, True)
+    assert not _can_use_fused_lora_dx_1bit(dx, dh, a, False)
+    assert not _can_use_fused_lora_dx_1bit(dx, dh[:, :, :32], a[:, :32], True)
+    dx.shape = (5, 16)
+    assert not _can_use_fused_lora_dx_1bit(dx, dh, a[:, :, :16], True)
+    dx.shape = (5, 24)
+    monkeypatch.setenv("HALO_PACKED_LORA_FUSED_DX", "0")
+    assert not _can_use_fused_lora_dx_1bit(dx, dh, a, True)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_fused_packed_dx_probe_checks_the_rounded_adapter_result(monkeypatch, dtype):
+    def add_masked(output, adapter_dx, mask, scales):
+        acc = output.float()
+        for branch, scale in enumerate(scales):
+            acc = acc + torch.where(mask[branch], adapter_dx[branch].float() * scale, 0)
+        output.copy_(acc)
+
+    def compute_adapter_dx(output, dh, a, mask, scales):
+        adapter_dx = torch.bmm(dh.float(), a.float())
+        add_masked(output, adapter_dx.to(output.dtype), mask, scales)
+
+    dx = torch.full((1, 1), -1.0, dtype=dtype)
+    dh = torch.ones((2, 1, 2), dtype=dtype)
+    a = torch.tensor([[[1.0], [2**-8]], [[99.0], [99.0]]], dtype=dtype)
+    mask = torch.tensor([[[True]], [[False]]])
+    monkeypatch.setattr(pl, "_triton_multi_branch_masked_scale_add_1bit", add_masked)
+    monkeypatch.setattr(pl, "_triton_fused_lora_dx_masked_add_1bit", compute_adapter_dx)
+    pl._verify_fused_lora_dx_1bit(dx, dh, a, mask, [1.0, 1.0])
+    if dtype == torch.bfloat16:
+        monkeypatch.setattr(
+            pl,
+            "_triton_fused_lora_dx_masked_add_1bit",
+            lambda out, h, w, m, s: add_masked(out, torch.bmm(h.float(), w.float()), m, s),
+        )
+        with pytest.raises(RuntimeError, match="differs from cuBLAS"):
+            pl._verify_fused_lora_dx_1bit(dx, dh, a, mask, [1.0, 1.0])
 
 
 def test_sc_lora_geometric_skip_rate_exact_complement_parity_and_guards(monkeypatch: pytest.MonkeyPatch):
