@@ -1033,7 +1033,7 @@ from halo.optimizers import adamw_bf16
 mismatches = []
 gen = torch.Generator().manual_seed(907)
 per_prog = adamw_bf16._PER_PROGRAM
-specs = ((2 * per_prog + 777, 111), (per_prog + 512, 222), (777, 333))
+specs = ((per_prog + 17, 111), (1025, 222), (777, 333), (256, 444))
 hp_bf = (0.9, 0.999, 2e-3, 0.5, 1e-8, 0.999, 0.1, 0.001)
 hp_f32 = (0.9, 0.999, 2e-3, 2.0, 1e-8, 0.999, 0.1, 0.001)
 scale = torch.tensor(0.375, dtype=torch.float32)

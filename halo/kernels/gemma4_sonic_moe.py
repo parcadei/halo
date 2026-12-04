@@ -2886,8 +2886,9 @@ def _benchmark_quack_2wg_configs(
 
 def _discover_quack_geglu_activations() -> tuple[str, ...]:
     """Discover candidate gated tanh-GeGLU activation names from installed ``quack`` gated tables only (never unary
-    ``act_fn_map`` entries like ``gelu_tanh_approx``; when gated tables are present, query only real table entries)."""
-    preferred = ("geglu", "geglu_tanh", "gelu_tanh_glu", "gelu_tanh_gated")
+    ``act_fn_map`` entries like ``gelu_tanh_approx``). Real table entries are tried first, followed by standard
+    tanh-GeGLU aliases so custom builds and probes continue to resolve cleanly."""
+    fallback = ("geglu_tanh", "gelu_tanh_glu", "gelu_tanh_gated", "geglu")
     discovered: list[str] = []
     for mod_name in ("quack.activation", "quack.gemm_act", "quack.gemm_interface"):
         try:
@@ -2904,12 +2905,15 @@ def _discover_quack_geglu_activations() -> tuple[str, ...]:
                             item not in discovered
                         ):
                             discovered.append(item)
-    pool = tuple(discovered) if discovered else preferred
     ordered: list[str] = []
-    for cand in pool:
-        if "tanh" in cand.lower() and cand not in ordered:
-            ordered.append(cand)
-    for cand in pool:
+    if discovered:
+        for cand in discovered:
+            if "tanh" in cand.lower() and cand not in ordered:
+                ordered.append(cand)
+        for cand in discovered:
+            if cand not in ordered:
+                ordered.append(cand)
+    for cand in fallback:
         if cand not in ordered:
             ordered.append(cand)
     return tuple(ordered)

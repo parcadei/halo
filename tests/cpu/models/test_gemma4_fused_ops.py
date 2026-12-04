@@ -5120,9 +5120,10 @@ def test_gemma4_wave7b_static_graph_cuda_multislot_mempool_non_overlap():
     runner.invalidate()
 
 
-def test_gemma4_wave7b_quack_gated_post_first_tanh_discovery_and_error_reporting():
+def test_gemma4_wave7b_quack_gated_post_first_tanh_discovery_and_error_reporting(monkeypatch):
     """_probe_quack_fn auto-detects (postact, preact) tuple order and tanh-GeGLU activation names ('geglu_tanh'),
-    strictly rejects exact-erf GeGLU for lossless BF16 parity, and records concrete diagnostic errors."""
+    both with and without installed quack.activation tables, strictly rejects exact-erf GeGLU for lossless BF16
+    parity, and records concrete diagnostic errors."""
 
     def _ref_gemm(A, B, out, **kw):
         cu_m, cu_k, a_idx = kw.get("cu_seqlens_m"), kw.get("cu_seqlens_k"), kw.get("A_idx")
@@ -5170,6 +5171,32 @@ def test_gemma4_wave7b_quack_gated_post_first_tanh_discovery_and_error_reporting
     assert caps_ok.gemm_gated_activation == "geglu_tanh"
     assert caps_ok.gemm_gated_returns_post_first is True
     assert caps_ok.gemm_gated_preact_interleaved is False
+
+    # 1b. Must also pass when quack.activation is installed with gate_fn_map={'geglu': ...} (no 'geglu_tanh'),
+    #     putting real table entries first while keeping fallback tanh aliases discoverable.
+    import sys  # noqa: PLC0415
+
+    fake_quack_pkg = types.ModuleType("quack")
+    fake_quack_pkg.__path__ = []
+    fake_quack_act = types.ModuleType("quack.activation")
+    fake_quack_act.gate_fn_map = {"geglu": object(), "swiglu": object()}
+    fake_quack_act.act_fn_map = {"gelu_tanh_approx": object()}
+    monkeypatch.setitem(sys.modules, "quack", fake_quack_pkg)
+    monkeypatch.setitem(sys.modules, "quack.activation", fake_quack_act)
+    cands_installed = sonic_moe_mod._discover_quack_geglu_activations()
+    assert cands_installed[0] == "geglu"
+    assert "geglu_tanh" in cands_installed
+    assert "gelu_tanh_approx" not in cands_installed
+    caps_with_quack = sonic_moe_mod._probe_quack_fn(
+        _ref_gemm,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        gemm_gated_fn=_post_first_tanh_gated,
+        benchmark_cuda=False,
+    )
+    assert caps_with_quack.gemm_gated_fn is _post_first_tanh_gated
+    assert caps_with_quack.gemm_gated_activation == "geglu_tanh"
+    assert caps_with_quack.gemm_gated_returns_post_first is True
 
     gen = torch.Generator().manual_seed(757)
     offs = torch.tensor([0, 8, 8, 16], dtype=torch.int32)
