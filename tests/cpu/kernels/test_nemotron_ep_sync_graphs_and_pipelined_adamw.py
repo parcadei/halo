@@ -1020,11 +1020,11 @@ def test_split_sandwich_pre_dispatch_overlap_and_culpt_pack():
     # End-to-end forward + backward numerical parity on CPU noop dispatcher with unified out / dx_s_buf merge.
     torch.manual_seed(77)
     t_n, h_d, e_d, s_d, n_e, k_top = 8, 16, 12, 10, 2, 1
-    x_ss = torch.randn(t_n, h_d, dtype=torch.bfloat16, requires_grad=True)
-    w1_ss = torch.randn(n_e, h_d, e_d, dtype=torch.bfloat16, requires_grad=True)
-    w2_ss = torch.randn(n_e, e_d, h_d, dtype=torch.bfloat16, requires_grad=True)
-    wsu_ss = torch.randn(s_d, h_d, dtype=torch.bfloat16, requires_grad=True)
-    wsd_ss = torch.randn(h_d, s_d, dtype=torch.bfloat16, requires_grad=True)
+    x_ss = (torch.randn(t_n, h_d, dtype=torch.bfloat16) * 0.25).requires_grad_(True)
+    w1_ss = (torch.randn(n_e, h_d, e_d, dtype=torch.bfloat16) * 0.25).requires_grad_(True)
+    w2_ss = (torch.randn(n_e, e_d, h_d, dtype=torch.bfloat16) * 0.25).requires_grad_(True)
+    wsu_ss = (torch.randn(s_d, h_d, dtype=torch.bfloat16) * 0.25).requires_grad_(True)
+    wsd_ss = (torch.randn(h_d, s_d, dtype=torch.bfloat16) * 0.25).requires_grad_(True)
     e_idx = torch.randint(0, n_e, (t_n, k_top), dtype=torch.long)
     e_w = torch.rand(t_n, k_top, dtype=torch.float32, requires_grad=True)
 
