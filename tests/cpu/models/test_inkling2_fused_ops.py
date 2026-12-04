@@ -8,6 +8,7 @@ import contextlib
 import copy
 import gc
 import importlib.util
+import inspect
 import math
 import weakref
 from dataclasses import dataclass
@@ -28,9 +29,11 @@ from transformers.utils.generic import can_return_tuple
 
 from halo.kernels import grouped_mm as gmm_mod
 from halo.kernels import inkling2_norms_gates as ng_mod
+from halo.kernels import inkling2_quack_epilogue as iqe_mod
 from halo.kernels import inkling2_relative_attn as rel_mod
 from halo.kernels import inkling2_residual as res_mod
 from halo.kernels import inkling2_short_conv as sc_mod
+from halo.kernels import inkling2_sonic_moe as smoe_mod
 from halo.kernels import inkling2_swiglu, softcap_cross_entropy
 from halo.kernels.inkling2_norms_gates import (
     _as_strided_4d_heads,
@@ -6419,6 +6422,267 @@ def test_wave7b_unpadded_mask_diag_reasons_and_quack_sm90_probe(monkeypatch):
     assert gmm_mod._quack_outputs_close(got_1ulp, ref_large)[0] is True
     assert gmm_mod._quack_outputs_close(got_bad, ref_large)[0] is False
     assert gmm_mod._quack_outputs_close(got_nan, ref_large)[0] is False
+
+
+def test_wave8_rel_attn_sm90_tma_split_q_and_profile_invariants(monkeypatch):
+    """Wave 8 relative-attention invariants: profile defaults, env toggles, 16B TMA alignment checks, parity gate,
+    and Triton 3.6 kernel signatures / RS-WGMMA transposed dot structure."""
+    # 1. Profile defaults and env toggles (auto gate defaults True; full grid bench still defaults False).
+    prof = rel_mod._RelAttnProfile((128, 64, 8, 3), (128, 64, 8, 3), (64, 64, 8, 2), False)
+    assert prof.use_tma_fwd is False
+    assert prof.use_warp_spec_fwd is False
+    assert prof.use_tma_dq is False
+    assert prof.use_split_q_dkdv is False
+    assert prof.use_tma_dkdv is False
+    assert prof.dk_split_cfg == (64, 64, 4, 3)
+
+    monkeypatch.delenv("HALO_INKLING2_REL_ATTN_AUTO", raising=False)
+    monkeypatch.delenv("HALO_INKLING2_REL_ATTN_BENCH", raising=False)
+    assert rel_mod._rel_attn_auto_enabled() is True
+    assert rel_mod._rel_attn_bench_enabled() is False
+    monkeypatch.setenv("HALO_INKLING2_REL_ATTN_AUTO", "0")
+    assert rel_mod._rel_attn_auto_enabled() is False
+
+    # 2. Strict 16-byte 2D TMA alignment helper.
+    cpu_t = torch.empty((1, 8, 16, 128), dtype=torch.bfloat16)
+    assert rel_mod._tensor_supports_tma_2d(cpu_t, 0, 1, 2) is False
+    ok_bhsd = torch.empty((1, 8, 16, 128), dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
+    assert rel_mod._tensor_supports_tma_2d(ok_bhsd, 0, 1, 2) is True
+    ok_transposed = torch.empty((1, 16, 8, 128), dtype=torch.bfloat16).transpose(1, 2).as_subclass(_FakeCudaTensor)
+    assert rel_mod._tensor_supports_tma_2d(ok_transposed, 0, 1, 2) is True
+    bad_dim = torch.empty((1, 8, 16, 10), dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
+    assert rel_mod._tensor_supports_tma_2d(bad_dim, 0, 1, 2) is False
+    bad_last_stride = torch.empty((1, 8, 16, 256), dtype=torch.bfloat16)[..., ::2].as_subclass(_FakeCudaTensor)
+    assert rel_mod._tensor_supports_tma_2d(bad_last_stride, 0, 1, 2) is False
+
+    # 3. Finite + relative/abs parity helper.
+    ref = torch.tensor([1.0, -4.0, 0.05], dtype=torch.float32)
+    assert rel_mod._rel_attn_parity_ok(ref + 1e-3, ref) is True
+    assert rel_mod._rel_attn_parity_ok(ref + 0.5, ref) is False
+    assert rel_mod._rel_attn_parity_ok(torch.tensor([float("nan"), -4.0, 0.05]), ref) is False
+
+    # 4. Triton 3.6 kernel parameter & RS-WGMMA direct transposed-dot checks.
+    fwd_params = {p.name for p in rel_mod._rel_attn_fwd_kernel.params}
+    dq_params = {p.name for p in rel_mod._rel_attn_bwd_dq_kernel.params}
+    split_params = {p.name for p in rel_mod._rel_attn_bwd_dk_dv_split_q_kernel.params}
+    red_params = {p.name for p in rel_mod._reduce_gqa_dk_dv_kernel.params}
+    assert {"USE_TMA", "USE_WARP_SPEC", "ALIGNED_BIAS"} <= fwd_params
+    assert {"USE_TMA", "ALIGNED_BIAS"} <= dq_params
+    assert {"USE_TMA", "ALIGNED_BIAS", "WRITE_DK", "WRITE_DV"} <= split_params
+    assert {"ADD_INTO_DST", "WRITE_DK", "WRITE_DV", "H_KV", "G"} <= red_params
+    for kernel_obj in (rel_mod._rel_attn_bwd_dk_dv_kernel, rel_mod._rel_attn_bwd_dk_dv_split_q_kernel):
+        src = inspect.getsource(kernel_obj.fn)
+        assert "tl.dot(k, tl.trans(q)" in src and "tl.dot(v, tl.trans(do)" in src
+        assert "tl.trans(p)" not in src and "tl.trans(ds)" not in src
+
+
+def test_wave8_grouped_mm_tma_gather_probe_presets():
+    """SM90 QuACK gather probe presets include 2x1, 1x1, and TMA-gather variants all dividing 1152/2304."""
+    gather_names = [c.name for c in gmm_mod._SM90_QUACK_FAST_PROBE_GATHER]
+    assert gather_names == ["128x192_pp", "128x192_pp_c11", "128x192_pp_tmag"]
+    tmag = gmm_mod._SM90_QUACK_FAST_PROBE_GATHER[-1]
+    assert tmag.use_tma_gather is True and tmag.cluster_n == 1
+    for cfg in gmm_mod._SM90_QUACK_FAST_PROBE_GATHER:
+        assert cfg.cluster_n == 1
+        assert 1152 % cfg.tile_n == 0 and 2304 % cfg.tile_n == 0
+
+
+def test_wave8_inkling2_quack_epilogue_math_layouts_and_sonic_wiring(monkeypatch):
+    """Verify Inkling 2 QuACK softcapped-SwiGLU epilogue reference math (including softcap saturation & empty experts),
+    zero-copy 16B layout normalizers, env/cap gates, and SonicMoE forward/backward wiring across LoRA, SFT, and
+    Tier-Offload paths."""
+    # 1. Env/cap/dtype gates fail closed on CPU, fp32, non-default caps, or opt-out env.
+    assert iqe_mod.supports_inkling2_quack_epilogue(torch.device("cpu"), torch.bfloat16, 4.0, 25.0) is False
+    monkeypatch.delenv("HALO_INKLING2_QUACK_EPILOGUE", raising=False)
+    assert iqe_mod.inkling2_quack_epilogue_enabled() is True
+    monkeypatch.setenv("HALO_INKLING2_QUACK_EPILOGUE", "0")
+    assert iqe_mod.inkling2_quack_epilogue_enabled() is False
+    monkeypatch.delenv("HALO_INKLING2_QUACK_EPILOGUE", raising=False)
+
+    # 2. Zero-copy 16B alignment preservation on strided concatenated slices vs copy on unaligned views.
+    pre_2d = torch.empty((16, 64), dtype=torch.bfloat16)
+    g_view, u_view = pre_2d[:, :32], pre_2d[:, 32:]
+    assert iqe_mod._ensure_quack_2d_row_major(g_view).data_ptr() == g_view.data_ptr()
+    assert iqe_mod._ensure_quack_2d_row_major(u_view).data_ptr() == u_view.data_ptr()
+    unaligned_ptr = pre_2d[:, 1:33]
+    assert iqe_mod._ensure_quack_2d_row_major(unaligned_ptr).is_contiguous()
+    unaligned_stride = torch.empty((16, 18), dtype=torch.bfloat16)[:, :16]
+    assert iqe_mod._ensure_quack_2d_row_major(unaligned_stride).is_contiguous()
+
+    w1_param_3d = torch.empty((4, 32, 64), dtype=torch.bfloat16)
+    w1_g_slice, w1_u_slice = w1_param_3d[:, :, :32], w1_param_3d[:, :, 32:]
+    assert iqe_mod._ensure_quack_3d_row_major(w1_g_slice).data_ptr() == w1_g_slice.data_ptr()
+    assert iqe_mod._ensure_quack_3d_row_major(w1_u_slice).data_ptr() == w1_u_slice.data_ptr()
+    w1_bank_3d = torch.empty((4, 64, 32), dtype=torch.bfloat16).transpose(1, 2)
+    assert iqe_mod._ensure_quack_3d_row_major(w1_bank_3d[:, :, :32].mT).data_ptr() == w1_bank_3d[:, :, :32].data_ptr()
+
+    idx_i64 = torch.arange(8, dtype=torch.int64)
+    idx_i32 = iqe_mod._ensure_quack_i32_1d(idx_i64)
+    assert idx_i32.dtype is torch.int32 and idx_i32.is_contiguous()
+    assert iqe_mod._ensure_quack_i32_1d(idx_i32).data_ptr() == idx_i32.data_ptr()
+
+    # 3. Exact reference math parity against PyTorch autograd across softcap saturation (|g|>4, |u|>25) & empty experts.
+    torch.manual_seed(818)
+    n_exp, hidden, width = 4, 32, 32
+    counts = [10, 0, 8, 6]
+    total = sum(counts)
+    n_tok = 12
+    offs = torch.tensor(counts, dtype=torch.int32).cumsum(0, dtype=torch.int32)
+    a_idx = (torch.arange(total, dtype=torch.int32) * 5) % n_tok
+    x_raw = torch.randn((n_tok, hidden), dtype=torch.float32) * 1.5
+    w1_raw = torch.randn((n_exp, hidden, 2 * width), dtype=torch.float32)
+    w1_raw[:, :, :width] *= 1.5  # crosses gate_cap=4.0
+    w1_raw[:, :, width:] *= 6.0  # crosses up_cap=25.0
+    w2_raw = torch.randn((n_exp, width, hidden), dtype=torch.float32) * 0.3
+    scores_raw = torch.rand((total,), dtype=torch.float32) * 0.7 + 0.1
+    do_raw = torch.randn((n_tok, hidden), dtype=torch.float32)
+
+    pre_ref, post_ref = iqe_mod._ref_inkling2_fc1_softcapped_swiglu(x_raw, w1_raw, offs, a_idx)
+    dh_ref, ds_ref, ap_ref = iqe_mod._ref_inkling2_dsoftcapped_swiglu_concat(
+        do_raw, w2_raw, pre_ref, scores_raw, offs, a_idx
+    )
+    assert float(pre_ref[:, :width].abs().max()) > 4.0
+    assert float(pre_ref[:, width:].abs().max()) > 25.0
+
+    # Autograd check on exact formula.
+    pre_ag = pre_ref.detach().clone().requires_grad_(True)
+    sc_ag = scores_raw.detach().clone().requires_grad_(True)
+    g_ag, u_ag = pre_ag[:, :width], pre_ag[:, width:]
+    post_ag = (4.0 * torch.tanh(g_ag / 4.0)) * torch.sigmoid(g_ag) * (25.0 * torch.tanh(u_ag / 25.0))
+    scaled_ag = post_ag * sc_ag.unsqueeze(-1)
+    do_gathered = do_raw.index_select(0, a_idx.long())
+    down_ag = torch.empty((total, hidden), dtype=torch.float32)
+    start = 0
+    for e, end in enumerate(offs.tolist()):
+        if end > start:
+            down_ag[start:end] = scaled_ag[start:end] @ w2_raw[e]
+        start = end
+    (down_ag * do_gathered).sum().backward()
+    torch.testing.assert_close(post_ref, post_ag.detach(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(ap_ref, scaled_ag.detach(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(dh_ref, pre_ag.grad, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(ds_ref, sc_ag.grad, rtol=1e-4, atol=1e-4)
+
+    # 4. Authentic SonicMoE end-to-end autograd wiring for LoRA (needs_w2=False), SFT (needs_w2=True), and Tier-Offload.
+    top_k = 2
+    topk_idx = torch.tensor([[0, 2], [2, 3], [0, 3], [0, 2], [3, 0], [2, 3]], dtype=torch.long)
+    topk_w = torch.softmax(torch.randn((6, top_k), dtype=torch.float32), dim=-1)
+    x_m = torch.randn((6, hidden), dtype=torch.float32)
+    w1_m = torch.randn((n_exp, hidden, 2 * width), dtype=torch.float32) * 0.4
+    w2_m = torch.randn((n_exp, width, hidden), dtype=torch.float32) * 0.4
+    cot_m = torch.randn((6, hidden), dtype=torch.float32)
+
+    for trainable_w2 in (False, True):
+        # Unfused baseline reference.
+        x_b = x_m.clone().requires_grad_(True)
+        tw_b = topk_w.clone().requires_grad_(True)
+        w1_b = w1_m.clone().requires_grad_(trainable_w2)
+        w2_b = w2_m.clone().requires_grad_(trainable_w2)
+        out_b = smoe_mod.inkling2_sonic_moe_experts(
+            x_b, topk_idx, tw_b, experts_per_rank=n_exp, gate_cap=4.0, up_cap=25.0, w1_param=w1_b, w2_param=w2_b
+        )
+        out_b.backward(cot_m)
+
+        # Fused epilogue wired via mock bundle backed by exact reference kernels.
+        calls: dict[str, int] = {"fc1": 0, "dx2": 0, "triton_bwd": 0}
+        orig_bwd = smoe_mod._dswiglu_ds_bwd
+
+        def _counting_bwd(*args, _orig=orig_bwd, _calls=calls, **kwargs):
+            _calls["triton_bwd"] += 1
+            return _orig(*args, **kwargs)
+
+        def _fake_resolve(_dev, _dt, *, w1_b_kn, w2_b_kn, needs_w2_grad, **_kw):
+            fwd_op = iqe_mod._ResolvedInkling2Fc1SplitOp(
+                up_op=iqe_mod._ResolvedInkling2EpiOp(None, None, None, "mock", w1_b_kn, True, False, 1.0),
+                gate_op=iqe_mod._ResolvedInkling2EpiOp(None, None, None, "mock", w1_b_kn, True, False, 1.0),
+                median_us=1.0,
+            )
+            bwd_op = iqe_mod._ResolvedInkling2EpiOp(None, None, None, "mock", w2_b_kn, True, bool(needs_w2_grad), 1.0)
+            return iqe_mod.Inkling2QuackEpilogueBundle(
+                fwd_fc1=fwd_op,
+                bwd_dx2_no_aprime=None if needs_w2_grad else bwd_op,
+                bwd_dx2_full=bwd_op if needs_w2_grad else None,
+            )
+
+        def _fake_fc1(_op, x, w1, cu_offs, a_idx_i32, _calls=calls):
+            _calls["fc1"] += 1
+            return iqe_mod._ref_inkling2_fc1_softcapped_swiglu(x, w1, cu_offs[1:], a_idx_i32, target_dtype=x.dtype)
+
+        def _fake_dx2(op, grad_out, w2, preact, sw, cu_offs, a_idx_i32, _calls=calls):
+            _calls["dx2"] += 1
+            dh, ds, ap = iqe_mod._ref_inkling2_dsoftcapped_swiglu_concat(
+                grad_out, w2, preact, sw, cu_offs[1:], a_idx_i32
+            )
+            return dh, ds, ap if op.writes_aprime else None
+
+        with monkeypatch.context() as mp:
+            mp.setattr(smoe_mod, "supports_inkling2_quack_epilogue", lambda *_a, **_kw: True)
+            mp.setattr(smoe_mod, "resolve_inkling2_quack_epilogue", _fake_resolve)
+            mp.setattr(smoe_mod, "run_inkling2_fc1_swiglu_epilogue", _fake_fc1)
+            mp.setattr(smoe_mod, "run_inkling2_dx2_dswiglu_epilogue", _fake_dx2)
+            mp.setattr(smoe_mod, "_dswiglu_ds_bwd", _counting_bwd)
+
+            x_f = x_m.clone().requires_grad_(True)
+            tw_f = topk_w.clone().requires_grad_(True)
+            w1_f = w1_m.clone().requires_grad_(trainable_w2)
+            w2_f = w2_m.clone().requires_grad_(trainable_w2)
+            out_f = smoe_mod.inkling2_sonic_moe_experts(
+                x_f, topk_idx, tw_f, experts_per_rank=n_exp, gate_cap=4.0, up_cap=25.0, w1_param=w1_f, w2_param=w2_f
+            )
+            out_f.backward(cot_m)
+
+            assert calls == {"fc1": 1, "dx2": 1, "triton_bwd": 0}
+            torch.testing.assert_close(out_f.detach(), out_b.detach(), rtol=1e-4, atol=1e-4)
+            torch.testing.assert_close(x_f.grad, x_b.grad, rtol=1e-4, atol=1e-4)
+            torch.testing.assert_close(tw_f.grad, tw_b.grad, rtol=1e-4, atol=1e-4)
+            if trainable_w2:
+                torch.testing.assert_close(w1_f.grad, w1_b.grad, rtol=1e-4, atol=1e-4)
+                torch.testing.assert_close(w2_f.grad, w2_b.grad, rtol=1e-4, atol=1e-4)
+
+            # Tier-Offload overlap safety: active offload handle skips fused dx2 so PCIe H2D overlaps with fc2_dX.
+            class _FakeOffloadHandle:
+                def __init__(self, t):
+                    self._t = t.clone()
+                    self.prepared = False
+                    self.released = False
+
+                def prepare_backward(self):
+                    self.prepared = True
+
+                def wait_for_gpu(self):
+                    return self._t
+
+                def release_staging(self):
+                    self.released = True
+
+            class _FakeOffloadSession:
+                def __init__(self):
+                    self.last_handle = None
+
+                def enqueue_d2h(self, t):
+                    self.last_handle = _FakeOffloadHandle(t)
+                    return self.last_handle
+
+            off_sess = _FakeOffloadSession()
+            calls["fc1"] = calls["dx2"] = calls["triton_bwd"] = 0
+            mp.setattr(smoe_mod, "_OFFLOAD_SESSION_GETTER", lambda: off_sess)
+            x_o = x_m.clone().requires_grad_(True)
+            tw_o = topk_w.clone().requires_grad_(True)
+            out_o = smoe_mod.inkling2_sonic_moe_experts(
+                x_o,
+                topk_idx,
+                tw_o,
+                experts_per_rank=n_exp,
+                gate_cap=4.0,
+                up_cap=25.0,
+                w1_param=w1_m.clone().requires_grad_(False),
+                w2_param=w2_m.clone().requires_grad_(False),
+            )
+            out_o.backward(cot_m)
+            assert calls == {"fc1": 1, "dx2": 0, "triton_bwd": 1}
+            assert off_sess.last_handle is not None and off_sess.last_handle.prepared and off_sess.last_handle.released
+            torch.testing.assert_close(x_o.grad, x_b.grad, rtol=1e-4, atol=1e-4)
+            torch.testing.assert_close(tw_o.grad, tw_b.grad, rtol=1e-4, atol=1e-4)
 
 
 if __name__ == "__main__":

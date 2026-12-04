@@ -179,6 +179,7 @@ _SM90_QUACK_FAST_PROBE_PLAIN: tuple[_QuackTileConfig, ...] = (
 _SM90_QUACK_FAST_PROBE_GATHER: tuple[_QuackTileConfig, ...] = (
     _SM90_QUACK_BY_NAME["128x192_pp"],
     _QuackTileConfig("128x192_pp_c11", 128, 192, 1, 1, True),
+    _SM90_QUACK_TMA_GATHER_CFG,
 )
 _quack_sm90_plain_winner_cache: dict[tuple[Any, ...], _QuackDirectDecision] = {}
 
@@ -784,7 +785,7 @@ def _select_quack_direct_tile(
         )
         run_live_probe = (
             op_kind == "m"
-            and m_bucket > 64
+            and m_bucket >= 64
             and can_plain
             and aligned_16b
             and a.device.type == "cuda"
@@ -792,7 +793,7 @@ def _select_quack_direct_tile(
             and _quack_sm90_probe_enabled()
             and not capturing
         )
-        if m_bucket <= 64 or not can_plain or not aligned_16b:
+        if not can_plain or not aligned_16b or (m_bucket <= 64 and not run_live_probe):
             decision = _QuackDirectDecision("grouped_mm", None)
             label = "grouped_mm (zero-search small-M or alignment fallback)"
         elif run_live_probe and not gather_a:
@@ -831,39 +832,65 @@ def _select_quack_direct_tile(
                     n_dim=n_dim,
                     b_n_major=b_n_major,
                 )
-                if plain_dec.cfg is None:
-                    decision = _QuackDirectDecision("grouped_mm", None)
-                    label = f"grouped_mm ({summary})"
-                elif m_bucket < 512 or not can_gather:
-                    decision = _QuackDirectDecision("gather_then_direct", plain_dec.cfg)
-                    label = f"gather_i32+quack_direct/{plain_dec.cfg.name} ({summary})"
+                if not can_gather:
+                    if plain_dec.cfg is None:
+                        decision = _QuackDirectDecision("grouped_mm", None)
+                        label = f"grouped_mm ({summary})"
+                    else:
+                        decision = _QuackDirectDecision("gather_then_direct", plain_dec.cfg)
+                        label = f"gather_i32+quack_direct/{plain_dec.cfg.name} ({summary})"
                 else:
-                    # Large-M gather_a (8k+): compare gather_i32 + winning plain tile vs direct A_idx (c21/c11).
+                    # Head-to-head gather_a probe at all m_bkt >= 64 (1k/4k/8k/16k/32k): compare F.grouped_mm,
+                    # gather_rows_i32 + winning plain tile, and native QuACK A_idx gather (c21 / c11 / TMA gather).
                     perm_arg = lpt_perm if caps.supports_batch_permute else None
                     t0 = torch.cuda.Event(enable_timing=True)
                     t1 = torch.cuda.Event(enable_timing=True)
                     with torch.no_grad(), torch.amp.autocast("cuda", enabled=False):
                         ref_g = _ref_varlen_m(a, b, offs_i32, a_idx_i32)
-                        torch.cuda.synchronize(a.device)
-                        t0.record()
-                        for _ in range(3):
-                            sg = gather_rows_i32(a, a_idx_i32)
-                            _run_quack_direct_cached(
-                                plain_dec.cfg,
-                                sg,
-                                b,
-                                out_buf,
-                                direct_fns=caps.direct_fns,
-                                cu_seqlens_m=cu_seqlens,
-                                a_idx_i32=None,
-                                batch_idx_permute=perm_arg,
-                            )
-                        t1.record()
-                        torch.cuda.synchronize(a.device)
-                        best_ms_g = t0.elapsed_time(t1) / 3.0
-                        decision = _QuackDirectDecision("gather_then_direct", plain_dec.cfg)
-                        g_timings = [f"gather+{plain_dec.cfg.name}={best_ms_g * 1000.0:.1f}us"]
+                        decision = _QuackDirectDecision("grouped_mm", None)
+                        best_ms_g = float("inf")
+                        g_timings: list[str] = []
+                        if hasattr(F, "grouped_mm"):
+                            try:
+                                sg0 = gather_rows_i32(a, a_idx_i32)
+                                F.grouped_mm(sg0, b, offs=offs_i32)
+                                torch.cuda.synchronize(a.device)
+                                t0.record()
+                                for _ in range(3):
+                                    sg = gather_rows_i32(a, a_idx_i32)
+                                    F.grouped_mm(sg, b, offs=offs_i32)
+                                t1.record()
+                                torch.cuda.synchronize(a.device)
+                                gmm_ms_g = t0.elapsed_time(t1) / 3.0
+                                best_ms_g = gmm_ms_g
+                                g_timings.append(f"gather+gmm={gmm_ms_g * 1000.0:.1f}us")
+                            except Exception:
+                                pass
+                        if plain_dec.cfg is not None:
+                            torch.cuda.synchronize(a.device)
+                            t0.record()
+                            for _ in range(3):
+                                sg = gather_rows_i32(a, a_idx_i32)
+                                _run_quack_direct_cached(
+                                    plain_dec.cfg,
+                                    sg,
+                                    b,
+                                    out_buf,
+                                    direct_fns=caps.direct_fns,
+                                    cu_seqlens_m=cu_seqlens,
+                                    a_idx_i32=None,
+                                    batch_idx_permute=perm_arg,
+                                )
+                            t1.record()
+                            torch.cuda.synchronize(a.device)
+                            g_plain_ms = t0.elapsed_time(t1) / 3.0
+                            g_timings.append(f"gather+{plain_dec.cfg.name}={g_plain_ms * 1000.0:.1f}us")
+                            if g_plain_ms < best_ms_g:
+                                best_ms_g = g_plain_ms
+                                decision = _QuackDirectDecision("gather_then_direct", plain_dec.cfg)
                         for g_cfg in _SM90_QUACK_FAST_PROBE_GATHER:
+                            if g_cfg.use_tma_gather and a.stride(-1) != 1:
+                                continue
                             try:
                                 got_g = _run_quack_direct_cached(
                                     g_cfg,
