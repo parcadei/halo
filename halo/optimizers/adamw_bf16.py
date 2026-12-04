@@ -5,7 +5,6 @@ invisible to ATen and the low-precision weight cache keys on the counter."""
 import functools
 import logging
 import math
-import os
 import struct
 import weakref
 from collections import defaultdict
@@ -18,7 +17,7 @@ import triton.language as tl
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 
-from halo.env import env_flag
+from halo.env import env_flag, env_non_negative_int
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -107,6 +106,11 @@ def step_pipelined_expert_opt_enabled() -> bool:
     return env_flag("HALO_STEP_PIPELINED_EXPERT_OPT", True)
 
 
+def stable_adamw_launch_plan_enabled() -> bool:
+    """Opt-out switch for reusing validated fused-launch table layouts (on by default)."""
+    return env_flag("HALO_ADAMW_STABLE_LAUNCH_PLAN", True)
+
+
 def _cached_total_device_memory(device: torch.device) -> int:
     if device.type != "cuda" or not torch.cuda.is_available():
         return 0
@@ -137,13 +141,7 @@ def _pipe_max_programs(device: torch.device) -> int:
     Keep uncapped by default while preserving explicit ``HALO_ADAMW_PIPE_MAX_PROGRAMS`` tuning.
     """
     del device
-    raw = os.environ.get("HALO_ADAMW_PIPE_MAX_PROGRAMS")
-    if raw is not None and raw.strip() != "":
-        try:
-            return max(0, int(raw.strip()))
-        except ValueError:
-            pass
-    return 0
+    return env_non_negative_int("HALO_ADAMW_PIPE_MAX_PROGRAMS", 0)
 
 
 def _discover_expert_decoder_layers(model: torch.nn.Module) -> list[torch.nn.Module]:
@@ -1499,6 +1497,8 @@ class _StaticChunkLayout:
         "index",
         "last_hp0",
         "last_hp_seq",
+        "last_grad_offsets",
+        "last_seeds",
         "num_programs",
         "numels",
         "p_ptrs",
@@ -1539,6 +1539,8 @@ class _StaticChunkLayout:
         self.easq_ptrs = tuple(u.tensors[3].data_ptr() for u in updates)
         self.numels = tuple(u.tensors[0].numel() for u in updates)
         self.grad_elem_size = updates[0].tensors[1].element_size()
+        self.last_grad_offsets = index[_ROW_GRAD.value].tolist()
+        self.last_seeds = index[_ROW_SEED.value].tolist()
         self.num_programs = num_programs
         hp0 = updates[0].hparams
         if all(u.hparams is hp0 for u in updates):
@@ -1582,9 +1584,13 @@ class _StaticChunkLayout:
             seeds[i] = u.seed
 
         buf = self._buf
-        pack_row = self._pack_row_i64
-        pack_row(buf, self._seed_byte_off, *seeds)
-        pack_row(buf, self._grad_byte_off, *grad_offs)
+        reuse_dynamic_rows = stable_adamw_launch_plan_enabled()
+        if not reuse_dynamic_rows or seeds != self.last_seeds:
+            self._pack_row_i64(buf, self._seed_byte_off, *seeds)
+            self.last_seeds = seeds
+        if not reuse_dynamic_rows or grad_offs != self.last_grad_offsets:
+            self._pack_row_i64(buf, self._grad_byte_off, *grad_offs)
+            self.last_grad_offsets = grad_offs
         hp0 = updates[0].hparams
         if all(u.hparams is hp0 for u in updates):
             if self.last_hp0 != hp0:

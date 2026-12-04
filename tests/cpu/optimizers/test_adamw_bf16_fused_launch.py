@@ -1019,6 +1019,46 @@ def test_adamw_bf16_peak_vram_guard_in_flight_pool_and_mixed_group_packing(monke
     assert torch.equal(got_hp, exp_hp)
 
 
+def test_static_launch_plan_gate_and_dynamic_row_refresh(monkeypatch):
+    params = (torch.zeros(128, dtype=torch.bfloat16), torch.zeros(128, dtype=torch.bfloat16))
+    moments = tuple((torch.zeros_like(p), torch.zeros_like(p)) for p in params)
+    grads = torch.zeros(512, dtype=torch.bfloat16)
+
+    def update(i, offset, seed):
+        tensors = (params[i], grads[offset : offset + 128], *moments[i])
+        return _FusedUpdate(params[i], tensors, _HPARAMS, seed, _divisibility(tensors))
+
+    cache = {}
+    updates = [update(0, 0, 11), update(1, 128, 12)]
+    monkeypatch.setenv("HALO_ADAMW_STABLE_LAUNCH_PLAN", "0")
+    adamw_bf16._resolve_chunk_tables(updates, cache, ("bf16",), torch.device("cpu"))
+    layout = cache[("bf16",)]
+    pack_row = layout._pack_row_i64
+    packed_rows = []
+
+    def record_pack(buf, offset, *values):
+        packed_rows.append(offset)
+        pack_row(buf, offset, *values)
+
+    monkeypatch.setattr(layout, "_pack_row_i64", record_pack)
+    layout.try_refresh(updates)
+    assert len(packed_rows) == 2
+
+    monkeypatch.setenv("HALO_ADAMW_STABLE_LAUNCH_PLAN", "1")
+    packed_rows.clear()
+    shifted = [update(0, 128, 11), update(1, 256, 12)]
+    assert layout.try_refresh(shifted) is not None
+    assert packed_rows == []
+
+    changed = [shifted[0], update(1, 384, 13)]
+    index, hparams, programs, _ = layout.try_refresh(changed)
+    ref_index, ref_hparams, ref_programs = _launch_tables(changed)
+    assert len(packed_rows) == 2
+    assert torch.equal(index, ref_index)
+    assert torch.equal(hparams, ref_hparams)
+    assert programs == ref_programs
+
+
 _CAPPED_MARKER = "CAPPED_ADAMW_MISMATCHES:"
 _CAPPED_PROBE = f"""
 import os

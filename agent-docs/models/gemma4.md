@@ -62,6 +62,21 @@ ETP only shards the expert FFN weights (gate/up/down), leaving attention untouch
 
 `finalize_loaded_model()` (`halo/model_loading/finalization.py`), run by every load path, restores two buffers that meta-device init drops. A `_NON_PERSISTENT_FIXERS` fixer (`halo/model_loading/buffer_repair.py`) restores `embed_scale`, the `sqrt(hidden_dim)` scaled-word-embedding factor, from the `scalar_embed_scale` the embedding keeps beside it. The `_ROTARY_FIXERS` chain recomputes the per-layer-type RoPE `inv_freq` buffers, `full_attention_inv_freq` and `sliding_attention_inv_freq`, in FP32.
 
+### Device-owned receive counts
+
+The [device-count switch](../reference/configuration-reference.md#environment-variables) requires
+async ElasticBuffer within one NVLink domain, direct QuACK expert plans without gated epilogues,
+and an unpadded wire width. Bulk dispatch accepts up to 384 MiB of worst-case received activations
+and saved preactivations per layer.
+
+Above that guard, the parallel dense and expert forward can use two waves of 256-row cells with
+contiguous BF16 expert weights and autograd off. The 256 MiB transient payload budget reserves
+32 MiB for completion. Each cell returns its results before the next dispatch reuses storage.
+The budget excludes the existing DeepEP symmetric buffer and the layer's final output; it is not
+an allocator peak.
+Gradient-enabled calls above the bulk guard keep exact host counts so the expert weight gradient
+uses its original reduction order.
+
 ## Export
 
 An exported `config.json` states the full-attention layers' geometry as transformers 5.24's

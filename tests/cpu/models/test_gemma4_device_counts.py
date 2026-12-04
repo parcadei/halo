@@ -1,5 +1,6 @@
 """Gemma 4 dispatch ordering and capability agreement, without a CUDA device."""
 
+import contextlib
 import os
 from types import SimpleNamespace
 
@@ -31,6 +32,7 @@ class _ElasticBuffer:
     ):
         assert previous_event is not None and async_with_compute_stream and allocate_on_comm_stream
         assert not do_expand
+        self.capacity_seen = kwargs["num_max_tokens_per_rank"]
         self.calls.append("dispatch and poll" if do_cpu_sync is None else "dispatch without poll")
         return x, kwargs["topk_idx"], kwargs["topk_weights"], self.handle, object()
 
@@ -94,17 +96,29 @@ def test_dense_prefix_dispatch_order(monkeypatch, early_dense, device_counts, or
         torch.mm(x, dense_weight.T, out=output)
 
     recv_x, recv_ids, recv_scores, recv_handle, counts, _, _ = sonic._deepep_dispatch_async(
-        dispatcher, x, expert_ids, scores, allow_async=True, dense_head=dense_head, device_counts=device_counts
+        dispatcher,
+        x,
+        expert_ids,
+        scores,
+        allow_async=True,
+        dense_head=dense_head,
+        device_counts=device_counts,
+        bounded_rows=128 if device_counts else 0,
     )
 
     assert calls == order
+    assert dispatcher.backend.buffer.capacity_seen == (128 if device_counts else dispatcher.backend._arena.capacity)
     assert torch.equal(output, x @ dense_weight.T)
     assert recv_x is x and recv_ids is expert_ids and recv_scores is scores and recv_handle is handle
     assert counts == (None if device_counts else (2, 0))
 
 
-@pytest.mark.parametrize(("local_ready", "peer_ready"), [(False, True), (True, False), (True, True)])
-def test_device_count_admission_is_rank_uniform_and_cached(monkeypatch, local_ready, peer_ready):
+@pytest.mark.parametrize(
+    ("enabled", "local_ready", "peer_ready"),
+    [(True, False, True), (True, True, False), (True, True, True), (False, True, True)],
+)
+def test_device_count_admission_is_rank_uniform_and_cached(monkeypatch, enabled, local_ready, peer_ready):
+    monkeypatch.setenv("HALO_GEMMA4_DEVICE_RECV_COUNTS", str(int(enabled)))
     x = SimpleNamespace(
         is_cuda=True, device=torch.device("cuda", 0), dtype=torch.bfloat16, shape=(3, 16), element_size=lambda: 2
     )
@@ -123,11 +137,82 @@ def test_device_count_admission_is_rank_uniform_and_cached(monkeypatch, local_re
 
     dispatcher.dispatch_group.allreduce = allreduce
     for _ in range(2):
-        assert sonic._agree_device_counts(dispatcher, x, 2, 32, 2, allow_async=True) is (local_ready and peer_ready)
-    assert votes == [int(not local_ready)]
+        assert sonic._agree_device_counts(dispatcher, x, 2, 32, 2, allow_async=True) is (
+            enabled and local_ready and peer_ready
+        )
+    assert votes == [int(not (enabled and local_ready))]
     dispatcher.backend._arena.capacity *= 10000
     assert not sonic._agree_device_counts(dispatcher, x, 2, 32, 2, allow_async=True)
-    assert votes == [int(not local_ready)]
+    assert votes == [int(not (enabled and local_ready))]
+
+
+def test_device_count_ep8_waves_fit_both_credits():
+    # The bulk save is 880 MiB; even halving the layer would exceed the old guard.
+    waves = sonic._resolve_device_count_waves(4096, 8, 2816, 704, 8, 16)
+    assert waves == (range(0, 2048, 256), range(2048, 4096, 256))
+    assert sonic._resolve_device_count_waves(4096, 2, 2816, 704, 8, 64) is None
+    assert sonic._resolve_device_count_waves(4096, 8, 8192, 8192, 8, 16) is None
+    assert sonic._resolve_device_count_waves(4096, 8, 2816, 704, 17, 16) is None
+
+
+@pytest.mark.parametrize("local_rows", [0, 5, 7])
+def test_bounded_forward_retires_every_cell_and_preserves_live_rows(monkeypatch, local_rows):
+    calls = []
+    caller = SimpleNamespace(wait_stream=lambda stream: calls.append("caller waits"))
+    comm = SimpleNamespace(wait_stream=lambda stream: calls.append("comm waits"))
+    monkeypatch.setattr(sonic.torch.cuda, "current_stream", lambda device: caller)
+    monkeypatch.setattr(sonic.torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    handle = SimpleNamespace(
+        psum_num_recv_tokens_per_scaleup_rank=torch.zeros(2, dtype=torch.int32),
+        psum_num_recv_tokens_per_expert=torch.zeros(1, dtype=torch.int32),
+    )
+    buffer = SimpleNamespace(get_comm_stream=lambda: comm)
+    dispatcher = SimpleNamespace(backend=SimpleNamespace(buffer=buffer))
+    caps = sonic._DISABLED_QUACK_CAPS
+    x = (torch.arange(local_rows * 2, dtype=torch.bfloat16) / 10).view(local_rows, 2)
+    indices = torch.zeros((local_rows, 1), dtype=torch.long)
+    weights = torch.full((local_rows, 1), 0.75)
+    w1 = torch.tensor([[[0.25, 1.0], [0.25, 1.0]]], dtype=x.dtype)
+    w2 = torch.tensor([[[0.5, -0.5]]], dtype=x.dtype)
+
+    def dispatch(_dispatcher, tokens, expert_ids, scores, *, allow_async, device_counts, bounded_rows):
+        assert allow_async and device_counts and bounded_rows == tokens.shape[0] == 2
+        valid = expert_ids[:, 0] >= 0
+        assert not scores[~valid].any()
+        rows = int(valid.sum())
+        handle.psum_num_recv_tokens_per_scaleup_rank[-1] = rows
+        handle.psum_num_recv_tokens_per_expert[0] = rows
+        calls.append(("dispatch", rows))
+        return tokens, expert_ids, scores, handle, None, None, ()
+
+    def sort(expert_ids, scores, experts, *, receive_prefixes, **kwargs):
+        assert not kwargs["use_scratch"]
+        rows, ends = receive_prefixes
+        assert rows.item() == ends.item()
+        sorted_rows, sorted_scores, sorted_ids, offs, inverse = sonic._sort_routing(
+            expert_ids, scores, experts, (ends.item(),)
+        )
+        return None, sorted_rows.int(), sorted_scores, sorted_ids, offs, None, None, inverse
+
+    def combine(_dispatcher, output, scores, ticket, *, allow_async):
+        assert ticket is handle and allow_async
+        assert calls[-1][0] == "dispatch"
+        calls.append("complete")
+        return output, None, ()
+
+    expected = sonic.gemma4_sonic_moe_local(x, indices, weights, w1, w2)
+    monkeypatch.setattr(sonic, "_deepep_dispatch_async", dispatch)
+    monkeypatch.setattr(sonic, "_sort_routing_gemma4", sort)
+    monkeypatch.setattr(sonic, "_deepep_combine_async", combine)
+    with torch.no_grad():
+        actual = sonic._run_bounded_device_count_forward(
+            dispatcher, x, indices, weights, w1, w2, caps, 1, (range(0, 4, 2), range(4, 8, 2))
+        )
+    assert torch.equal(actual, expected)
+    expected_calls = ["comm waits"]
+    for start in range(0, 8, 2):
+        expected_calls += [("dispatch", min(2, max(0, local_rows - start))), "complete"]
+    assert calls == [*expected_calls, "caller waits"]
 
 
 @pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") != "1", reason="requires the Triton CPU interpreter")

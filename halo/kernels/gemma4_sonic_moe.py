@@ -76,6 +76,9 @@ _SCRATCH_MAX_SLACK_MULT = 4
 _SCRATCH_MIN_SHRINK_ROWS = 4096
 # Limit the worst-case saved receive and activation buffers, regardless of router skew.
 _MAX_DEVICE_COUNT_SAVE_BYTES = 384 * 1024**2
+_DEVICE_COUNT_ARENA_BYTES = 256 * 1024**2
+_DEVICE_COUNT_COMPLETION_BYTES = 32 * 1024**2
+_DEVICE_COUNT_CELL_ROWS = 256
 
 # Latched per-(device_idx, dtype) QuACK capability probe results.
 _quack_caps_cache: dict[tuple[int, torch.dtype], _QuackCaps] = {}
@@ -86,6 +89,7 @@ _quack_direct_checked: bool = False
 # Latched warmup keys: (device_idx, dtype, hidden, intermediate, num_local_experts, top_k).
 _warmed_sonic_keys: set[tuple[int, torch.dtype, int, int, int, int]] = set()
 _warmed_device_count_keys: set[tuple[int, torch.dtype, int, int, int, int]] = set()
+_warmed_device_count_transport: WeakKeyDictionary = WeakKeyDictionary()
 # Per-device 256-row bucketed scratch arenas for purely transient default-stream buffers.
 _moe_scratch_arenas: dict[int, _MoEScratchArena] = {}
 _device_count_agreement: WeakKeyDictionary = WeakKeyDictionary()
@@ -855,6 +859,7 @@ def _sort_routing_gemma4(
     need_lpt: bool,
     need_tok_i32: bool,
     need_tok_i64: bool,
+    use_scratch: bool = True,
 ) -> tuple[
     torch.Tensor | None,
     torch.Tensor | None,
@@ -894,13 +899,13 @@ def _sort_routing_gemma4(
         experts_c = experts if experts.is_contiguous() else experts.contiguous()
         weights_c = weights if weights.is_contiguous() else weights.contiguous()
 
-        hist = _scratch_tensor(device, "sort_hist", n_blocks, e_pad, torch.int32)
-        shift = _scratch_tensor(device, "sort_shift", n_blocks, e_pad, torch.int32)
+        hist = _scratch_tensor(device, "sort_hist" if use_scratch else None, n_blocks, e_pad, torch.int32)
+        shift = _scratch_tensor(device, "sort_shift" if use_scratch else None, n_blocks, e_pad, torch.int32)
         cu_seqlens = torch.empty((num_local_experts + 1,), dtype=torch.int32, device=device)
         offs = torch.empty((num_local_experts,), dtype=torch.int32, device=device)
         compute_lpt = bool(need_lpt and n_valid > 0)
         lpt_perm = torch.empty((num_local_experts,), dtype=torch.int32, device=device) if compute_lpt else None
-        ok = _scratch_tensor(device, "sort_ok", 1, 1, torch.int32).reshape(1)
+        ok = _scratch_tensor(device, "sort_ok" if use_scratch else None, 1, 1, torch.int32).reshape(1)
 
         block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
         _gemma4_route_hist_kernel[(n_blocks,)](experts_c, hist, valid_rows, n_rows, num_local_experts, **block)
@@ -4658,6 +4663,7 @@ def _agree_device_counts(
     num_local_experts: int,
     *,
     allow_async: bool,
+    bounded_rows: int = 0,
 ) -> bool:
     """Once per EP group and expert layout, agree on the capacity-shaped dispatch ABI."""
     if not x.is_cuda or dispatcher.spans_domains:
@@ -4668,17 +4674,20 @@ def _agree_device_counts(
     backend = dispatcher.backend
     if not _is_elastic_backend(backend):
         return False
-    receive_capacity = backend._arena.capacity * dispatcher.ep_size
+    if bounded_rows > backend._arena.capacity:
+        return False
+    receive_capacity = (bounded_rows or backend._arena.capacity) * dispatcher.ep_size
     saved_bytes = receive_capacity * (x.shape[-1] + 2 * intermediate * top_k) * x.element_size()
-    if not 0 < saved_bytes <= _MAX_DEVICE_COUNT_SAVE_BYTES:
+    if not bounded_rows and not 0 < saved_bytes <= _MAX_DEVICE_COUNT_SAVE_BYTES:
         return False
 
     agreed = _device_count_agreement.setdefault(group, {})
-    key = (x.dtype, x.shape[-1], intermediate, top_k, num_local_experts)
+    key = (x.dtype, x.shape[-1], intermediate, top_k, num_local_experts, bool(bounded_rows))
     if key not in agreed:
         spec = _inspect_buffer_async_spec(type(backend.buffer))
         eligible = (
-            allow_async
+            env_flag("HALO_GEMMA4_DEVICE_RECV_COUNTS")
+            and allow_async
             and not getattr(backend, "_needs_pad", True)
             and (x.device.index, x.dtype, x.shape[-1], intermediate, num_local_experts, top_k)
             in _warmed_device_count_keys
@@ -4687,6 +4696,7 @@ def _agree_device_counts(
             and spec.dispatch_has_alloc_comm
             and spec.combine_has_alloc_comm
             and spec.dispatch_has_cpu_sync
+            and (not bounded_rows or callable(getattr(backend.buffer, "get_comm_stream", None)))
         )
         veto = torch.tensor(int(not eligible), dtype=torch.int32, device=x.device)
         group.allreduce([veto]).wait()
@@ -4694,6 +4704,37 @@ def _agree_device_counts(
         if env_flag("HALO_GEMMA4_DEVICE_RECV_COUNTS") and not agreed[key]:
             logger.info("Gemma 4 device receive counts unavailable on this EP group; using exact host counts")
     return agreed[key] and allow_async
+
+
+def _device_count_cell_fits(ep_size: int, hidden: int, intermediate: int, top_k: int, local_experts: int) -> bool:
+    rows = _DEVICE_COUNT_CELL_ROWS
+    received = ep_size * rows
+    # Charge all routed operands even though gate/up dies before FC2. Metadata includes the DeepEP
+    # handle, sort maps and padded histograms. The pre-existing symmetric buffer is outside this loan.
+    metadata = 64 * (received + rows) * top_k + 16 * received * _next_power_of_2(local_experts)
+    work = 2 * ((received + rows) * hidden + received * top_k * (3 * intermediate + hidden)) + metadata
+    completion = (received + rows) * (2 * hidden + 4 * top_k)
+    return (
+        0 < top_k <= local_experts
+        and work <= _DEVICE_COUNT_ARENA_BYTES - _DEVICE_COUNT_COMPLETION_BYTES
+        and completion <= _DEVICE_COUNT_COMPLETION_BYTES
+    )
+
+
+def _resolve_device_count_waves(
+    capacity: int, ep_size: int, hidden: int, intermediate: int, top_k: int, local_experts: int
+) -> tuple[range, range] | None:
+    """Plan two fixed waves if bulk saves exceed their guard and one cell fits both credits."""
+    if capacity <= _DEVICE_COUNT_CELL_ROWS:
+        return None
+    if 2 * ep_size * capacity * (hidden + 2 * intermediate * top_k) <= _MAX_DEVICE_COUNT_SAVE_BYTES:
+        return None
+    if not _device_count_cell_fits(ep_size, hidden, intermediate, top_k, local_experts):
+        return None
+    rows = _DEVICE_COUNT_CELL_ROWS
+    cells = _cdiv(capacity, rows)
+    boundary = _cdiv(cells, 2) * rows
+    return range(0, boundary, rows), range(boundary, cells * rows, rows)
 
 
 def _deepep_dispatch_async(
@@ -4705,6 +4746,7 @@ def _deepep_dispatch_async(
     allow_async: bool,
     dense_head: Callable[[], None] | None = None,
     device_counts: bool = False,
+    bounded_rows: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Any, tuple[int, ...] | None, Any, tuple[Any, ...]]:
     """Launch DeepEP dispatch asynchronously when supported; returns
     ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts, event, keepalive)``."""
@@ -4730,7 +4772,7 @@ def _deepep_dispatch_async(
                 "topk_idx": idx_c,
                 "topk_weights": w_c,
                 "num_experts": backend._d.num_experts,
-                "num_max_tokens_per_rank": backend._arena.capacity,
+                "num_max_tokens_per_rank": bounded_rows or backend._arena.capacity,
                 "num_sms": backend._resolved_num_sms,
                 "num_qps": _deepep_num_qps(),
                 "previous_event": buf.capture(),
@@ -4848,6 +4890,111 @@ def _deepep_combine_async(
 
     combined_x = backend.combine_forward(x_c, w_c, handle)
     return combined_x, None, ()
+
+
+def _warm_device_count_transport(dispatcher: Any, x: torch.Tensor, top_k: int) -> None:
+    """Collectively load the fixed-cell transport variant before the first routed dispatch."""
+    backend = dispatcher.backend
+    warmed = _warmed_device_count_transport.setdefault(dispatcher.dispatch_group, set())
+    key = (x.shape[-1], top_k, backend._d.num_experts, backend._resolved_num_sms, _deepep_num_qps())
+    if key in warmed:
+        return
+    rows = _DEVICE_COUNT_CELL_ROWS
+    inputs = x.new_zeros((rows, x.shape[-1]))
+    indices = torch.full((rows, top_k), -1, dtype=torch.long, device=x.device)
+    weights = torch.zeros((rows, top_k), dtype=torch.float32, device=x.device)
+    recv_x, _, recv_weights, handle, _, dispatch_done, dispatch_inputs = _deepep_dispatch_async(
+        dispatcher, inputs, indices, weights, allow_async=True, device_counts=True, bounded_rows=rows
+    )
+    _wait_deepep_event(dispatch_done)
+    _, combine_done, combine_inputs = _deepep_combine_async(dispatcher, recv_x, recv_weights, handle, allow_async=True)
+    _wait_deepep_event(combine_done)
+    del dispatch_inputs, combine_inputs
+    warmed.add(key)
+
+
+def _run_device_count_cell(
+    dispatcher: Any,
+    x: torch.Tensor,
+    indices: torch.Tensor,
+    weights: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    caps: _QuackCaps,
+    local_experts: int,
+    output: torch.Tensor,
+    *,
+    cell_rows: int,
+) -> None:
+    live_rows = x.shape[0]
+    if live_rows < cell_rows:
+        pad = (0, 0, 0, cell_rows - live_rows)
+        x, indices, weights = F.pad(x, pad), F.pad(indices, pad, value=-1), F.pad(weights, pad)
+    recv_x, recv_idx, recv_weights, handle, _, dispatch_done, inputs = _deepep_dispatch_async(
+        dispatcher, x, indices, weights, allow_async=True, device_counts=True, bounded_rows=cell_rows
+    )
+    _wait_deepep_event(dispatch_done)
+    _, token_idx, scores, _, offs, cu, lpt, inverse = _sort_routing_gemma4(
+        recv_idx,
+        recv_weights,
+        local_experts,
+        receive_prefixes=(handle.psum_num_recv_tokens_per_scaleup_rank[-1:], handle.psum_num_recv_tokens_per_expert),
+        need_cu=True,
+        need_lpt=caps.need_lpt,
+        need_tok_i32=True,
+        need_tok_i64=False,
+        use_scratch=False,
+    )
+    gate_up = _varlen_m_gemm(recv_x, w1, offs, cu, lpt, caps, sorted_token_idx_i32=token_idx, op_kind="fc1")
+    gated = _geglu_tanh_fwd(gate_up, valid_rows=offs[-1:])
+    del gate_up
+    down = _varlen_m_gemm(gated, w2, offs, cu, lpt, caps, op_kind="fc2")
+    del gated
+    routed = _sonic_gather_reduce(down, inverse, scores)
+    del down
+    combined, complete, returns = _deepep_combine_async(dispatcher, routed, recv_weights, handle, allow_async=True)
+    _wait_deepep_event(complete)
+    output.copy_(combined[:live_rows])
+    del inputs, returns
+
+
+def _run_bounded_device_count_forward(
+    dispatcher: Any,
+    x: torch.Tensor,
+    indices: torch.Tensor,
+    weights: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    caps: _QuackCaps,
+    local_experts: int,
+    waves: tuple[range, range],
+) -> torch.Tensor:
+    output = torch.empty_like(x, memory_format=torch.contiguous_format)
+    caller_stream = torch.cuda.current_stream(x.device)
+    comm_stream = dispatcher.backend.buffer.get_comm_stream()
+    comm_stream.wait_stream(caller_stream)
+    # One stream owns the temporary storage. Each cell uses its reserved return credit before
+    # the next dispatch can reuse the data credit, even on a rank with no local rows.
+    try:
+        with torch.cuda.stream(comm_stream):
+            for wave in waves:
+                for start in wave:
+                    cell = slice(start, start + wave.step)
+                    _run_device_count_cell(
+                        dispatcher,
+                        x[cell],
+                        indices[cell],
+                        weights[cell],
+                        w1,
+                        w2,
+                        caps,
+                        local_experts,
+                        output[cell],
+                        cell_rows=wave.step,
+                    )
+    finally:
+        caller_stream.wait_stream(comm_stream)
+    return output
 
 
 def _deepep_combine_bwd_async(
@@ -5521,6 +5668,7 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
         perf_ctx: Callable[[str], contextlib.AbstractContextManager] | None,
         split_dense: bool = True,
         pre_expert_gemm_hook: Callable[[], Any] | None = None,
+        allow_bounded: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         perf = perf_ctx if perf_ctx is not None else contextlib.nullcontext
         compute_dtype = experts_in.dtype
@@ -5552,7 +5700,71 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
                 torch.mm(x_mlp, wg_c.T, out=gate_full)
                 torch.mm(x_mlp, wu_c.T, out=up_full)
 
+        def dense_tail() -> None:
+            if do_split:
+                _dense_mlp_slice_fwd(x_mlp[t0:], wg_c, wu_c, wd_c, gate_full[t0:], up_full[t0:], mlp_out[t0:])
+            elif n_tok > 0:
+                act_full = _geglu_tanh_split_fwd(gate_full, up_full, scratch_slot="mlp_act")
+                torch.mm(act_full, wd_c.T, out=mlp_out)
+
         caps = _get_quack_caps(experts_in.device, compute_dtype)
+        if (
+            use_async
+            and experts_in.is_cuda
+            and not dispatcher.spans_domains
+            and _is_elastic_backend(dispatcher.backend)
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            hidden, intermediate, top_k = experts_in.shape[-1], w2.shape[1], top_k_index.shape[1]
+            if _device_count_cell_fits(
+                dispatcher.ep_size, hidden, intermediate, top_k, num_local_experts
+            ) and _agree_device_counts(
+                dispatcher,
+                experts_in,
+                top_k,
+                intermediate,
+                num_local_experts,
+                allow_async=(
+                    compute_dtype == w1.dtype == w2.dtype == torch.bfloat16
+                    and w1.is_contiguous()
+                    and w2.is_contiguous()
+                    and _supports_device_count_math(caps)
+                ),
+                bounded_rows=_DEVICE_COUNT_CELL_ROWS,
+            ):
+                _warm_device_count_transport(dispatcher, experts_in, top_k)
+                waves = (
+                    _resolve_device_count_waves(
+                        dispatcher.backend._arena.capacity,
+                        dispatcher.ep_size,
+                        hidden,
+                        intermediate,
+                        top_k,
+                        num_local_experts,
+                    )
+                    if allow_bounded
+                    else None
+                )
+            else:
+                waves = None
+            if waves is not None:
+                dense_head()
+                if pre_expert_gemm_hook is not None:
+                    pre_expert_gemm_hook()
+                combined_x = _run_bounded_device_count_forward(
+                    dispatcher,
+                    experts_in,
+                    top_k_index,
+                    top_k_weights,
+                    w1,
+                    w2,
+                    caps,
+                    num_local_experts,
+                    waves,
+                )
+                dense_tail()
+                return combined_x, mlp_out
+
         device_counts = has_ep and _agree_device_counts(
             dispatcher,
             experts_in,
@@ -5686,12 +5898,7 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
             combine_evt = None
             c_keep = ()
 
-        if do_split:
-            _dense_mlp_slice_fwd(x_mlp[t0:], wg_c, wu_c, wd_c, gate_full[t0:], up_full[t0:], mlp_out[t0:])
-        elif n_tok > 0:
-            act_full = _geglu_tanh_split_fwd(gate_full, up_full, scratch_slot="mlp_act")
-            torch.mm(act_full, wd_c.T, out=mlp_out)
-            del act_full
+        dense_tail()
 
         _wait_deepep_event(combine_evt)
         if combine_evt is not None:
@@ -6062,6 +6269,7 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -6361,6 +6569,7 @@ def gemma4_parallel_ffn_forward(
         eff_perf,
         split_dense,
         pre_expert_gemm_hook,
+        not torch.is_grad_enabled(),  # The expert dW kernels need the bulk reduction order.
     )
 
 
