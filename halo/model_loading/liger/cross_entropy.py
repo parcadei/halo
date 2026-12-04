@@ -152,19 +152,14 @@ def _prepare_compacted_targets(
     source = shift_labels if shift_labels is not None else labels
     assert source is not None
     if (
-        shift_labels is None
-        and ignore_index == LABEL_IGNORE_INDEX
-        and (labels_shape is None or labels_shape == tuple(source.shape))
-        and isinstance(valid_indices, torch.Tensor)
-        and isinstance(valid_targets, torch.Tensor)
-        and valid_indices.ndim == 1
-        and valid_indices.shape == valid_targets.shape
-        and valid_indices.dtype == valid_targets.dtype == torch.long
-        and valid_indices.device == valid_targets.device == source.device
-        and valid_indices.numel() <= source.numel()
+        shift_labels is not None
+        or ignore_index != LABEL_IGNORE_INDEX
+        or (labels_shape is not None and labels_shape != tuple(source.shape))
     ):
-        return source.numel(), valid_indices, valid_targets
-    indices, targets = compact_lce_targets(source, shift=shift_labels is None, ignore_index=ignore_index)
+        valid_indices = valid_targets = None
+    indices, targets = compact_lce_targets(
+        source, shift=shift_labels is None, ignore_index=ignore_index, precomputed=(valid_indices, valid_targets)
+    )
     return source.numel(), indices, targets
 
 

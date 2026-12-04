@@ -92,8 +92,9 @@ The conv runs `causal_conv1d`, which takes `seq_idx` on CUDA. Under reentrant ch
 
 On stable, uncheckpointed BF16 CUDA batches, Halo can capture each unsharded Mamba mixer once. Each mixer copies the
 live weights and document markers into its own buffers before replay. A resolved padding mask, unsupported mixer,
-or failed capture leaves that mixer on the eager path; attention and collectives stay outside the graphs. The run log
-reports captures, skip reasons and the first forward and backward replay counts per rank. See
+or failed capture leaves that mixer on the eager path. A forward also runs eagerly while an earlier one still holds
+the mixer's graph buffers for backward. Attention and collectives stay outside the graphs. The run log reports
+captures, skip reasons and the first forward and backward replay counts per rank. See
 [Environment variables](../reference/configuration-reference.md#environment-variables) for the token limit and opt-out.
 
 **Throughput.** The scan is the bottleneck. At `ep8` on 8× B300, the tower's forward and backward alone, with no optimizer or FSDP2 reduce, stay flat with length:
@@ -121,7 +122,8 @@ On single-node ElasticBuffer, the opt-in device-count path submits fresh BF16 di
 counters. It budgets for worst-case receive rows and the compact copies before choosing that path. Oversize
 dispatches keep the host-count path. A dedicated stream stages the device prefixes while the first half
 of the shared experts runs. A new device-count dispatch claims the credit only after the preceding
-slab's live-row copies finish. Grouped GEMM still waits for the counts, and backward retains only the live rows.
+slab's live-row copies finish. Halo checks the expert prefix and receive slab before updating the dispatch handle.
+Grouped GEMM still waits for the counts, and backward retains only the live rows.
 Set the switch uniformly across the EP group for GPU A/B runs. See
 [Environment variables](../reference/configuration-reference.md#environment-variables).
 

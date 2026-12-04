@@ -65,5 +65,41 @@ def test_mismatched_labels_shape_recomputes_compacted_targets():
     assert actual_targets.tolist() == [11, 13]
 
 
+@pytest.mark.parametrize(
+    ("change", "expected_indices", "expected_targets"),
+    [
+        ("mask_all", [], []),
+        ("out_of_bounds", [0, 2], [11, 13]),
+        ("negative", [0, 2], [11, 13]),
+        ("duplicate", [0, 2], [11, 13]),
+        ("target_edit", [0, 2], [11, 29]),
+        ("same_shape_replacement", [1], [19]),
+    ],
+)
+def test_precomputed_targets_must_match_live_labels(change, expected_indices, expected_targets):
+    labels = torch.tensor([[-100, 11, -100, 13]])
+    indices, targets = compact_lce_targets(labels)
+    shape = tuple(labels.shape)
+    if change == "mask_all":
+        labels.fill_(-100)
+    elif change == "out_of_bounds":
+        indices[-1] = labels.numel()
+    elif change == "negative":
+        indices[0] = -1
+    elif change == "duplicate":
+        indices[-1] = indices[0]
+        targets[-1] = targets[0]
+    elif change == "target_edit":
+        labels[0, -1] = 29
+    else:
+        labels = torch.tensor([[-100, -100, 19, -100]])
+
+    rows, actual_indices, actual_targets = _prepare_compacted_targets(labels, None, -100, indices, targets, shape)
+
+    assert rows == labels.numel()
+    assert actual_indices.tolist() == expected_indices
+    assert actual_targets.tolist() == expected_targets
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

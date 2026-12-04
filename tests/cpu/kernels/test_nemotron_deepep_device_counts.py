@@ -46,6 +46,7 @@ def test_deferred_receive_rows_compacts_capacity_and_updates_cached_handle(monke
         host_payload=torch.tensor([4, 4, 10, 7], dtype=torch.int32),
         ready=ready,
         handle=handle,
+        expected_experts=3,
         progress_lane=SimpleNamespace(record_retirement=lambda: retirement.append("retired")),
     )
     recv_x = torch.arange(80, dtype=torch.bfloat16).view(10, 8)
@@ -70,8 +71,50 @@ def test_deferred_receive_rows_compacts_capacity_and_updates_cached_handle(monke
     assert handle.num_recv_tokens_per_expert_list == [4, 0, 6]
 
 
-@pytest.mark.parametrize("scaleout_ranks", (1, 2))
-def test_dispatch_queues_shared_work_after_staging_only_with_direct_device_counts(monkeypatch, scaleout_ranks):
+@pytest.mark.parametrize(
+    ("payload", "error"), [([1, 7], "arity"), ([7, 15, 7], "slot range"), ([0, 0, 11], "allocated receive slab")]
+)
+def test_deferred_receive_rows_rejects_bad_counts_before_mutating_handle(payload, error):
+    metadata = torch.zeros((10, 3), dtype=torch.int32)
+    handle = SimpleNamespace(recv_src_metadata=metadata)
+    deferred = _DeferredReceiveCounts(
+        host_payload=torch.tensor(payload, dtype=torch.int32),
+        ready=_SynchronousEvent(),
+        handle=handle,
+        expected_experts=2,
+    )
+    with pytest.raises(RuntimeError, match=error):
+        _resolve_deferred_receive_rows(
+            torch.zeros((10, 4)),
+            torch.zeros((10, 2), dtype=torch.long),
+            torch.zeros((10, 2)),
+            deferred,
+        )
+    assert handle.recv_src_metadata is metadata
+    assert not hasattr(handle, "num_recv_tokens")
+    assert not hasattr(handle, "num_recv_tokens_per_expert_list")
+
+
+def test_deferred_receive_rows_rejects_mismatched_operand_rows():
+    deferred = _DeferredReceiveCounts(
+        host_payload=torch.tensor([1, 1], dtype=torch.int32),
+        ready=_SynchronousEvent(),
+        handle=SimpleNamespace(recv_src_metadata=torch.zeros((2, 3), dtype=torch.int32)),
+        expected_experts=1,
+    )
+    with pytest.raises(RuntimeError, match="row counts"):
+        _resolve_deferred_receive_rows(
+            torch.zeros((2, 4)),
+            torch.zeros((1, 1), dtype=torch.long),
+            torch.zeros((2, 1)),
+            deferred,
+        )
+
+
+@pytest.mark.parametrize(("scaleout_ranks", "input_rows", "weight_rows"), [(1, 1, 1), (2, 1, 1), (1, 2, 1), (1, 1, 2)])
+def test_dispatch_queues_shared_work_after_staging_only_with_direct_device_counts(
+    monkeypatch, scaleout_ranks, input_rows, weight_rows
+):
     launches = []
     pending = object()
     handle = SimpleNamespace(num_recv_tokens_per_expert_list=[1])
@@ -79,12 +122,12 @@ def test_dispatch_queues_shared_work_after_staging_only_with_direct_device_count
         is_cuda=True,
         device=torch.device("cuda", 0),
         dtype=torch.bfloat16,
-        shape=(1, 8),
+        shape=(input_rows, 8),
         element_size=lambda: 2,
         is_contiguous=lambda: True,
     )
     indices = torch.zeros((1, 1), dtype=torch.long)
-    weights = torch.ones((1, 1))
+    weights = torch.ones((weight_rows, 1))
 
     class ElasticBuffer:
         num_scaleout_ranks = scaleout_ranks
@@ -105,8 +148,9 @@ def test_dispatch_queues_shared_work_after_staging_only_with_direct_device_count
             launches.append(("dispatch", do_cpu_sync))
             return input, indices, weights, handle, object()
 
-    def stage(actual_handle, event):
+    def stage(actual_handle, event, *, expected_experts):
         assert actual_handle is handle
+        assert expected_experts == 1
         launches.append("stage")
         return pending
 
@@ -131,7 +175,7 @@ def test_dispatch_queues_shared_work_after_staging_only_with_direct_device_count
         on_captured=lambda: launches.append("shared"),
     )
 
-    if scaleout_ranks == 1:
+    if scaleout_ranks == input_rows == weight_rows == 1:
         assert launches == [("dispatch", False), "stage", "shared"]
         assert result is pending
     else:
@@ -174,20 +218,21 @@ def test_device_count_credit_requires_a_bounded_arena_and_progress_lane(monkeypa
         element_size=lambda: 2,
     )
     idx = torch.zeros((256, 8), dtype=torch.int32)
+    weights = torch.ones((256, 8))
     monkeypatch.setenv("HALO_NEMOTRON_DEVICE_RECEIVE_COUNTS", "1")
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     spec = nemotron_sonic_moe._inspect_buffer_async_spec(ElasticBuffer)
 
-    assert not nemotron_sonic_moe._device_count_dispatch_allowed(dispatcher, x, idx, spec=spec)
+    assert nemotron_sonic_moe._resolve_device_count_experts(dispatcher, x, idx, weights, spec=spec) is None
 
     # The slab alone fits at this capacity, but not with the completion headroom.
     backend._arena.capacity = 1800
-    assert not nemotron_sonic_moe._device_count_dispatch_allowed(dispatcher, x, idx, spec=spec)
+    assert nemotron_sonic_moe._resolve_device_count_experts(dispatcher, x, idx, weights, spec=spec) is None
 
     backend._arena.capacity = 256
-    assert nemotron_sonic_moe._device_count_dispatch_allowed(dispatcher, x, idx, spec=spec)
+    assert nemotron_sonic_moe._resolve_device_count_experts(dispatcher, x, idx, weights, spec=spec) == 8
     backend._resolved_num_sms = 1
-    assert not nemotron_sonic_moe._device_count_dispatch_allowed(dispatcher, x, idx, spec=spec)
+    assert nemotron_sonic_moe._resolve_device_count_experts(dispatcher, x, idx, weights, spec=spec) is None
 
 
 def test_device_count_is_disabled_before_cuda_geometry_when_flag_is_off(monkeypatch):
@@ -198,7 +243,9 @@ def test_device_count_is_disabled_before_cuda_geometry_when_flag_is_off(monkeypa
 
     dispatcher = SimpleNamespace(_noop=False, backend=SimpleNamespace(buffer=Buffer()))
     spec = SimpleNamespace(can_async_dispatch=True, dispatch_has_cpu_sync=True, dispatch_has_alloc_comm=True)
-    assert not nemotron_sonic_moe._device_count_dispatch_allowed(dispatcher, object(), object(), spec=spec)
+    assert (
+        nemotron_sonic_moe._resolve_device_count_experts(dispatcher, object(), object(), object(), spec=spec) is None
+    )
 
 
 def test_next_device_count_dispatch_waits_for_retirement_before_allocating(monkeypatch):
@@ -251,7 +298,7 @@ def test_next_device_count_dispatch_waits_for_retirement_before_allocating(monke
     monkeypatch.setenv("HALO_NEMOTRON_DEVICE_RECEIVE_COUNTS", "1")
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(
-        nemotron_sonic_moe, "_stage_device_receive_counts", lambda *_: calls.append("stage") or object()
+        nemotron_sonic_moe, "_stage_device_receive_counts", lambda *_, **__: calls.append("stage") or object()
     )
 
     nemotron_sonic_moe._deepep_dispatch_async(
@@ -263,3 +310,7 @@ def test_next_device_count_dispatch_waits_for_retirement_before_allocating(monke
     )
 
     assert calls == ["retired", "dispatch", "stage"]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

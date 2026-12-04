@@ -97,7 +97,7 @@ logger = logging.getLogger(__name__)
 
 def _attach_lce_target_metadata(trainer, *, is_vlm: bool) -> None:
     """Attach host-built compacted targets only to a supported Nemotron FLCE text run."""
-    if is_vlm or not env_flag("HALO_LCE_CPU_TARGETS", True):
+    if is_vlm or not env_flag("HALO_LCE_CPU_TARGETS"):
         return
     config = getattr(trainer.model, "config", None)
     if not getattr(trainer.model.forward, "_halo_lce_target_metadata", False):
@@ -108,12 +108,14 @@ def _attach_lce_target_metadata(trainer, *, is_vlm: bool) -> None:
     if parallelism.is_cp_mode or parallelism.is_pp_mode:
         return
     accelerator = trainer.accelerator
+    eval_dataset = trainer.eval_dataset
+    eval_splits = eval_dataset.values() if isinstance(eval_dataset, dict) else (eval_dataset,)
     if (
         accelerator.split_batches
         or accelerator.dispatch_batches is True
         or (
             accelerator.dispatch_batches is None
-            and any(isinstance(dataset, IterableDataset) for dataset in (trainer.train_dataset, trainer.eval_dataset))
+            and any(isinstance(dataset, IterableDataset) for dataset in (trainer.train_dataset, *eval_splits))
         )
     ):
         return

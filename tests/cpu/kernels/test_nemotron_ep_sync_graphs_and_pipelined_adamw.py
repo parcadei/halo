@@ -3,6 +3,7 @@ QuACK gemm_dact multi-contract probing, cross-layer deferred dW1 overlap, and st
 
 from __future__ import annotations
 
+import gc
 import types
 
 import pytest
@@ -479,6 +480,52 @@ def test_mamba_graph_slot_does_not_overwrite_an_in_flight_forward():
     ):
         torch.testing.assert_close(output, reference, rtol=0, atol=0)
         torch.testing.assert_close(hidden.grad, expected_hidden.grad, rtol=0, atol=0)
+
+
+def test_mamba_graph_slot_survives_retained_backward():
+    block = _MockMambaBlock(4)
+    runner = NemotronMambaGraphRunner(_MockMambaMixer, allow_cpu_for_test=True)
+    first, second = (torch.randn(1, 16, 4, requires_grad=True) for _ in range(2))
+
+    def model(hidden):
+        with runner.step_scope([block], batch_size=1, seq_len=16, device=hidden.device, all_tier_0=True):
+            return runner.run_mixer(block.mixer, hidden, None, block.mixer.eager_body)
+
+    model(first)
+    loss = model(first).sum()
+    (expected,) = torch.autograd.grad(block.mixer.eager_body(first, None).sum(), first)
+    loss.backward(retain_graph=True)
+    torch.testing.assert_close(first.grad, expected)
+    first.grad = None
+    second_loss = model(second).sum()
+    loss.backward()
+
+    assert runner.replays_completed == 1
+    assert runner.backward_replays_completed == 2
+    torch.testing.assert_close(first.grad, expected)
+    second_loss.backward()
+    model(second).sum().backward()
+    assert runner.replays_completed == 2
+
+
+def test_mamba_graph_slot_releases_abandoned_forward():
+    block = _MockMambaBlock(4)
+    runner = NemotronMambaGraphRunner(_MockMambaMixer, allow_cpu_for_test=True)
+    hidden = torch.randn(1, 16, 4, requires_grad=True)
+
+    def model():
+        with runner.step_scope([block], batch_size=1, seq_len=16, device=hidden.device, all_tier_0=True):
+            return runner.run_mixer(block.mixer, hidden, None, block.mixer.eager_body)
+
+    model()
+    abandoned_loss = model().sum()
+    assert runner.replays_completed == 1
+    del abandoned_loss
+    gc.collect()
+
+    model().sum().backward()
+    assert runner.replays_completed == 2
+    assert runner.backward_replays_completed == 1
 
 
 def test_mamba_graph_runner_no_grad_eval_does_not_consume_or_retire_slots():
@@ -1165,3 +1212,7 @@ def test_split_sandwich_pre_dispatch_overlap_and_culpt_pack(monkeypatch):
     torch.testing.assert_close(x_ss.grad, x_ref.grad, atol=5e-2, rtol=5e-2)
     torch.testing.assert_close(wsu_ss.grad, wsu_ref.grad, atol=5e-2, rtol=5e-2)
     torch.testing.assert_close(wsd_ss.grad, wsd_ref.grad, atol=5e-2, rtol=5e-2)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

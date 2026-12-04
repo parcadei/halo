@@ -9,12 +9,14 @@ import datasets
 import pytest
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
-from transformers import Qwen3Config
+from transformers import PretrainedConfig, Qwen3Config
 
 PartialState()
 
 from halo.data.collators.padded import DataCollatorForLanguageModelingWithVarlen
-from scripts.training.sft import _prepare_text_data
+from halo.data.collators.target_metadata import LCELabelMetadataCollator
+from halo.model_loading.liger.dispatch import LIGER_APPLIED_CONFIG_ATTR
+from scripts.training.sft import _attach_lce_target_metadata, _prepare_text_data
 from tests.common.models import QWEN3_0_6B, TINY_QWEN3_CONFIG
 from tests.common.packed_flash_varlen import VARLEN_KEYS
 from tests.common.tokenizers import load_cached_tokenizer
@@ -22,6 +24,40 @@ from tests.common.tokenizers import load_cached_tokenizer
 _MAX_LENGTH = 64
 _SHORT = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
 _LONG = [{"role": "user", "content": "word " * 400}, {"role": "assistant", "content": "word " * 400}]
+
+
+@pytest.mark.parametrize(
+    ("streaming_eval", "dispatch_batches", "opt_in", "expected_attachment"),
+    [(True, None, True, False), (True, False, True, True), (False, None, True, True), (False, None, False, False)],
+)
+def test_lce_metadata_attachment_checks_named_eval_splits(
+    monkeypatch, streaming_eval, dispatch_batches, opt_in, expected_attachment
+):
+    if opt_in:
+        monkeypatch.setenv("HALO_LCE_CPU_TARGETS", "1")
+    else:
+        monkeypatch.delenv("HALO_LCE_CPU_TARGETS", raising=False)
+
+    def forward():
+        pass
+
+    forward._halo_lce_target_metadata = True
+    config = PretrainedConfig()
+    config.model_type = "nemotron_h"
+    setattr(config, LIGER_APPLIED_CONFIG_ATTR, {"fused_linear_cross_entropy": True})
+    rows = Dataset.from_dict({"input_ids": [[1, 2]]})
+    trainer = SimpleNamespace(
+        model=SimpleNamespace(config=config, forward=forward),
+        parallelism_config=SimpleNamespace(is_cp_mode=False, is_pp_mode=False),
+        accelerator=SimpleNamespace(split_batches=False, dispatch_batches=dispatch_batches),
+        train_dataset=rows,
+        eval_dataset={"map": rows, "other": rows.to_iterable_dataset() if streaming_eval else rows},
+        data_collator=object(),
+    )
+
+    _attach_lce_target_metadata(trainer, is_vlm=False)
+
+    assert isinstance(trainer.data_collator, LCELabelMetadataCollator) is expected_attachment
 
 
 def _args(generate_eval_examples: bool) -> SimpleNamespace:

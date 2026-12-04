@@ -3209,15 +3209,12 @@ def _inspect_buffer_async_spec(buf_cls: type) -> _BufferAsyncSpec:
     )
 
 
-def _wait_deepep_event(event: Any, *, release_handle: bool = False) -> None:
+def _wait_deepep_event(event: Any) -> None:
     if event is None:
         return
     wait_fn = getattr(event, "current_stream_wait", None)
     if wait_fn is not None and getattr(event, "event", True) is not None:
-        if release_handle:
-            wait_fn(release_handle=True)
-        else:
-            wait_fn()
+        wait_fn()
 
 
 def _record_on_current_stream(*tensors: Any) -> None:
@@ -3349,8 +3346,6 @@ def _device_count_credit_bytes(
     group_size = group.size() if callable(getattr(group, "size", None)) else None
     if not isinstance(ep_size, int) or ep_size <= 0 or group_size != ep_size:
         return None
-    if len(x.shape) != 2 or len(topk_idx.shape) != 2:
-        return None
     rows = capacity * ep_size
     top_k = getattr(arena, "num_topk", None)
     hidden = getattr(arena, "padded_hidden", None)
@@ -3366,21 +3361,18 @@ def _device_count_credit_bytes(
     return 2 * rows * per_row
 
 
-def _device_count_dispatch_allowed(
+def _resolve_device_count_experts(
     dispatcher: Any,
     x: torch.Tensor,
     topk_idx: torch.Tensor,
+    topk_weights: torch.Tensor,
     *,
     spec: _BufferAsyncSpec,
-) -> bool:
-    """Return a geometry-bounded admission decision for the opt-in device-count dispatch path.
-
-    The arena capacity, padded width, top-k, and EP group size were agreed by ``backend.ensure`` before this call, so
-    this guard adds no per-step collective whose local result could make peers choose different dispatch flags.
-    """
+) -> int | None:
+    """Return the local expert count for a supported device-count dispatch, or None for host counts."""
     backend = getattr(dispatcher, "backend", None)
     if not device_receive_counts_enabled():
-        return False
+        return None
     if not (
         spec.can_async_dispatch
         and spec.dispatch_has_cpu_sync
@@ -3391,12 +3383,24 @@ def _device_count_dispatch_allowed(
         and x.dtype == torch.bfloat16
         and not torch.cuda.is_current_stream_capturing()
     ):
-        return False
+        return None
+    if (
+        len(x.shape) != 2
+        or len(topk_idx.shape) != 2
+        or topk_idx.shape != topk_weights.shape
+        or x.shape[0] != topk_idx.shape[0]
+    ):
+        return None
     num_sms = getattr(backend, "_resolved_num_sms", None)
     if not isinstance(num_sms, int) or num_sms < 2:
-        return False
+        return None
     credit_bytes = _device_count_credit_bytes(dispatcher, x, topk_idx)
-    return credit_bytes is not None and credit_bytes + _DEVICE_COUNT_PROGRESS_LANE_BYTES <= _MAX_DEVICE_COUNT_BYTES
+    if credit_bytes is None or credit_bytes + _DEVICE_COUNT_PROGRESS_LANE_BYTES > _MAX_DEVICE_COUNT_BYTES:
+        return None
+    num_experts = getattr(backend._d, "num_experts", None)
+    if not isinstance(num_experts, int) or num_experts <= 0 or num_experts % dispatcher.ep_size:
+        return None
+    return num_experts // dispatcher.ep_size
 
 
 @dataclass
@@ -3406,12 +3410,26 @@ class _DeferredReceiveCounts:
     host_payload: torch.Tensor
     ready: torch.cuda.Event
     handle: Any
+    expected_experts: int
     progress_lane: _DeviceCountProgressLane | None = None
 
-    def resolve(self) -> tuple[tuple[int, ...], int]:
+    def resolve(self, *, allocated_rows: int, slots_per_row: int) -> tuple[tuple[int, ...], int]:
         self.ready.synchronize()
-        payload = self.host_payload.tolist()
-        return _counts_from_inclusive_prefix(payload[:-1]), int(payload[-1])
+        *prefix, num_recv_tokens = self.host_payload.tolist()
+        if not 0 <= num_recv_tokens <= allocated_rows:
+            raise RuntimeError(f"DeepEP device receive total {num_recv_tokens} is outside the allocated receive slab")
+        if len(prefix) != self.expected_experts:
+            raise RuntimeError(
+                f"DeepEP returned an expert receive prefix with arity {len(prefix)}, expected {self.expected_experts}"
+            )
+        counts = _counts_from_inclusive_prefix(prefix)
+        # Multiple routed slots can share one receive row.
+        max_slots = num_recv_tokens * slots_per_row
+        if prefix[-1] > max_slots:
+            raise RuntimeError(
+                f"DeepEP returned an expert receive prefix outside the slot range 0..{max_slots}: {prefix!r}"
+            )
+        return counts, int(num_recv_tokens)
 
 
 def _resolve_deferred_receive_rows(
@@ -3421,10 +3439,13 @@ def _resolve_deferred_receive_rows(
     recv_counts: _DeferredReceiveCounts,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[int, ...]]:
     """Resolve a staged prefix and copy only live rows out of the bounded receive slab."""
-    counts, num_recv_tokens = recv_counts.resolve()
     metadata = recv_counts.handle.recv_src_metadata
-    if not 0 <= num_recv_tokens <= min(recv_x.shape[0], recv_idx.shape[0], recv_w.shape[0], metadata.shape[0]):
-        raise RuntimeError(f"DeepEP device receive total {num_recv_tokens} is outside the allocated receive slab")
+    if recv_idx.ndim != 2 or recv_w.ndim != 2 or recv_idx.shape[1] <= 0 or recv_w.shape[1] != recv_idx.shape[1]:
+        raise RuntimeError("DeepEP dispatch returned mismatched top-k operand shapes")
+    row_counts = (recv_x.shape[0], recv_idx.shape[0], recv_w.shape[0], metadata.shape[0])
+    if len(set(row_counts)) != 1:
+        raise RuntimeError(f"DeepEP dispatch returned mismatched receive operand row counts: {row_counts}")
+    counts, num_recv_tokens = recv_counts.resolve(allocated_rows=row_counts[0], slots_per_row=recv_idx.shape[1])
     # The slabs were allocated on the communication stream, but these copies run on the compute stream.
     _record_on_current_stream(recv_x, recv_idx, recv_w, metadata)
     recv_counts.handle.recv_src_metadata = metadata[:num_recv_tokens].clone()
@@ -3438,16 +3459,17 @@ def _resolve_deferred_receive_rows(
     return live_x, live_idx, live_w, counts
 
 
-def _stage_device_receive_counts(handle: Any, event: Any) -> _DeferredReceiveCounts:
+def _stage_device_receive_counts(handle: Any, event: Any, *, expected_experts: int) -> _DeferredReceiveCounts:
     """Copy the exact device prefix asynchronously; callers resolve it after independent work is queued."""
     prefix = getattr(handle, "psum_num_recv_tokens_per_expert", None)
-    if not isinstance(prefix, torch.Tensor) or not prefix.is_cuda or prefix.ndim != 1:
+    if not isinstance(prefix, torch.Tensor) or not prefix.is_cuda or prefix.ndim != 1 or prefix.dtype != torch.int32:
         raise RuntimeError("DeepEP dispatch lacks its device expert receive prefix")
     rank_prefix = getattr(handle, "psum_num_recv_tokens_per_scaleup_rank", None)
     if (
         not isinstance(rank_prefix, torch.Tensor)
-        or not rank_prefix.is_cuda
+        or rank_prefix.device != prefix.device
         or rank_prefix.ndim != 1
+        or rank_prefix.dtype != prefix.dtype
         or rank_prefix.numel() == 0
     ):
         raise RuntimeError("DeepEP dispatch lacks its device receive total")
@@ -3466,7 +3488,7 @@ def _stage_device_receive_counts(handle: Any, event: Any) -> _DeferredReceiveCou
         host_payload[:-1].copy_(prefix, non_blocking=True)
         host_payload[-1:].copy_(rank_prefix[-1:], non_blocking=True)
         ready.record()
-    return _DeferredReceiveCounts(host_payload, ready, handle, lane)
+    return _DeferredReceiveCounts(host_payload, ready, handle, progress_lane=lane, expected_experts=expected_experts)
 
 
 def _deepep_dispatch_async(
@@ -3522,8 +3544,8 @@ def _deepep_dispatch_async(
                 "previous_event": prev_evt,
                 spec.dispatch_async_kw: True,
             }
-            use_device_counts = _device_count_dispatch_allowed(dispatcher, x, idx_c, spec=spec)
-            if use_device_counts:
+            local_experts = _resolve_device_count_experts(dispatcher, x, idx_c, w_c, spec=spec)
+            if local_experts is not None:
                 lane = _device_count_lanes.get(x.device)
                 if lane is not None:
                     lane.wait_for_credit()
@@ -3533,8 +3555,8 @@ def _deepep_dispatch_async(
             if spec.dispatch_has_alloc_comm:
                 kw["allocate_on_comm_stream"] = True
             recv_x, recv_idx, recv_w, handle, event = buf.dispatch(padded_x, **kw)
-            if use_device_counts:
-                recv_counts = _stage_device_receive_counts(handle, event)
+            if local_experts is not None:
+                recv_counts = _stage_device_receive_counts(handle, event, expected_experts=local_experts)
                 if on_captured is not None:
                     on_captured()
             else:

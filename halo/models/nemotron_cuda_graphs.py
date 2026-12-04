@@ -10,6 +10,7 @@ import contextlib
 import logging
 import sys
 import threading
+import weakref
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -109,7 +110,6 @@ class _StaticMambaSlot:
     __slots__ = (
         "bwd_graph",
         "fwd_graph",
-        "generation",
         "key",
         "layer_pool",
         "pending_backward",
@@ -141,7 +141,6 @@ class _StaticMambaSlot:
         self.layer_pool = layer_pool
         self.fwd_graph = fwd_graph
         self.bwd_graph = bwd_graph
-        self.generation = 0
         self.pending_backward = False
         self.static_hidden = static_hidden
         self.static_seq_idx = static_seq_idx
@@ -164,6 +163,9 @@ class _StaticMambaGraphFn(torch.autograd.Function):
         live_seq_idx: torch.Tensor | None,
         *live_params: torch.Tensor,
     ) -> torch.Tensor:
+        slot.pending_backward = True
+        # The autograd node survives downstream users of the output and releases abandoned forwards.
+        ctx.release_slot = weakref.finalize(ctx, setattr, slot, "pending_backward", False)
         if slot.static_hidden.data_ptr() != live_hidden.data_ptr():
             slot.static_hidden.copy_(live_hidden)
         if (
@@ -177,10 +179,7 @@ class _StaticMambaGraphFn(torch.autograd.Function):
                 static_p.detach().copy_(live_p.detach())
 
         slot.fwd_graph.replay()
-        slot.generation += 1
-        slot.pending_backward = True
         runner.replays_completed += 1
-        ctx.generation = slot.generation
         ctx.runner = runner
         ctx.slot = slot
         # Clone output (~22 MB -> ~5 us on H200) so downstream autograd or residual add never aliases static_out.
@@ -190,8 +189,8 @@ class _StaticMambaGraphFn(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
         slot: _StaticMambaSlot = ctx.slot
-        if ctx.generation != slot.generation:
-            raise RuntimeError("Nemotron Mamba graph buffers were reused; disable CUDA graphs for retained backward.")
+        if not ctx.release_slot.alive:
+            raise RuntimeError("Nemotron Mamba graph backward state was released; use retain_graph=True to reuse it.")
         g_in = grad_out if grad_out.is_contiguous() else grad_out.contiguous()
         if slot.static_grad_out.data_ptr() != g_in.data_ptr():
             slot.static_grad_out.copy_(g_in)
@@ -199,7 +198,9 @@ class _StaticMambaGraphFn(torch.autograd.Function):
 
         grad_hidden = slot.static_grad_hidden.clone() if slot.static_grad_hidden is not None else None
         grad_params = tuple(g.clone() if g is not None else None for g in slot.static_grad_params)
-        slot.pending_backward = False
+        # A retained graph can replay backward again against the same static activations.
+        if not torch._C._autograd._get_current_graph_task_keep_graph():
+            ctx.release_slot()
         ctx.runner.backward_replays_completed += 1
         return (None, None, grad_hidden, None, *grad_params)
 
@@ -558,7 +559,9 @@ class NemotronMambaGraphRunner:
 
         def _run_bwd() -> None:
             raw = (
-                torch.autograd.grad(holder["live_out"], diff_inputs, static_grad_out, allow_unused=True)
+                torch.autograd.grad(
+                    holder["live_out"], diff_inputs, static_grad_out, allow_unused=True, retain_graph=True
+                )
                 if diff_inputs
                 else ()
             )
