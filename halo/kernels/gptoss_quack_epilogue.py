@@ -120,8 +120,9 @@ except Exception:
     _QUACK_EPI_AVAILABLE = False
 
 
-# Valid SM90 2-warpgroup ping-pong and cooperative candidates satisfying SM90 acc_pair tile_n % 32 == 0
-# and cluster_n == 1 required for gather_A (A_idx).
+# Valid SM90 2-warpgroup ping-pong candidates satisfying SM90 acc_pair tile_n % 32 == 0
+# and cluster_n == 1 required for gather_A (A_idx). Cooperative (pingpong=False) custom
+# SwiGLU epilogue tiles can hang on SM90 cluster/WG barriers and are intentionally excluded.
 _SM90_EPI_TILE_SPECS: tuple[tuple[str, int, int, int, int, bool], ...] = (
     ("128x192_pp", 128, 192, 2, 1, True),
     ("128x160_pp", 128, 160, 2, 1, True),
@@ -129,10 +130,6 @@ _SM90_EPI_TILE_SPECS: tuple[tuple[str, int, int, int, int, bool], ...] = (
     ("128x192_1x1_pp", 128, 192, 1, 1, True),
     ("128x160_1x1_pp", 128, 160, 1, 1, True),
     ("128x128_1x1_pp", 128, 128, 1, 1, True),
-    ("128x256_coop", 128, 256, 2, 1, False),
-    ("256x192_coop", 256, 192, 2, 1, False),
-    ("256x160_coop", 256, 160, 2, 1, False),
-    ("256x128_coop", 256, 128, 2, 1, False),
 )
 
 # Minimum speedup margin required for a fused epilogue to beat the unfused plain-QuACK + Triton baseline at an

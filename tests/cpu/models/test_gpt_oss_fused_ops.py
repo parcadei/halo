@@ -4702,9 +4702,8 @@ def test_quack_epilogue_m_bucket_selection_fail_closed_and_plan_reuse(monkeypatc
     assert qe._quack_epilogue_m_bucket(24577) == 32768
     assert qe._quack_epilogue_m_bucket(65536) == 32768
 
-    # Tile table includes both ping-pong and wide cooperative SM90 tiles satisfying acc_pair & gather_A contracts.
-    assert any(spec[5] for spec in qe._SM90_EPI_TILE_SPECS)
-    assert any(not spec[5] for spec in qe._SM90_EPI_TILE_SPECS)
+    # Tile table uses proven SM90 ping-pong tiles satisfying acc_pair & gather_A contracts (no coop hang risk).
+    assert all(spec[5] for spec in qe._SM90_EPI_TILE_SPECS)
     for _name, _tm, tn, _cm, cn, _pp in qe._SM90_EPI_TILE_SPECS:
         assert tn % 32 == 0 and cn == 1
 
