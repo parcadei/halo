@@ -16,6 +16,12 @@ from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutpu
 from transformers.loss import loss_utils
 
 from halo.kernels.compacted_ce import FUSED_CE_DTYPES, compacted_linear_cross_entropy
+from halo.kernels.lce_targets import (
+    LCE_LABELS_SHAPE_KEY,
+    LCE_VALID_INDICES_KEY,
+    LCE_VALID_TARGETS_KEY,
+    compact_lce_targets,
+)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
@@ -138,17 +144,28 @@ def _prepare_compacted_targets(
     labels: torch.Tensor | None,
     shift_labels: torch.Tensor | None,
     ignore_index: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build flat shifted labels and valid-row compaction indices and targets."""
-    if shift_labels is None:
-        assert labels is not None
-        shifted = F.pad(labels, (0, 1), value=ignore_index)[..., 1:].contiguous()
-    else:
-        shifted = shift_labels.contiguous()
-    shift_labels_1d = shifted.reshape(-1)
-    valid_idx = torch.nonzero(shift_labels_1d != ignore_index, as_tuple=False).squeeze(-1)
-    valid_targets = shift_labels_1d.index_select(0, valid_idx)
-    return shift_labels_1d, valid_idx, valid_targets
+    valid_indices: torch.Tensor | None = None,
+    valid_targets: torch.Tensor | None = None,
+    labels_shape: tuple[int, ...] | None = None,
+) -> tuple[int, torch.Tensor, torch.Tensor]:
+    """Return the total label rows and the indices and targets kept by compaction."""
+    source = shift_labels if shift_labels is not None else labels
+    assert source is not None
+    if (
+        shift_labels is None
+        and ignore_index == LABEL_IGNORE_INDEX
+        and (labels_shape is None or labels_shape == tuple(source.shape))
+        and isinstance(valid_indices, torch.Tensor)
+        and isinstance(valid_targets, torch.Tensor)
+        and valid_indices.ndim == 1
+        and valid_indices.shape == valid_targets.shape
+        and valid_indices.dtype == valid_targets.dtype == torch.long
+        and valid_indices.device == valid_targets.device == source.device
+        and valid_indices.numel() <= source.numel()
+    ):
+        return source.numel(), valid_indices, valid_targets
+    indices, targets = compact_lce_targets(source, shift=shift_labels is None, ignore_index=ignore_index)
+    return source.numel(), indices, targets
 
 
 def _can_use_compacted_ce(model: nn.Module, kwargs: dict) -> bool:
@@ -189,16 +206,16 @@ def _compacted_causal_lm_loss(
     num_items_in_batch: int | float | torch.Tensor | None = None,
     label_smoothing: float = 0.0,
     return_token_accuracy: bool = False,
-    compacted: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    compacted: tuple[int, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
     """Run big-chunk compacted linear cross-entropy over non-ignored shifted targets, returning ``None`` on length
     mismatch so the caller can fall back cleanly."""
     if compacted is None:
-        shift_labels_1d, valid_idx, valid_targets = _prepare_compacted_targets(labels, shift_labels, ignore_index)
+        total_rows, valid_idx, valid_targets = _prepare_compacted_targets(labels, shift_labels, ignore_index)
     else:
-        shift_labels_1d, valid_idx, valid_targets = compacted
+        total_rows, valid_idx, valid_targets = compacted
     hidden_flat = hidden_states.reshape(-1, hidden_states.shape[-1])
-    if hidden_flat.shape[0] != shift_labels_1d.shape[0]:
+    if hidden_flat.shape[0] != total_rows:
         return None
     idx = valid_idx if valid_idx.device == hidden_flat.device else valid_idx.to(hidden_flat.device)
     targets = (
@@ -226,7 +243,7 @@ def _fused_causal_lm_loss(
     shift_labels,
     kwargs: dict,
     *,
-    compacted: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    compacted: tuple[int, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them."""
     if getattr(model.lm_head, "bias", None) is not None:
@@ -296,6 +313,9 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         **kwargs,
     ) -> LigerMoeCausalLMOutputWithPast:
         shift_labels = kwargs.pop("shift_labels", None)
+        lce_valid_indices = kwargs.pop(LCE_VALID_INDICES_KEY, None)
+        lce_valid_targets = kwargs.pop(LCE_VALID_TARGETS_KEY, None)
+        lce_labels_shape = kwargs.pop(LCE_LABELS_SHAPE_KEY, None)
         # From kwargs: `honors_router_logits_flag` looks for this parameter on the forward, and declaring it would
         # report that a family whose head lacks it honors the flag, moving its router balancing off `bias_update`.
         explicit_router_logits = kwargs.pop("output_router_logits", None)
@@ -305,7 +325,6 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         router_logits_flag = _resolve_router_logits_flag(self, explicit_router_logits, router_aux_loss_in_head)
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
-
         # Compute valid-row compaction indices before the backbone runs so torch.nonzero does not drain a full forward
         # pipeline on CUDA.
         compacted = None
@@ -318,7 +337,12 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             target_src = shift_labels if shift_labels is not None else labels
             if target_src is not None and target_src.is_cuda:
                 compacted = _prepare_compacted_targets(
-                    labels, shift_labels, int(kwargs.get("ignore_index", LABEL_IGNORE_INDEX))
+                    labels,
+                    shift_labels,
+                    int(kwargs.get("ignore_index", LABEL_IGNORE_INDEX)),
+                    valid_indices=lce_valid_indices,
+                    valid_targets=lce_valid_targets,
+                    labels_shape=lce_labels_shape,
                 )
 
         cache_name = resolve_cache_name(self.model.forward)
@@ -360,6 +384,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             router_logits=getattr(outputs, "router_logits", None),
         )
 
+    lce_forward._halo_lce_target_metadata = True
     return lce_forward
 
 

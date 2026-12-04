@@ -34,6 +34,7 @@ import torch
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
+from halo.env import env_flag
 from halo.kernels.fused_relu2 import fused_relu2_fwd
 from halo.runtime.ranks import is_global_main_process
 
@@ -130,6 +131,11 @@ def quack_grouped_mm_enabled() -> bool:
 
 def split_sandwich_enabled() -> bool:
     return os.environ.get("HALO_NEMOTRON_SPLIT_SANDWICH", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def device_receive_counts_enabled() -> bool:
+    """Use DeepEP's GPU prefix sums to avoid the fresh-dispatch CPU count poll when the API supports it."""
+    return env_flag("HALO_NEMOTRON_DEVICE_RECEIVE_COUNTS", False)
 
 
 def nemotron_defer_dw1_enabled() -> bool:
@@ -3144,6 +3150,7 @@ class _BufferAsyncSpec:
     dispatch_has_prev: bool
     combine_has_prev: bool
     dispatch_has_alloc_comm: bool
+    dispatch_has_cpu_sync: bool
     combine_has_alloc_comm: bool
     layout_async_kw: str | None
     layout_has_prev: bool
@@ -3190,6 +3197,7 @@ def _inspect_buffer_async_spec(buf_cls: type) -> _BufferAsyncSpec:
         dispatch_has_prev="previous_event" in dp,
         combine_has_prev="previous_event" in cp,
         dispatch_has_alloc_comm="allocate_on_comm_stream" in dp,
+        dispatch_has_cpu_sync="do_cpu_sync" in dp,
         combine_has_alloc_comm="allocate_on_comm_stream" in cp,
         layout_async_kw=_async_kw(lp),
         layout_has_prev="previous_event" in lp,
@@ -3198,12 +3206,15 @@ def _inspect_buffer_async_spec(buf_cls: type) -> _BufferAsyncSpec:
     )
 
 
-def _wait_deepep_event(event: Any) -> None:
+def _wait_deepep_event(event: Any, *, release_handle: bool = False) -> None:
     if event is None:
         return
     wait_fn = getattr(event, "current_stream_wait", None)
     if wait_fn is not None and getattr(event, "event", True) is not None:
-        wait_fn()
+        if release_handle:
+            wait_fn(release_handle=True)
+        else:
+            wait_fn()
 
 
 def _record_on_current_stream(*tensors: Any) -> None:
@@ -3286,6 +3297,90 @@ def _pad_for_elastic_wire(backend: Any, t: torch.Tensor) -> torch.Tensor:
     return backend._pad(t)
 
 
+def _counts_from_inclusive_prefix(prefix: list[int] | tuple[int, ...]) -> tuple[int, ...]:
+    """Decode a nondecreasing device-produced expert prefix after its tiny async copy reaches the host."""
+    if not prefix:
+        raise RuntimeError("DeepEP returned an empty expert receive prefix")
+    counts = (
+        int(prefix[0]),
+        *(int(current) - int(previous) for previous, current in zip(prefix[:-1], prefix[1:], strict=True)),
+    )
+    if any(count < 0 for count in counts):
+        raise RuntimeError(f"DeepEP returned a non-monotonic expert receive prefix: {prefix!r}")
+    return counts
+
+
+_deepep_count_streams: dict[torch.device, torch.cuda.Stream] = {}
+
+
+@dataclass
+class _DeferredReceiveCounts:
+    """A tiny asynchronous D2H copy of DeepEP's device receive prefix, resolved after independent compute."""
+
+    host_payload: torch.Tensor
+    ready: torch.cuda.Event
+    handle: Any
+
+    def resolve(self) -> tuple[tuple[int, ...], int]:
+        self.ready.synchronize()
+        payload = self.host_payload.tolist()
+        return _counts_from_inclusive_prefix(payload[:-1]), int(payload[-1])
+
+
+def _resolve_deferred_receive_rows(
+    recv_x: torch.Tensor,
+    recv_idx: torch.Tensor,
+    recv_w: torch.Tensor,
+    recv_counts: _DeferredReceiveCounts,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[int, ...]]:
+    """Resolve a staged prefix and copy only live rows out of the bounded receive slab."""
+    counts, num_recv_tokens = recv_counts.resolve()
+    metadata = recv_counts.handle.recv_src_metadata
+    if not 0 <= num_recv_tokens <= min(recv_x.shape[0], recv_idx.shape[0], recv_w.shape[0], metadata.shape[0]):
+        raise RuntimeError(f"DeepEP device receive total {num_recv_tokens} is outside the allocated receive slab")
+    # The slabs were allocated on the communication stream, but these copies run on the compute stream.
+    _record_on_current_stream(recv_x, recv_idx, recv_w, metadata)
+    recv_counts.handle.recv_src_metadata = metadata[:num_recv_tokens].clone()
+    recv_counts.handle.num_recv_tokens = num_recv_tokens
+    recv_counts.handle.num_recv_tokens_per_expert_list = list(counts)
+    return (
+        recv_x[:num_recv_tokens].clone(),
+        recv_idx[:num_recv_tokens].clone(),
+        recv_w[:num_recv_tokens].clone(),
+        counts,
+    )
+
+
+def _stage_device_receive_counts(handle: Any, event: Any) -> _DeferredReceiveCounts:
+    """Copy the exact device prefix asynchronously; callers resolve it after independent work is queued."""
+    prefix = getattr(handle, "psum_num_recv_tokens_per_expert", None)
+    if not isinstance(prefix, torch.Tensor) or not prefix.is_cuda or prefix.ndim != 1:
+        raise RuntimeError("DeepEP dispatch lacks its device expert receive prefix")
+    rank_prefix = getattr(handle, "psum_num_recv_tokens_per_scaleup_rank", None)
+    if (
+        not isinstance(rank_prefix, torch.Tensor)
+        or not rank_prefix.is_cuda
+        or rank_prefix.ndim != 1
+        or rank_prefix.numel() == 0
+    ):
+        raise RuntimeError("DeepEP dispatch lacks its device receive total")
+    if event is None or getattr(event, "event", None) is None:
+        raise RuntimeError("DeepEP dispatch did not return an async completion event")
+    stream = _deepep_count_streams.get(prefix.device)
+    if stream is None:
+        stream = torch.cuda.Stream(device=prefix.device)
+        _deepep_count_streams[prefix.device] = stream
+    host_payload = torch.empty(prefix.numel() + 1, dtype=prefix.dtype, device="cpu", pin_memory=True)
+    ready = torch.cuda.Event(blocking=True)
+    with torch.cuda.stream(stream):
+        _wait_deepep_event(event)
+        _record_on_current_stream(prefix, rank_prefix)
+        host_payload[:-1].copy_(prefix, non_blocking=True)
+        host_payload[-1:].copy_(rank_prefix[-1:], non_blocking=True)
+        ready.record()
+    return _DeferredReceiveCounts(host_payload, ready, handle)
+
+
 def _deepep_dispatch_async(
     dispatcher: Any,
     x: torch.Tensor,
@@ -3294,13 +3389,20 @@ def _deepep_dispatch_async(
     *,
     allow_async: bool,
     on_captured: Callable[[], None] | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Any, tuple[int, ...] | None, Any, tuple[Any, ...]]:
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    Any,
+    tuple[int, ...] | _DeferredReceiveCounts | None,
+    Any,
+    tuple[Any, ...],
+]:
     """Launch DeepEP dispatch asynchronously with ``allocate_on_comm_stream=True`` whenever supported.
 
-    When ``on_captured`` is provided on an async ``allocate_on_comm_stream`` path, it is invoked right after
-    ``buf.capture()`` and BEFORE ``buf.dispatch(...)`` so ``default_stream`` compute (e.g. ``shared_experts[:T0]``)
-    is already queued and executing on the GPU while DeepEP's C++ dispatch performs its host notify sync for
-    ``num_recv_tokens_per_expert_list``."""
+    On the existing CPU-count path, ``on_captured`` runs after ``buf.capture()`` and before ``buf.dispatch(...)``.
+    On the opt-in device-count path, dispatch skips the CPU poll, stages its device prefixes, and then queues the
+    callback so independent ``default_stream`` work overlaps the communication stream."""
     if dispatcher._noop:
         return x, topk_idx, topk_weights, None, None, None, ()
 
@@ -3322,8 +3424,6 @@ def _deepep_dispatch_async(
         if spec.can_async_dispatch and spec.dispatch_async_kw is not None:
             padded_x = _pad_for_elastic_wire(backend, x_c)
             prev_evt = buf.capture()
-            if on_captured is not None and spec.dispatch_has_alloc_comm:
-                on_captured()
             kw: dict[str, Any] = {
                 "topk_idx": idx_c,
                 "topk_weights": w_c,
@@ -3334,10 +3434,29 @@ def _deepep_dispatch_async(
                 "previous_event": prev_evt,
                 spec.dispatch_async_kw: True,
             }
+            use_device_counts = (
+                device_receive_counts_enabled()
+                and spec.dispatch_has_cpu_sync
+                and spec.dispatch_has_alloc_comm
+                and getattr(backend._d, "spans_domains", None) is False
+                and getattr(buf, "num_scaleout_ranks", None) == 1
+                and x.is_cuda
+                and x.dtype == torch.bfloat16
+                and not torch.cuda.is_current_stream_capturing()
+            )
+            if use_device_counts:
+                kw["do_cpu_sync"] = False
+            elif on_captured is not None and spec.dispatch_has_alloc_comm:
+                on_captured()
             if spec.dispatch_has_alloc_comm:
                 kw["allocate_on_comm_stream"] = True
             recv_x, recv_idx, recv_w, handle, event = buf.dispatch(padded_x, **kw)
-            recv_counts = tuple(handle.num_recv_tokens_per_expert_list)
+            if use_device_counts:
+                recv_counts = _stage_device_receive_counts(handle, event)
+                if on_captured is not None:
+                    on_captured()
+            else:
+                recv_counts = tuple(handle.num_recv_tokens_per_expert_list)
             return backend._slice(recv_x), recv_idx, recv_w, handle, recv_counts, event, (x_c, padded_x, idx_c, w_c)
 
     if allow_async and _is_legacy_backend(backend):
@@ -3899,9 +4018,7 @@ class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
                 su0_local, _ = _shared_mlp_half_fwd(x0, wsu_c, wsd_c, y_out=out[:t0])
                 su0_holder.append(su0_local)
 
-            # Window 1: DeepEP dispatch_async (22 SMs) || shared_experts[:T0] (110 SMs).
-            # Launch shared[:T0] right after buf.capture() and BEFORE buf.dispatch() so the GPU executes
-            # shared[:T0] while DeepEP C++ performs its host notify sync for num_recv_tokens_per_expert_list.
+            # Dispatch and the first half of the shared experts run on separate streams.
             recv_x, recv_idx, recv_w, handle, recv_counts, disp_evt, _keep_d = _deepep_dispatch_async(
                 dispatcher,
                 x_c,
@@ -3914,8 +4031,13 @@ class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
                 su0 = su0_holder[0]
             else:
                 su0, _ = _shared_mlp_half_fwd(x0, wsu_c, wsd_c, y_out=out[:t0])
-            _wait_deepep_event(disp_evt)
-            _record_on_current_stream(recv_x, recv_idx, recv_w)
+            if isinstance(recv_counts, _DeferredReceiveCounts):
+                recv_x, recv_idx, recv_w, recv_counts = _resolve_deferred_receive_rows(
+                    recv_x, recv_idx, recv_w, recv_counts
+                )
+            else:
+                _wait_deepep_event(disp_evt)
+                _record_on_current_stream(recv_x, recv_idx, recv_w)
             del _keep_d
 
             if ep_size > 1:

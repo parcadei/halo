@@ -3,6 +3,7 @@
 
 import logging
 
+from torch.utils.data import IterableDataset
 from trl import SFTConfig
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
@@ -20,6 +21,7 @@ from halo.data.collators.collator_rules import (
     resolve_multi_document_mode,
 )
 from halo.data.collators.factory import select_data_collator
+from halo.data.collators.target_metadata import LCELabelMetadataCollator
 from halo.data.collators.tree_packing import DataCollatorWithTreePacking
 from halo.data.collators.vlm import PreprocessedVLMDataCollator
 from halo.data.pipeline.coordinated_map import coordinated_map_and_filter, coordinated_pack, resolve_map_num_proc
@@ -62,7 +64,9 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
+from halo.env import env_flag
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
+from halo.model_loading.liger.dispatch import fused_loss_applied
 from halo.model_loading.parallel.loader import resolve_policy_attn_implementation
 from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
@@ -75,6 +79,7 @@ from halo.models.attention.tree import (
     resolve_tree_full_form,
     resolve_tree_plan_options,
 )
+from halo.models.introspection.config_access import model_type_matches
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import agree_probe_across_ranks
 from halo.runtime.ranks import is_global_main_process
@@ -88,6 +93,33 @@ from halo.trainers.sft_rules import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _attach_lce_target_metadata(trainer, *, is_vlm: bool) -> None:
+    """Attach host-built compacted targets only to a supported Nemotron FLCE text run."""
+    if is_vlm or not env_flag("HALO_LCE_CPU_TARGETS", True):
+        return
+    config = getattr(trainer.model, "config", None)
+    if not getattr(trainer.model.forward, "_halo_lce_target_metadata", False):
+        return
+    if not fused_loss_applied(config) or not model_type_matches(config, "nemotron_h"):
+        return
+    parallelism = trainer.parallelism_config
+    if parallelism.is_cp_mode or parallelism.is_pp_mode:
+        return
+    accelerator = trainer.accelerator
+    if (
+        accelerator.split_batches
+        or accelerator.dispatch_batches is True
+        or (
+            accelerator.dispatch_batches is None
+            and any(isinstance(dataset, IterableDataset) for dataset in (trainer.train_dataset, trainer.eval_dataset))
+        )
+    ):
+        return
+    collator = getattr(trainer, "data_collator", None)
+    if collator is not None and not isinstance(collator, LCELabelMetadataCollator):
+        trainer.data_collator = LCELabelMetadataCollator(collator)
 
 
 def _reject_empty_split(dataset, split: str, max_length: int) -> None:
@@ -534,6 +566,7 @@ def main():
         callbacks=callbacks,
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
+    _attach_lce_target_metadata(trainer, is_vlm=is_vlm)
     run_trainer(trainer, context, method_name="SFT", extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"])
 
 

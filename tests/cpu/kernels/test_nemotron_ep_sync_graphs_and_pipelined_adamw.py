@@ -299,7 +299,7 @@ class _MockMambaMixer(nn.Module):
 class _MockMambaBlock(nn.Module):
     def __init__(self, dim: int, *, fsdp: bool = False, frozen_base: bool = False) -> None:
         super().__init__()
-        self.block_type = "mamba"
+        self.block_type = "linear_attention"
         self.mixer = _MockMambaMixer(dim, frozen_base=frozen_base)
         if fsdp:
             self.unshard = lambda: None
@@ -309,7 +309,7 @@ def test_mamba_cuda_graph_runner_lifecycle_fsdp_moving_ptrs_and_invariants() -> 
     torch.manual_seed(23)
     dim = 16
     blocks = nn.ModuleList([_MockMambaBlock(dim, fsdp=True), _MockMambaBlock(dim, fsdp=True, frozen_base=True)])
-    runner = NemotronMambaGraphRunner(allow_cpu_for_test=True)
+    runner = NemotronMambaGraphRunner(_MockMambaMixer, allow_cpu_for_test=True)
 
     def _run_eager(h: torch.Tensor, s_idx: torch.Tensor) -> torch.Tensor:
         cur = h
@@ -342,6 +342,7 @@ def test_mamba_cuda_graph_runner_lifecycle_fsdp_moving_ptrs_and_invariants() -> 
     out2_g = _run_graphed(h2_g, s2, all_tier_0=True)
     assert runner.replays_completed == 2
     out2_g.backward(dout2)
+    assert runner.backward_replays_completed == 2
     g_grads = [h2_g.grad.clone()] + [p.grad.clone() for p in blocks.parameters() if p.requires_grad]
 
     for p in blocks.parameters():
@@ -393,7 +394,7 @@ def test_mamba_cuda_graph_runner_lifecycle_fsdp_moving_ptrs_and_invariants() -> 
     drop_block = _MockMambaBlock(dim, fsdp=True)
     drop_block.mixer.drop = nn.Dropout(p=0.1)
     drop_block.train()
-    drop_runner = NemotronMambaGraphRunner(allow_cpu_for_test=True)
+    drop_runner = NemotronMambaGraphRunner(_MockMambaMixer, allow_cpu_for_test=True)
     for _ in range(2):
         with drop_runner.step_scope([drop_block], batch_size=1, seq_len=16, device=h3_g.device, all_tier_0=True):
             _ = drop_runner.run_mixer(drop_block.mixer, h3_g.detach(), s3, drop_block.mixer.eager_body)
@@ -401,7 +402,7 @@ def test_mamba_cuda_graph_runner_lifecycle_fsdp_moving_ptrs_and_invariants() -> 
 
     buf_block = _MockMambaBlock(dim, fsdp=True)
     buf_block.mixer.register_buffer("mutable_state", torch.zeros(dim))
-    buf_runner = NemotronMambaGraphRunner(allow_cpu_for_test=True)
+    buf_runner = NemotronMambaGraphRunner(_MockMambaMixer, allow_cpu_for_test=True)
     for _ in range(2):
         with buf_runner.step_scope([buf_block], batch_size=1, seq_len=16, device=h3_g.device, all_tier_0=True):
             _ = buf_runner.run_mixer(buf_block.mixer, h3_g.detach(), s3, buf_block.mixer.eager_body)
@@ -411,7 +412,7 @@ def test_mamba_cuda_graph_runner_lifecycle_fsdp_moving_ptrs_and_invariants() -> 
     h4 = torch.randn(1, 32, dim, requires_grad=True)
     s4 = torch.zeros(1, 32, dtype=torch.int32)
     out4 = _run_graphed(h4, s4, all_tier_0=True)
-    assert runner._disabled is True
+    assert runner.replays_completed == runner.backward_replays_completed == 6
     assert torch.allclose(out4.detach(), _run_eager(h4.detach(), s4), atol=1e-6)
 
     # Verify VRAM boundary gate math (95 GiB free on H200 passes; tight 30 GiB rejects).
@@ -420,6 +421,101 @@ def test_mamba_cuda_graph_runner_lifecycle_fsdp_moving_ptrs_and_invariants() -> 
     assert not vram_allows_mamba_cuda_graphs(
         avail_vram_bytes=30 * gb, static_weight_bytes=2 * gb, est_pool_bytes=15 * gb
     )
+
+
+@pytest.mark.parametrize("all_fail", [False, True])
+def test_mamba_capture_failures_do_not_retry_or_block_other_mixers(monkeypatch, all_fail):
+    runner = NemotronMambaGraphRunner(_MockMambaMixer, allow_cpu_for_test=True)
+    blocks = [_MockMambaBlock(4), _MockMambaBlock(4, frozen_base=True)]
+    bad_mixer = blocks[0].mixer
+    attempts = []
+    eligibility_checks = []
+    capture_slot = runner._capture_slot
+    capture_refusal = runner._capture_refusal
+
+    def capture(key, param_slots, *args):
+        owner = param_slots[0][0]
+        attempts.append(owner)
+        if all_fail or owner is bad_mixer:
+            raise RuntimeError("capture unsupported")
+        return capture_slot(key, param_slots, *args)
+
+    def check_eligibility(layers, shape, device):
+        eligibility_checks.append(shape)
+        return capture_refusal(layers, shape, device)
+
+    monkeypatch.setattr(runner, "_capture_slot", capture)
+    monkeypatch.setattr(runner, "_capture_refusal", check_eligibility)
+    hidden = torch.randn(1, 4096, 4, requires_grad=True)
+    for _ in range(4):
+        with runner.step_scope(blocks, batch_size=1, seq_len=4096, device=hidden.device, all_tier_0=True):
+            result = sum(runner.run_mixer(block.mixer, hidden, None, block.mixer.eager_body) for block in blocks)
+        result.sum().backward()
+
+    assert eligibility_checks == [(1, 4096)]
+    assert attempts == [block.mixer for block in blocks]
+    assert runner.replays_completed == runner.backward_replays_completed == (0 if all_fail else 3)
+
+
+def test_mamba_graph_slot_does_not_overwrite_an_in_flight_forward():
+    block = _MockMambaBlock(4).to(torch.bfloat16)
+    runner = NemotronMambaGraphRunner(_MockMambaMixer, allow_cpu_for_test=True)
+    first, second = (torch.randn(1, 16, 4, dtype=torch.bfloat16, requires_grad=True) for _ in range(2))
+
+    def model(hidden):
+        with runner.step_scope([block], batch_size=1, seq_len=16, device=hidden.device, all_tier_0=True):
+            return runner.run_mixer(block.mixer, hidden, None, block.mixer.eager_body)
+
+    model(first)
+    actual = model(first), model(second)
+    expected_inputs = [x.detach().clone().requires_grad_(True) for x in (first, second)]
+    expected = [block.mixer.eager_body(x, None) for x in expected_inputs]
+    sum(output.float().sum() for output in actual).backward()
+    sum(output.float().sum() for output in expected).backward()
+
+    assert runner.replays_completed == runner.backward_replays_completed == 1
+    for output, reference, hidden, expected_hidden in zip(
+        actual, expected, (first, second), expected_inputs, strict=True
+    ):
+        torch.testing.assert_close(output, reference, rtol=0, atol=0)
+        torch.testing.assert_close(hidden.grad, expected_hidden.grad, rtol=0, atol=0)
+
+
+def test_mamba_graph_runner_no_grad_eval_does_not_consume_or_retire_slots():
+    block = _MockMambaBlock(4)
+    runner = NemotronMambaGraphRunner(_MockMambaMixer, allow_cpu_for_test=True)
+    hidden = torch.randn(1, 16, 4, requires_grad=True)
+
+    # Warm-up train step
+    with runner.step_scope([block], batch_size=1, seq_len=16, device=hidden.device, all_tier_0=True):
+        _ = runner.run_mixer(block.mixer, hidden, None, block.mixer.eager_body)
+
+    # Interleaved no_grad eval at a different shape must not consume the one-shot capture attempt.
+    with (
+        torch.no_grad(),
+        runner.step_scope([block], batch_size=1, seq_len=8, device=hidden.device, all_tier_0=True) as scope,
+    ):
+        assert scope is None
+        _ = runner.run_mixer(block.mixer, hidden[:, :8].detach(), None, block.mixer.eager_body)
+
+    # Second train step captures and replays.
+    with runner.step_scope([block], batch_size=1, seq_len=16, device=hidden.device, all_tier_0=True):
+        out = runner.run_mixer(block.mixer, hidden, None, block.mixer.eager_body)
+    out.sum().backward()
+    assert runner.replays_completed == runner.backward_replays_completed == 1
+
+    # Post-capture no_grad eval at a different shape must not retire captured training slots.
+    with (
+        torch.no_grad(),
+        runner.step_scope([block], batch_size=1, seq_len=8, device=hidden.device, all_tier_0=True) as scope,
+    ):
+        assert scope is None
+
+    hidden2 = torch.randn(1, 16, 4, requires_grad=True)
+    with runner.step_scope([block], batch_size=1, seq_len=16, device=hidden2.device, all_tier_0=True):
+        out2 = runner.run_mixer(block.mixer, hidden2, None, block.mixer.eager_body)
+    out2.sum().backward()
+    assert runner.replays_completed == runner.backward_replays_completed == 2
 
 
 # ---------------------------------------------------------------------------
@@ -952,7 +1048,7 @@ def test_adamw_bf16_5bucket_coalesced_pipeline_and_struct_pack_layout():
     assert torch.equal(got_c[1], ref_h_c)
 
 
-def test_split_sandwich_pre_dispatch_overlap_and_culpt_pack():
+def test_split_sandwich_pre_dispatch_overlap_and_culpt_pack(monkeypatch):
     """Verify (1) _CU_LPT_POOL_SLOTS >= 64 and _cu_lpt_pack_into writes exact 64B-aligned cu_seqlens/lpt_perm,
     (2) _deepep_dispatch_async invokes on_captured strictly AFTER buf.capture() and BEFORE buf.dispatch() on
     async allocate_on_comm_stream buffers, and (3) _NemotronSplitSandwichMoEFunction matches eager forward+backward."""
@@ -965,7 +1061,8 @@ def test_split_sandwich_pre_dispatch_overlap_and_culpt_pack():
     assert unpacked[:cu_len].tolist() == [0, 3, 3, 8, 10, 10, 14, 15, 17]
     assert unpacked[lpt_off:total_i32].tolist() == [2, 5, 0, 3, 7, 6, 1, 4]
 
-    # Verify strict event ordering: capture() -> on_captured() -> dispatch().
+    # A backend without do_cpu_sync keeps the stock launch order even after opting in.
+    monkeypatch.setenv("HALO_NEMOTRON_DEVICE_RECEIVE_COUNTS", "1")
     call_order: list[str] = []
 
     class _FakeElasticBuf:

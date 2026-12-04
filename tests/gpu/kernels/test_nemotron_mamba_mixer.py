@@ -14,6 +14,7 @@ from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_model
 
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
+from halo.models.nemotron_cuda_graphs import NemotronMambaGraphRunner
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.models import NEMOTRON_H_RELEASE_TEXT_CONFIG
 from tests.common.numerics import fro_rel_err, max_abs_rel_err
@@ -187,6 +188,42 @@ def test_every_gc_mode_equals_no_gc(
         assert fro_rel_err(grads[name], plain) <= _GC_GRAD_REL, name
 
 
+def test_cuda_graph_replays_bf16_loss_forward(device: torch.device) -> None:
+    block = _block(device)
+    runner = NemotronMambaGraphRunner(nemotron_modeling.NemotronHMamba2Mixer)
+    tokens = 4096
+    source = _hidden(tokens, device)
+    params = tuple(block.parameters())
+
+    def forward(boundaries, graphed):
+        hidden = source.detach().requires_grad_(True)
+        kwargs = {
+            "seq_idx": _seq_idx(boundaries, device),
+            "num_items_in_batch": tokens,
+            "return_token_accuracy": True,
+            "use_token_scaling": False,
+        }
+        if graphed:
+            with runner.step_scope([block], batch_size=1, seq_len=tokens, device=device, all_tier_0=True):
+                out = block(hidden, **kwargs)
+        else:
+            out = block(hidden, **kwargs)
+        grads = torch.autograd.grad(out.float().square().mean(), (hidden, *params))
+        return out.detach(), grads
+
+    forward((tokens,), graphed=True)
+    assert runner.replays_completed == 0
+    for count, boundaries in enumerate(((2048, 2048), (1024, 3072)), start=1):
+        with torch.no_grad():
+            block.mixer.out_proj.weight.add_(0.01)
+        expected, expected_grads = forward(boundaries, graphed=False)
+        output, grads = forward(boundaries, graphed=True)
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+        for got, want in zip(grads, expected_grads, strict=True):
+            assert fro_rel_err(got, want) <= _GC_GRAD_REL
+        assert runner.replays_completed == runner.backward_replays_completed == count
+
+
 def test_the_recompute_stays_under_its_bar(device: torch.device, tokens: int) -> None:
     """Fails the fit table this row's bar underwrites: the recompute is the family's peak layer per token."""
     block = _block(device)
@@ -226,6 +263,9 @@ def run(ctx):
     device = ctx.device
     checks: dict[str, bool] = {}
     record_check(checks, "the_conv_kernel_runs", lambda: test_the_conv_kernel_runs(device))
+    record_check(
+        checks, "cuda_graph_replays_bf16_loss_forward", lambda: test_cuda_graph_replays_bf16_loss_forward(device)
+    )
     for name, lengths in _DOCUMENTS.items():
         record_check(
             checks,

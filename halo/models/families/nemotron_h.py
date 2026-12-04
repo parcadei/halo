@@ -81,6 +81,19 @@ _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 _FUSED_GRAD_NORM_ATTR = "_halo_nemotron_fused_grad_norm"
 _DEFER_EXPERT_DIV_ATTR = "_halo_nemotron_defer_expert_div"
 _grad_norm_tls = threading.local()
+# The recurrent blocks receive document IDs plus metadata only the attention or loss reads.
+_MAMBA_GRAPH_KWARGS = frozenset(
+    {
+        "seq_idx",
+        "cu_seq_lens_q",
+        "cu_seq_lens_k",
+        "max_length_q",
+        "max_length_k",
+        "num_items_in_batch",
+        "return_token_accuracy",
+        "use_token_scaling",
+    }
+)
 
 
 def _defer_expert_divide_enabled() -> bool:
@@ -483,6 +496,7 @@ def _patch_mamba_mixer() -> None:
                 f"would be bypassed. Leave conv1d out of lora_target_modules; in_proj and out_proj take adapters."
             )
         _install_fused_lora_projections((self.in_proj, self.out_proj))
+        runner = active_mamba_graph_runner()
         if (
             cache is None
             and "cache_params" not in kwargs
@@ -497,41 +511,42 @@ def _patch_mamba_mixer() -> None:
         ):
             dtype = hidden_states.dtype
             seq_idx = kwargs.get("seq_idx")
-            graph_runner = active_mamba_graph_runner()
-            extra_kw = {k: v for k, v in kwargs.items() if k != "seq_idx"}
-            if (
-                graph_runner is not None
-                and attention_mask is None
-                and not extra_kw
-                and self.training
-                and torch.is_grad_enabled()
-                and not in_backward_pass()
-                and self.conv_dim == self.intermediate_size + 2 * self.n_groups * self.ssm_state_size
-                and 16 <= self.chunk_size <= 256
-                and 16 <= self.head_dim <= 128
-                and 16 <= self.ssm_state_size <= 128
-                and self.num_heads % self.n_groups == 0
-                and (seq_idx is None or (seq_idx.is_cuda and seq_idx.dtype == torch.int32 and seq_idx.ndim == 2))
-            ):
 
-                def _eager_mamba_body(h_in: torch.Tensor, s_idx: torch.Tensor | None) -> torch.Tensor:
-                    proj = self.in_proj(h_in)
-                    g_part, xbc_part, dt_part = proj.split(
-                        [self.intermediate_size, self.conv_dim, self.num_heads], dim=-1
-                    )
-                    conv_kw = {"seq_idx": s_idx} if s_idx is not None else {}
-                    xbc_part = nemotron_modeling.causal_conv1d_fn(
-                        xbc_part.transpose(1, 2),
-                        self.conv1d.weight.squeeze(1),
-                        self.conv1d.bias,
-                        activation=self.activation,
-                        **conv_kw,
-                    ).transpose(1, 2)
-                    a_vec = -torch.exp(self.A_log.float())
-                    scan_out = mamba2_ssd_packed_xbc(
-                        xbc_part,
-                        dt_part,
-                        a_vec,
+            def body(h_in: torch.Tensor, s_idx: torch.Tensor | None) -> torch.Tensor:
+                body_kwargs = kwargs if s_idx is seq_idx else {**kwargs, "seq_idx": s_idx}
+                masked_hidden = nemotron_modeling.apply_mask_to_padding_states(h_in, attention_mask)
+                projected_states = self.in_proj(masked_hidden)
+                gate, hidden_states_B_C, dt = projected_states.split(
+                    [self.intermediate_size, self.conv_dim, self.num_heads], dim=-1
+                )
+                hidden_states_B_C = nemotron_modeling.causal_conv1d_fn(
+                    hidden_states_B_C.transpose(1, 2),
+                    self.conv1d.weight.squeeze(1),
+                    self.conv1d.bias,
+                    activation=self.activation,
+                    **body_kwargs,
+                )
+                hidden_states_B_C = nemotron_modeling.apply_mask_to_padding_states(
+                    hidden_states_B_C.transpose(1, 2), attention_mask
+                )
+                A = -torch.exp(self.A_log.float())
+                if mamba2_ssd_packed_xbc_supported(
+                    hidden_states_B_C,
+                    dt,
+                    A,
+                    self.num_heads,
+                    self.head_dim,
+                    self.n_groups,
+                    self.ssm_state_size,
+                    self.chunk_size,
+                    D=self.D,
+                    dt_bias=self.dt_bias,
+                    seq_idx=s_idx,
+                ):
+                    scan_output = mamba2_ssd_packed_xbc(
+                        hidden_states_B_C,
+                        dt,
+                        A,
                         self.num_heads,
                         self.head_dim,
                         self.n_groups,
@@ -543,79 +558,61 @@ def _patch_mamba_mixer() -> None:
                         dt_limit=self.time_step_limit,
                         seq_idx=s_idx,
                     )
-                    scan_out = self.norm(scan_out, g_part)
-                    return self.out_proj(scan_out if scan_out.dtype == dtype else scan_out.to(dtype))
+                else:
+                    batch_size, seq_len, _ = hidden_states_B_C.shape
+                    x_part, B_part, C_part = torch.split(
+                        hidden_states_B_C,
+                        [
+                            self.intermediate_size,
+                            self.n_groups * self.ssm_state_size,
+                            self.n_groups * self.ssm_state_size,
+                        ],
+                        dim=-1,
+                    )
+                    scan_output = _document_chunk_scan(
+                        x_part.reshape(batch_size, seq_len, self.num_heads, self.head_dim),
+                        dt,
+                        A,
+                        B_part.reshape(batch_size, seq_len, self.n_groups, self.ssm_state_size),
+                        C_part.reshape(batch_size, seq_len, self.n_groups, self.ssm_state_size),
+                        chunk_size=self.chunk_size,
+                        D=self.D,
+                        dt_bias=self.dt_bias,
+                        initial_states=None,
+                        dt_softplus=True,
+                        dt_limit=self.time_step_limit,
+                        return_final_states=False,
+                        **body_kwargs,
+                    ).reshape(batch_size, seq_len, self.intermediate_size)
+                scan_output = self.norm(scan_output, gate)
+                return self.out_proj(scan_output if scan_output.dtype == dtype else scan_output.to(dtype))
 
-                return graph_runner.run_mixer(self, hidden_states, seq_idx, _eager_mamba_body)
-
-            masked_hidden = nemotron_modeling.apply_mask_to_padding_states(hidden_states, attention_mask)
-            projected_states = self.in_proj(masked_hidden)
-            gate, hidden_states_B_C, dt = projected_states.split(
-                [self.intermediate_size, self.conv_dim, self.num_heads], dim=-1
-            )
-            hidden_states_B_C = nemotron_modeling.causal_conv1d_fn(
-                hidden_states_B_C.transpose(1, 2),
-                self.conv1d.weight.squeeze(1),
-                self.conv1d.bias,
-                activation=self.activation,
-                **kwargs,
-            )
-            hidden_states_B_C = nemotron_modeling.apply_mask_to_padding_states(
-                hidden_states_B_C.transpose(1, 2), attention_mask
-            )
-            A = -torch.exp(self.A_log.float())
-            if mamba2_ssd_packed_xbc_supported(
-                hidden_states_B_C,
-                dt,
-                A,
-                self.num_heads,
-                self.head_dim,
-                self.n_groups,
-                self.ssm_state_size,
-                self.chunk_size,
-                D=self.D,
-                dt_bias=self.dt_bias,
-                seq_idx=seq_idx,
-            ):
-                scan_output = mamba2_ssd_packed_xbc(
-                    hidden_states_B_C,
-                    dt,
-                    A,
-                    self.num_heads,
-                    self.head_dim,
-                    self.n_groups,
-                    self.ssm_state_size,
-                    self.chunk_size,
-                    D=self.D,
-                    dt_bias=self.dt_bias,
-                    dt_softplus=True,
-                    dt_limit=self.time_step_limit,
-                    seq_idx=seq_idx,
-                )
-            else:
-                batch_size, seq_len, _ = hidden_states_B_C.shape
-                x_part, B_part, C_part = torch.split(
-                    hidden_states_B_C,
-                    [self.intermediate_size, self.n_groups * self.ssm_state_size, self.n_groups * self.ssm_state_size],
-                    dim=-1,
-                )
-                scan_output = _document_chunk_scan(
-                    x_part.reshape(batch_size, seq_len, self.num_heads, self.head_dim),
-                    dt,
-                    A,
-                    B_part.reshape(batch_size, seq_len, self.n_groups, self.ssm_state_size),
-                    C_part.reshape(batch_size, seq_len, self.n_groups, self.ssm_state_size),
-                    chunk_size=self.chunk_size,
-                    D=self.D,
-                    dt_bias=self.dt_bias,
-                    initial_states=None,
-                    dt_softplus=True,
-                    dt_limit=self.time_step_limit,
-                    return_final_states=False,
-                    **kwargs,
-                ).reshape(batch_size, seq_len, self.intermediate_size)
-            scan_output = self.norm(scan_output, gate)
-            return self.out_proj(scan_output if scan_output.dtype == dtype else scan_output.to(dtype))
+            if runner is not None:
+                if attention_mask is not None:
+                    runner.record_mixer_skip("recurrent padding mask")
+                elif unknown := kwargs.keys() - _MAMBA_GRAPH_KWARGS:
+                    runner.record_mixer_skip("unrecognized mixer arguments: " + ", ".join(sorted(unknown)))
+                elif seq_idx is not None and (
+                    type(seq_idx) is not torch.Tensor
+                    or seq_idx.device != hidden_states.device
+                    or seq_idx.dtype != torch.int32
+                    or seq_idx.shape != hidden_states.shape[:2]
+                    or not seq_idx.is_contiguous()
+                ):
+                    runner.record_mixer_skip("document marker layout")
+                elif not (
+                    self.conv_dim == self.intermediate_size + 2 * self.n_groups * self.ssm_state_size
+                    and 16 <= self.chunk_size <= 256
+                    and 16 <= self.head_dim <= 128
+                    and 16 <= self.ssm_state_size <= 128
+                    and self.num_heads % self.n_groups == 0
+                ):
+                    runner.record_mixer_skip("SSD layout")
+                elif self.training and not in_backward_pass():
+                    return runner.run_mixer(self, hidden_states, seq_idx, body)
+            return body(hidden_states, seq_idx)
+        if runner is not None:
+            runner.record_mixer_skip("outside fused BF16 SSD path")
         return original_forward(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
 
     mixer_cls.__init__ = __init__
@@ -1141,7 +1138,7 @@ def _patch_model_tape_sac() -> None:
                 all_tier_0 = (tiers is not None and all(t == TIER_0 for t in tiers)) or (
                     tiers is None and not any(getattr(layer, "gradient_checkpointing", False) for layer in self.layers)
                 )
-                graph_ctx = get_mamba_graph_runner(self).step_scope(
+                graph_ctx = get_mamba_graph_runner(self, nemotron_modeling.NemotronHMamba2Mixer).step_scope(
                     self.layers,
                     batch_size=int(token_tensor.shape[0]),
                     seq_len=int(token_tensor.shape[1]),

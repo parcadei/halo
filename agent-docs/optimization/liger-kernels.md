@@ -307,6 +307,11 @@ In eval, Liger's `lce_forward` defaults `skip_logits` to `self.training and labe
 unless something still needs real logits: CP mode, a subclass loss that reads `outputs.logits`, or a forward
 with no `skip_logits` parameter.
 
+For Nemotron-H text SFT, the collator can identify the supervised next-token rows before it transfers the batch.
+The compacted fused head consumes those indices and targets, so it does not have to wait for a CUDA
+`nonzero` result to learn the size of the projection. The loss keeps its existing cross-rank denominator.
+See [Environment variables](../reference/configuration-reference.md#environment-variables) for the opt-out.
+
 ### Known issue: metrics on fp32 logits
 
 Liger's cross-entropy kernel writes into its input: the gradient on a training step

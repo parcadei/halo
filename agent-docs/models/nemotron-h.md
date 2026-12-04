@@ -80,15 +80,21 @@ Every grad norm was finite. The folded save of a 20-step LoRA run equals a fold 
 
 ## Mamba layers
 
-`apply_nemotron_h_patches` (`halo/models/families/nemotron_h.py`) replaces upstream's module-level scan and leaves the mixer's forward in place:
+`apply_nemotron_h_patches` (`halo/models/families/nemotron_h.py`) selects a packed BF16 CUDA scan or a per-group reference scan:
 
 - **Per-group scan.** A group's heads share B and C, which upstream copies per head. The output matches upstream's to 1e-7. On one layer and one GPU at 8,192 tokens it takes 31.8 ms against 34.7 ms and 5.23 GiB of scan memory against 8.29 GiB, by arithmetic about 1.05× faster over a step. Autocast is off inside it, as it would run this fp32 body in bf16.
 - **Documents.** A row holding several documents scans each from a zero state, with its chunks counted from its first token. Documents share a padded batch while it costs at most 1.25× their tokens.
-- **No fused kernel.** The patch pins `mamba2_split_conv1d_scan_combined` off, so a later `mamba-ssm` install cannot read `in_proj` and `out_proj` past their adapters or refuse `seq_idx`.
+- **Projections.** The patch pins upstream's `mamba2_split_conv1d_scan_combined` off so the projections retain their adapters and the scan receives `seq_idx`.
 - **Time-step limit.** The mixer takes the config's `time_step_limit`: Super VL declares (0, inf), and Lightning declares none, so the class default (0, inf) applies. Both engines run their prefill at (0, inf) without reading the field. Upstream clamps at `time_step_min` 0.001 instead. In four of Super VL's Mamba layers on 8,192 tokens, 11–20% of the time steps sit below that floor, and the two clamps move a layer's output by 0.6–5.7% rel L2. Scoring the same weights on real text, one run per length, upstream's floor reads 0.05–0.09 nats higher on Super VL from 8k to 50k tokens and 0.11 higher on Lightning at 8k.
 - **Radio's `lambda1`.** It stays a buffer at 1.0: the release stores none and neither engine reads one, so a trained value would serve as 1.0.
 
 The conv runs `causal_conv1d`, which takes `seq_idx` on CUDA. Under reentrant checkpointing at `conv_dim` 10240 it ran without a fault, at +37% on a Mamba layer.
+
+On stable, uncheckpointed BF16 CUDA batches, Halo can capture each unsharded Mamba mixer once. Each mixer copies the
+live weights and document markers into its own buffers before replay. A resolved padding mask, unsupported mixer,
+or failed capture leaves that mixer on the eager path; attention and collectives stay outside the graphs. The run log
+reports captures, skip reasons and the first forward and backward replay counts per rank. See
+[Environment variables](../reference/configuration-reference.md#environment-variables) for the token limit and opt-out.
 
 **Throughput.** The scan is the bottleneck. At `ep8` on 8× B300, the tower's forward and backward alone, with no optimizer or FSDP2 reduce, stay flat with length:
 
@@ -110,6 +116,12 @@ At 8,192 the Mamba layers take 64.8% of that step, MoE 32.6%, attention 1.6% and
 - **Wire.** The latent travels between ranks, so `fc1_latent_proj` and `fc2_latent_proj` stay replicated around the dispatch. Routing reads the hidden state, in fp32 from the router's bf16 weight.
 - **Experts.** `up_proj` and `down_proj` with no gate, on the grouped kernel: two calls per layer. Autocast is off around `relu2`, which it would return in fp32 where `grouped_mm` casts nothing back. Keep `use_grouped_gemm` on: the stock per-expert loop's backward takes 2.0–2.2 s per layer at every length, against 14 ms grouped at 8,192.
 - **Layouts.** `ep8` is the production shape on 8 GPUs, 64 experts per rank. `ep4` on 8 GPUs is rejected by the [single-domain rule](../parallelism/README.md#supported-combinations). By arithmetic `ep2` fits LoRA only. A dispatch across NVLink domains is bounded by the [DeepEP token ceiling](../infrastructure/deepep.md#dispatch-token-ceiling). Pure ETP and EP+ETP (`up_proj` split on its intermediate axis) run on tiny models; on one node EP+ETP's expert share equals `ep8`'s.
+
+On single-node ElasticBuffer, the opt-in device-count path submits fresh BF16 dispatch without polling host
+counters. It stages the device prefixes while queuing the first half of the shared experts, then waits for the
+counts before grouped GEMM. It copies the live rows out of the bounded receive allocation so backward does not
+retain the full slab. This path is for GPU A/B runs; see
+[Environment variables](../reference/configuration-reference.md#environment-variables).
 
 FSDP2 alone, at its default ZeRO-2 analog, cannot hold the model: about 241 GB gathered plus 93 GB of sharded gradients and moments per GPU.
 
