@@ -15,9 +15,9 @@ Safety invariants:
     capture so distributed ranks never diverge or deadlock.
   - Strict VRAM safety gate: ``free_vram > 2.5 * static_weight_bytes + est_pool_bytes + 12 GiB`` (automatically stays
     eager on tight memory regimes like ``16k``/``32k`` or low headroom).
-  - FSDP2-safe weight handling: every captured slot holds static weight buffers when live weights are dynamically
-    unsharded, updating via ``if static_p.data_ptr() != live_p.data_ptr(): static_p.copy_(live_p)`` on forward replay
-    and routing exact ``d_static_p`` through ``autograd.Function.backward`` directly into FSDP2's reduce-scatter hook.
+  - FSDP2-safe weight handling: live-weight mode keeps graph arguments on post-unshard storage and disables the
+    island before replay if FSDP2 reallocates that storage; ``HALO_STATIC_CUDA_GRAPHS_LIVE_WEIGHTS=0`` retains the
+    compatibility copy mode and routes exact static-parameter gradients to FSDP2.
   - Automatic eager fallback on shape change, eval/no_grad, active hooks, gradient checkpointing / offload, or any
     capture error.
 """
@@ -62,6 +62,11 @@ def static_cuda_graphs_fsdp_enabled() -> bool:
     """Opt-in switch for post-unshard inner-body CUDA Graphs under FSDP2 (off by default: live FSDP2 runs incur
     static weight-copy overhead and extra VRAM; single-GPU non-FSDP graphs remain enabled by default)."""
     return env_flag("HALO_STATIC_CUDA_GRAPHS_FSDP", False)
+
+
+def static_cuda_graphs_live_weights_enabled() -> bool:
+    """Use live parameter storage for FSDP2 graph islands instead of copying weights into graph-owned buffers."""
+    return env_flag("HALO_STATIC_CUDA_GRAPHS_LIVE_WEIGHTS", True)
 
 
 def _safe_strided_view(t: torch.Tensor) -> torch.Tensor:
@@ -123,6 +128,7 @@ class _StaticSubgraphSlot:
         "static_params",
         "static_user_inputs",
         "uses_copied_params",
+        "captured_param_layout",
     )
 
     def __init__(
@@ -152,6 +158,7 @@ class _StaticSubgraphSlot:
         self.num_user_inputs = len(static_user_inputs)
         self.single_output = single_output
         self.uses_copied_params = uses_copied_params
+        self.captured_param_layout = tuple((p.data_ptr(), p.stride(), p.device) for p in static_params)
 
 
 class _StaticSubgraphSlotFn(torch.autograd.Function):
@@ -167,9 +174,12 @@ class _StaticSubgraphSlotFn(torch.autograd.Function):
             if static_in.data_ptr() != live_in.data_ptr():
                 static_in.copy_(live_in)
 
-        for static_p, live_p in zip(slot.static_params, live_params, strict=True):
-            if static_p.data_ptr() != live_p.data_ptr():
-                static_p.copy_(live_p)
+        if slot.uses_copied_params:
+            for static_p, live_p in zip(slot.static_params, live_params, strict=True):
+                if static_p.data_ptr() != live_p.data_ptr():
+                    static_p.copy_(live_p)
+        else:
+            ctx.live_params = live_params
 
         slot.fwd_graph.replay()
         ctx.slot = slot
@@ -195,6 +205,10 @@ class _StaticSubgraphSlotFn(torch.autograd.Function):
         slot: _StaticSubgraphSlot = ctx.slot
         if slot.bwd_graph is None:
             return (None, *(None for _ in range(len(slot.static_grad_inputs))))
+        if not slot.uses_copied_params and slot.captured_param_layout != tuple(
+            (p.data_ptr(), p.stride(), p.device) for p in ctx.live_params
+        ):
+            raise RuntimeError("Live CUDA graph weights changed before backward. Disable live-weight graph replay.")
 
         for static_go, live_go in zip(slot.static_grad_outputs, grad_outputs, strict=True):
             if static_go is None:
@@ -387,6 +401,29 @@ def _layers_use_fsdp(layers: Sequence[nn.Module]) -> bool:
     return False
 
 
+def _resolve_live_fsdp_unit_size(layers: Sequence[nn.Module]) -> int:
+    """Admit the first FSDP2 unit, up to two layers, only if its storage survives through backward."""
+    first_group = None
+    count = 0
+    for layer in layers[:2]:
+        get_state = getattr(layer, "_get_fsdp_state", None)
+        group = getattr(get_state(), "_fsdp_param_group", None) if get_state is not None else None
+        if group is None or (first_group is not None and group is not first_group):
+            break
+        for module in layer.modules():
+            if not hasattr(module, "unshard"):
+                continue
+            get_state = getattr(module, "_get_fsdp_state", None)
+            if get_state is None:
+                return 0
+            child_group = getattr(get_state(), "_fsdp_param_group", None)
+            if child_group is not None and getattr(child_group, "post_forward_mesh_info", True) is not None:
+                return 0
+        first_group = group
+        count += 1
+    return count
+
+
 class StaticBlockGraphRunner:
     """Per-model coordinator for Step-1 observation, Step-2 world-agreed CUDA Graph capture, and safe replay."""
 
@@ -407,7 +444,9 @@ class StaticBlockGraphRunner:
         self._slots: dict[tuple[int, str], _StaticSubgraphSlot] = {}
         self._step_layer_idx_by_id: dict[int, int] = {}
         self._logged_capture: bool = False
+        self._logged_live_pointer_fallback: bool = False
         self._copy_params: bool = False
+        self._live_fsdp_unit_size: int | None = None
 
     @property
     def is_active(self) -> bool:
@@ -536,7 +575,7 @@ class StaticBlockGraphRunner:
             return
 
         # Under FSDP2, capture ONLY post-unshard inner-body subgraphs (pure plain CUDA tensors inside layer.forward,
-        # zero FSDP2 hooks/NCCL inside any graph) with copy_params=True and strict VRAM/max_tokens gating.
+        # zero FSDP2 hooks/NCCL inside any graph) with live-weight pointer validation and strict VRAM gating.
         uses_fsdp = _layers_use_fsdp(layers)
         if uses_fsdp and not static_cuda_graphs_fsdp_enabled():
             self._disabled = True
@@ -568,6 +607,9 @@ class StaticBlockGraphRunner:
         if not self._slots:
             # Step 2 (first capture opportunity): require matching Step-1 shape + VRAM gate + world consensus.
             local_ok = cur_shape == self._observed_shape
+            copy_params = uses_fsdp and not static_cuda_graphs_live_weights_enabled()
+            live_unit_size = _resolve_live_fsdp_unit_size(layers) if uses_fsdp and not copy_params else None
+            local_ok = local_ok and live_unit_size != 0
             if local_ok and device.type == "cuda" and torch.cuda.is_available():
                 free_vram, _ = torch.cuda.mem_get_info(device)
                 cached_unused = max(
@@ -575,7 +617,9 @@ class StaticBlockGraphRunner:
                     int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device)),
                 )
                 avail_vram = int(free_vram) + cached_unused
-                static_w_bytes, est_act_bytes = self._estimate_static_bytes(layers, batch_size, seq_len)
+                static_w_bytes, est_act_bytes = self._estimate_static_bytes(
+                    layers[:live_unit_size], batch_size, seq_len
+                )
                 local_ok = vram_allows_static_cuda_graphs(
                     free_vram_bytes=avail_vram,
                     static_weight_bytes=static_w_bytes,
@@ -597,7 +641,8 @@ class StaticBlockGraphRunner:
                 yield None
                 return
 
-            self._copy_params = uses_fsdp
+            self._copy_params = copy_params
+            self._live_fsdp_unit_size = live_unit_size
             self._capture_keepalive.clear()
             if device.type == "cuda" and torch.cuda.is_available():
                 self._fwd_mempool = torch.cuda.graph_pool_handle()
@@ -609,7 +654,7 @@ class StaticBlockGraphRunner:
             self._capture_allowed = False
 
         self._replaying_step = True
-        self._step_layer_idx_by_id = {id(layer): idx for idx, layer in enumerate(layers)}
+        self._step_layer_idx_by_id = {id(layer): idx for idx, layer in enumerate(layers[: self._live_fsdp_unit_size])}
         prev = getattr(_tls, "runner", None)
         _tls.runner = self
         t0 = time.perf_counter()
@@ -648,6 +693,7 @@ class StaticBlockGraphRunner:
         """Replay a captured CUDA Graph slot, capture it on Step 2, or fall back cleanly to eager ``fn``."""
         if (
             not self.is_active
+            or (self._live_fsdp_unit_size is not None and layer_idx >= self._live_fsdp_unit_size)
             or not _submodules_clean(submodules)
             or any(hasattr(p, "to_local") for p in live_params)
             or not user_inputs
@@ -679,6 +725,21 @@ class StaticBlockGraphRunner:
         slot = self._slots.get(slot_id)
         if slot is not None:
             if slot.key == key:
+                if not slot.uses_copied_params and slot.captured_param_layout != tuple(
+                    (p.data_ptr(), p.stride(), p.device) for p in live_params
+                ):
+                    # CUDA Graph kernel arguments retain captured addresses. Replaying after FSDP2 has
+                    # reallocated an unshard buffer would read stale storage, so disable the island and let
+                    # the enclosing layer continue eagerly instead of copying weights or risking stale reads.
+                    if is_global_main_process() and not self._logged_live_pointer_fallback:
+                        self._logged_live_pointer_fallback = True
+                        logger.info(
+                            "Gemma4 StaticBlockGraphRunner skipped live-weight replay after a parameter storage "
+                            "change; staying eager."
+                        )
+                    self.invalidate()
+                    self._disabled = True
+                    return fn(*user_inputs, *live_params)
                 return _StaticSubgraphSlotFn.apply(slot, *user_inputs, *live_params)
             # Signature drift -> 1-way permanent hysteresis latch back to eager without re-capturing.
             self.invalidate()
@@ -738,6 +799,7 @@ __all__ = [
     "get_or_create_static_graph_runner",
     "static_cuda_graphs_enabled",
     "static_cuda_graphs_fsdp_enabled",
+    "static_cuda_graphs_live_weights_enabled",
     "static_cuda_graphs_max_tokens",
     "vram_allows_static_cuda_graphs",
 ]

@@ -35,6 +35,7 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import torch
 import torch.nn.functional as F
@@ -73,6 +74,8 @@ _SCRATCH_BUCKET_ROWS = 256
 # Maximum idle slack before shrinking an oversized scratch slab after an outlier step.
 _SCRATCH_MAX_SLACK_MULT = 4
 _SCRATCH_MIN_SHRINK_ROWS = 4096
+# Limit the worst-case saved receive and activation buffers, regardless of router skew.
+_MAX_DEVICE_COUNT_SAVE_BYTES = 384 * 1024**2
 
 # Latched per-(device_idx, dtype) QuACK capability probe results.
 _quack_caps_cache: dict[tuple[int, torch.dtype], _QuackCaps] = {}
@@ -82,8 +85,10 @@ _quack_direct_fns: tuple[Callable[..., Any], Callable[..., Any]] | None = None
 _quack_direct_checked: bool = False
 # Latched warmup keys: (device_idx, dtype, hidden, intermediate, num_local_experts, top_k).
 _warmed_sonic_keys: set[tuple[int, torch.dtype, int, int, int, int]] = set()
+_warmed_device_count_keys: set[tuple[int, torch.dtype, int, int, int, int]] = set()
 # Per-device 256-row bucketed scratch arenas for purely transient default-stream buffers.
 _moe_scratch_arenas: dict[int, _MoEScratchArena] = {}
+_device_count_agreement: WeakKeyDictionary = WeakKeyDictionary()
 
 
 def sonic_moe_enabled() -> bool:
@@ -361,14 +366,17 @@ if triton is not None:
 
     @triton.jit
     def _gemma4_route_block_slots(
-        experts_ptr, n_rows, n_local, TOP_K: tl.constexpr, K_PAD: tl.constexpr, ROWS: tl.constexpr
+        experts_ptr, valid_rows_ptr, n_rows, n_local, TOP_K: tl.constexpr, K_PAD: tl.constexpr, ROWS: tl.constexpr
     ):
         lane = tl.arange(0, ROWS * K_PAD)
         row = tl.program_id(0).to(tl.int64) * ROWS + lane // K_PAD
         k = lane % K_PAD
         exists = (row < n_rows) & (k < TOP_K)
         slot = row * TOP_K + k
-        expert = tl.load(experts_ptr + slot, mask=exists, other=-1).to(tl.int64)
+        valid = exists
+        if valid_rows_ptr is not None:
+            valid = valid & (row < tl.load(valid_rows_ptr))
+        expert = tl.load(experts_ptr + slot, mask=valid, other=-1).to(tl.int64)
         local = exists & (expert >= 0) & (expert < n_local)
         return lane, slot, exists, expert, local
 
@@ -376,6 +384,7 @@ if triton is not None:
     def _gemma4_route_hist_kernel(
         experts_ptr,
         hist_ptr,
+        valid_rows_ptr,
         n_rows,
         n_local,
         TOP_K: tl.constexpr,
@@ -384,11 +393,13 @@ if triton is not None:
         E_PAD: tl.constexpr,
     ):
         """Per-block expert histogram for Gemma 4 zero-copy routing sort."""
-        _, _, _, expert, local = _gemma4_route_block_slots(experts_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS)
+        _, _, _, expert, local = _gemma4_route_block_slots(
+            experts_ptr, valid_rows_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS
+        )
         counts = tl.histogram(tl.where(local, expert, 0).to(tl.int32), E_PAD, mask=local)
         tl.store(hist_ptr + tl.program_id(0).to(tl.int64) * E_PAD + tl.arange(0, E_PAD), counts)
 
-    @triton.jit(do_not_specialize=["n_blocks", "n_valid"])
+    @triton.jit(do_not_specialize=["n_blocks", "n_valid", "n_rows"])
     def _gemma4_route_scan_lpt_kernel(
         hist_ptr,
         cu_ptr,
@@ -396,9 +407,12 @@ if triton is not None:
         lpt_ptr,
         shift_ptr,
         ok_ptr,
+        valid_rows_ptr,
+        expert_ends_ptr,
         n_blocks,
         n_local,
         n_valid,
+        n_rows,
         E_PAD: tl.constexpr,
         CHUNK: tl.constexpr,
         COMPUTE_LPT: tl.constexpr,
@@ -439,7 +453,15 @@ if triton is not None:
             first_in_block = tl.cumsum(h, axis=1) - h
             tl.store(shift_ptr + tile, block_start - first_in_block, mask=in_range)
             running += tl.sum(h, axis=0)
-        tl.store(ok_ptr, (tl.sum(totals, axis=0) == n_valid).to(tl.int32))
+        total = tl.sum(totals, axis=0)
+        if expert_ends_ptr is not None:
+            expected = tl.load(expert_ends_ptr + e, mask=e < n_local, other=0)
+            valid_rows = tl.load(valid_rows_ptr)
+            ok = (valid_rows >= 0) & (valid_rows <= n_rows) & (total <= n_valid)
+            ok = ok & (tl.sum(((e < n_local) & (end != expected)).to(tl.int32), axis=0) == 0)
+        else:
+            ok = total == n_valid
+        tl.store(ok_ptr, ok.to(tl.int32))
 
     @triton.jit(do_not_specialize=["n_rows", "n_valid"])
     def _gemma4_route_place_kernel(
@@ -451,6 +473,7 @@ if triton is not None:
         sorted_weight_ptr,
         sorted_expert_ptr,
         inv_map_ptr,
+        valid_rows_ptr,
         n_rows,
         n_local,
         n_valid,
@@ -463,7 +486,9 @@ if triton is not None:
     ):
         """Stable counting-sort scatter emitting ``int32`` ``sorted_token_idx``, ``sorted_expert_ids``, and ``inv_map``
         directly (no ``dest`` buffer, no ``.to(int32)`` cast, optional ``int64`` token index only when needed)."""
-        lane, slot, exists, expert, local = _gemma4_route_block_slots(experts_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS)
+        lane, slot, exists, expert, local = _gemma4_route_block_slots(
+            experts_ptr, valid_rows_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS
+        )
         pid = tl.program_id(0).to(tl.int64)
         key = tl.where(local, expert, n_local).to(tl.int64)
         packed = tl.sort((key << LANE_BITS) | lane.to(tl.int64))
@@ -488,6 +513,7 @@ if triton is not None:
     def _geglu_tanh_fwd_kernel(
         gate_up_ptr,
         out_ptr,
+        valid_rows_ptr,
         n_rows,
         M,
         BLOCK_M: tl.constexpr,
@@ -498,6 +524,8 @@ if triton is not None:
         pid_r = tl.program_id(0).to(tl.int64)
         pid_c = tl.program_id(1)
         rows = pid_r * ROWS + tl.arange(0, ROWS).to(tl.int64)
+        if valid_rows_ptr is not None:
+            n_rows = tl.load(valid_rows_ptr)
         row_mask = rows < n_rows
         cols_raw = pid_c * BLOCK_M + tl.arange(0, BLOCK_M)
         if M_ALIGNED:  # noqa: SIM108 - Triton constexpr branch pruning
@@ -529,6 +557,7 @@ if triton is not None:
         dh_ptr,
         ds_ptr,
         a_prime_ptr,
+        valid_rows_ptr,
         M,
         compute_ds,
         compute_aprime,
@@ -545,6 +574,9 @@ if triton is not None:
           - ``dH[row] = dGeGLU(s[row] * dA_tilde[row], gate[row], up[row])`` in concatenated ``[dgate, dup]`` layout.
         """
         row = tl.program_id(0).to(tl.int64)
+        if valid_rows_ptr is not None:  # noqa: SIM102 - Triton specializes away the absent pointer.
+            if row >= tl.load(valid_rows_ptr):
+                return
         s = tl.load(weights_ptr + row).to(tl.float32)
         stride_2m = tl.zeros((), dtype=tl.int64) + 2 * M
         stride_m = tl.zeros((), dtype=tl.int64) + M
@@ -708,6 +740,7 @@ if triton is not None:
         inv_map_ptr,
         sorted_expert_ptr,
         out_ptr,
+        valid_rows_ptr,
         n_rows,
         n_local,
         n_sorted,
@@ -718,14 +751,17 @@ if triton is not None:
         without saving a separate ``dest`` tensor. Exact for both distinct and duplicate expert ids per token."""
         rows = tl.program_id(0).to(tl.int64) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS).to(tl.int64)
         row_mask = rows < n_rows
+        read_mask = row_mask
+        if valid_rows_ptr is not None:
+            read_mask = read_mask & (rows < tl.load(valid_rows_ptr))
         n_sorted64 = tl.zeros((), dtype=tl.int64) + n_sorted
         for k in tl.static_range(TOP_K):
-            e = tl.load(recv_topk_idx_ptr + rows * TOP_K + k, mask=row_mask, other=-1).to(tl.int64)
+            e = tl.load(recv_topk_idx_ptr + rows * TOP_K + k, mask=read_mask, other=-1).to(tl.int64)
             valid_e = row_mask & (e >= 0) & (e < n_local)
             occ = tl.zeros((BLOCK_ROWS,), dtype=tl.int32)
             for kp in tl.static_range(TOP_K):
                 if kp < k:
-                    ep = tl.load(recv_topk_idx_ptr + rows * TOP_K + kp, mask=row_mask, other=-2).to(tl.int64)
+                    ep = tl.load(recv_topk_idx_ptr + rows * TOP_K + kp, mask=read_mask, other=-2).to(tl.int64)
                     occ = occ + tl.where(valid_e & (ep == e), 1, 0)
             matched_val = tl.zeros((BLOCK_ROWS,), dtype=tl.float32)
             seen = tl.zeros((BLOCK_ROWS,), dtype=tl.int32)
@@ -814,6 +850,7 @@ def _sort_routing_gemma4(
     num_local_experts: int,
     counts: tuple[int, ...] | None = None,
     *,
+    receive_prefixes: tuple[torch.Tensor, torch.Tensor] | None = None,
     need_cu: bool,
     need_lpt: bool,
     need_tok_i32: bool,
@@ -852,6 +889,7 @@ def _sort_routing_gemma4(
         rows = max(1, _SORT_BLOCK_SLOTS // k_pad)
         e_pad = _next_power_of_2(num_local_experts)
         n_blocks = _cdiv(n_rows, rows)
+        valid_rows, expert_ends = receive_prefixes if receive_prefixes is not None else (None, None)
         n_valid = n_rows * top_k if counts is None else sum(counts)
         experts_c = experts if experts.is_contiguous() else experts.contiguous()
         weights_c = weights if weights.is_contiguous() else weights.contiguous()
@@ -865,7 +903,7 @@ def _sort_routing_gemma4(
         ok = _scratch_tensor(device, "sort_ok", 1, 1, torch.int32).reshape(1)
 
         block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
-        _gemma4_route_hist_kernel[(n_blocks,)](experts_c, hist, n_rows, num_local_experts, **block)
+        _gemma4_route_hist_kernel[(n_blocks,)](experts_c, hist, valid_rows, n_rows, num_local_experts, **block)
         _gemma4_route_scan_lpt_kernel[(1,)](
             hist,
             cu_seqlens,
@@ -873,14 +911,22 @@ def _sort_routing_gemma4(
             lpt_perm if lpt_perm is not None else cu_seqlens,
             shift,
             ok,
+            valid_rows,
+            expert_ends,
             n_blocks,
             num_local_experts,
             n_valid,
+            n_rows,
             E_PAD=e_pad,
             CHUNK=max(1, _SORT_SCAN_TILE // e_pad),
             COMPUTE_LPT=compute_lpt,
         )
-        torch._assert_async(ok, _SORT_NONLOCAL_EXPERT_MSG if counts is None else _SORT_RECEIVE_COUNTS_DISAGREE)
+        torch._assert_async(
+            ok,
+            _SORT_NONLOCAL_EXPERT_MSG
+            if counts is None and receive_prefixes is None
+            else _SORT_RECEIVE_COUNTS_DISAGREE,
+        )
 
         if n_valid == 0:
             empty_i32 = torch.empty((0,), dtype=torch.int32, device=device)
@@ -913,6 +959,7 @@ def _sort_routing_gemma4(
             sorted_weights,
             sorted_expert_ids,
             inv_map,
+            valid_rows,
             n_rows,
             num_local_experts,
             n_valid,
@@ -931,6 +978,8 @@ def _sort_routing_gemma4(
             inv_map,
         )
 
+    if receive_prefixes is not None:
+        raise RuntimeError("Device receive counts require the CUDA Gemma 4 route sort")
     sorted_tok_i64, sorted_weights, sorted_expert_ids, offs, inv_map = _sort_routing(
         experts, weights, num_local_experts, counts
     )
@@ -1046,7 +1095,9 @@ def _geglu_tanh_split_bwd_recompute(
     return dg_out, du_out, act_out
 
 
-def _geglu_tanh_fwd(gate_up: torch.Tensor, *, scratch_slot: str | None = None) -> torch.Tensor:
+def _geglu_tanh_fwd(
+    gate_up: torch.Tensor, *, scratch_slot: str | None = None, valid_rows: torch.Tensor | None = None
+) -> torch.Tensor:
     """``gelu_tanh(gate) * up`` over packed ``[N, 2*M]``."""
     n_rows, two_m = gate_up.shape
     m = two_m // 2
@@ -1061,6 +1112,7 @@ def _geglu_tanh_fwd(gate_up: torch.Tensor, *, scratch_slot: str | None = None) -
         _geglu_tanh_fwd_kernel[grid](
             gate_up_c,
             out,
+            valid_rows,
             n_rows,
             m,
             BLOCK_M=block_m,
@@ -1086,6 +1138,7 @@ def _geglu_tanh_bwd_ds_aprime(
     dh_slot: str | None = None,
     aprime_slot: str | None = None,
     preact_interleaved: bool = False,
+    valid_rows: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """SonicMoE exact-adjoint activation backward returning ``(dH, ds, A_prime)``."""
     n_rows, two_m = gate_up.shape
@@ -1119,6 +1172,7 @@ def _geglu_tanh_bwd_ds_aprime(
             dh,
             ds if ds is not None else weights_c,
             a_prime if a_prime is not None else da_tilde_c,
+            valid_rows,
             m,
             int(compute_ds),
             int(compute_aprime),
@@ -1202,6 +1256,8 @@ def _scatter_weights_bwd(
     inv_map: torch.Tensor,
     sorted_expert_ids: torch.Tensor,
     num_local_experts: int,
+    *,
+    valid_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Scatter ``ds [N_sorted]`` back into token-slot shape ``[N_recv, top_k]`` (fp32/fp64)."""
     n_rows, top_k = recv_topk_idx.shape
@@ -1221,6 +1277,7 @@ def _scatter_weights_bwd(
             inv_c,
             se_c,
             out,
+            valid_rows,
             n_rows,
             num_local_experts,
             n_sorted,
@@ -1669,6 +1726,21 @@ def _skewed_bench_counts(num_experts: int, total_rows: int) -> list[int]:
     return counts
 
 
+def _quack_probe_counts(num_experts: int, total_rows: int) -> list[int]:
+    """Build a small skewed count vector with empty experts for direct QuACK probes."""
+    if num_experts <= 0 or total_rows <= 0 or total_rows % 16:
+        raise ValueError(f"invalid QuACK probe shape: experts={num_experts}, rows={total_rows}")
+    active = (0,) if num_experts <= 2 else (0, num_experts - 1)
+    units = total_rows // 16
+    shares = [units // len(active)] * len(active)
+    for i in range(units % len(active)):
+        shares[i] += 1
+    counts = [0] * num_experts
+    for expert, share in zip(active, shares, strict=True):
+        counts[expert] = share * 16
+    return counts
+
+
 def _time_cuda_callable_us(fn: Callable[[], Any], *, device: torch.device, warmup: int = 2, iters: int = 6) -> float:
     for _ in range(warmup):
         fn()
@@ -1690,25 +1762,47 @@ def _verify_quack_direct_varlen_m(
     device: torch.device,
     dtype: torch.dtype,
     use_gather_a: bool,
+    num_local_experts: int = 8,
+    hidden_size: int = 2816,
+    intermediate_size: int = 704,
 ) -> tuple[bool, bool]:
-    """3-call distinct-buffer AND dynamic-shape parity verification for direct ``varlen_m``.
-    Returns ``(ok, supports_bperm)``."""
-    num_experts, hidden, wire_hidden, inter = 3, 128, 144, 64
-    # Calls 1 & 2 share shape (24 -> 32) on distinct buffers (catches stale TMA descriptors);
-    # Call 3 changes dynamic shape (36 -> 48) (verifies symbolic _GemmPlan replay across DeepEP receive sizes).
-    specs = ((24, [16, 0, 16]), (24, [16, 0, 16]), (36, [24, 0, 24]))
-    lpt = _as_i32(torch.tensor([0, 2, 1], dtype=torch.int32, device=device))
+    """Verify direct ``varlen_m`` with realistic Gemma dimensions and dynamic receive sizes.
+
+    The probe caps the expert count at sixteen to bound startup allocations while retaining Gemma's
+    actual hidden/intermediate dimensions. Calls 1 and 2 share a shape on distinct buffers; call 3
+    changes the receive size to exercise symbolic plan replay.
+    Returns ``(ok, supports_bperm)``.
+    """
+    num_experts = min(max(num_local_experts, 1), 16)
+    hidden = max(hidden_size, 128)
+    wire_hidden = ((hidden + 255) // 256) * 256
+    inter = max(intermediate_size, 64)
+    counts_a = _quack_probe_counts(num_experts, 48)
+    counts_b = _quack_probe_counts(num_experts, 96)
+    specs = ((64, counts_a), (64, counts_a), (96, counts_b))
+    lpt = torch.arange(num_experts, dtype=torch.int32, device=device)
+    if num_experts >= 3:
+        lpt[:3] = torch.tensor((0, 2, 1), dtype=torch.int32, device=device)
+    elif num_experts == 2:
+        lpt[:] = torch.tensor((1, 0), dtype=torch.int32, device=device)
+    lpt = _as_i32(lpt)
     gen = torch.Generator(device=device).manual_seed(17)
+    weight_sets = [
+        (
+            torch.randn((num_experts, hidden, inter), device=device, dtype=dtype, generator=gen) * 0.25,
+            torch.randn((num_experts, inter, hidden), device=device, dtype=dtype, generator=gen) * 0.25,
+        )
+        for _ in range(2)
+    ]
     cases = []
-    for n_tokens, counts in specs:
+    for case_idx, (n_tokens, counts) in enumerate(specs):
         total = sum(counts)
         offs = _as_i32(torch.tensor(counts, dtype=torch.int32, device=device).cumsum(0, dtype=torch.int32))
         cu_offs = _as_i32(F.pad(offs, (1, 0)))
         a_idx = _as_i32((torch.arange(total, dtype=torch.int32, device=device) * 7) % n_tokens)
         a_tok = (torch.randn((n_tokens, wire_hidden), device=device, dtype=dtype, generator=gen) * 0.25)[:, :hidden]
         a_seq = torch.randn((total, hidden), device=device, dtype=dtype, generator=gen) * 0.25
-        b_std = torch.randn((num_experts, hidden, inter), device=device, dtype=dtype, generator=gen) * 0.25
-        b_t = torch.randn((num_experts, inter, hidden), device=device, dtype=dtype, generator=gen) * 0.25
+        b_std, b_t = weight_sets[min(case_idx, 1)]
         cases.append((offs, cu_offs, a_idx, a_tok, a_seq, b_std, b_t))
 
     tol = _QUACK_PROBE_ATOL if dtype == torch.bfloat16 else 1e-3
@@ -1754,31 +1848,52 @@ def _verify_quack_direct_varlen_k(
     dtype: torch.dtype,
     is_dw2: bool,
     varlen_k_lpt: bool = False,
+    num_local_experts: int = 8,
+    hidden_size: int = 2816,
+    intermediate_size: int = 704,
 ) -> tuple[bool, bool, bool]:
-    """3-call distinct-buffer AND dynamic-shape parity verification for direct ``varlen_k + A_idx``.
-    Returns ``(ok, dw2_view_ok, zeros_empty)``."""
-    num_experts, hidden, wire_hidden, inter = 3, 128, 144, 64
-    specs = ((24, [16, 0, 16]), (24, [16, 0, 16]), (36, [24, 0, 24]))
-    perm = _as_i32(torch.tensor([0, 2, 1], dtype=torch.int32, device=device)) if varlen_k_lpt else None
+    """Verify direct ``varlen_k + A_idx`` with realistic Gemma dimensions and dynamic receive sizes.
+
+    The expert count is capped at sixteen to bound startup allocations while preserving Gemma's actual
+    hidden/intermediate dimensions. Returns ``(ok, dw2_view_ok, zeros_empty)``.
+    """
+    num_experts = min(max(num_local_experts, 1), 16)
+    hidden = max(hidden_size, 128)
+    wire_hidden = ((hidden + 255) // 256) * 256
+    inter = max(intermediate_size, 64)
+    counts_a = _quack_probe_counts(num_experts, 48)
+    counts_b = _quack_probe_counts(num_experts, 96)
+    specs = ((64, counts_a), (64, counts_a), (96, counts_b))
+    perm = None
+    if varlen_k_lpt:
+        perm = torch.arange(num_experts, dtype=torch.int32, device=device)
+        if num_experts >= 3:
+            perm[:3] = torch.tensor((0, 2, 1), dtype=torch.int32, device=device)
+        elif num_experts == 2:
+            perm[:] = torch.tensor((1, 0), dtype=torch.int32, device=device)
+        perm = _as_i32(perm)
     gen = torch.Generator(device=device).manual_seed(29)
+    g_mat_a = [torch.randn((sum(counts_a), inter), device=device, dtype=dtype, generator=gen) * 0.25 for _ in range(2)]
+    g_mat_b = torch.randn((sum(counts_b), inter), device=device, dtype=dtype, generator=gen) * 0.25
     cases = []
-    for n_tokens, counts in specs:
+    for case_idx, (n_tokens, counts) in enumerate(specs):
         total = sum(counts)
+        empty_expert = next((i for i, count in enumerate(counts) if count == 0), None)
         offs = _as_i32(torch.tensor(counts, dtype=torch.int32, device=device).cumsum(0, dtype=torch.int32))
         cu_offs = _as_i32(F.pad(offs, (1, 0)))
         a_idx = _as_i32((torch.arange(total, dtype=torch.int32, device=device) * 7) % n_tokens)
         a_tok = (torch.randn((n_tokens, wire_hidden), device=device, dtype=dtype, generator=gen) * 0.25)[:, :hidden]
-        g_mat = torch.randn((total, inter), device=device, dtype=dtype, generator=gen) * 0.25
-        cases.append((offs, cu_offs, a_idx, a_tok, g_mat))
+        g_mat = g_mat_a[case_idx] if case_idx < 2 else g_mat_b
+        cases.append((offs, cu_offs, a_idx, a_tok, g_mat, empty_expert))
 
     tol = _QUACK_PROBE_ATOL if dtype == torch.bfloat16 else 1e-3
 
     def _check_dw1(prefill_empty_zero: bool) -> bool:
         try:
-            for offs, cu_offs, a_idx, a_tok, g_mat in cases:
+            for offs, cu_offs, a_idx, a_tok, g_mat, empty_expert in cases:
                 out = torch.full((num_experts, hidden, inter), 99.0, device=device, dtype=dtype)
-                if prefill_empty_zero:
-                    out[1].zero_()
+                if prefill_empty_zero and empty_expert is not None:
+                    out[empty_expert].zero_()
                 _run_quack_direct_cached(
                     cfg,
                     a_tok.T,
@@ -1793,7 +1908,7 @@ def _verify_quack_direct_varlen_k(
                 if (
                     not torch.isfinite(out).all()
                     or (out.float() - ref.float()).abs().max().item() > tol
-                    or torch.count_nonzero(out[1]).item() != 0
+                    or (empty_expert is not None and torch.count_nonzero(out[empty_expert]).item() != 0)
                 ):
                     return False
             return True
@@ -1802,11 +1917,11 @@ def _verify_quack_direct_varlen_k(
 
     def _check_dw2(*, use_view: bool, prefill_empty_zero: bool) -> bool:
         try:
-            for offs, cu_offs, a_idx, a_tok, g_mat in cases:
+            for offs, cu_offs, a_idx, a_tok, g_mat, empty_expert in cases:
                 if use_view:
                     dw2 = torch.full((num_experts, inter, hidden), 99.0, device=device, dtype=dtype)
-                    if prefill_empty_zero:
-                        dw2[1].zero_()
+                    if prefill_empty_zero and empty_expert is not None:
+                        dw2[empty_expert].zero_()
                     _run_quack_direct_cached(
                         cfg,
                         a_tok.T,
@@ -1820,8 +1935,8 @@ def _verify_quack_direct_varlen_k(
                     got = dw2
                 else:
                     dw2_t = torch.full((num_experts, hidden, inter), 99.0, device=device, dtype=dtype)
-                    if prefill_empty_zero:
-                        dw2_t[1].zero_()
+                    if prefill_empty_zero and empty_expert is not None:
+                        dw2_t[empty_expert].zero_()
                     _run_quack_direct_cached(
                         cfg,
                         a_tok.T,
@@ -1837,7 +1952,7 @@ def _verify_quack_direct_varlen_k(
                 if (
                     not torch.isfinite(got).all()
                     or (got.float() - ref.float()).abs().max().item() > tol
-                    or torch.count_nonzero(got[1]).item() != 0
+                    or (empty_expert is not None and torch.count_nonzero(got[empty_expert]).item() != 0)
                 ):
                     return False
             return True
@@ -1899,12 +2014,25 @@ def _select_quack_direct_caps(
     # Parity cache avoids re-verifying the same (cfg, family) across shapes.
     vm_parity_cache: dict[tuple[_QuackTileConfig, bool], tuple[bool, bool]] = {}
     vk_parity_cache: dict[tuple[_QuackTileConfig, bool], tuple[bool, bool, bool]] = {}
+    # CPU tests use a tiny mock path; CUDA startup probes the actual Gemma hidden/intermediate widths.
+    probe_num_local_experts = num_local_experts if device.type == "cuda" else 3
+    probe_hidden_size = hidden_size if device.type == "cuda" else 128
+    probe_intermediate_size = intermediate_size if device.type == "cuda" else 64
 
     def _check_vm(cfg: _QuackTileConfig, use_gather: bool) -> tuple[bool, bool]:
         k = (cfg, use_gather)
         res = vm_parity_cache.get(k)
         if res is None:
-            res = _verify_quack_direct_varlen_m(cfg, direct_fns, device=device, dtype=dtype, use_gather_a=use_gather)
+            res = _verify_quack_direct_varlen_m(
+                cfg,
+                direct_fns,
+                device=device,
+                dtype=dtype,
+                use_gather_a=use_gather,
+                num_local_experts=probe_num_local_experts,
+                hidden_size=probe_hidden_size,
+                intermediate_size=probe_intermediate_size,
+            )
             vm_parity_cache[k] = res
         return res
 
@@ -1912,7 +2040,16 @@ def _select_quack_direct_caps(
         k = (cfg, is_dw2)
         res = vk_parity_cache.get(k)
         if res is None:
-            res = _verify_quack_direct_varlen_k(cfg, direct_fns, device=device, dtype=dtype, is_dw2=is_dw2)
+            res = _verify_quack_direct_varlen_k(
+                cfg,
+                direct_fns,
+                device=device,
+                dtype=dtype,
+                is_dw2=is_dw2,
+                num_local_experts=probe_num_local_experts,
+                hidden_size=probe_hidden_size,
+                intermediate_size=probe_intermediate_size,
+            )
             vk_parity_cache[k] = res
         return res
 
@@ -1930,10 +2067,26 @@ def _select_quack_direct_caps(
         vk_lpt = False
         if dw1_ok and dw2_ok:
             vk_lpt_1, _, _ = _verify_quack_direct_varlen_k(
-                cfg, direct_fns, device=device, dtype=dtype, is_dw2=False, varlen_k_lpt=True
+                cfg,
+                direct_fns,
+                device=device,
+                dtype=dtype,
+                is_dw2=False,
+                varlen_k_lpt=True,
+                num_local_experts=probe_num_local_experts,
+                hidden_size=probe_hidden_size,
+                intermediate_size=probe_intermediate_size,
             )
             vk_lpt_2, dw2_lpt_view, _ = _verify_quack_direct_varlen_k(
-                cfg, direct_fns, device=device, dtype=dtype, is_dw2=True, varlen_k_lpt=True
+                cfg,
+                direct_fns,
+                device=device,
+                dtype=dtype,
+                is_dw2=True,
+                varlen_k_lpt=True,
+                num_local_experts=probe_num_local_experts,
+                hidden_size=probe_hidden_size,
+                intermediate_size=probe_intermediate_size,
             )
             vk_lpt = vk_lpt_1 and vk_lpt_2 and (dw2_lpt_view == dw2_view)
         if not (vm_g_ok or vm_p_ok or dw1_ok or dw2_ok):
@@ -2213,12 +2366,28 @@ def _select_quack_direct_caps(
         vk_lpt_ok = True
         if selected_ok["dw1"] and selected_cfg["dw1"] is not None:
             ok_1, _, _ = _verify_quack_direct_varlen_k(
-                selected_cfg["dw1"], direct_fns, device=device, dtype=dtype, is_dw2=False, varlen_k_lpt=True
+                selected_cfg["dw1"],
+                direct_fns,
+                device=device,
+                dtype=dtype,
+                is_dw2=False,
+                varlen_k_lpt=True,
+                num_local_experts=probe_num_local_experts,
+                hidden_size=probe_hidden_size,
+                intermediate_size=probe_intermediate_size,
             )
             vk_lpt_ok = vk_lpt_ok and ok_1
         if selected_ok["dw2"] and selected_cfg["dw2"] is not None:
             ok_2, view_2, _ = _verify_quack_direct_varlen_k(
-                selected_cfg["dw2"], direct_fns, device=device, dtype=dtype, is_dw2=True, varlen_k_lpt=True
+                selected_cfg["dw2"],
+                direct_fns,
+                device=device,
+                dtype=dtype,
+                is_dw2=True,
+                varlen_k_lpt=True,
+                num_local_experts=probe_num_local_experts,
+                hidden_size=probe_hidden_size,
+                intermediate_size=probe_intermediate_size,
             )
             vk_lpt_ok = vk_lpt_ok and ok_2 and (view_2 == dw2_view_ok)
 
@@ -3944,6 +4113,7 @@ def _varlen_m_fc1_geglu(
     *,
     sorted_token_idx: torch.Tensor | None,
     sorted_token_idx_i32: torch.Tensor | None,
+    valid_rows: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, bool]:
     """Compute ``(gate_up, gated, gate_up_interleaved)`` for ``fc1 -> GeGLU``, fusing into ``quack.gemm_gated`` when
     verified and empirically faster (handling both concatenated and interleaved ``preact`` with zero reorder copy)."""
@@ -4017,7 +4187,7 @@ def _varlen_m_fc1_geglu(
         op_kind="fc1",
         scratch_slot=None,  # Saved for backward across layers — never allocate from scratch arena!
     )
-    gated = _geglu_tanh_fwd(gate_up, scratch_slot="gated")
+    gated = _geglu_tanh_fwd(gate_up, scratch_slot="gated", valid_rows=valid_rows)
     return gate_up, gated, False
 
 
@@ -4036,6 +4206,7 @@ def _varlen_m_dx2_dgeglu(
     compute_ds: bool,
     compute_aprime: bool,
     preact_interleaved: bool,
+    valid_rows: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Compute ``(dH, ds, A_prime)`` for ``fc2_dX -> SonicMoE adjoint dGeGLU``, fusing into ``quack.gemm_dgated``
     when verified, else running QuACK ``dx2`` + interleaved-aware ``_geglu_tanh_bwd_ds_aprime``."""
@@ -4125,6 +4296,7 @@ def _varlen_m_dx2_dgeglu(
         dh_slot="dh",
         aprime_slot="a_prime",
         preact_interleaved=preact_interleaved,
+        valid_rows=valid_rows,
     )
     del da_tilde
     return dh, ds, a_prime
@@ -4325,6 +4497,7 @@ class _BufferAsyncSpec:
     dispatch_has_prev: bool
     combine_has_prev: bool
     dispatch_has_alloc_comm: bool
+    dispatch_has_cpu_sync: bool
     combine_has_alloc_comm: bool
     layout_async_kw: str | None
     layout_has_prev: bool
@@ -4373,6 +4546,7 @@ def _inspect_buffer_async_spec(buf_cls: type) -> _BufferAsyncSpec:
         dispatch_has_prev="previous_event" in dp,
         combine_has_prev="previous_event" in cp,
         dispatch_has_alloc_comm="allocate_on_comm_stream" in dp,
+        dispatch_has_cpu_sync={"do_cpu_sync", "do_expand"} <= dp,
         combine_has_alloc_comm="allocate_on_comm_stream" in cp,
         layout_async_kw=_async_kw(lp),
         layout_has_prev="previous_event" in lp,
@@ -4448,6 +4622,80 @@ def _deepep_topk_idx_dtype(topk_idx: torch.Tensor) -> torch.dtype:
     return cached if cached is not None else topk_idx.dtype
 
 
+def _supports_device_count_math(caps: _QuackCaps) -> bool:
+    # Only the direct plans have a verified device-offset contract for a capacity-shaped allocation.
+    return (
+        caps.direct_fns is not None
+        and caps.varlen_m_ok
+        and caps.varlen_m_gather_a_ok
+        and caps.varlen_k_gather_a_ok
+        and (caps.varlen_k_dw2_view_ok or caps.varlen_k_dw2_tbuf_ok)
+        and caps.effective_vm_mode("fc1") == caps.effective_vm_mode("dx2") == "gather"
+        and all(
+            isinstance(cfg, _QuackTileConfig)
+            for cfg in (caps.cfg_fc1, caps.cfg_fc2, caps.cfg_dx2, caps.cfg_dx1, caps.cfg_dw1, caps.cfg_dw2)
+        )
+        and caps.use_quack_fc1
+        and caps.use_quack_fc2
+        and caps.use_quack_dx2
+        and caps.use_quack_dx1
+        and caps.use_quack_dw1
+        and caps.use_quack_dw2
+        and caps.gemm_gated_fn is None
+        and caps.gemm_dgated_fn is None
+        and (
+            caps.epilogue_bundle is None
+            or (caps.epilogue_bundle.fwd_fc1 is None and caps.epilogue_bundle.bwd_dx2 is None)
+        )
+    )
+
+
+def _agree_device_counts(
+    dispatcher: Any,
+    x: torch.Tensor,
+    top_k: int,
+    intermediate: int,
+    num_local_experts: int,
+    *,
+    allow_async: bool,
+) -> bool:
+    """Once per EP group and expert layout, agree on the capacity-shaped dispatch ABI."""
+    if not x.is_cuda or dispatcher.spans_domains:
+        return False
+    group = dispatcher.dispatch_group
+    if group is None:
+        return False
+    backend = dispatcher.backend
+    if not _is_elastic_backend(backend):
+        return False
+    receive_capacity = backend._arena.capacity * dispatcher.ep_size
+    saved_bytes = receive_capacity * (x.shape[-1] + 2 * intermediate * top_k) * x.element_size()
+    if not 0 < saved_bytes <= _MAX_DEVICE_COUNT_SAVE_BYTES:
+        return False
+
+    agreed = _device_count_agreement.setdefault(group, {})
+    key = (x.dtype, x.shape[-1], intermediate, top_k, num_local_experts)
+    if key not in agreed:
+        spec = _inspect_buffer_async_spec(type(backend.buffer))
+        eligible = (
+            allow_async
+            and not getattr(backend, "_needs_pad", True)
+            and (x.device.index, x.dtype, x.shape[-1], intermediate, num_local_experts, top_k)
+            in _warmed_device_count_keys
+            and spec.can_async_dispatch
+            and spec.can_async_combine
+            and spec.dispatch_has_alloc_comm
+            and spec.combine_has_alloc_comm
+            and spec.dispatch_has_cpu_sync
+        )
+        veto = torch.tensor(int(not eligible), dtype=torch.int32, device=x.device)
+        group.allreduce([veto]).wait()
+        agreed[key] = veto.item() == 0
+        if env_flag("HALO_GEMMA4_DEVICE_RECV_COUNTS") and not agreed[key]:
+            logger.info("Gemma 4 device receive counts unavailable on this EP group; using exact host counts")
+    return agreed[key] and allow_async
+
+
 def _deepep_dispatch_async(
     dispatcher: Any,
     x: torch.Tensor,
@@ -4455,6 +4703,8 @@ def _deepep_dispatch_async(
     topk_weights: torch.Tensor,
     *,
     allow_async: bool,
+    dense_head: Callable[[], None] | None = None,
+    device_counts: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Any, tuple[int, ...] | None, Any, tuple[Any, ...]]:
     """Launch DeepEP dispatch asynchronously when supported; returns
     ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts, event, keepalive)``."""
@@ -4488,9 +4738,25 @@ def _deepep_dispatch_async(
             }
             if spec.dispatch_has_alloc_comm:
                 kw["allocate_on_comm_stream"] = True
+                if (
+                    dense_head is not None
+                    and not device_counts
+                    and spec.dispatch_has_cpu_sync
+                    and env_flag("HALO_GEMMA4_DENSE_BEFORE_COUNTS", True)
+                ):
+                    # Record the dispatch inputs before submitting dense work, so the comm stream need not wait for it.
+                    dense_head()
+                    dense_head = None
+            if device_counts:
+                kw.update(do_cpu_sync=False, do_expand=False)
             recv_x, recv_idx, recv_w, handle, event = buf.dispatch(padded_x, **kw)
-            recv_counts = tuple(handle.num_recv_tokens_per_expert_list)
+            recv_counts = None if device_counts else tuple(handle.num_recv_tokens_per_expert_list)
+            if dense_head is not None:
+                dense_head()
             return backend._slice(recv_x), recv_idx, recv_w, handle, recv_counts, event, (x_c, padded_x, idx_c, w_c)
+
+    if device_counts:
+        raise RuntimeError("Gemma 4 device receive counts lost their async DeepEP dispatch")
 
     if allow_async and _is_legacy_backend(backend):
         buf = backend.buffer
@@ -4518,9 +4784,13 @@ def _deepep_dispatch_async(
             if spec.dispatch_has_alloc_comm:
                 d_kw["allocate_on_comm_stream"] = True
             recv_x, recv_idx, recv_w, recv_counts, handle, event = buf.dispatch(x_c, **d_kw)
+            if dense_head is not None:
+                dense_head()
             return recv_x, recv_idx, recv_w, handle, tuple(recv_counts), event, (x_c, idx_c, w_c)
 
     recv_x, recv_idx, recv_w, handle, recv_counts = backend.dispatch_forward(x_c, idx_c, w_c)
+    if dense_head is not None:
+        dense_head()
     return recv_x, recv_idx, recv_w, handle, recv_counts, None, ()
 
 
@@ -5275,11 +5545,34 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
         gate_full = torch.empty((n_tok, inter), device=x_mlp.device, dtype=compute_dtype)
         up_full = torch.empty((n_tok, inter), device=x_mlp.device, dtype=compute_dtype)
 
-        # 1. Launch 22-SM DeepEP dispatch FIRST (async), then overlap with Dense MLP ([:t0] or full unsplit).
+        def dense_head() -> None:
+            if do_split:
+                _dense_mlp_slice_fwd(x_mlp[:t0], wg_c, wu_c, wd_c, gate_full[:t0], up_full[:t0], mlp_out[:t0])
+            elif n_tok > 0:
+                torch.mm(x_mlp, wg_c.T, out=gate_full)
+                torch.mm(x_mlp, wu_c.T, out=up_full)
+
+        caps = _get_quack_caps(experts_in.device, compute_dtype)
+        device_counts = has_ep and _agree_device_counts(
+            dispatcher,
+            experts_in,
+            top_k_index.shape[1],
+            w2.shape[1],
+            num_local_experts,
+            allow_async=use_async,
+        )
         if has_ep:
             with perf("ep.dispatch"):
                 recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts, dispatch_evt, d_keep = (
-                    _deepep_dispatch_async(dispatcher, experts_in, top_k_index, top_k_weights, allow_async=use_async)
+                    _deepep_dispatch_async(
+                        dispatcher,
+                        experts_in,
+                        top_k_index,
+                        top_k_weights,
+                        allow_async=use_async,
+                        dense_head=dense_head,
+                        device_counts=device_counts,
+                    )
                 )
         else:
             recv_x = experts_in
@@ -5293,19 +5586,20 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
             recv_counts = None
             dispatch_evt = None
             d_keep = ()
-
-        if do_split:
-            _dense_mlp_slice_fwd(x_mlp[:t0], wg_c, wu_c, wd_c, gate_full[:t0], up_full[:t0], mlp_out[:t0])
-        elif n_tok > 0:
-            # Zero-extra-launch Phase-Split Forward: overlap full [gate_proj, up_proj] with dispatch_async,
-            # and full [geglu, down_proj] with combine_async (4/4 collective hiding at full M=T efficiency!).
-            torch.mm(x_mlp, wg_c.T, out=gate_full)
-            torch.mm(x_mlp, wu_c.T, out=up_full)
+            dense_head()
 
         _wait_deepep_event(dispatch_evt)
         if dispatch_evt is not None:
             _record_on_current_stream(recv_x, recv_topk_idx, recv_topk_weights)
         del d_keep
+
+        receive_prefixes = None
+        if device_counts:
+            receive_prefixes = (
+                handle.psum_num_recv_tokens_per_scaleup_rank[-1:],
+                handle.psum_num_recv_tokens_per_expert,
+            )
+            _record_on_current_stream(*receive_prefixes)
 
         if recv_x.dtype != compute_dtype:
             recv_x = recv_x.to(compute_dtype)
@@ -5319,7 +5613,6 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
         w2_c = w2 if w2.dtype == compute_dtype else w2.to(compute_dtype)
 
         # 2. SonicMoE expert compute on default_stream.
-        caps = _get_quack_caps(recv_x.device, compute_dtype)
         with perf("ep.expert_compute"):
             n_recv = recv_x.shape[0]
             gate_up_interleaved = False
@@ -5350,6 +5643,7 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
                     recv_topk_weights,
                     num_local_experts,
                     recv_counts,
+                    receive_prefixes=receive_prefixes,
                     need_cu=caps.any_quack_enabled,
                     need_lpt=caps.need_lpt,
                     need_tok_i32=caps.need_tok_i32,
@@ -5372,6 +5666,7 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
                         caps,
                         sorted_token_idx=sorted_token_idx,
                         sorted_token_idx_i32=tok_i32,
+                        valid_rows=offs[-1:] if device_counts else None,
                     )
                     down_out = _varlen_m_gemm(
                         gated, w2_c, offs, cu_seqlens, lpt_perm, caps, op_kind="fc2", scratch_slot="down_out"
@@ -5425,6 +5720,7 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
             cu_seqlens,
             lpt_perm,
             tok_i32,
+            receive_prefixes[0] if receive_prefixes is not None else None,
         )
         ctx.dispatcher = dispatcher
         ctx.handle = handle
@@ -5462,6 +5758,7 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
             cu_seqlens,
             lpt_perm,
             tok_i32,
+            valid_recv_rows,
         ) = ctx.saved_tensors
         dispatcher = ctx.dispatcher
         handle = ctx.handle
@@ -5625,6 +5922,7 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
                 compute_ds=needs_w,
                 compute_aprime=needs_w2,
                 preact_interleaved=bool(getattr(ctx, "gate_up_interleaved", False)),
+                valid_rows=offs[-1:] if valid_recv_rows is not None else None,
             )
 
             if needs_ex or has_ep:
@@ -5647,7 +5945,14 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
                 dx_recv = None
 
             if needs_w and ds is not None:
-                dw_recv = _scatter_weights_bwd(ds, recv_topk_idx, inv_map, sorted_expert_ids, ctx.num_local_experts)
+                dw_recv = _scatter_weights_bwd(
+                    ds,
+                    recv_topk_idx,
+                    inv_map,
+                    sorted_expert_ids,
+                    ctx.num_local_experts,
+                    valid_rows=valid_recv_rows,
+                )
             else:
                 dw_recv = None
 
@@ -5765,6 +6070,100 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
 # ---------------------------------------------------------------------------
 
 
+def _verify_device_count_plans(
+    device: torch.device,
+    dtype: torch.dtype,
+    hidden: int,
+    intermediate: int,
+    num_experts: int,
+    caps: _QuackCaps,
+) -> None:
+    """Check that capacity-shaped operands leave every selected plan's live BF16 results unchanged."""
+    num_experts = min(num_experts, 4)
+    real_rows, capacity = 32, 96
+    counts = [0] * num_experts
+    counts[0] = real_rows // 2
+    counts[-1] += real_rows // 2
+    offs = torch.tensor(counts, dtype=torch.int32, device=device).cumsum(0, dtype=torch.int32)
+    cu = F.pad(offs, (1, 0))
+    lpt = _build_lpt_permute(cu) if caps.need_lpt else None
+    gen = torch.Generator(device=device).manual_seed(73)
+
+    def sample(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, device=device, dtype=dtype, generator=gen) * 0.125
+
+    x, act, dh = (sample(capacity, dim) for dim in (hidden, intermediate, 2 * intermediate))
+    for t in (x, act, dh):
+        t[real_rows:].fill_(float("nan"))
+    w1 = sample(num_experts, hidden, 2 * intermediate)
+    w2 = sample(num_experts, intermediate, hidden)
+    idx = (torch.arange(capacity, device=device, dtype=torch.int32) * 7) % real_rows
+    idx[real_rows:] = real_rows
+
+    def run(rows: int) -> tuple[torch.Tensor, ...]:
+        x_in, a_in, dh_in = x[:rows], act[:rows], dh[:rows]
+        gather = {"sorted_token_idx_i32": idx[:rows]}
+        forward = (
+            _varlen_m_gemm(x_in, w1, offs, cu, lpt, caps, op_kind="fc1", **gather),
+            _varlen_m_gemm(a_in, w2, offs, cu, lpt, caps, op_kind="fc2"),
+            _varlen_m_gemm(x_in, w2.transpose(1, 2), offs, cu, lpt, caps, op_kind="dx2", **gather),
+            _varlen_m_gemm(dh_in, w1.transpose(1, 2), offs, cu, lpt, caps, op_kind="dx1"),
+        )
+        backward_args = {
+            "sorted_token_idx": None,
+            "sorted_token_idx_i32": idx[:rows],
+            "may_have_empty": True,
+            "recv_counts": tuple(counts) if rows == real_rows else None,
+        }
+        return (
+            *(out[:real_rows] for out in forward),
+            _varlen_k_dw1(x_in, dh_in, offs, cu, lpt, caps, **backward_args),
+            _varlen_k_dw2(a_in, x_in, offs, cu, lpt, caps, **backward_args),
+        )
+
+    if not all(
+        torch.isfinite(a).all().item() and torch.equal(a.view(torch.int16), b.view(torch.int16))
+        for a, b in zip(run(real_rows), run(capacity), strict=True)
+    ):
+        raise RuntimeError("QuACK capacity-shaped operands changed a live result")
+    offs.zero_()
+    cu.zero_()
+    if any(torch.count_nonzero(grad).item() for grad in run(capacity)[-2:]):
+        raise RuntimeError("QuACK capacity-shaped operands produced gradients with no assignments")
+
+
+def _warm_device_count_kernels(
+    idx: torch.Tensor,
+    weights: torch.Tensor,
+    num_experts: int,
+    intermediate: int,
+    dtype: torch.dtype,
+    *,
+    need_lpt: bool,
+) -> None:
+    real_rows = idx.shape[0] // 2
+    device = idx.device
+    # The terminal rank prefix may be an int32 slice with a four-byte alignment.
+    valid_rows = torch.tensor([0, real_rows], dtype=torch.int32, device=device)[-1:]
+    ends = torch.bincount(idx[:real_rows].reshape(-1).long(), minlength=num_experts).cumsum(0, dtype=torch.int32)
+    _, _, sorted_weights, sorted_experts, offs, _, _, inv = _sort_routing_gemma4(
+        idx,
+        weights,
+        num_experts,
+        receive_prefixes=(valid_rows, ends),
+        need_cu=True,
+        need_lpt=need_lpt,
+        need_tok_i32=True,
+        need_tok_i64=False,
+    )
+    gate = torch.zeros((sorted_weights.numel(), 2 * intermediate), device=device, dtype=dtype)
+    act = _geglu_tanh_fwd(gate, valid_rows=offs[-1:])
+    _, ds, _ = _geglu_tanh_bwd_ds_aprime(
+        gate, act, sorted_weights, compute_ds=True, compute_aprime=True, valid_rows=offs[-1:]
+    )
+    _scatter_weights_bwd(ds, idx, inv, sorted_experts, num_experts, valid_rows=valid_rows)
+
+
 def warm_gemma4_sonic_moe_kernels(
     device: torch.device,
     dtype: torch.dtype,
@@ -5820,6 +6219,23 @@ def warm_gemma4_sonic_moe_kernels(
                     need_tok_i32=caps_w.need_tok_i32,
                     need_tok_i64=caps_w.need_tok_i64,
                 )
+            if (
+                env_flag("HALO_GEMMA4_DEVICE_RECV_COUNTS")
+                and triton is not None
+                and 0 < top_k <= num_local_experts
+                and _supports_device_count_math(caps_w)
+            ):
+                try:
+                    _verify_device_count_plans(
+                        device, dtype, hidden_size, intermediate_size, num_local_experts, caps_w
+                    )
+                    _warm_device_count_kernels(
+                        idx_warm, w_warm, num_local_experts, intermediate_size, dtype, need_lpt=caps_w.need_lpt
+                    )
+                except Exception as exc:
+                    logger.warning("Gemma 4 device-count warmup failed; using exact host counts: %s", exc)
+                else:
+                    _warmed_device_count_keys.add(key)
             del idx_base, w_warm
         # Warm dense split GeGLU fwd + bwd kernels.
         g_warm = torch.zeros((_WARMUP_TOKENS, intermediate_size), device=device, dtype=dtype)

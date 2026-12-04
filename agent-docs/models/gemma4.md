@@ -18,6 +18,17 @@ Per-axis support: [Compatibility matrix](README.md#compatibility-matrix).
 
 - Storage: `gate_up_proj [E, H, 2M]`, `down_proj [E, M, H]` (matmul convention; the HF checkpoint is `[E, 2M, H]` / `[E, H, M]`, transposed on load). Compute via Grouped GEMM.
 
+On the async BF16 EP path, Gemma 4 records the routing inputs and queues the dense branch's independent work
+before ElasticBuffer polls the host for receive counts. The opt-in device counts path launches dispatch
+first, then queues the dense work. It keeps one unexpanded dispatch and uses DeepEP's device prefixes
+to sort and reduce only live assignments. The group votes on support once; legacy transport, unsupported
+expert kernels and large receive buffers keep exact host counts. See [Environment variables](../reference/configuration-reference.md#environment-variables).
+
+The opt-in FSDP2 graph runner can replay local regions against live weights without copying them.
+It admits up to two layers in the first shard group, provided their weights stay unsharded from
+forward through backward. A change in a captured weight address or layout before forward replay
+drops the graph and runs the region eagerly.
+
 ### Precision flags
 
 Gemma 4's router sitting outside the EP layer changes how the precision flags behave:

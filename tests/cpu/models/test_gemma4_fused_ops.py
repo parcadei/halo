@@ -3170,7 +3170,7 @@ def test_gemma4_static_cuda_graph_runner_gates_and_fallbacks(monkeypatch):
     assert runner.num_captured_slots == 0
 
     # FSDP2 post-unshard inner-body graphs: OFF by default (avoids FSDP2 copy overhead & VRAM bloat),
-    # and cleanly opt-in via HALO_STATIC_CUDA_GRAPHS_FSDP=1 with _copy_params=True.
+    # and cleanly opt-in via HALO_STATIC_CUDA_GRAPHS_FSDP=1 with live weights by default.
     monkeypatch.delenv("HALO_STATIC_CUDA_GRAPHS_FSDP", raising=False)
     assert cgb.static_cuda_graphs_fsdp_enabled() is False
     dtensor_layer = nn.Linear(4, 4)
@@ -3183,20 +3183,121 @@ def test_gemma4_static_cuda_graph_runner_gates_and_fallbacks(monkeypatch):
     assert dtensor_runner._disabled is True
 
     monkeypatch.setenv("HALO_STATIC_CUDA_GRAPHS_FSDP", "1")
+    monkeypatch.delenv("HALO_STATIC_CUDA_GRAPHS_LIVE_WEIGHTS", raising=False)
     fsdp_layer = nn.Linear(4, 4)
     fsdp_layer.unshard = lambda: None
+    group = types.SimpleNamespace(post_forward_mesh_info=None)
+    fsdp_layer._get_fsdp_state = lambda: types.SimpleNamespace(_fsdp_param_group=group)
+    sibling = nn.Linear(4, 4)
+    sibling.unshard = fsdp_layer.unshard
+    sibling._get_fsdp_state = fsdp_layer._get_fsdp_state
+    eager_layer = nn.Linear(4, 4)
+    layers = [fsdp_layer, sibling, eager_layer]
     fsdp_runner = cgb.StaticBlockGraphRunner(allow_cpu_for_test=True)
-    with fsdp_runner.step_scope(
-        [fsdp_layer], batch_size=1, seq_len=16, device=torch.device("cpu"), all_tier_0=True
-    ) as rf1:
+    with fsdp_runner.step_scope(layers, batch_size=1, seq_len=16, device=torch.device("cpu"), all_tier_0=True) as rf1:
         assert rf1 is None
     assert fsdp_runner.will_capture_next_step is True
-    with fsdp_runner.step_scope(
-        [fsdp_layer], batch_size=1, seq_len=16, device=torch.device("cpu"), all_tier_0=True
-    ) as rf2:
+    with fsdp_runner.step_scope(layers, batch_size=1, seq_len=16, device=torch.device("cpu"), all_tier_0=True) as rf2:
         assert rf2 is fsdp_runner
-        assert fsdp_runner._copy_params is True
+        assert fsdp_runner._copy_params is False
+        assert fsdp_runner.layer_index(fsdp_layer) == 0
+        assert fsdp_runner.layer_index(sibling) == 1
+        assert fsdp_runner.layer_index(eager_layer) is None
+    group.post_forward_mesh_info = object()
+    reshard_runner = cgb.StaticBlockGraphRunner(allow_cpu_for_test=True)
+    for _ in range(2):
+        with reshard_runner.step_scope(
+            layers, batch_size=1, seq_len=16, device=torch.device("cpu"), all_tier_0=True
+        ) as reshard_scope:
+            assert reshard_scope is None
+    monkeypatch.setenv("HALO_STATIC_CUDA_GRAPHS_LIVE_WEIGHTS", "0")
+    copied_runner = cgb.StaticBlockGraphRunner(allow_cpu_for_test=True)
+    with copied_runner.step_scope([fsdp_layer], batch_size=1, seq_len=16, device=torch.device("cpu"), all_tier_0=True):
+        pass
+    with copied_runner.step_scope(
+        [fsdp_layer], batch_size=1, seq_len=16, device=torch.device("cpu"), all_tier_0=True
+    ) as copied_scope:
+        assert copied_scope is copied_runner
+        assert copied_runner._copy_params is True
     monkeypatch.delenv("HALO_STATIC_CUDA_GRAPHS_FSDP", raising=False)
+    monkeypatch.delenv("HALO_STATIC_CUDA_GRAPHS_LIVE_WEIGHTS", raising=False)
+
+
+def test_gemma4_live_weight_graph_fails_closed_on_pointer_change():
+    """A copy-free graph slot must never replay captured addresses after an FSDP2 unshard reallocates storage."""
+    runner = cgb.StaticBlockGraphRunner(allow_cpu_for_test=True)
+    runner._disabled = False
+    runner._failed = False
+    runner._replaying_step = True
+    runner._step_count = 2
+
+    x = torch.ones((1, 2), requires_grad=True)
+    weight = nn.Parameter(torch.eye(2))
+    static_out = torch.zeros_like(x)
+    static_grad_out = torch.zeros_like(x)
+    static_grad_input = torch.zeros_like(x)
+
+    class _FakeGraph:
+        def __init__(self):
+            self.replays = 0
+
+        def replay(self):
+            self.replays += 1
+
+    graph = _FakeGraph()
+    backward_graph = _FakeGraph()
+    key = cgb._SlotKey(
+        0,
+        "slot_a",
+        ((1, 2),),
+        (torch.float32,),
+        (True,),
+        ((2, 2),),
+        (torch.float32,),
+        (True,),
+        False,
+        None,
+        torch.device("cpu"),
+    )
+    slot = cgb._StaticSubgraphSlot(
+        key=key,
+        fwd_graph=graph,
+        bwd_graph=backward_graph,
+        static_user_inputs=(x.detach().clone().requires_grad_(),),
+        static_params=(weight,),
+        static_outputs=(static_out,),
+        static_grad_outputs=(static_grad_out,),
+        static_grad_inputs=(static_grad_input, None),
+        output_requires_grad=(True,),
+        single_output=True,
+        uses_copied_params=False,
+    )
+    runner._slots[(0, "slot_a")] = slot
+    runner._captured_shape = (1, 1)
+
+    replacement = nn.Parameter(torch.eye(2) * 2)
+    eager_calls: list[str] = []
+    out = runner.run_or_capture(
+        layer_idx=0,
+        slot_name="slot_a",
+        fn=lambda x_in, w_in: (eager_calls.append("eager"), x_in @ w_in.T)[1],
+        user_inputs=(x,),
+        live_params=(replacement,),
+        submodules=(),
+        single_output=True,
+    )
+
+    assert eager_calls == ["eager"]
+    assert torch.equal(out, x @ replacement.T)
+    assert graph.replays == 0
+    assert runner._disabled is True
+
+    replayed = cgb._StaticSubgraphSlotFn.apply(slot, x, weight)
+    with torch.no_grad():
+        weight.set_(replacement)
+    with pytest.raises(RuntimeError, match="Live CUDA graph weights changed before backward"):
+        replayed.sum().backward()
+    assert backward_graph.replays == 0
 
 
 def test_gemma4_quack_direct_symbolic_plan_cache_and_parity():
@@ -3204,6 +3305,7 @@ def test_gemma4_quack_direct_symbolic_plan_cache_and_parity():
     changing N_recv/total_M), expects B_nk=B.mT + int32 indices, and skips metadata prep when QuACK is inactive."""
     compiled_plans: list[tuple] = []
     replay_calls: list[int] = []
+    forward_shapes = set()
 
     def _exec_direct(A, B_nk, out, cu_seqlens_m=None, cu_seqlens_k=None, A_idx=None, batch_idx_permute=None):
         for idx_t in (cu_seqlens_m, cu_seqlens_k, A_idx, batch_idx_permute):
@@ -3211,6 +3313,7 @@ def test_gemma4_quack_direct_symbolic_plan_cache_and_parity():
                 assert idx_t.dtype == torch.int32 and idx_t.is_contiguous()
         B = B_nk.mT
         if cu_seqlens_m is not None:
+            forward_shapes.add(tuple(B.shape))
             a_eff = A.index_select(0, A_idx.long()) if A_idx is not None else A
             for g in range(len(cu_seqlens_m) - 1):
                 s, e = int(cu_seqlens_m[g].item()), int(cu_seqlens_m[g + 1].item())
@@ -3292,6 +3395,18 @@ def test_gemma4_quack_direct_symbolic_plan_cache_and_parity():
     assert caps.need_tok_i32 and caps.need_lpt
     # Dynamic-shape calls must replay via cached _GemmPlan instead of recompiling.
     assert len(replay_calls) > len(compiled_plans)
+    assert sonic_moe_mod._verify_quack_direct_varlen_m(
+        caps.cfg_fc1,
+        caps.direct_fns,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        use_gather_a=True,
+        num_local_experts=16,
+        hidden_size=2816,
+        intermediate_size=704,
+    ) == (True, True)
+    assert (16, 2816, 704) in forward_shapes
+    sonic_moe_mod._verify_device_count_plans(torch.device("cpu"), torch.bfloat16, 128, 64, 4, caps)
 
     # When all 6 ops are disabled, any_quack_enabled / need_tok_i32 / need_lpt MUST be False.
     inactive = sonic_moe_mod._QuackCaps(
