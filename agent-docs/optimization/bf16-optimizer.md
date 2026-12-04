@@ -41,6 +41,15 @@ The kernel is capped at a lone launch's 32 registers, so an SM holds as many of 
 
 The compiled FMA association of an element depends on its register, so a launch hinted with any other alignment can change the element's last bit. Most LLM parameters and FSDP2 shards are aligned throughout, and an FSDP2 grad view shifted off the boundary keeps its parameter and moments vectorized. The step refuses a local shard that is not contiguous or not element-aligned, which the kernel's flat indexing would misread.
 
+Set `HALO_ADAMW_STABLE_LAUNCH_PLAN=1` to reuse the launch grouping for pipelined local EP experts
+when their launch signatures match. Each step still checks the local tensor layout and refreshes the
+gradient offsets, seeds, and step scalars. The global clip and skip decision precede every weight
+update. The synchronous prefix, including layer 0, finishes before the optimizer stream starts
+its forward-ordered buckets. Registered readers wait for their bucket's event for the current
+optimizer step. Save and evaluation drain the pending buckets. If two registered layers own
+the same parameter, the optimizer steps synchronously.
+`HALO_ADAMW_STABLE_LAUNCH_PLAN=0` disables plan reuse and keeps the one-shot reader waits.
+
 ## Clipping and skipping inside the step
 
 `defer_grad_scale(coef)` hands the step a device scalar that the kernel multiplies into each gradient as it reads it. The EP clip uses it in place of a `_foreach_mul_` over every gradient, whose fp32-scalar-on-bf16 form runs one unvectorized kernel per parameter. It does so whenever the optimizer exposes the hook and the optimizer's parameters with gradients are exactly the clipped ones. The gradients stay unscaled until the step, and `zero_grad` drops a scale no step consumed. So a `TrainerCallback.on_pre_optimizer_step`, which Hugging Face documents as running after clipping, sees the unclipped gradients. The reported `grad_norm` is the pre-clip norm either way.

@@ -6,7 +6,6 @@ import contextlib
 import functools
 import logging
 import math
-import os
 import struct
 import weakref
 from collections import defaultdict
@@ -18,6 +17,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from halo.env import env_flag, env_int
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -118,13 +118,7 @@ def _pipe_max_programs(device: torch.device) -> int:
     Keep uncapped by default while preserving explicit ``HALO_ADAMW_PIPE_MAX_PROGRAMS`` tuning.
     """
     del device
-    raw = os.environ.get("HALO_ADAMW_PIPE_MAX_PROGRAMS")
-    if raw is not None and raw.strip() != "":
-        try:
-            return max(0, int(raw.strip()))
-        except ValueError:
-            pass
-    return 0
+    return max(0, env_int("HALO_ADAMW_PIPE_MAX_PROGRAMS", 0))
 
 
 def _build_pipeline_layer_buckets(layer_indices: Sequence[int]) -> list[tuple[int, ...]]:
@@ -144,11 +138,27 @@ def _build_pipeline_layer_buckets(layer_indices: Sequence[int]) -> list[tuple[in
     return buckets
 
 
+def _build_pipeline_launch_plan(layers: tuple[tuple[int, tuple, tuple], ...]) -> tuple:
+    """Group forward-ordered layers by the launch signatures present in each bucket."""
+    signatures = {layer: (bf16, fp32) for layer, bf16, fp32 in layers}
+    plan = []
+    for bucket in _build_pipeline_layer_buckets(tuple(signatures)):
+        launches = []
+        for kind, dtype_idx in (("bf16", 0), ("fp32", 1)):
+            sources = defaultdict(list)
+            for layer in bucket:
+                for key in signatures[layer][dtype_idx]:
+                    sources[key].append(layer)
+            launches.extend((kind, key, tuple(indices)) for key, indices in sources.items())
+        plan.append((bucket, tuple(launches)))
+    return tuple(plan)
+
+
 class _PendingPipelinedLayer:
     """In-flight coalesced expert optimizer bucket queued on the dedicated optimizer stream (or deferred on CPU test
     mode). References to gradients, scales, and skip flags remain alive until the consumer stream waits on ``event``."""
 
-    __slots__ = ("cpu_callback", "device", "event", "refs", "sibling_key_ids")
+    __slots__ = ("cpu_callback", "device", "event", "refs", "sibling_key_ids", "version")
 
     def __init__(
         self,
@@ -158,17 +168,19 @@ class _PendingPipelinedLayer:
         refs: tuple[Any, ...] = (),
         cpu_callback: Any = None,
         sibling_key_ids: tuple[int, ...] = (),
+        version: int | None = None,
     ) -> None:
         self.device = device
         self.event = event
         self.refs = refs
         self.cpu_callback = cpu_callback
         self.sibling_key_ids = sibling_key_ids
+        self.version = version
 
 
 def pipelined_expert_adamw_enabled() -> bool:
     """Whether step-boundary layer-pipelined expert AdamW overlap is enabled (default on)."""
-    return os.environ.get("HALO_PIPELINED_EXPERT_ADAMW", "1").strip().lower() not in ("0", "false", "no", "off")
+    return env_flag("HALO_PIPELINED_EXPERT_ADAMW", default=True)
 
 
 def _effective_pipeline_free_bytes(
@@ -209,7 +221,7 @@ def _select_pipeline_start_idx(
 def wait_for_pipelined_layer(layer_key: Any) -> bool:
     """Wait on the current stream for any in-flight pipelined optimizer update belonging to ``layer_key``.
 
-    Returns ``True`` if an in-flight update was synchronized and released, ``False`` otherwise (O(1) fast path)."""
+    Returns ``True`` if the layer had a readiness dependency, ``False`` otherwise."""
     opt_ref = _LAYER_KEY_TO_OPTIMIZER.get(id(layer_key))
     if opt_ref is None:
         return False
@@ -1560,7 +1572,12 @@ class _StaticChunkLayout:
                 or teasq.data_ptr() != easq_ptrs[i]
                 or tp.numel() != n
                 or tg.numel() != n
+                or tea.numel() != n
+                or teasq.numel() != n
+                or not tp.is_contiguous()
                 or not tg.is_contiguous()
+                or not tea.is_contiguous()
+                or not teasq.is_contiguous()
             ):
                 return None
             dg = tg.data_ptr() - bg
@@ -1749,6 +1766,10 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._pipe_ready_events: dict[tuple[torch.device, int], Any] = {}
         self._pipe_bucket_events: dict[tuple[torch.device, int, int], Any] = {}
         self._pipe_step_counter: int = 0
+        self._reuse_launch_plan = env_flag("HALO_ADAMW_STABLE_LAUNCH_PLAN")
+        self._pipeline_launch_plan = (
+            functools.lru_cache(maxsize=4)(_build_pipeline_launch_plan) if self._reuse_launch_plan else None
+        )
         self._pipe_layer_finalizers: list[Any] = []
         self._defer_eager_for_test: bool = False
 
@@ -1783,7 +1804,13 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             self._pipelined_layers.append((layer_key, matched))
             for pid in matched:
                 self._param_to_pipe_layer_idx[pid] = idx
-        if len(self._pipelined_layers) < 2:
+        n_layers = len(self._pipelined_layers)
+        # A shared parameter or repeated key may have a reader before the layer that owns its update.
+        ambiguous_owners = self._reuse_launch_plan and (
+            len({id(key) for key, _ in self._pipelined_layers}) != n_layers
+            or sum(len(params) for _, params in self._pipelined_layers) != len(self._param_to_pipe_layer_idx)
+        )
+        if n_layers < 2 or ambiguous_owners:
             self._pipelined_layers.clear()
             self._param_to_pipe_layer_idx.clear()
             return 0
@@ -1795,7 +1822,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 self._pipe_layer_finalizers.append(
                     weakref.finalize(layer_key, _LAYER_KEY_TO_OPTIMIZER.pop, key_id, None)
                 )
-        return len(self._pipelined_layers)
+        return n_layers
 
     def _get_pipe_stream(self, device: torch.device):
         stream = self._pipe_streams.get(device)
@@ -1876,16 +1903,14 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
     def wait_for_layer(self, layer_key: Any) -> bool:
         """Synchronize the current stream with ``layer_key``'s coalesced pipelined bucket and release its grad refs."""
-        pending = self._pending_pipe_layers.pop(id(layer_key), None)
+        pending = self._pending_pipe_layers.get(id(layer_key))
         if pending is None:
             return False
-        for sibling_id in pending.sibling_key_ids:
-            self._pending_pipe_layers.pop(sibling_id, None)
-        if pending.cpu_callback is not None:
-            pending.cpu_callback()
-        elif pending.event is not None and pending.device.type == "cuda":
-            torch.cuda.current_stream(pending.device).wait_event(pending.event)
-        pending.refs = ()
+        if pending.version is None:
+            for sibling_id in pending.sibling_key_ids:
+                self._pending_pipe_layers.pop(sibling_id, None)
+        # A different reader stream may still need this version's event after the first wait.
+        self._wait_for_pending_bucket(pending)
         return True
 
     def flush_pipelined_steps(self) -> int:
@@ -1899,11 +1924,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 continue
             for sibling_id in pending.sibling_key_ids:
                 self._pending_pipe_layers.pop(sibling_id, None)
-            if pending.cpu_callback is not None:
-                pending.cpu_callback()
-            elif pending.event is not None and pending.device.type == "cuda":
-                torch.cuda.current_stream(pending.device).wait_event(pending.event)
-            pending.refs = ()
+            self._wait_for_pending_bucket(pending)
             count += max(1, len(pending.sibling_key_ids))
         return count
 
@@ -1913,7 +1934,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
     def load_state_dict(self, state_dict):
         self.flush_pipelined_steps()
-        return super().load_state_dict(state_dict)
+        result = super().load_state_dict(state_dict)
+        self._static_chunk_layouts.clear()
+        return result
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -1941,6 +1964,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     @torch.no_grad()
     def step(self, closure=None):
         self.flush_pipelined_steps()
+        if self._reuse_launch_plan:
+            self._pipe_step_counter += 1
         loss = None
         if closure is not None:
             with torch.enable_grad():
@@ -2312,7 +2337,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 layout_cache,
             )
         if pipe_cpu_closures:
-            for layer_idx, closures in pipe_cpu_closures.items():
+            layer_order = sorted(pipe_cpu_closures) if self._reuse_launch_plan else pipe_cpu_closures
+            for layer_idx in layer_order:
+                closures = pipe_cpu_closures[layer_idx]
                 layer_key = self._pipelined_layers[layer_idx][0]
                 refs = tuple(pipe_grads[layer_idx])
                 self._pending_pipe_layers[id(layer_key)] = _PendingPipelinedLayer(
@@ -2320,10 +2347,22 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     refs=refs,
                     cpu_callback=lambda cbs=tuple(closures): [fn() for fn in cbs],
                     sibling_key_ids=(id(layer_key),),
+                    version=self._pipe_step_counter if self._reuse_launch_plan else None,
                 )
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
         return loss
+
+    def _wait_for_pending_bucket(self, pending: _PendingPipelinedLayer) -> None:
+        if pending.version is not None and pending.version != self._pipe_step_counter:
+            raise RuntimeError("AdamWBF16 weight-ready event belongs to a stale optimizer step")
+        if pending.cpu_callback is not None:
+            with torch.no_grad():
+                pending.cpu_callback()
+            pending.cpu_callback = None
+        elif pending.event is not None and pending.device.type == "cuda":
+            torch.cuda.current_stream(pending.device).wait_event(pending.event)
+        pending.refs = ()
 
     def _enqueue_pipelined_cuda_layers(
         self,
@@ -2334,14 +2373,19 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         skip: Tensor | None,
         layout_cache: dict[tuple, _StaticChunkLayout],
     ) -> None:
-        """Coalesce pipelined expert layers into exponentially growing forward-order buckets, upload all bucket
-        launch tables in ONE packed 16-byte-aligned H2D DMA on ``default_stream``, and launch SM-capped persistent
-        kernels inside ONE ``with torch.cuda.stream(opt_stream):`` block."""
+        """Stage forward-ordered expert buckets and launch them after the caller's clip and skip dependency."""
         layer_indices = sorted(set(pipe_bf16.keys()) | set(pipe_fp32.keys()))
         if not layer_indices:
             return
-        buckets = _build_pipeline_layer_buckets(layer_indices)
-        self._pipe_step_counter += 1
+        build_plan = self._pipeline_launch_plan
+        if build_plan is None:
+            plan = tuple((bucket, ()) for bucket in _build_pipeline_layer_buckets(layer_indices))
+            self._pipe_step_counter += 1
+        else:
+            signatures = tuple(
+                (layer, tuple(pipe_bf16.get(layer, ())), tuple(pipe_fp32.get(layer, ()))) for layer in layer_indices
+            )
+            plan = build_plan(signatures)
         ring_id = self._pipe_step_counter & 1
 
         all_pack_inputs: list[tuple[int, Tensor, Tensor, Tensor | None]] = []
@@ -2357,41 +2401,48 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         pipe_device: torch.device | None = None
         cap_by_dev: dict[torch.device, int] = {}
 
-        for b_idx, b_layers in enumerate(buckets):
-            b_bf16: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
-            b_fp32: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
-            for layer_idx in b_layers:
-                for launch_key, updates in pipe_bf16.get(layer_idx, {}).items():
-                    b_bf16[launch_key].extend(updates)
-                for launch_key, updates in pipe_fp32.get(layer_idx, {}).items():
-                    b_fp32[launch_key].extend(updates)
+        for b_idx, (b_layers, launches) in enumerate(plan):
+            bucket_updates = []
+            if build_plan is None:
+                for kind, layer_map in (("bf16", pipe_bf16), ("fp32", pipe_fp32)):
+                    grouped = defaultdict(list)
+                    for layer in b_layers:
+                        for key, updates in layer_map.get(layer, {}).items():
+                            grouped[key].extend(updates)
+                    bucket_updates.extend((kind, key, updates) for key, updates in grouped.items())
+            else:
+                for kind, key, sources in launches:
+                    layer_map = pipe_bf16 if kind == "bf16" else pipe_fp32
+                    updates = layer_map[sources[0]][key]
+                    if len(sources) > 1:
+                        updates = [update for layer in sources for update in layer_map[layer][key]]
+                    bucket_updates.append((kind, key, updates))
             b_chunks: list[tuple[str, list[_FusedUpdate], int, int, Tensor | None]] = []
             scale_refs: list[Any] = []
             bucket_dev: torch.device | None = None
-            for kind, bucket_map in (("bf16", b_bf16), ("fp32", b_fp32)):
-                for launch_key, updates in bucket_map.items():
-                    if not updates:
-                        continue
-                    _, grad_divisor = launch_key
-                    dev = updates[0].tensors[0].device
-                    bucket_dev = dev
-                    pipe_device = dev
-                    cap = cap_by_dev.get(dev)
-                    if cap is None:
-                        cap = _tensors_per_launch(dev)
-                        cap_by_dev[dev] = cap
-                    scale = resolve_scale(dev, grad_divisor)
-                    if scale is not None:
-                        scale_refs.append(scale)
-                    for part_idx, start in enumerate(range(0, len(updates), cap)):
-                        sub = updates[start : start + cap]
-                        cache_key = ("pipe_bkt", b_idx, kind, launch_key, part_idx)
-                        idx_tbl, hp_tbl, num_progs, packed = _resolve_chunk_tables_packed(
-                            sub, layout_cache, cache_key, dev
-                        )
-                        pack_idx = len(all_pack_inputs)
-                        all_pack_inputs.append((len(sub), idx_tbl, hp_tbl, packed))
-                        b_chunks.append((kind, sub, pack_idx, num_progs, scale))
+            for kind, launch_key, updates in bucket_updates:
+                if not updates:
+                    continue
+                _, grad_divisor = launch_key
+                dev = updates[0].tensors[0].device
+                bucket_dev = dev
+                pipe_device = dev
+                cap = cap_by_dev.get(dev)
+                if cap is None:
+                    cap = _tensors_per_launch(dev)
+                    cap_by_dev[dev] = cap
+                scale = resolve_scale(dev, grad_divisor)
+                if scale is not None:
+                    scale_refs.append(scale)
+                for part_idx, start in enumerate(range(0, len(updates), cap)):
+                    sub = updates[start : start + cap]
+                    cache_key = ("pipe_bkt", b_idx, kind, launch_key, part_idx)
+                    idx_tbl, hp_tbl, num_progs, packed = _resolve_chunk_tables_packed(
+                        sub, layout_cache, cache_key, dev
+                    )
+                    pack_idx = len(all_pack_inputs)
+                    all_pack_inputs.append((len(sub), idx_tbl, hp_tbl, packed))
+                    b_chunks.append((kind, sub, pack_idx, num_progs, scale))
             if b_chunks and bucket_dev is not None:
                 staged_buckets.append((b_idx, b_layers, bucket_dev, b_chunks, scale_refs))
 
@@ -2404,6 +2455,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             default_stream = torch.cuda.current_stream(pipe_device)
             opt_stream = self._get_pipe_stream(pipe_device)
             step_ready_evt = self._get_pipe_ready_event(pipe_device, ring_id)
+            # Global clipping, including any deferred coefficient and device skip verdict, precedes this event.
             step_ready_evt.record(default_stream)
             opt_stream.wait_event(step_ready_evt)
             pipe_max_progs = _pipe_max_programs(pipe_device)
@@ -2457,6 +2509,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                             event=done_evt,
                             refs=tuple(refs),
                             sibling_key_ids=tuple(sibling_ids),
+                            version=self._pipe_step_counter if self._reuse_launch_plan else None,
                         )
                         for key_id in sibling_ids:
                             self._pending_pipe_layers[key_id] = pending_entry
