@@ -15,6 +15,7 @@ from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations import flash_attention as fa_integrations
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
+from halo.env import env_flag
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, is_silu_activation
 from halo.kernels.fused_lora import (
     fused_lora_linear,
@@ -816,6 +817,12 @@ def _is_single_row_unpadded_varlen(
     return True
 
 
+def _uses_long_global_attention(layer: nn.Module, *, seq_len: int) -> bool:
+    attn = layer.self_attn
+    window = getattr(attn.config, "sliding_window", None)
+    return window is not None and seq_len > window and attn.sliding_window is None
+
+
 def _is_glimmer_uniform_causal_batch(
     layers: Sequence[nn.Module],
     batch_size: int,
@@ -1216,11 +1223,29 @@ def _build_conditional_generation_forward(upstream):
             shift_labels = shift_causal_labels(labels, ignore_index=ignore_index)
         valid_idx = resolve_valid_label_indices(shift_labels, ignore_index=ignore_index)
 
+        src = inputs_embeds if inputs_embeds is not None else input_ids
+        text_cfg = self.config.text_config
+        offload_priority = None
+        if (
+            not is_multimodal
+            and src is not None
+            and src.ndim >= 2
+            and (valid_idx is None or valid_idx.numel() > 0)
+            and TREE_ATTENTION_KEY not in model_kwargs
+            and not model_kwargs.get("output_attentions", False)
+            and self.lm_head.weight.dtype == torch.bfloat16
+            and (inputs_embeds is None or inputs_embeds.dtype == torch.bfloat16)
+            and (not torch.is_autocast_enabled("cuda") or torch.get_autocast_dtype("cuda") == torch.bfloat16)
+            and text_cfg._attn_implementation in _FLASH_GRAPH_IMPLS
+            and env_flag("HALO_MUSE_GLIMMER_OFFLOAD_TUNING", default=True)
+        ):
+            offload_priority = functools.partial(_uses_long_global_attention, seq_len=src.shape[1])
         with tape_sac.step_context(
             tokens=tokens,
             is_multimodal=is_multimodal,
             graph_captured_bytes=graph_captured_bytes,
             graph_extra_bytes=graph_extra_bytes,
+            offload_priority=offload_priority,
         ) as step_plan:
             active_layers = tape_sac.active_layers
             all_tier_0 = bool(
@@ -1229,7 +1254,6 @@ def _build_conditional_generation_forward(upstream):
                 and step_plan.counts[0] == len(active_layers)
                 and step_plan.n_offload == 0
             )
-            src = inputs_embeds if inputs_embeds is not None else input_ids
             if (
                 all_tier_0
                 and not is_multimodal
@@ -1312,7 +1336,6 @@ def _build_conditional_generation_forward(upstream):
                 )
 
         hidden_states = outputs.last_hidden_state
-        text_cfg = self.config.text_config
         bad_autocast = torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") not in FUSED_CE_DTYPES
         if (
             not hidden_states.is_cuda

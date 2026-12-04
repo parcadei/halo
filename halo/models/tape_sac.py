@@ -20,12 +20,13 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import inspect
 import logging
 import math
 import os
 import threading
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 from typing import Any
 
@@ -737,11 +738,15 @@ class TapeSACRegion:
         dry_run: bool = False,
         offload_pool: _PinnedHostOffloadPool | None = None,
         offload_slot_id: int = -1,
+        retain_offload_bytes: int = 0,
     ) -> None:
         self.dry_run = dry_run
         self.evict_enabled = not dry_run
         self._offload_pool = offload_pool
         self._offload_slot_id = offload_slot_id
+        self._offload_budget = offload_pool._slot_bytes if offload_pool is not None else 0
+        self._retain_offload_bytes = retain_offload_bytes
+        self._retained_offload_refs: list[torch.Tensor] = []
         self._offload_cursor: int = 0
         self._auto_offload_min_bytes: int = 0
         self._registry: dict[tuple[int, int, torch.dtype], tuple[_ReplayRecipe | None, int]] = {}
@@ -797,7 +802,15 @@ class TapeSACRegion:
             return
         if self._offload_pool is None or self._offload_slot_id < 0:
             return
-        if self._offload_cursor + aligned_nbytes > self._offload_pool._slot_bytes:
+        if aligned_nbytes > self._offload_budget:
+            return
+        # Retaining a tensor must not admit copies the original slot could not fit.
+        self._offload_budget -= aligned_nbytes
+        if aligned_nbytes <= self._retain_offload_bytes and key not in self._registry:
+            self._retain_offload_bytes -= aligned_nbytes
+            self._kept_keys.add(key)
+            # Keep the storage key live even across end_subblock().
+            self._retained_offload_refs.append(tensor)
             return
         record = _OffloadedRecord(
             pool=self._offload_pool,
@@ -993,6 +1006,7 @@ class TapeSACRegion:
             self._registry.clear()
             self._offload_registry.clear()
             self._kept_keys.clear()
+            self._retained_offload_refs.clear()
         return False
 
 
@@ -1417,6 +1431,37 @@ def can_checkpoint_subblock(layer: nn.Module, tensor_arg: torch.Tensor) -> bool:
     return _declares_non_reentrant(ckpt)
 
 
+def _prioritize_offloaded_layers(
+    plan: TapeSACPlan, layers: list[GradientCheckpointingLayer], priority: Callable[[nn.Module], bool]
+) -> TapeSACPlan:
+    if plan.counts[3] == 0:
+        return plan
+    for layer in layers:
+        checkpoint = inspect.unwrap(layer._gradient_checkpointing_func)
+        if (
+            not isinstance(checkpoint, functools.partial)
+            or checkpoint.func is not torch.utils.checkpoint.checkpoint
+            or checkpoint.keywords.get("use_reentrant") is not False
+            or not checkpoint.keywords.get("preserve_rng_state", True)
+            or "context_fn" in checkpoint.keywords
+        ):
+            return plan
+
+    preferred = [priority(layer) for layer in layers]
+    donors = (
+        index for index, tier in enumerate(plan.tiers) if tier == LayerTier.TIER_1_OFFLOAD and not preferred[index]
+    )
+    tiers = list(plan.tiers)
+    # Plans with whole-layer recompute already budget its peak on top of all retained activations.
+    for index, tier in enumerate(plan.tiers):
+        if tier == LayerTier.TIER_F and preferred[index]:
+            donor = next(donors, None)
+            if donor is None:
+                break
+            tiers[index], tiers[donor] = tiers[donor], tiers[index]
+    return replace(plan, tiers=tuple(tiers))
+
+
 class TapeSACController:
     """Per-model stateful controller managing Step 1 warmup, Step 2 calibration, and Step 3+ Pareto tier execution."""
 
@@ -1463,6 +1508,7 @@ class TapeSACController:
         self._offload_pool = _PinnedHostOffloadPool()
         self._offload_lead_layer_id: int = -1
         self._offload_last_slot_id: int = -1
+        self._offload_slack_bytes: int | None = None
 
     @property
     def offload_pool(self) -> _PinnedHostOffloadPool:
@@ -1476,7 +1522,11 @@ class TapeSACController:
         """Create a :class:`TapeSACRegion` configured for ``layer``'s active tier (``TIER_1`` or ``TIER_1_OFFLOAD``)."""
         slot_id = layer_tape_sac_offload_slot(layer)
         if layer_tape_sac_tier(layer) == LayerTier.TIER_1_OFFLOAD and slot_id >= 0:
-            return TapeSACRegion(dry_run=False, offload_pool=self._offload_pool, offload_slot_id=slot_id)
+            return TapeSACRegion(
+                offload_pool=self._offload_pool,
+                offload_slot_id=slot_id,
+                retain_offload_bytes=(self._offload_slack_bytes or 0) if slot_id == self._offload_last_slot_id else 0,
+            )
         return TapeSACRegion(dry_run=False)
 
     def attach_offload_backward_hook(self, layer: nn.Module, output: torch.Tensor) -> None:
@@ -1487,6 +1537,8 @@ class TapeSACController:
         slot_id = layer_tape_sac_offload_slot(layer)
         if slot_id >= 0:
             last_slot = self._offload_last_slot_id
+            if slot_id == last_slot and self._offload_slack_bytes is not None:
+                pool.prefetch_slot(slot_id)
 
             def _on_offload_layer_bwd(_grad, _s=slot_id, _last=last_slot, _p=pool):
                 # Layer (_s + 1)'s backward has now completely enqueued on compute_stream -> release its ring slot.
@@ -1722,12 +1774,17 @@ class TapeSACController:
         is_multimodal: bool = False,
         graph_captured_bytes: int = 0,
         graph_extra_bytes: int = 0,
+        offload_priority: Callable[[nn.Module], bool] | None = None,
     ) -> Iterator[TapeSACPlan | None]:
         """Configure per-layer TapeSAC tiers for one training forward and unconditionally restore all flags on exit.
 
         ``graph_captured_bytes`` subtracts device bytes already pinned inside a captured ``StaticBlockGraphRunner``
         memory pool (which replace eager per-layer activations rather than adding to them) so Step-4+ planning never
-        double-counts captured activations and oscillates with graph capture."""
+        double-counts captured activations and oscillates with graph capture.
+
+        On a single rank, ``offload_priority`` enables tuning an existing host-offload plan. It identifies layers
+        whose whole-layer recompute costs more than that of other layers in the same stack.
+        """
         if not self._model.training or not torch.is_grad_enabled() or self._disabled_reason is not None:
             yield None
             return
@@ -1892,6 +1949,10 @@ class TapeSACController:
         else:
             self._offload_pool.release_staging()
 
+        if offload_priority is not None and step_plan.n_offload > 0 and not is_multi_rank_run():
+            step_plan = _prioritize_offloaded_layers(step_plan, layers, offload_priority)
+            self._offload_slack_bytes = max(0, step_plan.budget_bytes - step_plan.predicted_peak_bytes)
+
         prev_ctrl = getattr(_tls, "active_controller", None)
         _tls.active_controller = self
         try:
@@ -1915,6 +1976,7 @@ class TapeSACController:
             _tls.active_controller = prev_ctrl
             self._active_layers = []
             self._active_graph_extra_bytes = 0
+            self._offload_slack_bytes = None
             for layer, orig_flag in zip(layers, orig_flags, strict=True):
                 layer.gradient_checkpointing = orig_flag
                 setattr(layer, _TIER_ATTR, LayerTier.TIER_F)

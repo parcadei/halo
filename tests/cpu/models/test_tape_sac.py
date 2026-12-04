@@ -1321,7 +1321,12 @@ def test_step_context_subtracts_graph_captured_bytes_and_tolerates_graph_extra_h
 
     # 1. After graph capture, allocated() jumps to 115.7 GiB. Passing graph_captured_bytes keeps 52/52 Tier-0!
     live_alloc[0] = int(58.0 * GIB) + graph_pool
-    with ctrl.step_context(tokens=4096, graph_captured_bytes=graph_pool, graph_extra_bytes=graph_extra) as plan_steady:
+    with ctrl.step_context(
+        tokens=4096,
+        graph_captured_bytes=graph_pool,
+        graph_extra_bytes=graph_extra,
+        offload_priority=lambda _: pytest.fail("an all-Tier-0 plan must not inspect offload priorities"),
+    ) as plan_steady:
         assert plan_steady is not None
         assert plan_steady.counts == (52, 0, 0, 0)
         # Emergency brake allows graph_extra_bytes headroom (120 GiB < 0.89*139.8 + 2.73 = 127.15 GiB).
@@ -1342,6 +1347,100 @@ def test_step_context_subtracts_graph_captured_bytes_and_tolerates_graph_extra_h
     with ctrl.step_context(tokens=4096, graph_captured_bytes=graph_pool, graph_extra_bytes=graph_extra) as plan_spike:
         assert plan_spike is not None
         assert plan_spike.counts[0] < 52
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("preserve_rng", [False, True])
+def test_offload_tuning_keeps_priority_layers_and_exact_backward(dtype, preserve_rng):
+    class OffloadLayer(GradientCheckpointingLayer):
+        def __init__(self, priority):
+            super().__init__()
+            self.weight = nn.Parameter(torch.randn(16, 16, dtype=dtype) / 4)
+            self.priority = priority
+            self.calls = 0
+            self.gradient_checkpointing = True
+            self._gradient_checkpointing_func = functools.partial(
+                torch.utils.checkpoint.checkpoint, use_reentrant=False, preserve_rng_state=preserve_rng
+            )
+
+        def forward(self, x, cos, sin):
+            self.calls += 1
+            ctrl = active_tape_sac_controller()
+            if ctrl is not None and layer_tape_sac_tier(self) == LayerTier.TIER_1_OFFLOAD:
+                with ctrl.open_layer_region(self) as region:
+                    out = self.project(x, region)
+            else:
+                out = self.project(x, None)
+            if ctrl is not None:
+                ctrl.attach_offload_backward_hook(self, out)
+            return out
+
+        def project(self, x, region):
+            packed = F.dropout(F.linear(x, self.weight), p=0.2)
+            if region is not None:
+                region.register_offload(packed)
+            feature = packed[:, 2:8]
+            if region is not None:
+                region.end_subblock()
+                with region.auto_offload_large(min_bytes=1):
+                    feature = feature.square()
+            else:
+                feature = feature.square()
+            other = packed + 1
+            overflow = packed - 1
+            if region is not None:
+                region.register_offload(other)
+                region.register_offload(overflow)
+            return x + feature.sum(dim=-1, keepdim=True) / 16 + other.square() / 32 + overflow.square() / 32
+
+    torch.manual_seed(77)
+    layers = [OffloadLayer(priority=index in (0, 3)) for index in range(6)]
+    model = _MiniBackboneModel(layers)
+    install_recompute_scopes(model)
+    ctrl = TapeSACController(model, reader=_make_mock_reader(alloc_fn=lambda: 0))
+    whole, off, resident = LayerTier.TIER_F, LayerTier.TIER_1_OFFLOAD, LayerTier.TIER_1
+    ctrl._calibrated = True
+    ctrl._cal_reading = _make_glimmer_reading()
+    ctrl._base_plan = tape_sac.TapeSACPlan(
+        tiers=(whole, whole, off, off, off, resident),
+        predicted_peak_bytes=4096,
+        budget_bytes=4096 + tape_sac.OFFLOAD_ALIGN_BYTES,
+        extra_bytes=2048,
+        counts=(0, 1, 0, 2),
+        n_offload=3,
+        offload_slot_bytes=2 * tape_sac.OFFLOAD_ALIGN_BYTES,
+    )
+    expected_tiers = (off, whole, whole, off, off, resident) if preserve_rng else ctrl._base_plan.tiers
+    x0 = torch.randn(2, 16, dtype=dtype)
+
+    def run(priority):
+        torch.manual_seed(123)
+        model.zero_grad(set_to_none=True)
+        for layer in layers:
+            layer.calls = 0
+        x = x0.clone().requires_grad_()
+        with ctrl.step_context(tokens=4096, offload_priority=priority) as plan:
+            if priority is None:
+                assert plan is ctrl._base_plan
+            else:
+                assert plan.tiers == expected_tiers
+            out = model(x, None, None)
+            latest_slot = plan.n_offload - 1
+            assert ctrl.offload_pool._slot_prefetched == (set() if priority is None else {latest_slot})
+        assert len(ctrl.offload_pool._slot_records[latest_slot]) == (2 if priority is None else 1)
+        assert ctrl.offload_pool._slot_used_bytes[latest_slot] == (
+            plan.offload_slot_bytes if priority is None else tape_sac.OFFLOAD_ALIGN_BYTES
+        )
+        out.sum().backward()
+        assert all(layer.gradient_checkpointing for layer in layers)
+        return (out, x.grad, *(p.grad for p in model.parameters()), torch.get_rng_state()), layers[0].calls
+
+    baseline, reference_calls = run(None)
+    tuned, tuned_calls = run(lambda layer: layer.priority)
+    assert reference_calls == 2
+    assert tuned_calls == (1 if preserve_rng else 2)
+    for got, expected in zip(tuned, baseline, strict=True):
+        assert torch.equal(got.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))
 
 
 def test_tier1_offload_multi_tensor_packed_slot_views_auto_offload_and_chaining_bitwise_parity():

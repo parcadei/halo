@@ -13,6 +13,12 @@ Per-axis support: the Muse Glimmer row of the [compatibility matrix](README.md#c
 
 The checkpoint's keys are the module paths, so no conversion mapping is involved. The release's drafter, `meta-models/Muse-Glimmer-30B-assistant` (`muse_glimmer_assistant`), is a separate checkpoint that reads five of the decoder's hidden states. Halo does not train it.
 
+## Activation offload
+
+For single-GPU BF16 text training on FlashAttention with a TapeSAC offload plan, the last offloaded layer keeps whole activation buffers on the GPU up to the plan's spare memory budget. The remaining buffers begin copying back as soon as that layer finishes its forward pass. The offload buffers keep their original dtype and layout.
+
+When a sequence exceeds the sliding window and the plan requires whole-layer checkpoints, TapeSAC assigns existing offload slots to global attention layers before sliding-window layers. This placement requires non-reentrant checkpoints that preserve RNG state. Plans that fit entirely on the GPU keep their original placement. See [Environment variables](../reference/configuration-reference.md#environment-variables) for the opt-out.
+
 ## Loading
 
 The release loads whole as `MuseGlimmerForConditionalGeneration` and trains on the generic dense path under FSDP2. transformers maps no causal-LM class for `muse_glimmer` or `muse_glimmer_text`, so `text_only_model: true` is refused, and every recipe loads the tower too. Text rows never reach it, so its parameters get no gradient ([Data Parallelism → Shard groups](../parallelism/data-parallelism.md#shard-groups)). After a 6-step full fine-tune on the release, the 809 tensors outside the language model (tower and projector) saved bit for bit as they shipped ([Status](#status)).
