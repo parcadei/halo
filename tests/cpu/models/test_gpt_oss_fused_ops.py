@@ -4881,12 +4881,9 @@ def test_adamw_bf16_5bucket_packed_dma_and_sm_capped_persistent_dispatch(monkeyp
         (22, 23),
     ]
 
-    # 2. SM-capped CTA ceiling default and environment override.
+    # 2. Pipeline CTA cap defaults to 0 (uncapped full-grid HBM3e saturation) with explicit env override.
     monkeypatch.delenv("HALO_ADAMW_PIPE_MAX_PROGRAMS", raising=False)
-    monkeypatch.setattr(adamw_bf16, "_cached_sm_count", lambda _d: 132)
-    assert adamw_bf16._pipe_max_programs(torch.device("cpu")) == 44
-    monkeypatch.setattr(adamw_bf16, "_cached_sm_count", lambda _d: 60)
-    assert adamw_bf16._pipe_max_programs(torch.device("cpu")) == 24
+    assert adamw_bf16._pipe_max_programs(torch.device("cpu")) == 0
     monkeypatch.setenv("HALO_ADAMW_PIPE_MAX_PROGRAMS", "0")
     assert adamw_bf16._pipe_max_programs(torch.device("cpu")) == 0
     monkeypatch.setenv("HALO_ADAMW_PIPE_MAX_PROGRAMS", "36")

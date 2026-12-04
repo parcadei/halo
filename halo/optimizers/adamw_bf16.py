@@ -111,18 +111,20 @@ def _cached_sm_count(device: torch.device) -> int:
 
 
 def _pipe_max_programs(device: torch.device) -> int:
-    """CTA cap for pipelined ``opt_stream`` launches so ``opt_stream`` overlaps concurrently with ``default_stream``
-    GEMMs, Attention, and DeepEP collectives instead of monopolizing every SM (``0`` disables capping)."""
+    """Optional CTA cap for pipelined ``opt_stream`` launches (default ``0`` = uncapped full-grid launch).
+
+    Live H200 profiling showed capping AdamWBF16 at 44/132 SMs stretched optimizer kernel time from
+    ~34 ms/step to ~162 ms/step (+128 ms/step regression) due to HBM3e bandwidth under-saturation.
+    Keep uncapped by default while preserving explicit ``HALO_ADAMW_PIPE_MAX_PROGRAMS`` tuning.
+    """
+    del device
     raw = os.environ.get("HALO_ADAMW_PIPE_MAX_PROGRAMS")
     if raw is not None and raw.strip() != "":
         try:
             return max(0, int(raw.strip()))
         except ValueError:
             pass
-    sm_count = _cached_sm_count(device)
-    if sm_count <= 0:
-        return 0
-    return max(24, sm_count // 3)
+    return 0
 
 
 def _build_pipeline_layer_buckets(layer_indices: Sequence[int]) -> list[tuple[int, ...]]:
