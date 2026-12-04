@@ -1659,6 +1659,7 @@ def _run_quack_direct_cached(
     b_major = "k" if b_nk.stride(-1) == 1 else "n"
     d_major = "n" if out.stride(-1) == 1 else "m"
     dev_idx = a.device.index if a.device.index is not None else -1
+    static_dims = tuple(b_nk.shape) if varlen_kind == "m" else tuple(out.shape)
     sym_key = (
         id(raw_gemm),
         dev_idx,
@@ -1666,6 +1667,7 @@ def _run_quack_direct_cached(
         b_nk.dtype,
         out.dtype,
         varlen_kind,
+        static_dims,
         a_major,
         b_major,
         d_major,
