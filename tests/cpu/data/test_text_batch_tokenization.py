@@ -3037,10 +3037,16 @@ def test_native_c99_column_projected_stream_parquet_to_ipc_parity(
         )
 
     eager_dir = tmp_path / "eager"
-    monkeypatch.setenv("HALO_PARQUET_PAGE_OVERLAP", "0")
-    prepare_dataset_tool.run_dataset_preparation(
-        PrepareDatasetArguments(input=str(pq_path), output=str(eager_dir), overwrite=True), cfg
-    )
+
+    def reject_page_leases(*args, **kwargs):
+        pytest.fail("default Parquet bake opened bounded page leases")
+
+    with monkeypatch.context() as eager:
+        eager.delenv("HALO_PARQUET_PAGE_OVERLAP", raising=False)
+        eager.setattr(prepare_dataset_tool, "open_projected_parquet_page_leases", reject_page_leases)
+        prepare_dataset_tool.run_dataset_preparation(
+            PrepareDatasetArguments(input=str(pq_path), output=str(eager_dir), overwrite=True), cfg
+        )
 
     def artifact_digests(path):
         metadata = json.loads((path / "metadata.json").read_text())

@@ -2505,31 +2505,6 @@ HALO_EXPORT void *bpe_encode_multi_chunk_mt(
     }
     return (void *)res;
 }
-
-HALO_EXPORT void *bpe_encode_chunked_mt(
-    const void *model_handle,
-    const uint8_t *text_data,
-    int64_t text_data_len,
-    const void *text_offs,
-    int is_large,
-    int64_t n_rows,
-    int add_eos,
-    uint32_t eos_id,
-    int truncate,
-    uint32_t cap,
-    int n_threads,
-    int *out_n_chunks,
-    int64_t *chunk_rows,
-    int64_t *chunk_toks,
-    void **chunk_offs_ptrs,
-    void **chunk_vals_ptrs
-) {
-    return bpe_encode_multi_chunk_mt(
-        model_handle, &text_data, &text_data_len, &text_offs, &is_large, &n_rows, 1,
-        add_eos, eos_id, truncate, cap, n_threads,
-        out_n_chunks, chunk_rows, chunk_toks, chunk_offs_ptrs, chunk_vals_ptrs
-    );
-}
 """
 
 # -------------------- TU 4: Fused Early-Stop Encode + Exact TRL FIFO BFD Pack (-O1) --------------------
@@ -3685,26 +3660,6 @@ def _configure_bpe_lib_signatures(lib: ctypes.CDLL) -> None:
         ctypes.c_void_p,
     ]
     lib.bpe_encode_multi_chunk_mt.restype = ctypes.c_void_p
-
-    lib.bpe_encode_chunked_mt.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_int64,
-        ctypes.c_void_p,
-        ctypes.c_int,
-        ctypes.c_int64,
-        ctypes.c_int,
-        ctypes.c_uint32,
-        ctypes.c_int,
-        ctypes.c_uint32,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-    ]
-    lib.bpe_encode_chunked_mt.restype = ctypes.c_void_p
 
     lib.fused_bfd_free.argtypes = [ctypes.c_void_p]
     lib.fused_bfd_free.restype = None

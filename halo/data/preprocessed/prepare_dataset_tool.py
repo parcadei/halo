@@ -987,7 +987,7 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
                 and bake is _DEFAULT_BAKE
                 and (
                     (
-                        env_flag("HALO_PARQUET_PAGE_OVERLAP", default=True)
+                        env_flag("HALO_PARQUET_PAGE_OVERLAP", default=False)
                         and _try_stream_bake_local_parquet_native(args, config, staged, local_tok_json, overlap=True)
                     )
                     or _try_stream_bake_local_parquet_native(args, config, staged, local_tok_json)
