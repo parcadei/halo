@@ -210,8 +210,18 @@ if triton is not None:
                     tile_argmax = v_start + tile_argmax_rel
                     row_argmax = tl.where(tile_max > row_max, tile_argmax, row_argmax)
                     new_max = tl.maximum(row_max, tile_max)
-                    rescale = tl.where(row_sum_exp > 0.0, tl.math.exp2((row_max - new_max) * log2e), 0.0)
-                    tile_exp = tl.where(mask, tl.math.exp2((y_masked - new_max) * log2e), 0.0)
+                    has_prev_max = (row_sum_exp > 0.0) & (row_max != float("-inf"))
+                    rescale = tl.where(
+                        has_prev_max,
+                        tl.math.exp2(tl.where(has_prev_max, (row_max - new_max) * log2e, float("-inf"))),
+                        0.0,
+                    )
+                    valid_exp = mask & (new_max != float("-inf"))
+                    tile_exp = tl.where(
+                        valid_exp,
+                        tl.math.exp2(tl.where(valid_exp, (y_masked - new_max) * log2e, float("-inf"))),
+                        0.0,
+                    )
                     row_sum_exp = row_sum_exp * rescale + tl.sum(tile_exp, axis=0)
                     row_max = new_max
 
