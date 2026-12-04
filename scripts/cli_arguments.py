@@ -8,25 +8,10 @@ from halo.checkpoint.format import DEFAULT_MAX_SHARD_SIZE
 from halo.checkpoint.tools.offline_export import TASK_MODEL_CLASSES
 from halo.inference.endpoints import DEFAULT_LOCAL_BASE_URL, resolve_local_api_key
 from halo.model_loading.dtype import DTYPE_BY_NAME
+from scripts.checkpoint_source_args import add_trust_remote_code_arg as add_trust_remote_code_arg
 
 # What ``--model_id`` accepts; kept in step with ``resolve_checkpoint_source``.
 HUB_SOURCE_HELP = "Hub repo id or a local checkpoint directory"
-# Each ``--trust_remote_code`` default's rationale and way out, by the source that earns it.
-_TRUST_REMOTE_CODE_DEFAULTS = {
-    True: (
-        "True — the remote-code families, e.g. Bailing/Ling, do not load without it",
-        "Pass --no-trust_remote_code for a source you do not trust",
-    ),
-    False: (
-        "False — this source may be a Hub repo",
-        "Pass --trust_remote_code for a remote-code family (Bailing/Ling, Laguna) you trust",
-    ),
-    None: (
-        "on for a local checkpoint or an adapter on a local base, off for an adapter whose base is a Hub repo",
-        "Pass --trust_remote_code for a remote-code family (Bailing/Ling, Laguna) you trust, "
-        "or --no-trust_remote_code for a source you do not",
-    ),
-}
 
 
 def add_max_shard_size_arg(parser: argparse.ArgumentParser, *, note: str = "") -> argparse.ArgumentParser:
@@ -73,23 +58,6 @@ def add_base_revision_arg(parser: argparse.ArgumentParser) -> argparse.ArgumentP
         "that records none (stock PEFT writes none unless asked) whose run did not train on the base's default "
         "branch; ignored for a local base. Give a commit hash: a branch name is resolved again by each read of the "
         "base.",
-    )
-    return parser
-
-
-def add_trust_remote_code_arg(
-    parser: argparse.ArgumentParser, *, default: bool | None = True
-) -> argparse.ArgumentParser:
-    """The default follows the source: a local checkpoint defaults on, since remote-code families (Bailing/Ling,
-    Laguna) ship their modeling files inside it; a possible Hub repo (``--model_id``) defaults off, so a downloaded
-    third-party repo does not run its code. ``None`` is a tool loading the base an adapter names, which resolves the
-    unset flag off that base."""
-    note, remedy = _TRUST_REMOTE_CODE_DEFAULTS[default]
-    parser.add_argument(
-        "--trust_remote_code",
-        action=argparse.BooleanOptionalAction,
-        default=default,
-        help=f"Execute the checkpoint's own modeling/config code when loading it (default: {note}). {remedy}.",
     )
     return parser
 

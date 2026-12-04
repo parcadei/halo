@@ -4,16 +4,17 @@ artifact against the run."""
 import json
 import logging
 import os
+import sys
 from dataclasses import MISSING, dataclass, field, is_dataclass
 from dataclasses import fields as dataclass_fields
 from datetime import UTC, datetime
 from typing import Any, Literal, get_args
 
-from huggingface_hub import hf_hub_download, is_offline_mode
 from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError, RepositoryNotFoundError
 
 from halo.data.chat_render import resolve_final_turn_closers
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
+from halo.data.deferred_imports import defer_data_exports
 from halo.data.preprocessed.shard_index import (
     PREPROCESSING_VERSION,
     IncompatiblePreprocessedDataset,
@@ -26,11 +27,19 @@ from halo.data.sources.paths import (
     reject_ambiguous_hub_source,
     s3_object_key,
 )
-from halo.data.sources.s3_dataset_store import read_control_json_with_cache
 from halo.model_loading.tokenizer_backend import TokenizerBackend
 from halo.model_loading.tokenizer_setup import load_chat_template, resolve_tokenizer
 
 logger = logging.getLogger(__name__)
+
+__getattr__ = defer_data_exports(
+    globals(),
+    {
+        "hf_hub_download": "huggingface_hub",
+        "is_offline_mode": "huggingface_hub",
+        "read_control_json_with_cache": "halo.data.sources.s3_dataset_store",
+    },
+)
 
 # The mode that reads each mode-specific knob; set in the other mode, the knob is refused.
 _KNOB_MODES = {
@@ -292,7 +301,7 @@ def _read_metadata_payload(path: str, *, s3_outage_reads_absent: bool) -> dict[s
     if source_type == "s3":
         # Mirrored: an outage serves the local mirror, so a warm-cache run still reads as preprocessed.
         try:
-            return read_control_json_with_cache(bucket, s3_object_key(key, METADATA_FILE))
+            return sys.modules[__name__].read_control_json_with_cache(bucket, s3_object_key(key, METADATA_FILE))
         except FileNotFoundError:
             return None
         except ValueError:
@@ -310,9 +319,9 @@ def _read_metadata_payload(path: str, *, s3_outage_reads_absent: bool) -> dict[s
     if source_type == "hf_hub":
         reject_ambiguous_hub_source(path)
         try:
-            local_path = hf_hub_download(hub_repo_id(path), METADATA_FILE, repo_type="dataset")
+            local_path = sys.modules[__name__].hf_hub_download(hub_repo_id(path), METADATA_FILE, repo_type="dataset")
         except LocalEntryNotFoundError as e:
-            if is_offline_mode():
+            if sys.modules[__name__].is_offline_mode():
                 return None
             raise ConnectionError(
                 f"The Hub could not be reached for {path}/{METADATA_FILE}, so whether the dataset is "

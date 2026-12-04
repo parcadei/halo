@@ -15,18 +15,13 @@ import transformers
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict, DatasetInfo, Features, Sequence, SplitDict, SplitInfo, Value
 from filelock import FileLock, Timeout
-from huggingface_hub import HfApi, upload_folder
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
-from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTokenizer
-
-try:
-    import gigatoken
-except ImportError:
-    gigatoken = None
+from transformers import AutoConfig, AutoTokenizer, PreTrainedTokenizer
 
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
+from halo.data.deferred_imports import defer_data_exports
 from halo.data.pipeline.coordinated_map import (
     dataset_num_proc_override,
     ensure_cache_dir,
@@ -51,17 +46,29 @@ from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import (
     decompress_single_parquet_column_pages,
     load_dataset_from_source,
+    open_projected_parquet_page_leases,
     split_train_test,
     start_overlapped_local_parquet_load,
 )
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
-from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_detection import VLM_IMAGE_COLUMNS
-from halo.data.vlm_render import apply_image_pixel_bounds
+from halo.env import env_flag
 from halo.hardware import available_cpu_count
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
 
 logger = logging.getLogger(__name__)
+
+__getattr__ = defer_data_exports(
+    globals(),
+    {
+        "HfApi": "huggingface_hub",
+        "upload_folder": "huggingface_hub",
+        "AutoProcessor": "transformers",
+        "apply_image_pixel_bounds": "halo.data.vlm_render",
+        "S3Client": "halo.data.sources.s3_client",
+        "gigatoken": None,
+    },
+)
 
 # CPUs the bake's default worker count leaves to the tool's own process and the host.
 _BAKE_RESERVED_CPUS = 2
@@ -274,11 +281,11 @@ def _can_defer_local_tokenizer(config: PreprocessingConfig, init_kwargs: dict) -
     """Whether a clean local ``TokenizersBackend`` can defer HF JSON parsing to an overlapped parity child."""
     if (
         _DEFERRED_LOCAL_TOKENIZER_CLS is None
-        or (gigatoken is None and not is_compiler_available())
         or getattr(config, "is_vlm", False)
         or getattr(config, "mode", None) != "text"
         or getattr(config, "train_on_completions_only", False)
         or getattr(config, "tokenizer_backend", "hf") != "hf"
+        or (not is_compiler_available() and sys.modules[__name__].gigatoken is None)
     ):
         return False
     if (
@@ -372,8 +379,7 @@ def _gigatoken_prefetch_path(config: PreprocessingConfig) -> str | None:
     """Local ``tokenizer.json`` eligible for overlapped ``gigatoken`` construction during raw-text bakes."""
     model_dir = getattr(config, "model_name_or_path", None)
     if (
-        gigatoken is None
-        or getattr(config, "is_vlm", False)
+        getattr(config, "is_vlm", False)
         or getattr(config, "mode", None) != "text"
         or getattr(config, "train_on_completions_only", False)
         or not isinstance(model_dir, str)
@@ -381,13 +387,13 @@ def _gigatoken_prefetch_path(config: PreprocessingConfig) -> str | None:
     ):
         return None
     tok_json_path = os.path.join(model_dir, "tokenizer.json")
-    return tok_json_path if os.path.isfile(tok_json_path) else None
+    return tok_json_path if os.path.isfile(tok_json_path) and sys.modules[__name__].gigatoken is not None else None
 
 
 def _try_load_gigatoken_from_json(tok_json_path: str) -> object | None:
     """Best-effort ``gigatoken.Tokenizer`` construction (plus awkward import warm) from a local ``tokenizer.json``."""
     try:
-        gt_tok = gigatoken.Tokenizer(tok_json_path)
+        gt_tok = sys.modules[__name__].gigatoken.Tokenizer(tok_json_path)
         _get_awkward()
         return gt_tok
     except Exception:
@@ -443,8 +449,9 @@ _DEFAULT_LOAD_TOKENIZER = load_tokenizer
 
 def load_vlm_processor(config: PreprocessingConfig):
     logger.info(f"Loading VLM processor from {config.model_name_or_path}")
-    processor = AutoProcessor.from_pretrained(config.model_name_or_path, **_pretrained_kwargs(config))
-    apply_image_pixel_bounds(processor, config.min_pixels, config.max_pixels)
+    dependencies = sys.modules[__name__]
+    processor = dependencies.AutoProcessor.from_pretrained(config.model_name_or_path, **_pretrained_kwargs(config))
+    dependencies.apply_image_pixel_bounds(processor, config.min_pixels, config.max_pixels)
     tokenizer = resolve_tokenizer(processor)
     apply_tokenizer_overrides(tokenizer, config)
     adopt_tokenizer_chat_template(processor)
@@ -509,7 +516,9 @@ def require_declared_columns(dataset: DatasetDict, config: PreprocessingConfig, 
 def save_to_s3(output_dir: str, s3_uri: str, overwrite: bool = False):
     logger.info(f"Uploading to S3: {s3_uri}")
     bucket, key = parse_s3_uri(s3_uri)
-    S3Client(bucket=bucket).push_folder(output_dir, key, subfolder=None, overwrite=overwrite, show_progress=True)
+    sys.modules[__name__].S3Client(bucket=bucket).push_folder(
+        output_dir, key, subfolder=None, overwrite=overwrite, show_progress=True
+    )
     logger.info(f"Uploaded to {s3_uri}")
 
 
@@ -527,9 +536,9 @@ def stage_remote_output(output_type: str, output_key: str, scratch: str, args: P
     credentials that may read but not write fail at the upload."""
     if output_type == "s3":
         bucket, key = parse_s3_uri(args.output)
-        exists = S3Client(bucket=bucket).exists(key)
+        exists = sys.modules[__name__].S3Client(bucket=bucket).exists(key)
     else:
-        exists = HfApi().repo_exists(output_key, repo_type="dataset")
+        exists = sys.modules[__name__].HfApi().repo_exists(output_key, repo_type="dataset")
     if exists and not args.overwrite:
         raise FileExistsError(f"Dataset already exists at {args.output}. Use --overwrite to replace.")
     return clear_staging_path(scratch)
@@ -559,13 +568,14 @@ def save_to_hf_hub(output_dir: str, repo_id: str, private: bool = False):
     the new one lacks go with the upload."""
     logger.info(f"Uploading to HuggingFace Hub: {repo_id}")
 
-    api = HfApi()
+    dependencies = sys.modules[__name__]
+    api = dependencies.HfApi()
     api.create_repo(repo_id, repo_type="dataset", private=private, exist_ok=True)
 
     with contextlib.suppress(EntryNotFoundError, RepositoryNotFoundError):
         api.delete_file(METADATA_FILE, repo_id=repo_id, repo_type="dataset")
 
-    upload_folder(
+    dependencies.upload_folder(
         folder_path=output_dir,
         repo_id=repo_id,
         repo_type="dataset",
@@ -643,6 +653,8 @@ def _try_stream_bake_local_parquet_native(
     config: PreprocessingConfig,
     staged: str,
     local_tok_json: str,
+    *,
+    overlap: bool = False,
 ) -> bool:
     """Column-projected dynamic PyArrow codec -> L2-hot C99 BPE -> BFD -> incremental ``writev`` Arrow IPC bake.
 
@@ -672,64 +684,92 @@ def _try_stream_bake_local_parquet_native(
     tokenizer = _try_fast_load_local_tokenizer(config, start_pq_lib=False)
     if tokenizer is None or not is_deferred_local_tokenizer(tokenizer):
         return False
-    decompressed = decompress_single_parquet_column_pages(args.input, config.text_field, num_threads=num_proc)
-    if decompressed is None:
+    if overlap and num_proc < 2:
         return False
-    raw_plain, plain_n_vals, has_def, dict_arr, num_rows, file_fp, schema_names = decompressed
+    decode_workers = min(4, num_proc // 4 or 1) if overlap else 0
+    with contextlib.ExitStack() as resources:
+        leased = None
+        if overlap:
+            leased = resources.enter_context(
+                open_projected_parquet_page_leases(
+                    args.input, config.text_field, decode_workers=decode_workers, batch_rows=_STREAM_BFD_BATCH_ROWS
+                )
+            )
+            if leased is None:
+                return False
+            raw_plain, plain_n_vals, has_def, dict_arr = (), leased.n_vals, leased.has_def, leased.dict_arr
+            num_rows, schema_names = leased.num_rows, leased.schema_names
+            file_fp = ""
+        else:
+            decompressed = decompress_single_parquet_column_pages(args.input, config.text_field, num_threads=num_proc)
+            if decompressed is None:
+                return False
+            raw_plain, plain_n_vals, has_def, dict_arr, num_rows, file_fp, schema_names = decompressed
 
-    # Fail closed to the standard path on any missing declared column or unconsumed image column so exact errors fire.
-    col_set = set(schema_names)
-    for knob in ("text_field", *TEMPLATE_COLUMN_KNOBS, "images_field"):
-        col_name = getattr(config, knob)
-        if col_name and col_name not in col_set:
+        # Fail closed to the standard path on any missing declared column or unconsumed image column so exact errors fire.
+        col_set = set(schema_names)
+        for knob in ("text_field", *TEMPLATE_COLUMN_KNOBS, "images_field"):
+            col_name = getattr(config, knob)
+            if col_name and col_name not in col_set:
+                return False
+        if (col_set & set(VLM_IMAGE_COLUMNS)) - {config.images_field}:
             return False
-    if (col_set & set(VLM_IMAGE_COLUMNS)) - {config.images_field}:
-        return False
 
-    native_model = try_load_native_bpe(
-        local_tok_json,
-        eos_token=tokenizer.eos_token,
-        specials=list(tokenizer.all_special_tokens),
-        num_proc=num_proc,
-    )
-    if native_model is None:
-        return False
-
-    logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-    logger.info(f"Pad token: {tokenizer.pad_token}")
-    logger.info(f"EOS token: {tokenizer.eos_token}")
-    logger.info(f"Loading dataset from {args.input}")
-    logger.info("No test split, using entire dataset as train")
-    logger.info(f"  train: {num_rows} examples")
-    logger.info(f"    columns: {schema_names}")
-    logger.info(f"Processing dataset into {staged}")
-    logger.info(f"Tokenizing and packing train split ({num_rows} examples)...")
-    logger.info("[tokenizing and packing train] Main (rank 0)...")
-
-    split_dir = os.path.join(staged, "train")
-    os.makedirs(split_dir, exist_ok=True)
-    streamed = None
-    try:
-        streamed = stream_decompressed_pages_bfd_to_ipc_native(
-            native_model,
-            raw_plain=raw_plain,
-            n_vals_list=plain_n_vals,
-            has_def_levels=has_def,
-            dict_arr=dict_arr,
-            n_docs=num_rows,
-            seq_length=config.max_length,
-            batch_rows=_STREAM_BFD_BATCH_ROWS,
-            eos_id=native_model.eos_id,
-            add_eos=bool(config.append_eos and native_model.eos_id is not None),
-            num_proc=num_proc,
-            out_dir=split_dir,
-            schema_hdr=schema_hdr,
-            rb_tmpl=rb_tmpl,
+        native_model = try_load_native_bpe(
+            local_tok_json,
+            eos_token=tokenizer.eos_token,
+            specials=list(tokenizer.all_special_tokens),
+            num_proc=num_proc - decode_workers,
         )
-    finally:
-        vocab_size = native_model.vocab_size
-        backend_hash = native_model.backend_hash
-        native_model.close()
+        if native_model is None:
+            return False
+
+        logger.info(f"Loading tokenizer from {config.model_name_or_path}")
+        logger.info(f"Pad token: {tokenizer.pad_token}")
+        logger.info(f"EOS token: {tokenizer.eos_token}")
+        logger.info(f"Loading dataset from {args.input}")
+        logger.info("No test split, using entire dataset as train")
+        logger.info(f"  train: {num_rows} examples")
+        logger.info(f"    columns: {schema_names}")
+        logger.info(f"Processing dataset into {staged}")
+        logger.info(f"Tokenizing and packing train split ({num_rows} examples)...")
+        logger.info("[tokenizing and packing train] Main (rank 0)...")
+
+        split_dir = os.path.join(staged, "train")
+        try:
+            os.makedirs(split_dir, exist_ok=True)
+            streamed = stream_decompressed_pages_bfd_to_ipc_native(
+                native_model,
+                raw_plain=raw_plain,
+                n_vals_list=plain_n_vals,
+                has_def_levels=has_def,
+                dict_arr=dict_arr,
+                n_docs=num_rows,
+                seq_length=config.max_length,
+                batch_rows=_STREAM_BFD_BATCH_ROWS,
+                eos_id=native_model.eos_id,
+                add_eos=bool(config.append_eos and native_model.eos_id is not None),
+                num_proc=num_proc,
+                out_dir=split_dir,
+                schema_hdr=schema_hdr,
+                rb_tmpl=rb_tmpl,
+                page_sizes=leased.sizes if leased is not None else (),
+                page_acquire=leased.pages.acquire if leased is not None else None,
+                page_release=leased.pages.release if leased is not None else None,
+                decode_workers=decode_workers,
+            )
+            if streamed is not None and leased is not None:
+                try:
+                    file_fp = leased.fingerprint.result()
+                except (OSError, ValueError):
+                    streamed = None
+        except BaseException:
+            shutil.rmtree(split_dir, ignore_errors=True)
+            raise
+        finally:
+            vocab_size = native_model.vocab_size
+            backend_hash = native_model.backend_hash
+            native_model.close()
 
     if streamed is None or streamed[0] <= 0 or not streamed[2]:
         shutil.rmtree(split_dir, ignore_errors=True)
@@ -945,7 +985,13 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
                 use_native_bpe
                 and output_type == "local"
                 and bake is _DEFAULT_BAKE
-                and _try_stream_bake_local_parquet_native(args, config, staged, local_tok_json)
+                and (
+                    (
+                        env_flag("HALO_PARQUET_PAGE_OVERLAP", default=True)
+                        and _try_stream_bake_local_parquet_native(args, config, staged, local_tok_json, overlap=True)
+                    )
+                    or _try_stream_bake_local_parquet_native(args, config, staged, local_tok_json)
+                )
             ):
                 try:
                     publish_local_output(staged, destination)

@@ -2,14 +2,12 @@
 
 import functools
 import logging
+import sys
 from collections.abc import Callable
 from typing import Any
 
 import torch
 from datasets import Dataset, Features
-from jinja2 import TemplateError
-from PIL import UnidentifiedImageError
-from PIL.Image import DecompressionBombError
 from transformers import AutoConfig, PreTrainedTokenizer
 
 from halo.data.completion_spans import (
@@ -21,10 +19,10 @@ from halo.data.completion_spans import (
     resolve_span_bounds,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
+from halo.data.deferred_imports import defer_data_exports
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
-from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.text_batch import (
     fast_tokenize_text_dataset,
@@ -32,15 +30,8 @@ from halo.data.preprocessed.text_batch import (
     supports_fast_text_tokenization,
 )
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
-from halo.data.vlm_render import (
-    VLM_GRID_COLUMNS,
-    VLM_OUTPUT_FEATURES,
-    render_vlm_training_text,
-    resolve_image_token_ids,
-    run_vlm_processor,
-)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.model_loading.model_preparation import find_generation_config
+from halo.model_loading.generation_config import find_generation_config
 from halo.model_loading.tokenizer_backend import install_processor_backend, resolve_tokenizer_backend
 from halo.model_loading.tokenizer_setup import (
     record_special_token_id,
@@ -50,20 +41,38 @@ from halo.model_loading.tokenizer_setup import (
 
 logger = logging.getLogger(__name__)
 
-# Per-row data failures, dropped with a warning. Image errors are named rather than ``OSError``, so a full disk aborts.
-_VLM_ROW_DATA_ERRORS = (
-    ValueError,
-    TypeError,
-    KeyError,
-    IndexError,
-    FileNotFoundError,
-    UnidentifiedImageError,
-    DecompressionBombError,
-    TemplateError,
+_LABEL_PROBE_ROWS = 64
+
+__getattr__ = defer_data_exports(
+    globals(),
+    {
+        "TemplateError": "jinja2",
+        "UnidentifiedImageError": "PIL",
+        "DecompressionBombError": "PIL.Image",
+        "build_vlm_history": "halo.data.pipeline.vlm_rows",
+        "VLM_GRID_COLUMNS": "halo.data.vlm_render",
+        "VLM_OUTPUT_FEATURES": "halo.data.vlm_render",
+        "render_vlm_training_text": "halo.data.vlm_render",
+        "resolve_image_token_ids": "halo.data.vlm_render",
+        "run_vlm_processor": "halo.data.vlm_render",
+    },
 )
 
-# Rows the fully-masked-labels refusal probes at each end of a baked split.
-_LABEL_PROBE_ROWS = 64
+
+@functools.cache
+def _vlm_row_data_errors() -> tuple[type[Exception], ...]:
+    # Catch named image failures, not OSError, so a write failure still aborts.
+    dependencies = sys.modules[__name__]
+    return (
+        ValueError,
+        TypeError,
+        KeyError,
+        IndexError,
+        FileNotFoundError,
+        dependencies.UnidentifiedImageError,
+        dependencies.DecompressionBombError,
+        dependencies.TemplateError,
+    )
 
 
 def _completion_only_labels(
@@ -276,7 +285,7 @@ def _vision_columns(result: Any) -> dict[str, Any]:
             pixel_values = pixel_values.numpy()
         columns["pixel_values"] = pixel_values.astype("float16").tobytes()
         columns["pixel_values_shape"] = list(pixel_values.shape)
-    for column in VLM_GRID_COLUMNS:
+    for column in sys.modules[__name__].VLM_GRID_COLUMNS:
         if column in result:
             grid = result[column]
             if hasattr(grid, "numpy"):
@@ -332,22 +341,24 @@ def tokenize_vlm_row(
     last assistant turn closed against ``eos_token_ids`` alike. An empty, over-length or bad-data row becomes the
     all-None row, Arrow-safe because the map pins ``VLM_OUTPUT_FEATURES``. A media part no collator feeds raises
     instead: dropping it would leave an artifact looking whole with those rows gone."""
+    dependencies = sys.modules[__name__]
+    features = dependencies.VLM_OUTPUT_FEATURES
     reject_unsupported_media_parts(example.get(config.conversation_field), "A row of this VLM bake")
     try:
         raw_conversation = resolve_json_value(example.get(config.conversation_field))
         if not raw_conversation:
-            return dict.fromkeys(VLM_OUTPUT_FEATURES)
-        history, images = build_vlm_history(
+            return dict.fromkeys(features)
+        history, images = dependencies.build_vlm_history(
             raw_conversation,
             example.get(config.images_field) if config.images_field else None,
             system_prompt=config.system_prompt,
             model_supports_system_role=config.model_supports_system_role,
         )
         # No truncation: cutting expanded image placeholders desyncs text from vision.
-        text = render_vlm_training_text(processor, tokenizer, history, eos_token_ids)
-        result = run_vlm_processor(processor, [text], [images], padding=False, truncation=False)
+        text = dependencies.render_vlm_training_text(processor, tokenizer, history, eos_token_ids)
+        result = dependencies.run_vlm_processor(processor, [text], [images], padding=False, truncation=False)
         # Text-only rows may drop such extras, being derivable from input_ids alone.
-        unsupported = set(result) - set(VLM_OUTPUT_FEATURES)
+        unsupported = set(result) - set(features)
         if unsupported and images:
             raise NotImplementedError(
                 f"Processor emitted vision keys {sorted(unsupported)} the preprocessed VLM schema "
@@ -357,9 +368,9 @@ def tokenize_vlm_row(
         input_ids = input_ids[0] if input_ids.dim() == 2 else input_ids
         attention_mask = attention_mask[0] if attention_mask.dim() == 2 else attention_mask
         if input_ids.shape[0] > config.max_length:
-            return dict.fromkeys(VLM_OUTPUT_FEATURES)
+            return dict.fromkeys(features)
         output = {
-            **dict.fromkeys(VLM_OUTPUT_FEATURES),
+            **dict.fromkeys(features),
             **_vision_columns(result),
             "input_ids": input_ids.tolist(),
             "attention_mask": attention_mask.tolist(),
@@ -375,9 +386,9 @@ def tokenize_vlm_row(
             span_bounds=span_bounds,
         )
         return output
-    except _VLM_ROW_DATA_ERRORS as e:
+    except _vlm_row_data_errors() as e:
         logger.warning(f"Dropping VLM example ({type(e).__name__}: {e})")
-        return dict.fromkeys(VLM_OUTPUT_FEATURES)
+        return dict.fromkeys(features)
 
 
 def tokenize_vlm_dataset(
@@ -400,6 +411,8 @@ def tokenize_vlm_dataset(
 
     processor = install_processor_backend(processor, config.tokenizer_backend)
     tokenizer = resolve_tokenizer(processor)
+    dependencies = sys.modules[__name__]
+    features = dependencies.VLM_OUTPUT_FEATURES
     if eos_token_ids is None:
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
     tokenize_row = functools.partial(
@@ -413,7 +426,7 @@ def tokenize_vlm_dataset(
             else None
         ),
         # Read once from the full vocab; sorted so the key does not depend on set order.
-        image_token_ids=tuple(sorted(resolve_image_token_ids(tokenizer, processor))),
+        image_token_ids=tuple(sorted(dependencies.resolve_image_token_ids(tokenizer, processor))),
         eos_token_ids=eos_token_ids,
         span_bounds=(
             resolve_span_bounds(tokenizer, config.assistant_message_template, eos_token_ids, template_owner=processor)
@@ -426,8 +439,8 @@ def tokenize_vlm_dataset(
         tokenize_row,
         desc=f"tokenizing VLM {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
-        remove_columns=[col for col in dataset.column_names if col not in VLM_OUTPUT_FEATURES],
-        features=VLM_OUTPUT_FEATURES,
+        remove_columns=[col for col in dataset.column_names if col not in features],
+        features=features,
         # The key reads ``config`` by type alone, so every field the row reads rides here; the pixel budget lives on
         # the image processor.
         cache_key_extras={

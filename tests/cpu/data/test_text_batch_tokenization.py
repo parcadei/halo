@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import types
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pyarrow as pa
@@ -2928,6 +2929,30 @@ def test_native_c99_inline_per_page_parquet_unpack_and_fail_closed(tmp_path, mon
     )
 
 
+def test_decoded_page_budget_releases_after_last_reader():
+    decoded = []
+    owners = [b"page one", b"page two", b"page end"]
+
+    def decode(index):
+        decoded.append(index)
+        return pa.py_buffer(owners[index])
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pages = loading._DecodedPagePool(executor, decode, [8, 8, 8], [2, 1, 1], 16, 3)
+        assert pages.acquire(0) == pa.py_buffer(owners[0]).address
+        assert pages.acquire(1) == pa.py_buffer(owners[1]).address
+        assert decoded == [0, 1]
+        pages.release(0)
+        assert pages.acquire(0) == pa.py_buffer(owners[0]).address
+        executor.submit(lambda: None).result()
+        assert decoded == [0, 1]
+        pages.release(0)
+        assert pages.acquire(2) == pa.py_buffer(owners[2]).address
+        assert decoded == [0, 1, 2]
+        pages.release(1)
+        pages.release(2)
+
+
 @pytest.mark.parametrize("compression", ["SNAPPY", "ZSTD", "NONE"])
 @pytest.mark.parametrize("append_eos", [True, False], ids=["eos", "no_eos"])
 def test_native_c99_column_projected_stream_parquet_to_ipc_parity(
@@ -3000,10 +3025,57 @@ def test_native_c99_column_projected_stream_parquet_to_ipc_parity(
         append_eos=append_eos,
         num_proc=4,
     )
-    with caplog.at_level(logging.INFO, logger="halo"):
+
+    def reject_eager_decode(*args, **kwargs):
+        pytest.fail("bounded page leases fell back to eager decode")
+
+    with monkeypatch.context() as leased, caplog.at_level(logging.INFO, logger="halo"):
+        leased.setenv("HALO_PARQUET_PAGE_OVERLAP", "1")
+        leased.setattr(prepare_dataset_tool, "decompress_single_parquet_column_pages", reject_eager_decode)
         prepare_dataset_tool.run_dataset_preparation(
             PrepareDatasetArguments(input=str(pq_path), output=str(out_dir), overwrite=True), cfg
         )
+
+    eager_dir = tmp_path / "eager"
+    monkeypatch.setenv("HALO_PARQUET_PAGE_OVERLAP", "0")
+    prepare_dataset_tool.run_dataset_preparation(
+        PrepareDatasetArguments(input=str(pq_path), output=str(eager_dir), overwrite=True), cfg
+    )
+
+    def artifact_digests(path):
+        metadata = json.loads((path / "metadata.json").read_text())
+        metadata.pop("created_at")
+        return {
+            "metadata.json": hashlib.sha256(json.dumps(metadata, sort_keys=True).encode()).hexdigest(),
+            **{
+                str(item.relative_to(path)): hashlib.sha256(item.read_bytes()).hexdigest()
+                for item in path.rglob("*")
+                if item.is_file() and item.name != "metadata.json"
+            },
+        }
+
+    assert artifact_digests(out_dir) == artifact_digests(eager_dir)
+
+    if compression == "SNAPPY" and append_eos:
+        original_acquire = loading._DecodedPagePool.acquire
+        rejected_pages = []
+
+        def reject_page(self, index):
+            if index == 3:
+                rejected_pages.append(index)
+                return None
+            return original_acquire(self, index)
+
+        with monkeypatch.context() as broken:
+            broken.setenv("HALO_PARQUET_PAGE_OVERLAP", "1")
+            broken.setattr(loading._DecodedPagePool, "acquire", reject_page)
+            fallback_dir = tmp_path / "fallback"
+            prepare_dataset_tool.run_dataset_preparation(
+                PrepareDatasetArguments(input=str(pq_path), output=str(fallback_dir), overwrite=True), cfg
+            )
+        assert rejected_pages
+        assert artifact_digests(fallback_dir) == artifact_digests(eager_dir)
+        assert not fallback_dir.with_suffix(".halo-staging").exists()
 
     messages = [record.getMessage() for record in caplog.records]
     assert "[tokenizing and packing train] Main (rank 0)..." in messages

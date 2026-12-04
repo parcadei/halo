@@ -27,13 +27,6 @@ from tokenizers import Tokenizer
 from transformers import PreTrainedTokenizerBase, PreTrainedTokenizerFast
 
 try:
-    import gigatoken
-    from gigatoken import _parallel as gigatoken_parallel
-except ImportError:
-    gigatoken = None
-    gigatoken_parallel = None
-
-try:
     import xxhash
 except ImportError:
     xxhash = None
@@ -57,6 +50,7 @@ from halo.data.preprocessed.native_text_engine import (
     try_load_native_bpe,
 )
 from halo.data.sources.loading import effective_available_ram_bytes
+from halo.env import env_flag
 from halo.hardware import available_cpu_count, available_host_ram_bytes
 from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy
 from halo.model_loading.tokenizer_setup import reject_unrendered_reasoning_effort
@@ -67,6 +61,33 @@ logger = logging.getLogger(__name__)
 # Loaded lazily when the gigatoken path runs so module import time stays unaffected.
 _awkward: Any = None
 _awkward_checked = False
+
+
+def _load_gigatoken() -> Any:
+    if "gigatoken" not in globals():
+        try:
+            backend = importlib.import_module("gigatoken")
+            parallel = importlib.import_module("gigatoken._parallel")
+        except ImportError:
+            backend = parallel = None
+        globals().update(gigatoken=backend, gigatoken_parallel=parallel)
+    return globals()["gigatoken"]
+
+
+def __getattr__(name: str) -> Any:
+    if name in ("gigatoken", "gigatoken_parallel"):
+        _load_gigatoken()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+if not env_flag("HALO_TEXT_LAZY_IMPORTS", default=True):
+    _load_gigatoken()
+
+
+def _in_gigatoken_worker() -> bool:
+    parallel = globals().get("gigatoken_parallel", sys.modules.get("gigatoken._parallel"))
+    return parallel is not None and parallel.in_worker_process()
 
 
 def _get_awkward() -> Any:
@@ -515,7 +536,7 @@ class _ForkedBfdPlannerPool:
 
 def start_bfd_planner_pool(num_proc: int) -> _ForkedBfdPlannerPool | None:
     """Start a small Linux COW-forked BFD planner pool on the single-threaded main thread before Rayon init."""
-    in_worker = gigatoken_parallel is not None and gigatoken_parallel.in_worker_process()
+    in_worker = _in_gigatoken_worker()
     if (
         not _ALLOW_FORKED_BFD_PLANNER
         or not hasattr(os, "fork")
@@ -617,7 +638,7 @@ def start_hf_parity_session(
     tok_json_path: str, request_payload: dict[str, Any] | None = None
 ) -> _ForkedHfParitySession | _SubprocessHfParitySession | None:
     """Best-effort launch of an isolated HF ``tokenizers`` parity child (fork on Linux, else subprocess)."""
-    in_worker = gigatoken_parallel is not None and gigatoken_parallel.in_worker_process()
+    in_worker = _in_gigatoken_worker()
     if (
         _ALLOW_FORKED_HF_PARITY
         and hasattr(os, "fork")
@@ -1486,7 +1507,7 @@ def _try_resolve_deferred_gigatoken(
     tok_dict = tokenizer.__dict__
     session: _SubprocessHfParitySession | None = tok_dict.pop("_halo_hf_parity_session", None)
     try:
-        if gigatoken is None or split_special_tokens:
+        if split_special_tokens:
             return None
         tok_json_path = tok_dict.get("_halo_deferred_tok_json_path")
         if not isinstance(tok_json_path, str) or not os.path.isfile(tok_json_path):
@@ -1498,6 +1519,9 @@ def _try_resolve_deferred_gigatoken(
         if gt_tok is None and original_len < _MIN_ROWS_FOR_GIGATOKEN and raw_col.nbytes < _MIN_BYTES_FOR_GIGATOKEN:
             return None
         if session is None and original_len < _MIN_ROWS_FOR_GIGATOKEN and raw_col.nbytes < _MIN_BYTES_FOR_GIGATOKEN:
+            return None
+        gigatoken = _load_gigatoken()
+        if gigatoken is None:
             return None
 
         specials, probes = _build_gigatoken_probes(tokenizer, raw_col, indices)
@@ -1558,21 +1582,19 @@ def _try_resolve_verified_gigatoken(
     split_special_tokens: bool,
 ) -> Any | None:
     """Return a parity-verified ``gigatoken.Tokenizer`` for this corpus, else ``None`` to run HF ``tokenizers``."""
-    if (
-        gigatoken is None
-        or _get_awkward() is None
-        or split_special_tokens
-        or getattr(shared_tok, "encode_special_tokens", False)
-    ):
+    if split_special_tokens or getattr(shared_tok, "encode_special_tokens", False):
         return None
     gt_tok = None
     backend = getattr(tokenizer, "backend_tokenizer", None)
     clean_attached = shared_tok is backend and backend is not None
     if clean_attached and getattr(tokenizer, "_halo_gigatoken_backend_id", None) == id(backend):
         gt_tok = getattr(tokenizer, "_halo_gigatoken", None)
+    if gt_tok is None and original_len < _MIN_ROWS_FOR_GIGATOKEN and raw_col.nbytes < _MIN_BYTES_FOR_GIGATOKEN:
+        return None
+    gigatoken = _load_gigatoken()
+    if gigatoken is None or _get_awkward() is None:
+        return None
     if gt_tok is None:
-        if original_len < _MIN_ROWS_FOR_GIGATOKEN and raw_col.nbytes < _MIN_BYTES_FOR_GIGATOKEN:
-            return None
         try:
             tok_json_path = (
                 getattr(tokenizer, "_halo_tokenizer_json_path", None)
@@ -1601,7 +1623,7 @@ def _encode_gigatoken_flat(
     if not valid_chunks:
         return np.zeros(1, dtype=np.int64), np.empty(0, dtype=np.uint32)
 
-    in_worker = gigatoken_parallel is not None and gigatoken_parallel.in_worker_process()
+    in_worker = _in_gigatoken_worker()
     use_rayon = num_proc > 1 and not in_worker and num_proc >= available_cpu_count()
 
     encoded_parts: list[Any] = []

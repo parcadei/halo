@@ -280,6 +280,11 @@ packs whole batches and the artifact holds the same rows at any worker count. Pa
 `attention_mask` (the packing collator builds its own and drops it), so a packed full-sequence text artifact
 holds `input_ids` and `seq_lengths` alone, about 4 bytes per token.
 
+For an eligible single-row-group local Parquet text bake, Arrow decodes the projected column while the
+native tokenizer and BFD workers consume it. Workers share one CPU budget. The decoder retains only a
+bounded window of pages and releases each page after its last batch reads it. An unsupported layout
+uses the ordinary bake path.
+
 Hub and S3 `--overwrite` both delete the marker first and re-upload it after the payload, so an
 interrupted upload reads as raw (a loud failure) instead of as a silently truncated preprocessed
 dataset. Neither clears the destination up front. The S3 writer overwrites objects in place and sweeps

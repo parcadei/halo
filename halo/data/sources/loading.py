@@ -11,8 +11,10 @@ import struct
 import sys
 import threading
 import warnings
-from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pyarrow as pa
@@ -25,6 +27,7 @@ try:
 except ImportError:
     xxhash = None
 
+from halo.data.deferred_imports import defer_data_exports
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
 from halo.data.preprocessed.metadata import is_preprocessed_dataset, load_preprocessed_metadata
@@ -57,8 +60,6 @@ from halo.data.sources.paths import (
     s3_object_key,
 )
 from halo.data.sources.replica_identity import reject_divergent_replicas
-from halo.data.sources.s3_dataset_store import load_dataset_from_s3_uri, share_control_files
-from halo.data.sources.sharded_dataset import ShardedDatasetLoader
 from halo.hardware import available_cpu_count, available_host_ram_bytes
 from halo.log import info_logger
 from halo.runtime.collectives import combine_across_ranks
@@ -71,6 +72,9 @@ from halo.runtime.consensus import (
 )
 from halo.runtime.filesystem import agree_input_probe_across_ranks, is_fs_load_rank, is_input_shared_filesystem
 from halo.runtime.ranks import get_node_rank, is_global_main_process, is_multi_rank_run
+
+if TYPE_CHECKING:
+    from halo.data.sources.sharded_dataset import ShardedDatasetLoader
 
 # INFO: this module's lines are the run's only record of what data actually loaded.
 logger = info_logger(__name__)
@@ -89,7 +93,12 @@ _DIRECT_PARQUET_RAM_HEADROOM = 6
 # Single-row-group Parquet columns >= 8 MiB compressed decode their independent DataPages across CPU cores.
 _MIN_PARALLEL_PARQUET_COL_BYTES = 8 << 20
 _MIN_PARALLEL_PARQUET_PAGES = 4
+_PARQUET_LEASE_BYTES = 64 << 20
+_PARQUET_LEASE_PAGES = 64
 _PARQUET_INT32_MAX = (1 << 31) - 1
+_CGROUP_ROOT = "/sys/fs/cgroup"
+_PROC_SELF_CGROUP = "/proc/self/cgroup"
+_CGROUP_UNLIMITED_BYTES = 1 << 60
 _PARQUET_CODEC_MAP: dict[str, str | None] = {
     "SNAPPY": "snappy",
     "ZSTD": "zstd",
@@ -108,17 +117,21 @@ _FORK_PQ_COORD_STRUCT = struct.Struct("<iq32s")
 # Preserves test monkeypatching of ``pq.read_table`` while skipping ``pyarrow.dataset`` lazy import in production.
 _DEFAULT_PQ_READ_TABLE = pq.read_table
 
+__getattr__ = defer_data_exports(
+    globals(),
+    {
+        "load_dataset_from_s3_uri": "halo.data.sources.s3_dataset_store",
+        "share_control_files": "halo.data.sources.s3_dataset_store",
+        "ShardedDatasetLoader": "halo.data.sources.sharded_dataset",
+    },
+)
+
 
 def _read_parquet_table_fast(path: str, *, columns: list[str] | None = None) -> pa.Table:
     """Read a single local Parquet file directly via ``ParquetFile`` to avoid ``pq.read_table``'s dataset import."""
     if pq.read_table is not _DEFAULT_PQ_READ_TABLE:
         return pq.read_table(path, columns=columns, use_threads=True, memory_map=True)
     return pq.ParquetFile(path, memory_map=True).read(columns=columns, use_threads=True)
-
-
-_CGROUP_ROOT = "/sys/fs/cgroup"
-_PROC_SELF_CGROUP = "/proc/self/cgroup"
-_CGROUP_UNLIMITED_BYTES = 1 << 60
 
 
 def _clamp_pyarrow_threads() -> None:
@@ -477,6 +490,7 @@ def _unpack_string_column_pages(
     *,
     is_large: bool,
     has_def_levels: bool,
+    max_output_bytes: int | None = None,
 ) -> pa.ChunkedArray | None:
     """Assemble decompressed Parquet string pages into contiguous Arrow string array chunk(s); ``None`` on mismatch."""
     dict_strs: list[pa.Buffer] | None = None
@@ -490,6 +504,7 @@ def _unpack_string_column_pages(
     parts_append = parts.append
     cur = 0
     chunk_rows = 0
+    output_bytes = offs.itemsize
 
     def _flush() -> None:
         nonlocal offs, offs_append, parts, parts_append, cur, chunk_rows
@@ -583,6 +598,10 @@ def _unpack_string_column_pages(
                     return None
                 val = dict_strs[idx]
                 length = len(val)
+                if max_output_bytes is not None:
+                    output_bytes += length + offs.itemsize
+                    if output_bytes > max_output_bytes:
+                        return None
                 if not is_large and cur + length > _PARQUET_INT32_MAX:
                     _flush()
                 parts_append(val)
@@ -671,18 +690,10 @@ def _unpack_string_column_pages_native(
 _INLINE_UNPACK_MIN_COL_BYTES = 16 << 20
 
 
-def decompress_single_parquet_column_pages(
-    path: str,
-    column_name: str,
-    *,
-    num_threads: int,
-) -> tuple[list[pa.Buffer], list[int], bool, pa.Array | None, int, str, list[str]] | None:
-    """Column-projected parallel PyArrow SIMD page decompression for one non-null PLAIN string column.
-
-    Returns ``(raw_plain, plain_n_vals, has_def_levels, dict_arr, num_rows, fingerprint, schema_names)`` or ``None``
-    on any unsupported Parquet layout or codec. Discarded columns are never read or decompressed.
-    """
-    cpus = max(1, num_threads)
+def _projected_parquet_column(
+    path: str, column_name: str
+) -> tuple[pq.ColumnChunkMetaData, str | None, bool, bool, int, list[str]] | None:
+    """Admit a flat, non-null Parquet string column and return its decode metadata."""
     try:
         pf = pq.ParquetFile(path)
         meta = pf.metadata
@@ -721,23 +732,62 @@ def decompress_single_parquet_column_pages(
     except (OSError, ValueError, pa.ArrowException):
         return None
 
+    return col_meta, codec_name, is_large, has_def, meta.num_rows, list(arrow_schema.names)
+
+
+def _scan_projected_parquet_pages(
+    mv: memoryview, col_meta: pq.ColumnChunkMetaData, num_rows: int
+) -> tuple[list[tuple[tuple[object, ...], int, int]], int] | None:
+    start = col_meta.dictionary_page_offset if col_meta.has_dictionary_page else col_meta.data_page_offset
+    end = start + col_meta.total_compressed_size
+    pages = _scan_parquet_column_pages(mv, start, end, num_rows)
+    if not pages:
+        return None
+
+    has_dict = pages[0][0][0] == 2
+    plain_start = 1 if has_dict else 0
+    while plain_start < len(pages) and pages[plain_start][0][0] == 0 and pages[plain_start][0][3][1] != 0:
+        plain_start += 1
+    plain_pages = pages[plain_start:]
+    if any(h[0] != 0 or h[3][1] != 0 for h, _, _ in plain_pages):
+        return None
+
+    return pages, plain_start
+
+
+def _decode_projected_page(source: memoryview, codec: pa.Codec | None, start: int, end: int, size: int) -> pa.Buffer:
+    with source[start:end] as page:
+        raw = pa.py_buffer(page.tobytes()) if codec is None else codec.decompress(pa.py_buffer(page), size)
+    if len(raw) != size:
+        raise ValueError("Parquet page size does not match its header")
+    return raw
+
+
+def decompress_single_parquet_column_pages(
+    path: str,
+    column_name: str,
+    *,
+    num_threads: int,
+) -> tuple[list[pa.Buffer], list[int], bool, pa.Array | None, int, str, list[str]] | None:
+    """Column-projected parallel PyArrow SIMD page decompression for one non-null PLAIN string column.
+
+    Returns ``(raw_plain, plain_n_vals, has_def_levels, dict_arr, num_rows, fingerprint, schema_names)`` or ``None``
+    on any unsupported Parquet layout or codec. Discarded columns are never read or decompressed.
+    """
+    cpus = max(1, num_threads)
+    projection = _projected_parquet_column(path, column_name)
+    if projection is None:
+        return None
+    col_meta, codec_name, is_large, has_def, num_rows, schema_names = projection
+
     with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as file_mm:
         mv = memoryview(file_mm)
         try:
-            start = col_meta.dictionary_page_offset if col_meta.has_dictionary_page else col_meta.data_page_offset
-            end = start + col_meta.total_compressed_size
-            pages = _scan_parquet_column_pages(mv, start, end, meta.num_rows)
-            if not pages:
+            scanned = _scan_projected_parquet_pages(mv, col_meta, num_rows)
+            if scanned is None:
                 return None
-
-            has_dict = pages[0][0][0] == 2
-            plain_start = 1 if has_dict else 0
-            while plain_start < len(pages) and pages[plain_start][0][0] == 0 and pages[plain_start][0][3][1] != 0:
-                plain_start += 1
+            pages, plain_start = scanned
             plain_pages = pages[plain_start:]
-            if any(h[0] != 0 or h[3][1] != 0 for h, _, _ in plain_pages):
-                return None
-
             tasks = [(idx, s, e, int(hdr[1])) for idx, (hdr, s, e) in enumerate(pages)]
             task_iter = iter(tasks)
             n_workers = min(cpus, len(tasks))
@@ -745,15 +795,8 @@ def decompress_single_parquet_column_pages(
             def _decomp_worker() -> list[tuple[int, pa.Buffer]]:
                 codec = pa.Codec(codec_name) if codec_name is not None else None
                 out: list[tuple[int, pa.Buffer]] = []
-                for pidx, s, e, uncomp in task_iter:
-                    smv = mv[s:e]
-                    try:
-                        if codec is None:
-                            out.append((pidx, pa.py_buffer(smv.tobytes())))
-                        else:
-                            out.append((pidx, codec.decompress(pa.py_buffer(smv), uncomp)))
-                    finally:
-                        smv.release()
+                for pidx, start, end, size in task_iter:
+                    out.append((pidx, _decode_projected_page(mv, codec, start, end, size)))
                 return out
 
             with ThreadPoolExecutor(max_workers=cpus) as pool:
@@ -789,11 +832,154 @@ def decompress_single_parquet_column_pages(
 
     raw_plain: list[pa.Buffer] = raw_pages[plain_start:]  # type: ignore[assignment]
     plain_n_vals = [int(h[3][0]) for h, _, _ in plain_pages]
-    if any(len(buf) != int(h[1]) for (h, _, _), buf in zip(plain_pages, raw_plain, strict=True)):
+    if dict_rows + sum(plain_n_vals) != num_rows:
         return None
-    if dict_rows + sum(plain_n_vals) != meta.num_rows:
-        return None
-    return raw_plain, plain_n_vals, has_def, dict_arr, meta.num_rows, fingerprint, list(arrow_schema.names)
+    return raw_plain, plain_n_vals, has_def, dict_arr, num_rows, fingerprint, schema_names
+
+
+class _DecodedPagePool:
+    """Own ordered Arrow decode futures until the last intersecting BFD batch releases each page."""
+
+    def __init__(
+        self,
+        pool: ThreadPoolExecutor,
+        decode: Callable[[int], pa.Buffer],
+        sizes: list[int],
+        readers: list[int],
+        byte_budget: int,
+        page_budget: int,
+    ) -> None:
+        self._pool = pool
+        self._decode = decode
+        self._sizes = sizes
+        self._readers = readers
+        self._byte_budget = byte_budget
+        self._page_budget = page_budget
+        self._pending: dict[int, Future[pa.Buffer]] = {}
+        self._ready = threading.Condition()
+        self._next = 0
+        self._reserved = 0
+        self._aborted = False
+        self._submit_pages()
+
+    def acquire(self, index: int) -> int | None:
+        with self._ready:
+            self._ready.wait_for(lambda: self._aborted or index in self._pending)
+            if self._aborted:
+                return None
+            future = self._pending[index]
+        try:
+            return future.result().address
+        except Exception:
+            self.release(-1)
+            return None
+
+    def release(self, index: int) -> None:
+        with self._ready:
+            if index < 0:
+                self._aborted = True
+            elif not self._aborted:
+                self._readers[index] -= 1
+                if self._readers[index] != 0:
+                    return
+                del self._pending[index]
+                self._reserved -= self._sizes[index]
+                self._submit_pages()
+            self._ready.notify_all()
+
+    def _submit_pages(self) -> None:
+        # Only admit in source order, including when a later batch releases its page first.
+        while self._next < len(self._sizes) and len(self._pending) < self._page_budget:
+            size = self._sizes[self._next]
+            if self._reserved + size > self._byte_budget:
+                break
+            self._pending[self._next] = self._pool.submit(self._decode, self._next)
+            self._next += 1
+            self._reserved += size
+
+
+@dataclass
+class ProjectedParquetPageLeases:
+    sizes: list[int]
+    n_vals: list[int]
+    has_def: bool
+    dict_arr: pa.Array | None
+    num_rows: int
+    fingerprint: Future[str]
+    schema_names: list[str]
+    pages: _DecodedPagePool
+
+
+@contextlib.contextmanager
+def open_projected_parquet_page_leases(
+    path: str, column_name: str, *, decode_workers: int, batch_rows: int
+) -> Iterator[ProjectedParquetPageLeases | None]:
+    """Keep Arrow page owners and their source mapping alive through the joined native bake."""
+    projection = _projected_parquet_column(path, column_name)
+    if projection is None:
+        yield None
+        return
+    col_meta, codec_name, is_large, has_def, num_rows, schema_names = projection
+
+    with contextlib.ExitStack() as stack:
+        try:
+            fh = stack.enter_context(open(path, "rb"))
+            file_mm = stack.enter_context(mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ))
+            mv = stack.enter_context(memoryview(file_mm))
+            scanned = _scan_projected_parquet_pages(mv, col_meta, num_rows)
+            if scanned is None:
+                raise ValueError("Unsupported leased Parquet layout")
+            pages, plain_start = scanned
+
+            decoder = threading.local()
+
+            def decode(index: int) -> pa.Buffer:
+                if not hasattr(decoder, "codec"):
+                    decoder.codec = pa.Codec(codec_name) if codec_name is not None else None
+                hdr, start, end = pages[index]
+                return _decode_projected_page(mv, decoder.codec, start, end, hdr[1])
+
+            pool = ThreadPoolExecutor(max_workers=decode_workers)
+            stack.callback(pool.shutdown, cancel_futures=True)
+            fingerprint = pool.submit(_parquet_content_fingerprint_from_mm, file_mm)
+            dict_arr = None
+            budget = _PARQUET_LEASE_BYTES
+            if plain_start:
+                # Dictionary expansion can be much larger than the compressed index pages.
+                prefix = pages[:plain_start]
+                prefix_bytes = sum(h[1] for h, _, _ in prefix)
+                if prefix_bytes >= budget:
+                    raise ValueError("Unsupported leased Parquet dictionary prefix")
+                unpacked = _unpack_string_column_pages(
+                    prefix,
+                    list(pool.map(decode, range(plain_start))),
+                    is_large=is_large,
+                    has_def_levels=has_def,
+                    max_output_bytes=budget - prefix_bytes,
+                )
+                if unpacked is None:
+                    raise ValueError("Unsupported leased Parquet dictionary prefix")
+                dict_arr = unpacked.chunk(0) if unpacked.num_chunks == 1 else unpacked.combine_chunks()
+                del unpacked
+                budget -= dict_arr.nbytes
+            n_vals = [h[3][0] for h, _, _ in pages[plain_start:]]
+            sizes = [h[1] for h, _, _ in pages[plain_start:]]
+            row = len(dict_arr) if dict_arr is not None else 0
+            readers = []
+            for size, count in zip(sizes, n_vals, strict=True):
+                if not 0 < size <= budget or not 0 < count <= size // 4:
+                    break
+                readers.append((row + count - 1) // batch_rows - row // batch_rows + 1)
+                row += count
+            if not sizes or len(readers) != len(sizes) or row != num_rows:
+                raise ValueError("Unsupported leased Parquet layout")
+            leased = _DecodedPagePool(
+                pool, lambda i: decode(i + plain_start), sizes, readers, budget, _PARQUET_LEASE_PAGES
+            )
+        except (OSError, ValueError, OverflowError, pa.ArrowException):
+            yield None
+            return
+        yield ProjectedParquetPageLeases(sizes, n_vals, has_def, dict_arr, num_rows, fingerprint, schema_names, leased)
 
 
 def _try_read_parquet_parallel_pages(path: str, file_mm: mmap.mmap) -> tuple[pa.Table, str] | None:
@@ -1819,7 +2005,7 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
     if source_type == "s3":
         if is_global_main_process():
             logger.info(f"Loading dataset from S3: {path}")
-        return load_dataset_from_s3_uri(path, keep_in_memory=False)
+        return sys.modules[__name__].load_dataset_from_s3_uri(path, keep_in_memory=False)
 
     elif source_type == "hf_hub":
         reject_ambiguous_hub_source(path)
@@ -1989,13 +2175,15 @@ def _load_replicated(path: str, test_size: float | None, *, placeholder_test: bo
 
 def _load_sharded(
     path: str, data_parallel_rank: int, data_parallel_size: int
-) -> tuple[DatasetDict, ShardedDatasetLoader]:
+) -> tuple[DatasetDict, "ShardedDatasetLoader"]:
     """COLLECTIVE: joined on the c10d store, so a rank-local failure reaches every rank as the real cause and disjoint
     shards' downloads are absorbed under ``DIST_STORE_TIMEOUT_HOURS``, not the next collective's NCCL budget."""
     if is_global_main_process():
         logger.info(f"Loading sharded dataset from {path}")
         logger.info(f"  Data parallel rank: {data_parallel_rank}/{data_parallel_size}")
-    loader = ShardedDatasetLoader(dataset_path=path, dp_rank=data_parallel_rank, dp_size=data_parallel_size)
+    loader = sys.modules[__name__].ShardedDatasetLoader(
+        dataset_path=path, dp_rank=data_parallel_rank, dp_size=data_parallel_size
+    )
     result, failure = None, None
     try:
         result = loader.load()
@@ -2016,7 +2204,7 @@ def _load_sharded(
 
 def is_sharded_dataset_across_ranks(path) -> bool:
     """COLLECTIVE: the per-rank S3 probe only errs toward False (a creds flake), so the agreed MAX recovers it."""
-    local = isinstance(path, str) and ShardedDatasetLoader.is_sharded_dataset(path)
+    local = isinstance(path, str) and sys.modules[__name__].ShardedDatasetLoader.is_sharded_dataset(path)
     return agree_probe_across_ranks(local, path, "is_sharded_dataset")
 
 
@@ -2163,7 +2351,7 @@ def share_s3_control_files(path: str | list) -> None:
                 s3_object_key(key, METADATA_FILE),
                 *(s3_object_key(key, split, SHARD_INDEX_FILE) for split in TRAIN_TEST_SPLITS),
             ]
-            share_control_files(bucket, control_keys)
+            sys.modules[__name__].share_control_files(bucket, control_keys)
 
 
 def is_presharded_dataset_load_across_ranks(path, data_parallel_size: int) -> bool:

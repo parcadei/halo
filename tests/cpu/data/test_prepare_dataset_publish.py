@@ -391,7 +391,7 @@ def test_train_on_completions_only_defaults_on_and_is_still_switchable():
 
 def test_the_bake_takes_every_usable_cpu_but_a_reserve_unless_told_otherwise(monkeypatch, tmp_path):
     monkeypatch.delenv("HALO_DATASET_NUM_PROC", raising=False)
-    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(192)))
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(192)), raising=False)
     monkeypatch.setattr(hardware, "_CGROUP_ROOT", str(tmp_path))  # no CPU quota
     assert _parse(["--mode", "text"]).num_proc == 192 - prepare_dataset_tool._BAKE_RESERVED_CPUS
     assert _parse(["--mode", "text", "--num_proc", "3"]).num_proc == 3

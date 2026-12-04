@@ -3,16 +3,14 @@ encoding through gigatoken's Rust encoder after verifying on a probe set that bo
 
 from __future__ import annotations
 
+import importlib
 import logging
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
+from halo.env import env_flag
+
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizer
-
-try:
-    import gigatoken
-except ImportError:
-    gigatoken = None
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +28,26 @@ _MAX_SPECIAL_TOKEN_PROBES = 8
 _TRUNCATION_PROBE_LENGTH = 4
 
 
+def _get_gigatoken() -> Any:
+    if "gigatoken" not in globals():
+        try:
+            backend = importlib.import_module("gigatoken")
+        except ImportError:
+            backend = None
+        globals()["gigatoken"] = backend
+    return globals()["gigatoken"]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "gigatoken":
+        return _get_gigatoken()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+if not env_flag("HALO_TEXT_LAZY_IMPORTS", default=True):
+    _get_gigatoken()
+
+
 def _rebuild_proxy(tokenizer: Any) -> GigatokenTokenizerProxy:
     """Unpickle hook: recreate the proxy with the Rust backend dropped (rebuilt lazily)."""
     proxy = GigatokenTokenizerProxy.__new__(GigatokenTokenizerProxy)
@@ -44,17 +62,21 @@ class GigatokenTokenizerProxy:
     workers."""
 
     def __init__(self, tokenizer: PreTrainedTokenizer) -> None:
-        if gigatoken is None:
+        backend = _get_gigatoken()
+        if backend is None:
             raise ImportError(
                 "tokenizer_backend='gigatoken' requires the gigatoken package. "
                 "Install the extra: uv pip install 'halo[gigatoken]'."
             )
         object.__setattr__(self, "_wrapped", tokenizer)
-        object.__setattr__(self, "_compat", gigatoken.Tokenizer(tokenizer).as_hf())
+        object.__setattr__(self, "_compat", backend.Tokenizer(tokenizer).as_hf())
 
     def __call__(self, text: Any = None, **kwargs: Any) -> Any:
         if self._compat is None:
-            object.__setattr__(self, "_compat", gigatoken.Tokenizer(self._wrapped).as_hf())
+            backend = _get_gigatoken()
+            if backend is None:
+                raise ImportError("gigatoken is unavailable; install the 'halo[gigatoken]' extra")
+            object.__setattr__(self, "_compat", backend.Tokenizer(self._wrapped).as_hf())
         return self._compat(text, **kwargs)
 
     @property  # type: ignore[misc]

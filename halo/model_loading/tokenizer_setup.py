@@ -5,13 +5,16 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import sys
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+import transformers
 from jinja2 import TemplateError
-from transformers import AutoProcessor, AutoTokenizer, PreTrainedModel, PreTrainedTokenizer, PreTrainedTokenizerBase
+from transformers import AutoTokenizer, PreTrainedModel, PreTrainedTokenizer, PreTrainedTokenizerBase
 from transformers.utils import cached_file
 
+from halo.env import env_flag
 from halo.model_loading.tokenizer_backend import resolve_tokenizer_backend
 from halo.models.introspection.config_access import configs_declaring
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -41,6 +44,16 @@ _GROWN_VOCABULARY_ATTR = "_halo_grown_vocabulary"
 _TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "vocab.json", "tokenizer.model")
 
 
+def __getattr__(name: str):
+    if name == "AutoProcessor":
+        return transformers.AutoProcessor
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+if not env_flag("HALO_TEXT_LAZY_IMPORTS", default=True):
+    AutoProcessor = transformers.AutoProcessor
+
+
 def _holds_no_tokenizer(processing_class, path: str, revision: str | None) -> bool:
     """transformers 5 builds a ``model_type``'s tokenizer class with no file behind it, a vocabulary of its special
     tokens alone."""
@@ -58,7 +71,7 @@ def load_processing_class(path: str, *, trust_remote_code: bool = False, revisio
     rather than ship a resized model beside the checkpoint's stale tokenizer."""
     try:
         try:
-            processing_class = AutoProcessor.from_pretrained(
+            processing_class = sys.modules[__name__].AutoProcessor.from_pretrained(
                 path, trust_remote_code=trust_remote_code, revision=revision
             )
         except (OSError, ValueError) as e:

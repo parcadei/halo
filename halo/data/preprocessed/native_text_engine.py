@@ -21,7 +21,7 @@ import subprocess
 import tempfile
 import threading
 import zlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -3041,6 +3041,9 @@ typedef struct {
     int64_t total_kept;
 } IpcShard;
 
+typedef const uint8_t *(*PageAcquire)(int);
+typedef void (*PageRelease)(int); /* -1 cancels pending acquires. */
+
 typedef struct {
     const BpeModel *m;
     const uint8_t *const *page_ptrs;
@@ -3049,6 +3052,9 @@ typedef struct {
     const uint32_t *page_data_pos;
     const int64_t *page_row_starts;
     int n_pages;
+    int has_def;
+    PageAcquire acquire;
+    PageRelease release;
     const uint8_t *dict_data;
     int64_t dict_data_len;
     const void *dict_offs;
@@ -3070,6 +3076,24 @@ typedef struct {
     int err;
 } PagesBfdIpcPool;
 
+static void fail_pages_bfd_ipc(PagesBfdIpcPool *pool) {
+    if (!__atomic_exchange_n(&pool->err, 1, __ATOMIC_RELAXED) && pool->release) {
+        pool->release(-1);
+    }
+}
+
+static int page_value_offset(const uint8_t *raw, uint32_t uncomp, uint32_t nv, int has_def, uint32_t *pos) {
+    *pos = 0;
+    if (has_def) {
+        if (uncomp < 4u) return -1;
+        uint32_t def_len = ipc_load_u32_le(raw);
+        if (def_len > uncomp - 4u) return -1;
+        *pos = 4u + def_len;
+        if (!ipc_verify_all_def_ones(raw, 4u, *pos, nv)) return -1;
+    }
+    return (int64_t)uncomp - (int64_t)*pos - 4LL * (int64_t)nv < 0 ? -1 : 0;
+}
+
 static void flush_ready_shard(PagesBfdIpcPool *pool, IpcShard *sd) {
     while (sd->next_write_b < sd->b1) {
         BatchIpcOut *bo = __atomic_load_n(&pool->ready[sd->next_write_b], __ATOMIC_ACQUIRE);
@@ -3081,7 +3105,7 @@ static void flush_ready_shard(PagesBfdIpcPool *pool, IpcShard *sd) {
                     bo->n_bins, bo->n_toks, bo->n_seqs,
                     bo->out_row_offs, bo->out_ids, bo->out_seq_offs, bo->out_seq_lens
                 ) != 0) {
-                __atomic_store_n(&pool->err, 1, __ATOMIC_RELAXED);
+                fail_pages_bfd_ipc(pool);
             } else {
                 sd->total_bins += bo->n_bins;
                 sd->total_kept += bo->n_seqs;
@@ -3130,7 +3154,7 @@ static void *pages_bfd_ipc_worker(void *arg) {
 
     if (!bc || !lbuf.data || !doc_offs || !tree || !space_head || !space_tail ||
         !bin_space_next || !sorted || !bin_head || !bin_tail || !doc_next || !bin_used) {
-        __atomic_store_n(&pool->err, 1, __ATOMIC_RELAXED);
+        fail_pages_bfd_ipc(pool);
         goto cleanup;
     }
 
@@ -3176,29 +3200,38 @@ static void *pages_bfd_ipc_worker(void *arg) {
                         cur_page = find_page_for_row(pool->page_row_starts, pool->n_pages, r);
                     } else {
                         if (cur_pos != cur_uncomp) { ok = 0; break; }
+                        if (pool->release) pool->release(cur_page);
+                        cur_raw = NULL;
                         cur_page++;
                     }
                     if (cur_page >= pool->n_pages || r < pool->page_row_starts[cur_page]) { ok = 0; break; }
-                    cur_raw = pool->page_ptrs[cur_page];
                     cur_uncomp = pool->page_lens[cur_page];
                     cur_nv = pool->page_nvals[cur_page];
-                    cur_pos = pool->page_data_pos[cur_page];
+                    if (pool->acquire) {
+                        cur_raw = pool->acquire(cur_page);
+                        if (!cur_raw || page_value_offset(cur_raw, cur_uncomp, cur_nv, pool->has_def, &cur_pos)) {
+                            ok = 0; break;
+                        }
+                    } else {
+                        cur_raw = pool->page_ptrs[cur_page];
+                        cur_pos = pool->page_data_pos[cur_page];
+                    }
                     int64_t target_local = r - pool->page_row_starts[cur_page];
                     if (target_local < 0 || target_local >= (int64_t)cur_nv) { ok = 0; break; }
                     for (uint32_t skip = 0; skip < (uint32_t)target_local; skip++) {
-                        if (cur_pos + 4u > cur_uncomp) { ok = 0; break; }
+                        if (cur_uncomp - cur_pos < 4u) { ok = 0; break; }
                         uint32_t sl = ipc_load_u32_le(cur_raw + cur_pos);
                         cur_pos += 4u;
-                        if (cur_pos + sl > cur_uncomp) { ok = 0; break; }
+                        if (sl > cur_uncomp - cur_pos) { ok = 0; break; }
                         cur_pos += sl;
                     }
                     if (!ok) break;
                     cur_local = (uint32_t)target_local;
                 }
-                if (cur_pos + 4u > cur_uncomp) { ok = 0; break; }
+                if (cur_uncomp - cur_pos < 4u) { ok = 0; break; }
                 uint32_t slen = ipc_load_u32_le(cur_raw + cur_pos);
                 cur_pos += 4u;
-                if (cur_pos + slen > cur_uncomp) { ok = 0; break; }
+                if (slen > cur_uncomp - cur_pos) { ok = 0; break; }
                 doc_p = cur_raw + cur_pos;
                 doc_len = (size_t)slen;
                 doc_buf_end = cur_raw + cur_uncomp;
@@ -3227,14 +3260,15 @@ static void *pages_bfd_ipc_worker(void *arg) {
             kept++;
             batch_toks += (int64_t)raw;
         }
+        if (cur_raw && pool->release) pool->release(cur_page);
         if (!ok || batch_toks > 2000000000LL) {
-            __atomic_store_n(&pool->err, 1, __ATOMIC_RELAXED);
+            fail_pages_bfd_ipc(pool);
             break;
         }
 
         BatchIpcOut *bo = (BatchIpcOut *)calloc(1, sizeof(BatchIpcOut));
         if (!bo) {
-            __atomic_store_n(&pool->err, 1, __ATOMIC_RELAXED);
+            fail_pages_bfd_ipc(pool);
             break;
         }
 
@@ -3306,7 +3340,7 @@ static void *pages_bfd_ipc_worker(void *arg) {
             bo->out_seq_offs = (int32_t *)malloc((size_t)(n_bins + 1) * sizeof(int32_t));
             if (!bo->out_ids || !bo->out_row_offs || !bo->out_seq_lens || !bo->out_seq_offs) {
                 free_batch_ipc_out(bo);
-                __atomic_store_n(&pool->err, 1, __ATOMIC_RELAXED);
+                fail_pages_bfd_ipc(pool);
                 break;
             }
             bo->out_row_offs[0] = 0;
@@ -3366,6 +3400,9 @@ HALO_EXPORT int bpe_pages_to_bfd_ipc_mt(
     int add_eos,
     uint32_t eos_id,
     int n_threads,
+    int decode_workers,
+    PageAcquire acquire,
+    PageRelease release,
     const char *out_dir,
     const uint8_t *schema_hdr,
     size_t schema_hdr_len,
@@ -3399,24 +3436,11 @@ HALO_EXPORT int bpe_pages_to_bfd_ipc_mt(
 
     int64_t rc = dict_rows;
     for (int i = 0; i < n_pages; i++) {
-        const uint8_t *raw = page_ptrs[i];
-        uint32_t uncomp = page_lens[i];
         uint32_t nv = page_nvals[i];
-        uint32_t pos = 0;
-        if (has_def) {
-            if (uncomp < 4u) { free(data_pos); free(row_starts); return -1; }
-            uint32_t def_len = ipc_load_u32_le(raw);
-            pos = 4u + def_len;
-            if (pos > uncomp || !ipc_verify_all_def_ones(raw, 4u, pos, nv)) {
-                free(data_pos); free(row_starts);
-                return -1;
-            }
-        }
-        if ((int64_t)uncomp - (int64_t)pos - 4LL * (int64_t)nv < 0) {
+        if (!acquire && page_value_offset(page_ptrs[i], page_lens[i], nv, has_def, &data_pos[i])) {
             free(data_pos); free(row_starts);
             return -1;
         }
-        data_pos[i] = pos;
         row_starts[i] = rc;
         rc += (int64_t)nv;
     }
@@ -3432,6 +3456,10 @@ HALO_EXPORT int bpe_pages_to_bfd_ipc_mt(
     if (nt > 32) nt = 32;
     int n_shards = (n_batches <= 1) ? 1 : (nt < 16 ? nt : 16);
 
+    int worker_budget = n_threads - decode_workers;
+    if (nt > worker_budget) nt = worker_budget;
+    if (nt < 1) { free(data_pos); free(row_starts); return -1; }
+
     PagesBfdIpcPool pool;
     memset(&pool, 0, sizeof(pool));
     pool.m = (const BpeModel *)model_handle;
@@ -3441,6 +3469,9 @@ HALO_EXPORT int bpe_pages_to_bfd_ipc_mt(
     pool.page_data_pos = data_pos;
     pool.page_row_starts = row_starts;
     pool.n_pages = n_pages;
+    pool.has_def = has_def;
+    pool.acquire = acquire;
+    pool.release = release;
     pool.dict_data = dict_data;
     pool.dict_data_len = dict_data_len;
     pool.dict_offs = dict_offs;
@@ -3489,8 +3520,14 @@ HALO_EXPORT int bpe_pages_to_bfd_ipc_mt(
         if (nt == 1) {
             pages_bfd_ipc_worker(&pool);
         } else {
-            for (int t = 0; t < nt; t++) pthread_create(&ths[t], NULL, pages_bfd_ipc_worker, &pool);
-            for (int t = 0; t < nt; t++) pthread_join(ths[t], NULL);
+            int started = 0;
+            for (; started < nt; started++) {
+                if (pthread_create(&ths[started], NULL, pages_bfd_ipc_worker, &pool) != 0) {
+                    fail_pages_bfd_ipc(&pool);
+                    break;
+                }
+            }
+            for (int t = 0; t < started; t++) pthread_join(ths[t], NULL);
         }
     }
 
@@ -3713,6 +3750,9 @@ def _configure_bpe_lib_signatures(lib: ctypes.CDLL) -> None:
         ctypes.c_int,
         ctypes.c_uint32,
         ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
         ctypes.c_char_p,
         ctypes.c_char_p,
         ctypes.c_size_t,
@@ -4555,16 +4595,23 @@ def stream_decompressed_pages_bfd_to_ipc_native(
     out_dir: str,
     schema_hdr: bytes,
     rb_tmpl: bytes,
+    page_sizes: Sequence[int] = (),
+    page_acquire: Callable[[int], int | None] | None = None,
+    page_release: Callable[[int], None] | None = None,
+    decode_workers: int = 0,
 ) -> tuple[int, int, list[str]] | None:
     """Dynamic work-stealing BPE + exact FIFO BFD + incremental ``writev`` Arrow IPC over decompressed PLAIN pages."""
     if not model.handle or n_docs <= 0 or seq_length <= 0 or batch_rows <= 0:
         return None
-    n_pages = len(raw_plain)
-    if len(n_vals_list) != n_pages:
+    lengths = page_sizes if page_acquire is not None else [len(buf) for buf in raw_plain]
+    n_pages = len(lengths)
+    if len(n_vals_list) != n_pages or (page_acquire is None) != (page_release is None):
         return None
 
-    c_ptrs = (ctypes.c_void_p * max(1, n_pages))(*(buf.address for buf in raw_plain)) if n_pages else None
-    c_lens = (ctypes.c_uint32 * max(1, n_pages))(*(len(buf) for buf in raw_plain)) if n_pages else None
+    c_acquire = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_int)(page_acquire) if page_acquire is not None else None
+    c_release = ctypes.CFUNCTYPE(None, ctypes.c_int)(page_release) if page_release is not None else None
+    c_ptrs = (ctypes.c_void_p * n_pages)(*(buf.address for buf in raw_plain)) if raw_plain else None
+    c_lens = (ctypes.c_uint32 * n_pages)(*lengths) if n_pages else None
     c_nvals = (ctypes.c_uint32 * max(1, n_pages))(*(int(v) for v in n_vals_list)) if n_pages else None
 
     dict_data_ptr = ctypes.c_void_p(0)
@@ -4607,6 +4654,9 @@ def stream_decompressed_pages_bfd_to_ipc_native(
             ctypes.c_int(1 if add_eos else 0),
             ctypes.c_uint32(eos_u32),
             ctypes.c_int(n_threads),
+            ctypes.c_int(decode_workers),
+            c_acquire,
+            c_release,
             ctypes.c_char_p(os.fsencode(out_dir)),
             ctypes.c_char_p(schema_hdr),
             ctypes.c_size_t(len(schema_hdr)),
