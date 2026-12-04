@@ -336,7 +336,7 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
             del logits_view, logits_buf
 
             if valid_idx is not None:
-                valid_count = torch.tensor(float(n_work), device=device, dtype=torch.float32)
+                valid_count = torch.full((), float(n_work), device=device, dtype=torch.float32)
             else:
                 valid_count = (target_shift != ignore_index).sum().to(torch.float32)
             if num_items_in_batch is None:
@@ -344,7 +344,7 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
             elif isinstance(num_items_in_batch, torch.Tensor):
                 denom = num_items_in_batch.to(device=device, dtype=torch.float32)
             else:
-                denom = torch.tensor(float(num_items_in_batch), device=device, dtype=torch.float32)
+                denom = torch.full((), float(num_items_in_batch), device=device, dtype=torch.float32)
 
             # Device-side zero guard: zero host sync and zero NaN when all labels are ignored or denom == 0.
             safe_inv_denom = torch.where(denom > 0, 1.0 / torch.where(denom > 0, denom, 1.0), 0.0)

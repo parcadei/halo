@@ -22,7 +22,7 @@ from torch.autograd.function import once_differentiable
 from transformers.modeling_outputs import CausalLMOutputWithPast, MoeModelOutputWithPast
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from halo.kernels.fp32_matmul import mm_fp32
+from halo.kernels.fp32_matmul import GEMM_ALIGNMENT, mm_fp32
 from halo.kernels.inkling2_norms_gates import (
     FUSED_NORM_GATE_DTYPES,
     MAX_FUSED_L2_CLIP_DIM,
@@ -167,11 +167,55 @@ def _has_hooks(module: nn.Module) -> bool:
     )
 
 
+class _RouterLinearFP32Out(torch.autograd.Function):
+    """Half-precision Tensor-Core router GEMM with exact fp32 accumulation and fp32 output logits.
+
+    Avoids materializing fp32 copies of ``hidden_states`` and ``weight`` and keeps forward/backward off slow
+    CUDA-core ``sm80_xmma_gemm_f32f32`` while matching ``F.linear(flat.float(), weight.float())`` in fp32 output."""
+
+    @staticmethod
+    def forward(ctx, flat: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        logits = torch.mm(flat, weight.t(), out_dtype=torch.float32)
+        ctx.save_for_backward(flat if weight.requires_grad else None, weight if flat.requires_grad else None)
+        ctx.weight_dtype = weight.dtype
+        return logits
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_logits: torch.Tensor):
+        flat, weight = ctx.saved_tensors
+        d_flat = None
+        if ctx.needs_input_grad[0]:
+            d_flat = torch.mm(grad_logits.to(weight.dtype), weight)
+        d_weight = None
+        if ctx.needs_input_grad[1]:
+            d_weight = mm_fp32(grad_logits.t(), flat)
+            if d_weight.dtype != ctx.weight_dtype:
+                d_weight = d_weight.to(ctx.weight_dtype)
+        return d_flat, d_weight
+
+
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The upstream router matmuls fp32 hidden states against a weight transformers pins to fp32; the toolkit trains
-    that weight at the run dtype (FSDP2 takes one dtype per shard group), so it is upcast at use."""
-    flat = hidden_states.float().reshape(-1, self.hidden_dim)
-    logits = F.linear(flat, self.weight.float())
+    that weight at the run dtype (FSDP2 takes one dtype per shard group), so it is upcast at use. On aligned CUDA
+    bf16/fp16 tensors, uses Tensor-Core ``out_dtype=float32`` GEMMs instead of fp32 CUDA-core GEMMs."""
+    weight = self.weight
+    flat_in = hidden_states.reshape(-1, self.hidden_dim)
+    if (
+        flat_in.is_cuda
+        and weight.is_cuda
+        and flat_in.shape[0] > 0
+        and flat_in.dtype in _HALF_LORA_DTYPES
+        and weight.dtype == flat_in.dtype
+        and flat_in.shape[1] % GEMM_ALIGNMENT == 0
+        and weight.shape[0] % GEMM_ALIGNMENT == 0
+        and type(weight) in (torch.Tensor, nn.Parameter)
+        and not hasattr(flat_in, "to_local")
+        and not hasattr(weight, "to_local")
+    ):
+        logits = _RouterLinearFP32Out.apply(flat_in, weight)
+    else:
+        logits = F.linear(flat_in.float(), weight.float())
     scores = self.score_fn(logits)
     indices = torch.topk(scores + self.e_score_correction_bias, self.top_k, dim=-1, sorted=False).indices
     weights = scores.gather(1, indices)
@@ -1218,6 +1262,47 @@ def _resolve_fused_lm_head_softcap(
     return float(softcap)
 
 
+def _prefetch_batch_flags(
+    labels: torch.Tensor,
+    attention_mask: object,
+    position_ids: object,
+) -> bool:
+    """Batch up to 3 per-batch CUDA boolean checks (ignored labels, unpadded ``attention_mask``, packed
+    ``position_ids`` restarts) into ONE single tiny D2H transfer before the backbone launches.
+
+    Caches ``_MASK_ALL_ONES_ATTR`` on ``attention_mask`` and ``_RESTARTS_ATTR`` on ``position_ids`` so neither
+    ``_attention_mask_is_unpadded`` nor mid-backbone full-attention seams stall the GPU queue. Returns ``True``
+    when ``labels[:, 1:]`` contains any ``LABEL_IGNORE_INDEX`` token."""
+    device = labels.device
+    flags: list[torch.Tensor] = [(labels[:, 1:] == LABEL_IGNORE_INDEX).any()]
+    mask_idx = -1
+    if (
+        isinstance(attention_mask, torch.Tensor)
+        and attention_mask.device == device
+        and getattr(attention_mask, _MASK_ALL_ONES_ATTR, None) is None
+    ):
+        mask_idx = len(flags)
+        flags.append((attention_mask != 0).all())
+    pos_idx = -1
+    if (
+        isinstance(position_ids, torch.Tensor)
+        and position_ids.device == device
+        and not getattr(position_ids, "_halo_graph_force_pos", False)
+        and getattr(position_ids, _RESTARTS_ATTR, None) is None
+    ):
+        pos_idx = len(flags)
+        flags.append((position_ids[..., 1:] == 0).any())
+
+    vals = torch.stack(flags).tolist()
+    if mask_idx >= 0:
+        with contextlib.suppress(AttributeError, RuntimeError):
+            setattr(attention_mask, _MASK_ALL_ONES_ATTR, bool(vals[mask_idx]))
+    if pos_idx >= 0:
+        with contextlib.suppress(AttributeError, RuntimeError):
+            setattr(position_ids, _RESTARTS_ATTR, bool(vals[pos_idx]))
+    return bool(vals[0])
+
+
 def _conditional_generation_forward(upstream, output_cls):
     """Big-chunk softcapped LM head with pre-backbone valid-row compaction during CUDA training with labels;
     delegates every other call to ``upstream``."""
@@ -1240,11 +1325,17 @@ def _conditional_generation_forward(upstream, output_cls):
         if softcap is None:
             return upstream(self, *args, **kwargs)
 
-        # Compute non-ignored shifted token indices before launching the backbone so the small nonzero sync never
-        # drains the decoder GPU command queue.
+        # Prefetch all per-batch boolean flags in ONE tiny D2H transfer before launching the backbone, and only pay
+        # the ``torch.nonzero`` sync when ``labels`` actually contains ignored tokens.
         valid_idx: torch.Tensor | None = None
         if labels.ndim == 2 and labels.shape[1] > 1 and labels.is_cuda:
-            valid_idx = torch.nonzero(labels[:, 1:].reshape(-1) != LABEL_IGNORE_INDEX, as_tuple=False).squeeze(-1)
+            has_ignored = _prefetch_batch_flags(
+                labels,
+                call_kwargs.get("attention_mask"),
+                call_kwargs.get("position_ids"),
+            )
+            if has_ignored:
+                valid_idx = torch.nonzero(labels[:, 1:].reshape(-1) != LABEL_IGNORE_INDEX, as_tuple=False).squeeze(-1)
 
         model_kwargs = {k: v for k, v in call_kwargs.items() if k not in _HEAD_ONLY_KWARGS}
         model_kwargs["return_dict"] = True
@@ -1773,11 +1864,12 @@ def _text_model_tape_sac_forward(upstream):
             )
             if mono_eligible_env:
                 embeds = inputs_embeds if isinstance(inputs_embeds, torch.Tensor) else self.embed_tokens(input_ids)
-                pos_ids = (
-                    position_ids
-                    if isinstance(position_ids, torch.Tensor)
-                    else torch.arange(embeds.shape[1], device=embeds.device).unsqueeze(0)
-                )
+                if isinstance(position_ids, torch.Tensor):
+                    pos_ids = position_ids
+                else:
+                    pos_ids = torch.arange(embeds.shape[1], device=embeds.device).unsqueeze(0)
+                    with contextlib.suppress(AttributeError, RuntimeError):
+                        setattr(pos_ids, _RESTARTS_ATTR, False)
                 mono_out = mono_runner.try_run_backbone(
                     self,
                     embeds,

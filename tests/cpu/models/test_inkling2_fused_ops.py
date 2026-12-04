@@ -6685,5 +6685,80 @@ def test_wave8_inkling2_quack_epilogue_math_layouts_and_sonic_wiring(monkeypatch
             torch.testing.assert_close(tw_o.grad, tw_b.grad, rtol=1e-4, atol=1e-4)
 
 
+def test_wave9_prefetch_batch_flags_caches_and_detects_ignored():
+    """``_prefetch_batch_flags`` batches ignored-label, unpadded-mask, and packed-position checks into one transfer
+    and caches ``_MASK_ALL_ONES_ATTR`` / ``_RESTARTS_ATTR`` while respecting ``_halo_graph_force_pos``."""
+    labels_dense = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+    mask_full = torch.ones((1, 4), dtype=torch.long)
+    pos_single = torch.arange(4, dtype=torch.long).unsqueeze(0)
+    assert inkling2_family._prefetch_batch_flags(labels_dense, mask_full, pos_single) is False
+    assert getattr(mask_full, inkling2_family._MASK_ALL_ONES_ATTR) is True
+    assert getattr(pos_single, inkling2_family._RESTARTS_ATTR) is False
+    assert inkling2_family._attention_mask_is_unpadded(mask_full) is True
+
+    labels_masked = torch.tensor([[1, -100, 3, 4]], dtype=torch.long)
+    mask_padded = torch.tensor([[1, 1, 1, 0]], dtype=torch.long)
+    pos_packed = torch.tensor([[0, 1, 0, 1]], dtype=torch.long)
+    assert inkling2_family._prefetch_batch_flags(labels_masked, mask_padded, pos_packed) is True
+    assert getattr(mask_padded, inkling2_family._MASK_ALL_ONES_ATTR) is False
+    assert getattr(pos_packed, inkling2_family._RESTARTS_ATTR) is True
+    assert inkling2_family._attention_mask_is_unpadded(mask_padded) is False
+
+    # Static CUDA-graph position buffer marked _halo_graph_force_pos must NOT be cached.
+    pos_forced = torch.tensor([[0, 1, 0, 1]], dtype=torch.long)
+    pos_forced._halo_graph_force_pos = True
+    assert inkling2_family._prefetch_batch_flags(labels_dense, None, pos_forced) is False
+    assert not hasattr(pos_forced, inkling2_family._RESTARTS_ATTR)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for bf16 Tensor-Core out_dtype=float32 GEMM")
+def test_wave9_router_fp32_out_tensor_core_parity():
+    """``_RouterLinearFP32Out`` matches fp32 ``F.linear(x.float(), w.float())`` in forward logits and backward grads."""
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    x0 = torch.randn((32, 64), device=device, dtype=torch.bfloat16)
+    w0 = torch.randn((16, 64), device=device, dtype=torch.bfloat16)
+    g_out = torch.randn((32, 16), device=device, dtype=torch.float32)
+
+    x_ref = x0.clone().requires_grad_(True)
+    w_ref = w0.clone().requires_grad_(True)
+    y_ref = F.linear(x_ref.float(), w_ref.float())
+    y_ref.backward(g_out)
+
+    x_got = x0.clone().requires_grad_(True)
+    w_got = w0.clone().requires_grad_(True)
+    y_got = inkling2_family._RouterLinearFP32Out.apply(x_got, w_got)
+    y_got.backward(g_out)
+
+    assert y_got.dtype == torch.float32
+    torch.testing.assert_close(y_got, y_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(x_got.grad, x_ref.grad, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(w_got.grad, w_ref.grad, rtol=2e-2, atol=2e-2)
+
+
+def test_wave9_adamw_bf16_static_chunk_layout_refresh():
+    """``AdamWBF16`` ``_StaticChunkLayout`` refreshes per-step grad offsets, seeds, and hparams in place via
+    ``struct.pack_into`` without reallocating launch tables."""
+    p = torch.nn.Parameter(torch.randn(16, dtype=torch.bfloat16))
+    g1 = torch.randn_like(p)
+    ea = torch.zeros_like(p)
+    easq = torch.zeros_like(p)
+    hp1 = (0.9, 0.999, 1e-3, 1.0, 1e-8, 0.99, 0.1, 0.001)
+    u1 = opt_mod._FusedUpdate(p, (p, g1, ea, easq), hp1, 12345, (True, True, True, True, True))
+    idx, hp, n_prog = opt_mod._launch_tables([u1])
+    layout = opt_mod._StaticChunkLayout([u1], idx, hp, n_prog)
+
+    g2 = torch.randn_like(p)
+    hp2 = (0.9, 0.999, 5e-4, 0.99, 1e-8, 0.995, 0.1, 0.001)
+    u2 = opt_mod._FusedUpdate(p, (p, g2, ea, easq), hp2, 67890, (True, True, True, True, True))
+    refreshed = layout.try_refresh([u2])
+    assert refreshed is not None
+    r_idx, r_hp, r_prog, r_packed = refreshed
+    assert r_prog == n_prog
+    assert r_packed is layout.packed
+    assert int(r_idx[opt_mod._ROW_SEED.value, 0].item()) == 67890
+    assert abs(float(r_hp[opt_mod._ROW_STEP_SIZE.value, 0].item()) - 5e-4) < 1e-7
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
