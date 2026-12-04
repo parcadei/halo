@@ -128,6 +128,12 @@ Accelerate-managed replicated DDP skips the auto-enable because it lies outside 
 
 Checkpoints use standard PyTorch `state_dict()` / `load_state_dict()`, round-tripping all state in bf16.
 
+With `HALO_ADAMW_STABLE_LAUNCH_PLAN=1`, the host launch plan validates the local operand layouts before
+reusing the packed index table. It skips packing gradient offsets when addresses match, and skips unchanged
+seed and uniform scalar rows.
+When a staging slot still holds that plan, the next copy transfers only the dynamic rows. Changed static
+storage rebuilds the plan. The kernel grid and CUDA Graph path are unchanged.
+
 ## Tests
 
 ```bash

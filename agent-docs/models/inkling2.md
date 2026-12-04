@@ -42,6 +42,15 @@ The family spec declares the layout once (`INKLING2.frozen_expert_slots` with `A
 
 The banks take no gradient. Expert adapters take each bank's logical `[E, K, N]` shape in bf16. Every non-expert tensor loads as `from_pretrained` loads it. `tests/gpu/parallelism/ep/test_lazy_load_inkling2_frozen.py` pins a tiny release-layout checkpoint against its bf16 dequantization: the banks, the loss, and an adapter step that leaves the banks unchanged.
 
+## BF16 weight archive
+
+`HALO_INKLING2_BF16_ARCHIVE=1` enables exponent splitting in the archive helper for frozen BF16 tensors.
+It stores sign and fraction bits alongside three-bit exponent codes, with raw-word escapes for
+exponents outside the codebook. If the encoding is not smaller, it stores the raw bits.
+
+The helper does not change how Halo loads or runs Inkling 2. It does not compress the release's packed
+NVFP4 or MXFP8 experts, and there is no fused archive decoder in the expert GEMM.
+
 ## What is refused
 
 - **CP.** The short convolutions run over the sequence axis, so a CP shard severs their receptive field, and the relative-logits bias and sink cannot pass through `flash_attn_func`. Validation rejects the convolution classes by name.

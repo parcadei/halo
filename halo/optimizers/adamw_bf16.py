@@ -19,6 +19,7 @@ import triton.language as tl
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 
+from halo.env import env_flag
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -40,16 +41,16 @@ logger = logging.getLogger(__name__)
 _SR_KEY = 0xB165EED
 # One thread per Philox lane of four elements, which beats Triton's default 4 warps on a memory-bound step.
 _ADAM_NUM_WARPS = SR_BLOCK_SIZE // 4 // 32
-# Rows of the int64 index table (_launch_tables): first program, element count, seed, each role's element offset.
+# The static rows precede the seed and grad offsets, so a reusable slot can copy only the dynamic suffix.
 _ROW_FIRST_PROGRAM = tl.constexpr(0)
 _ROW_NUMEL = tl.constexpr(1)
-_ROW_SEED = tl.constexpr(2)
-_ROW_P = tl.constexpr(3)
-_ROW_GRAD = tl.constexpr(4)
-_ROW_EA = tl.constexpr(5)
-_ROW_EASQ = tl.constexpr(6)
+_ROW_P = tl.constexpr(2)
+_ROW_EA = tl.constexpr(3)
+_ROW_EASQ = tl.constexpr(4)
+_ROW_SEED = tl.constexpr(5)
+_ROW_GRAD = tl.constexpr(6)
 _ROLE_ROWS = tuple(row.value for row in (_ROW_P, _ROW_GRAD, _ROW_EA, _ROW_EASQ))
-_INDEX_ROWS = _ROW_EASQ.value + 1
+_INDEX_ROWS = _ROW_GRAD.value + 1
 # Rows of the fp32 scalar table, in _FusedUpdate.hparams order.
 _ROW_BETA1 = tl.constexpr(0)
 _ROW_BETA2 = tl.constexpr(1)
@@ -156,7 +157,7 @@ def _staging_byte_layout(num_tensors: int) -> tuple[int, int, int]:
 class _LaunchStagingSlot:
     """One reusable packed pinned+device staging buffer (index + 16B-aligned hparams) guarded by a CUDA event."""
 
-    __slots__ = ("capacity", "dev_raw", "event", "pinned_raw", "used")
+    __slots__ = ("capacity", "dev_raw", "event", "packed_source", "pinned_raw", "used")
 
     def __init__(self, device: torch.device, capacity: int):
         self.capacity = capacity
@@ -164,6 +165,7 @@ class _LaunchStagingSlot:
         self.pinned_raw = torch.empty(total_bytes, dtype=torch.uint8, pin_memory=True)
         self.dev_raw = torch.empty(total_bytes, dtype=torch.uint8, device=device)
         self.event = torch.cuda.Event()
+        self.packed_source: Tensor | None = None
         self.used = False
 
 
@@ -177,20 +179,30 @@ class _LaunchStagingPool:
         self._slots: list[_LaunchStagingSlot] = []
         self._cursor = 0
 
-    def acquire(self, num_tensors: int) -> _LaunchStagingSlot:
+    def acquire(self, num_tensors: int, packed_source: Tensor | None = None) -> _LaunchStagingSlot:
         needed = max(_MAX_TENSORS_PER_LAUNCH, num_tensors)
         # Reuse any already-completed slot BEFORE growing the pool so pin_memory() (cudaHostAlloc)
         # never stalls the CUDA context on Steps 2..N while backward drains on GPU.
         n_slots = len(self._slots)
+        free_idx = None
         for offset in range(n_slots):
             idx = (self._cursor + offset) % n_slots
             slot = self._slots[idx]
+            if free_idx is not None and slot.packed_source is not packed_source:
+                continue
             if not slot.used or slot.event.query():
-                self._cursor = (idx + 1) % n_slots
-                if slot.capacity < needed:
-                    slot = _LaunchStagingSlot(self._device, needed)
-                    self._slots[idx] = slot
-                return slot
+                if packed_source is None or slot.packed_source is packed_source:
+                    free_idx = idx
+                    break
+                if free_idx is None:
+                    free_idx = idx
+        if free_idx is not None:
+            self._cursor = (free_idx + 1) % n_slots
+            slot = self._slots[free_idx]
+            if slot.capacity < needed:
+                slot = _LaunchStagingSlot(self._device, needed)
+                self._slots[free_idx] = slot
+            return slot
         if n_slots < _STAGING_POOL_SLOTS:
             slot = _LaunchStagingSlot(self._device, needed)
             self._slots.append(slot)
@@ -235,15 +247,19 @@ def _stage_launch_tables(
         pool = _LaunchStagingPool(device)
         _staging_pools[device] = pool
     k = index.shape[1]
-    slot = pool.acquire(k)
     idx_bytes, hp_off, hp_end = _staging_byte_layout(k)
-    if packed is not None and packed.dtype == torch.uint8 and packed.numel() == hp_end:
-        slot.pinned_raw[:hp_end].copy_(packed)
+    has_packed = packed is not None and packed.dtype == torch.uint8 and packed.numel() == hp_end
+    source = packed if has_packed and env_flag("HALO_ADAMW_STABLE_LAUNCH_PLAN") else None
+    slot = pool.acquire(k, source)
+    copy_start = _ROW_SEED.value * k * 8 if source is not None and slot.packed_source is source else 0
+    if has_packed:
+        slot.pinned_raw[copy_start:hp_end].copy_(packed[copy_start:] if copy_start else packed)
     else:
         slot.pinned_raw[:idx_bytes].view(torch.int64).view(_INDEX_ROWS, k).copy_(index)
         slot.pinned_raw[hp_off:hp_end].view(torch.float32).view(_HPARAM_ROWS, k).copy_(hparams)
     slot.dev_raw.record_stream(torch.cuda.current_stream(device))
-    slot.dev_raw[:hp_end].copy_(slot.pinned_raw[:hp_end], non_blocking=True)
+    slot.dev_raw[copy_start:hp_end].copy_(slot.pinned_raw[copy_start:hp_end], non_blocking=True)
+    slot.packed_source = source
     dev_index = slot.dev_raw[:idx_bytes].view(torch.int64).view(_INDEX_ROWS, k)
     dev_hparams = slot.dev_raw[hp_off:hp_end].view(torch.float32).view(_HPARAM_ROWS, k)
     return dev_index, dev_hparams, slot
@@ -671,13 +687,16 @@ def _tensors_per_launch(device: torch.device) -> int:
     return 1
 
 
+def _launch_operand_layout(tensor: Tensor) -> tuple:
+    return tensor.device, tensor.dtype, tensor.numel(), tensor.is_contiguous()
+
+
 class _StaticChunkLayout:
     """Cached static host packed index/hparam layout for one multi-tensor chunk across steady-state steps.
 
     Weights (``p``) and optimizer moments (``exp_avg``, ``exp_avg_sq``) retain fixed addresses and sizes across steps,
     so steady-state steps pack only per-step ``grad`` element offsets, Philox seeds, and scalar hparams directly into
-    a single zero-copy ``bytearray``-backed packed buffer via ``struct.pack_into`` (zero per-step ``torch.tensor``
-    allocations and one single host->pinned copy before async H2D DMA).
+    a ``bytearray``-backed buffer. Opt-in reuse skips packing unchanged dynamic rows.
     """
 
     __slots__ = (
@@ -692,9 +711,12 @@ class _StaticChunkLayout:
         "grad_elem_size",
         "hparams",
         "index",
+        "last_grad_ptrs",
         "last_hp0",
+        "last_seeds",
         "num_programs",
         "numels",
+        "operand_layouts",
         "p_ptrs",
         "packed",
         "param_ids",
@@ -735,6 +757,11 @@ class _StaticChunkLayout:
         self.num_programs = num_programs
         hp0 = updates[0].hparams
         self.last_hp0 = hp0 if all(u.hparams is hp0 for u in updates) else None
+        self.operand_layouts = None
+        if env_flag("HALO_ADAMW_STABLE_LAUNCH_PLAN"):
+            self.operand_layouts = tuple(tuple(map(_launch_operand_layout, u.tensors)) for u in updates)
+        self.last_grad_ptrs = [u.tensors[1].data_ptr() for u in updates] if self.operand_layouts is not None else None
+        self.last_seeds = index[_ROW_SEED.value].tolist() if self.operand_layouts is not None else None
 
     def try_refresh(self, updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int, Tensor] | None:
         n_tensors = len(updates)
@@ -745,34 +772,45 @@ class _StaticChunkLayout:
         easq_ptrs = self.easq_ptrs
         numels = self.numels
         param_ids = self.param_ids
+        operand_layouts = self.operand_layouts
         sg = self.grad_elem_size
-        bg = updates[0].tensors[1].data_ptr()
-        grad_offs = [0] * n_tensors
+        grad_ptrs = [0] * n_tensors
         seeds = [0] * n_tensors
         for i, u in enumerate(updates):
             if id(u.param) != param_ids[i]:
                 return None
             tp, tg, tea, teasq = u.tensors
-            n = numels[i]
-            if (
-                tp.data_ptr() != p_ptrs[i]
-                or tea.data_ptr() != ea_ptrs[i]
-                or teasq.data_ptr() != easq_ptrs[i]
-                or tp.numel() != n
-                or tg.numel() != n
-                or not tg.is_contiguous()
-            ):
+            if tp.data_ptr() != p_ptrs[i] or tea.data_ptr() != ea_ptrs[i] or teasq.data_ptr() != easq_ptrs[i]:
                 return None
-            dg = tg.data_ptr() - bg
-            if dg % sg:
+            if operand_layouts is None:
+                n = numels[i]
+                if tp.numel() != n or tg.numel() != n or not tg.is_contiguous():
+                    return None
+            elif tuple(map(_launch_operand_layout, u.tensors)) != operand_layouts[i]:
                 return None
-            grad_offs[i] = dg // sg
+            grad_ptrs[i] = tg.data_ptr()
             seeds[i] = u.seed
+
+        grad_offs = None
+        if grad_ptrs != self.last_grad_ptrs:
+            bg = grad_ptrs[0]
+            grad_offs = []
+            for ptr in grad_ptrs:
+                offset, remainder = divmod(ptr - bg, sg)
+                if remainder:
+                    return None
+                grad_offs.append(offset)
 
         buf = self._buf
         pack_row = self._pack_row_i64
-        pack_row(buf, self._seed_byte_off, *seeds)
-        pack_row(buf, self._grad_byte_off, *grad_offs)
+        if seeds != self.last_seeds:
+            pack_row(buf, self._seed_byte_off, *seeds)
+            if operand_layouts is not None:
+                self.last_seeds = seeds
+        if grad_offs is not None:
+            pack_row(buf, self._grad_byte_off, *grad_offs)
+            if operand_layouts is not None:
+                self.last_grad_ptrs = grad_ptrs
         hp0 = updates[0].hparams
         if all(u.hparams is hp0 for u in updates):
             if self.last_hp0 != hp0:
@@ -780,6 +818,10 @@ class _StaticChunkLayout:
                 row_bytes = self._hp_row_bytes
                 pack_f32 = _PACK_F32
                 for r, val in enumerate(hp0):
+                    if operand_layouts is not None and self.last_hp0 is not None:
+                        prev = self.last_hp0[r]
+                        if val == prev and (val != 0.0 or math.copysign(1.0, val) == math.copysign(1.0, prev)):
+                            continue
                     b = h_off + r * row_bytes
                     buf[b : b + row_bytes] = pack_f32(val) * n_tensors
                 self.last_hp0 = hp0
@@ -1450,6 +1492,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self.flush_pipelined_steps()
         self._invalidate_adam_graph()
         self._param_fast_meta.clear()
+        self._static_chunk_layouts.clear()
         return super().load_state_dict(state_dict)
 
     def settle_step(self, skipped: bool) -> None:
