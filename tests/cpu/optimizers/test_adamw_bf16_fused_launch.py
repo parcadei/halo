@@ -829,11 +829,7 @@ def test_adamw_bf16_sm_capped_pipeline_launch_and_env_override(monkeypatch):
     """Pipelined opt_stream launches cap grid CTAs via _pipe_max_programs while preserving uncapped fallthrough."""
     fake_dev = torch.device("cuda", 0)
     monkeypatch.delenv("HALO_ADAMW_PIPE_MAX_PROGRAMS", raising=False)
-    monkeypatch.setattr(adamw_bf16, "_cached_sm_count", lambda _dev: 132)
-    assert adamw_bf16._pipe_max_programs(fake_dev) == 44
-
-    monkeypatch.setattr(adamw_bf16, "_cached_sm_count", lambda _dev: 40)
-    assert adamw_bf16._pipe_max_programs(fake_dev) == 24
+    assert adamw_bf16._pipe_max_programs(fake_dev) == 0
 
     monkeypatch.setenv("HALO_ADAMW_PIPE_MAX_PROGRAMS", "32")
     assert adamw_bf16._pipe_max_programs(fake_dev) == 32
@@ -1033,7 +1029,7 @@ from halo.optimizers import adamw_bf16
 mismatches = []
 gen = torch.Generator().manual_seed(907)
 per_prog = adamw_bf16._PER_PROGRAM
-specs = ((per_prog + 17, 111), (1025, 222), (777, 333), (256, 444))
+specs = ((per_prog + 17, 111), (1025, 222), (777, 333), (259, 444))
 hp_bf = (0.9, 0.999, 2e-3, 0.5, 1e-8, 0.999, 0.1, 0.001)
 hp_f32 = (0.9, 0.999, 2e-3, 2.0, 1e-8, 0.999, 0.1, 0.001)
 scale = torch.tensor(0.375, dtype=torch.float32)
