@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import os
 
 import torch
 import torch.nn.functional as F
@@ -52,11 +53,33 @@ def _block_v(vocab_size: int) -> int:
     return min(_MAX_BLOCK_V, max(_MIN_BLOCK_V, pow2))
 
 
+def _supports_ptx_tanh_approx(device: torch.device) -> bool:
+    """True on native SM90+ CUDA GPUs outside Triton interpreter mode where ``tanh.approx.f32`` is a single SFU op."""
+    if os.environ.get("TRITON_INTERPRET", "0").strip().lower() in ("1", "true", "yes", "on"):
+        return False
+    if device.type != "cuda" or torch.version.cuda is None or not torch.cuda.is_available():
+        return False
+    try:
+        major, _minor = torch.cuda.get_device_capability(device)
+    except Exception:
+        return False
+    return major >= 9
+
+
 if triton is not None:
 
     @triton.jit
-    def _fast_tanh(x):
-        """Hardware-SFU ``exp2`` tanh accurate to 1 ULP fp32 across ``(-inf, +inf)`` with Taylor guard near zero."""
+    def _fast_tanh(x, USE_PTX_TANH: tl.constexpr = False):
+        """Hardware-SFU tanh: single-instruction SM90+ ``tanh.approx.f32`` when enabled, else 1-ULP ``exp2`` tanh."""
+        if USE_PTX_TANH:
+            return tl.inline_asm_elementwise(
+                "tanh.approx.f32 $0, $1;",
+                "=f,f",
+                args=[x],
+                dtype=tl.float32,
+                is_pure=True,
+                pack=1,
+            )
         ax = tl.abs(x)
         e = tl.exp2(ax * -2.8853900817779268)
         t_abs = (1.0 - e) / (1.0 + e)
@@ -80,6 +103,7 @@ if triton is not None:
         SCALE_GRAD: tl.constexpr,
         STRIDE_ALIGNED: tl.constexpr,
         V_EXACT: tl.constexpr,
+        USE_PTX_TANH: tl.constexpr,
         BLOCK_V: tl.constexpr,
     ):
         zero64 = tl.full((), 0, tl.int64)
@@ -119,7 +143,7 @@ if triton is not None:
                     in_v = cols < vocab_size
                     u = tl.load(logits_ptr + row_base + cols, mask=in_v, other=0.0).to(tl.float32)
                 if HAS_SOFTCAP:  # noqa: SIM108 - Triton constexpr branch pruning
-                    z2 = _fast_tanh(u * inv_softcap) * softcap_log2
+                    z2 = _fast_tanh(u * inv_softcap, USE_PTX_TANH) * softcap_log2
                 else:
                     z2 = u * softcap_log2
                 if V_EXACT:
@@ -155,7 +179,7 @@ if triton is not None:
             lse2 = row_max + tl.log2(row_sum)
             u_t = tl.load(logits_ptr + row_base + target).to(tl.float32)
             if HAS_SOFTCAP:  # noqa: SIM108 - Triton constexpr branch pruning
-                z2_t = _fast_tanh(u_t * inv_softcap) * softcap_log2
+                z2_t = _fast_tanh(u_t * inv_softcap, USE_PTX_TANH) * softcap_log2
             else:
                 z2_t = u_t * softcap_log2
             tl.store(losses_ptr + row, (lse2 - z2_t) * 0.6931471805599453)
@@ -170,7 +194,7 @@ if triton is not None:
                     if V_EXACT:
                         u = tl.load(logits_ptr + row_base + cols).to(tl.float32)
                         if HAS_SOFTCAP:
-                            t = _fast_tanh(u * inv_softcap)
+                            t = _fast_tanh(u * inv_softcap, USE_PTX_TANH)
                             z2 = t * softcap_log2
                             p = tl.exp2(z2 - lse2)
                             grad_z = p - tl.where(cols64 == target, 1.0, 0.0)
@@ -189,7 +213,7 @@ if triton is not None:
                         in_v = cols < vocab_size
                         u = tl.load(logits_ptr + row_base + cols, mask=in_v, other=0.0).to(tl.float32)
                         if HAS_SOFTCAP:
-                            t = _fast_tanh(u * inv_softcap)
+                            t = _fast_tanh(u * inv_softcap, USE_PTX_TANH)
                             z2 = t * softcap_log2
                             p = tl.where(in_v, tl.exp2(tl.where(in_v, z2 - lse2, -float("inf"))), 0.0)
                             grad_z = p - tl.where(cols64 == target, 1.0, 0.0)
@@ -327,6 +351,7 @@ def _run_chunked_softcap_ce(
     block_v = _block_v(vocab_size) if use_triton else 0
     stride_aligned = v_pad % 16 == 0
     v_exact = vocab_size == v_pad and block_v > 0 and vocab_size % block_v == 0
+    use_ptx_tanh = use_triton and has_softcap and _supports_ptx_tanh_approx(device)
     scale_in_kernel = use_triton and need_any_grad
     single_chunk = n_rows <= chunk_size
     direct_bf16 = (
@@ -366,6 +391,7 @@ def _run_chunked_softcap_ce(
                 SCALE_GRAD=scale_in_kernel,
                 STRIDE_ALIGNED=stride_aligned,
                 V_EXACT=v_exact,
+                USE_PTX_TANH=use_ptx_tanh,
                 BLOCK_V=block_v,
                 num_warps=8,
             )

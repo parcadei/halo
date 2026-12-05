@@ -5885,5 +5885,69 @@ def test_gemma4_valid_count_ring_earliest_completed_slot_scan(monkeypatch):
     assert busy_slot.ready.sync_calls == 1
 
 
+def test_softcap_ce_ptx_tanh_guard(monkeypatch):
+    """_supports_ptx_tanh_approx enables tanh.approx.f32 only on native SM90+ CUDA outside TRITON_INTERPRET."""
+    from halo.kernels import softcap_cross_entropy as sce
+
+    assert sce._supports_ptx_tanh_approx(torch.device("cpu")) is False
+
+    monkeypatch.setattr(sce.torch.version, "cuda", "12.8")
+    monkeypatch.setattr(sce.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(sce.torch.cuda, "get_device_capability", lambda _dev: (9, 0))
+    monkeypatch.delenv("TRITON_INTERPRET", raising=False)
+    assert sce._supports_ptx_tanh_approx(torch.device("cuda", 0)) is True
+
+    monkeypatch.setenv("TRITON_INTERPRET", "1")
+    assert sce._supports_ptx_tanh_approx(torch.device("cuda", 0)) is False
+
+    monkeypatch.delenv("TRITON_INTERPRET", raising=False)
+    monkeypatch.setattr(sce.torch.cuda, "get_device_capability", lambda _dev: (8, 9))
+    assert sce._supports_ptx_tanh_approx(torch.device("cuda", 0)) is False
+
+
+def test_gemma4_router_hf_fp32_softmax_topk_and_fork_norm_parity():
+    """gemma4_router_topk_softmax_scale and gemma4_post_attn_fork_norm match HF FP32-softmax-topk and BF16 rounding."""
+    torch.manual_seed(17)
+    n_rows, dim, num_experts, top_k = 16, 64, 32, 8
+    residual = torch.randn(1, n_rows, dim, dtype=torch.bfloat16)
+    attn_out = torch.randn(1, n_rows, dim, dtype=torch.bfloat16)
+    w_post = torch.randn(dim, dtype=torch.bfloat16)
+    w_ffn1 = torch.randn(dim, dtype=torch.bfloat16)
+    w_ffn2 = torch.randn(dim, dtype=torch.bfloat16)
+    w_router = torch.randn(dim, dtype=torch.bfloat16)
+    scalar_root_size = dim**-0.5
+
+    res_mid, _f1, _f2, router_in = gemma4_ops.gemma4_post_attn_fork_norm(
+        residual,
+        attn_out,
+        w_post,
+        w_ffn1,
+        w_ffn2,
+        w_router,
+        scalar_root_size=scalar_root_size,
+    )
+    mid_normed = F.rms_norm(res_mid.float(), (dim,), None, 1e-6).to(torch.bfloat16)
+    expected_router_in = ((mid_normed * w_router) * scalar_root_size).to(torch.bfloat16)
+    assert torch.equal(router_in, expected_router_in)
+
+    scores = torch.randn(n_rows, num_experts, dtype=torch.bfloat16, requires_grad=True)
+    scale = torch.randn(num_experts, dtype=torch.bfloat16, requires_grad=True)
+    w_out, idx_out = gemma4_ops.gemma4_router_topk_softmax_scale(scores, scale, top_k=top_k)
+
+    scores_ref = scores.detach().clone().requires_grad_(True)
+    scale_ref = scale.detach().clone().requires_grad_(True)
+    probs_ref = F.softmax(scores_ref, dim=-1, dtype=torch.float32)
+    topk_w_ref, idx_ref = torch.topk(probs_ref, k=top_k, dim=-1)
+    topk_w_ref = (topk_w_ref / topk_w_ref.sum(dim=-1, keepdim=True)) * scale_ref[idx_ref].float()
+    assert torch.equal(idx_out, idx_ref)
+    assert torch.allclose(w_out, topk_w_ref, atol=1e-6, rtol=1e-5)
+
+    g = torch.randn_like(w_out)
+    w_out.backward(g)
+    topk_w_ref.backward(g)
+    assert torch.allclose(scores.grad.float(), scores_ref.grad.float(), atol=1e-2, rtol=1e-2)
+    assert torch.allclose(scale.grad.float(), scale_ref.grad.float(), atol=1e-2, rtol=1e-2)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
