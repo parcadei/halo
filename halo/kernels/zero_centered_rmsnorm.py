@@ -7,6 +7,8 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.kernels.pdl import pdl_launch_kwargs, triton_pdl_enabled
+
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_SINGLE_PASS_DIM = 16384
 _BWD_MAX_BLOCKS = 256
@@ -68,6 +70,7 @@ def _zero_centered_rmsnorm_fwd_kernel(
     STRIDE_X_SCALE: tl.constexpr,
     BLOCK_N: tl.constexpr,
     ROWS: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     pid = tl.program_id(0).to(tl.int64)
     rows = pid * ROWS + tl.arange(0, ROWS).to(tl.int64)
@@ -80,6 +83,8 @@ def _zero_centered_rmsnorm_fwd_kernel(
     x_row_off = tl.multiple_of(rows * stride_x64, STRIDE_X_SCALE)
     y_row_off = tl.multiple_of(rows * D, D & -D)
 
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     x_f32 = tl.load(x_ptr + x_row_off[:, None] + cols64[None, :], mask=mask, other=0.0).to(tl.float32)
     w_f32 = tl.load(w_ptr + cols64, mask=col_mask, other=0.0).to(tl.float32)
 
@@ -91,6 +96,8 @@ def _zero_centered_rmsnorm_fwd_kernel(
 
     tl.store(y_ptr + y_row_off[:, None] + cols64[None, :], y_f32.to(y_ptr.dtype.element_ty), mask=mask)
     tl.store(rstd_ptr + rows, rstd, mask=row_mask)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit(do_not_specialize=["n_rows", "stride_x_step", "stride_dy_step", "num_blocks"])
@@ -111,6 +118,7 @@ def _zero_centered_rmsnorm_bwd_kernel(
     BLOCK_N: tl.constexpr,
     COMPUTE_DX: tl.constexpr,
     COMPUTE_DW: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     pid64 = pid.to(tl.int64)
@@ -121,6 +129,8 @@ def _zero_centered_rmsnorm_bwd_kernel(
     stride_x64 = (tl.full([], 1, tl.int64) * stride_x_step) * STRIDE_X_SCALE
     stride_dy64 = (tl.full([], 1, tl.int64) * stride_dy_step) * STRIDE_DY_SCALE
 
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     w_scale = 1.0 + tl.load(w_ptr + cols64, mask=col_mask, other=0.0).to(tl.float32)
     dw_acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
 
@@ -147,6 +157,8 @@ def _zero_centered_rmsnorm_bwd_kernel(
     if COMPUTE_DW:
         partial_off = tl.multiple_of(pid64 * D, D & -D) + cols64
         tl.store(partial_dw_ptr + partial_off, dw_acc, mask=col_mask)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def zero_centered_rmsnorm_eager(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -180,6 +192,7 @@ class _ZeroCenteredRMSNormFunction(torch.autograd.Function):
             block_n, rows_per_cta, num_warps = _fwd_launch_config(width)
             stride_x_scale = 8 if stride_x % 8 == 0 else 1
             grid = (triton.cdiv(n_rows, rows_per_cta),)
+            use_pdl = triton_pdl_enabled(x_view.device)
             _zero_centered_rmsnorm_fwd_kernel[grid](
                 x_view,
                 w_c,
@@ -192,7 +205,9 @@ class _ZeroCenteredRMSNormFunction(torch.autograd.Function):
                 STRIDE_X_SCALE=stride_x_scale,
                 BLOCK_N=block_n,
                 ROWS=rows_per_cta,
+                USE_PDL=use_pdl,
                 num_warps=num_warps,
+                **pdl_launch_kwargs(use_pdl),
             )
         ctx.save_for_backward(x_view, w_c, rstd)
         ctx.stride_x = stride_x
@@ -217,6 +232,7 @@ class _ZeroCenteredRMSNormFunction(torch.autograd.Function):
         partial_dw = torch.empty((num_blocks, width), device=w_c.device, dtype=torch.float32) if need_dw else rstd
         stride_x_scale = 8 if ctx.stride_x % 8 == 0 else 1
         stride_dy_scale = 8 if stride_dy % 8 == 0 else 1
+        use_pdl = triton_pdl_enabled(x_view.device)
         _zero_centered_rmsnorm_bwd_kernel[(num_blocks,)](
             x_view,
             w_c,
@@ -234,7 +250,9 @@ class _ZeroCenteredRMSNormFunction(torch.autograd.Function):
             BLOCK_N=block_n,
             COMPUTE_DX=need_dx,
             COMPUTE_DW=need_dw,
+            USE_PDL=use_pdl,
             num_warps=num_warps,
+            **pdl_launch_kwargs(use_pdl),
         )
         out_dx = dx if need_dx else None
         out_dw = partial_dw.sum(dim=0).to(w_c.dtype) if need_dw else None

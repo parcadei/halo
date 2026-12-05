@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import torch
 
+from halo.kernels.pdl import pdl_launch_kwargs, triton_pdl_enabled
+
 try:
     import triton
     import triton.language as tl
@@ -103,6 +105,7 @@ if triton is not None:
         HALF_D: tl.constexpr,
         BLOCK_H: tl.constexpr,
         ROWS: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ):
         pid_r = tl.program_id(0).to(tl.int64)
         pid_h = tl.program_id(1).to(tl.int64)
@@ -120,6 +123,8 @@ if triton is not None:
         q_dim = HQ * D
         kv_dim = HK * D
 
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         if pid_h < HQ + HK:
             b_idx = toks // seq_len
             s_idx = toks % seq_len
@@ -179,6 +184,8 @@ if triton is not None:
             v2 = tl.load(qkv_ptr + src_base + HALF_D + cols64[None, :], mask=mask, other=0.0)
             tl.store(v_out_ptr + dst_base + cols64[None, :], v1.to(v_out_ptr.dtype.element_ty), mask=mask)
             tl.store(v_out_ptr + dst_base + HALF_D + cols64[None, :], v2.to(v_out_ptr.dtype.element_ty), mask=mask)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(
         do_not_specialize=[
@@ -230,6 +237,7 @@ if triton is not None:
         HAS_DK: tl.constexpr,
         HAS_DV: tl.constexpr,
         GRAD_ALIGN: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ):
         """High-parallelism LoRA backward (frozen ``q_norm`` / ``k_norm`` weights): fuses inverse RoPE, Q/K RMSNorm
         backward, and QKV merge straight into contiguous ``d_packed_qkv`` in one HBM pass."""
@@ -249,6 +257,8 @@ if triton is not None:
         q_dim = HQ * D
         kv_dim = HK * D
 
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         if pid_h < HQ:
             dst_base = tl.multiple_of(toks * total_d + pid_h * D, HALF_ALIGN)[:, None]
             if HAS_DQ:
@@ -362,6 +372,8 @@ if triton is not None:
                 z = tl.zeros((ROWS, BLOCK_H), dtype=dqkv_out_ptr.dtype.element_ty)
                 tl.store(dqkv_out_ptr + dst_base + cols64[None, :], z, mask=mask)
                 tl.store(dqkv_out_ptr + dst_base + HALF_D + cols64[None, :], z, mask=mask)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(
         do_not_specialize=[
@@ -419,6 +431,7 @@ if triton is not None:
         COMPUTE_DQW: tl.constexpr,
         COMPUTE_DKW: tl.constexpr,
         GRAD_ALIGN: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ):
         """Full-SFT persistent backward accumulating deterministic per-(block, head) ``q_norm`` / ``k_norm`` weight
         gradients without atomics while writing ``d_packed_qkv`` in the same pass."""
@@ -437,6 +450,8 @@ if triton is not None:
         q_dim = HQ * D
         kv_dim = HK * D
 
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         if pid_h < HQ:
             w1 = tl.load(qw_ptr + cols64, mask=c_mask, other=0.0).to(tl.float32)
             w2 = tl.load(qw_ptr + HALF_D + cols64, mask=c_mask, other=0.0).to(tl.float32)
@@ -571,6 +586,8 @@ if triton is not None:
                     z = tl.zeros((BLOCK_H,), dtype=dqkv_out_ptr.dtype.element_ty)
                     tl.store(dqkv_out_ptr + dst_base + cols64, z, mask=c_mask)
                     tl.store(dqkv_out_ptr + dst_base + HALF_D + cols64, z, mask=c_mask)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
 
 def _bshd_grad_strides(
@@ -692,6 +709,7 @@ class _FusedQkvQkNormRopeFunction(torch.autograd.Function):
 
         if n_tokens > 0:
             grid = (triton.cdiv(n_tokens, _FWD_ROWS), num_q_heads + 2 * num_kv_heads)
+            use_pdl = triton_pdl_enabled(device)
             _fused_qkv_qk_norm_rope_fwd_kernel[grid](
                 qkv_c,
                 qw_c,
@@ -717,7 +735,9 @@ class _FusedQkvQkNormRopeFunction(torch.autograd.Function):
                 HALF_D=half_d,
                 BLOCK_H=block_h,
                 ROWS=_FWD_ROWS,
+                USE_PDL=use_pdl,
                 num_warps=num_warps,
+                **pdl_launch_kwargs(use_pdl),
             )
 
         ctx.save_for_backward(qkv_c, qw_c, kw_c, cos_c, sin_c, q_rstd, k_rstd)
@@ -786,6 +806,7 @@ class _FusedQkvQkNormRopeFunction(torch.autograd.Function):
         out_dqw: torch.Tensor | None = None
         out_dkw: torch.Tensor | None = None
 
+        use_pdl = triton_pdl_enabled(qkv_c.device)
         if not (need_dqw or need_dkw):
             grid = (triton.cdiv(n_tokens, _FWD_ROWS), hq + 2 * hk)
             _fused_qkv_qk_norm_rope_bwd_nodw_kernel[grid](
@@ -822,7 +843,9 @@ class _FusedQkvQkNormRopeFunction(torch.autograd.Function):
                 HAS_DK=has_dk,
                 HAS_DV=has_dv,
                 GRAD_ALIGN=grad_align,
+                USE_PDL=use_pdl,
                 num_warps=num_warps,
+                **pdl_launch_kwargs(use_pdl),
             )
         else:
             num_blocks = min(n_tokens, _BWD_MAX_BLOCKS)
@@ -875,7 +898,9 @@ class _FusedQkvQkNormRopeFunction(torch.autograd.Function):
                 COMPUTE_DQW=bool(need_dqw and has_dq),
                 COMPUTE_DKW=bool(need_dkw and has_dk),
                 GRAD_ALIGN=grad_align,
+                USE_PDL=use_pdl,
                 num_warps=num_warps,
+                **pdl_launch_kwargs(use_pdl),
             )
             if need_dqw:
                 out_dqw = (

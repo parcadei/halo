@@ -14,6 +14,7 @@ import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
 from halo.env import env_flag
+from halo.kernels.pdl import pdl_launch_kwargs, triton_pdl_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -150,6 +151,7 @@ def _glu_fwd_kernel(
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
     ROW_ALIGN: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     # int64, as rows * stride can exceed 2**31.
     row0 = tl.program_id(0).to(tl.int64) * ROWS
@@ -161,6 +163,8 @@ def _glu_fwd_kernel(
     if ROW_ALIGN > 1:
         col_base64 = tl.multiple_of(col_base64, ROW_ALIGN)
     cols64 = col_base64 + base_cols.to(tl.int64)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     for r in tl.static_range(ROWS):
         row = row0 + r
         mask = col_mask & (row < n_rows)
@@ -182,6 +186,8 @@ def _glu_fwd_kernel(
             activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
             out = activated * up_g
         tl.store(out_ptr + out_row + cols64, out, mask=mask)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -205,6 +211,7 @@ def _glu_bwd_kernel(
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
     ROW_ALIGN: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     row0 = tl.program_id(0).to(tl.int64) * ROWS
     base_cols = tl.max_contiguous(tl.arange(0, BLOCK_M), BLOCK_M)
@@ -215,6 +222,8 @@ def _glu_bwd_kernel(
     if ROW_ALIGN > 1:
         col_base64 = tl.multiple_of(col_base64, ROW_ALIGN)
     cols64 = col_base64 + base_cols.to(tl.int64)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     for r in tl.static_range(ROWS):
         row = row0 + r
         mask = col_mask & (row < n_rows)
@@ -253,6 +262,8 @@ def _glu_bwd_kernel(
             dup = dout * activated * up_in
         tl.store(dgate_ptr + dgate_row + cols64, dgate, mask=mask)
         tl.store(dup_ptr + dup_row + cols64, dup, mask=mask)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def _as_rows(t: torch.Tensor) -> torch.Tensor:
@@ -276,6 +287,7 @@ def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> t
     out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
     grid, tile = _glu_launch(n_rows, width)
     row_align = _glu_row_align((gate, up, out), (gate.stride(0), up.stride(0), width), tile["BLOCK_M"])
+    use_pdl = triton_pdl_enabled(gate.device)
     _glu_fwd_kernel[grid](
         gate,
         up,
@@ -287,6 +299,8 @@ def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> t
         **_kernel_args(combine),
         **tile,
         ROW_ALIGN=row_align,
+        USE_PDL=use_pdl,
+        **pdl_launch_kwargs(use_pdl),
     )
     return out
 
@@ -307,6 +321,7 @@ def _glu_backward(
         (gate.stride(0), up.stride(0), width, dgate.stride(0), dup.stride(0)),
         tile["BLOCK_M"],
     )
+    use_pdl = triton_pdl_enabled(gate.device)
     _glu_bwd_kernel[grid](
         gate,
         up,
@@ -322,6 +337,8 @@ def _glu_backward(
         **_kernel_args(combine),
         **tile,
         ROW_ALIGN=row_align,
+        USE_PDL=use_pdl,
+        **pdl_launch_kwargs(use_pdl),
     )
 
 

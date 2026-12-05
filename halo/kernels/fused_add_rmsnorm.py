@@ -8,6 +8,8 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
+from halo.kernels.pdl import pdl_launch_kwargs, triton_pdl_enabled
+
 try:
     import triton
     import triton.language as tl
@@ -58,6 +60,7 @@ if triton is not None:
         ZERO_CENTERED: tl.constexpr,
         BLOCK_N: tl.constexpr,
         ROWS: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ):
         pid = tl.program_id(0).to(tl.int64)
         rows = pid * ROWS + tl.arange(0, ROWS).to(tl.int64)
@@ -68,6 +71,8 @@ if triton is not None:
         cols64 = cols.to(tl.int64)
         offs = tl.multiple_of(rows * D, D & -D)[:, None] + cols64[None, :]
 
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         res_f32 = tl.load(res_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         delta_f32 = tl.load(delta_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         h_cast = (res_f32 + delta_f32).to(h_out_ptr.dtype.element_ty)
@@ -85,6 +90,8 @@ if triton is not None:
 
         tl.store(y_ptr + offs, y_f32.to(y_ptr.dtype.element_ty), mask=mask)
         tl.store(rstd_ptr + rows, rstd, mask=row_mask)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(do_not_specialize=["n_rows", "num_blocks"])
     def _fused_add_rmsnorm_bwd_kernel(
@@ -104,6 +111,7 @@ if triton is not None:
         HAS_DY: tl.constexpr,
         COMPUTE_DX: tl.constexpr,
         COMPUTE_DW: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ):
         pid = tl.program_id(0)
         pid64 = pid.to(tl.int64)
@@ -112,6 +120,8 @@ if triton is not None:
         col_mask = cols < D
         cols64 = cols.to(tl.int64)
 
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         w_f32 = tl.load(w_ptr + cols64, mask=col_mask, other=0.0).to(tl.float32)
         w_scale = (1.0 + w_f32) if ZERO_CENTERED else w_f32
         dw_acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
@@ -143,6 +153,8 @@ if triton is not None:
         if COMPUTE_DW and HAS_DY:
             partial_off = tl.multiple_of(pid64 * D, D & -D) + cols64
             tl.store(partial_dw_ptr + partial_off, dw_acc, mask=col_mask)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(do_not_specialize=["n_rows"])
     def _fused_add_rmsnorm_bwd_nodw_kernel(
@@ -159,6 +171,7 @@ if triton is not None:
         ROWS: tl.constexpr,
         HAS_DH: tl.constexpr,
         HAS_DY: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ):
         """High-parallelism LoRA backward kernel (``weight.requires_grad == False``): zero ``partial_dw`` buffer and
         zero second reduction pass."""
@@ -171,6 +184,8 @@ if triton is not None:
         cols64 = cols.to(tl.int64)
         offs = tl.multiple_of(rows * D, D & -D)[:, None] + cols64[None, :]
 
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         dx_f32 = tl.zeros((ROWS, BLOCK_N), dtype=tl.float32)
         if HAS_DY:
             w_f32 = tl.load(w_ptr + cols64, mask=col_mask, other=0.0).to(tl.float32)
@@ -187,6 +202,8 @@ if triton is not None:
         if HAS_DH:
             dx_f32 += tl.load(dh_out_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         tl.store(dx_ptr + offs, dx_f32.to(dx_ptr.dtype.element_ty), mask=mask)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
 
 def fused_add_rmsnorm_eager(
@@ -267,6 +284,7 @@ class _FusedAddRMSNormFunction(torch.autograd.Function):
         if n_rows > 0:
             block_n, rows_per_cta, num_warps = _fwd_launch_config(width)
             grid = (triton.cdiv(n_rows, rows_per_cta),)
+            use_pdl = triton_pdl_enabled(res_c.device)
             _fused_add_rmsnorm_fwd_kernel[grid](
                 res_c,
                 delta_c,
@@ -280,7 +298,9 @@ class _FusedAddRMSNormFunction(torch.autograd.Function):
                 ZERO_CENTERED=bool(zero_centered),
                 BLOCK_N=block_n,
                 ROWS=rows_per_cta,
+                USE_PDL=use_pdl,
                 num_warps=num_warps,
+                **pdl_launch_kwargs(use_pdl),
             )
 
         ctx.save_for_backward(h_out, w_c, rstd)
@@ -316,6 +336,7 @@ class _FusedAddRMSNormFunction(torch.autograd.Function):
         dx = torch.empty(h_out.shape, device=h_out.device, dtype=h_out.dtype) if need_dx else h_out
         out_dw: torch.Tensor | None = None
 
+        use_pdl = triton_pdl_enabled(h_out.device)
         if not need_dw:
             block_n, rows_per_cta, num_warps = _fwd_launch_config(width)
             grid = (triton.cdiv(n_rows, rows_per_cta),)
@@ -333,7 +354,9 @@ class _FusedAddRMSNormFunction(torch.autograd.Function):
                 ROWS=rows_per_cta,
                 HAS_DH=has_dh,
                 HAS_DY=has_dy,
+                USE_PDL=use_pdl,
                 num_warps=num_warps,
+                **pdl_launch_kwargs(use_pdl),
             )
         else:
             block_n, num_warps = _bwd_launch_config(width)
@@ -356,7 +379,9 @@ class _FusedAddRMSNormFunction(torch.autograd.Function):
                 HAS_DY=has_dy,
                 COMPUTE_DX=need_dx,
                 COMPUTE_DW=True,
+                USE_PDL=use_pdl,
                 num_warps=num_warps,
+                **pdl_launch_kwargs(use_pdl),
             )
             out_dw = partial_dw.sum(dim=0).to(ctx.w_dtype) if has_dy else torch.zeros_like(w_c, dtype=ctx.w_dtype)
 

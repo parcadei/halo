@@ -44,6 +44,10 @@ from halo.kernels.compacted_ce import (
     run_static_compacted_ce,
     warm_compacted_ce_kernels,
 )
+from halo.kernels.dense_swiglu_quack_epilogue import (
+    try_fused_dense_swiglu_mlp,
+    warm_dense_swiglu_quack_epilogue,
+)
 from halo.kernels.fla_launch import (
     patch_fla_l2norm_nb,
     uses_fla_l2norm_fixed_nb,
@@ -1786,8 +1790,9 @@ def _build_fused_qwen3_attn_forward(orig_forward):
 
 
 def _fused_swiglu_mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
-    """Packed frozen-base LoRA Gate+Up feeding ``GluCombine.silu().packed`` (zero split/cat copies), or full-SFT
-    shared-input multi-linear Gate+Up feeding ``GluCombine.silu()``; registers Tier-1 TapeSAC replay when active."""
+    """Packed frozen-base LoRA Gate+Up feeding ``GluCombine.silu().packed`` (zero split/cat copies), SM90 dense
+    QuACK EVT SwiGLU MLP (dropping saved ``act [T, I]``), or full-SFT shared-input multi-linear Gate+Up feeding
+    ``GluCombine.silu()``; registers Tier-1 TapeSAC replay when active."""
     projs = (self.gate_proj, self.up_proj)
     packed_gu = try_fused_packed_lora_linear(self, "_halo_packed_gate_up", projs, x, return_packed=True)
     if packed_gu is not None:
@@ -1795,6 +1800,9 @@ def _fused_swiglu_mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
         if active_tape_sac_region() is not None:
             register_tape_sac_replay(act, _SILU_COMBINE.packed, (packed_gu,))
         return self.down_proj(act)
+    dense_out = try_fused_dense_swiglu_mlp(self.gate_proj, self.up_proj, self.down_proj, x)
+    if dense_out is not None:
+        return dense_out
     multi_gu = try_fused_multi_linear(projs, x)
     if multi_gu is not None:
         gate, up = multi_gu
@@ -2338,6 +2346,33 @@ def warm_qwen3_5_kernels(model: nn.Module) -> None:
         cuda_dev = next((p.device for p in model.parameters() if p.is_cuda), None)
         if cuda_dev is not None:
             warm_fused_grad_norm_kernels(cuda_dev)
+        dense_swiglu_layouts: set[tuple[int, int, torch.dtype, torch.device]] = set()
+        for mod in model.modules():
+            gp = getattr(mod, "gate_proj", None)
+            up = getattr(mod, "up_proj", None)
+            dp = getattr(mod, "down_proj", None)
+            if (
+                type(gp) is nn.Linear
+                and type(up) is nn.Linear
+                and type(dp) is nn.Linear
+                and gp.bias is None
+                and up.bias is None
+                and dp.bias is None
+                and gp.weight.is_cuda
+                and not _is_dtensor(gp.weight)
+                and gp.weight.ndim == 2
+                and up.weight.shape == gp.weight.shape
+                and dp.weight.shape == (gp.weight.shape[1], gp.weight.shape[0])
+            ):
+                act_fn = getattr(mod, "act_fn", None)
+                if act_fn is None or is_silu_activation(act_fn):
+                    warm_dt = torch.bfloat16 if gp.weight.dtype == torch.float32 else gp.weight.dtype
+                    if warm_dt in _LORA_FAST_DTYPES:
+                        dense_swiglu_layouts.add(
+                            (int(gp.weight.shape[1]), int(gp.weight.shape[0]), warm_dt, gp.weight.device)
+                        )
+        for hidden_dim, inter_dim, warm_dt, dev in sorted(dense_swiglu_layouts, key=str):
+            warm_dense_swiglu_quack_epilogue(hidden_dim, inter_dim, warm_dt, dev)
         warm_qwen3_5_sonic_moe_kernels(model)
 
 
