@@ -639,6 +639,13 @@ def _gpt_oss_decoder_layer_forward(
     position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
     **kwargs,
 ) -> torch.Tensor:
+    if not hasattr(self.mlp, "_halo_layer_idx"):
+        attn = getattr(self, "self_attn", None)
+        if attn is not None and hasattr(attn, "layer_idx"):
+            self.mlp._halo_layer_idx = int(attn.layer_idx)
+            cfg = getattr(attn, "config", None)
+            if cfg is not None and hasattr(cfg, "num_hidden_layers"):
+                self.mlp._halo_num_layers = int(cfg.num_hidden_layers)
     runner = active_static_graph_runner()
     layer_idx = runner.layer_index(self) if runner is not None else None
     if (

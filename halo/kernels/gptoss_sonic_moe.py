@@ -35,6 +35,15 @@ from halo.kernels.gptoss_quack_epilogue import (
     run_gptoss_dx2_dswiglu_epilogue,
     run_gptoss_fc1_swiglu_epilogue,
 )
+from halo.kernels.lowp.sm90_fp8_moe import (
+    fused_gptoss_glu_bias_quantize_rowwise_fp8,
+    should_use_sm90_fp8_moe,
+    sm90_fp8_grouped_mm_dx1,
+    sm90_fp8_grouped_mm_dx2,
+    sm90_fp8_grouped_mm_fc1,
+    sm90_fp8_grouped_mm_prequant,
+    sm90_fp8_moe_backward_mode,
+)
 from halo.kernels.moe_route_sort import sort_routing_by_expert_sonic
 from halo.optimizers.adamw_bf16 import wait_for_pipelined_layer
 from halo.runtime.ranks import is_global_main_process
@@ -3084,6 +3093,7 @@ def _sonic_expert_forward_body(
     remat_gate_up: bool = False,
     plan: _QuackBackendPlan | None = None,
     epi_bundle: Any = _UNSET,
+    owner: Any = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor | None,
@@ -3146,76 +3156,89 @@ def _sonic_expert_forward_body(
             n_sorted=n_sorted,
         )
 
+    use_fp8_moe = should_use_sm90_fp8_moe(
+        owner, n_sorted, num_experts, hidden_dim, width, device=x_slice.device, dtype=output_dtype
+    )
     gated_buf = arena.get("gated_fwd", n_sorted, width, device=x_slice.device, dtype=output_dtype) if arena else None
     preact_has_bias = False
-    if epi_bundle is not None and remat_gate_up and epi_bundle.fwd_no_d is not None:
-        gate_up, gated = run_gptoss_fc1_swiglu_epilogue(
-            epi_bundle.fwd_no_d,
-            x_slice,
-            w1_c,
-            b1,
-            cu_offs,
-            a_idx_i32,
-            store_preact=False,
-            postact_out=gated_buf,
+    if use_fp8_moe:
+        gate_up = sm90_fp8_grouped_mm_fc1(x_slice, w1_c, offs_i32, a_idx=a_idx_i32, out_dtype=output_dtype)
+        act_fp8, act_scale = fused_gptoss_glu_bias_quantize_rowwise_fp8(
+            gate_up, b1, sorted_expert_ids, alpha, limit, interleaved=interleaved
         )
-    elif epi_bundle is not None and epi_bundle.fwd_store_d is not None:
-        gate_up, gated = run_gptoss_fc1_swiglu_epilogue(
-            epi_bundle.fwd_store_d,
-            x_slice,
-            w1_c,
-            b1,
-            cu_offs,
-            a_idx_i32,
-            store_preact=True,
-            postact_out=gated_buf,
-        )
+        down_out = sm90_fp8_grouped_mm_prequant(act_fp8, act_scale, w2_c, offs_i32, out_dtype=output_dtype)
+        del act_fp8, act_scale
         if remat_gate_up:
             gate_up = None
-        else:
-            preact_has_bias = b1 is not None
     else:
-        gate_up = sonic_varlen_m_gemm(
-            x_slice,
-            w1_c,
+        if epi_bundle is not None and remat_gate_up and epi_bundle.fwd_no_d is not None:
+            gate_up, gated = run_gptoss_fc1_swiglu_epilogue(
+                epi_bundle.fwd_no_d,
+                x_slice,
+                w1_c,
+                b1,
+                cu_offs,
+                a_idx_i32,
+                store_preact=False,
+                postact_out=gated_buf,
+            )
+        elif epi_bundle is not None and epi_bundle.fwd_store_d is not None:
+            gate_up, gated = run_gptoss_fc1_swiglu_epilogue(
+                epi_bundle.fwd_store_d,
+                x_slice,
+                w1_c,
+                b1,
+                cu_offs,
+                a_idx_i32,
+                store_preact=True,
+                postact_out=gated_buf,
+            )
+            if remat_gate_up:
+                gate_up = None
+            else:
+                preact_has_bias = b1 is not None
+        else:
+            gate_up = sonic_varlen_m_gemm(
+                x_slice,
+                w1_c,
+                offs_i32,
+                cu_offs,
+                A_idx_i32=a_idx_i32,
+                lpt_perm=lpt_perm,
+                mode=quack_mode,
+                plan=plan,
+                op_kind="fc1",
+            )
+            cast_bf16_b1 = gate_up.dtype == torch.bfloat16 and (b1 is None or b1.dtype == torch.bfloat16)
+            gated = _sonic_glu_bias_fwd(
+                gate_up,
+                b1,
+                sorted_expert_ids,
+                alpha,
+                limit,
+                cast_bf16_b1,
+                out=gated_buf,
+                interleaved=interleaved,
+            )
+            if remat_gate_up:
+                gate_up = None
+
+        down_buf = (
+            arena.get("down_out_fwd", n_sorted, hidden_dim, device=gated.device, dtype=gated.dtype) if arena else None
+        )
+        down_out = sonic_varlen_m_gemm(
+            gated,
+            w2_c,
             offs_i32,
             cu_offs,
-            A_idx_i32=a_idx_i32,
+            A_idx_i32=None,
             lpt_perm=lpt_perm,
             mode=quack_mode,
+            out=down_buf,
             plan=plan,
-            op_kind="fc1",
+            op_kind="fc2",
         )
-        cast_bf16_b1 = gate_up.dtype == torch.bfloat16 and (b1 is None or b1.dtype == torch.bfloat16)
-        gated = _sonic_glu_bias_fwd(
-            gate_up,
-            b1,
-            sorted_expert_ids,
-            alpha,
-            limit,
-            cast_bf16_b1,
-            out=gated_buf,
-            interleaved=interleaved,
-        )
-        if remat_gate_up:
-            gate_up = None
-
-    down_buf = (
-        arena.get("down_out_fwd", n_sorted, hidden_dim, device=gated.device, dtype=gated.dtype) if arena else None
-    )
-    down_out = sonic_varlen_m_gemm(
-        gated,
-        w2_c,
-        offs_i32,
-        cu_offs,
-        A_idx_i32=None,
-        lpt_perm=lpt_perm,
-        mode=quack_mode,
-        out=down_buf,
-        plan=plan,
-        op_kind="fc2",
-    )
-    del gated
+        del gated
     cast_bf16_b2 = down_out.dtype == torch.bfloat16 and (b2 is None or b2.dtype == torch.bfloat16)
     out = _sonic_unpermute_fwd(down_out, b2, sorted_weights, sorted_expert_ids, inv_map, wire_hidden, cast_bf16_b2)
     del down_out
@@ -3256,6 +3279,7 @@ def _sonic_expert_backward_dx_and_db(
     preact_has_bias: bool = False,
     plan: _QuackBackendPlan | None = None,
     epi_bundle: Any = _UNSET,
+    owner: Any = None,
 ) -> tuple[
     torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None
 ]:
@@ -3294,12 +3318,20 @@ def _sonic_expert_backward_dx_and_db(
             n_sorted=n_sorted,
         )
 
+    use_fp8_moe = should_use_sm90_fp8_moe(
+        owner, n_sorted, num_experts, hidden_dim, width, device=go_c.device, dtype=output_dtype
+    )
+    use_fp8_bwd = use_fp8_moe and sm90_fp8_moe_backward_mode() == "dgrad"
+
     # Selective FC1-only rematerialization (zero comm, zero attention recompute) when forward dropped gate_up.
     if gate_up is None:
         x_slice = recv_x[:, :hidden_dim]
         if x_slice.dtype != output_dtype:
             x_slice = x_slice.to(output_dtype)
-        if (
+        if use_fp8_moe:
+            gate_up = sm90_fp8_grouped_mm_fc1(x_slice, w1_c, offs_i32, a_idx=a_idx_i32, out_dtype=output_dtype)
+            preact_has_bias = False
+        elif (
             epi_bundle is not None
             and epi_bundle.fwd_store_d is not None
             and epi_bundle.bwd_dx2 is not None
@@ -3338,7 +3370,12 @@ def _sonic_expert_backward_dx_and_db(
         else None
     )
 
-    use_fused_bwd_epi = epi_bundle is not None and epi_bundle.bwd_dx2 is not None and (b1 is None or preact_has_bias)
+    use_fused_bwd_epi = (
+        (not use_fp8_bwd)
+        and epi_bundle is not None
+        and epi_bundle.bwd_dx2 is not None
+        and (b1 is None or preact_has_bias)
+    )
     if use_fused_bwd_epi:
         # Fused SM90 WGMMA dX2 + clamped dSwiGLU + A' + dscore + db1 (eliminates da_tilde HBM trip + Triton dGLU).
         dh, a_prime, ds_act, db1_raw = run_gptoss_dx2_dswiglu_epilogue(
@@ -3373,23 +3410,28 @@ def _sonic_expert_backward_dx_and_db(
             grad_sorted_w = ds_total if ds_total.dtype == sorted_weights.dtype else ds_total.to(sorted_weights.dtype)
     else:
         # B1: unscaled dA_tilde = dO[tok(i)] @ W2^T (zero grad_expert buffer).
-        da_buf = (
-            arena.get(f"da_tilde{slot_suffix}", n_sorted, width, device=go_c.device, dtype=go_c.dtype)
-            if arena
-            else None
-        )
-        da_tilde = sonic_varlen_m_gemm(
-            go_c[:, :hidden_dim],
-            w2_c.transpose(-1, -2),
-            offs_i32,
-            cu_offs,
-            A_idx_i32=a_idx_i32,
-            lpt_perm=lpt_perm,
-            mode=quack_mode,
-            out=da_buf,
-            plan=plan,
-            op_kind="dx2",
-        )
+        if use_fp8_bwd:
+            da_tilde = sm90_fp8_grouped_mm_dx2(
+                go_c[:, :hidden_dim], w2_c, offs_i32, a_idx=a_idx_i32, out_dtype=output_dtype
+            )
+        else:
+            da_buf = (
+                arena.get(f"da_tilde{slot_suffix}", n_sorted, width, device=go_c.device, dtype=go_c.dtype)
+                if arena
+                else None
+            )
+            da_tilde = sonic_varlen_m_gemm(
+                go_c[:, :hidden_dim],
+                w2_c.transpose(-1, -2),
+                offs_i32,
+                cu_offs,
+                A_idx_i32=a_idx_i32,
+                lpt_perm=lpt_perm,
+                mode=quack_mode,
+                out=da_buf,
+                plan=plan,
+                op_kind="dx2",
+            )
 
         shared_partial_ds: torch.Tensor | None = None
         partial_ds_bias_out: torch.Tensor | None = None
@@ -3448,23 +3490,26 @@ def _sonic_expert_backward_dx_and_db(
     # B4: dX_sorted = dH @ W1^T -> atomic-free gather_reduce(inv_map).
     dx_recv = None
     if need_dx:
-        dx_sorted_buf = (
-            arena.get(f"dx_sorted{slot_suffix}", n_sorted, hidden_dim, device=dh.device, dtype=dh.dtype)
-            if arena
-            else None
-        )
-        dx_sorted = sonic_varlen_m_gemm(
-            dh,
-            w1_c.transpose(-1, -2),
-            offs_i32,
-            cu_offs,
-            A_idx_i32=None,
-            lpt_perm=lpt_perm,
-            mode=quack_mode,
-            out=dx_sorted_buf,
-            plan=plan,
-            op_kind="dx1",
-        )
+        if use_fp8_bwd:
+            dx_sorted = sm90_fp8_grouped_mm_dx1(dh, w1_c, offs_i32, out_dtype=dh.dtype)
+        else:
+            dx_sorted_buf = (
+                arena.get(f"dx_sorted{slot_suffix}", n_sorted, hidden_dim, device=dh.device, dtype=dh.dtype)
+                if arena
+                else None
+            )
+            dx_sorted = sonic_varlen_m_gemm(
+                dh,
+                w1_c.transpose(-1, -2),
+                offs_i32,
+                cu_offs,
+                A_idx_i32=None,
+                lpt_perm=lpt_perm,
+                mode=quack_mode,
+                out=dx_sorted_buf,
+                plan=plan,
+                op_kind="dx1",
+            )
         dx_recv = _sonic_gather_reduce_dx(dx_sorted, inv_map, wire_hidden)
         del dx_sorted
     return dx_recv, grad_sorted_w, dh, a_prime, db1, db2
@@ -3642,6 +3687,7 @@ class GptOssSonicExpertFFN(torch.autograd.Function):
                 remat_gate_up=remat,
                 plan=plan,
                 epi_bundle=epi_bundle,
+                owner=owner,
             )
         )
         ctx.hidden_dim = hidden_dim
@@ -3726,6 +3772,7 @@ class GptOssSonicExpertFFN(torch.autograd.Function):
             preact_has_bias=ctx.preact_has_bias,
             plan=ctx.plan,
             epi_bundle=ctx.epi_bundle,
+            owner=ctx.owner,
         )
         dw1, dw2 = _sonic_expert_backward_dw(
             grad_out,
@@ -3953,6 +4000,7 @@ def _run_sonic_wave_compute(
             remat_gate_up=remat,
             plan=plan,
             epi_bundle=epi_bundle,
+            owner=owner,
         )
     )
     meta = (
@@ -4322,6 +4370,7 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
                 preact_has_bias=ctx.preact_has_bias,
                 plan=ctx.plan,
                 epi_bundle=ctx.epi_bundle,
+                owner=owner,
             )
 
             grad_recv_w = _pack_grad_recv_weights(grad_sw, dest, ctx.recv_weights_shape) if need_ds else None
@@ -4499,6 +4548,7 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
                 preact_has_bias=pre_bias0,
                 plan=plan0,
                 epi_bundle=epi0,
+                owner=owner,
             )
             grad_rw0 = _pack_grad_recv_weights(grad_sw0, dest0, rw_shape0) if need_ds else None
             del grad_sw0
@@ -4546,6 +4596,7 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
                 preact_has_bias=pre_bias1,
                 plan=plan1,
                 epi_bundle=epi1,
+                owner=owner,
             )
             grad_rw1 = _pack_grad_recv_weights(grad_sw1, dest1, rw_shape1) if need_ds else None
             del grad_sw1
