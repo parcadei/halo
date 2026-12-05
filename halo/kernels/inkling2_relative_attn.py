@@ -2588,14 +2588,25 @@ if triton is not None:
         WRITE_DV: tl.constexpr = True,
         ALIGNED_BIAS: tl.constexpr = False,
         USE_TMA: tl.constexpr = False,
+        REORDER: tl.constexpr = False,
     ):
-        """GQA-parallel per-query-head ``dK_hq``/``dV_hq`` backward launching ``(cdiv(S, BN), B * H_Q)`` CTAs
+        """GQA-parallel ``dK_hq``/``dV_hq`` backward with one CTA per K tile, batch row, and query head
         (eliminating the serial ``G`` loop, keeping ``K/V`` L2-shared across peer heads, using direct RS-WGMMA
         transposed ``qkT``/``dpT``, hoisted incremental pointers, and optional SM90 TMA)."""
-        k_blk = tl.program_id(0)
-        bh = tl.program_id(1)
-        b = (bh // H_Q).to(tl.int64)
-        h = (bh % H_Q).to(tl.int64)
+        if REORDER:
+            # Do not restart the long causal suffixes at each head.
+            pid = tl.program_id(0)
+            b = tl.program_id(1)
+            k_blk = pid // H_Q
+            h = pid % H_Q
+            bh = b * H_Q + h
+        else:
+            k_blk = tl.program_id(0)
+            bh = tl.program_id(1)
+            b = bh // H_Q
+            h = bh % H_Q
+        b = b.to(tl.int64)
+        h = h.to(tl.int64)
         h_kv = h // G
 
         k0 = k_blk * BN
@@ -5052,6 +5063,9 @@ def _launch_local_bwd(
     dk_hq: torch.Tensor | None = None
     dv_hq: torch.Tensor | None = None
     if use_split_q and (needs_k or needs_v):
+        reorder_dkv = env_flag("HALO_INKLING2_DKV_REORDER_GRID")
+        k_blocks = triton.cdiv(seq_len, dk_bn)
+        dkv_grid = (k_blocks * h_q, b_size) if reorder_dkv else (k_blocks, b_size * h_q)
         hq_k_dtype = torch.float32 if (multi_chunk or key.dtype == torch.float32) else key.dtype
         hq_v_dtype = torch.float32 if (multi_chunk or value.dtype == torch.float32) else value.dtype
         if needs_k:
@@ -5219,7 +5233,7 @@ def _launch_local_bwd(
             if use_split_q:
                 dk_hq_arg = dk_hq if dk_hq is not None else grad_out
                 dv_hq_arg = dv_hq if dv_hq is not None else grad_out
-                _rel_attn_bwd_dk_dv_split_q_kernel[(triton.cdiv(seq_len, dk_bn), b_size * h_q)](
+                _rel_attn_bwd_dk_dv_split_q_kernel[dkv_grid](
                     query,
                     key,
                     value,
@@ -5272,6 +5286,7 @@ def _launch_local_bwd(
                     WRITE_DV=needs_v,
                     ALIGNED_BIAS=use_aligned,
                     USE_TMA=run_tma_dk,
+                    REORDER=reorder_dkv,
                     num_warps=dk_warps,
                     num_stages=dk_stages,
                 )
