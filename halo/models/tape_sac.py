@@ -105,6 +105,7 @@ _CGROUP_UNLIMITED_SENTINEL = 1 << 60
 _ENV_VAR = "HALO_TAPE_SAC"
 _OFFLOAD_ENV_VAR = "HALO_TAPE_SAC_OFFLOAD"
 _LAMINAR_DP_ENV_VAR = "HALO_TAPE_SAC_LAMINAR_DP"
+_INVERTED_TIER2_ENV_VAR = "HALO_MUSE_GLIMMER_INVERTED_TIER2"
 _CONTROLLER_ATTR = "_halo_tape_sac_controller"
 _TIER_ATTR = "_halo_tape_sac_tier"
 _OFFLOAD_SLOT_ATTR = "_halo_tape_sac_offload_slot"
@@ -327,6 +328,33 @@ def tape_sac_offload_env_enabled() -> bool:
 def tape_sac_laminar_dp_env_enabled() -> bool:
     """Whether ``HALO_TAPE_SAC_LAMINAR_DP`` enables the exact laminar LIFO DP planner (disabled by default)."""
     return env_flag(_LAMINAR_DP_ENV_VAR, default=False)
+
+
+def muse_glimmer_inverted_tier2_env_enabled() -> bool:
+    """Whether ``HALO_MUSE_GLIMMER_INVERTED_TIER2`` inverts ``TIER_2`` to checkpoint Attention and retain MLP."""
+    return env_flag(_INVERTED_TIER2_ENV_VAR, default=False)
+
+
+def _tier2_profile(
+    reading: CalibrationReading,
+    *,
+    delta_t1: int,
+    v_attn: float,
+    v_t1: float,
+    inverted_tier2: bool,
+) -> tuple[int, float]:
+    """Return ``(delta_t2_bytes, work_saved_frac)`` for standard or attention-checkpointed inverted ``TIER_2``."""
+    delta_t2_attn = max(0, min(reading.layer_t2_bytes, reading.layer_t1_bytes) - reading.layer_input_bytes)
+    if inverted_tier2:
+        # Inverted Tier-2 checkpoints Attention (freeing delta_t2_attn) and retains MLP under Tier-1 eviction
+        # (plus one layer-input residual saved at the Attention checkpoint boundary).
+        delta_t2 = (
+            min(delta_t1, max(0, delta_t1 - delta_t2_attn) + reading.layer_input_bytes)
+            if delta_t2_attn > 0
+            else delta_t1
+        )
+        return delta_t2, max(0.0, v_t1 - v_attn)
+    return delta_t2_attn, v_attn
 
 
 def active_tape_sac_region() -> TapeSACRegion | None:
@@ -1703,7 +1731,6 @@ def _resolve_tape_sac_plan_laminar_dp(
 
     delta_t0 = max(0, reading.layer_t0_bytes - reading.layer_input_bytes)
     delta_t1 = max(0, min(reading.layer_t1_bytes, reading.layer_t0_bytes) - reading.layer_input_bytes)
-    delta_t2 = max(0, min(reading.layer_t2_bytes, reading.layer_t1_bytes) - reading.layer_input_bytes)
 
     if extra_budget == 0 or delta_t0 == 0:
         return TapeSACPlan(
@@ -1721,10 +1748,17 @@ def _resolve_tape_sac_plan_laminar_dp(
     )
     v_t1 = DEFAULT_TIER1_WORK_FRAC
     v_off = DEFAULT_TIER1_OFFLOAD_WORK_FRAC
+    delta_t2, v_t2 = _tier2_profile(
+        reading,
+        delta_t1=delta_t1,
+        v_attn=v_attn,
+        v_t1=v_t1,
+        inverted_tier2=muse_glimmer_inverted_tier2_env_enabled(),
+    )
 
     cost_t0 = 0.0
     cost_t1 = max(0.0, 1.0 - v_t1)
-    cost_t2 = max(0.0, 1.0 - v_attn)
+    cost_t2 = max(0.0, 1.0 - v_t2)
     cost_off = max(0.0, 1.0 - v_off)
     cost_tf = 1.0
 
@@ -1939,7 +1973,6 @@ def resolve_tape_sac_plan(
 
     delta_t0 = max(0, reading.layer_t0_bytes - reading.layer_input_bytes)
     delta_t1 = max(0, min(reading.layer_t1_bytes, reading.layer_t0_bytes) - reading.layer_input_bytes)
-    delta_t2 = max(0, min(reading.layer_t2_bytes, reading.layer_t1_bytes) - reading.layer_input_bytes)
 
     if extra_budget == 0 or delta_t0 == 0:
         tiers = (LayerTier.TIER_F,) * num_layers
@@ -1957,9 +1990,16 @@ def resolve_tape_sac_plan(
         else (DEFAULT_EP_ATTN_WORK_FRAC if is_ep else DEFAULT_DENSE_ATTN_WORK_FRAC)
     )
     v_t1 = DEFAULT_TIER1_WORK_FRAC
+    delta_t2, v_t2 = _tier2_profile(
+        reading,
+        delta_t1=delta_t1,
+        v_attn=v_attn,
+        v_t1=v_t1,
+        inverted_tier2=muse_glimmer_inverted_tier2_env_enabled(),
+    )
 
     # Check whether Tier-2 lies strictly above the (F -> 1) chord on the (bytes, work_saved) upper convex hull.
-    use_t2_first = allow_tier2 and delta_t2 > 0 and delta_t2 < delta_t1 and (v_attn * delta_t1) > (v_t1 * delta_t2)
+    use_t2_first = allow_tier2 and delta_t2 > 0 and delta_t2 < delta_t1 and (v_t2 * delta_t1) > (v_t1 * delta_t2)
 
     n0 = 0
     n1 = 0
@@ -2079,8 +2119,8 @@ def resolve_tape_sac_plan(
 
         if n_off > 0:
             v_off = DEFAULT_TIER1_OFFLOAD_WORK_FRAC
-            w_hbm = n0 * 1.0 + n1 * v_t1 + n2 * v_attn
-            w_off = n1_o * v_t1 + n_off * v_off + n2_o * v_attn
+            w_hbm = n0 * 1.0 + n1 * v_t1 + n2 * v_t2
+            w_off = n1_o * v_t1 + n_off * v_off + n2_o * v_t2
             if w_off > w_hbm + 1e-6:
                 extra_o = staging_overhead + n1_o * delta_t1 + n_off * delta_t1_off + n2_o * delta_t2
                 if nf_o == 0 and n2_o == 0:
@@ -2250,6 +2290,115 @@ def can_checkpoint_subblock(layer: nn.Module, tensor_arg: torch.Tensor) -> bool:
     if tensor_arg.requires_grad:
         return True
     return _declares_non_reentrant(ckpt)
+
+
+def _run_attn_subblock(
+    layer: nn.Module,
+    hidden_states: torch.Tensor,
+    *,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+    attention_mask: torch.Tensor | None = None,
+    position_ids: torch.LongTensor | None = None,
+    cache=None,
+    post_attn_add_fn: Callable[[nn.Module, torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    attn_kwargs: dict[str, Any] | None = None,
+) -> torch.Tensor:
+    residual = hidden_states
+    x_norm = layer.input_layernorm(residual)
+    attn_out, _ = layer.self_attn(
+        hidden_states=x_norm,
+        position_embeddings=position_embeddings,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        cache=cache,
+        **(attn_kwargs or {}),
+    )
+    if post_attn_add_fn is not None:
+        return post_attn_add_fn(layer.post_attention_layernorm, residual, attn_out)
+    return residual + layer.post_attention_layernorm(attn_out)
+
+
+def _run_mlp_subblock(
+    layer: nn.Module,
+    residual: torch.Tensor,
+    *,
+    post_ffn_add_fn: Callable[[nn.Module, torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+) -> torch.Tensor:
+    hidden_states = layer.pre_feedforward_layernorm(residual)
+    hidden_states = layer.mlp(hidden_states)
+    if post_ffn_add_fn is not None:
+        return post_ffn_add_fn(layer.post_feedforward_layernorm, residual, hidden_states)
+    return residual + layer.post_feedforward_layernorm(hidden_states)
+
+
+def run_tier2_subblock_forward(
+    layer: nn.Module,
+    hidden_states: torch.Tensor,
+    *,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+    attention_mask: torch.Tensor | None = None,
+    position_ids: torch.LongTensor | None = None,
+    cache=None,
+    inverted: bool = False,
+    post_norm_add_fn: Callable[[nn.Module, torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    register_norm_recipe_fn: Callable[[TapeSACRegion, nn.Module, torch.Tensor, torch.Tensor], None] | None = None,
+    **kwargs,
+) -> torch.Tensor:
+    """Execute a 4-norm decoder layer under ``LayerTier.TIER_2``.
+
+    When ``inverted=False`` (default), Attention runs uncheckpointed under ``TapeSACRegion`` eviction and the MLP
+    sub-block is checkpointed. When ``inverted=True``, Attention is checkpointed and the MLP sub-block runs
+    uncheckpointed under ``TapeSACRegion`` eviction to avoid recomputing frozen-base MLP GEMMs.
+    """
+    if inverted:
+        attn_fn = functools.partial(
+            _run_attn_subblock,
+            layer,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            post_attn_add_fn=post_norm_add_fn,
+            attn_kwargs=kwargs,
+        )
+        if cache is None and can_checkpoint_subblock(layer, hidden_states):
+            residual = layer._gradient_checkpointing_func(attn_fn, hidden_states)
+        else:
+            residual = attn_fn(hidden_states)
+        with TapeSACRegion(dry_run=False) as region:
+            region.mark_kept(residual)
+            x_mlp = layer.pre_feedforward_layernorm(residual)
+            if register_norm_recipe_fn is not None:
+                register_norm_recipe_fn(region, layer.pre_feedforward_layernorm, residual, x_mlp)
+            mlp_out = layer.mlp(x_mlp)
+            region.register_offload(mlp_out)
+            if post_norm_add_fn is not None:
+                return post_norm_add_fn(layer.post_feedforward_layernorm, residual, mlp_out)
+            return residual + layer.post_feedforward_layernorm(mlp_out)
+
+    with TapeSACRegion(dry_run=False) as region:
+        residual = hidden_states
+        region.mark_kept(residual)
+        x_norm = layer.input_layernorm(residual)
+        if register_norm_recipe_fn is not None:
+            register_norm_recipe_fn(region, layer.input_layernorm, residual, x_norm)
+        attn_out, _ = layer.self_attn(
+            hidden_states=x_norm,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            **kwargs,
+        )
+        region.end_subblock()
+        if post_norm_add_fn is not None:
+            residual = post_norm_add_fn(layer.post_attention_layernorm, residual, attn_out)
+        else:
+            residual = residual + layer.post_attention_layernorm(attn_out)
+    mlp_fn = functools.partial(_run_mlp_subblock, layer, post_ffn_add_fn=post_norm_add_fn)
+    if can_checkpoint_subblock(layer, residual):
+        return layer._gradient_checkpointing_func(mlp_fn, residual)
+    return mlp_fn(residual)
 
 
 def _supports_offload_reordering(layers: list[GradientCheckpointingLayer]) -> bool:

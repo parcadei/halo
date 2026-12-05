@@ -56,10 +56,11 @@ from halo.models.tape_sac import (
     active_calibration_probe,
     active_tape_sac_controller,
     active_tape_sac_region,
-    can_checkpoint_subblock,
     get_tape_sac_controller,
     infer_batch_tokens,
     layer_tape_sac_tier,
+    muse_glimmer_inverted_tier2_env_enabled,
+    run_tier2_subblock_forward,
 )
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
@@ -490,15 +491,12 @@ def _register_glimmer_centered_norm_recipe(
     )
 
 
-def _run_glimmer_mlp_subblock(layer: nn.Module, residual: torch.Tensor) -> torch.Tensor:
-    hidden_states = layer.pre_feedforward_layernorm(residual)
-    hidden_states = layer.mlp(hidden_states)
-    post_ffn_norm = layer.post_feedforward_layernorm
-    if _supports_centered_norm_add(post_ffn_norm, residual, hidden_states):
-        return centered_rms_norm_residual_add(
-            residual, hidden_states, post_ffn_norm.weight, post_ffn_norm.eps, add_in_weight_dtype=False
-        )
-    return residual + post_ffn_norm(hidden_states)
+def _glimmer_post_norm_residual_add(
+    norm: nn.Module, residual: torch.Tensor, sublayer_out: torch.Tensor
+) -> torch.Tensor:
+    if _supports_centered_norm_add(norm, residual, sublayer_out):
+        return centered_rms_norm_residual_add(residual, sublayer_out, norm.weight, norm.eps, add_in_weight_dtype=False)
+    return residual + norm(sublayer_out)
 
 
 def _can_use_glimmer_graph_split(
@@ -960,35 +958,21 @@ def _build_decoder_layer_forward(upstream):
         if cal_ctx is None and ctrl is not None and tier != LayerTier.TIER_F:
             tier = ctrl.maybe_trigger_emergency_brake(self)
 
-        # Tier-2: Attention uncheckpointed under Tier-1 eviction; MLP sub-block checkpointed via scoped checkpoint.
+        # Tier-2: sub-block selective checkpointing (MLP-checkpointed by default, or Attention-checkpointed when
+        # ``HALO_MUSE_GLIMMER_INVERTED_TIER2=1``).
         if cal_ctx is None and tier == LayerTier.TIER_2 and self.training and torch.is_grad_enabled():
-            with TapeSACRegion(dry_run=False) as region:
-                residual = hidden_states
-                region.mark_kept(residual)
-                x_norm = self.input_layernorm(residual)
-                _register_glimmer_centered_norm_recipe(region, self.input_layernorm, residual, x_norm)
-                attn_out, _ = self.self_attn(
-                    hidden_states=x_norm,
-                    position_embeddings=position_embeddings,
-                    attention_mask=attention_mask,
-                    position_ids=position_ids,
-                    cache=cache,
-                    **kwargs,
-                )
-                region.end_subblock()
-                post_attn_norm = self.post_attention_layernorm
-                if _supports_centered_norm_add(post_attn_norm, residual, attn_out):
-                    residual = centered_rms_norm_residual_add(
-                        residual, attn_out, post_attn_norm.weight, post_attn_norm.eps, add_in_weight_dtype=False
-                    )
-                else:
-                    residual = residual + post_attn_norm(attn_out)
-            if can_checkpoint_subblock(self, residual):
-                output = self._gradient_checkpointing_func(
-                    functools.partial(_run_glimmer_mlp_subblock, self), residual
-                )
-            else:
-                output = _run_glimmer_mlp_subblock(self, residual)
+            output = run_tier2_subblock_forward(
+                self,
+                hidden_states,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inverted=muse_glimmer_inverted_tier2_env_enabled(),
+                post_norm_add_fn=_glimmer_post_norm_residual_add,
+                register_norm_recipe_fn=_register_glimmer_centered_norm_recipe,
+                **kwargs,
+            )
             if ctrl is not None:
                 ctrl.attach_offload_backward_hook(self, output)
             return output
