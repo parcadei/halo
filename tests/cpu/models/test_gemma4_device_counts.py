@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
 from halo.kernels import gemma4_quack_epilogue as epilogue
 from halo.kernels import gemma4_sonic_moe as sonic
 
@@ -378,6 +379,202 @@ def test_device_count_route_is_exact_with_poisoned_capacity_tail(monkeypatch, re
     )
     torch.testing.assert_close(scattered[:real_rows], exact_scattered, atol=0, rtol=0)
     assert (scattered[real_rows:] == 0).all()
+
+
+def test_device_count_epoch_cache_hits_and_invalidates_on_generation_bump(monkeypatch, dispatch_candidate):
+    dispatcher, x, w1, w2 = dispatch_candidate
+    monkeypatch.setattr(sonic, "_device_count_epoch_cache", {})
+    monkeypatch.setattr(capacity_scope, "generation", 1)
+    votes = []
+    peer_veto = False
+
+    def allreduce(tensors, options):
+        assert options.reduceOp == torch.distributed.ReduceOp.MAX
+        [vote] = tensors
+        votes.append(vote.clone())
+        if peer_veto:
+            vote.copy_(torch.maximum(vote, torch.zeros_like(vote)))
+        return SimpleNamespace(wait=lambda: None)
+
+    dispatcher.dispatch_group.allreduce = allreduce
+
+    def agree():
+        return sonic._agree_device_counts(
+            dispatcher,
+            x,
+            2,
+            w1,
+            w2,
+            2,
+            sonic._DISABLED_QUACK_CAPS,
+            allow_async=True,
+            allow_bounded=False,
+        )
+
+    # 60 layers within generation 1 execute only 1 collective allreduce.
+    for _ in range(60):
+        assert agree() == (True, None)
+    assert len(votes) == 1
+    assert len(sonic._device_count_epoch_cache) == 1
+    assert all(k[1] == 1 for k in sonic._device_count_epoch_cache)
+
+    # Bumping generation cleanly invalidates generation-1 entries and re-votes once.
+    peer_veto = True
+    monkeypatch.setattr(capacity_scope, "generation", 2)
+    assert agree() == (False, None)
+    assert agree() == (False, None)
+    assert len(votes) == 2
+    assert len(sonic._device_count_epoch_cache) == 1
+    assert all(k[1] == 2 for k in sonic._device_count_epoch_cache)
+
+
+def test_bounded_forward_overlap_runs_on_caller_stream_before_sync(monkeypatch):
+    events = []
+    active_stream = ["caller"]
+    caller = SimpleNamespace(wait_stream=lambda stream: events.append(("caller waits", active_stream[0])))
+    comm = SimpleNamespace(wait_stream=lambda stream: events.append(("comm waits", active_stream[0])))
+
+    @contextlib.contextmanager
+    def fake_stream(stream):
+        prev = active_stream[0]
+        active_stream[0] = "comm" if stream is comm else "other"
+        events.append(("enter", active_stream[0]))
+        try:
+            yield
+        finally:
+            events.append(("exit", active_stream[0]))
+            active_stream[0] = prev
+
+    monkeypatch.setattr(sonic.torch.cuda, "current_stream", lambda device: caller)
+    monkeypatch.setattr(sonic.torch.cuda, "stream", fake_stream)
+    buffer = SimpleNamespace(get_comm_stream=lambda: comm)
+    dispatcher = SimpleNamespace(backend=SimpleNamespace(buffer=buffer))
+
+    def fake_cell(_dispatcher, x_cell, _idx, _w, _w1, _w2, _caps, _e, out_cell, *, cell_rows):
+        events.append(("cell", active_stream[0], cell_rows))
+        out_cell.copy_(x_cell)
+
+    monkeypatch.setattr(sonic, "_run_device_count_cell", fake_cell)
+
+    x = torch.arange(8, dtype=torch.bfloat16).view(4, 2)
+    indices = torch.zeros((4, 1), dtype=torch.long)
+    weights = torch.ones((4, 1))
+    w1 = torch.ones((1, 2, 2), dtype=x.dtype)
+    w2 = torch.ones((1, 1, 2), dtype=x.dtype)
+
+    def overlap():
+        events.append(("dense_head", active_stream[0]))
+        events.append(("dense_tail", active_stream[0]))
+
+    out = sonic._run_bounded_device_count_forward(
+        dispatcher,
+        x,
+        indices,
+        weights,
+        w1,
+        w2,
+        sonic._DISABLED_QUACK_CAPS,
+        1,
+        (range(0, 2, 2), range(2, 4, 2)),
+        overlap_fn=overlap,
+    )
+    assert torch.equal(out, x)
+    assert events == [
+        ("comm waits", "caller"),
+        ("enter", "comm"),
+        ("cell", "comm", 2),
+        ("cell", "comm", 2),
+        ("exit", "comm"),
+        ("dense_head", "caller"),
+        ("dense_tail", "caller"),
+        ("caller waits", "caller"),
+    ]
+
+
+def test_deepep_comm_num_sms_override(monkeypatch):
+    backend = SimpleNamespace(_resolved_num_sms=24)
+    monkeypatch.delenv("HALO_DEEPEP_NUM_SMS", raising=False)
+    assert sonic._deepep_comm_num_sms(backend) == 24
+    monkeypatch.setenv("HALO_DEEPEP_NUM_SMS", "0")
+    assert sonic._deepep_comm_num_sms(backend) == 24
+    monkeypatch.setenv("HALO_DEEPEP_NUM_SMS", "8")
+    assert sonic._deepep_comm_num_sms(backend) == 8
+    monkeypatch.setenv("HALO_DEEPEP_NUM_SMS", "40")
+    assert sonic._deepep_comm_num_sms(backend) == 24
+
+
+def test_small_m_quack_presets_and_bucketed_dispatch(monkeypatch):
+    for name, tile_n, tma in (
+        ("64x128_1wg_c11", 128, False),
+        ("64x176_1wg_c11", 176, False),
+        ("64x176_1wg_c11_tma", 176, True),
+        ("64x192_1wg_c11", 192, False),
+        ("64x256_1wg_c11", 256, False),
+    ):
+        cfg = sonic._SM90_QUACK_BY_NAME[name]
+        assert cfg in sonic._SM90_QUACK_GATHER_CANDIDATES
+        assert (cfg.tile_m, cfg.tile_n, cfg.cluster_m, cfg.cluster_n, cfg.use_tma_gather) == (64, tile_n, 1, 1, tma)
+
+    large_cfg = sonic._SM90_QUACK_BY_NAME["128x176_pp_c21"]
+    small_cfg = sonic._SM90_QUACK_BY_NAME["64x176_1wg_c11"]
+    caps = sonic._QuackCaps(
+        direct_fns=(lambda *a, **k: None, lambda *a, **k: None),
+        varlen_m_ok=True,
+        varlen_m_gather_a_ok=True,
+        cfg_fc1=large_cfg,
+        cfg_fc2=large_cfg,
+        cfg_dx2=large_cfg,
+        cfg_dx1=large_cfg,
+        cfg_fc1_small_m=small_cfg,
+        cfg_fc2_small_m=small_cfg,
+        cfg_dx2_small_m=small_cfg,
+        cfg_dx1_small_m=None,
+        mode_fc1="gather",
+        mode_dx2="gather",
+    )
+
+    # Boundary check: total_m <= 64 * E_local -> small_cfg; total_m > 64 * E_local -> large_cfg.
+    assert sonic._select_varlen_m_cfg(caps, "fc1", total_m=256, num_experts=4) == (True, small_cfg)
+    assert sonic._select_varlen_m_cfg(caps, "fc1", total_m=257, num_experts=4) == (True, large_cfg)
+    assert sonic._select_varlen_m_cfg(caps, "fc2", total_m=128, num_experts=4) == (True, small_cfg)
+    assert sonic._select_varlen_m_cfg(caps, "dx1", total_m=64, num_experts=4) == (True, large_cfg)
+
+    seen_cfgs = []
+
+    def fake_call_quack_m(*args, config, **kwargs):
+        seen_cfgs.append(config)
+        return torch.empty((1, 4), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(sonic, "_call_quack_m", fake_call_quack_m)
+    offs = torch.tensor([32, 64, 96, 128], dtype=torch.int32)
+    cu = torch.tensor([0, 32, 64, 96, 128], dtype=torch.int32)
+    w = torch.empty((4, 4, 4), dtype=torch.bfloat16)
+
+    # Gather op at small M (total_m = 256 == 64 * 4) -> small_cfg; at 257 -> large_cfg.
+    sonic._varlen_m_gemm(
+        torch.empty((16, 4), dtype=torch.bfloat16),
+        w,
+        offs,
+        cu,
+        None,
+        caps,
+        sorted_token_idx_i32=torch.zeros(256, dtype=torch.int32),
+        op_kind="fc1",
+    )
+    sonic._varlen_m_gemm(
+        torch.empty((16, 4), dtype=torch.bfloat16),
+        w,
+        offs,
+        cu,
+        None,
+        caps,
+        sorted_token_idx_i32=torch.zeros(257, dtype=torch.int32),
+        op_kind="fc1",
+    )
+    # Plain op at small M (total_m = 256 == 64 * 4) -> small_cfg; at 257 -> large_cfg.
+    sonic._varlen_m_gemm(torch.empty((256, 4), dtype=torch.bfloat16), w, offs, cu, None, caps, op_kind="fc2")
+    sonic._varlen_m_gemm(torch.empty((257, 4), dtype=torch.bfloat16), w, offs, cu, None, caps, op_kind="fc2")
+    assert seen_cfgs == [small_cfg, large_cfg, small_cfg, large_cfg]
 
 
 if __name__ == "__main__":

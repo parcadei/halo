@@ -40,6 +40,7 @@ from weakref import WeakKeyDictionary
 import torch
 import torch.nn.functional as F
 
+from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
 from halo.env import env_flag
 from halo.kernels.gemma4_quack_epilogue import (
     Gemma4QuackEpilogueBundle,
@@ -90,6 +91,9 @@ _quack_direct_checked: bool = False
 _warmed_sonic_keys: set[tuple[int, torch.dtype, int, int, int, int]] = set()
 _warmed_device_count_keys: set[tuple[int, torch.dtype, int, int, int, int]] = set()
 _warmed_device_count_transport: WeakKeyDictionary = WeakKeyDictionary()
+# Epoch-keyed device-count admission cache keyed strictly on rank-uniform metadata.
+_DEVICE_COUNT_EPOCH_CACHE_MAX_ENTRIES = 64
+_device_count_epoch_cache: dict[tuple[Any, ...], tuple[bool, tuple[range, range] | None]] = {}
 # Per-device 256-row bucketed scratch arenas for purely transient default-stream buffers.
 _moe_scratch_arenas: dict[int, _MoEScratchArena] = {}
 
@@ -1353,6 +1357,10 @@ _SM90_QUACK_GATHER_CANDIDATES: tuple[_QuackTileConfig, ...] = (
     _QuackTileConfig("128x256_pp_c11", 128, 256, 1, 1, True),
     _QuackTileConfig("128x128_pp", 128, 128, 2, 1, True),
     _QuackTileConfig("128x128_pp_c11", 128, 128, 1, 1, True),
+    _QuackTileConfig("64x176_1wg_c11", 64, 176, 1, 1, False),
+    _QuackTileConfig("64x176_1wg_c11_tma", 64, 176, 1, 1, False, use_tma_gather=True),
+    _QuackTileConfig("64x192_1wg_c11", 64, 192, 1, 1, False),
+    _QuackTileConfig("64x256_1wg_c11", 64, 256, 1, 1, False),
     _QuackTileConfig("64x128_1wg_c11", 64, 128, 1, 1, False),
     _QuackTileConfig("256x192_coop", 256, 192, 2, 1, False),
     _QuackTileConfig("256x128_coop", 256, 128, 2, 1, False),
@@ -1394,6 +1402,10 @@ class _QuackCaps:
     cfg_fc2: Any = None
     cfg_dx2: Any = None
     cfg_dx1: Any = None
+    cfg_fc1_small_m: Any = None
+    cfg_fc2_small_m: Any = None
+    cfg_dx2_small_m: Any = None
+    cfg_dx1_small_m: Any = None
     cfg_dw1: Any = None
     cfg_dw2: Any = None
     use_quack_fc1: bool = True
@@ -2360,6 +2372,106 @@ def _select_quack_direct_caps(
     _bench_vm("fc2", a_m, w2, out_h, False)
     _bench_vm("dx2", x_tok, w2.transpose(1, 2), out_m, True)
     _bench_vm("dx1", dh_2m, w1.transpose(1, 2), out_h, False)
+
+    # Tune small-M (mean <= 64 rows/expert) 1-CTA cluster=(1,1) configs for 1K/2K batch=1 regimes.
+    selected_cfg_small_m: dict[str, _QuackTileConfig | None] = {}
+    small_m_gather_candidates = tuple(
+        c for c in gather_candidates if c.cluster_m == 1 and c.cluster_n == 1 and c.tile_m <= 128
+    )
+    small_m_plain_candidates = tuple(
+        c for c in plain_candidates if c.cluster_m == 1 and c.cluster_n == 1 and c.tile_m <= 128
+    )
+    if any(selected_ok[k] for k in ("fc1", "fc2", "dx2", "dx1")) and (
+        small_m_gather_candidates or small_m_plain_candidates
+    ):
+        counts_sm = _skewed_bench_counts(e_bench, e_bench * 48)
+        total_rows_sm = sum(counts_sm)
+        offs_sm = _as_i32(torch.tensor(counts_sm, dtype=torch.int32, device=device).cumsum(0, dtype=torch.int32))
+        cu_sm = _as_i32(F.pad(offs_sm, (1, 0)))
+        lpt_sm = _build_lpt_permute(cu_sm) if vm_bperm_ok else None
+        tok_i32_sm = _as_i32((torch.arange(total_rows_sm, dtype=torch.int32, device=device) * 13) % n_recv)
+        tok_long_sm = tok_i32_sm.long()
+        x_gathered_sm = x_gathered_buf[:total_rows_sm]
+
+        def _bench_vm_small_m(
+            label: str,
+            a_in_sm: torch.Tensor,
+            b_mat: torch.Tensor,
+            out_buf_sm: torch.Tensor,
+            gather: bool,
+        ) -> None:
+            base_cfg = selected_cfg.get(label)
+            if not selected_ok.get(label) or base_cfg is None:
+                return
+            use_gather = gather and selected_mode.get(label) == "gather"
+            pool = small_m_gather_candidates if use_gather else small_m_plain_candidates
+            cands = pool if base_cfg in pool else (base_cfg, *pool)
+            scored_sm: list[tuple[float, _QuackTileConfig]] = []
+            for cfg in cands:
+                try:
+                    if use_gather:
+                        q_us = _time_cuda_callable_us(
+                            lambda _c=cfg: _run_quack_direct_cached(
+                                _c,
+                                a_in_sm,
+                                b_mat,
+                                out_buf_sm,
+                                cu_seqlens_m=cu_sm,
+                                a_idx=tok_i32_sm,
+                                batch_idx_permute=lpt_sm,
+                                direct_fns=direct_fns,
+                            ),
+                            device=device,
+                        )
+                    elif gather:
+
+                        def _run_plain_sm(_c: _QuackTileConfig = cfg) -> None:
+                            torch.index_select(a_in_sm, 0, tok_long_sm, out=x_gathered_sm)
+                            _run_quack_direct_cached(
+                                _c,
+                                x_gathered_sm,
+                                b_mat,
+                                out_buf_sm,
+                                cu_seqlens_m=cu_sm,
+                                a_idx=None,
+                                batch_idx_permute=lpt_sm,
+                                direct_fns=direct_fns,
+                            )
+
+                        q_us = _time_cuda_callable_us(_run_plain_sm, device=device)
+                    else:
+                        q_us = _time_cuda_callable_us(
+                            lambda _c=cfg: _run_quack_direct_cached(
+                                _c,
+                                a_in_sm,
+                                b_mat,
+                                out_buf_sm,
+                                cu_seqlens_m=cu_sm,
+                                a_idx=None,
+                                batch_idx_permute=lpt_sm,
+                                direct_fns=direct_fns,
+                            ),
+                            device=device,
+                        )
+                    scored_sm.append((q_us, cfg))
+                except Exception:
+                    continue
+            scored_sm.sort(key=lambda item: item[0])
+            for q_us, cfg in scored_sm:
+                if cfg == base_cfg:
+                    selected_cfg_small_m[label] = base_cfg
+                    return
+                ok, bp = _check_vm(cfg, use_gather)
+                if ok and (not vm_bperm_ok or bp):
+                    selected_cfg_small_m[label] = cfg
+                    tags.append(f"{label}_sm={cfg.name}({q_us:.0f}us)")
+                    return
+
+        _bench_vm_small_m("fc1", x_tok, w1, out_2m[:total_rows_sm], True)
+        _bench_vm_small_m("fc2", a_m[:total_rows_sm], w2, out_h[:total_rows_sm], False)
+        _bench_vm_small_m("dx2", x_tok, w2.transpose(1, 2), out_m[:total_rows_sm], True)
+        _bench_vm_small_m("dx1", dh_2m[:total_rows_sm], w1.transpose(1, 2), out_h[:total_rows_sm], False)
+
     _bench_vk("dw1", False)
     _bench_vk("dw2", True)
 
@@ -2625,6 +2737,10 @@ def _select_quack_direct_caps(
         cfg_fc2=selected_cfg["fc2"],
         cfg_dx2=selected_cfg["dx2"],
         cfg_dx1=selected_cfg["dx1"],
+        cfg_fc1_small_m=selected_cfg_small_m.get("fc1"),
+        cfg_fc2_small_m=selected_cfg_small_m.get("fc2"),
+        cfg_dx2_small_m=selected_cfg_small_m.get("dx2"),
+        cfg_dx1_small_m=selected_cfg_small_m.get("dx1"),
         cfg_dw1=selected_cfg["dw1"],
         cfg_dw2=selected_cfg["dw2"],
         use_quack_fc1=selected_ok["fc1"],
@@ -4016,6 +4132,33 @@ def _gather_rows_scratch(
     return buf
 
 
+_QUACK_SMALL_M_ROWS_PER_EXPERT = 64
+
+
+def _select_varlen_m_cfg(
+    caps: _QuackCaps,
+    op_kind: str,
+    *,
+    total_m: int,
+    num_experts: int,
+) -> tuple[bool, Any]:
+    """Select ``(use_quack, config)`` for a varlen-M op, routing ``total_m <= 64 * E_local`` to small-M tiles."""
+    cfg_map = {
+        "fc1": (caps.use_quack_fc1, caps.cfg_fc1, caps.cfg_fc1_small_m),
+        "fc2": (caps.use_quack_fc2, caps.cfg_fc2, caps.cfg_fc2_small_m),
+        "dx2": (caps.use_quack_dx2, caps.cfg_dx2, caps.cfg_dx2_small_m),
+        "dx1": (caps.use_quack_dx1, caps.cfg_dx1, caps.cfg_dx1_small_m),
+    }
+    op_quack_ok, op_cfg, op_cfg_small_m = cfg_map.get(op_kind, (True, caps.cfg_fc1, caps.cfg_fc1_small_m))
+    if (
+        op_cfg_small_m is not None
+        and num_experts > 0
+        and total_m <= _QUACK_SMALL_M_ROWS_PER_EXPERT * num_experts
+    ):
+        return op_quack_ok, op_cfg_small_m
+    return op_quack_ok, op_cfg
+
+
 def _varlen_m_gemm(
     a_tokens_or_sorted: torch.Tensor,
     b_weights: torch.Tensor,
@@ -4030,14 +4173,19 @@ def _varlen_m_gemm(
     scratch_slot: str | None = None,
 ) -> torch.Tensor:
     """Grouped GEMM ``(A_eff) @ B`` using 3-way arbitration (QuACK gather / scratch+QuACK plain / F.grouped_mm)."""
-    cfg_map = {
-        "fc1": (caps.use_quack_fc1, caps.cfg_fc1),
-        "fc2": (caps.use_quack_fc2, caps.cfg_fc2),
-        "dx2": (caps.use_quack_dx2, caps.cfg_dx2),
-        "dx1": (caps.use_quack_dx1, caps.cfg_dx1),
-    }
-    op_quack_ok, op_cfg = cfg_map.get(op_kind, (True, caps.cfg_fc1))
     is_gather_op = sorted_token_idx is not None or sorted_token_idx_i32 is not None
+    if sorted_token_idx_i32 is not None:
+        total_m = int(sorted_token_idx_i32.shape[0])
+    elif sorted_token_idx is not None:
+        total_m = int(sorted_token_idx.shape[0])
+    else:
+        total_m = int(a_tokens_or_sorted.shape[0])
+    op_quack_ok, op_cfg = _select_varlen_m_cfg(
+        caps,
+        op_kind,
+        total_m=total_m,
+        num_experts=int(offs.shape[0]),
+    )
     if is_gather_op:
         mode = caps.effective_vm_mode(op_kind)
         if (
@@ -4610,6 +4758,20 @@ def _deepep_num_qps() -> int:
         return 0
 
 
+def _deepep_comm_num_sms(backend: Any) -> int:
+    """Resolve DeepEP comm SM count, honoring a positive ``HALO_DEEPEP_NUM_SMS`` cap when set."""
+    resolved = int(backend._resolved_num_sms)
+    raw = os.environ.get("HALO_DEEPEP_NUM_SMS")
+    if raw is not None and raw.strip() != "":
+        try:
+            override = int(raw.strip())
+        except ValueError:
+            override = 0
+        if override > 0:
+            return min(resolved, override) if resolved > 0 else override
+    return resolved
+
+
 @functools.lru_cache(maxsize=1)
 def _deepep_topk_idx_dtype_cached() -> torch.dtype | None:
     try:
@@ -4700,13 +4862,36 @@ def _agree_device_counts(
     backend = dispatcher.backend
     hidden, intermediate = x.shape[-1], w2.shape[1]
     ep_size = dispatcher.ep_size
+    gen = int(capacity_scope.generation)
+    capturing = bool(torch.cuda.is_current_stream_capturing()) if x.is_cuda else False
+    epoch_key: tuple[Any, ...] | None = None
+    if gen > 0:
+        epoch_key = (
+            id(dispatcher.dispatch_group),
+            gen,
+            x.dtype,
+            hidden,
+            intermediate,
+            local_experts,
+            top_k,
+            bool(allow_async),
+            bool(allow_bounded),
+            capturing,
+        )
+        if len(_device_count_epoch_cache) >= _DEVICE_COUNT_EPOCH_CACHE_MAX_ENTRIES or any(
+            k[1] != gen for k in _device_count_epoch_cache
+        ):
+            _device_count_epoch_cache.clear()
+        cached = _device_count_epoch_cache.get(epoch_key)
+        if cached is not None:
+            return cached
     contract = (0,) * 13
     waves = None
     if (
         x.is_cuda
         and allow_async
         and not dispatcher.spans_domains
-        and not torch.cuda.is_current_stream_capturing()
+        and not capturing
         and _is_elastic_backend(backend)
         and not getattr(backend, "_needs_pad", True)
         and (x.device.index, x.dtype, hidden, intermediate, local_experts, top_k) in _warmed_device_count_keys
@@ -4744,7 +4929,7 @@ def _agree_device_counts(
                     top_k,
                     local_experts,
                     backend._d.num_experts,
-                    backend._resolved_num_sms,
+                    _deepep_comm_num_sms(backend),
                     _deepep_num_qps(),
                     int(spec.dispatch_async_kw == "async_finish") + 2 * int(spec.combine_async_kw == "async_finish"),
                 )
@@ -4755,9 +4940,12 @@ def _agree_device_counts(
     options.reduceOp = torch.distributed.ReduceOp.MAX
     dispatcher.dispatch_group.allreduce([vote], options).wait()
     maximum, neg_minimum = vote.tolist()
-    if maximum[0] and maximum == [-value for value in neg_minimum]:
-        return True, waves
-    return False, None
+    result: tuple[bool, tuple[range, range] | None] = (
+        (True, waves) if (maximum[0] and maximum == [-value for value in neg_minimum]) else (False, None)
+    )
+    if epoch_key is not None:
+        _device_count_epoch_cache[epoch_key] = result
+    return result
 
 
 def _deepep_dispatch_async(
@@ -4796,7 +4984,7 @@ def _deepep_dispatch_async(
                 "topk_weights": w_c,
                 "num_experts": backend._d.num_experts,
                 "num_max_tokens_per_rank": bounded_rows or backend._arena.capacity,
-                "num_sms": backend._resolved_num_sms,
+                "num_sms": _deepep_comm_num_sms(backend),
                 "num_qps": _deepep_num_qps(),
                 "previous_event": buf.capture(),
                 spec.dispatch_async_kw: True,
@@ -4919,7 +5107,7 @@ def _warm_device_count_transport(dispatcher: Any, x: torch.Tensor, top_k: int) -
     """Collectively load the fixed-cell transport variant before the first routed dispatch."""
     backend = dispatcher.backend
     warmed = _warmed_device_count_transport.setdefault(dispatcher.dispatch_group, set())
-    key = (x.shape[-1], top_k, backend._d.num_experts, backend._resolved_num_sms, _deepep_num_qps())
+    key = (x.shape[-1], top_k, backend._d.num_experts, _deepep_comm_num_sms(backend), _deepep_num_qps())
     if key in warmed:
         return
     rows = _DEVICE_COUNT_CELL_ROWS
@@ -4991,6 +5179,8 @@ def _run_bounded_device_count_forward(
     caps: _QuackCaps,
     local_experts: int,
     waves: tuple[range, range],
+    *,
+    overlap_fn: Callable[[], Any] | None = None,
 ) -> torch.Tensor:
     output = torch.empty_like(x, memory_format=torch.contiguous_format)
     caller_stream = torch.cuda.current_stream(x.device)
@@ -5015,6 +5205,8 @@ def _run_bounded_device_count_forward(
                         output[cell],
                         cell_rows=wave.step,
                     )
+        if overlap_fn is not None:
+            overlap_fn()
     finally:
         caller_stream.wait_stream(comm_stream)
     return output
@@ -5041,7 +5233,7 @@ def _deepep_combine_bwd_async(
             padded_g = backend._pad(g_c)
             kw: dict[str, Any] = {
                 "handle": handle,
-                "num_sms": backend._resolved_num_sms,
+                "num_sms": _deepep_comm_num_sms(backend),
                 "num_qps": _deepep_num_qps(),
                 "previous_event": buf.capture(),
                 spec.dispatch_async_kw: True,
@@ -5747,7 +5939,6 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
             )
         if waves is not None:
             _warm_device_count_transport(dispatcher, experts_in, top_k_index.shape[1])
-            dense_head()
             if pre_expert_gemm_hook is not None:
                 pre_expert_gemm_hook()
             combined_x = _run_bounded_device_count_forward(
@@ -5760,8 +5951,8 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
                 caps,
                 num_local_experts,
                 waves,
+                overlap_fn=lambda: (dense_head(), dense_tail()),
             )
-            dense_tail()
             return combined_x, mlp_out
 
         if has_ep:
