@@ -33,7 +33,90 @@ def _rotate_split_halves_torch(
 
 if triton is not None:
 
-    @triton.jit(do_not_specialize=["total_rows"])
+    @triton.jit(do_not_specialize=["total_rows", "seq_len"])
+    def _gptoss_half_rope_qk_gqa_kernel(
+        q_ptr,
+        k_ptr,
+        cos_ptr,
+        sin_ptr,
+        out_q_ptr,
+        out_k_ptr,
+        total_rows,
+        seq_len,
+        N_Q_HEADS: tl.constexpr,
+        N_K_HEADS: tl.constexpr,
+        GQA_GROUP: tl.constexpr,
+        HALF_D: tl.constexpr,
+        BLOCK_HALF_D: tl.constexpr,
+        ROWS: tl.constexpr,
+        BROADCAST_BATCH: tl.constexpr,
+        BACKWARD: tl.constexpr,
+    ):
+        """Vectorized 128-bit fused Q+K half-width RoPE processing 1 KV head + its ``GQA_GROUP`` Q heads per CTA,
+        loading ``cos``/``sin`` once per GQA group and indexing ``row % seq_len`` when ``BROADCAST_BATCH`` is set."""
+        HEAD_DIM: tl.constexpr = 2 * HALF_D
+        Q_ROW_STRIDE: tl.constexpr = N_Q_HEADS * HEAD_DIM
+        K_ROW_STRIDE: tl.constexpr = N_K_HEADS * HEAD_DIM
+        HEAD_ALIGN: tl.constexpr = HEAD_DIM & -HEAD_DIM
+        CS_ROW_ALIGN: tl.constexpr = HALF_D & -HALF_D
+
+        row_offs = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS).to(tl.int64)
+        pid_kv = tl.program_id(1).to(tl.int64)
+
+        total_i64 = tl.cast(total_rows, tl.int64)
+        row_mask = row_offs < total_i64
+        d_offs = tl.max_contiguous(tl.arange(0, BLOCK_HALF_D), BLOCK_HALF_D)
+        d_i64 = d_offs.to(tl.int64)
+        mask = row_mask[:, None] & (d_offs[None, :] < HALF_D)
+
+        cs_rows = (row_offs % tl.cast(seq_len, tl.int64)) if BROADCAST_BATCH else row_offs
+        cs_row_base = cs_rows * HALF_D
+        if CS_ROW_ALIGN > 1:
+            cs_row_base = tl.multiple_of(cs_row_base, CS_ROW_ALIGN)
+        cs_off = cs_row_base[:, None] + d_i64[None, :]
+        c = tl.load(cos_ptr + cs_off, mask=mask, other=0.0).to(tl.float32)
+        s = tl.load(sin_ptr + cs_off, mask=mask, other=0.0).to(tl.float32)
+
+        k_row_off = row_offs * K_ROW_STRIDE + pid_kv * HEAD_DIM
+        if HEAD_ALIGN > 1:
+            k_row_off = tl.multiple_of(k_row_off, HEAD_ALIGN)
+        k_base = k_row_off[:, None] + d_i64[None, :]
+        k1 = tl.load(k_ptr + k_base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        k2 = tl.load(k_ptr + k_base + HALF_D, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        if BACKWARD:
+            yk1 = k1 * c + k2 * s
+            yk2 = k2 * c - k1 * s
+        else:
+            yk1 = k1 * c - k2 * s
+            yk2 = k2 * c + k1 * s
+        tl.store(out_k_ptr + k_base, yk1.to(out_k_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
+        tl.store(
+            out_k_ptr + k_base + HALF_D, yk2.to(out_k_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first"
+        )
+
+        q_row_base = row_offs * Q_ROW_STRIDE + pid_kv * (GQA_GROUP * HEAD_DIM)
+        for g in tl.static_range(0, GQA_GROUP):
+            q_row_off = q_row_base + g * HEAD_DIM
+            if HEAD_ALIGN > 1:
+                q_row_off = tl.multiple_of(q_row_off, HEAD_ALIGN)
+            q_base = q_row_off[:, None] + d_i64[None, :]
+            q1 = tl.load(q_ptr + q_base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            q2 = tl.load(q_ptr + q_base + HALF_D, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            if BACKWARD:
+                yq1 = q1 * c + q2 * s
+                yq2 = q2 * c - q1 * s
+            else:
+                yq1 = q1 * c - q2 * s
+                yq2 = q2 * c + q1 * s
+            tl.store(out_q_ptr + q_base, yq1.to(out_q_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
+            tl.store(
+                out_q_ptr + q_base + HALF_D,
+                yq2.to(out_q_ptr.dtype.element_ty),
+                mask=mask,
+                eviction_policy="evict_first",
+            )
+
+    @triton.jit(do_not_specialize=["total_rows", "seq_len"])
     def _gptoss_half_rope_qk_kernel(
         q_ptr,
         k_ptr,
@@ -42,84 +125,125 @@ if triton is not None:
         out_q_ptr,
         out_k_ptr,
         total_rows,
-        n_q_heads,
-        half_dim,
-        stride_q_row,
-        stride_q_head,
-        stride_k_row,
-        stride_k_head,
-        stride_cs_row,
-        stride_oq_row,
-        stride_oq_head,
-        stride_ok_row,
-        stride_ok_head,
-        BACKWARD: tl.constexpr,
+        seq_len,
+        N_Q_HEADS: tl.constexpr,
+        N_K_HEADS: tl.constexpr,
+        HALF_D: tl.constexpr,
         BLOCK_HALF_D: tl.constexpr,
         ROWS: tl.constexpr,
+        BROADCAST_BATCH: tl.constexpr,
+        BACKWARD: tl.constexpr,
     ):
-        """Rotate both Q and K in one launch using a 2D ``[ROWS, BLOCK_HALF_D]`` vectorized tile; ``pid_h < n_q_heads``
-        updates Q, ``pid_h >= n_q_heads`` updates K."""
+        """Vectorized per-head fallback when ``N_Q_HEADS`` is not a multiple of ``N_K_HEADS``."""
+        HEAD_DIM: tl.constexpr = 2 * HALF_D
+        Q_ROW_STRIDE: tl.constexpr = N_Q_HEADS * HEAD_DIM
+        K_ROW_STRIDE: tl.constexpr = N_K_HEADS * HEAD_DIM
+        HEAD_ALIGN: tl.constexpr = HEAD_DIM & -HEAD_DIM
+        CS_ROW_ALIGN: tl.constexpr = HALF_D & -HALF_D
+
         row_offs = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS).to(tl.int64)
         pid_h = tl.program_id(1)
 
         total_i64 = tl.cast(total_rows, tl.int64)
-        half_i64 = tl.cast(half_dim, tl.int64)
-        d_offs = tl.arange(0, BLOCK_HALF_D)
+        row_mask = row_offs < total_i64
+        d_offs = tl.max_contiguous(tl.arange(0, BLOCK_HALF_D), BLOCK_HALF_D)
         d_i64 = d_offs.to(tl.int64)
-        mask = (row_offs[:, None] < total_i64) & (d_offs[None, :] < half_dim)
-        scs_r = tl.cast(stride_cs_row, tl.int64)
-        cs_off = row_offs[:, None] * scs_r + d_i64[None, :]
+        mask = row_mask[:, None] & (d_offs[None, :] < HALF_D)
+
+        cs_rows = (row_offs % tl.cast(seq_len, tl.int64)) if BROADCAST_BATCH else row_offs
+        cs_row_base = cs_rows * HALF_D
+        if CS_ROW_ALIGN > 1:
+            cs_row_base = tl.multiple_of(cs_row_base, CS_ROW_ALIGN)
+        cs_off = cs_row_base[:, None] + d_i64[None, :]
         c = tl.load(cos_ptr + cs_off, mask=mask, other=0.0).to(tl.float32)
         s = tl.load(sin_ptr + cs_off, mask=mask, other=0.0).to(tl.float32)
 
-        if pid_h < n_q_heads:
+        if pid_h < N_Q_HEADS:
             head_idx = pid_h.to(tl.int64)
-            in_base = row_offs[:, None] * tl.cast(stride_q_row, tl.int64) + head_idx * tl.cast(stride_q_head, tl.int64)
-            out_base = row_offs[:, None] * tl.cast(stride_oq_row, tl.int64) + head_idx * tl.cast(
-                stride_oq_head, tl.int64
-            )
-            x1 = tl.load(q_ptr + in_base + d_i64[None, :], mask=mask, other=0.0).to(tl.float32)
-            x2 = tl.load(q_ptr + in_base + half_i64 + d_i64[None, :], mask=mask, other=0.0).to(tl.float32)
+            row_off = row_offs * Q_ROW_STRIDE + head_idx * HEAD_DIM
+            if HEAD_ALIGN > 1:
+                row_off = tl.multiple_of(row_off, HEAD_ALIGN)
+            base = row_off[:, None] + d_i64[None, :]
+            x1 = tl.load(q_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            x2 = tl.load(q_ptr + base + HALF_D, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             if BACKWARD:
                 y1 = x1 * c + x2 * s
                 y2 = x2 * c - x1 * s
             else:
                 y1 = x1 * c - x2 * s
                 y2 = x2 * c + x1 * s
-            tl.store(out_q_ptr + out_base + d_i64[None, :], y1.to(out_q_ptr.dtype.element_ty), mask=mask)
-            tl.store(out_q_ptr + out_base + half_i64 + d_i64[None, :], y2.to(out_q_ptr.dtype.element_ty), mask=mask)
+            tl.store(out_q_ptr + base, y1.to(out_q_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
+            tl.store(
+                out_q_ptr + base + HALF_D, y2.to(out_q_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first"
+            )
         else:
-            head_idx = (pid_h - n_q_heads).to(tl.int64)
-            in_base = row_offs[:, None] * tl.cast(stride_k_row, tl.int64) + head_idx * tl.cast(stride_k_head, tl.int64)
-            out_base = row_offs[:, None] * tl.cast(stride_ok_row, tl.int64) + head_idx * tl.cast(
-                stride_ok_head, tl.int64
-            )
-            x1 = tl.load(k_ptr + in_base + d_i64[None, :], mask=mask, other=0.0).to(tl.float32)
-            x2 = tl.load(k_ptr + in_base + half_i64 + d_i64[None, :], mask=mask, other=0.0).to(tl.float32)
+            head_idx = (pid_h - N_Q_HEADS).to(tl.int64)
+            row_off = row_offs * K_ROW_STRIDE + head_idx * HEAD_DIM
+            if HEAD_ALIGN > 1:
+                row_off = tl.multiple_of(row_off, HEAD_ALIGN)
+            base = row_off[:, None] + d_i64[None, :]
+            x1 = tl.load(k_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            x2 = tl.load(k_ptr + base + HALF_D, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             if BACKWARD:
                 y1 = x1 * c + x2 * s
                 y2 = x2 * c - x1 * s
             else:
                 y1 = x1 * c - x2 * s
                 y2 = x2 * c + x1 * s
-            tl.store(out_k_ptr + out_base + d_i64[None, :], y1.to(out_k_ptr.dtype.element_ty), mask=mask)
-            tl.store(out_k_ptr + out_base + half_i64 + d_i64[None, :], y2.to(out_k_ptr.dtype.element_ty), mask=mask)
+            tl.store(out_k_ptr + base, y1.to(out_k_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
+            tl.store(
+                out_k_ptr + base + HALF_D, y2.to(out_k_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first"
+            )
 
 
 def _normalize_cos_sin(
     cos: torch.Tensor, sin: torch.Tensor, batch: int, seq: int, half_dim: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Normalize ``[B, S, 1, half_d]`` or ``[B, S, half_d]`` to contiguous ``[B * S, half_d]``."""
-    cos_3d = cos.squeeze(2) if cos.ndim == 4 else cos
-    sin_3d = sin.squeeze(2) if sin.ndim == 4 else sin
+) -> tuple[torch.Tensor, torch.Tensor, bool]:
+    """Normalize ``cos``/``sin`` to 2D contiguous tensors without expanding batch-broadcast ``[1, S, ...]`` tables."""
+    if cos.ndim == 4:
+        cos_3d = cos.squeeze(2)
+    elif cos.ndim == 2:
+        cos_3d = cos.unsqueeze(0)
+    else:
+        cos_3d = cos
+
+    if sin.ndim == 4:
+        sin_3d = sin.squeeze(2)
+    elif sin.ndim == 2:
+        sin_3d = sin.unsqueeze(0)
+    else:
+        sin_3d = sin
+
+    if cos_3d.shape[0] == 1 and sin_3d.shape[0] == 1 and batch > 1:
+        cos_2d = cos_3d.reshape(seq, half_dim)
+        sin_2d = sin_3d.reshape(seq, half_dim)
+        if not cos_2d.is_contiguous():
+            cos_2d = cos_2d.contiguous()
+        if not sin_2d.is_contiguous():
+            sin_2d = sin_2d.contiguous()
+        return cos_2d, sin_2d, True
+
     if cos_3d.shape[0] == 1 and batch > 1:
         cos_3d = cos_3d.expand(batch, seq, half_dim)
+    if sin_3d.shape[0] == 1 and batch > 1:
         sin_3d = sin_3d.expand(batch, seq, half_dim)
-    return cos_3d.reshape(batch * seq, half_dim).contiguous(), sin_3d.reshape(batch * seq, half_dim).contiguous()
+    cos_2d = cos_3d.reshape(batch * seq, half_dim)
+    sin_2d = sin_3d.reshape(batch * seq, half_dim)
+    if not cos_2d.is_contiguous():
+        cos_2d = cos_2d.contiguous()
+    if not sin_2d.is_contiguous():
+        sin_2d = sin_2d.contiguous()
+    return cos_2d, sin_2d, False
 
 
 def _launch_half_rope_qk(
-    q: torch.Tensor, k: torch.Tensor, cos_2d: torch.Tensor, sin_2d: torch.Tensor, *, backward: bool
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos_2d: torch.Tensor,
+    sin_2d: torch.Tensor,
+    *,
+    broadcast_batch: bool,
+    backward: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     batch, seq, n_qh, head_dim = q.shape
     n_kh = k.shape[2]
@@ -127,38 +251,57 @@ def _launch_half_rope_qk(
     total_rows = batch * seq
     out_q = torch.empty((batch, seq, n_qh, head_dim), device=q.device, dtype=q.dtype)
     out_k = torch.empty((batch, seq, n_kh, head_dim), device=k.device, dtype=k.dtype)
-    if total_rows == 0:
+    if total_rows == 0 or half_dim == 0:
         return out_q, out_k
-    q_3d = q.contiguous().view(total_rows, n_qh, head_dim)
-    k_3d = k.contiguous().view(total_rows, n_kh, head_dim)
+    q_c = q if q.is_contiguous() else q.contiguous()
+    k_c = k if k.is_contiguous() else k.contiguous()
+    q_3d = q_c.view(total_rows, n_qh, head_dim)
+    k_3d = k_c.view(total_rows, n_kh, head_dim)
     oq_3d = out_q.view(total_rows, n_qh, head_dim)
     ok_3d = out_k.view(total_rows, n_kh, head_dim)
     block_half = triton.next_power_of_2(half_dim)
-    grid = (triton.cdiv(total_rows, _ROWS_PER_PROGRAM), n_qh + n_kh)
-    _gptoss_half_rope_qk_kernel[grid](
-        q_3d,
-        k_3d,
-        cos_2d,
-        sin_2d,
-        oq_3d,
-        ok_3d,
-        total_rows,
-        n_qh,
-        half_dim,
-        q_3d.stride(0),
-        q_3d.stride(1),
-        k_3d.stride(0),
-        k_3d.stride(1),
-        cos_2d.stride(0),
-        oq_3d.stride(0),
-        oq_3d.stride(1),
-        ok_3d.stride(0),
-        ok_3d.stride(1),
-        BACKWARD=backward,
-        BLOCK_HALF_D=block_half,
-        ROWS=_ROWS_PER_PROGRAM,
-        num_warps=_ROPE_NUM_WARPS,
-    )
+    row_blocks = triton.cdiv(total_rows, _ROWS_PER_PROGRAM)
+    if n_kh > 0 and n_qh > 0 and (n_qh % n_kh) == 0:
+        grid = (row_blocks, n_kh)
+        _gptoss_half_rope_qk_gqa_kernel[grid](
+            q_3d,
+            k_3d,
+            cos_2d,
+            sin_2d,
+            oq_3d,
+            ok_3d,
+            total_rows,
+            seq,
+            N_Q_HEADS=n_qh,
+            N_K_HEADS=n_kh,
+            GQA_GROUP=n_qh // n_kh,
+            HALF_D=half_dim,
+            BLOCK_HALF_D=block_half,
+            ROWS=_ROWS_PER_PROGRAM,
+            BROADCAST_BATCH=broadcast_batch,
+            BACKWARD=backward,
+            num_warps=_ROPE_NUM_WARPS,
+        )
+    else:
+        grid = (row_blocks, n_qh + n_kh)
+        _gptoss_half_rope_qk_kernel[grid](
+            q_3d,
+            k_3d,
+            cos_2d,
+            sin_2d,
+            oq_3d,
+            ok_3d,
+            total_rows,
+            seq,
+            N_Q_HEADS=n_qh,
+            N_K_HEADS=n_kh,
+            HALF_D=half_dim,
+            BLOCK_HALF_D=block_half,
+            ROWS=_ROWS_PER_PROGRAM,
+            BROADCAST_BATCH=broadcast_batch,
+            BACKWARD=backward,
+            num_warps=_ROPE_NUM_WARPS,
+        )
     return out_q, out_k
 
 
@@ -175,10 +318,11 @@ class _GptOssHalfWidthRoPEQK(torch.autograd.Function):
             return _rotate_split_halves_torch(q, cos, sin, backward=False), _rotate_split_halves_torch(
                 k, cos, sin, backward=False
             )
-        cos_2d, sin_2d = _normalize_cos_sin(cos, sin, batch, seq, half_dim)
+        cos_2d, sin_2d, broadcast_batch = _normalize_cos_sin(cos, sin, batch, seq, half_dim)
         ctx.use_triton = True
+        ctx.broadcast_batch = broadcast_batch
         ctx.save_for_backward(cos_2d, sin_2d)
-        return _launch_half_rope_qk(q, k, cos_2d, sin_2d, backward=False)
+        return _launch_half_rope_qk(q, k, cos_2d, sin_2d, broadcast_batch=broadcast_batch, backward=False)
 
     @staticmethod
     def backward(ctx, grad_q: torch.Tensor, grad_k: torch.Tensor):
@@ -187,7 +331,9 @@ class _GptOssHalfWidthRoPEQK(torch.autograd.Function):
             dq = _rotate_split_halves_torch(grad_q, cos_saved, sin_saved, backward=True)
             dk = _rotate_split_halves_torch(grad_k, cos_saved, sin_saved, backward=True)
             return dq, dk, None, None
-        dq, dk = _launch_half_rope_qk(grad_q, grad_k, cos_saved, sin_saved, backward=True)
+        dq, dk = _launch_half_rope_qk(
+            grad_q, grad_k, cos_saved, sin_saved, broadcast_batch=ctx.broadcast_batch, backward=True
+        )
         return dq, dk, None, None
 
 

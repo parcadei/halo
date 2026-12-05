@@ -1552,7 +1552,7 @@ def sonic_varlen_m_gemm(
 
 
 def _uses_dw2_strided_add(mode: str, dtype: torch.dtype) -> bool:
-    return mode == "quack_nmajor_dw2" and dtype is torch.bfloat16 and env_flag("HALO_GPTOSS_DW2_STRIDED_ADD", True)
+    return mode == "quack_nmajor_dw2" and dtype is torch.bfloat16 and env_flag("HALO_GPTOSS_DW2_STRIDED_ADD", False)
 
 
 def sonic_varlen_k_gemm(
@@ -4013,7 +4013,7 @@ class EPGptOssSonicDispatchComputeCombine(torch.autograd.Function):
                 owner.ep_size == 8
                 and getattr(dispatcher, "spans_domains", None) is False
                 and output_dtype is torch.bfloat16
-                and env_flag("HALO_GPTOSS_EP8_COMPUTE_BEFORE_COUNTS", True)
+                and env_flag("HALO_GPTOSS_EP8_COMPUTE_BEFORE_COUNTS", False)
             )
             recv_x1, ridx1, rw1, handle1, rcounts1, d1_evt, d1_keep = backend.dispatch_forward_async(
                 x1,

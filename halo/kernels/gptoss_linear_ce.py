@@ -57,6 +57,7 @@ def big_chunk_ce_rows(
 
 if triton is not None:
     _NEG_INF = tl.constexpr(float("-inf"))
+    _LOG2E = tl.constexpr(1.4426950408889634)
 
     @triton.jit(do_not_specialize=["n_rows", "vocab_size", "stride_row", "ignore_index"])
     def _chunk_ce_fwd_bwd_kernel(
@@ -71,14 +72,19 @@ if triton is not None:
         COMPUTE_GRAD: tl.constexpr,
         WANT_PREDICTED: tl.constexpr,
         BLOCK_V: tl.constexpr,
+        ALIGN_ELEMS: tl.constexpr,
     ):
         """Two-pass fp32 online log-sum-exp cross-entropy over ``logits [n_rows, vocab_size]``. Writes per-row fp32
         loss, optional int64 argmax (``-1`` on ignored rows), and when ``COMPUTE_GRAD`` overwrites ``logits`` in place
         with ``softmax(logits) - one_hot(target)`` (``0`` on ignored rows)."""
         row = tl.program_id(0).to(tl.int64)
         row_base = row * tl.cast(stride_row, tl.int64)
+        if ALIGN_ELEMS > 1:
+            row_base = tl.multiple_of(row_base, ALIGN_ELEMS)
         vocab_i64 = tl.cast(vocab_size, tl.int64)
         ignore_i64 = tl.cast(ignore_index, tl.int64)
+        col_lanes = tl.max_contiguous(tl.arange(0, BLOCK_V), BLOCK_V)
+        col_lanes_i64 = col_lanes.to(tl.int64)
 
         target = tl.load(targets_ptr + row).to(tl.int64)
         is_valid = (target != ignore_i64) & (target >= 0) & (target < vocab_i64)
@@ -90,15 +96,20 @@ if triton is not None:
             best_idx = tl.full([], 0, tl.int64)
 
         for col_start in range(0, vocab_size, BLOCK_V):
-            cols = col_start + tl.arange(0, BLOCK_V)
+            cols = col_start + col_lanes
             mask = cols < vocab_size
-            cols_i64 = cols.to(tl.int64)
-            x = tl.load(logits_ptr + row_base + cols_i64, mask=mask, other=_NEG_INF).to(tl.float32)
+            col_base = row_base + tl.cast(col_start, tl.int64)
+            if ALIGN_ELEMS > 1:
+                col_base = tl.multiple_of(col_base, ALIGN_ELEMS)
+            offs = col_base + col_lanes_i64
+            x = tl.load(logits_ptr + offs, mask=mask, other=_NEG_INF, eviction_policy="evict_first").to(tl.float32)
             block_max = tl.max(x, axis=0)
             new_m = tl.maximum(m, block_max)
-            alpha = tl.where(m == _NEG_INF, 0.0, tl.exp(m - new_m))
+            alpha = tl.where(m == _NEG_INF, 0.0, tl.math.exp2((m - new_m) * _LOG2E))
             safe_new_m = tl.where(new_m == _NEG_INF, 0.0, new_m)
-            d = d * alpha + tl.sum(tl.where(mask & (x != _NEG_INF), tl.exp(x - safe_new_m), 0.0), axis=0)
+            d = d * alpha + tl.sum(
+                tl.where(mask & (x != _NEG_INF), tl.math.exp2((x - safe_new_m) * _LOG2E), 0.0), axis=0
+            )
             m = new_m
             if WANT_PREDICTED:
                 block_idx = tl.argmax(x, axis=0).to(tl.int64) + tl.cast(col_start, tl.int64)
@@ -118,14 +129,23 @@ if triton is not None:
 
         if COMPUTE_GRAD:
             for col_start in range(0, vocab_size, BLOCK_V):
-                cols = col_start + tl.arange(0, BLOCK_V)
+                cols = col_start + col_lanes
                 mask = cols < vocab_size
-                cols_i64 = cols.to(tl.int64)
-                x = tl.load(logits_ptr + row_base + cols_i64, mask=mask, other=0.0).to(tl.float32)
-                probs = tl.exp(x - lse)
+                cols_i64 = tl.cast(col_start, tl.int64) + col_lanes_i64
+                col_base = row_base + tl.cast(col_start, tl.int64)
+                if ALIGN_ELEMS > 1:
+                    col_base = tl.multiple_of(col_base, ALIGN_ELEMS)
+                offs = col_base + col_lanes_i64
+                x = tl.load(logits_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                probs = tl.math.exp2((x - lse) * _LOG2E)
                 is_target = cols_i64 == target
                 grad = tl.where(is_valid, probs - tl.where(is_target, 1.0, 0.0), 0.0)
-                tl.store(logits_ptr + row_base + cols_i64, grad.to(logits_ptr.dtype.element_ty), mask=mask)
+                tl.store(
+                    logits_ptr + offs,
+                    grad.to(logits_ptr.dtype.element_ty),
+                    mask=mask,
+                    eviction_policy="evict_first",
+                )
 
     @triton.jit(do_not_specialize=["n_elements"])
     def _inplace_scale_by_fp32_scalar_kernel(
@@ -180,6 +200,14 @@ def _scale_tensor_inplace_fp32(tensor: torch.Tensor, scale_fp32: torch.Tensor) -
     return tensor
 
 
+def _ce_align_elems(logits: torch.Tensor) -> int:
+    """128-bit vector width in elements when ``logits`` is row-contiguous and 16-byte aligned, else ``1``."""
+    vec_elems = max(1, 16 // logits.element_size())
+    if logits.stride(1) == 1 and (logits.stride(0) % vec_elems) == 0 and (logits.data_ptr() % 16) == 0:
+        return vec_elems
+    return 1
+
+
 def _chunk_ce_fwd_bwd_inplace(
     logits: torch.Tensor,
     targets: torch.Tensor,
@@ -197,6 +225,7 @@ def _chunk_ce_fwd_bwd_inplace(
         pred_buf = predicted_out if (want_predicted and predicted_out is not None) else targets
         block_v = min(_MAX_BLOCK_V, max(_MIN_BLOCK_V, triton.next_power_of_2(vocab_size)))
         num_warps = 8 if block_v >= 4096 else 4
+        align_elems = _ce_align_elems(logits)
         _chunk_ce_fwd_bwd_kernel[(n_rows,)](
             logits,
             targets,
@@ -209,6 +238,7 @@ def _chunk_ce_fwd_bwd_inplace(
             COMPUTE_GRAD=compute_grad,
             WANT_PREDICTED=want_predicted,
             BLOCK_V=block_v,
+            ALIGN_ELEMS=align_elems,
             num_warps=num_warps,
         )
         return losses.sum(dtype=torch.float32)

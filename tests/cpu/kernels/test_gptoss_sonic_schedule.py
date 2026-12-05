@@ -140,7 +140,7 @@ def test_wave_compute_moves_before_the_count_wait_without_changing_output(
     w2 = torch.randn(2, 6, 8, dtype=dtype, generator=generator)
     args = (x, idx, weights, w1, w2, None, None, owner, dtype, "grouped_mm")
     monkeypatch.setenv("HALO_GPTOSS_TWO_WAVE_BWD", "1")
-    monkeypatch.setenv("HALO_GPTOSS_EP8_COMPUTE_BEFORE_COUNTS", "0")
+    monkeypatch.delenv("HALO_GPTOSS_EP8_COMPUTE_BEFORE_COUNTS", raising=False)
     baseline = sonic.EPGptOssSonicDispatchComputeCombine.apply(*args)
     expected = ["dispatch", "capture", "dispatch", "compute", "wait", "combine", "compute", "combine"]
     if ep_size == 2:
@@ -148,7 +148,7 @@ def test_wave_compute_moves_before_the_count_wait_without_changing_output(
     assert steps == expected
 
     steps.clear()
-    monkeypatch.delenv("HALO_GPTOSS_EP8_COMPUTE_BEFORE_COUNTS")
+    monkeypatch.setenv("HALO_GPTOSS_EP8_COMPUTE_BEFORE_COUNTS", "1")
     result = sonic.EPGptOssSonicDispatchComputeCombine.apply(*args)
     if overlap:
         expected[2:4] = ["compute", "dispatch"]
@@ -208,11 +208,11 @@ def test_transposed_dw2_keeps_the_rounded_add_without_copy(monkeypatch, dtype):
             op_kind="dw2",
         )
 
-    monkeypatch.setenv("HALO_GPTOSS_DW2_STRIDED_ADD", "0")
+    monkeypatch.delenv("HALO_GPTOSS_DW2_STRIDED_ADD", raising=False)
     baseline = run(first_wave.clone())
     assert len(copies) == 1
     copies.clear()
-    monkeypatch.delenv("HALO_GPTOSS_DW2_STRIDED_ADD")
+    monkeypatch.setenv("HALO_GPTOSS_DW2_STRIDED_ADD", "1")
     accum = first_wave.clone()
     assert run(accum) is accum
     assert len(copies) == (0 if dtype is torch.bfloat16 else 1)
