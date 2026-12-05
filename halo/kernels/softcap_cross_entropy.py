@@ -186,11 +186,12 @@ if triton is not None:
             row_max = tl.full((), float("-inf"), dtype=tl.float32)
             row_sum_exp = tl.full((), 0.0, dtype=tl.float32)
             row_argmax = tl.full((), 0, dtype=tl.int64)
+            softcap_log2 = softcap * _LOG2E
 
             for col0 in range(0, v_full, BLOCK_V):
                 cols = tl.max_contiguous(tl.multiple_of(col0 + tl.arange(0, BLOCK_V), BLOCK_V), BLOCK_V)
                 z = tl.load(logits_ptr + row_offset + cols).to(tl.float32)
-                capped_log2 = softcap * _tanh_f32(z * inv_softcap, USE_PTX_TANH) * _LOG2E
+                capped_log2 = _tanh_f32(z * inv_softcap, USE_PTX_TANH) * softcap_log2
                 block_max, block_argmax_rel = tl.max(capped_log2, axis=0, return_indices=True)
                 block_argmax = (col0 + block_argmax_rel).to(tl.int64)
                 is_new_max = block_max > row_max
@@ -204,7 +205,7 @@ if triton is not None:
                 cols = tl.max_contiguous(tl.multiple_of(v_full + tl.arange(0, BLOCK_V), BLOCK_V), BLOCK_V)
                 col_mask = cols < V
                 z = tl.load(logits_ptr + row_offset + cols, mask=col_mask, other=0.0).to(tl.float32)
-                capped_log2 = softcap * _tanh_f32(z * inv_softcap, USE_PTX_TANH) * _LOG2E
+                capped_log2 = _tanh_f32(z * inv_softcap, USE_PTX_TANH) * softcap_log2
                 capped_masked = tl.where(col_mask, capped_log2, float("-inf"))
                 block_max, block_argmax_rel = tl.max(capped_masked, axis=0, return_indices=True)
                 block_argmax = (v_full + block_argmax_rel).to(tl.int64)
@@ -230,7 +231,7 @@ if triton is not None:
                     cols = tl.max_contiguous(tl.multiple_of(col0 + tl.arange(0, BLOCK_V), BLOCK_V), BLOCK_V)
                     z = tl.load(logits_ptr + row_offset + cols).to(tl.float32)
                     t = _tanh_f32(z * inv_softcap, USE_PTX_TANH)
-                    capped_log2 = softcap * t * _LOG2E
+                    capped_log2 = t * softcap_log2
                     p = tl.exp2(capped_log2 - log2_z)
                     is_target = cols.to(tl.int64) == y
                     grad = (p - tl.where(is_target, 1.0, 0.0)) * (1.0 - t * t)
@@ -240,7 +241,7 @@ if triton is not None:
                     col_mask = cols < V
                     z = tl.load(logits_ptr + row_offset + cols, mask=col_mask, other=0.0).to(tl.float32)
                     t = _tanh_f32(z * inv_softcap, USE_PTX_TANH)
-                    capped_log2 = softcap * t * _LOG2E
+                    capped_log2 = t * softcap_log2
                     p = tl.exp2(capped_log2 - log2_z)
                     is_target = cols.to(tl.int64) == y
                     grad = (p - tl.where(is_target, 1.0, 0.0)) * (1.0 - t * t)

@@ -1796,7 +1796,7 @@ if triton is not None:
                 mask=q_mask,
                 other=0.0,
             ).to(tl.float32)
-            d_sink = -tl.exp(sink_i - lse) * delta
+            d_sink = -tl.exp2((sink_i - lse) * _LOG2E) * delta
             tl.store(
                 d_sink_ptr + b * sds_b + h * sds_h + q_offs.to(tl.int64) * sds_s,
                 d_sink.to(d_sink_ptr.dtype.element_ty),

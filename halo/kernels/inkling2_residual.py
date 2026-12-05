@@ -212,6 +212,17 @@ def _tiled_block_h_for_m(m_pad: int) -> int:
     return _tiled_tile_config_for_m(m_pad)[0]
 
 
+_LOG2E = tl.constexpr(1.4426950408889634) if triton is not None else 1.4426950408889634
+
+
+def _align_hint(n: int) -> int:
+    if n % 16 == 0:
+        return 16
+    if n % 8 == 0:
+        return 8
+    return 1
+
+
 if triton is not None:
 
     @triton.jit(
@@ -229,28 +240,45 @@ if triton is not None:
         out_sn,
         out_sq,
         eps,
+        inv_h,
         BLOCK_H: tl.constexpr,
+        SP_B_ALIGN: tl.constexpr = 1,
+        SP_S_ALIGN: tl.constexpr = 1,
+        OUT_SN_ALIGN: tl.constexpr = 1,
+        OUT_SQ_ALIGN: tl.constexpr = 1,
     ):
         """K == 0 fast path: unweighted RMSNorm of ``partial_state`` broadcast to all ``Q`` output slots in fp32."""
         n = tl.program_id(0).to(tl.int64)
         b = n // S
         s = n % S
-        p_base = b * stride_p_b + s * stride_p_s
+        sp_b_i64 = tl.cast(stride_p_b, tl.int64)
+        sp_s_i64 = tl.cast(stride_p_s, tl.int64)
+        out_sn_i64 = tl.cast(out_sn, tl.int64)
+        out_sq_i64 = tl.cast(out_sq, tl.int64)
+        if SP_B_ALIGN > 1:
+            sp_b_i64 = tl.multiple_of(sp_b_i64, SP_B_ALIGN)
+        if SP_S_ALIGN > 1:
+            sp_s_i64 = tl.multiple_of(sp_s_i64, SP_S_ALIGN)
+        if OUT_SN_ALIGN > 1:
+            out_sn_i64 = tl.multiple_of(out_sn_i64, OUT_SN_ALIGN)
+        if OUT_SQ_ALIGN > 1:
+            out_sq_i64 = tl.multiple_of(out_sq_i64, OUT_SQ_ALIGN)
+        p_base = b * sp_b_i64 + s * sp_s_i64
 
         sq_sum = tl.zeros((BLOCK_H,), dtype=tl.float32)
         for h0 in range(0, H, BLOCK_H):
-            h_offs = h0 + tl.arange(0, BLOCK_H)
+            h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
             x = tl.load(p_ptr + p_base + h_offs, mask=h_offs < H, other=0.0).to(tl.float32)
             sq_sum += x * x
-        rstd = tl.rsqrt(tl.sum(sq_sum, axis=0) / H + eps)
+        rstd = tl.rsqrt(tl.sum(sq_sum, axis=0) * inv_h + eps)
         tl.store(rstd_ptr + n, rstd)
 
         for h0 in range(0, H, BLOCK_H):
-            h_offs = h0 + tl.arange(0, BLOCK_H)
+            h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
             h_mask = h_offs < H
             u = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32) * rstd
             for qi in range(0, Q):
-                tl.store(out_ptr + n * out_sn + tl.cast(qi, tl.int64) * out_sq + h_offs, u, mask=h_mask)
+                tl.store(out_ptr + n * out_sn_i64 + tl.cast(qi, tl.int64) * out_sq_i64 + h_offs, u, mask=h_mask)
 
     @triton.jit(
         do_not_specialize=["S", "Q"],
@@ -267,39 +295,60 @@ if triton is not None:
         stride_p_s,
         go_sn,
         go_sq,
+        inv_h,
         BLOCK_H: tl.constexpr,
+        H_ALIGN: tl.constexpr = 1,
+        SP_B_ALIGN: tl.constexpr = 1,
+        SP_S_ALIGN: tl.constexpr = 1,
+        GO_SN_ALIGN: tl.constexpr = 1,
+        GO_SQ_ALIGN: tl.constexpr = 1,
     ):
         """K == 0 backward: sum ``grad_out`` across ``Q`` and backpropagate through unweighted RMSNorm."""
         n = tl.program_id(0).to(tl.int64)
         b = n // S
         s = n % S
-        p_base = b * stride_p_b + s * stride_p_s
+        h_i64 = tl.cast(H, tl.int64)
+        sp_b_i64 = tl.cast(stride_p_b, tl.int64)
+        sp_s_i64 = tl.cast(stride_p_s, tl.int64)
+        go_sn_i64 = tl.cast(go_sn, tl.int64)
+        go_sq_i64 = tl.cast(go_sq, tl.int64)
+        if H_ALIGN > 1:
+            h_i64 = tl.multiple_of(h_i64, H_ALIGN)
+        if SP_B_ALIGN > 1:
+            sp_b_i64 = tl.multiple_of(sp_b_i64, SP_B_ALIGN)
+        if SP_S_ALIGN > 1:
+            sp_s_i64 = tl.multiple_of(sp_s_i64, SP_S_ALIGN)
+        if GO_SN_ALIGN > 1:
+            go_sn_i64 = tl.multiple_of(go_sn_i64, GO_SN_ALIGN)
+        if GO_SQ_ALIGN > 1:
+            go_sq_i64 = tl.multiple_of(go_sq_i64, GO_SQ_ALIGN)
+        p_base = b * sp_b_i64 + s * sp_s_i64
         rstd = tl.load(rstd_ptr + n)
 
         dot_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
         for h0 in range(0, H, BLOCK_H):
-            h_offs = h0 + tl.arange(0, BLOCK_H)
+            h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
             h_mask = h_offs < H
             x = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
             du = tl.zeros((BLOCK_H,), dtype=tl.float32)
             for qi in range(0, Q):
                 du += tl.load(
-                    grad_out_ptr + n * go_sn + tl.cast(qi, tl.int64) * go_sq + h_offs, mask=h_mask, other=0.0
+                    grad_out_ptr + n * go_sn_i64 + tl.cast(qi, tl.int64) * go_sq_i64 + h_offs, mask=h_mask, other=0.0
                 ).to(tl.float32)
             dot_acc += du * x
-        coeff = (rstd * rstd * rstd) * (tl.sum(dot_acc, axis=0) / H)
+        coeff = (rstd * rstd * rstd) * (tl.sum(dot_acc, axis=0) * inv_h)
 
         for h0 in range(0, H, BLOCK_H):
-            h_offs = h0 + tl.arange(0, BLOCK_H)
+            h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
             h_mask = h_offs < H
             x = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
             du = tl.zeros((BLOCK_H,), dtype=tl.float32)
             for qi in range(0, Q):
                 du += tl.load(
-                    grad_out_ptr + n * go_sn + tl.cast(qi, tl.int64) * go_sq + h_offs, mask=h_mask, other=0.0
+                    grad_out_ptr + n * go_sn_i64 + tl.cast(qi, tl.int64) * go_sq_i64 + h_offs, mask=h_mask, other=0.0
                 ).to(tl.float32)
             dx = du * rstd - coeff * x
-            tl.store(d_p_ptr + n * H + h_offs, dx.to(d_p_ptr.dtype.element_ty), mask=h_mask)
+            tl.store(d_p_ptr + n * h_i64 + h_offs, dx.to(d_p_ptr.dtype.element_ty), mask=h_mask)
 
     @triton.jit(
         do_not_specialize=["S", "K", "Q", "history_live"],
@@ -329,23 +378,56 @@ if triton is not None:
         eps,
         norm_eps,
         inv_sqrt_h,
+        inv_h,
         M_PAD: tl.constexpr,
         Q_PAD: tl.constexpr,
         BLOCK_H: tl.constexpr,
         FUSE_NORM: tl.constexpr,
         CACHE_HISTORY: tl.constexpr,
+        H_ALIGN: tl.constexpr = 1,
+        BS_B_ALIGN: tl.constexpr = 1,
+        BS_S_ALIGN: tl.constexpr = 1,
+        BS_K_ALIGN: tl.constexpr = 1,
+        P_B_ALIGN: tl.constexpr = 1,
+        P_S_ALIGN: tl.constexpr = 1,
+        OUT_SN_ALIGN: tl.constexpr = 1,
+        OUT_SQ_ALIGN: tl.constexpr = 1,
     ):
         """Single-pass register-resident attention residual (+ optional fused Gemma-mode RMSNorm + cast) for
         ``M_PAD <= 4, H <= 4096``: reads ``block_states`` and ``partial_state`` from HBM exactly once."""
         n = tl.program_id(0).to(tl.int64)
         b = n // S
         s = n % S
-        bs_base = b * stride_bs_b + s * stride_bs_s
-        p_base = b * stride_p_b + s * stride_p_s
+        h_i64 = tl.cast(H, tl.int64)
+        bs_b_i64 = tl.cast(stride_bs_b, tl.int64)
+        bs_s_i64 = tl.cast(stride_bs_s, tl.int64)
+        bs_k_i64 = tl.cast(stride_bs_k, tl.int64)
+        p_b_i64 = tl.cast(stride_p_b, tl.int64)
+        p_s_i64 = tl.cast(stride_p_s, tl.int64)
+        out_sn_i64 = tl.cast(out_sn, tl.int64)
+        out_sq_i64 = tl.cast(out_sq, tl.int64)
+        if H_ALIGN > 1:
+            h_i64 = tl.multiple_of(h_i64, H_ALIGN)
+        if BS_B_ALIGN > 1:
+            bs_b_i64 = tl.multiple_of(bs_b_i64, BS_B_ALIGN)
+        if BS_S_ALIGN > 1:
+            bs_s_i64 = tl.multiple_of(bs_s_i64, BS_S_ALIGN)
+        if BS_K_ALIGN > 1:
+            bs_k_i64 = tl.multiple_of(bs_k_i64, BS_K_ALIGN)
+        if P_B_ALIGN > 1:
+            p_b_i64 = tl.multiple_of(p_b_i64, P_B_ALIGN)
+        if P_S_ALIGN > 1:
+            p_s_i64 = tl.multiple_of(p_s_i64, P_S_ALIGN)
+        if OUT_SN_ALIGN > 1:
+            out_sn_i64 = tl.multiple_of(out_sn_i64, OUT_SN_ALIGN)
+        if OUT_SQ_ALIGN > 1:
+            out_sq_i64 = tl.multiple_of(out_sq_i64, OUT_SQ_ALIGN)
+        bs_base = b * bs_b_i64 + s * bs_s_i64
+        p_base = b * p_b_i64 + s * p_s_i64
         m_total = K + 1
 
         m_idx = tl.arange(0, M_PAD)
-        h_offs = tl.arange(0, BLOCK_H)
+        h_offs = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
         h_mask = h_offs < H
         m_valid = m_idx < m_total
         is_bs = m_idx < K
@@ -353,7 +435,7 @@ if triton is not None:
         bs_mask = is_bs[:, None] & h_mask[None, :]
 
         x_bs = tl.load(
-            bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+            bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
             mask=bs_mask,
             other=0.0,
         ).to(tl.float32)
@@ -367,7 +449,7 @@ if triton is not None:
         else:
             rms_input = x
         sq_sum = tl.sum(rms_input * rms_input, axis=1)
-        rstd = tl.where(m_valid, tl.rsqrt(sq_sum / H + eps), 0.0)
+        rstd = tl.where(m_valid, tl.rsqrt(sq_sum * inv_h + eps), 0.0)
         if CACHE_HISTORY:
             cached = tl.load(history_rstd_ptr + n * m_total + m_idx, mask=from_history, other=0.0)
             rstd = tl.where(from_history, cached, rstd)
@@ -379,26 +461,26 @@ if triton is not None:
             logits = tl.sum(u * q_row[None, :], axis=1) * inv_sqrt_h
             logits = tl.where(m_valid, logits, float("-inf"))
             max_l = tl.max(logits, axis=0)
-            exp_l = tl.where(m_valid, tl.exp(logits - max_l), 0.0)
+            exp_l = tl.where(m_valid, tl.exp2((logits - max_l) * _LOG2E), 0.0)
             w = exp_l / tl.sum(exp_l, axis=0)
             tl.store(weights_ptr + n * m_total + m_idx, w, mask=m_valid)
             y = tl.sum(u * w[:, None], axis=0)
             if FUSE_NORM:
-                rstd_out = tl.rsqrt(tl.sum(y * y, axis=0) / H + norm_eps)
+                rstd_out = tl.rsqrt(tl.sum(y * y, axis=0) * inv_h + norm_eps)
                 tl.store(rstd_out_ptr + n, rstd_out)
                 nw = tl.load(norm_w_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
                 y = y * rstd_out * nw
-            tl.store(out_ptr + n * H + h_offs, y.to(out_ptr.dtype.element_ty), mask=h_mask)
+            tl.store(out_ptr + n * h_i64 + h_offs, y.to(out_ptr.dtype.element_ty), mask=h_mask)
         else:
             q_idx = tl.arange(0, Q_PAD)
             dot_uq = tl.zeros((M_PAD, Q_PAD), dtype=tl.float32)
             for qi in tl.static_range(Q_PAD):
-                q_row = tl.load(q_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                q_row = tl.load(q_ptr + qi * h_i64 + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
                 d_qi = tl.sum(u * q_row[None, :], axis=1)
                 dot_uq += tl.where(q_idx[None, :] == qi, d_qi[:, None], 0.0)
             logits = tl.where(m_valid[:, None], dot_uq * inv_sqrt_h, float("-inf"))
             max_l = tl.max(logits, axis=0)
-            exp_l = tl.where(m_valid[:, None], tl.exp(logits - max_l[None, :]), 0.0)
+            exp_l = tl.where(m_valid[:, None], tl.exp2((logits - max_l[None, :]) * _LOG2E), 0.0)
             w = exp_l / tl.sum(exp_l, axis=0)[None, :]
             w_mask = m_valid[:, None] & (q_idx[None, :] < Q)
             tl.store(weights_ptr + n * m_total * Q + m_idx[:, None] * Q + q_idx[None, :], w, mask=w_mask)
@@ -406,12 +488,12 @@ if triton is not None:
                 w_qi = tl.sum(tl.where(q_idx[None, :] == qi, w, 0.0), axis=1)
                 y_qi = tl.sum(u * w_qi[:, None], axis=0)
                 if FUSE_NORM:
-                    rstd_out = tl.rsqrt(tl.sum(y_qi * y_qi, axis=0) / H + norm_eps)
+                    rstd_out = tl.rsqrt(tl.sum(y_qi * y_qi, axis=0) * inv_h + norm_eps)
                     tl.store(rstd_out_ptr + n * Q + qi, rstd_out, mask=qi < Q)
-                    nw = tl.load(norm_w_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                    nw = tl.load(norm_w_ptr + qi * h_i64 + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
                     y_qi = y_qi * rstd_out * nw
                 tl.store(
-                    out_ptr + n * out_sn + qi * tl.cast(out_sq, tl.int64) + h_offs,
+                    out_ptr + n * out_sn_i64 + qi * out_sq_i64 + h_offs,
                     y_qi.to(out_ptr.dtype.element_ty),
                     mask=(qi < Q) & h_mask,
                 )
@@ -444,6 +526,7 @@ if triton is not None:
         go_sn,
         go_sq,
         inv_sqrt_h,
+        inv_h,
         save_d_scaled,
         write_dbs,
         write_dp,
@@ -452,6 +535,14 @@ if triton is not None:
         Q_PAD: tl.constexpr,
         BLOCK_H: tl.constexpr,
         FUSE_NORM: tl.constexpr,
+        H_ALIGN: tl.constexpr = 1,
+        BS_B_ALIGN: tl.constexpr = 1,
+        BS_S_ALIGN: tl.constexpr = 1,
+        BS_K_ALIGN: tl.constexpr = 1,
+        P_B_ALIGN: tl.constexpr = 1,
+        P_S_ALIGN: tl.constexpr = 1,
+        GO_SN_ALIGN: tl.constexpr = 1,
+        GO_SQ_ALIGN: tl.constexpr = 1,
     ):
         """Single-pass register-resident backward for ``M_PAD <= 4, H <= 4096`` (+ optional fused RMSNorm backward):
         uses exact algebraic identity ``dx = rstd * (du - (<du, u> / H) * u)`` so ``u`` stays in registers with zero
@@ -459,12 +550,36 @@ if triton is not None:
         n = tl.program_id(0).to(tl.int64)
         b = n // S
         s = n % S
-        bs_base = b * stride_bs_b + s * stride_bs_s
-        p_base = b * stride_p_b + s * stride_p_s
+        h_i64 = tl.cast(H, tl.int64)
+        bs_b_i64 = tl.cast(stride_bs_b, tl.int64)
+        bs_s_i64 = tl.cast(stride_bs_s, tl.int64)
+        bs_k_i64 = tl.cast(stride_bs_k, tl.int64)
+        p_b_i64 = tl.cast(stride_p_b, tl.int64)
+        p_s_i64 = tl.cast(stride_p_s, tl.int64)
+        go_sn_i64 = tl.cast(go_sn, tl.int64)
+        go_sq_i64 = tl.cast(go_sq, tl.int64)
+        if H_ALIGN > 1:
+            h_i64 = tl.multiple_of(h_i64, H_ALIGN)
+        if BS_B_ALIGN > 1:
+            bs_b_i64 = tl.multiple_of(bs_b_i64, BS_B_ALIGN)
+        if BS_S_ALIGN > 1:
+            bs_s_i64 = tl.multiple_of(bs_s_i64, BS_S_ALIGN)
+        if BS_K_ALIGN > 1:
+            bs_k_i64 = tl.multiple_of(bs_k_i64, BS_K_ALIGN)
+        if P_B_ALIGN > 1:
+            p_b_i64 = tl.multiple_of(p_b_i64, P_B_ALIGN)
+        if P_S_ALIGN > 1:
+            p_s_i64 = tl.multiple_of(p_s_i64, P_S_ALIGN)
+        if GO_SN_ALIGN > 1:
+            go_sn_i64 = tl.multiple_of(go_sn_i64, GO_SN_ALIGN)
+        if GO_SQ_ALIGN > 1:
+            go_sq_i64 = tl.multiple_of(go_sq_i64, GO_SQ_ALIGN)
+        bs_base = b * bs_b_i64 + s * bs_s_i64
+        p_base = b * p_b_i64 + s * p_s_i64
         m_total = K + 1
 
         m_idx = tl.arange(0, M_PAD)
-        h_offs = tl.arange(0, BLOCK_H)
+        h_offs = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
         h_mask = h_offs < H
         m_valid = m_idx < m_total
         is_bs = m_idx < K
@@ -473,7 +588,7 @@ if triton is not None:
 
         rstd = tl.load(rstd_ptr + n * m_total + m_idx, mask=m_valid, other=0.0)
         x_bs = tl.load(
-            bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+            bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
             mask=bs_mask,
             other=0.0,
         ).to(tl.float32)
@@ -482,15 +597,15 @@ if triton is not None:
 
         if Q_PAD == 1:
             w = tl.load(weights_ptr + n * m_total + m_idx, mask=m_valid, other=0.0)
-            go = tl.load(grad_out_ptr + n * H + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+            go = tl.load(grad_out_ptr + n * h_i64 + h_offs, mask=h_mask, other=0.0).to(tl.float32)
             if FUSE_NORM:
                 y = tl.sum(u * w[:, None], axis=0)
                 rstd_out = tl.load(rstd_out_ptr + n)
                 if write_dnw != 0:
-                    tl.store(d_nw_row_ptr + n * H + h_offs, go * (y * rstd_out), mask=h_mask)
+                    tl.store(d_nw_row_ptr + n * h_i64 + h_offs, go * (y * rstd_out), mask=h_mask)
                 nw = tl.load(norm_w_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
                 gw = go * nw
-                coeff_out = (rstd_out * rstd_out * rstd_out) * (tl.sum(gw * y, axis=0) / H)
+                coeff_out = (rstd_out * rstd_out * rstd_out) * (tl.sum(gw * y, axis=0) * inv_h)
                 dy = gw * rstd_out - coeff_out * y
             else:
                 dy = go
@@ -508,17 +623,17 @@ if triton is not None:
                 dot_du_u = w * dw + d_scores_scaled * dot_uq
                 # Fuse du directly into dx to avoid keeping a live (M_PAD, BLOCK_H) intermediate in registers.
                 dx = rstd[:, None] * (
-                    w[:, None] * dy[None, :] + d_scores_scaled[:, None] * q_row[None, :] - (dot_du_u / H)[:, None] * u
+                    w[:, None] * dy[None, :] + d_scores_scaled[:, None] * q_row[None, :] - (dot_du_u * inv_h)[:, None] * u
                 )
                 if write_dbs != 0:
                     tl.store(
-                        d_bs_ptr + n * K * H + m_idx[:, None].to(tl.int64) * H + h_offs[None, :],
+                        d_bs_ptr + n * K * h_i64 + m_idx[:, None].to(tl.int64) * h_i64 + h_offs[None, :],
                         dx.to(d_bs_ptr.dtype.element_ty),
                         mask=bs_mask,
                     )
                 if write_dp != 0:
                     dx_p = tl.sum(tl.where(is_p[:, None], dx, 0.0), axis=0)
-                    tl.store(d_p_ptr + n * H + h_offs, dx_p.to(d_p_ptr.dtype.element_ty), mask=h_mask)
+                    tl.store(d_p_ptr + n * h_i64 + h_offs, dx_p.to(d_p_ptr.dtype.element_ty), mask=h_mask)
         else:
             q_idx = tl.arange(0, Q_PAD)
             w_mask = m_valid[:, None] & (q_idx[None, :] < Q)
@@ -530,7 +645,7 @@ if triton is not None:
             for qi in tl.static_range(Q_PAD):
                 is_q = q_idx[None, :] == qi
                 go_qi = tl.load(
-                    grad_out_ptr + n * go_sn + qi * tl.cast(go_sq, tl.int64) + h_offs,
+                    grad_out_ptr + n * go_sn_i64 + qi * go_sq_i64 + h_offs,
                     mask=(qi < Q) & h_mask,
                     other=0.0,
                 ).to(tl.float32)
@@ -540,18 +655,18 @@ if triton is not None:
                     rstd_out = tl.load(rstd_out_ptr + n * Q + qi, mask=qi < Q, other=0.0)
                     if write_dnw != 0:
                         tl.store(
-                            d_nw_row_ptr + n * Q * H + qi * H + h_offs,
+                            d_nw_row_ptr + n * Q * h_i64 + qi * h_i64 + h_offs,
                             go_qi * (y_qi * rstd_out),
                             mask=(qi < Q) & h_mask,
                         )
-                    nw_qi = tl.load(norm_w_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                    nw_qi = tl.load(norm_w_ptr + qi * h_i64 + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
                     gw_qi = go_qi * nw_qi
-                    c_out = (rstd_out * rstd_out * rstd_out) * (tl.sum(gw_qi * y_qi, axis=0) / H)
+                    c_out = (rstd_out * rstd_out * rstd_out) * (tl.sum(gw_qi * y_qi, axis=0) * inv_h)
                     coeff_out_vec += tl.where(q_idx == qi, c_out, 0.0)
                     dy_qi = gw_qi * rstd_out - c_out * y_qi
                 else:
                     dy_qi = go_qi
-                q_row = tl.load(q_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                q_row = tl.load(q_ptr + qi * h_i64 + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
                 dw_qi = tl.sum(u * dy_qi[None, :], axis=1)
                 dq_qi = tl.sum(u * q_row[None, :], axis=1)
                 dw += tl.where(is_q, dw_qi[:, None], 0.0)
@@ -575,30 +690,32 @@ if triton is not None:
                     w_qi = tl.sum(tl.where(is_q, w, 0.0), axis=1)
                     ds_qi = tl.sum(tl.where(is_q, d_scores_scaled, 0.0), axis=1)
                     go_qi = tl.load(
-                        grad_out_ptr + n * go_sn + qi * tl.cast(go_sq, tl.int64) + h_offs,
+                        grad_out_ptr + n * go_sn_i64 + qi * go_sq_i64 + h_offs,
                         mask=(qi < Q) & h_mask,
                         other=0.0,
                     ).to(tl.float32)
                     if FUSE_NORM:
                         y_qi = tl.sum(u * w_qi[:, None], axis=0)
                         rstd_out = tl.load(rstd_out_ptr + n * Q + qi, mask=qi < Q, other=0.0)
-                        nw_qi = tl.load(norm_w_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                        nw_qi = tl.load(norm_w_ptr + qi * h_i64 + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(
+                            tl.float32
+                        )
                         c_out = tl.sum(tl.where(q_idx == qi, coeff_out_vec, 0.0), axis=0)
                         dy_qi = (go_qi * nw_qi) * rstd_out - c_out * y_qi
                     else:
                         dy_qi = go_qi
-                    q_row = tl.load(q_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                    q_row = tl.load(q_ptr + qi * h_i64 + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
                     du += w_qi[:, None] * dy_qi[None, :] + ds_qi[:, None] * q_row[None, :]
-                dx = rstd[:, None] * (du - (dot_du_u / H)[:, None] * u)
+                dx = rstd[:, None] * (du - (dot_du_u * inv_h)[:, None] * u)
                 if write_dbs != 0:
                     tl.store(
-                        d_bs_ptr + n * K * H + m_idx[:, None].to(tl.int64) * H + h_offs[None, :],
+                        d_bs_ptr + n * K * h_i64 + m_idx[:, None].to(tl.int64) * h_i64 + h_offs[None, :],
                         dx.to(d_bs_ptr.dtype.element_ty),
                         mask=bs_mask,
                     )
                 if write_dp != 0:
                     dx_p = tl.sum(tl.where(is_p[:, None], dx, 0.0), axis=0)
-                    tl.store(d_p_ptr + n * H + h_offs, dx_p.to(d_p_ptr.dtype.element_ty), mask=h_mask)
+                    tl.store(d_p_ptr + n * h_i64 + h_offs, dx_p.to(d_p_ptr.dtype.element_ty), mask=h_mask)
 
     @triton.jit(
         do_not_specialize=["S", "K", "Q"],
@@ -626,10 +743,19 @@ if triton is not None:
         eps,
         norm_eps,
         inv_sqrt_h,
+        inv_h,
         M_PAD: tl.constexpr,
         Q_PAD: tl.constexpr,
         BLOCK_H: tl.constexpr,
         FUSE_NORM: tl.constexpr,
+        H_ALIGN: tl.constexpr = 1,
+        BS_B_ALIGN: tl.constexpr = 1,
+        BS_S_ALIGN: tl.constexpr = 1,
+        BS_K_ALIGN: tl.constexpr = 1,
+        P_B_ALIGN: tl.constexpr = 1,
+        P_S_ALIGN: tl.constexpr = 1,
+        OUT_SN_ALIGN: tl.constexpr = 1,
+        OUT_SQ_ALIGN: tl.constexpr = 1,
     ):
         """Register-only scalar-accumulator streaming attention residual (+ optional fused Gemma-mode RMSNorm + cast)
         for ``4 < M_PAD <= 8, Q_PAD <= 4``. Eliminates the 3D ``(M_PAD, Q_PAD, BLOCK_H)`` spill accumulator of the
@@ -638,8 +764,32 @@ if triton is not None:
         n = tl.program_id(0).to(tl.int64)
         b = n // S
         s = n % S
-        bs_base = b * stride_bs_b + s * stride_bs_s
-        p_base = b * stride_p_b + s * stride_p_s
+        h_i64 = tl.cast(H, tl.int64)
+        bs_b_i64 = tl.cast(stride_bs_b, tl.int64)
+        bs_s_i64 = tl.cast(stride_bs_s, tl.int64)
+        bs_k_i64 = tl.cast(stride_bs_k, tl.int64)
+        p_b_i64 = tl.cast(stride_p_b, tl.int64)
+        p_s_i64 = tl.cast(stride_p_s, tl.int64)
+        out_sn_i64 = tl.cast(out_sn, tl.int64)
+        out_sq_i64 = tl.cast(out_sq, tl.int64)
+        if H_ALIGN > 1:
+            h_i64 = tl.multiple_of(h_i64, H_ALIGN)
+        if BS_B_ALIGN > 1:
+            bs_b_i64 = tl.multiple_of(bs_b_i64, BS_B_ALIGN)
+        if BS_S_ALIGN > 1:
+            bs_s_i64 = tl.multiple_of(bs_s_i64, BS_S_ALIGN)
+        if BS_K_ALIGN > 1:
+            bs_k_i64 = tl.multiple_of(bs_k_i64, BS_K_ALIGN)
+        if P_B_ALIGN > 1:
+            p_b_i64 = tl.multiple_of(p_b_i64, P_B_ALIGN)
+        if P_S_ALIGN > 1:
+            p_s_i64 = tl.multiple_of(p_s_i64, P_S_ALIGN)
+        if OUT_SN_ALIGN > 1:
+            out_sn_i64 = tl.multiple_of(out_sn_i64, OUT_SN_ALIGN)
+        if OUT_SQ_ALIGN > 1:
+            out_sq_i64 = tl.multiple_of(out_sq_i64, OUT_SQ_ALIGN)
+        bs_base = b * bs_b_i64 + s * bs_s_i64
+        p_base = b * p_b_i64 + s * p_s_i64
         m_total = K + 1
 
         m_idx = tl.arange(0, M_PAD)
@@ -651,11 +801,11 @@ if triton is not None:
         if Q_PAD == 1:
             dot_qx = tl.zeros((M_PAD,), dtype=tl.float32)
             for h0 in range(0, H, BLOCK_H):
-                h_offs = h0 + tl.arange(0, BLOCK_H)
+                h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
                 h_mask = h_offs < H
                 bs_mask = is_bs[:, None] & h_mask[None, :]
                 x_bs = tl.load(
-                    bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                    bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
                     mask=bs_mask,
                     other=0.0,
                 ).to(tl.float32)
@@ -665,11 +815,11 @@ if triton is not None:
                 sq_sum += tl.sum(x * x, axis=1)
                 dot_qx += tl.sum(x * q_row[None, :], axis=1)
 
-            rstd = tl.where(m_valid, tl.rsqrt(sq_sum / H + eps), 0.0)
+            rstd = tl.where(m_valid, tl.rsqrt(sq_sum * inv_h + eps), 0.0)
             tl.store(rstd_ptr + n * m_total + m_idx, rstd, mask=m_valid)
             logits = tl.where(m_valid, dot_qx * rstd * inv_sqrt_h, float("-inf"))
             max_l = tl.max(logits, axis=0)
-            exp_l = tl.where(m_valid, tl.exp(logits - max_l), 0.0)
+            exp_l = tl.where(m_valid, tl.exp2((logits - max_l) * _LOG2E), 0.0)
             w = exp_l / tl.sum(exp_l, axis=0)
             tl.store(weights_ptr + n * m_total + m_idx, w, mask=m_valid)
             wr = w * rstd
@@ -677,11 +827,11 @@ if triton is not None:
             if FUSE_NORM:
                 y_sq_vec = tl.zeros((BLOCK_H,), dtype=tl.float32)
                 for h0 in range(0, H, BLOCK_H):
-                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
                     h_mask = h_offs < H
                     bs_mask = is_bs[:, None] & h_mask[None, :]
                     x_bs = tl.load(
-                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
                         mask=bs_mask,
                         other=0.0,
                     ).to(tl.float32)
@@ -689,14 +839,14 @@ if triton is not None:
                     x = tl.where(is_p[:, None], x_p[None, :], x_bs)
                     y = tl.sum(x * wr[:, None], axis=0)
                     y_sq_vec += y * y
-                rstd_out = tl.rsqrt(tl.sum(y_sq_vec, axis=0) / H + norm_eps)
+                rstd_out = tl.rsqrt(tl.sum(y_sq_vec, axis=0) * inv_h + norm_eps)
                 tl.store(rstd_out_ptr + n, rstd_out)
                 for h0 in range(0, H, BLOCK_H):
-                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
                     h_mask = h_offs < H
                     bs_mask = is_bs[:, None] & h_mask[None, :]
                     x_bs = tl.load(
-                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
                         mask=bs_mask,
                         other=0.0,
                     ).to(tl.float32)
@@ -704,30 +854,30 @@ if triton is not None:
                     x = tl.where(is_p[:, None], x_p[None, :], x_bs)
                     y = tl.sum(x * wr[:, None], axis=0)
                     nw = tl.load(norm_w_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
-                    tl.store(out_ptr + n * H + h_offs, (y * rstd_out * nw).to(out_ptr.dtype.element_ty), mask=h_mask)
+                    tl.store(out_ptr + n * h_i64 + h_offs, (y * rstd_out * nw).to(out_ptr.dtype.element_ty), mask=h_mask)
             else:
                 for h0 in range(0, H, BLOCK_H):
-                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
                     h_mask = h_offs < H
                     bs_mask = is_bs[:, None] & h_mask[None, :]
                     x_bs = tl.load(
-                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
                         mask=bs_mask,
                         other=0.0,
                     ).to(tl.float32)
                     x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
                     x = tl.where(is_p[:, None], x_p[None, :], x_bs)
                     y = tl.sum(x * wr[:, None], axis=0)
-                    tl.store(out_ptr + n * H + h_offs, y.to(out_ptr.dtype.element_ty), mask=h_mask)
+                    tl.store(out_ptr + n * h_i64 + h_offs, y.to(out_ptr.dtype.element_ty), mask=h_mask)
         else:
             q_idx = tl.arange(0, Q_PAD)
             dot_qx = tl.zeros((M_PAD, Q_PAD), dtype=tl.float32)
             for h0 in range(0, H, BLOCK_H):
-                h_offs = h0 + tl.arange(0, BLOCK_H)
+                h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
                 h_mask = h_offs < H
                 bs_mask = is_bs[:, None] & h_mask[None, :]
                 x_bs = tl.load(
-                    bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                    bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
                     mask=bs_mask,
                     other=0.0,
                 ).to(tl.float32)
@@ -735,15 +885,15 @@ if triton is not None:
                 x = tl.where(is_p[:, None], x_p[None, :], x_bs)
                 sq_sum += tl.sum(x * x, axis=1)
                 for qi in tl.static_range(Q_PAD):
-                    q_row = tl.load(q_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                    q_row = tl.load(q_ptr + qi * h_i64 + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
                     d_qi = tl.sum(x * q_row[None, :], axis=1)
                     dot_qx += tl.where(q_idx[None, :] == qi, d_qi[:, None], 0.0)
 
-            rstd = tl.where(m_valid, tl.rsqrt(sq_sum / H + eps), 0.0)
+            rstd = tl.where(m_valid, tl.rsqrt(sq_sum * inv_h + eps), 0.0)
             tl.store(rstd_ptr + n * m_total + m_idx, rstd, mask=m_valid)
             logits = tl.where(m_valid[:, None], dot_qx * rstd[:, None] * inv_sqrt_h, float("-inf"))
             max_l = tl.max(logits, axis=0)
-            exp_l = tl.where(m_valid[:, None], tl.exp(logits - max_l[None, :]), 0.0)
+            exp_l = tl.where(m_valid[:, None], tl.exp2((logits - max_l[None, :]) * _LOG2E), 0.0)
             w = exp_l / tl.sum(exp_l, axis=0)[None, :]
             w_mask = m_valid[:, None] & (q_idx[None, :] < Q)
             tl.store(weights_ptr + n * m_total * Q + m_idx[:, None] * Q + q_idx[None, :], w, mask=w_mask)
@@ -752,11 +902,11 @@ if triton is not None:
             if FUSE_NORM:
                 y_sq = tl.zeros((Q_PAD,), dtype=tl.float32)
                 for h0 in range(0, H, BLOCK_H):
-                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
                     h_mask = h_offs < H
                     bs_mask = is_bs[:, None] & h_mask[None, :]
                     x_bs = tl.load(
-                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
                         mask=bs_mask,
                         other=0.0,
                     ).to(tl.float32)
@@ -766,14 +916,14 @@ if triton is not None:
                         wr_qi = tl.sum(tl.where(q_idx[None, :] == qi, wr, 0.0), axis=1)
                         y_qi = tl.sum(x * wr_qi[:, None], axis=0)
                         y_sq += tl.where(q_idx == qi, tl.sum(y_qi * y_qi, axis=0), 0.0)
-                rstd_out_vec = tl.rsqrt(y_sq / H + norm_eps)
+                rstd_out_vec = tl.rsqrt(y_sq * inv_h + norm_eps)
                 tl.store(rstd_out_ptr + n * Q + q_idx, rstd_out_vec, mask=q_idx < Q)
                 for h0 in range(0, H, BLOCK_H):
-                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
                     h_mask = h_offs < H
                     bs_mask = is_bs[:, None] & h_mask[None, :]
                     x_bs = tl.load(
-                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
                         mask=bs_mask,
                         other=0.0,
                     ).to(tl.float32)
@@ -783,19 +933,19 @@ if triton is not None:
                         wr_qi = tl.sum(tl.where(q_idx[None, :] == qi, wr, 0.0), axis=1)
                         y_qi = tl.sum(x * wr_qi[:, None], axis=0)
                         rstd_o = tl.sum(tl.where(q_idx == qi, rstd_out_vec, 0.0), axis=0)
-                        nw = tl.load(norm_w_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                        nw = tl.load(norm_w_ptr + qi * h_i64 + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
                         tl.store(
-                            out_ptr + n * out_sn + qi * tl.cast(out_sq, tl.int64) + h_offs,
+                            out_ptr + n * out_sn_i64 + qi * out_sq_i64 + h_offs,
                             (y_qi * rstd_o * nw).to(out_ptr.dtype.element_ty),
                             mask=(qi < Q) & h_mask,
                         )
             else:
                 for h0 in range(0, H, BLOCK_H):
-                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
                     h_mask = h_offs < H
                     bs_mask = is_bs[:, None] & h_mask[None, :]
                     x_bs = tl.load(
-                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
                         mask=bs_mask,
                         other=0.0,
                     ).to(tl.float32)
@@ -805,7 +955,7 @@ if triton is not None:
                         wr_qi = tl.sum(tl.where(q_idx[None, :] == qi, wr, 0.0), axis=1)
                         y_qi = tl.sum(x * wr_qi[:, None], axis=0)
                         tl.store(
-                            out_ptr + n * out_sn + qi * tl.cast(out_sq, tl.int64) + h_offs,
+                            out_ptr + n * out_sn_i64 + qi * out_sq_i64 + h_offs,
                             y_qi.to(out_ptr.dtype.element_ty),
                             mask=(qi < Q) & h_mask,
                         )
@@ -838,6 +988,7 @@ if triton is not None:
         go_sn,
         go_sq,
         inv_sqrt_h,
+        inv_h,
         save_d_scaled,
         write_dbs,
         write_dp,
@@ -846,14 +997,46 @@ if triton is not None:
         Q_PAD: tl.constexpr,
         BLOCK_H: tl.constexpr,
         FUSE_NORM: tl.constexpr,
+        H_ALIGN: tl.constexpr = 1,
+        BS_B_ALIGN: tl.constexpr = 1,
+        BS_S_ALIGN: tl.constexpr = 1,
+        BS_K_ALIGN: tl.constexpr = 1,
+        P_B_ALIGN: tl.constexpr = 1,
+        P_S_ALIGN: tl.constexpr = 1,
+        GO_SN_ALIGN: tl.constexpr = 1,
+        GO_SQ_ALIGN: tl.constexpr = 1,
     ):
         """Register-only scalar-accumulator streaming backward for ``4 < M_PAD <= 8, Q_PAD <= 4`` (+ optional fused
         RMSNorm backward in 2 passes using ``dw = <u, gws> - c_out * <u, y>`` with zero 3D spill buffers)."""
         n = tl.program_id(0).to(tl.int64)
         b = n // S
         s = n % S
-        bs_base = b * stride_bs_b + s * stride_bs_s
-        p_base = b * stride_p_b + s * stride_p_s
+        h_i64 = tl.cast(H, tl.int64)
+        bs_b_i64 = tl.cast(stride_bs_b, tl.int64)
+        bs_s_i64 = tl.cast(stride_bs_s, tl.int64)
+        bs_k_i64 = tl.cast(stride_bs_k, tl.int64)
+        p_b_i64 = tl.cast(stride_p_b, tl.int64)
+        p_s_i64 = tl.cast(stride_p_s, tl.int64)
+        go_sn_i64 = tl.cast(go_sn, tl.int64)
+        go_sq_i64 = tl.cast(go_sq, tl.int64)
+        if H_ALIGN > 1:
+            h_i64 = tl.multiple_of(h_i64, H_ALIGN)
+        if BS_B_ALIGN > 1:
+            bs_b_i64 = tl.multiple_of(bs_b_i64, BS_B_ALIGN)
+        if BS_S_ALIGN > 1:
+            bs_s_i64 = tl.multiple_of(bs_s_i64, BS_S_ALIGN)
+        if BS_K_ALIGN > 1:
+            bs_k_i64 = tl.multiple_of(bs_k_i64, BS_K_ALIGN)
+        if P_B_ALIGN > 1:
+            p_b_i64 = tl.multiple_of(p_b_i64, P_B_ALIGN)
+        if P_S_ALIGN > 1:
+            p_s_i64 = tl.multiple_of(p_s_i64, P_S_ALIGN)
+        if GO_SN_ALIGN > 1:
+            go_sn_i64 = tl.multiple_of(go_sn_i64, GO_SN_ALIGN)
+        if GO_SQ_ALIGN > 1:
+            go_sq_i64 = tl.multiple_of(go_sq_i64, GO_SQ_ALIGN)
+        bs_base = b * bs_b_i64 + s * bs_s_i64
+        p_base = b * p_b_i64 + s * p_s_i64
         m_total = K + 1
 
         m_idx = tl.arange(0, M_PAD)
@@ -871,22 +1054,22 @@ if triton is not None:
             c_out_vec = tl.zeros((BLOCK_H,), dtype=tl.float32)
 
             for h0 in range(0, H, BLOCK_H):
-                h_offs = h0 + tl.arange(0, BLOCK_H)
+                h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
                 h_mask = h_offs < H
                 bs_mask = is_bs[:, None] & h_mask[None, :]
                 x_bs = tl.load(
-                    bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                    bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
                     mask=bs_mask,
                     other=0.0,
                 ).to(tl.float32)
                 x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
                 u = tl.where(is_p[:, None], x_p[None, :], x_bs) * rstd[:, None]
-                go = tl.load(grad_out_ptr + n * H + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                go = tl.load(grad_out_ptr + n * h_i64 + h_offs, mask=h_mask, other=0.0).to(tl.float32)
                 q_row = tl.load(q_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
                 if FUSE_NORM:
                     y = tl.sum(u * w[:, None], axis=0)
                     if write_dnw != 0:
-                        tl.store(d_nw_row_ptr + n * H + h_offs, go * (y * rstd_out), mask=h_mask)
+                        tl.store(d_nw_row_ptr + n * h_i64 + h_offs, go * (y * rstd_out), mask=h_mask)
                     nw = tl.load(norm_w_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
                     gws = go * nw * rstd_out
                     c_out_vec += gws * y
@@ -897,7 +1080,7 @@ if triton is not None:
                 dot_uq += tl.sum(u * q_row[None, :], axis=1)
 
             if FUSE_NORM:
-                c_out = (rstd_out * rstd_out) * (tl.sum(c_out_vec, axis=0) / H)
+                c_out = (rstd_out * rstd_out) * (tl.sum(c_out_vec, axis=0) * inv_h)
                 dw = dot_u_gws - c_out * dot_u_y
             else:
                 c_out = 0.0
@@ -911,17 +1094,17 @@ if triton is not None:
             if (write_dbs != 0) | (write_dp != 0):
                 dot_du_u = w * dw + d_scores_scaled * dot_uq
                 for h0 in range(0, H, BLOCK_H):
-                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
                     h_mask = h_offs < H
                     bs_mask = is_bs[:, None] & h_mask[None, :]
                     x_bs = tl.load(
-                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
                         mask=bs_mask,
                         other=0.0,
                     ).to(tl.float32)
                     x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
                     u = tl.where(is_p[:, None], x_p[None, :], x_bs) * rstd[:, None]
-                    go = tl.load(grad_out_ptr + n * H + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                    go = tl.load(grad_out_ptr + n * h_i64 + h_offs, mask=h_mask, other=0.0).to(tl.float32)
                     q_row = tl.load(q_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
                     if FUSE_NORM:
                         y = tl.sum(u * w[:, None], axis=0)
@@ -932,17 +1115,17 @@ if triton is not None:
                     dx = rstd[:, None] * (
                         w[:, None] * dy[None, :]
                         + d_scores_scaled[:, None] * q_row[None, :]
-                        - (dot_du_u / H)[:, None] * u
+                        - (dot_du_u * inv_h)[:, None] * u
                     )
                     if write_dbs != 0:
                         tl.store(
-                            d_bs_ptr + n * K * H + m_idx[:, None].to(tl.int64) * H + h_offs[None, :],
+                            d_bs_ptr + n * K * h_i64 + m_idx[:, None].to(tl.int64) * h_i64 + h_offs[None, :],
                             dx.to(d_bs_ptr.dtype.element_ty),
                             mask=bs_mask,
                         )
                     if write_dp != 0:
                         dx_p = tl.sum(tl.where(is_p[:, None], dx, 0.0), axis=0)
-                        tl.store(d_p_ptr + n * H + h_offs, dx_p.to(d_p_ptr.dtype.element_ty), mask=h_mask)
+                        tl.store(d_p_ptr + n * h_i64 + h_offs, dx_p.to(d_p_ptr.dtype.element_ty), mask=h_mask)
         else:
             q_idx = tl.arange(0, Q_PAD)
             w_mask = m_valid[:, None] & (q_idx[None, :] < Q)
@@ -958,11 +1141,11 @@ if triton is not None:
             c_out_acc = tl.zeros((Q_PAD,), dtype=tl.float32)
 
             for h0 in range(0, H, BLOCK_H):
-                h_offs = h0 + tl.arange(0, BLOCK_H)
+                h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
                 h_mask = h_offs < H
                 bs_mask = is_bs[:, None] & h_mask[None, :]
                 x_bs = tl.load(
-                    bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                    bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
                     mask=bs_mask,
                     other=0.0,
                 ).to(tl.float32)
@@ -971,22 +1154,24 @@ if triton is not None:
                 for qi in tl.static_range(Q_PAD):
                     is_q = q_idx[None, :] == qi
                     go_qi = tl.load(
-                        grad_out_ptr + n * go_sn + qi * tl.cast(go_sq, tl.int64) + h_offs,
+                        grad_out_ptr + n * go_sn_i64 + qi * go_sq_i64 + h_offs,
                         mask=(qi < Q) & h_mask,
                         other=0.0,
                     ).to(tl.float32)
-                    q_row = tl.load(q_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                    q_row = tl.load(q_ptr + qi * h_i64 + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
                     if FUSE_NORM:
                         w_qi = tl.sum(tl.where(is_q, w, 0.0), axis=1)
                         y_qi = tl.sum(u * w_qi[:, None], axis=0)
                         rstd_o = tl.sum(tl.where(q_idx == qi, rstd_out_vec, 0.0), axis=0)
                         if write_dnw != 0:
                             tl.store(
-                                d_nw_row_ptr + n * Q * H + qi * H + h_offs,
+                                d_nw_row_ptr + n * Q * h_i64 + qi * h_i64 + h_offs,
                                 go_qi * (y_qi * rstd_o),
                                 mask=(qi < Q) & h_mask,
                             )
-                        nw_qi = tl.load(norm_w_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                        nw_qi = tl.load(norm_w_ptr + qi * h_i64 + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(
+                            tl.float32
+                        )
                         gws_qi = go_qi * nw_qi * rstd_o
                         c_out_acc += tl.where(q_idx == qi, tl.sum(gws_qi * y_qi, axis=0), 0.0)
                         dg_qi = tl.sum(u * gws_qi[None, :], axis=1)
@@ -1000,7 +1185,7 @@ if triton is not None:
                     dot_uq += tl.where(is_q, dq_qi[:, None], 0.0)
 
             if FUSE_NORM:
-                c_out_vec = (rstd_out_vec * rstd_out_vec) * (c_out_acc / H)
+                c_out_vec = (rstd_out_vec * rstd_out_vec) * (c_out_acc * inv_h)
                 dw = dot_u_gws - c_out_vec[None, :] * dot_u_y
             else:
                 c_out_vec = tl.zeros((Q_PAD,), dtype=tl.float32)
@@ -1018,11 +1203,11 @@ if triton is not None:
             if (write_dbs != 0) | (write_dp != 0):
                 dot_du_u = tl.sum(w * dw + d_scores_scaled * dot_uq, axis=1)
                 for h0 in range(0, H, BLOCK_H):
-                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
                     h_mask = h_offs < H
                     bs_mask = is_bs[:, None] & h_mask[None, :]
                     x_bs = tl.load(
-                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
                         mask=bs_mask,
                         other=0.0,
                     ).to(tl.float32)
@@ -1034,32 +1219,32 @@ if triton is not None:
                         w_qi = tl.sum(tl.where(is_q, w, 0.0), axis=1)
                         ds_qi = tl.sum(tl.where(is_q, d_scores_scaled, 0.0), axis=1)
                         go_qi = tl.load(
-                            grad_out_ptr + n * go_sn + qi * tl.cast(go_sq, tl.int64) + h_offs,
+                            grad_out_ptr + n * go_sn_i64 + qi * go_sq_i64 + h_offs,
                             mask=(qi < Q) & h_mask,
                             other=0.0,
                         ).to(tl.float32)
                         if FUSE_NORM:
                             y_qi = tl.sum(u * w_qi[:, None], axis=0)
                             rstd_o = tl.sum(tl.where(q_idx == qi, rstd_out_vec, 0.0), axis=0)
-                            nw_qi = tl.load(norm_w_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(
+                            nw_qi = tl.load(norm_w_ptr + qi * h_i64 + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(
                                 tl.float32
                             )
                             c_o = tl.sum(tl.where(q_idx == qi, c_out_vec, 0.0), axis=0)
                             dy_qi = (go_qi * nw_qi) * rstd_o - c_o * y_qi
                         else:
                             dy_qi = go_qi
-                        q_row = tl.load(q_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                        q_row = tl.load(q_ptr + qi * h_i64 + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
                         du += w_qi[:, None] * dy_qi[None, :] + ds_qi[:, None] * q_row[None, :]
-                    dx = rstd[:, None] * (du - (dot_du_u / H)[:, None] * u)
+                    dx = rstd[:, None] * (du - (dot_du_u * inv_h)[:, None] * u)
                     if write_dbs != 0:
                         tl.store(
-                            d_bs_ptr + n * K * H + m_idx[:, None].to(tl.int64) * H + h_offs[None, :],
+                            d_bs_ptr + n * K * h_i64 + m_idx[:, None].to(tl.int64) * h_i64 + h_offs[None, :],
                             dx.to(d_bs_ptr.dtype.element_ty),
                             mask=bs_mask,
                         )
                     if write_dp != 0:
                         dx_p = tl.sum(tl.where(is_p[:, None], dx, 0.0), axis=0)
-                        tl.store(d_p_ptr + n * H + h_offs, dx_p.to(d_p_ptr.dtype.element_ty), mask=h_mask)
+                        tl.store(d_p_ptr + n * h_i64 + h_offs, dx_p.to(d_p_ptr.dtype.element_ty), mask=h_mask)
 
     @triton.jit(
         do_not_specialize=["S", "K", "Q"],
@@ -1084,17 +1269,50 @@ if triton is not None:
         out_sq,
         eps,
         inv_sqrt_h,
+        inv_h,
         M_PAD: tl.constexpr,
         Q_PAD: tl.constexpr,
         BLOCK_H: tl.constexpr,
+        H_ALIGN: tl.constexpr = 1,
+        BS_B_ALIGN: tl.constexpr = 1,
+        BS_S_ALIGN: tl.constexpr = 1,
+        BS_K_ALIGN: tl.constexpr = 1,
+        P_B_ALIGN: tl.constexpr = 1,
+        P_S_ALIGN: tl.constexpr = 1,
+        OUT_SN_ALIGN: tl.constexpr = 1,
+        OUT_SQ_ALIGN: tl.constexpr = 1,
     ):
         """Tiled 128-bit vectorized attention residual forward for ``M_PAD > 4`` or ``H > 4096``: accumulates
         ``sq_sum`` (and ``dot_qx`` for ``Q_PAD == 1``) across ``h0`` before reducing once."""
         n = tl.program_id(0).to(tl.int64)
         b = n // S
         s = n % S
-        bs_base = b * stride_bs_b + s * stride_bs_s
-        p_base = b * stride_p_b + s * stride_p_s
+        h_i64 = tl.cast(H, tl.int64)
+        bs_b_i64 = tl.cast(stride_bs_b, tl.int64)
+        bs_s_i64 = tl.cast(stride_bs_s, tl.int64)
+        bs_k_i64 = tl.cast(stride_bs_k, tl.int64)
+        p_b_i64 = tl.cast(stride_p_b, tl.int64)
+        p_s_i64 = tl.cast(stride_p_s, tl.int64)
+        out_sn_i64 = tl.cast(out_sn, tl.int64)
+        out_sq_i64 = tl.cast(out_sq, tl.int64)
+        if H_ALIGN > 1:
+            h_i64 = tl.multiple_of(h_i64, H_ALIGN)
+        if BS_B_ALIGN > 1:
+            bs_b_i64 = tl.multiple_of(bs_b_i64, BS_B_ALIGN)
+        if BS_S_ALIGN > 1:
+            bs_s_i64 = tl.multiple_of(bs_s_i64, BS_S_ALIGN)
+        if BS_K_ALIGN > 1:
+            bs_k_i64 = tl.multiple_of(bs_k_i64, BS_K_ALIGN)
+        if P_B_ALIGN > 1:
+            p_b_i64 = tl.multiple_of(p_b_i64, P_B_ALIGN)
+        if P_S_ALIGN > 1:
+            p_s_i64 = tl.multiple_of(p_s_i64, P_S_ALIGN)
+        if OUT_SN_ALIGN > 1:
+            out_sn_i64 = tl.multiple_of(out_sn_i64, OUT_SN_ALIGN)
+        if OUT_SQ_ALIGN > 1:
+            out_sq_i64 = tl.multiple_of(out_sq_i64, OUT_SQ_ALIGN)
+        bs_base = b * bs_b_i64 + s * bs_s_i64
+        p_base = b * p_b_i64 + s * p_s_i64
         m_total = K + 1
 
         m_idx = tl.arange(0, M_PAD)
@@ -1106,11 +1324,11 @@ if triton is not None:
             sq_acc = tl.zeros((M_PAD, BLOCK_H), dtype=tl.float32)
             dot_qx_acc = tl.zeros((M_PAD, BLOCK_H), dtype=tl.float32)
             for h0 in range(0, H, BLOCK_H):
-                h_offs = h0 + tl.arange(0, BLOCK_H)
+                h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
                 h_mask = h_offs < H
                 bs_mask = is_bs[:, None] & h_mask[None, :]
                 x_bs = tl.load(
-                    bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                    bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
                     mask=bs_mask,
                     other=0.0,
                 ).to(tl.float32)
@@ -1122,29 +1340,29 @@ if triton is not None:
 
             sq_sum = tl.sum(sq_acc, axis=1)
             dot_qx = tl.sum(dot_qx_acc, axis=1)
-            rstd = tl.where(m_valid, tl.rsqrt(sq_sum / H + eps), 0.0)
+            rstd = tl.where(m_valid, tl.rsqrt(sq_sum * inv_h + eps), 0.0)
             tl.store(rstd_ptr + n * m_total + m_idx, rstd, mask=m_valid)
 
             logits = tl.where(m_valid, dot_qx * rstd * inv_sqrt_h, float("-inf"))
             max_l = tl.max(logits, axis=0)
-            exp_l = tl.where(m_valid, tl.exp(logits - max_l), 0.0)
+            exp_l = tl.where(m_valid, tl.exp2((logits - max_l) * _LOG2E), 0.0)
             w = exp_l / tl.sum(exp_l, axis=0)
             tl.store(weights_ptr + n * m_total + m_idx, w, mask=m_valid)
             wr = w * rstd
 
             for h0 in range(0, H, BLOCK_H):
-                h_offs = h0 + tl.arange(0, BLOCK_H)
+                h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
                 h_mask = h_offs < H
                 bs_mask = is_bs[:, None] & h_mask[None, :]
                 x_bs = tl.load(
-                    bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                    bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
                     mask=bs_mask,
                     other=0.0,
                 ).to(tl.float32)
                 x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
                 x = tl.where(is_p[:, None], x_p[None, :], x_bs)
                 y = tl.sum(x * wr[:, None], axis=0)
-                tl.store(out_ptr + n * H + h_offs, y, mask=h_mask)
+                tl.store(out_ptr + n * h_i64 + h_offs, y, mask=h_mask)
         else:
             q_idx = tl.arange(0, Q_PAD)
             sq_acc = tl.zeros((M_PAD, BLOCK_H), dtype=tl.float32)
@@ -1152,18 +1370,18 @@ if triton is not None:
                 # Barrier-hoisted 3D accumulation: eliminates Q_PAD * (H / BLOCK_H) cross-warp reductions.
                 dot_qx_acc = tl.zeros((M_PAD, Q_PAD, BLOCK_H), dtype=tl.float32)
                 for h0 in range(0, H, BLOCK_H):
-                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
                     h_mask = h_offs < H
                     bs_mask = is_bs[:, None] & h_mask[None, :]
                     x_bs = tl.load(
-                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
                         mask=bs_mask,
                         other=0.0,
                     ).to(tl.float32)
                     x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
                     x = tl.where(is_p[:, None], x_p[None, :], x_bs)
                     q_tile = tl.load(
-                        q_ptr + q_idx[:, None].to(tl.int64) * H + h_offs[None, :],
+                        q_ptr + q_idx[:, None].to(tl.int64) * h_i64 + h_offs[None, :],
                         mask=(q_idx[:, None] < Q) & h_mask[None, :],
                         other=0.0,
                     ).to(tl.float32)
@@ -1173,11 +1391,11 @@ if triton is not None:
             else:
                 dot_qx = tl.zeros((M_PAD, Q_PAD), dtype=tl.float32)
                 for h0 in range(0, H, BLOCK_H):
-                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
                     h_mask = h_offs < H
                     bs_mask = is_bs[:, None] & h_mask[None, :]
                     x_bs = tl.load(
-                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
                         mask=bs_mask,
                         other=0.0,
                     ).to(tl.float32)
@@ -1185,28 +1403,28 @@ if triton is not None:
                     x = tl.where(is_p[:, None], x_p[None, :], x_bs)
                     sq_acc += x * x
                     for qi in tl.static_range(Q_PAD):
-                        q_row = tl.load(q_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                        q_row = tl.load(q_ptr + qi * h_i64 + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
                         d_qi = tl.sum(x * q_row[None, :], axis=1)
                         dot_qx += tl.where(q_idx[None, :] == qi, d_qi[:, None], 0.0)
 
             sq_sum = tl.sum(sq_acc, axis=1)
-            rstd = tl.where(m_valid, tl.rsqrt(sq_sum / H + eps), 0.0)
+            rstd = tl.where(m_valid, tl.rsqrt(sq_sum * inv_h + eps), 0.0)
             tl.store(rstd_ptr + n * m_total + m_idx, rstd, mask=m_valid)
 
             logits = tl.where(m_valid[:, None], dot_qx * rstd[:, None] * inv_sqrt_h, float("-inf"))
             max_l = tl.max(logits, axis=0)
-            exp_l = tl.where(m_valid[:, None], tl.exp(logits - max_l[None, :]), 0.0)
+            exp_l = tl.where(m_valid[:, None], tl.exp2((logits - max_l[None, :]) * _LOG2E), 0.0)
             w = exp_l / tl.sum(exp_l, axis=0)[None, :]
             w_mask = m_valid[:, None] & (q_idx[None, :] < Q)
             tl.store(weights_ptr + n * m_total * Q + m_idx[:, None] * Q + q_idx[None, :], w, mask=w_mask)
             wr = w * rstd[:, None]
 
             for h0 in range(0, H, BLOCK_H):
-                h_offs = h0 + tl.arange(0, BLOCK_H)
+                h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
                 h_mask = h_offs < H
                 bs_mask = is_bs[:, None] & h_mask[None, :]
                 x_bs = tl.load(
-                    bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                    bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
                     mask=bs_mask,
                     other=0.0,
                 ).to(tl.float32)
@@ -1215,10 +1433,7 @@ if triton is not None:
                 if Q_PAD <= 4:
                     y_tile = tl.sum(x[:, None, :] * wr[:, :, None], axis=0)
                     tl.store(
-                        out_ptr
-                        + n * out_sn
-                        + q_idx[:, None].to(tl.int64) * tl.cast(out_sq, tl.int64)
-                        + h_offs[None, :],
+                        out_ptr + n * out_sn_i64 + q_idx[:, None].to(tl.int64) * out_sq_i64 + h_offs[None, :],
                         y_tile,
                         mask=(q_idx[:, None] < Q) & h_mask[None, :],
                     )
@@ -1227,7 +1442,7 @@ if triton is not None:
                         wr_qi = tl.sum(tl.where(q_idx[None, :] == qi, wr, 0.0), axis=1)
                         y_qi = tl.sum(x * wr_qi[:, None], axis=0)
                         tl.store(
-                            out_ptr + n * out_sn + qi * tl.cast(out_sq, tl.int64) + h_offs,
+                            out_ptr + n * out_sn_i64 + qi * out_sq_i64 + h_offs,
                             y_qi,
                             mask=(qi < Q) & h_mask,
                         )
@@ -1257,19 +1472,52 @@ if triton is not None:
         go_sn,
         go_sq,
         inv_sqrt_h,
+        inv_h,
         save_d_scaled,
         write_dbs,
         write_dp,
         M_PAD: tl.constexpr,
         Q_PAD: tl.constexpr,
         BLOCK_H: tl.constexpr,
+        H_ALIGN: tl.constexpr = 1,
+        BS_B_ALIGN: tl.constexpr = 1,
+        BS_S_ALIGN: tl.constexpr = 1,
+        BS_K_ALIGN: tl.constexpr = 1,
+        P_B_ALIGN: tl.constexpr = 1,
+        P_S_ALIGN: tl.constexpr = 1,
+        GO_SN_ALIGN: tl.constexpr = 1,
+        GO_SQ_ALIGN: tl.constexpr = 1,
     ):
         """Tiled 128-bit vectorized backward for ``M_PAD > 4`` or ``H > 4096``."""
         n = tl.program_id(0).to(tl.int64)
         b = n // S
         s = n % S
-        bs_base = b * stride_bs_b + s * stride_bs_s
-        p_base = b * stride_p_b + s * stride_p_s
+        h_i64 = tl.cast(H, tl.int64)
+        bs_b_i64 = tl.cast(stride_bs_b, tl.int64)
+        bs_s_i64 = tl.cast(stride_bs_s, tl.int64)
+        bs_k_i64 = tl.cast(stride_bs_k, tl.int64)
+        p_b_i64 = tl.cast(stride_p_b, tl.int64)
+        p_s_i64 = tl.cast(stride_p_s, tl.int64)
+        go_sn_i64 = tl.cast(go_sn, tl.int64)
+        go_sq_i64 = tl.cast(go_sq, tl.int64)
+        if H_ALIGN > 1:
+            h_i64 = tl.multiple_of(h_i64, H_ALIGN)
+        if BS_B_ALIGN > 1:
+            bs_b_i64 = tl.multiple_of(bs_b_i64, BS_B_ALIGN)
+        if BS_S_ALIGN > 1:
+            bs_s_i64 = tl.multiple_of(bs_s_i64, BS_S_ALIGN)
+        if BS_K_ALIGN > 1:
+            bs_k_i64 = tl.multiple_of(bs_k_i64, BS_K_ALIGN)
+        if P_B_ALIGN > 1:
+            p_b_i64 = tl.multiple_of(p_b_i64, P_B_ALIGN)
+        if P_S_ALIGN > 1:
+            p_s_i64 = tl.multiple_of(p_s_i64, P_S_ALIGN)
+        if GO_SN_ALIGN > 1:
+            go_sn_i64 = tl.multiple_of(go_sn_i64, GO_SN_ALIGN)
+        if GO_SQ_ALIGN > 1:
+            go_sq_i64 = tl.multiple_of(go_sq_i64, GO_SQ_ALIGN)
+        bs_base = b * bs_b_i64 + s * bs_s_i64
+        p_base = b * p_b_i64 + s * p_s_i64
         m_total = K + 1
 
         m_idx = tl.arange(0, M_PAD)
@@ -1283,17 +1531,17 @@ if triton is not None:
             dot_gx_acc = tl.zeros((M_PAD, BLOCK_H), dtype=tl.float32)
             dot_qx_acc = tl.zeros((M_PAD, BLOCK_H), dtype=tl.float32)
             for h0 in range(0, H, BLOCK_H):
-                h_offs = h0 + tl.arange(0, BLOCK_H)
+                h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
                 h_mask = h_offs < H
                 bs_mask = is_bs[:, None] & h_mask[None, :]
                 x_bs = tl.load(
-                    bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                    bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
                     mask=bs_mask,
                     other=0.0,
                 ).to(tl.float32)
                 x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
                 x = tl.where(is_p[:, None], x_p[None, :], x_bs)
-                g_row = tl.load(grad_out_ptr + n * H + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                g_row = tl.load(grad_out_ptr + n * h_i64 + h_offs, mask=h_mask, other=0.0).to(tl.float32)
                 q_row = tl.load(q_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
                 dot_gx_acc += x * g_row[None, :]
                 dot_qx_acc += x * q_row[None, :]
@@ -1310,7 +1558,7 @@ if triton is not None:
 
             if (write_dbs != 0) | (write_dp != 0):
                 dot_dux = w * dot_gx + d_scores_scaled * dot_qx
-                coeff = (rstd * rstd * rstd) * (dot_dux / H)
+                coeff = (rstd * rstd * rstd) * (dot_dux * inv_h)
                 wr = w * rstd
                 dsr = d_scores_scaled * rstd
                 wr_p = tl.sum(tl.where(is_p, wr, 0.0), axis=0)
@@ -1318,27 +1566,27 @@ if triton is not None:
                 coeff_p = tl.sum(tl.where(is_p, coeff, 0.0), axis=0)
 
                 for h0 in range(0, H, BLOCK_H):
-                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
                     h_mask = h_offs < H
                     bs_mask = is_bs[:, None] & h_mask[None, :]
-                    g_row = tl.load(grad_out_ptr + n * H + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+                    g_row = tl.load(grad_out_ptr + n * h_i64 + h_offs, mask=h_mask, other=0.0).to(tl.float32)
                     q_row = tl.load(q_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
                     if write_dbs != 0:
                         x_bs = tl.load(
-                            bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                            bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
                             mask=bs_mask,
                             other=0.0,
                         ).to(tl.float32)
                         dx_bs = wr[:, None] * g_row[None, :] + dsr[:, None] * q_row[None, :] - coeff[:, None] * x_bs
                         tl.store(
-                            d_bs_ptr + n * K * H + m_idx[:, None].to(tl.int64) * H + h_offs[None, :],
+                            d_bs_ptr + n * K * h_i64 + m_idx[:, None].to(tl.int64) * h_i64 + h_offs[None, :],
                             dx_bs.to(d_bs_ptr.dtype.element_ty),
                             mask=bs_mask,
                         )
                     if write_dp != 0:
                         x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
                         dx_p = wr_p * g_row + dsr_p * q_row - coeff_p * x_p
-                        tl.store(d_p_ptr + n * H + h_offs, dx_p.to(d_p_ptr.dtype.element_ty), mask=h_mask)
+                        tl.store(d_p_ptr + n * h_i64 + h_offs, dx_p.to(d_p_ptr.dtype.element_ty), mask=h_mask)
         else:
             q_idx = tl.arange(0, Q_PAD)
             w_mask = m_valid[:, None] & (q_idx[None, :] < Q)
@@ -1347,11 +1595,11 @@ if triton is not None:
                 dot_gx_acc = tl.zeros((M_PAD, Q_PAD, BLOCK_H), dtype=tl.float32)
                 dot_qx_acc = tl.zeros((M_PAD, Q_PAD, BLOCK_H), dtype=tl.float32)
                 for h0 in range(0, H, BLOCK_H):
-                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
                     h_mask = h_offs < H
                     bs_mask = is_bs[:, None] & h_mask[None, :]
                     x_bs = tl.load(
-                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
                         mask=bs_mask,
                         other=0.0,
                     ).to(tl.float32)
@@ -1359,15 +1607,12 @@ if triton is not None:
                     x = tl.where(is_p[:, None], x_p[None, :], x_bs)
                     qh_mask = (q_idx[:, None] < Q) & h_mask[None, :]
                     g_tile = tl.load(
-                        grad_out_ptr
-                        + n * go_sn
-                        + q_idx[:, None].to(tl.int64) * tl.cast(go_sq, tl.int64)
-                        + h_offs[None, :],
+                        grad_out_ptr + n * go_sn_i64 + q_idx[:, None].to(tl.int64) * go_sq_i64 + h_offs[None, :],
                         mask=qh_mask,
                         other=0.0,
                     ).to(tl.float32)
                     q_tile = tl.load(
-                        q_ptr + q_idx[:, None].to(tl.int64) * H + h_offs[None, :],
+                        q_ptr + q_idx[:, None].to(tl.int64) * h_i64 + h_offs[None, :],
                         mask=qh_mask,
                         other=0.0,
                     ).to(tl.float32)
@@ -1380,11 +1625,11 @@ if triton is not None:
                 dot_qx = tl.zeros((M_PAD, Q_PAD), dtype=tl.float32)
 
                 for h0 in range(0, H, BLOCK_H):
-                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
                     h_mask = h_offs < H
                     bs_mask = is_bs[:, None] & h_mask[None, :]
                     x_bs = tl.load(
-                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                        bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
                         mask=bs_mask,
                         other=0.0,
                     ).to(tl.float32)
@@ -1392,11 +1637,11 @@ if triton is not None:
                     x = tl.where(is_p[:, None], x_p[None, :], x_bs)
                     for qi in tl.static_range(Q_PAD):
                         g_row = tl.load(
-                            grad_out_ptr + n * go_sn + qi * tl.cast(go_sq, tl.int64) + h_offs,
+                            grad_out_ptr + n * go_sn_i64 + qi * go_sq_i64 + h_offs,
                             mask=(qi < Q) & h_mask,
                             other=0.0,
                         ).to(tl.float32)
-                        q_row = tl.load(q_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                        q_row = tl.load(q_ptr + qi * h_i64 + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
                         dg_qi = tl.sum(x * g_row[None, :], axis=1)
                         dq_qi = tl.sum(x * q_row[None, :], axis=1)
                         is_q = q_idx[None, :] == qi
@@ -1416,20 +1661,20 @@ if triton is not None:
 
             if (write_dbs != 0) | (write_dp != 0):
                 dot_dux = tl.sum(w * dot_gx + d_scores_scaled * dot_qx, axis=1)
-                coeff = (rstd * rstd * rstd) * (dot_dux / H)
+                coeff = (rstd * rstd * rstd) * (dot_dux * inv_h)
                 rstd_p = tl.sum(tl.where(is_p, rstd, 0.0), axis=0)
                 coeff_p = tl.sum(tl.where(is_p, coeff, 0.0), axis=0)
                 w_p = tl.sum(tl.where(is_p[:, None], w, 0.0), axis=0)
                 ds_p = tl.sum(tl.where(is_p[:, None], d_scores_scaled, 0.0), axis=0)
 
                 for h0 in range(0, H, BLOCK_H):
-                    h_offs = h0 + tl.arange(0, BLOCK_H)
+                    h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
                     h_mask = h_offs < H
                     bs_mask = is_bs[:, None] & h_mask[None, :]
                     x_p = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32)
                     if write_dbs != 0:
                         x_bs = tl.load(
-                            bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                            bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
                             mask=bs_mask,
                             other=0.0,
                         ).to(tl.float32)
@@ -1437,11 +1682,13 @@ if triton is not None:
                         du_p = tl.zeros((BLOCK_H,), dtype=tl.float32)
                         for qi in tl.static_range(Q_PAD):
                             g_row = tl.load(
-                                grad_out_ptr + n * go_sn + qi * tl.cast(go_sq, tl.int64) + h_offs,
+                                grad_out_ptr + n * go_sn_i64 + qi * go_sq_i64 + h_offs,
                                 mask=(qi < Q) & h_mask,
                                 other=0.0,
                             ).to(tl.float32)
-                            q_row = tl.load(q_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                            q_row = tl.load(q_ptr + qi * h_i64 + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(
+                                tl.float32
+                            )
                             is_q = q_idx[None, :] == qi
                             w_qi = tl.sum(tl.where(is_q, w, 0.0), axis=1)
                             ds_qi = tl.sum(tl.where(is_q, d_scores_scaled, 0.0), axis=1)
@@ -1452,27 +1699,29 @@ if triton is not None:
                                 du_p += w_p_qi * g_row + ds_p_qi * q_row
                         dx_bs = du_bs * rstd[:, None] - coeff[:, None] * x_bs
                         tl.store(
-                            d_bs_ptr + n * K * H + m_idx[:, None].to(tl.int64) * H + h_offs[None, :],
+                            d_bs_ptr + n * K * h_i64 + m_idx[:, None].to(tl.int64) * h_i64 + h_offs[None, :],
                             dx_bs.to(d_bs_ptr.dtype.element_ty),
                             mask=bs_mask,
                         )
                         if write_dp != 0:
                             dx_p = du_p * rstd_p - coeff_p * x_p
-                            tl.store(d_p_ptr + n * H + h_offs, dx_p.to(d_p_ptr.dtype.element_ty), mask=h_mask)
+                            tl.store(d_p_ptr + n * h_i64 + h_offs, dx_p.to(d_p_ptr.dtype.element_ty), mask=h_mask)
                     elif write_dp != 0:
                         du_p = tl.zeros((BLOCK_H,), dtype=tl.float32)
                         for qi in tl.static_range(Q_PAD):
                             g_row = tl.load(
-                                grad_out_ptr + n * go_sn + qi * tl.cast(go_sq, tl.int64) + h_offs,
+                                grad_out_ptr + n * go_sn_i64 + qi * go_sq_i64 + h_offs,
                                 mask=(qi < Q) & h_mask,
                                 other=0.0,
                             ).to(tl.float32)
-                            q_row = tl.load(q_ptr + qi * H + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                            q_row = tl.load(q_ptr + qi * h_i64 + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(
+                                tl.float32
+                            )
                             w_p_qi = tl.sum(tl.where(q_idx == qi, w_p, 0.0), axis=0)
                             ds_p_qi = tl.sum(tl.where(q_idx == qi, ds_p, 0.0), axis=0)
                             du_p += w_p_qi * g_row + ds_p_qi * q_row
                         dx_p = du_p * rstd_p - coeff_p * x_p
-                        tl.store(d_p_ptr + n * H + h_offs, dx_p.to(d_p_ptr.dtype.element_ty), mask=h_mask)
+                        tl.store(d_p_ptr + n * h_i64 + h_offs, dx_p.to(d_p_ptr.dtype.element_ty), mask=h_mask)
 
     @triton.jit(
         do_not_specialize=["N", "S", "K", "Q", "rows_per_tile"],
@@ -1496,10 +1745,34 @@ if triton is not None:
         M_PAD: tl.constexpr,
         Q_PAD: tl.constexpr,
         BLOCK_H: tl.constexpr,
+        H_ALIGN: tl.constexpr = 1,
+        BS_B_ALIGN: tl.constexpr = 1,
+        BS_S_ALIGN: tl.constexpr = 1,
+        BS_K_ALIGN: tl.constexpr = 1,
+        P_B_ALIGN: tl.constexpr = 1,
+        P_S_ALIGN: tl.constexpr = 1,
     ):
         """Stage-1 deterministic ``d_query`` reduction: each tile sums its slice of token rows with no atomics."""
         tid = tl.program_id(0).to(tl.int64)
-        h_offs = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+        h_offs = tl.max_contiguous(tl.multiple_of(tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
+        h_i64 = tl.cast(H, tl.int64)
+        bs_b_i64 = tl.cast(stride_bs_b, tl.int64)
+        bs_s_i64 = tl.cast(stride_bs_s, tl.int64)
+        bs_k_i64 = tl.cast(stride_bs_k, tl.int64)
+        p_b_i64 = tl.cast(stride_p_b, tl.int64)
+        p_s_i64 = tl.cast(stride_p_s, tl.int64)
+        if H_ALIGN > 1:
+            h_i64 = tl.multiple_of(h_i64, H_ALIGN)
+        if BS_B_ALIGN > 1:
+            bs_b_i64 = tl.multiple_of(bs_b_i64, BS_B_ALIGN)
+        if BS_S_ALIGN > 1:
+            bs_s_i64 = tl.multiple_of(bs_s_i64, BS_S_ALIGN)
+        if BS_K_ALIGN > 1:
+            bs_k_i64 = tl.multiple_of(bs_k_i64, BS_K_ALIGN)
+        if P_B_ALIGN > 1:
+            p_b_i64 = tl.multiple_of(p_b_i64, P_B_ALIGN)
+        if P_S_ALIGN > 1:
+            p_s_i64 = tl.multiple_of(p_s_i64, P_S_ALIGN)
         h_mask = h_offs < H
         m_total = K + 1
 
@@ -1519,11 +1792,11 @@ if triton is not None:
             n = tl.cast(n_i, tl.int64)
             b = n // S
             s = n % S
-            bs_base = b * stride_bs_b + s * stride_bs_s
-            p_base = b * stride_p_b + s * stride_p_s
+            bs_base = b * bs_b_i64 + s * bs_s_i64
+            p_base = b * p_b_i64 + s * p_s_i64
 
             x_bs = tl.load(
-                bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * stride_bs_k + h_offs[None, :],
+                bs_ptr + bs_base + m_idx[:, None].to(tl.int64) * bs_k_i64 + h_offs[None, :],
                 mask=bs_mask,
                 other=0.0,
             ).to(tl.float32)
@@ -1536,7 +1809,7 @@ if triton is not None:
                 acc += tl.where((q_idx == qi)[:, None], contrib[None, :], 0.0)
 
         out_mask = (q_idx[:, None] < Q) & h_mask[None, :]
-        tl.store(dq_partial_ptr + tid * Q * H + q_idx[:, None].to(tl.int64) * H + h_offs[None, :], acc, mask=out_mask)
+        tl.store(dq_partial_ptr + tid * Q * h_i64 + q_idx[:, None].to(tl.int64) * h_i64 + h_offs[None, :], acc, mask=out_mask)
 
 
 def _run_dq_reduction(
@@ -1577,6 +1850,12 @@ def _run_dq_reduction(
         M_PAD=m_pad,
         Q_PAD=q_pad,
         BLOCK_H=block_h,
+        H_ALIGN=_align_hint(hidden),
+        BS_B_ALIGN=_align_hint(bs_b),
+        BS_S_ALIGN=_align_hint(bs_s),
+        BS_K_ALIGN=_align_hint(bs_k),
+        P_B_ALIGN=_align_hint(p_b),
+        P_S_ALIGN=_align_hint(p_s),
         num_warps=4,
     )
     return dq_partial.sum(dim=0).to(q_dtype)
@@ -1637,7 +1916,12 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
                 out_sn,
                 out_sq,
                 eps,
+                1.0 / hidden,
                 BLOCK_H=_K0_BLOCK_H,
+                SP_B_ALIGN=_align_hint(p_b),
+                SP_S_ALIGN=_align_hint(p_s),
+                OUT_SN_ALIGN=_align_hint(out_sn),
+                OUT_SQ_ALIGN=_align_hint(out_sq),
                 num_warps=4,
             )
             ctx.save_for_backward(partial, queries, rstd)
@@ -1680,11 +1964,20 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
                 eps,
                 0.0,
                 hidden**-0.5,
+                1.0 / hidden,
                 M_PAD=m_pad,
                 Q_PAD=q_pad,
                 BLOCK_H=block_h,
                 FUSE_NORM=False,
                 CACHE_HISTORY=cache_history,
+                H_ALIGN=_align_hint(hidden),
+                BS_B_ALIGN=_align_hint(bs_b),
+                BS_S_ALIGN=_align_hint(bs_s),
+                BS_K_ALIGN=_align_hint(bs_k),
+                P_B_ALIGN=_align_hint(p_b),
+                P_S_ALIGN=_align_hint(p_s),
+                OUT_SN_ALIGN=_align_hint(out_sn),
+                OUT_SQ_ALIGN=_align_hint(out_sq),
                 num_warps=num_warps,
             )
         elif _can_m8_stream(m_pad, q_pad, hidden):
@@ -1712,10 +2005,19 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
                 eps,
                 0.0,
                 hidden**-0.5,
+                1.0 / hidden,
                 M_PAD=m_pad,
                 Q_PAD=q_pad,
                 BLOCK_H=block_h,
                 FUSE_NORM=False,
+                H_ALIGN=_align_hint(hidden),
+                BS_B_ALIGN=_align_hint(bs_b),
+                BS_S_ALIGN=_align_hint(bs_s),
+                BS_K_ALIGN=_align_hint(bs_k),
+                P_B_ALIGN=_align_hint(p_b),
+                P_S_ALIGN=_align_hint(p_s),
+                OUT_SN_ALIGN=_align_hint(out_sn),
+                OUT_SQ_ALIGN=_align_hint(out_sq),
                 num_warps=num_warps,
             )
         else:
@@ -1740,9 +2042,18 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
                 out_sq,
                 eps,
                 hidden**-0.5,
+                1.0 / hidden,
                 M_PAD=m_pad,
                 Q_PAD=q_pad,
                 BLOCK_H=block_h,
+                H_ALIGN=_align_hint(hidden),
+                BS_B_ALIGN=_align_hint(bs_b),
+                BS_S_ALIGN=_align_hint(bs_s),
+                BS_K_ALIGN=_align_hint(bs_k),
+                P_B_ALIGN=_align_hint(p_b),
+                P_S_ALIGN=_align_hint(p_s),
+                OUT_SN_ALIGN=_align_hint(out_sn),
+                OUT_SQ_ALIGN=_align_hint(out_sq),
                 num_warps=num_warps,
             )
         ctx.save_for_backward(bs, partial, queries, rstd, weights)
@@ -1794,7 +2105,13 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
                     p_s,
                     go_sn,
                     go_sq,
+                    1.0 / hidden,
                     BLOCK_H=_K0_BLOCK_H,
+                    H_ALIGN=_align_hint(hidden),
+                    SP_B_ALIGN=_align_hint(p_b),
+                    SP_S_ALIGN=_align_hint(p_s),
+                    GO_SN_ALIGN=_align_hint(go_sn),
+                    GO_SQ_ALIGN=_align_hint(go_sq),
                     num_warps=4,
                 )
             return d_bs, d_p, d_q, None, None
@@ -1838,6 +2155,7 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
                 go_sn,
                 go_sq,
                 hidden**-0.5,
+                1.0 / hidden,
                 int(needs_dq),
                 int(needs_dbs),
                 int(needs_dp),
@@ -1846,6 +2164,14 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
                 Q_PAD=q_pad,
                 BLOCK_H=block_h,
                 FUSE_NORM=False,
+                H_ALIGN=_align_hint(hidden),
+                BS_B_ALIGN=_align_hint(bs_b),
+                BS_S_ALIGN=_align_hint(bs_s),
+                BS_K_ALIGN=_align_hint(bs_k),
+                P_B_ALIGN=_align_hint(p_b),
+                P_S_ALIGN=_align_hint(p_s),
+                GO_SN_ALIGN=_align_hint(go_sn),
+                GO_SQ_ALIGN=_align_hint(go_sq),
                 num_warps=num_warps,
             )
         elif _can_m8_stream(m_pad, q_pad, hidden):
@@ -1875,6 +2201,7 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
                 go_sn,
                 go_sq,
                 hidden**-0.5,
+                1.0 / hidden,
                 int(needs_dq),
                 int(needs_dbs),
                 int(needs_dp),
@@ -1883,6 +2210,14 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
                 Q_PAD=q_pad,
                 BLOCK_H=block_h,
                 FUSE_NORM=False,
+                H_ALIGN=_align_hint(hidden),
+                BS_B_ALIGN=_align_hint(bs_b),
+                BS_S_ALIGN=_align_hint(bs_s),
+                BS_K_ALIGN=_align_hint(bs_k),
+                P_B_ALIGN=_align_hint(p_b),
+                P_S_ALIGN=_align_hint(p_s),
+                GO_SN_ALIGN=_align_hint(go_sn),
+                GO_SQ_ALIGN=_align_hint(go_sq),
                 num_warps=num_warps,
             )
         else:
@@ -1909,12 +2244,21 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
                 go_sn,
                 go_sq,
                 hidden**-0.5,
+                1.0 / hidden,
                 int(needs_dq),
                 int(needs_dbs),
                 int(needs_dp),
                 M_PAD=m_pad,
                 Q_PAD=q_pad,
                 BLOCK_H=block_h,
+                H_ALIGN=_align_hint(hidden),
+                BS_B_ALIGN=_align_hint(bs_b),
+                BS_S_ALIGN=_align_hint(bs_s),
+                BS_K_ALIGN=_align_hint(bs_k),
+                P_B_ALIGN=_align_hint(p_b),
+                P_S_ALIGN=_align_hint(p_s),
+                GO_SN_ALIGN=_align_hint(go_sn),
+                GO_SQ_ALIGN=_align_hint(go_sq),
                 num_warps=num_warps,
             )
 
@@ -2036,10 +2380,19 @@ class _Inkling2AttentionResidualFusedNorm(torch.autograd.Function):
             eps,
             norm_eps,
             hidden**-0.5,
+            1.0 / hidden,
             M_PAD=m_pad,
             Q_PAD=q_pad,
             BLOCK_H=block_h,
             FUSE_NORM=True,
+            H_ALIGN=_align_hint(hidden),
+            BS_B_ALIGN=_align_hint(bs_b),
+            BS_S_ALIGN=_align_hint(bs_s),
+            BS_K_ALIGN=_align_hint(bs_k),
+            P_B_ALIGN=_align_hint(p_b),
+            P_S_ALIGN=_align_hint(p_s),
+            OUT_SN_ALIGN=_align_hint(out_sn),
+            OUT_SQ_ALIGN=_align_hint(out_sq),
             num_warps=num_warps,
             **capture_options,
         )
@@ -2116,6 +2469,7 @@ class _Inkling2AttentionResidualFusedNorm(torch.autograd.Function):
             go_sn,
             go_sq,
             hidden**-0.5,
+            1.0 / hidden,
             int(needs_dq),
             int(needs_dbs),
             int(needs_dp),
@@ -2124,6 +2478,14 @@ class _Inkling2AttentionResidualFusedNorm(torch.autograd.Function):
             Q_PAD=q_pad,
             BLOCK_H=block_h,
             FUSE_NORM=True,
+            H_ALIGN=_align_hint(hidden),
+            BS_B_ALIGN=_align_hint(bs_b),
+            BS_S_ALIGN=_align_hint(bs_s),
+            BS_K_ALIGN=_align_hint(bs_k),
+            P_B_ALIGN=_align_hint(p_b),
+            P_S_ALIGN=_align_hint(p_s),
+            GO_SN_ALIGN=_align_hint(go_sn),
+            GO_SQ_ALIGN=_align_hint(go_sq),
             num_warps=num_warps,
         )
 

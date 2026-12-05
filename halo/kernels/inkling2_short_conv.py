@@ -151,6 +151,14 @@ def eager_short_convolution_norm(
     return out.transpose(1, 2).contiguous() if transpose_bhsd else out
 
 
+def _align_hint(n: int) -> int:
+    if n % 16 == 0:
+        return 16
+    if n % 8 == 0:
+        return 8
+    return 1
+
+
 if triton is not None:
 
     @triton.jit(
@@ -181,6 +189,11 @@ if triton is not None:
         NORM_MODE: tl.constexpr,
         HAS_MASK: tl.constexpr,
         HAS_POS: tl.constexpr,
+        SX_B_ALIGN: tl.constexpr = 1,
+        SX_S_ALIGN: tl.constexpr = 1,
+        SO_B_ALIGN: tl.constexpr = 1,
+        SO_H_ALIGN: tl.constexpr = 1,
+        SO_S_ALIGN: tl.constexpr = 1,
     ):
         """Fused causal depthwise ``ShortConvolution`` + per-head ``L2Clip``/``RMSNorm`` per ``(b, s_tile, head)``."""
         bh = tl.program_id(0)
@@ -188,18 +201,34 @@ if triton is not None:
         h = (bh % NUM_HEADS).to(tl.int64)
         s0 = tl.program_id(1) * BLOCK_S
         s_offs = s0 + tl.arange(0, BLOCK_S)
-        d_offs = tl.arange(0, BLOCK_D)
+        d_offs = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_D), BLOCK_D), BLOCK_D)
         s_mask = s_offs < S
         d_mask = d_offs < HEAD_DIM
         sd_mask = s_mask[:, None] & d_mask[None, :]
         h_cols = h * HEAD_DIM + d_offs
 
-        x_base = b * sx_b
+        sx_b_i64 = tl.cast(sx_b, tl.int64)
+        sx_s_i64 = tl.cast(sx_s, tl.int64)
+        so_b_i64 = tl.cast(so_b, tl.int64)
+        so_h_i64 = tl.cast(so_h, tl.int64)
+        so_s_i64 = tl.cast(so_s, tl.int64)
+        if SX_B_ALIGN > 1:
+            sx_b_i64 = tl.multiple_of(sx_b_i64, SX_B_ALIGN)
+        if SX_S_ALIGN > 1:
+            sx_s_i64 = tl.multiple_of(sx_s_i64, SX_S_ALIGN)
+        if SO_B_ALIGN > 1:
+            so_b_i64 = tl.multiple_of(so_b_i64, SO_B_ALIGN)
+        if SO_H_ALIGN > 1:
+            so_h_i64 = tl.multiple_of(so_h_i64, SO_H_ALIGN)
+        if SO_S_ALIGN > 1:
+            so_s_i64 = tl.multiple_of(so_s_i64, SO_S_ALIGN)
+
+        x_base = b * sx_b_i64
         row_base = b * S
         pos_base = b * sp_b
 
         residual = tl.load(
-            x_ptr + x_base + s_offs[:, None].to(tl.int64) * sx_s + h_cols[None, :], mask=sd_mask, other=0.0
+            x_ptr + x_base + s_offs[:, None].to(tl.int64) * sx_s_i64 + h_cols[None, :], mask=sd_mask, other=0.0
         ).to(tl.float32)
         if HAS_POS:
             pos_t = tl.load(pos_ptr + pos_base + s_offs.to(tl.int64), mask=s_mask, other=0)
@@ -218,7 +247,7 @@ if triton is not None:
                 x_src = tl.where(tap_ok[:, None], residual, 0.0)
             else:
                 x_src = tl.load(
-                    x_ptr + x_base + src_s[:, None].to(tl.int64) * sx_s + h_cols[None, :],
+                    x_ptr + x_base + src_s[:, None].to(tl.int64) * sx_s_i64 + h_cols[None, :],
                     mask=tap_ok[:, None] & d_mask[None, :],
                     other=0.0,
                 ).to(tl.float32)
@@ -231,13 +260,13 @@ if triton is not None:
             scale = tl.minimum(norm_param / (norm + 1e-6), 1.0)
             out = c * scale[:, None]
         elif NORM_MODE == 2:
-            rstd = tl.rsqrt(tl.sum(c * c, axis=1) / HEAD_DIM + norm_param)
+            rstd = tl.rsqrt(tl.sum(c * c, axis=1) * (1.0 / HEAD_DIM) + norm_param)
             tl.store(stat_ptr + (b * S + s_offs.to(tl.int64)) * NUM_HEADS + h, rstd, mask=s_mask)
             out = c * rstd[:, None]
         else:
             out = c
 
-        out_ptrs = out_ptr + b * so_b + h * so_h + s_offs[:, None].to(tl.int64) * so_s + d_offs[None, :]
+        out_ptrs = out_ptr + b * so_b_i64 + h * so_h_i64 + s_offs[:, None].to(tl.int64) * so_s_i64 + d_offs[None, :]
         tl.store(out_ptrs, out.to(out_ptr.dtype.element_ty), mask=sd_mask)
 
     @triton.jit(
@@ -269,6 +298,12 @@ if triton is not None:
         NORM_MODE: tl.constexpr,
         HAS_MASK: tl.constexpr,
         HAS_POS: tl.constexpr,
+        H_ALIGN: tl.constexpr = 1,
+        SX_B_ALIGN: tl.constexpr = 1,
+        SX_S_ALIGN: tl.constexpr = 1,
+        SDY_B_ALIGN: tl.constexpr = 1,
+        SDY_H_ALIGN: tl.constexpr = 1,
+        SDY_S_ALIGN: tl.constexpr = 1,
     ):
         """Recomputes ``conv`` in registers and emits ``d_conv`` after exact ``L2Clip`` or ``RMSNorm`` backward."""
         bh = tl.program_id(0)
@@ -276,18 +311,37 @@ if triton is not None:
         h = (bh % NUM_HEADS).to(tl.int64)
         s0 = tl.program_id(1) * BLOCK_S
         s_offs = s0 + tl.arange(0, BLOCK_S)
-        d_offs = tl.arange(0, BLOCK_D)
+        d_offs = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_D), BLOCK_D), BLOCK_D)
         s_mask = s_offs < S
         d_mask = d_offs < HEAD_DIM
         sd_mask = s_mask[:, None] & d_mask[None, :]
         h_cols = h * HEAD_DIM + d_offs
 
-        x_base = b * sx_b
+        h_i64 = tl.cast(H, tl.int64)
+        sx_b_i64 = tl.cast(sx_b, tl.int64)
+        sx_s_i64 = tl.cast(sx_s, tl.int64)
+        sdy_b_i64 = tl.cast(sdy_b, tl.int64)
+        sdy_h_i64 = tl.cast(sdy_h, tl.int64)
+        sdy_s_i64 = tl.cast(sdy_s, tl.int64)
+        if H_ALIGN > 1:
+            h_i64 = tl.multiple_of(h_i64, H_ALIGN)
+        if SX_B_ALIGN > 1:
+            sx_b_i64 = tl.multiple_of(sx_b_i64, SX_B_ALIGN)
+        if SX_S_ALIGN > 1:
+            sx_s_i64 = tl.multiple_of(sx_s_i64, SX_S_ALIGN)
+        if SDY_B_ALIGN > 1:
+            sdy_b_i64 = tl.multiple_of(sdy_b_i64, SDY_B_ALIGN)
+        if SDY_H_ALIGN > 1:
+            sdy_h_i64 = tl.multiple_of(sdy_h_i64, SDY_H_ALIGN)
+        if SDY_S_ALIGN > 1:
+            sdy_s_i64 = tl.multiple_of(sdy_s_i64, SDY_S_ALIGN)
+
+        x_base = b * sx_b_i64
         row_base = b * S
         pos_base = b * sp_b
 
         residual = tl.load(
-            x_ptr + x_base + s_offs[:, None].to(tl.int64) * sx_s + h_cols[None, :], mask=sd_mask, other=0.0
+            x_ptr + x_base + s_offs[:, None].to(tl.int64) * sx_s_i64 + h_cols[None, :], mask=sd_mask, other=0.0
         ).to(tl.float32)
         if HAS_POS:
             pos_t = tl.load(pos_ptr + pos_base + s_offs.to(tl.int64), mask=s_mask, other=0)
@@ -306,7 +360,7 @@ if triton is not None:
                 x_src = tl.where(tap_ok[:, None], residual, 0.0)
             else:
                 x_src = tl.load(
-                    x_ptr + x_base + src_s[:, None].to(tl.int64) * sx_s + h_cols[None, :],
+                    x_ptr + x_base + src_s[:, None].to(tl.int64) * sx_s_i64 + h_cols[None, :],
                     mask=tap_ok[:, None] & d_mask[None, :],
                     other=0.0,
                 ).to(tl.float32)
@@ -314,7 +368,7 @@ if triton is not None:
 
         c = acc * inv_scale
         dy = tl.load(
-            dy_ptr + b * sdy_b + h * sdy_h + s_offs[:, None].to(tl.int64) * sdy_s + d_offs[None, :],
+            dy_ptr + b * sdy_b_i64 + h * sdy_h_i64 + s_offs[:, None].to(tl.int64) * sdy_s_i64 + d_offs[None, :],
             mask=sd_mask,
             other=0.0,
         ).to(tl.float32)
@@ -330,13 +384,13 @@ if triton is not None:
             dconv = tl.where(clipped[:, None], d_clipped, dy)
         elif NORM_MODE == 2:
             dot = tl.sum(dy * c, axis=1)
-            coeff = (stat * stat * stat) * (dot / HEAD_DIM)
+            coeff = (stat * stat * stat) * (dot * (1.0 / HEAD_DIM))
             dconv = dy * stat[:, None] - c * coeff[:, None]
         else:
             dconv = dy
 
         tl.store(
-            dconv_ptr + (b * S + s_offs[:, None].to(tl.int64)) * H + h_cols[None, :],
+            dconv_ptr + (b * S + s_offs[:, None].to(tl.int64)) * h_i64 + h_cols[None, :],
             dconv.to(dconv_ptr.dtype.element_ty),
             mask=sd_mask,
         )
@@ -366,23 +420,40 @@ if triton is not None:
         BLOCK_H: tl.constexpr,
         HAS_MASK: tl.constexpr,
         HAS_POS: tl.constexpr,
+        SX_B_ALIGN: tl.constexpr = 1,
+        SX_S_ALIGN: tl.constexpr = 1,
+        SO_B_ALIGN: tl.constexpr = 1,
+        SO_S_ALIGN: tl.constexpr = 1,
     ):
         """Fused causal depthwise conv + residual + ``inv_scale`` directly on ``[B, S, H]``."""
         b = tl.program_id(0).to(tl.int64)
         s0 = tl.program_id(1) * BLOCK_S
-        h_offs = tl.program_id(2) * BLOCK_H + tl.arange(0, BLOCK_H)
+        h_offs = tl.max_contiguous(tl.multiple_of(tl.program_id(2) * BLOCK_H + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
         s_offs = s0 + tl.arange(0, BLOCK_S)
         s_mask = s_offs < S
         h_mask = h_offs < H
         sh_mask = s_mask[:, None] & h_mask[None, :]
 
-        x_base = b * sx_b
-        o_base = b * so_b
+        sx_b_i64 = tl.cast(sx_b, tl.int64)
+        sx_s_i64 = tl.cast(sx_s, tl.int64)
+        so_b_i64 = tl.cast(so_b, tl.int64)
+        so_s_i64 = tl.cast(so_s, tl.int64)
+        if SX_B_ALIGN > 1:
+            sx_b_i64 = tl.multiple_of(sx_b_i64, SX_B_ALIGN)
+        if SX_S_ALIGN > 1:
+            sx_s_i64 = tl.multiple_of(sx_s_i64, SX_S_ALIGN)
+        if SO_B_ALIGN > 1:
+            so_b_i64 = tl.multiple_of(so_b_i64, SO_B_ALIGN)
+        if SO_S_ALIGN > 1:
+            so_s_i64 = tl.multiple_of(so_s_i64, SO_S_ALIGN)
+
+        x_base = b * sx_b_i64
+        o_base = b * so_b_i64
         row_base = b * S
         pos_base = b * sp_b
 
         residual = tl.load(
-            x_ptr + x_base + s_offs[:, None].to(tl.int64) * sx_s + h_offs[None, :], mask=sh_mask, other=0.0
+            x_ptr + x_base + s_offs[:, None].to(tl.int64) * sx_s_i64 + h_offs[None, :], mask=sh_mask, other=0.0
         ).to(tl.float32)
         if HAS_POS:
             pos_t = tl.load(pos_ptr + pos_base + s_offs.to(tl.int64), mask=s_mask, other=0)
@@ -401,7 +472,7 @@ if triton is not None:
                 x_src = tl.where(tap_ok[:, None], residual, 0.0)
             else:
                 x_src = tl.load(
-                    x_ptr + x_base + src_s[:, None].to(tl.int64) * sx_s + h_offs[None, :],
+                    x_ptr + x_base + src_s[:, None].to(tl.int64) * sx_s_i64 + h_offs[None, :],
                     mask=tap_ok[:, None] & h_mask[None, :],
                     other=0.0,
                 ).to(tl.float32)
@@ -409,7 +480,7 @@ if triton is not None:
 
         out = acc * inv_scale
         tl.store(
-            out_ptr + o_base + s_offs[:, None].to(tl.int64) * so_s + h_offs[None, :],
+            out_ptr + o_base + s_offs[:, None].to(tl.int64) * so_s_i64 + h_offs[None, :],
             out.to(out_ptr.dtype.element_ty),
             mask=sh_mask,
         )
@@ -436,24 +507,41 @@ if triton is not None:
         BLOCK_H: tl.constexpr,
         HAS_MASK: tl.constexpr,
         HAS_POS: tl.constexpr,
+        SDY_B_ALIGN: tl.constexpr = 1,
+        SDY_S_ALIGN: tl.constexpr = 1,
+        SDX_B_ALIGN: tl.constexpr = 1,
+        SDX_S_ALIGN: tl.constexpr = 1,
     ):
         """Input gradient of ``ShortConvolution``; never loads ``x``."""
         b = tl.program_id(0).to(tl.int64)
         s0 = tl.program_id(1) * BLOCK_S
-        h_offs = tl.program_id(2) * BLOCK_H + tl.arange(0, BLOCK_H)
+        h_offs = tl.max_contiguous(tl.multiple_of(tl.program_id(2) * BLOCK_H + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
         s_offs = s0 + tl.arange(0, BLOCK_S)
         s_mask = s_offs < S
         h_mask = h_offs < H
         sh_mask = s_mask[:, None] & h_mask[None, :]
 
-        dy_base = b * sdy_b
-        dx_base = b * sdx_b
+        sdy_b_i64 = tl.cast(sdy_b, tl.int64)
+        sdy_s_i64 = tl.cast(sdy_s, tl.int64)
+        sdx_b_i64 = tl.cast(sdx_b, tl.int64)
+        sdx_s_i64 = tl.cast(sdx_s, tl.int64)
+        if SDY_B_ALIGN > 1:
+            sdy_b_i64 = tl.multiple_of(sdy_b_i64, SDY_B_ALIGN)
+        if SDY_S_ALIGN > 1:
+            sdy_s_i64 = tl.multiple_of(sdy_s_i64, SDY_S_ALIGN)
+        if SDX_B_ALIGN > 1:
+            sdx_b_i64 = tl.multiple_of(sdx_b_i64, SDX_B_ALIGN)
+        if SDX_S_ALIGN > 1:
+            sdx_s_i64 = tl.multiple_of(sdx_s_i64, SDX_S_ALIGN)
+
+        dy_base = b * sdy_b_i64
+        dx_base = b * sdx_b_i64
         row_base = b * S
         pos_base = b * sp_b
 
         g_cur = (
             tl.load(
-                dy_ptr + dy_base + s_offs[:, None].to(tl.int64) * sdy_s + h_offs[None, :], mask=sh_mask, other=0.0
+                dy_ptr + dy_base + s_offs[:, None].to(tl.int64) * sdy_s_i64 + h_offs[None, :], mask=sh_mask, other=0.0
             ).to(tl.float32)
             * inv_scale
         )
@@ -474,7 +562,7 @@ if triton is not None:
             else:
                 g_dst = (
                     tl.load(
-                        dy_ptr + dy_base + dst_s[:, None].to(tl.int64) * sdy_s + h_offs[None, :],
+                        dy_ptr + dy_base + dst_s[:, None].to(tl.int64) * sdy_s_i64 + h_offs[None, :],
                         mask=tap_ok[:, None] & h_mask[None, :],
                         other=0.0,
                     ).to(tl.float32)
@@ -484,7 +572,7 @@ if triton is not None:
 
         dx = g_cur + conv_dx
         tl.store(
-            dx_ptr + dx_base + s_offs[:, None].to(tl.int64) * sdx_s + h_offs[None, :],
+            dx_ptr + dx_base + s_offs[:, None].to(tl.int64) * sdx_s_i64 + h_offs[None, :],
             dx.to(dx_ptr.dtype.element_ty),
             mask=sh_mask,
         )
@@ -513,13 +601,34 @@ if triton is not None:
         HAS_MASK: tl.constexpr,
         HAS_POS: tl.constexpr,
         STATIC_LAYOUT: tl.constexpr,
+        H_ALIGN: tl.constexpr = 1,
+        SX_B_ALIGN: tl.constexpr = 1,
+        SX_S_ALIGN: tl.constexpr = 1,
+        SDY_B_ALIGN: tl.constexpr = 1,
+        SDY_S_ALIGN: tl.constexpr = 1,
     ):
         """Atomic-free two-stage weight gradient reduction for both ``ShortConvolution`` (``STATIC_LAYOUT=False``,
         shape ``[T, H, K]`` with reversed tap order) and ``DynamicShortConvolution`` (``STATIC_LAYOUT=True``, shape
         ``[T, K, H]`` with direct lag order)."""
         tid = tl.program_id(0).to(tl.int64)
-        h_offs = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+        h_offs = tl.max_contiguous(tl.multiple_of(tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
         h_mask = h_offs < H
+
+        h_i64 = tl.cast(H, tl.int64)
+        sx_b_i64 = tl.cast(sx_b, tl.int64)
+        sx_s_i64 = tl.cast(sx_s, tl.int64)
+        sdy_b_i64 = tl.cast(sdy_b, tl.int64)
+        sdy_s_i64 = tl.cast(sdy_s, tl.int64)
+        if H_ALIGN > 1:
+            h_i64 = tl.multiple_of(h_i64, H_ALIGN)
+        if SX_B_ALIGN > 1:
+            sx_b_i64 = tl.multiple_of(sx_b_i64, SX_B_ALIGN)
+        if SX_S_ALIGN > 1:
+            sx_s_i64 = tl.multiple_of(sx_s_i64, SX_S_ALIGN)
+        if SDY_B_ALIGN > 1:
+            sdy_b_i64 = tl.multiple_of(sdy_b_i64, SDY_B_ALIGN)
+        if SDY_S_ALIGN > 1:
+            sdy_s_i64 = tl.multiple_of(sdy_s_i64, SDY_S_ALIGN)
 
         n_start = tl.program_id(0) * rows_per_tile
         n_end = tl.minimum(n_start + rows_per_tile, N)
@@ -539,17 +648,19 @@ if triton is not None:
                     m_src = tl.load(mask_ptr + b * S + src_t, mask=tap_ok, other=0) != 0
                     tap_ok = tap_ok & m_src
                 elem_mask = h_mask & tap_ok
-                x_src = tl.load(x_ptr + b * sx_b + src_t * sx_s + h_offs, mask=elem_mask, other=0.0).to(tl.float32)
+                x_src = tl.load(x_ptr + b * sx_b_i64 + src_t * sx_s_i64 + h_offs, mask=elem_mask, other=0.0).to(
+                    tl.float32
+                )
                 g_t = (
-                    tl.load(dy_ptr + b * sdy_b + t * sdy_s + h_offs, mask=elem_mask, other=0.0).to(tl.float32)
+                    tl.load(dy_ptr + b * sdy_b_i64 + t * sdy_s_i64 + h_offs, mask=elem_mask, other=0.0).to(tl.float32)
                     * inv_scale
                 )
                 acc += g_t * x_src
             if STATIC_LAYOUT:
-                tl.store(dw_partial_ptr + tid * K * H + lag * H + h_offs.to(tl.int64), acc, mask=h_mask)
+                tl.store(dw_partial_ptr + tid * K * h_i64 + lag * h_i64 + h_offs.to(tl.int64), acc, mask=h_mask)
             else:
                 tl.store(
-                    dw_partial_ptr + tid * H * K + h_offs.to(tl.int64) * K + (K - 1 - lag),
+                    dw_partial_ptr + tid * h_i64 * K + h_offs.to(tl.int64) * K + (K - 1 - lag),
                     acc,
                     mask=h_mask,
                 )
@@ -581,6 +692,11 @@ if triton is not None:
         BLOCK_D: tl.constexpr,
         HAS_MASK: tl.constexpr,
         HAS_POS: tl.constexpr,
+        H_ALIGN: tl.constexpr = 1,
+        SX_B_ALIGN: tl.constexpr = 1,
+        SX_S_ALIGN: tl.constexpr = 1,
+        SO_B_ALIGN: tl.constexpr = 1,
+        SO_S_ALIGN: tl.constexpr = 1,
     ):
         """Fused ``DynamicShortConvolution`` forward per ``(batch, s_tile, head)``."""
         bh = tl.program_id(0)
@@ -588,27 +704,43 @@ if triton is not None:
         hd = (bh % NUM_HEADS).to(tl.int64)
         s0 = tl.program_id(1) * BLOCK_S
         s_offs = s0 + tl.arange(0, BLOCK_S)
-        d_offs = tl.arange(0, BLOCK_D)
+        d_offs = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_D), BLOCK_D), BLOCK_D)
         s_mask = s_offs < S
         d_mask = d_offs < HEAD_DIM
         sd_mask = s_mask[:, None] & d_mask[None, :]
         h_offs = hd * HEAD_DIM + d_offs
 
-        x_base = b * sx_b
-        o_base = b * so_b
+        h_i64 = tl.cast(H, tl.int64)
+        sx_b_i64 = tl.cast(sx_b, tl.int64)
+        sx_s_i64 = tl.cast(sx_s, tl.int64)
+        so_b_i64 = tl.cast(so_b, tl.int64)
+        so_s_i64 = tl.cast(so_s, tl.int64)
+        if H_ALIGN > 1:
+            h_i64 = tl.multiple_of(h_i64, H_ALIGN)
+        if SX_B_ALIGN > 1:
+            sx_b_i64 = tl.multiple_of(sx_b_i64, SX_B_ALIGN)
+        if SX_S_ALIGN > 1:
+            sx_s_i64 = tl.multiple_of(sx_s_i64, SX_S_ALIGN)
+        if SO_B_ALIGN > 1:
+            so_b_i64 = tl.multiple_of(so_b_i64, SO_B_ALIGN)
+        if SO_S_ALIGN > 1:
+            so_s_i64 = tl.multiple_of(so_s_i64, SO_S_ALIGN)
+
+        x_base = b * sx_b_i64
+        o_base = b * so_b_i64
         dw_base = b * sdw_b + hd * K
         row_base = b * S
         pos_base = b * sp_b
 
         residual = tl.load(
-            x_ptr + x_base + s_offs[:, None].to(tl.int64) * sx_s + h_offs[None, :], mask=sd_mask, other=0.0
+            x_ptr + x_base + s_offs[:, None].to(tl.int64) * sx_s_i64 + h_offs[None, :], mask=sd_mask, other=0.0
         ).to(tl.float32)
         if HAS_POS:
             pos_t = tl.load(pos_ptr + pos_base + s_offs.to(tl.int64), mask=s_mask, other=0)
 
         acc = residual
         for lag in tl.static_range(K):
-            w_s = tl.load(w_stat_ptr + lag * H + h_offs, mask=d_mask, other=0.0).to(tl.float32)
+            w_s = tl.load(w_stat_ptr + lag * h_i64 + h_offs, mask=d_mask, other=0.0).to(tl.float32)
             w_d = tl.load(w_dyn_ptr + dw_base + s_offs.to(tl.int64) * sdw_s + lag, mask=s_mask, other=0.0).to(
                 tl.float32
             )
@@ -624,7 +756,7 @@ if triton is not None:
                 x_src = tl.where(tap_ok[:, None], residual, 0.0)
             else:
                 x_src = tl.load(
-                    x_ptr + x_base + src_s[:, None].to(tl.int64) * sx_s + h_offs[None, :],
+                    x_ptr + x_base + src_s[:, None].to(tl.int64) * sx_s_i64 + h_offs[None, :],
                     mask=tap_ok[:, None] & d_mask[None, :],
                     other=0.0,
                 ).to(tl.float32)
@@ -632,7 +764,7 @@ if triton is not None:
 
         out = acc * inv_scale
         tl.store(
-            out_ptr + o_base + s_offs[:, None].to(tl.int64) * so_s + h_offs[None, :],
+            out_ptr + o_base + s_offs[:, None].to(tl.int64) * so_s_i64 + h_offs[None, :],
             out.to(out_ptr.dtype.element_ty),
             mask=sd_mask,
         )
@@ -681,6 +813,13 @@ if triton is not None:
         BLOCK_D: tl.constexpr,
         HAS_MASK: tl.constexpr,
         HAS_POS: tl.constexpr,
+        H_ALIGN: tl.constexpr = 1,
+        SX_B_ALIGN: tl.constexpr = 1,
+        SX_S_ALIGN: tl.constexpr = 1,
+        SDY_B_ALIGN: tl.constexpr = 1,
+        SDY_S_ALIGN: tl.constexpr = 1,
+        SDX_B_ALIGN: tl.constexpr = 1,
+        SDX_S_ALIGN: tl.constexpr = 1,
     ):
         """Atomic-free ``dx`` and ``d_dynamic_weights`` backward per ``(batch, s_tile, head)``."""
         bh = tl.program_id(0)
@@ -688,23 +827,45 @@ if triton is not None:
         hd = (bh % NUM_HEADS).to(tl.int64)
         s0 = tl.program_id(1) * BLOCK_S
         s_offs = s0 + tl.arange(0, BLOCK_S)
-        d_offs = tl.arange(0, BLOCK_D)
+        d_offs = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_D), BLOCK_D), BLOCK_D)
         s_mask = s_offs < S
         d_mask = d_offs < HEAD_DIM
         sd_mask = s_mask[:, None] & d_mask[None, :]
         h_offs = hd * HEAD_DIM + d_offs
 
-        x_base = b * sx_b
-        dy_base = b * sdy_b
+        h_i64 = tl.cast(H, tl.int64)
+        sx_b_i64 = tl.cast(sx_b, tl.int64)
+        sx_s_i64 = tl.cast(sx_s, tl.int64)
+        sdy_b_i64 = tl.cast(sdy_b, tl.int64)
+        sdy_s_i64 = tl.cast(sdy_s, tl.int64)
+        sdx_b_i64 = tl.cast(sdx_b, tl.int64)
+        sdx_s_i64 = tl.cast(sdx_s, tl.int64)
+        if H_ALIGN > 1:
+            h_i64 = tl.multiple_of(h_i64, H_ALIGN)
+        if SX_B_ALIGN > 1:
+            sx_b_i64 = tl.multiple_of(sx_b_i64, SX_B_ALIGN)
+        if SX_S_ALIGN > 1:
+            sx_s_i64 = tl.multiple_of(sx_s_i64, SX_S_ALIGN)
+        if SDY_B_ALIGN > 1:
+            sdy_b_i64 = tl.multiple_of(sdy_b_i64, SDY_B_ALIGN)
+        if SDY_S_ALIGN > 1:
+            sdy_s_i64 = tl.multiple_of(sdy_s_i64, SDY_S_ALIGN)
+        if SDX_B_ALIGN > 1:
+            sdx_b_i64 = tl.multiple_of(sdx_b_i64, SDX_B_ALIGN)
+        if SDX_S_ALIGN > 1:
+            sdx_s_i64 = tl.multiple_of(sdx_s_i64, SDX_S_ALIGN)
+
+        x_base = b * sx_b_i64
+        dy_base = b * sdy_b_i64
         dw_base = b * sdw_b + hd * K
-        dx_base = b * sdx_b
+        dx_base = b * sdx_b_i64
         dwd_base = b * sdwd_b + hd * K
         row_base = b * S
         pos_base = b * sp_b
 
         g_cur = (
             tl.load(
-                dy_ptr + dy_base + s_offs[:, None].to(tl.int64) * sdy_s + h_offs[None, :], mask=sd_mask, other=0.0
+                dy_ptr + dy_base + s_offs[:, None].to(tl.int64) * sdy_s_i64 + h_offs[None, :], mask=sd_mask, other=0.0
             ).to(tl.float32)
             * inv_scale
         )
@@ -716,7 +877,7 @@ if triton is not None:
                 m_cur = s_mask
             conv_dx = tl.zeros((BLOCK_S, BLOCK_D), dtype=tl.float32)
             for lag in tl.static_range(K):
-                w_s = tl.load(w_stat_ptr + lag * H + h_offs, mask=d_mask, other=0.0).to(tl.float32)
+                w_s = tl.load(w_stat_ptr + lag * h_i64 + h_offs, mask=d_mask, other=0.0).to(tl.float32)
                 dst_s = s_offs + lag
                 tap_ok = s_mask & (dst_s < S) & m_cur
                 if HAS_POS and lag > 0:
@@ -731,7 +892,7 @@ if triton is not None:
                 else:
                     g_dst = (
                         tl.load(
-                            dy_ptr + dy_base + dst_s[:, None].to(tl.int64) * sdy_s + h_offs[None, :],
+                            dy_ptr + dy_base + dst_s[:, None].to(tl.int64) * sdy_s_i64 + h_offs[None, :],
                             mask=tap_ok[:, None] & d_mask[None, :],
                             other=0.0,
                         ).to(tl.float32)
@@ -740,7 +901,7 @@ if triton is not None:
                 conv_dx += g_dst * w_tot
             dx = g_cur + conv_dx
             tl.store(
-                dx_ptr + dx_base + s_offs[:, None].to(tl.int64) * sdx_s + h_offs[None, :],
+                dx_ptr + dx_base + s_offs[:, None].to(tl.int64) * sdx_s_i64 + h_offs[None, :],
                 dx.to(dx_ptr.dtype.element_ty),
                 mask=sd_mask,
             )
@@ -757,7 +918,7 @@ if triton is not None:
                     m_src = tl.load(mask_ptr + row_base + src_s.to(tl.int64), mask=tap_ok, other=0) != 0
                     tap_ok = tap_ok & m_src
                 x_src = tl.load(
-                    x_ptr + x_base + src_s[:, None].to(tl.int64) * sx_s + h_offs[None, :],
+                    x_ptr + x_base + src_s[:, None].to(tl.int64) * sx_s_i64 + h_offs[None, :],
                     mask=tap_ok[:, None] & d_mask[None, :],
                     other=0.0,
                 ).to(tl.float32)
@@ -842,6 +1003,10 @@ class _Inkling2ShortConv(torch.autograd.Function):
                 BLOCK_H=_SHORT_BLOCK_H,
                 HAS_MASK=has_mask,
                 HAS_POS=has_pos,
+                SX_B_ALIGN=_align_hint(x.stride(0)),
+                SX_S_ALIGN=_align_hint(x.stride(1)),
+                SO_B_ALIGN=_align_hint(out.stride(0)),
+                SO_S_ALIGN=_align_hint(out.stride(1)),
                 num_warps=4,
             )
 
@@ -899,6 +1064,10 @@ class _Inkling2ShortConv(torch.autograd.Function):
                 BLOCK_H=_SHORT_BLOCK_H,
                 HAS_MASK=has_mask,
                 HAS_POS=has_pos,
+                SDY_B_ALIGN=_align_hint(dy.stride(0)),
+                SDY_S_ALIGN=_align_hint(dy.stride(1)),
+                SDX_B_ALIGN=_align_hint(dx.stride(0)),
+                SDX_S_ALIGN=_align_hint(dx.stride(1)),
                 num_warps=4,
             )
 
@@ -928,6 +1097,11 @@ class _Inkling2ShortConv(torch.autograd.Function):
                 HAS_MASK=has_mask,
                 HAS_POS=has_pos,
                 STATIC_LAYOUT=False,
+                H_ALIGN=_align_hint(hidden),
+                SX_B_ALIGN=_align_hint(x.stride(0)),
+                SX_S_ALIGN=_align_hint(x.stride(1)),
+                SDY_B_ALIGN=_align_hint(dy.stride(0)),
+                SDY_S_ALIGN=_align_hint(dy.stride(1)),
                 num_warps=4,
             )
             dw = dw_partial.sum(dim=0).to(ctx.w_dtype)
@@ -987,6 +1161,11 @@ class _Inkling2DynamicShortConv(torch.autograd.Function):
                 BLOCK_D=block_d,
                 HAS_MASK=has_mask,
                 HAS_POS=has_pos,
+                H_ALIGN=_align_hint(hidden),
+                SX_B_ALIGN=_align_hint(x.stride(0)),
+                SX_S_ALIGN=_align_hint(x.stride(1)),
+                SO_B_ALIGN=_align_hint(out.stride(0)),
+                SO_S_ALIGN=_align_hint(out.stride(1)),
                 num_warps=4,
             )
 
@@ -1069,6 +1248,13 @@ class _Inkling2DynamicShortConv(torch.autograd.Function):
                 BLOCK_D=block_d,
                 HAS_MASK=has_mask,
                 HAS_POS=has_pos,
+                H_ALIGN=_align_hint(hidden),
+                SX_B_ALIGN=_align_hint(x.stride(0)),
+                SX_S_ALIGN=_align_hint(x.stride(1)),
+                SDY_B_ALIGN=_align_hint(dy.stride(0)),
+                SDY_S_ALIGN=_align_hint(dy.stride(1)),
+                SDX_B_ALIGN=_align_hint(dx_arg.stride(0)),
+                SDX_S_ALIGN=_align_hint(dx_arg.stride(1)),
                 num_warps=4,
             )
 
@@ -1098,6 +1284,11 @@ class _Inkling2DynamicShortConv(torch.autograd.Function):
                 HAS_MASK=has_mask,
                 HAS_POS=has_pos,
                 STATIC_LAYOUT=True,
+                H_ALIGN=_align_hint(hidden),
+                SX_B_ALIGN=_align_hint(x.stride(0)),
+                SX_S_ALIGN=_align_hint(x.stride(1)),
+                SDY_B_ALIGN=_align_hint(dy.stride(0)),
+                SDY_S_ALIGN=_align_hint(dy.stride(1)),
                 num_warps=4,
             )
             dws = dw_partial.sum(dim=0).to(ctx.ws_dtype)
@@ -1169,6 +1360,11 @@ class _Inkling2ShortConvNorm(torch.autograd.Function):
                 NORM_MODE=norm_mode,
                 HAS_MASK=has_mask,
                 HAS_POS=has_pos,
+                SX_B_ALIGN=_align_hint(sx_b),
+                SX_S_ALIGN=_align_hint(sx_s),
+                SO_B_ALIGN=_align_hint(so_b),
+                SO_H_ALIGN=_align_hint(so_h),
+                SO_S_ALIGN=_align_hint(so_s),
                 num_warps=4,
             )
 
@@ -1236,6 +1432,12 @@ class _Inkling2ShortConvNorm(torch.autograd.Function):
             NORM_MODE=ctx.norm_mode,
             HAS_MASK=has_mask,
             HAS_POS=has_pos,
+            H_ALIGN=_align_hint(hidden),
+            SX_B_ALIGN=_align_hint(sx_b),
+            SX_S_ALIGN=_align_hint(sx_s),
+            SDY_B_ALIGN=_align_hint(sdy_b),
+            SDY_H_ALIGN=_align_hint(sdy_h),
+            SDY_S_ALIGN=_align_hint(sdy_s),
             num_warps=4,
         )
 
@@ -1260,6 +1462,10 @@ class _Inkling2ShortConvNorm(torch.autograd.Function):
                 BLOCK_H=_SHORT_BLOCK_H,
                 HAS_MASK=has_mask,
                 HAS_POS=has_pos,
+                SDY_B_ALIGN=_align_hint(dconv.stride(0)),
+                SDY_S_ALIGN=_align_hint(dconv.stride(1)),
+                SDX_B_ALIGN=_align_hint(dx.stride(0)),
+                SDX_S_ALIGN=_align_hint(dx.stride(1)),
                 num_warps=4,
             )
 
@@ -1289,6 +1495,11 @@ class _Inkling2ShortConvNorm(torch.autograd.Function):
                 HAS_MASK=has_mask,
                 HAS_POS=has_pos,
                 STATIC_LAYOUT=False,
+                H_ALIGN=_align_hint(hidden),
+                SX_B_ALIGN=_align_hint(sx_b),
+                SX_S_ALIGN=_align_hint(sx_s),
+                SDY_B_ALIGN=_align_hint(dconv.stride(0)),
+                SDY_S_ALIGN=_align_hint(dconv.stride(1)),
                 num_warps=4,
             )
             dw = dw_partial.sum(dim=0).to(ctx.w_dtype)
