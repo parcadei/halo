@@ -430,9 +430,7 @@ def test_toeplitz_onchip_dispatch_avoids_bias_materialization(monkeypatch: pytes
     assert calls[0][2]["WRITE_DQ"] is True
     assert calls[0][2]["WRITE_DR"] is True
     assert calls[0][2]["WRITE_DBIAS"] is False
-    assert calls[1][1] == (4, b * (h_q // 2))  # G_PACK=2 single full-sequence launch, no Q-chunking
-    assert calls[1][2]["G_PACK"] == 2
-    assert calls[2][2]["G"] == (h_q // h_kv) // 2
+    assert calls[1][1] == (4, b * h_q)  # single full-sequence launch, no Q-chunking
 
 
 if __name__ == "__main__":

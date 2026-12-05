@@ -17,7 +17,6 @@ from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
 from halo.kernels.inkling2_norms_gates import eager_rmsnorm_cast, inkling2_rmsnorm_cast
-from halo.kernels.pdl import pdl_launch_kwargs, triton_pdl_enabled
 
 try:
     import triton
@@ -247,11 +246,8 @@ if triton is not None:
         SP_S_ALIGN: tl.constexpr = 1,
         OUT_SN_ALIGN: tl.constexpr = 1,
         OUT_SQ_ALIGN: tl.constexpr = 1,
-        USE_PDL: tl.constexpr = False,
     ):
         """K == 0 fast path: unweighted RMSNorm of ``partial_state`` broadcast to all ``Q`` output slots in fp32."""
-        if USE_PDL:
-            tl.extra.cuda.gdc_wait()
         n = tl.program_id(0).to(tl.int64)
         b = n // S
         s = n % S
@@ -283,8 +279,6 @@ if triton is not None:
             u = tl.load(p_ptr + p_base + h_offs, mask=h_mask, other=0.0).to(tl.float32) * rstd
             for qi in range(0, Q):
                 tl.store(out_ptr + n * out_sn_i64 + tl.cast(qi, tl.int64) * out_sq_i64 + h_offs, u, mask=h_mask)
-        if USE_PDL:
-            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(
         do_not_specialize=["S", "Q"],
@@ -308,11 +302,8 @@ if triton is not None:
         SP_S_ALIGN: tl.constexpr = 1,
         GO_SN_ALIGN: tl.constexpr = 1,
         GO_SQ_ALIGN: tl.constexpr = 1,
-        USE_PDL: tl.constexpr = False,
     ):
         """K == 0 backward: sum ``grad_out`` across ``Q`` and backpropagate through unweighted RMSNorm."""
-        if USE_PDL:
-            tl.extra.cuda.gdc_wait()
         n = tl.program_id(0).to(tl.int64)
         b = n // S
         s = n % S
@@ -358,8 +349,6 @@ if triton is not None:
                 ).to(tl.float32)
             dx = du * rstd - coeff * x
             tl.store(d_p_ptr + n * h_i64 + h_offs, dx.to(d_p_ptr.dtype.element_ty), mask=h_mask)
-        if USE_PDL:
-            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(
         do_not_specialize=["S", "K", "Q", "history_live"],
@@ -403,12 +392,9 @@ if triton is not None:
         P_S_ALIGN: tl.constexpr = 1,
         OUT_SN_ALIGN: tl.constexpr = 1,
         OUT_SQ_ALIGN: tl.constexpr = 1,
-        USE_PDL: tl.constexpr = False,
     ):
         """Single-pass register-resident attention residual (+ optional fused Gemma-mode RMSNorm + cast) for
         ``M_PAD <= 4, H <= 4096``: reads ``block_states`` and ``partial_state`` from HBM exactly once."""
-        if USE_PDL:
-            tl.extra.cuda.gdc_wait()
         n = tl.program_id(0).to(tl.int64)
         b = n // S
         s = n % S
@@ -511,8 +497,6 @@ if triton is not None:
                     y_qi.to(out_ptr.dtype.element_ty),
                     mask=(qi < Q) & h_mask,
                 )
-        if USE_PDL:
-            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(
         do_not_specialize=["S", "K", "Q", "save_d_scaled", "write_dbs", "write_dp", "write_dnw"],
@@ -559,13 +543,10 @@ if triton is not None:
         P_S_ALIGN: tl.constexpr = 1,
         GO_SN_ALIGN: tl.constexpr = 1,
         GO_SQ_ALIGN: tl.constexpr = 1,
-        USE_PDL: tl.constexpr = False,
     ):
         """Single-pass register-resident backward for ``M_PAD <= 4, H <= 4096`` (+ optional fused RMSNorm backward):
         uses exact algebraic identity ``dx = rstd * (du - (<du, u> / H) * u)`` so ``u`` stays in registers with zero
         re-reads of ``block_states`` or ``partial_state``."""
-        if USE_PDL:
-            tl.extra.cuda.gdc_wait()
         n = tl.program_id(0).to(tl.int64)
         b = n // S
         s = n % S
@@ -735,8 +716,6 @@ if triton is not None:
                 if write_dp != 0:
                     dx_p = tl.sum(tl.where(is_p[:, None], dx, 0.0), axis=0)
                     tl.store(d_p_ptr + n * h_i64 + h_offs, dx_p.to(d_p_ptr.dtype.element_ty), mask=h_mask)
-        if USE_PDL:
-            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(
         do_not_specialize=["S", "K", "Q"],
@@ -777,14 +756,11 @@ if triton is not None:
         P_S_ALIGN: tl.constexpr = 1,
         OUT_SN_ALIGN: tl.constexpr = 1,
         OUT_SQ_ALIGN: tl.constexpr = 1,
-        USE_PDL: tl.constexpr = False,
     ):
         """Register-only scalar-accumulator streaming attention residual (+ optional fused Gemma-mode RMSNorm + cast)
         for ``4 < M_PAD <= 8, Q_PAD <= 4``. Eliminates the 3D ``(M_PAD, Q_PAD, BLOCK_H)`` spill accumulator of the
         general tiled kernel by reducing ``sq_sum`` (``M_PAD`` scalars) and ``dot_qx`` (``M_PAD x Q_PAD`` scalars) per
         ``BLOCK_H`` chunk while keeping each token's ``block_states`` slice L2-resident across passes."""
-        if USE_PDL:
-            tl.extra.cuda.gdc_wait()
         n = tl.program_id(0).to(tl.int64)
         b = n // S
         s = n % S
@@ -983,8 +959,6 @@ if triton is not None:
                             y_qi.to(out_ptr.dtype.element_ty),
                             mask=(qi < Q) & h_mask,
                         )
-        if USE_PDL:
-            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(
         do_not_specialize=["S", "K", "Q", "save_d_scaled", "write_dbs", "write_dp", "write_dnw"],
@@ -1031,12 +1005,9 @@ if triton is not None:
         P_S_ALIGN: tl.constexpr = 1,
         GO_SN_ALIGN: tl.constexpr = 1,
         GO_SQ_ALIGN: tl.constexpr = 1,
-        USE_PDL: tl.constexpr = False,
     ):
         """Register-only scalar-accumulator streaming backward for ``4 < M_PAD <= 8, Q_PAD <= 4`` (+ optional fused
         RMSNorm backward in 2 passes using ``dw = <u, gws> - c_out * <u, y>`` with zero 3D spill buffers)."""
-        if USE_PDL:
-            tl.extra.cuda.gdc_wait()
         n = tl.program_id(0).to(tl.int64)
         b = n // S
         s = n % S
@@ -1274,8 +1245,6 @@ if triton is not None:
                     if write_dp != 0:
                         dx_p = tl.sum(tl.where(is_p[:, None], dx, 0.0), axis=0)
                         tl.store(d_p_ptr + n * h_i64 + h_offs, dx_p.to(d_p_ptr.dtype.element_ty), mask=h_mask)
-        if USE_PDL:
-            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(
         do_not_specialize=["S", "K", "Q"],
@@ -1935,7 +1904,6 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
 
         if k_blocks == 0:
             rstd = torch.empty((n_rows,), device=partial.device, dtype=torch.float32)
-            use_pdl = triton_pdl_enabled(partial.device)
             _k0_rmsnorm_fwd_kernel[(n_rows,)](
                 partial,
                 out,
@@ -1954,9 +1922,7 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
                 SP_S_ALIGN=_align_hint(p_s),
                 OUT_SN_ALIGN=_align_hint(out_sn),
                 OUT_SQ_ALIGN=_align_hint(out_sq),
-                USE_PDL=use_pdl,
                 num_warps=4,
-                **pdl_launch_kwargs(use_pdl),
             )
             ctx.save_for_backward(partial, queries, rstd)
             return out
@@ -1973,7 +1939,6 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
             history, history_live, cache_history = _history_rstd_entry(
                 block_states, (eps, q_count, q_first, partial.dtype, queries.dtype, None), rstd
             )
-            use_pdl = triton_pdl_enabled(partial.device)
             _attn_res_single_pass_fwd_kernel[(n_rows,)](
                 bs,
                 partial,
@@ -2013,13 +1978,10 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
                 P_S_ALIGN=_align_hint(p_s),
                 OUT_SN_ALIGN=_align_hint(out_sn),
                 OUT_SQ_ALIGN=_align_hint(out_sq),
-                USE_PDL=use_pdl,
                 num_warps=num_warps,
-                **pdl_launch_kwargs(use_pdl),
             )
         elif _can_m8_stream(m_pad, q_pad, hidden):
             block_h, num_warps = _m8_stream_block_cfg(hidden)
-            use_pdl = triton_pdl_enabled(partial.device)
             _attn_res_m8_stream_fwd_kernel[(n_rows,)](
                 bs,
                 partial,
@@ -2056,9 +2018,7 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
                 P_S_ALIGN=_align_hint(p_s),
                 OUT_SN_ALIGN=_align_hint(out_sn),
                 OUT_SQ_ALIGN=_align_hint(out_sq),
-                USE_PDL=use_pdl,
                 num_warps=num_warps,
-                **pdl_launch_kwargs(use_pdl),
             )
         else:
             block_h, num_warps = _tiled_tile_config_for_m(m_pad)
@@ -2133,7 +2093,6 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
             d_p = None
             if needs_dp:
                 d_p = torch.empty(ctx.p_shape, device=partial.device, dtype=ctx.p_dtype)
-                use_pdl = triton_pdl_enabled(partial.device)
                 _k0_rmsnorm_bwd_kernel[(n_rows,)](
                     partial,
                     grad_out,
@@ -2153,9 +2112,7 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
                     SP_S_ALIGN=_align_hint(p_s),
                     GO_SN_ALIGN=_align_hint(go_sn),
                     GO_SQ_ALIGN=_align_hint(go_sq),
-                    USE_PDL=use_pdl,
                     num_warps=4,
-                    **pdl_launch_kwargs(use_pdl),
                 )
             return d_bs, d_p, d_q, None, None
 
@@ -2173,7 +2130,6 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
         if _can_single_pass(m_pad, hidden):
             block_h = max(16, triton.next_power_of_2(hidden))
             num_warps = 8 if block_h >= 1024 else 4
-            use_pdl = triton_pdl_enabled(partial.device)
             _attn_res_single_pass_bwd_dx_kernel[(n_rows,)](
                 bs,
                 partial,
@@ -2216,13 +2172,10 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
                 P_S_ALIGN=_align_hint(p_s),
                 GO_SN_ALIGN=_align_hint(go_sn),
                 GO_SQ_ALIGN=_align_hint(go_sq),
-                USE_PDL=use_pdl,
                 num_warps=num_warps,
-                **pdl_launch_kwargs(use_pdl),
             )
         elif _can_m8_stream(m_pad, q_pad, hidden):
             block_h, num_warps = _m8_stream_block_cfg(hidden)
-            use_pdl = triton_pdl_enabled(partial.device)
             _attn_res_m8_stream_bwd_dx_kernel[(n_rows,)](
                 bs,
                 partial,
@@ -2265,9 +2218,7 @@ class _Inkling2AttentionResidual(torch.autograd.Function):
                 P_S_ALIGN=_align_hint(p_s),
                 GO_SN_ALIGN=_align_hint(go_sn),
                 GO_SQ_ALIGN=_align_hint(go_sq),
-                USE_PDL=use_pdl,
                 num_warps=num_warps,
-                **pdl_launch_kwargs(use_pdl),
             )
         else:
             block_h, num_warps = _tiled_tile_config_for_m(m_pad)
@@ -2405,7 +2356,6 @@ class _Inkling2AttentionResidualFusedNorm(torch.autograd.Function):
             capture_args = ()
             capture_options = {}
 
-        use_pdl = triton_pdl_enabled(partial.device)
         fwd_kernel[(n_rows,)](
             bs,
             partial,
@@ -2443,10 +2393,8 @@ class _Inkling2AttentionResidualFusedNorm(torch.autograd.Function):
             P_S_ALIGN=_align_hint(p_s),
             OUT_SN_ALIGN=_align_hint(out_sn),
             OUT_SQ_ALIGN=_align_hint(out_sq),
-            USE_PDL=use_pdl,
             num_warps=num_warps,
             **capture_options,
-            **pdl_launch_kwargs(use_pdl),
         )
         ctx.save_for_backward(bs, partial, queries, norm_w, rstd, weights, rstd_out)
         return out
@@ -2496,7 +2444,6 @@ class _Inkling2AttentionResidualFusedNorm(torch.autograd.Function):
             torch.empty((n_rows, q_count, hidden), device=norm_w.device, dtype=torch.float32) if needs_dnw else None
         )
 
-        use_pdl = triton_pdl_enabled(partial.device)
         bwd_kernel[(n_rows,)](
             bs,
             partial,
@@ -2539,9 +2486,7 @@ class _Inkling2AttentionResidualFusedNorm(torch.autograd.Function):
             P_S_ALIGN=_align_hint(p_s),
             GO_SN_ALIGN=_align_hint(go_sn),
             GO_SQ_ALIGN=_align_hint(go_sq),
-            USE_PDL=use_pdl,
             num_warps=num_warps,
-            **pdl_launch_kwargs(use_pdl),
         )
 
         d_q = (

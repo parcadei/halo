@@ -54,8 +54,6 @@ _REL_ATTN_AUTO_ENV = "HALO_INKLING2_REL_ATTN_AUTO"
 _REL_ATTN_SPLIT_Q_ENV = "HALO_INKLING2_REL_ATTN_SPLIT_Q"
 _REL_ATTN_TMA_ENV = "HALO_INKLING2_REL_ATTN_TMA"
 _TOEPLITZ_ONCHIP_ENV = "HALO_INKLING2_TOEPLITZ_ONCHIP"
-_VFA_MAX_FREEZE_ENV = "HALO_INKLING2_VFA_MAX_FREEZE"
-_DKV_G_PACK_ENV = "HALO_INKLING2_DKV_G_PACK"
 _FA_DETERMINISTIC_ENV = "FLASH_ATTENTION_DETERMINISTIC"
 _SM_CAP_BY_DEVICE: dict[int, tuple[int, int]] = {}
 _TOTAL_MEM_BY_DEVICE: dict[int, int] = {}
@@ -165,18 +163,6 @@ def _cute_rel_attn_enabled() -> bool:
 def _toeplitz_onchip_enabled() -> bool:
     """Opt-in switch for rank-16 Toeplitz on-chip ``R @ P_rev`` contraction (eliminates ``bias_rev`` HBM)."""
     return env_flag(_TOEPLITZ_ONCHIP_ENV, default=False)
-
-
-def _vfa_max_freeze_enabled() -> bool:
-    """Whether diagonal-first max-freeze online softmax (with exact-max guard) is enabled."""
-    return env_flag(_VFA_MAX_FREEZE_ENV, default=True)
-
-
-def _dkv_g_pack_size(groups: int) -> int:
-    """Number of peer GQA query heads packed per split-Q dK/dV CTA (2 when enabled and G is even, else 1)."""
-    if groups >= 2 and groups % 2 == 0 and env_flag(_DKV_G_PACK_ENV, default=True):
-        return 2
-    return 1
 
 
 def _apply_token_sink_fwd_ref(
@@ -3216,7 +3202,6 @@ if triton is not None:
         USE_TMA: tl.constexpr = False,
         USE_WARP_SPEC: tl.constexpr = False,
         D_REL: tl.constexpr = 16,
-        VFA_MAX_FREEZE: tl.constexpr = True,
     ):
         """Single-pass batched FlashAttention-2 forward with on-chip rank-16 Toeplitz ``R @ P_rev`` contraction
         (zero ``bias_rev`` HBM materialization and zero Q-chunking)."""
@@ -3281,8 +3266,46 @@ if triton is not None:
         acc = tl.zeros((BM, HEAD_DIM), dtype=tl.float32)
         scale_log2 = scale * _LOG2E
 
-        # 2c. Near-diagonal causal boundary tiles FIRST so m_i stabilizes on highest-logit local tokens.
-        for k0 in range(full_end, k_end, BN):
+        # 1. Distant KV tiles: zero relative bias.
+        if HAS_DISTANT:
+            for k0 in range(k_start, near_start, BN):
+                k_offs = k0 + n_offs
+                k_mask = k_offs < S
+                if USE_TMA:
+                    k = k_desc.load([k0, 0])
+                    v = v_desc.load([k0, 0])
+                else:
+                    k = tl.load(
+                        K_ptr + k_base + k_offs[:, None].to(tl.int64) * sk_s + d_offs[None, :],
+                        mask=k_mask[:, None],
+                        other=0.0,
+                    )
+                    v = tl.load(
+                        V_ptr + v_base + k_offs[:, None].to(tl.int64) * sv_s + d_offs[None, :],
+                        mask=k_mask[:, None],
+                        other=0.0,
+                    )
+                qk_log2 = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION) * scale_log2
+                valid = (
+                    (k_offs[None, :] >= first_k[:, None])
+                    & (k_offs[None, :] <= q_offs[:, None])
+                    & q_mask[:, None]
+                    & k_mask[None, :]
+                )
+                if HAS_PAD_MASK:
+                    vk = tl.load(valid_k_ptr + row_seq_base + k_offs.to(tl.int64), mask=k_mask, other=0) != 0
+                    valid = valid & vk[None, :]
+                qk_log2 = tl.where(valid, qk_log2, float("-inf"))
+                m_new = tl.maximum(m_i, tl.max(qk_log2, axis=1))
+                alpha = tl.exp2(m_i - m_new)
+                p = tl.where(valid, tl.exp2(qk_log2 - m_new[:, None]), 0.0)
+                l_i = l_i * alpha + tl.sum(p, axis=1)
+                acc = acc * alpha[:, None]
+                acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
+                m_i = m_new
+
+        # 2a. Near-left boundary tiles.
+        for k0 in range(near_start, full_start, BN):
             k_offs = k0 + n_offs
             k_mask = k_offs < S
             if USE_TMA:
@@ -3324,76 +3347,49 @@ if triton is not None:
             acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
             m_i = m_new
 
-        # 2b. Near interior unmasked tiles (descending from diagonal) with exact-max freeze guard.
+        # 2b. Near interior unmasked tiles: all pairs valid and 0 <= rev_d < E.
         if not HAS_PAD_MASK:
             if USE_TMA:
                 if USE_WARP_SPEC:
                     for k0 in tl.range(full_start, full_end, BN, warp_specialize=True):
-                        k_pos = full_end - BN - (k0 - full_start)
-                        k = k_desc.load([k_pos, 0])
-                        v = v_desc.load([k_pos, 0])
-                        rev_d = rev_base + (k_pos + n_offs)[None, :]
+                        k = k_desc.load([k0, 0])
+                        v = v_desc.load([k0, 0])
+                        rev_d = rev_base + (k0 + n_offs)[None, :]
                         qk_log2 = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION) * scale_log2
                         for c in tl.static_range(D_REL):
                             r_c = tl.load(r_row_ptrs + c).to(tl.float32) * _LOG2E
                             p_c = tl.load(P_rev_ptr + c * E + rev_d).to(tl.float32)
                             qk_log2 += r_c[:, None] * p_c
-                        tile_max = tl.max(qk_log2, axis=1)
-                        if VFA_MAX_FREEZE:
-                            if tl.max(tile_max - m_i, axis=0) > 0.0:
-                                m_new = tl.maximum(m_i, tile_max)
-                                alpha = tl.exp2(m_i - m_new)
-                                l_i = l_i * alpha
-                                acc = acc * alpha[:, None]
-                                m_i = m_new
-                            p = tl.exp2(qk_log2 - m_i[:, None])
-                            l_i = l_i + tl.sum(p, axis=1)
-                            acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
-                        else:
-                            m_new = tl.maximum(m_i, tile_max)
-                            alpha = tl.exp2(m_i - m_new)
-                            p = tl.exp2(qk_log2 - m_new[:, None])
-                            l_i = l_i * alpha + tl.sum(p, axis=1)
-                            acc = acc * alpha[:, None]
-                            acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
-                            m_i = m_new
+                        m_new = tl.maximum(m_i, tl.max(qk_log2, axis=1))
+                        alpha = tl.exp2(m_i - m_new)
+                        p = tl.exp2(qk_log2 - m_new[:, None])
+                        l_i = l_i * alpha + tl.sum(p, axis=1)
+                        acc = acc * alpha[:, None]
+                        acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
+                        m_i = m_new
                 else:
                     for k0 in range(full_start, full_end, BN):
-                        k_pos = full_end - BN - (k0 - full_start)
-                        k = k_desc.load([k_pos, 0])
-                        v = v_desc.load([k_pos, 0])
-                        rev_d = rev_base + (k_pos + n_offs)[None, :]
+                        k = k_desc.load([k0, 0])
+                        v = v_desc.load([k0, 0])
+                        rev_d = rev_base + (k0 + n_offs)[None, :]
                         qk_log2 = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION) * scale_log2
                         for c in tl.static_range(D_REL):
                             r_c = tl.load(r_row_ptrs + c).to(tl.float32) * _LOG2E
                             p_c = tl.load(P_rev_ptr + c * E + rev_d).to(tl.float32)
                             qk_log2 += r_c[:, None] * p_c
-                        tile_max = tl.max(qk_log2, axis=1)
-                        if VFA_MAX_FREEZE:
-                            if tl.max(tile_max - m_i, axis=0) > 0.0:
-                                m_new = tl.maximum(m_i, tile_max)
-                                alpha = tl.exp2(m_i - m_new)
-                                l_i = l_i * alpha
-                                acc = acc * alpha[:, None]
-                                m_i = m_new
-                            p = tl.exp2(qk_log2 - m_i[:, None])
-                            l_i = l_i + tl.sum(p, axis=1)
-                            acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
-                        else:
-                            m_new = tl.maximum(m_i, tile_max)
-                            alpha = tl.exp2(m_i - m_new)
-                            p = tl.exp2(qk_log2 - m_new[:, None])
-                            l_i = l_i * alpha + tl.sum(p, axis=1)
-                            acc = acc * alpha[:, None]
-                            acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
-                            m_i = m_new
+                        m_new = tl.maximum(m_i, tl.max(qk_log2, axis=1))
+                        alpha = tl.exp2(m_i - m_new)
+                        p = tl.exp2(qk_log2 - m_new[:, None])
+                        l_i = l_i * alpha + tl.sum(p, axis=1)
+                        acc = acc * alpha[:, None]
+                        acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
+                        m_i = m_new
             else:
                 k_step = tl.cast(BN, tl.int64) * sk_s
                 v_step = tl.cast(BN, tl.int64) * sv_s
-                k_start_desc = full_end - BN
-                k_ptrs = K_ptr + k_base + (k_start_desc + n_offs)[:, None].to(tl.int64) * sk_s + d_offs[None, :]
-                v_ptrs = V_ptr + v_base + (k_start_desc + n_offs)[:, None].to(tl.int64) * sv_s + d_offs[None, :]
-                rev_d = rev_base + (k_start_desc + n_offs)[None, :]
+                k_ptrs = K_ptr + k_base + (full_start + n_offs)[:, None].to(tl.int64) * sk_s + d_offs[None, :]
+                v_ptrs = V_ptr + v_base + (full_start + n_offs)[:, None].to(tl.int64) * sv_s + d_offs[None, :]
+                rev_d = rev_base + (full_start + n_offs)[None, :]
                 for _k0 in range(full_start, full_end, BN):
                     k = tl.load(k_ptrs)
                     v = tl.load(v_ptrs)
@@ -3402,31 +3398,19 @@ if triton is not None:
                         r_c = tl.load(r_row_ptrs + c).to(tl.float32) * _LOG2E
                         p_c = tl.load(P_rev_ptr + c * E + rev_d).to(tl.float32)
                         qk_log2 += r_c[:, None] * p_c
-                    tile_max = tl.max(qk_log2, axis=1)
-                    if VFA_MAX_FREEZE:
-                        if tl.max(tile_max - m_i, axis=0) > 0.0:
-                            m_new = tl.maximum(m_i, tile_max)
-                            alpha = tl.exp2(m_i - m_new)
-                            l_i = l_i * alpha
-                            acc = acc * alpha[:, None]
-                            m_i = m_new
-                        p = tl.exp2(qk_log2 - m_i[:, None])
-                        l_i = l_i + tl.sum(p, axis=1)
-                        acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
-                    else:
-                        m_new = tl.maximum(m_i, tile_max)
-                        alpha = tl.exp2(m_i - m_new)
-                        p = tl.exp2(qk_log2 - m_new[:, None])
-                        l_i = l_i * alpha + tl.sum(p, axis=1)
-                        acc = acc * alpha[:, None]
-                        acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
-                        m_i = m_new
-                    k_ptrs -= k_step
-                    v_ptrs -= v_step
-                    rev_d -= BN
+                    m_new = tl.maximum(m_i, tl.max(qk_log2, axis=1))
+                    alpha = tl.exp2(m_i - m_new)
+                    p = tl.exp2(qk_log2 - m_new[:, None])
+                    l_i = l_i * alpha + tl.sum(p, axis=1)
+                    acc = acc * alpha[:, None]
+                    acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
+                    m_i = m_new
+                    k_ptrs += k_step
+                    v_ptrs += v_step
+                    rev_d += BN
 
-        # 2a. Near-left boundary tiles with exact-max freeze guard.
-        for k0 in range(near_start, full_start, BN):
+        # 2c. Near-diagonal causal boundary tiles.
+        for k0 in range(full_end, k_end, BN):
             k_offs = k0 + n_offs
             k_mask = k_offs < S
             if USE_TMA:
@@ -3460,75 +3444,13 @@ if triton is not None:
                 vk = tl.load(valid_k_ptr + row_seq_base + k_offs.to(tl.int64), mask=k_mask, other=0) != 0
                 valid = valid & vk[None, :]
             qk_log2 = tl.where(valid, qk_log2, float("-inf"))
-            tile_max = tl.max(qk_log2, axis=1)
-            if VFA_MAX_FREEZE:
-                if tl.max(tile_max - m_i, axis=0) > 0.0:
-                    m_new = tl.maximum(m_i, tile_max)
-                    alpha = tl.exp2(m_i - m_new)
-                    l_i = l_i * alpha
-                    acc = acc * alpha[:, None]
-                    m_i = m_new
-                p = tl.where(valid, tl.exp2(qk_log2 - m_i[:, None]), 0.0)
-                l_i = l_i + tl.sum(p, axis=1)
-                acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
-            else:
-                m_new = tl.maximum(m_i, tile_max)
-                alpha = tl.exp2(m_i - m_new)
-                p = tl.where(valid, tl.exp2(qk_log2 - m_new[:, None]), 0.0)
-                l_i = l_i * alpha + tl.sum(p, axis=1)
-                acc = acc * alpha[:, None]
-                acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
-                m_i = m_new
-
-        # 1. Distant KV tiles: zero relative bias, with exact-max freeze guard.
-        if HAS_DISTANT:
-            for k0 in range(k_start, near_start, BN):
-                k_offs = k0 + n_offs
-                k_mask = k_offs < S
-                if USE_TMA:
-                    k = k_desc.load([k0, 0])
-                    v = v_desc.load([k0, 0])
-                else:
-                    k = tl.load(
-                        K_ptr + k_base + k_offs[:, None].to(tl.int64) * sk_s + d_offs[None, :],
-                        mask=k_mask[:, None],
-                        other=0.0,
-                    )
-                    v = tl.load(
-                        V_ptr + v_base + k_offs[:, None].to(tl.int64) * sv_s + d_offs[None, :],
-                        mask=k_mask[:, None],
-                        other=0.0,
-                    )
-                qk_log2 = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION) * scale_log2
-                valid = (
-                    (k_offs[None, :] >= first_k[:, None])
-                    & (k_offs[None, :] <= q_offs[:, None])
-                    & q_mask[:, None]
-                    & k_mask[None, :]
-                )
-                if HAS_PAD_MASK:
-                    vk = tl.load(valid_k_ptr + row_seq_base + k_offs.to(tl.int64), mask=k_mask, other=0) != 0
-                    valid = valid & vk[None, :]
-                qk_log2 = tl.where(valid, qk_log2, float("-inf"))
-                tile_max = tl.max(qk_log2, axis=1)
-                if VFA_MAX_FREEZE:
-                    if tl.max(tile_max - m_i, axis=0) > 0.0:
-                        m_new = tl.maximum(m_i, tile_max)
-                        alpha = tl.exp2(m_i - m_new)
-                        l_i = l_i * alpha
-                        acc = acc * alpha[:, None]
-                        m_i = m_new
-                    p = tl.where(valid, tl.exp2(qk_log2 - m_i[:, None]), 0.0)
-                    l_i = l_i + tl.sum(p, axis=1)
-                    acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
-                else:
-                    m_new = tl.maximum(m_i, tile_max)
-                    alpha = tl.exp2(m_i - m_new)
-                    p = tl.where(valid, tl.exp2(qk_log2 - m_new[:, None]), 0.0)
-                    l_i = l_i * alpha + tl.sum(p, axis=1)
-                    acc = acc * alpha[:, None]
-                    acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
-                    m_i = m_new
+            m_new = tl.maximum(m_i, tl.max(qk_log2, axis=1))
+            alpha = tl.exp2(m_i - m_new)
+            p = tl.where(valid, tl.exp2(qk_log2 - m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None]
+            acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
+            m_i = m_new
 
         lse = (m_i + tl.log2(l_i)) * _LN2
         out = acc / l_i[:, None]
@@ -3962,27 +3884,23 @@ if triton is not None:
         USE_TMA: tl.constexpr = False,
         REORDER: tl.constexpr = False,
         D_REL: tl.constexpr = 16,
-        G_PACK: tl.constexpr = 1,
     ):
         """Single-pass GQA-parallel ``dK_hq``/``dV_hq`` backward using on-chip rank-16 Toeplitz ``R @ P_rev``
-        contraction in transposed ``[BN, BM]`` layout (zero ``bias_rev`` HBM and zero Q-chunking). When ``G_PACK > 1``
-        (dividing ``G``), each CTA reuses resident ``K``/``V`` across ``G_PACK`` peer Q-heads and accumulates directly
-        into shared ``dk``/``dv`` registers (zero extra accumulator register pressure, ``G_PACK``x less K/V traffic)."""
-        H_PACKED: tl.constexpr = H_Q // G_PACK
+        contraction in transposed ``[BN, BM]`` layout (zero ``bias_rev`` HBM and zero Q-chunking)."""
         if REORDER:
             pid = tl.program_id(0)
             b = tl.program_id(1)
-            k_blk = pid // H_PACKED
-            hp = pid % H_PACKED
+            k_blk = pid // H_Q
+            h = pid % H_Q
+            bh = b * H_Q + h
         else:
             k_blk = tl.program_id(0)
-            bhp = tl.program_id(1)
-            b = bhp // H_PACKED
-            hp = bhp % H_PACKED
+            bh = tl.program_id(1)
+            b = bh // H_Q
+            h = bh % H_Q
         b = b.to(tl.int64)
-        hp = hp.to(tl.int64)
-        h_base = hp * G_PACK
-        h_kv = h_base // G
+        h = h.to(tl.int64)
+        h_kv = h // G
 
         k0 = k_blk * BN
         n_offs = tl.arange(0, BN)
@@ -3993,7 +3911,19 @@ if triton is not None:
 
         k_base = b * sk_b + h_kv * sk_h
         v_base = b * sv_b + h_kv * sv_h
+        q_base = b * sq_b + h * sq_h
+        r_base = b * sr_b + h * sr_h
+        do_base = b * sdo_b + h * sdo_h
         row_seq_base = b * S
+        bh_seq_base = bh.to(tl.int64) * S
+
+        if USE_TMA:
+            q_desc = tl.make_tensor_descriptor(
+                Q_ptr + q_base, shape=[S, HEAD_DIM], strides=[sq_s, 1], block_shape=[BM, HEAD_DIM]
+            )
+            do_desc = tl.make_tensor_descriptor(
+                dO_ptr + do_base, shape=[S, HEAD_DIM], strides=[sdo_s, 1], block_shape=[BM, HEAD_DIM]
+            )
 
         k = tl.load(
             K_ptr + k_base + k_offs[:, None].to(tl.int64) * sk_s + d_offs[None, :],
@@ -4043,214 +3973,198 @@ if triton is not None:
         do_step = tl.cast(BM, tl.int64) * sdo_s
         r_step = tl.cast(BM, tl.int64) * sr_s
 
-        for g_idx in tl.static_range(G_PACK):
-            h = h_base + g_idx
-            bh = b * H_Q + h
-            q_base = b * sq_b + h * sq_h
-            r_base = b * sr_b + h * sr_h
-            do_base = b * sdo_b + h * sdo_h
-            bh_seq_base = bh * S
-
+        # 1a. Near-left / diagonal masked Q tiles.
+        for q0 in range(q_start, q_full_start, BM):
+            q_offs = q0 + m_offs
+            q_mask = q_offs < S
             if USE_TMA:
-                q_desc = tl.make_tensor_descriptor(
-                    Q_ptr + q_base, shape=[S, HEAD_DIM], strides=[sq_s, 1], block_shape=[BM, HEAD_DIM]
+                q = q_desc.load([q0, 0])
+                do = do_desc.load([q0, 0])
+            else:
+                q = tl.load(
+                    Q_ptr + q_base + q_offs[:, None].to(tl.int64) * sq_s + d_offs[None, :],
+                    mask=q_mask[:, None],
+                    other=0.0,
                 )
-                do_desc = tl.make_tensor_descriptor(
-                    dO_ptr + do_base, shape=[S, HEAD_DIM], strides=[sdo_s, 1], block_shape=[BM, HEAD_DIM]
+                do = tl.load(
+                    dO_ptr + do_base + q_offs[:, None].to(tl.int64) * sdo_s + d_offs[None, :],
+                    mask=q_mask[:, None],
+                    other=0.0,
                 )
+            lse_log2 = tl.load(L_ptr + bh_seq_base + q_offs.to(tl.int64), mask=q_mask, other=0.0) * _LOG2E
+            delta = tl.load(delta_ptr + bh_seq_base + q_offs.to(tl.int64), mask=q_mask, other=0.0)
+            first_k = tl.load(first_key_ptr + row_seq_base + q_offs.to(tl.int64), mask=q_mask, other=S)
 
-            # 1a. Near-left / diagonal masked Q tiles.
-            for q0 in range(q_start, q_full_start, BM):
-                q_offs = q0 + m_offs
-                q_mask = q_offs < S
-                if USE_TMA:
+            rev_d_t = (E - 1 - q_offs[None, :]) + k_offs[:, None]
+            bias_mask_t = (rev_d_t >= 0) & (rev_d_t < E) & k_mask[:, None] & q_mask[None, :]
+            r_row_ptrs = R_ptr + r_base + q_offs.to(tl.int64) * sr_s
+            qk_t_log2 = tl.dot(k, tl.trans(q), input_precision=INPUT_PRECISION) * scale_log2
+            for c in tl.static_range(D_REL):
+                r_c = tl.load(r_row_ptrs + c, mask=q_mask, other=0.0).to(tl.float32) * _LOG2E
+                p_c_t = tl.load(P_rev_ptr + c * E + rev_d_t, mask=bias_mask_t, other=0.0).to(tl.float32)
+                qk_t_log2 += p_c_t * r_c[None, :]
+            valid_t = (
+                (k_offs[:, None] >= first_k[None, :])
+                & (k_offs[:, None] <= q_offs[None, :])
+                & k_mask[:, None]
+                & q_mask[None, :]
+            )
+            if HAS_PAD_MASK:
+                valid_t = valid_t & vk[:, None]
+            p_t = tl.where(valid_t, tl.exp2(qk_t_log2 - lse_log2[None, :]), 0.0)
+            if WRITE_DV:
+                dv = tl.dot(p_t.to(do.dtype), do, acc=dv, input_precision=INPUT_PRECISION)
+            if WRITE_DK:
+                dp_t = tl.dot(v, tl.trans(do), input_precision=INPUT_PRECISION)
+                ds_t = tl.where(valid_t, p_t * (dp_t - delta[None, :]), 0.0)
+                dk = tl.dot(ds_t.to(q.dtype), q, acc=dk, input_precision=INPUT_PRECISION)
+
+        # 1b. Near interior unmasked Q tiles.
+        if not HAS_PAD_MASK:
+            lse_ptrs = L_ptr + bh_seq_base + (q_full_start + m_offs).to(tl.int64)
+            delta_ptrs = delta_ptr + bh_seq_base + (q_full_start + m_offs).to(tl.int64)
+            r_row_ptrs = R_ptr + r_base + (q_full_start + m_offs).to(tl.int64) * sr_s
+            rev_d_t = (E - 1 - (q_full_start + m_offs)[None, :]) + k_offs[:, None]
+            if USE_TMA:
+                for q0 in range(q_full_start, q_full_end, BM):
                     q = q_desc.load([q0, 0])
                     do = do_desc.load([q0, 0])
-                else:
-                    q = tl.load(
-                        Q_ptr + q_base + q_offs[:, None].to(tl.int64) * sq_s + d_offs[None, :],
-                        mask=q_mask[:, None],
-                        other=0.0,
-                    )
-                    do = tl.load(
-                        dO_ptr + do_base + q_offs[:, None].to(tl.int64) * sdo_s + d_offs[None, :],
-                        mask=q_mask[:, None],
-                        other=0.0,
-                    )
-                lse_log2 = tl.load(L_ptr + bh_seq_base + q_offs.to(tl.int64), mask=q_mask, other=0.0) * _LOG2E
-                delta = tl.load(delta_ptr + bh_seq_base + q_offs.to(tl.int64), mask=q_mask, other=0.0)
-                first_k = tl.load(first_key_ptr + row_seq_base + q_offs.to(tl.int64), mask=q_mask, other=S)
-
-                rev_d_t = (E - 1 - q_offs[None, :]) + k_offs[:, None]
-                bias_mask_t = (rev_d_t >= 0) & (rev_d_t < E) & k_mask[:, None] & q_mask[None, :]
-                r_row_ptrs = R_ptr + r_base + q_offs.to(tl.int64) * sr_s
-                qk_t_log2 = tl.dot(k, tl.trans(q), input_precision=INPUT_PRECISION) * scale_log2
-                for c in tl.static_range(D_REL):
-                    r_c = tl.load(r_row_ptrs + c, mask=q_mask, other=0.0).to(tl.float32) * _LOG2E
-                    p_c_t = tl.load(P_rev_ptr + c * E + rev_d_t, mask=bias_mask_t, other=0.0).to(tl.float32)
-                    qk_t_log2 += p_c_t * r_c[None, :]
-                valid_t = (
-                    (k_offs[:, None] >= first_k[None, :])
-                    & (k_offs[:, None] <= q_offs[None, :])
-                    & k_mask[:, None]
-                    & q_mask[None, :]
-                )
-                if HAS_PAD_MASK:
-                    valid_t = valid_t & vk[:, None]
-                p_t = tl.where(valid_t, tl.exp2(qk_t_log2 - lse_log2[None, :]), 0.0)
-                if WRITE_DV:
-                    dv = tl.dot(p_t.to(do.dtype), do, acc=dv, input_precision=INPUT_PRECISION)
-                if WRITE_DK:
-                    dp_t = tl.dot(v, tl.trans(do), input_precision=INPUT_PRECISION)
-                    ds_t = tl.where(valid_t, p_t * (dp_t - delta[None, :]), 0.0)
-                    dk = tl.dot(ds_t.to(q.dtype), q, acc=dk, input_precision=INPUT_PRECISION)
-
-            # 1b. Near interior unmasked Q tiles.
-            if not HAS_PAD_MASK:
-                lse_ptrs = L_ptr + bh_seq_base + (q_full_start + m_offs).to(tl.int64)
-                delta_ptrs = delta_ptr + bh_seq_base + (q_full_start + m_offs).to(tl.int64)
-                r_row_ptrs = R_ptr + r_base + (q_full_start + m_offs).to(tl.int64) * sr_s
-                rev_d_t = (E - 1 - (q_full_start + m_offs)[None, :]) + k_offs[:, None]
-                if USE_TMA:
-                    for q0 in range(q_full_start, q_full_end, BM):
-                        q = q_desc.load([q0, 0])
-                        do = do_desc.load([q0, 0])
-                        lse_log2 = tl.load(lse_ptrs) * _LOG2E
-                        delta = tl.load(delta_ptrs)
-                        qk_t_log2 = tl.dot(k, tl.trans(q), input_precision=INPUT_PRECISION) * scale_log2
-                        for c in tl.static_range(D_REL):
-                            r_c = tl.load(r_row_ptrs + c).to(tl.float32) * _LOG2E
-                            p_c_t = tl.load(P_rev_ptr + c * E + rev_d_t).to(tl.float32)
-                            qk_t_log2 += p_c_t * r_c[None, :]
-                        p_t = tl.exp2(qk_t_log2 - lse_log2[None, :])
-                        if WRITE_DV:
-                            dv = tl.dot(p_t.to(do.dtype), do, acc=dv, input_precision=INPUT_PRECISION)
-                        if WRITE_DK:
-                            dp_t = tl.dot(v, tl.trans(do), input_precision=INPUT_PRECISION)
-                            ds_t = p_t * (dp_t - delta[None, :])
-                            dk = tl.dot(ds_t.to(q.dtype), q, acc=dk, input_precision=INPUT_PRECISION)
-                        lse_ptrs += BM
-                        delta_ptrs += BM
-                        r_row_ptrs += r_step
-                        rev_d_t -= BM
-                else:
-                    q_ptrs = Q_ptr + q_base + (q_full_start + m_offs)[:, None].to(tl.int64) * sq_s + d_offs[None, :]
-                    do_ptrs = dO_ptr + do_base + (q_full_start + m_offs)[:, None].to(tl.int64) * sdo_s + d_offs[None, :]
-                    for _q0 in range(q_full_start, q_full_end, BM):
-                        q = tl.load(q_ptrs)
-                        do = tl.load(do_ptrs)
-                        lse_log2 = tl.load(lse_ptrs) * _LOG2E
-                        delta = tl.load(delta_ptrs)
-                        qk_t_log2 = tl.dot(k, tl.trans(q), input_precision=INPUT_PRECISION) * scale_log2
-                        for c in tl.static_range(D_REL):
-                            r_c = tl.load(r_row_ptrs + c).to(tl.float32) * _LOG2E
-                            p_c_t = tl.load(P_rev_ptr + c * E + rev_d_t).to(tl.float32)
-                            qk_t_log2 += p_c_t * r_c[None, :]
-                        p_t = tl.exp2(qk_t_log2 - lse_log2[None, :])
-                        if WRITE_DV:
-                            dv = tl.dot(p_t.to(do.dtype), do, acc=dv, input_precision=INPUT_PRECISION)
-                        if WRITE_DK:
-                            dp_t = tl.dot(v, tl.trans(do), input_precision=INPUT_PRECISION)
-                            ds_t = p_t * (dp_t - delta[None, :])
-                            dk = tl.dot(ds_t.to(q.dtype), q, acc=dk, input_precision=INPUT_PRECISION)
-                        q_ptrs += q_step
-                        do_ptrs += do_step
-                        lse_ptrs += BM
-                        delta_ptrs += BM
-                        r_row_ptrs += r_step
-                        rev_d_t -= BM
-
-            # 1c. Near-right boundary Q tiles.
-            for q0 in range(q_full_end, q_distant_start, BM):
-                q_offs = q0 + m_offs
-                q_mask = q_offs < S
-                if USE_TMA:
-                    q = q_desc.load([q0, 0])
-                    do = do_desc.load([q0, 0])
-                else:
-                    q = tl.load(
-                        Q_ptr + q_base + q_offs[:, None].to(tl.int64) * sq_s + d_offs[None, :],
-                        mask=q_mask[:, None],
-                        other=0.0,
-                    )
-                    do = tl.load(
-                        dO_ptr + do_base + q_offs[:, None].to(tl.int64) * sdo_s + d_offs[None, :],
-                        mask=q_mask[:, None],
-                        other=0.0,
-                    )
-                lse_log2 = tl.load(L_ptr + bh_seq_base + q_offs.to(tl.int64), mask=q_mask, other=0.0) * _LOG2E
-                delta = tl.load(delta_ptr + bh_seq_base + q_offs.to(tl.int64), mask=q_mask, other=0.0)
-                first_k = tl.load(first_key_ptr + row_seq_base + q_offs.to(tl.int64), mask=q_mask, other=S)
-
-                rev_d_t = (E - 1 - q_offs[None, :]) + k_offs[:, None]
-                bias_mask_t = (rev_d_t >= 0) & (rev_d_t < E) & k_mask[:, None] & q_mask[None, :]
-                r_row_ptrs = R_ptr + r_base + q_offs.to(tl.int64) * sr_s
-                qk_t_log2 = tl.dot(k, tl.trans(q), input_precision=INPUT_PRECISION) * scale_log2
-                for c in tl.static_range(D_REL):
-                    r_c = tl.load(r_row_ptrs + c, mask=q_mask, other=0.0).to(tl.float32) * _LOG2E
-                    p_c_t = tl.load(P_rev_ptr + c * E + rev_d_t, mask=bias_mask_t, other=0.0).to(tl.float32)
-                    qk_t_log2 += p_c_t * r_c[None, :]
-                valid_t = (
-                    (k_offs[:, None] >= first_k[None, :])
-                    & (k_offs[:, None] <= q_offs[None, :])
-                    & k_mask[:, None]
-                    & q_mask[None, :]
-                )
-                if HAS_PAD_MASK:
-                    valid_t = valid_t & vk[:, None]
-                p_t = tl.where(valid_t, tl.exp2(qk_t_log2 - lse_log2[None, :]), 0.0)
-                if WRITE_DV:
-                    dv = tl.dot(p_t.to(do.dtype), do, acc=dv, input_precision=INPUT_PRECISION)
-                if WRITE_DK:
-                    dp_t = tl.dot(v, tl.trans(do), input_precision=INPUT_PRECISION)
-                    ds_t = tl.where(valid_t, p_t * (dp_t - delta[None, :]), 0.0)
-                    dk = tl.dot(ds_t.to(q.dtype), q, acc=dk, input_precision=INPUT_PRECISION)
-
-            # 2. Distant Q tiles: zero relative bias.
-            if HAS_DISTANT:
-                for q0 in range(q_distant_start, q_active_hi, BM):
-                    q_offs = q0 + m_offs
-                    q_mask = q_offs < S
-                    if USE_TMA:
-                        q = q_desc.load([q0, 0])
-                        do = do_desc.load([q0, 0])
-                    else:
-                        q = tl.load(
-                            Q_ptr + q_base + q_offs[:, None].to(tl.int64) * sq_s + d_offs[None, :],
-                            mask=q_mask[:, None],
-                            other=0.0,
-                        )
-                        do = tl.load(
-                            dO_ptr + do_base + q_offs[:, None].to(tl.int64) * sdo_s + d_offs[None, :],
-                            mask=q_mask[:, None],
-                            other=0.0,
-                        )
-                    lse_log2 = tl.load(L_ptr + bh_seq_base + q_offs.to(tl.int64), mask=q_mask, other=0.0) * _LOG2E
-                    delta = tl.load(delta_ptr + bh_seq_base + q_offs.to(tl.int64), mask=q_mask, other=0.0)
-                    first_k = tl.load(first_key_ptr + row_seq_base + q_offs.to(tl.int64), mask=q_mask, other=S)
-
-                    qk_t = tl.dot(k, tl.trans(q), input_precision=INPUT_PRECISION)
-                    valid_t = (
-                        (k_offs[:, None] >= first_k[None, :])
-                        & (k_offs[:, None] <= q_offs[None, :])
-                        & k_mask[:, None]
-                        & q_mask[None, :]
-                    )
-                    if HAS_PAD_MASK:
-                        valid_t = valid_t & vk[:, None]
-                    p_t = tl.where(valid_t, tl.exp2(qk_t * scale_log2 - lse_log2[None, :]), 0.0)
+                    lse_log2 = tl.load(lse_ptrs) * _LOG2E
+                    delta = tl.load(delta_ptrs)
+                    qk_t_log2 = tl.dot(k, tl.trans(q), input_precision=INPUT_PRECISION) * scale_log2
+                    for c in tl.static_range(D_REL):
+                        r_c = tl.load(r_row_ptrs + c).to(tl.float32) * _LOG2E
+                        p_c_t = tl.load(P_rev_ptr + c * E + rev_d_t).to(tl.float32)
+                        qk_t_log2 += p_c_t * r_c[None, :]
+                    p_t = tl.exp2(qk_t_log2 - lse_log2[None, :])
                     if WRITE_DV:
                         dv = tl.dot(p_t.to(do.dtype), do, acc=dv, input_precision=INPUT_PRECISION)
                     if WRITE_DK:
                         dp_t = tl.dot(v, tl.trans(do), input_precision=INPUT_PRECISION)
-                        ds_t = tl.where(valid_t, p_t * (dp_t - delta[None, :]), 0.0)
+                        ds_t = p_t * (dp_t - delta[None, :])
                         dk = tl.dot(ds_t.to(q.dtype), q, acc=dk, input_precision=INPUT_PRECISION)
+                    lse_ptrs += BM
+                    delta_ptrs += BM
+                    r_row_ptrs += r_step
+                    rev_d_t -= BM
+            else:
+                q_ptrs = Q_ptr + q_base + (q_full_start + m_offs)[:, None].to(tl.int64) * sq_s + d_offs[None, :]
+                do_ptrs = dO_ptr + do_base + (q_full_start + m_offs)[:, None].to(tl.int64) * sdo_s + d_offs[None, :]
+                for _q0 in range(q_full_start, q_full_end, BM):
+                    q = tl.load(q_ptrs)
+                    do = tl.load(do_ptrs)
+                    lse_log2 = tl.load(lse_ptrs) * _LOG2E
+                    delta = tl.load(delta_ptrs)
+                    qk_t_log2 = tl.dot(k, tl.trans(q), input_precision=INPUT_PRECISION) * scale_log2
+                    for c in tl.static_range(D_REL):
+                        r_c = tl.load(r_row_ptrs + c).to(tl.float32) * _LOG2E
+                        p_c_t = tl.load(P_rev_ptr + c * E + rev_d_t).to(tl.float32)
+                        qk_t_log2 += p_c_t * r_c[None, :]
+                    p_t = tl.exp2(qk_t_log2 - lse_log2[None, :])
+                    if WRITE_DV:
+                        dv = tl.dot(p_t.to(do.dtype), do, acc=dv, input_precision=INPUT_PRECISION)
+                    if WRITE_DK:
+                        dp_t = tl.dot(v, tl.trans(do), input_precision=INPUT_PRECISION)
+                        ds_t = p_t * (dp_t - delta[None, :])
+                        dk = tl.dot(ds_t.to(q.dtype), q, acc=dk, input_precision=INPUT_PRECISION)
+                    q_ptrs += q_step
+                    do_ptrs += do_step
+                    lse_ptrs += BM
+                    delta_ptrs += BM
+                    r_row_ptrs += r_step
+                    rev_d_t -= BM
+
+        # 1c. Near-right boundary Q tiles.
+        for q0 in range(q_full_end, q_distant_start, BM):
+            q_offs = q0 + m_offs
+            q_mask = q_offs < S
+            if USE_TMA:
+                q = q_desc.load([q0, 0])
+                do = do_desc.load([q0, 0])
+            else:
+                q = tl.load(
+                    Q_ptr + q_base + q_offs[:, None].to(tl.int64) * sq_s + d_offs[None, :],
+                    mask=q_mask[:, None],
+                    other=0.0,
+                )
+                do = tl.load(
+                    dO_ptr + do_base + q_offs[:, None].to(tl.int64) * sdo_s + d_offs[None, :],
+                    mask=q_mask[:, None],
+                    other=0.0,
+                )
+            lse_log2 = tl.load(L_ptr + bh_seq_base + q_offs.to(tl.int64), mask=q_mask, other=0.0) * _LOG2E
+            delta = tl.load(delta_ptr + bh_seq_base + q_offs.to(tl.int64), mask=q_mask, other=0.0)
+            first_k = tl.load(first_key_ptr + row_seq_base + q_offs.to(tl.int64), mask=q_mask, other=S)
+
+            rev_d_t = (E - 1 - q_offs[None, :]) + k_offs[:, None]
+            bias_mask_t = (rev_d_t >= 0) & (rev_d_t < E) & k_mask[:, None] & q_mask[None, :]
+            r_row_ptrs = R_ptr + r_base + q_offs.to(tl.int64) * sr_s
+            qk_t_log2 = tl.dot(k, tl.trans(q), input_precision=INPUT_PRECISION) * scale_log2
+            for c in tl.static_range(D_REL):
+                r_c = tl.load(r_row_ptrs + c, mask=q_mask, other=0.0).to(tl.float32) * _LOG2E
+                p_c_t = tl.load(P_rev_ptr + c * E + rev_d_t, mask=bias_mask_t, other=0.0).to(tl.float32)
+                qk_t_log2 += p_c_t * r_c[None, :]
+            valid_t = (
+                (k_offs[:, None] >= first_k[None, :])
+                & (k_offs[:, None] <= q_offs[None, :])
+                & k_mask[:, None]
+                & q_mask[None, :]
+            )
+            if HAS_PAD_MASK:
+                valid_t = valid_t & vk[:, None]
+            p_t = tl.where(valid_t, tl.exp2(qk_t_log2 - lse_log2[None, :]), 0.0)
+            if WRITE_DV:
+                dv = tl.dot(p_t.to(do.dtype), do, acc=dv, input_precision=INPUT_PRECISION)
+            if WRITE_DK:
+                dp_t = tl.dot(v, tl.trans(do), input_precision=INPUT_PRECISION)
+                ds_t = tl.where(valid_t, p_t * (dp_t - delta[None, :]), 0.0)
+                dk = tl.dot(ds_t.to(q.dtype), q, acc=dk, input_precision=INPUT_PRECISION)
+
+        # 2. Distant Q tiles: zero relative bias.
+        if HAS_DISTANT:
+            for q0 in range(q_distant_start, q_active_hi, BM):
+                q_offs = q0 + m_offs
+                q_mask = q_offs < S
+                if USE_TMA:
+                    q = q_desc.load([q0, 0])
+                    do = do_desc.load([q0, 0])
+                else:
+                    q = tl.load(
+                        Q_ptr + q_base + q_offs[:, None].to(tl.int64) * sq_s + d_offs[None, :],
+                        mask=q_mask[:, None],
+                        other=0.0,
+                    )
+                    do = tl.load(
+                        dO_ptr + do_base + q_offs[:, None].to(tl.int64) * sdo_s + d_offs[None, :],
+                        mask=q_mask[:, None],
+                        other=0.0,
+                    )
+                lse_log2 = tl.load(L_ptr + bh_seq_base + q_offs.to(tl.int64), mask=q_mask, other=0.0) * _LOG2E
+                delta = tl.load(delta_ptr + bh_seq_base + q_offs.to(tl.int64), mask=q_mask, other=0.0)
+                first_k = tl.load(first_key_ptr + row_seq_base + q_offs.to(tl.int64), mask=q_mask, other=S)
+
+                qk_t = tl.dot(k, tl.trans(q), input_precision=INPUT_PRECISION)
+                valid_t = (
+                    (k_offs[:, None] >= first_k[None, :])
+                    & (k_offs[:, None] <= q_offs[None, :])
+                    & k_mask[:, None]
+                    & q_mask[None, :]
+                )
+                if HAS_PAD_MASK:
+                    valid_t = valid_t & vk[:, None]
+                p_t = tl.where(valid_t, tl.exp2(qk_t * scale_log2 - lse_log2[None, :]), 0.0)
+                if WRITE_DV:
+                    dv = tl.dot(p_t.to(do.dtype), do, acc=dv, input_precision=INPUT_PRECISION)
+                if WRITE_DK:
+                    dp_t = tl.dot(v, tl.trans(do), input_precision=INPUT_PRECISION)
+                    ds_t = tl.where(valid_t, p_t * (dp_t - delta[None, :]), 0.0)
+                    dk = tl.dot(ds_t.to(q.dtype), q, acc=dk, input_precision=INPUT_PRECISION)
 
         if WRITE_DK:
-            dk_ptrs = dK_hq_ptr + b * sdk_b + hp * sdk_h + k_offs[:, None].to(tl.int64) * sdk_s + d_offs[None, :]
+            dk_ptrs = dK_hq_ptr + b * sdk_b + h * sdk_h + k_offs[:, None].to(tl.int64) * sdk_s + d_offs[None, :]
             tl.store(dk_ptrs, dk.to(dK_hq_ptr.dtype.element_ty), mask=k_mask[:, None])
         if WRITE_DV:
-            dv_ptrs = dV_hq_ptr + b * sdv_b + hp * sdv_h + k_offs[:, None].to(tl.int64) * sdv_s + d_offs[None, :]
+            dv_ptrs = dV_hq_ptr + b * sdv_b + h * sdv_h + k_offs[:, None].to(tl.int64) * sdv_s + d_offs[None, :]
             tl.store(dv_ptrs, dv.to(dV_hq_ptr.dtype.element_ty), mask=k_mask[:, None])
 
     @triton.jit(
@@ -6346,7 +6260,6 @@ def _launch_local_fwd(
             HAS_DISTANT=has_distant,
             USE_TMA=use_tma_fwd,
             USE_WARP_SPEC=use_ws_fwd,
-            VFA_MAX_FREEZE=_vfa_max_freeze_enabled(),
             num_warps=num_warps,
             num_stages=num_stages,
         )
@@ -6630,17 +6543,13 @@ def _launch_local_bwd(
         if needs_k or needs_v:
             if use_split_q:
                 reorder_dkv = env_flag("HALO_INKLING2_DKV_REORDER_GRID")
-                g_pack = _dkv_g_pack_size(groups)
-                h_packed = h_q // g_pack
                 k_blocks = triton.cdiv(seq_len, dk_bn)
-                dkv_grid = (k_blocks * h_packed, b_size) if reorder_dkv else (k_blocks, b_size * h_packed)
+                dkv_grid = (k_blocks * h_q, b_size) if reorder_dkv else (k_blocks, b_size * h_q)
                 dk_hq = (
-                    torch.empty((b_size, seq_len, h_packed, head_dim), device=device, dtype=key.dtype)
-                    if needs_k
-                    else None
+                    torch.empty((b_size, seq_len, h_q, head_dim), device=device, dtype=key.dtype) if needs_k else None
                 )
                 dv_hq = (
-                    torch.empty((b_size, seq_len, h_packed, head_dim), device=device, dtype=value.dtype)
+                    torch.empty((b_size, seq_len, h_q, head_dim), device=device, dtype=value.dtype)
                     if needs_v
                     else None
                 )
@@ -6696,7 +6605,6 @@ def _launch_local_bwd(
                     WRITE_DV=needs_v,
                     USE_TMA=run_tma_dk,
                     REORDER=reorder_dkv,
-                    G_PACK=g_pack,
                     num_warps=dk_warps,
                     num_stages=dk_stages,
                 )
@@ -6732,7 +6640,7 @@ def _launch_local_bwd(
                     dv_s1,
                     dv_s2,
                     H_KV=h_kv,
-                    G=groups // g_pack,
+                    G=groups,
                     HEAD_DIM=head_dim,
                     BN=64,
                     WRITE_DK=needs_k,

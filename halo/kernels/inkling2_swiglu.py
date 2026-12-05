@@ -10,8 +10,6 @@ import os
 import torch
 from torch.autograd.function import once_differentiable
 
-from halo.kernels.pdl import pdl_launch_kwargs, triton_pdl_enabled
-
 try:
     import triton
     import triton.language as tl
@@ -131,7 +129,6 @@ if triton is not None:
         STRIDE_G_ALIGN: tl.constexpr = 1,
         STRIDE_U_ALIGN: tl.constexpr = 1,
         USE_PTX_TANH: tl.constexpr = False,
-        USE_PDL: tl.constexpr = False,
     ):
         """Strided 2D-tiled forward: ``c_g * tanh(g / c_g) * sigmoid(g) * c_u * tanh(u / c_u)`` in fp32 registers."""
         rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
@@ -148,16 +145,12 @@ if triton is not None:
         if STRIDE_U_ALIGN > 1:
             stride_u_i64 = tl.multiple_of(stride_u_i64, STRIDE_U_ALIGN)
         mask = (rows[:, None] < n_rows) & (cols[None, :] < width)
-        if USE_PDL:
-            tl.extra.cuda.gdc_wait()
         g = tl.load(gate_ptr + rows[:, None] * stride_g_i64 + cols[None, :], mask=mask, other=0.0).to(tl.float32)
         u = tl.load(up_ptr + rows[:, None] * stride_u_i64 + cols[None, :], mask=mask, other=0.0).to(tl.float32)
         a_g = gate_cap * _tanh_f32(g * inv_gate_cap, USE_PTX_TANH)
         a_u = up_cap * _tanh_f32(u * inv_up_cap, USE_PTX_TANH)
         out = a_g * tl.sigmoid(g) * a_u
         tl.store(out_ptr + rows[:, None] * width_i64 + cols[None, :], out.to(out_ptr.dtype.element_ty), mask=mask)
-        if USE_PDL:
-            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(
         do_not_specialize=["n_rows"],
@@ -186,7 +179,6 @@ if triton is not None:
         STRIDE_U_ALIGN: tl.constexpr = 1,
         STRIDE_DO_ALIGN: tl.constexpr = 1,
         USE_PTX_TANH: tl.constexpr = False,
-        USE_PDL: tl.constexpr = False,
     ):
         """Strided 2D-tiled backward recomputing ``tanh`` and ``sigmoid`` in fp32 registers from saved ``(gate, up)``."""
         rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
@@ -206,8 +198,6 @@ if triton is not None:
         if STRIDE_DO_ALIGN > 1:
             stride_do_i64 = tl.multiple_of(stride_do_i64, STRIDE_DO_ALIGN)
         mask = (rows[:, None] < n_rows) & (cols[None, :] < width)
-        if USE_PDL:
-            tl.extra.cuda.gdc_wait()
         g = tl.load(gate_ptr + rows[:, None] * stride_g_i64 + cols[None, :], mask=mask, other=0.0).to(tl.float32)
         u = tl.load(up_ptr + rows[:, None] * stride_u_i64 + cols[None, :], mask=mask, other=0.0).to(tl.float32)
         dout = tl.load(dout_ptr + rows[:, None] * stride_do_i64 + cols[None, :], mask=mask, other=0.0).to(tl.float32)
@@ -224,8 +214,6 @@ if triton is not None:
         if WRITE_DUP:
             dup = dout * (a_g * sig) * (1.0 - t_u * t_u)
             tl.store(dup_ptr + rows[:, None] * width_i64 + cols[None, :], dup.to(dup_ptr.dtype.element_ty), mask=mask)
-        if USE_PDL:
-            tl.extra.cuda.gdc_launch_dependents()
 
 
 class _SoftcappedSwiGLU(torch.autograd.Function):
@@ -238,7 +226,6 @@ class _SoftcappedSwiGLU(torch.autograd.Function):
         out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
         if n_rows > 0 and width > 0:
             grid = (triton.cdiv(n_rows, _ROWS_PER_CTA), triton.cdiv(width, _BLOCK_M))
-            use_pdl = triton_pdl_enabled(gate.device)
             _softcapped_swiglu_fwd_kernel[grid](
                 gate2d,
                 up2d,
@@ -257,9 +244,7 @@ class _SoftcappedSwiGLU(torch.autograd.Function):
                 STRIDE_G_ALIGN=_align_hint(stride_g),
                 STRIDE_U_ALIGN=_align_hint(stride_u),
                 USE_PTX_TANH=_use_sm90_tanh_approx(gate.device),
-                USE_PDL=use_pdl,
                 num_warps=4,
-                **pdl_launch_kwargs(use_pdl),
             )
         # Save only the original (possibly strided) input views: 0 bytes extra VRAM.
         ctx.save_for_backward(gate, up)
@@ -283,7 +268,6 @@ class _SoftcappedSwiGLU(torch.autograd.Function):
         dup = torch.empty((n_rows, width), device=up.device, dtype=up.dtype) if needs_u else None
         if n_rows > 0 and width > 0:
             grid = (triton.cdiv(n_rows, _ROWS_PER_CTA), triton.cdiv(width, _BLOCK_M))
-            use_pdl = triton_pdl_enabled(gate.device)
             _softcapped_swiglu_bwd_kernel[grid](
                 gate2d,
                 up2d,
@@ -308,9 +292,7 @@ class _SoftcappedSwiGLU(torch.autograd.Function):
                 STRIDE_U_ALIGN=_align_hint(stride_u),
                 STRIDE_DO_ALIGN=_align_hint(stride_dout),
                 USE_PTX_TANH=_use_sm90_tanh_approx(gate.device),
-                USE_PDL=use_pdl,
                 num_warps=4,
-                **pdl_launch_kwargs(use_pdl),
             )
         return (
             None if dgate is None else dgate.view(shape),
