@@ -57,7 +57,6 @@ def big_chunk_ce_rows(
 
 if triton is not None:
     _NEG_INF = tl.constexpr(float("-inf"))
-    _LOG2E = tl.constexpr(1.4426950408889634)
 
     @triton.jit(do_not_specialize=["n_rows", "vocab_size", "stride_row", "ignore_index"])
     def _chunk_ce_fwd_bwd_kernel(
@@ -105,11 +104,9 @@ if triton is not None:
             x = tl.load(logits_ptr + offs, mask=mask, other=_NEG_INF, eviction_policy="evict_first").to(tl.float32)
             block_max = tl.max(x, axis=0)
             new_m = tl.maximum(m, block_max)
-            alpha = tl.where(m == _NEG_INF, 0.0, tl.math.exp2((m - new_m) * _LOG2E))
+            alpha = tl.where(m == _NEG_INF, 0.0, tl.exp(m - new_m))
             safe_new_m = tl.where(new_m == _NEG_INF, 0.0, new_m)
-            d = d * alpha + tl.sum(
-                tl.where(mask & (x != _NEG_INF), tl.math.exp2((x - safe_new_m) * _LOG2E), 0.0), axis=0
-            )
+            d = d * alpha + tl.sum(tl.where(mask & (x != _NEG_INF), tl.exp(x - safe_new_m), 0.0), axis=0)
             m = new_m
             if WANT_PREDICTED:
                 block_idx = tl.argmax(x, axis=0).to(tl.int64) + tl.cast(col_start, tl.int64)
@@ -137,7 +134,7 @@ if triton is not None:
                     col_base = tl.multiple_of(col_base, ALIGN_ELEMS)
                 offs = col_base + col_lanes_i64
                 x = tl.load(logits_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-                probs = tl.math.exp2((x - lse) * _LOG2E)
+                probs = tl.exp(x - lse)
                 is_target = cols_i64 == target
                 grad = tl.where(is_valid, probs - tl.where(is_target, 1.0, 0.0), 0.0)
                 tl.store(
