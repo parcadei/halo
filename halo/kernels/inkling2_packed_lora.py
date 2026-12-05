@@ -21,6 +21,7 @@ import torch.nn as nn
 from torch.autograd.function import once_differentiable
 
 from halo.kernels.fp32_matmul import mm_fp32
+from halo.kernels.lowp.sm90_fp8_lora import try_sm90_fp8_packed_frozen_linear_group
 
 _HALF_LORA_DTYPES = (torch.bfloat16, torch.float16)
 _FAST_LORA_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -850,6 +851,44 @@ def _validate_fast_group_plan(
     return tuple(a_weights), tuple(b_weights)
 
 
+def _dispatch_packed_frozen_group(
+    owner: nn.Module,
+    x: torch.Tensor,
+    packed_w: torch.Tensor,
+    out_widths: tuple[int, ...],
+    lora_slots: tuple[int, ...],
+    scalings: tuple[float, ...],
+    cached_lora: tuple[torch.Tensor, tuple[torch.Tensor, ...], tuple[bool, ...], tuple[int, ...]] | None,
+    a_weights: tuple[torch.Tensor, ...],
+    b_weights: tuple[torch.Tensor, ...],
+) -> tuple[torch.Tensor, ...]:
+    fp8_out = try_sm90_fp8_packed_frozen_linear_group(
+        owner,
+        x,
+        packed_w,
+        out_widths,
+        lora_slots,
+        scalings,
+        cached_lora,
+        *a_weights,
+        *b_weights,
+        layer_idx=getattr(owner, "_halo_layer_idx", None),
+        num_layers=getattr(owner, "_halo_num_layers", None),
+    )
+    if fp8_out is not None:
+        return fp8_out
+    return _FusedPackedFrozenLinearGroup.apply(
+        x,
+        packed_w,
+        out_widths,
+        lora_slots,
+        scalings,
+        cached_lora,
+        *a_weights,
+        *b_weights,
+    )
+
+
 def try_fused_packed_frozen_linear(
     owner: nn.Module,
     cache_attr: str,
@@ -891,15 +930,16 @@ def try_fused_packed_frozen_linear(
                 if (plan.lora_slots and not capturing)
                 else None
             )
-            return _FusedPackedFrozenLinearGroup.apply(
+            return _dispatch_packed_frozen_group(
+                owner,
                 x,
                 packed_w,
                 widths,
                 plan.lora_slots,
                 plan.scalings,
                 cached_lora,
-                *a_weights,
-                *b_weights,
+                a_weights,
+                b_weights,
             )
         setattr(owner, plan_attr, None)
 
@@ -977,13 +1017,14 @@ def try_fused_packed_frozen_linear(
         if (lora_slots_t and not capturing)
         else None
     )
-    return _FusedPackedFrozenLinearGroup.apply(
+    return _dispatch_packed_frozen_group(
+        owner,
         x,
         packed_w,
         out_widths,
         lora_slots_t,
         scalings_t,
         cached_lora,
-        *a_weights_t,
-        *b_weights_t,
+        a_weights_t,
+        b_weights_t,
     )

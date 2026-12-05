@@ -92,6 +92,7 @@ from halo.kernels.inkling2_swiglu import (
     warm_inkling2_swiglu_kernels,
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.lowp.sm90_fp8_lora import try_sm90_fp8_frozen_lora_linear
 from halo.kernels.softcap_cross_entropy import (
     FUSED_CE_DTYPES,
     SoftcapCESlab,
@@ -851,6 +852,19 @@ def fused_lora_linear(module: nn.Module, x: torch.Tensor) -> torch.Tensor | None
     except RuntimeError:
         capturing = False
     cached_ab = None if capturing else _cached_single_lora_compute(module, base_w.dtype, lora_a_w, lora_b_w, scaling)
+    fp8_out = try_sm90_fp8_frozen_lora_linear(
+        module,
+        x,
+        base_w,
+        lora_a_w,
+        lora_b_w,
+        scaling,
+        cached_ab,
+        layer_idx=getattr(module, "_halo_layer_idx", None),
+        num_layers=getattr(module, "_halo_num_layers", None),
+    )
+    if fp8_out is not None:
+        return fp8_out
     return _FusedLoraLinear.apply(x, base_w, lora_a_w, lora_b_w, scaling, cached_ab)
 
 
@@ -1926,6 +1940,37 @@ def _replace_call_arg(
     return args, {**kwargs, name: value}
 
 
+def _stamp_inkling2_layer_indices(text_model: nn.Module) -> None:
+    """Stamp ``(_halo_layer_idx, _halo_num_layers)`` once onto each decoder layer and its dense projection owners
+    so interior-layer FP8 LoRA protection ``[2, N-3]`` works without mutating upstream module signatures."""
+    layers = getattr(text_model, "layers", None)
+    if not layers:
+        return
+    num_layers = len(layers)
+    if getattr(text_model, "_halo_stamped_num_layers", None) == num_layers:
+        return
+    for idx, layer in enumerate(layers):
+        targets: list[nn.Module] = [layer]
+        attn = getattr(layer, "self_attn", None)
+        if attn is not None:
+            targets.append(attn)
+            for proj_name in ("q_proj", "k_proj", "v_proj", "o_proj", "relative_position_bias"):
+                proj = getattr(attn, proj_name, None)
+                if proj is not None:
+                    targets.append(proj)
+                    lin = getattr(proj, "linear", None)
+                    if lin is not None:
+                        targets.append(lin)
+        for gate_name in ("q_message_gate", "k_message_gate", "v_message_gate", "mlp_message_gate"):
+            mg = getattr(layer, gate_name, None)
+            if mg is not None:
+                targets.append(mg)
+        for target in targets:
+            target._halo_layer_idx = idx
+            target._halo_num_layers = num_layers
+    text_model._halo_stamped_num_layers = num_layers
+
+
 def _text_model_tape_sac_forward(upstream):
     """Wrap ``Inkling2TextModel.forward`` / ``Inkling2LoopTextModel.forward`` with the per-backbone TapeSAC
     context plus monolithic / piecewise static CUDA Graph execution; forces ``use_cache=False`` only when TapeSAC
@@ -2012,6 +2057,7 @@ def _text_model_tape_sac_forward(upstream):
 
     @functools.wraps(upstream)
     def forward(self, *args, **kwargs):
+        _stamp_inkling2_layer_indices(self)
         if not self.training or not torch.is_grad_enabled():
             return upstream(self, *args, **kwargs)
         cache = args[cache_idx] if (cache_idx >= 0 and len(args) > cache_idx) else kwargs.get("cache")
