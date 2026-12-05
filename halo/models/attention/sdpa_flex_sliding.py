@@ -549,6 +549,10 @@ def _fa3_func_parameters(fn) -> frozenset[str]:
         return frozenset()
 
 
+def _gemma4_sliding_fa3_enabled() -> bool:
+    return env_flag("HALO_GEMMA4_SLIDING_FA3", default=True)
+
+
 def prefers_fa3_bshd_sliding(
     attention_mask: torch.Tensor | None,
     sliding_window: int | None,
@@ -566,6 +570,7 @@ def prefers_fa3_bshd_sliding(
         or sliding_window <= 0
         or head_dim > FLASH_MAX_HEAD_DIM
         or not is_hopper_gpu()
+        or not _gemma4_sliding_fa3_enabled()
     ):
         return False
     params = _fa3_func_parameters(_fa3_flash_attn_func)
@@ -756,7 +761,14 @@ def flex_sliding_attention(
         q, k, v = to_autocast_dtype(query, key, value)
         if q.dtype == k.dtype == v.dtype and q.dtype in CAUSAL_WIDE_DTYPES:
             return causal_wide_attention(q, k, v, scale=scale), None
-    if eligible and _fa3_sliding_serves(query, key, value, attention_mask, sliding_window, causal):
+    if (
+        eligible
+        and _fa3_sliding_serves(query, key, value, attention_mask, sliding_window, causal)
+        and (
+            getattr(getattr(module, "config", None), "model_type", None) != "gemma4_text"
+            or _gemma4_sliding_fa3_enabled()
+        )
+    ):
         q, k, v = to_autocast_dtype(query, key, value)
         if q.dtype == k.dtype == v.dtype and q.dtype in _FA2_DTYPES:
             return _fa3_sliding_attention(q, k, v, scale, sliding_window), None

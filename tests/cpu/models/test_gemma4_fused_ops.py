@@ -933,7 +933,9 @@ def test_flex_sliding_hopper_fa3_dispatch_and_blackwell_guard(monkeypatch):
 
     module = causal_attention(heads=8, kv_heads=2, head_dim=256, sliding_window=1024)
     module.scaling = 1.0
+    module.config = Gemma4TextConfig()
 
+    monkeypatch.delenv("HALO_GEMMA4_SLIDING_FA3", raising=False)
     monkeypatch.setattr(sdpa_flex_sliding, "_fa3_flash_attn_func", _fake_fa3_tuple)
     monkeypatch.setattr(sdpa_flex_sliding, "is_hopper_gpu", lambda: True)
     monkeypatch.setattr(sdpa_flex_sliding, "is_blackwell_gpu", lambda: False)
@@ -988,6 +990,21 @@ def test_flex_sliding_hopper_fa3_dispatch_and_blackwell_guard(monkeypatch):
     assert out_long.shape == (2, 1152, 8, 256)
     assert fa3_calls == []
     assert flex_batched_opts == [((2, 8, 1152, 256), sdpa_flex_sliding._SM100_SLIDING_KERNEL_OPTIONS)]
+
+    monkeypatch.setenv("HALO_GEMMA4_SLIDING_FA3", "0")
+    monkeypatch.setattr(sdpa_flex_sliding, "is_hopper_gpu", lambda: True)
+    monkeypatch.setattr(sdpa_flex_sliding, "is_blackwell_gpu", lambda: False)
+    flex_batched_opts.clear()
+    out_long, _ = flex_sliding_attention(
+        module, q_long, k_long, v_long, attention_mask=None, scaling=1.0, sliding_window=1024
+    )
+    assert out_long.shape == (2, 1152, 8, 256)
+    assert fa3_calls == [] and len(flex_batched_opts) == 1
+    assert not sdpa_flex_sliding.prefers_fa3_bshd_sliding(None, 1024, 256, q_long.dtype, q_long.device)
+
+    module.config = types.SimpleNamespace(model_type="gemma3_text")
+    flex_sliding_attention(module, q_long, k_long, v_long, attention_mask=None, scaling=1.0, sliding_window=1024)
+    assert len(fa3_calls) == 1 and len(flex_batched_opts) == 1
 
 
 @pytest.mark.parametrize(("budget_mb", "uses_matmul"), [(None, False), ("96", True), ("0", False), ("bad", False)])
@@ -1903,14 +1920,82 @@ def test_warm_gemma4_kernels_collects_per_layer_head_dims_without_reading_ambigu
     assert gemma4_ops_mod._next_pow2(2816) == 4096
 
 
+@pytest.mark.parametrize("fork", ["eager", "triton_partial_grad", "triton_all_grads"])
+def test_gemma4_bf16_router_matches_hugging_face(monkeypatch, fork):
+    if fork != "eager":
+        triton = gemma4_ops_mod.triton
+        if triton is None or not triton.knobs.runtime.interpret:
+            pytest.skip("requires TRITON_INTERPRET=1")
+        from triton.runtime.interpreter import InterpreterBuilder, TensorHandle  # noqa: PLC0415
+
+        truncate = InterpreterBuilder.create_fp_trunc
+
+        def cast_rne(builder, src, dst_type):
+            # The CPU interpreter truncates FP32 to BF16; CUDA rounds to nearest even.
+            if src.dtype.scalar == triton.language.float32 and dst_type.scalar == triton.language.bfloat16:
+                rounded = torch.from_numpy(src.data).to(torch.bfloat16).view(torch.uint16)
+                return TensorHandle(rounded.numpy(), dst_type.scalar)
+            return truncate(builder, src, dst_type)
+
+        monkeypatch.setattr(InterpreterBuilder, "create_fp_trunc", cast_rne)
+        monkeypatch.setattr(gemma4_ops_mod, "_uses_triton_norm", lambda *_: True)
+
+    tokens, hidden, experts, top_k = 256, 2816, 128, 8
+    gen = torch.Generator().manual_seed(72)
+    config = Gemma4TextConfig(hidden_size=hidden, num_experts=experts, top_k_experts=top_k)
+    ref_router = upstream_gemma4.Gemma4TextRouter(config).to(torch.bfloat16)
+    residual = torch.randn(tokens, hidden, generator=gen).bfloat16()
+    with torch.no_grad():
+        ref_router.scale.copy_(1 + 0.2 * torch.randn(hidden, generator=gen))
+        ref_router.proj.weight.copy_(0.04 * torch.randn(experts, hidden, generator=gen))
+        ref_router.per_expert_scale.copy_(1 + 0.2 * torch.randn(experts, generator=gen))
+    ref_residual = residual.clone().requires_grad_(True)
+    ref_in = ref_router.norm(ref_residual) * ref_router.scale * ref_router.scalar_root_size
+    _, ref_weights, ref_index = ref_router(ref_residual)
+
+    residual.requires_grad_(True)
+    scale = ref_router.scale.detach().clone().requires_grad_(True)
+    proj = ref_router.proj.weight.detach().clone().requires_grad_(True)
+    expert_scale = ref_router.per_expert_scale.detach().clone().requires_grad_(True)
+    all_grads = fork == "triton_all_grads"
+    attn = torch.zeros_like(residual, requires_grad=all_grads)
+    norm_weight = torch.ones_like(scale, requires_grad=all_grads)
+    _, _, _, router_in = gemma4_post_attn_fork_norm(
+        residual,
+        attn,
+        norm_weight,
+        norm_weight,
+        norm_weight,
+        scale,
+        scalar_root_size=ref_router.scalar_root_size,
+        eps_mid=config.rms_norm_eps,
+    )
+    weights, index = gemma4_router_topk_softmax_scale(F.linear(router_in, proj), expert_scale, top_k=top_k)
+
+    torch.testing.assert_close(router_in, ref_in, rtol=0, atol=0)
+    torch.testing.assert_close(index, ref_index, rtol=0, atol=0)
+    torch.testing.assert_close(weights, ref_weights, rtol=0, atol=0)
+    upstream_grad = torch.randn(tokens, top_k, generator=gen)
+    weights.backward(upstream_grad)
+    ref_weights.backward(upstream_grad)
+    for got, ref in (
+        (scale, ref_router.scale),
+        (proj, ref_router.proj.weight),
+        (expert_scale, ref_router.per_expert_scale),
+    ):
+        torch.testing.assert_close(got.grad, ref.grad, rtol=0, atol=0)
+    torch.testing.assert_close(residual.grad, ref_residual.grad, rtol=8e-3, atol=1e-6)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize(("num_experts", "top_k"), [(128, 8), (19, 3)])
-def test_gemma4_router_topk_softmax_scale_parity_gradcheck_and_algorithm(dtype, num_experts, top_k):
-    """Fused router softmax+top-k+scale and its atomic-free backward formula match PyTorch autograd across dtypes,
-    partial requires_grad, empty inputs, and fp64 finite-difference gradcheck."""
+def test_gemma4_router_topk_softmax_scale_parity_and_gradcheck(dtype, num_experts, top_k):
     gen = torch.Generator().manual_seed(707 + num_experts + top_k)
     n_rows = 37
-    scores = (torch.randn(n_rows, num_experts, generator=gen) * 0.7).to(dtype).requires_grad_(True)
+    scores = (torch.randn(n_rows, num_experts, generator=gen) * 0.7).to(dtype)
+    # Distinct logits can become exact ties after FP32 softmax.
+    scores[0] = torch.arange(num_experts) * 2.0**-32
+    scores.requires_grad_(True)
     scale = (1.0 + 0.25 * torch.randn(num_experts, generator=gen)).to(dtype).requires_grad_(True)
     g_out = torch.randn(n_rows, top_k, generator=gen, dtype=torch.float32)
 
@@ -1925,34 +2010,11 @@ def test_gemma4_router_topk_softmax_scale_parity_gradcheck_and_algorithm(dtype, 
     out_ref = w_ref * scale_ref[idx_ref]
     (out_ref * g_out).sum().backward()
 
-    assert torch.equal(idx, idx_ref)
-    tol = {"rtol": 1e-5, "atol": 1e-6} if dtype == torch.float32 else {"rtol": 1e-2, "atol": 1e-2}
-    torch.testing.assert_close(weights, out_ref, **tol)
-    torch.testing.assert_close(scores.grad, scores_ref.grad, **tol)
-    torch.testing.assert_close(scale.grad, scale_ref.grad, **tol)
-
-    # Exact algebraic mirror of _router_softmax_scale_fwd_kernel + _router_softmax_scale_bwd_kernel.
-    topk_logits, topk_i = torch.topk(scores.detach(), k=top_k, dim=-1)
-    assert torch.equal(topk_i, idx_ref)
-    t_f = topk_logits.float()
-    w_norm = torch.softmax(t_f, dim=-1)
-    alpha = scale.detach()[topk_i].float()
-    out_algo = w_norm * alpha
-    u = g_out * alpha
-    dot = (u * w_norm).sum(dim=-1, keepdim=True)
-    dz = w_norm * (u - dot)
-    d_scores_algo = torch.zeros((n_rows, num_experts), dtype=torch.float32)
-    d_scores_algo.scatter_(1, topk_i, dz)
-    d_scale_algo = torch.zeros((num_experts,), dtype=torch.float32)
-    d_scale_algo.scatter_add_(0, topk_i.reshape(-1), (g_out * w_norm).reshape(-1))
-
-    torch.testing.assert_close(out_algo, out_ref.detach(), rtol=1e-5, atol=1e-6)
-    torch.testing.assert_close(d_scores_algo.to(dtype), scores_ref.grad, **tol)
-    torch.testing.assert_close(d_scale_algo.to(dtype), scale_ref.grad, **tol)
-    # Non-selected experts must have exact zero gradient in the Jacobian.
-    selected_mask = torch.zeros((n_rows, num_experts), dtype=torch.bool)
-    selected_mask.scatter_(1, topk_i, True)
-    assert torch.equal(d_scores_algo[~selected_mask], torch.zeros((~selected_mask).sum().item()))
+    assert not torch.equal(scores[0].topk(top_k).indices, idx_ref[0])
+    torch.testing.assert_close(idx, idx_ref, rtol=0, atol=0)
+    torch.testing.assert_close(weights, out_ref, rtol=0, atol=0)
+    torch.testing.assert_close(scores.grad, scores_ref.grad, rtol=0, atol=0)
+    torch.testing.assert_close(scale.grad, scale_ref.grad, rtol=0, atol=0)
 
     # Empty rows return clean zero-row tensors and zero scale grad.
     s_empty = torch.empty((0, num_experts), dtype=dtype, requires_grad=True)

@@ -1,5 +1,5 @@
-"""Fused Gemma 4 decoder-layer, router, and attention kernels: post-attention 4-way fork norm, post-FFN 5-way merge
-norm+scale, atomic-free fused router softmax+top-k+per-expert-scale, and vectorized Q/K/V RMSNorm + RoPE emitting
+"""Fused Gemma 4 decoder-layer and attention kernels: post-attention 4-way fork norm, post-FFN 5-way merge
+norm+scale, and vectorized Q/K/V RMSNorm + RoPE emitting
 either ``[B, H, S, D]`` contiguous or zero-copy ``[B, S, H, D]``-backed views for FlashAttention-3."""
 
 from __future__ import annotations
@@ -24,10 +24,7 @@ FUSED_GEMMA4_DTYPES = (torch.bfloat16, torch.float32)
 
 _MAX_NORM_DIM = 8192
 _MAX_HEAD_DIM = 1024
-_MAX_ROUTER_EXPERTS = 256
-_MAX_ROUTER_TOP_K = 16
 _DEFAULT_BWD_CTAS = 128
-_ROUTER_FWD_BLOCK_R = 32
 
 _empty_f32_cache: dict[int, torch.Tensor] = {}
 
@@ -121,21 +118,6 @@ def _uses_triton_qk_rope(tensor: torch.Tensor, head_dim: int) -> bool:
     )
 
 
-def _uses_triton_router(scores: torch.Tensor, per_expert_scale: torch.Tensor, top_k: int) -> bool:
-    return (
-        triton is not None
-        and scores.device.type == "cuda"
-        and scores.dtype in FUSED_GEMMA4_DTYPES
-        and per_expert_scale.dtype in FUSED_GEMMA4_DTYPES
-        and per_expert_scale.device == scores.device
-        and scores.ndim == 2
-        and per_expert_scale.ndim == 1
-        and 0 < scores.shape[1] <= _MAX_ROUTER_EXPERTS
-        and per_expert_scale.shape[0] == scores.shape[1]
-        and 0 < top_k <= min(_MAX_ROUTER_TOP_K, scores.shape[1])
-    )
-
-
 if triton is not None:
 
     @triton.jit(do_not_specialize=["n_rows"])
@@ -195,10 +177,11 @@ if triton is not None:
         ffn2 = (u_mid * w_ffn2).to(ffn2_ptr.dtype.element_ty)
         tl.store(ffn2_ptr + base, ffn2, mask=mask, eviction_policy="evict_first")
 
-        # Round router.norm(res_mid) in-register before applying router.scale * scalar_root_size.
+        # HF rounds both the norm and the product with router.scale before multiplying by scalar_root_size.
         w_router = tl.load(w_router_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         u_mid_q = u_mid.to(router_ptr.dtype.element_ty).to(tl.float32)
-        router_in = (u_mid_q * w_router * scalar_root_size).to(router_ptr.dtype.element_ty)
+        scaled = (u_mid_q * w_router).to(router_ptr.dtype.element_ty).to(tl.float32)
+        router_in = (scaled * scalar_root_size).to(router_ptr.dtype.element_ty)
         tl.store(router_ptr + base, router_in, mask=mask, eviction_policy="evict_first")
 
         if SAVE_RSTD:
@@ -267,9 +250,10 @@ if triton is not None:
 
             gr = tl.load(g_router_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             w_router = tl.load(w_router_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-            g_u = g_u + gr * (w_router * scalar_root_size)
+            g_scaled = (gr * scalar_root_size).to(g_router_ptr.dtype.element_ty).to(tl.float32)
+            g_u = g_u + (g_scaled * w_router).to(res_mid_ptr.dtype.element_ty).to(tl.float32)
             u_mid_q = u_mid.to(res_mid_ptr.dtype.element_ty).to(tl.float32)
-            acc_dw_router = acc_dw_router + gr * (u_mid_q * scalar_root_size)
+            acc_dw_router = acc_dw_router + (g_scaled * u_mid_q).to(w_router_ptr.dtype.element_ty).to(tl.float32)
 
             dot_mid = tl.sum(tl.where(mask, g_u * u_mid, 0.0), axis=0) * inv_d
             d_res_mid = r_mid * (g_u - u_mid * dot_mid) + tl.load(
@@ -379,10 +363,12 @@ if triton is not None:
             if has_g_router:
                 gr = tl.load(g_router_ptr + base, mask=mask, other=0.0).to(tl.float32)
                 w_router = tl.load(w_router_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-                g_u = g_u + gr * (w_router * scalar_root_size)
+                g_scaled = (gr * scalar_root_size).to(g_router_ptr.dtype.element_ty).to(tl.float32)
+                g_u = g_u + (g_scaled * w_router).to(res_mid_ptr.dtype.element_ty).to(tl.float32)
                 if write_dw_router:
                     u_mid_q = u_mid.to(res_mid_ptr.dtype.element_ty).to(tl.float32)
-                    acc_dw_router = acc_dw_router + gr * (u_mid_q * scalar_root_size)
+                    dw_router = (g_scaled * u_mid_q).to(w_router_ptr.dtype.element_ty).to(tl.float32)
+                    acc_dw_router = acc_dw_router + dw_router
 
             dot_mid = tl.sum(tl.where(mask, g_u * u_mid, 0.0), axis=0) * inv_d
             d_res_mid = r_mid * (g_u - u_mid * dot_mid)
@@ -1604,105 +1590,6 @@ if triton is not None:
                                     eviction_policy="evict_first",
                                 )
 
-    @triton.jit(do_not_specialize=["n_rows"])
-    def _router_softmax_scale_fwd_kernel(
-        topk_logits_ptr,
-        topk_idx_ptr,
-        scale_ptr,
-        w_norm_ptr,
-        out_ptr,
-        n_rows,
-        top_k,
-        BLOCK_R: tl.constexpr,
-        BLOCK_K: tl.constexpr,
-    ):
-        """Fused top-k softmax normalization and per-expert scale multiplication over ``[N, K]``."""
-        zero64 = tl.full((), 0, tl.int64)
-        r_offs = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
-        r_mask = r_offs < n_rows
-        k_offs = tl.arange(0, BLOCK_K)
-        k_mask = k_offs < top_k
-        mask = r_mask[:, None] & k_mask[None, :]
-        base = r_offs.to(tl.int64)[:, None] * (zero64 + top_k) + k_offs[None, :]
-
-        logits = tl.load(topk_logits_ptr + base, mask=mask, other=-float("inf")).to(tl.float32)
-        idx = tl.load(topk_idx_ptr + base, mask=mask, other=0).to(tl.int64)
-        alpha = tl.load(scale_ptr + idx, mask=mask, other=0.0).to(tl.float32)
-
-        row_max = tl.max(logits, axis=1)
-        safe_diff = tl.where(mask, logits - row_max[:, None], -float("inf"))
-        probs = tl.where(mask, tl.exp2(safe_diff * 1.4426950408889634), 0.0)
-        denom = tl.sum(probs, axis=1)
-        inv_denom = tl.where(denom > 0.0, 1.0 / denom, 0.0)
-        w = probs * inv_denom[:, None]
-        out = w * alpha
-
-        tl.store(w_norm_ptr + base, w, mask=mask)
-        tl.store(out_ptr + base, out, mask=mask)
-
-    @triton.jit(do_not_specialize=["n_rows", "num_ctas"])
-    def _router_softmax_scale_bwd_kernel(
-        w_norm_ptr,
-        topk_idx_ptr,
-        scale_ptr,
-        g_out_ptr,
-        d_scores_ptr,
-        pd_scale_ptr,
-        n_rows,
-        num_experts,
-        top_k,
-        num_ctas,
-        WRITE_DSCORES: tl.constexpr,
-        WRITE_DSCALE: tl.constexpr,
-        E_ALIGNED: tl.constexpr,
-        BLOCK_E: tl.constexpr,
-        BLOCK_K: tl.constexpr,
-    ):
-        """Atomic-free deterministic router backward: writes coalesced ``d_scores [N, E]`` directly (exact Jacobian of
-        ``topk(softmax(z)) / sum * scale[idx]`` is nonzero only on selected experts) and accumulates CTA-local
-        ``d_per_expert_scale [C, E]`` in registers with zero bf16 CAS-loop contention."""
-        zero64 = tl.full((), 0, tl.int64)
-        cta_id = tl.program_id(0)
-        cta64 = zero64 + cta_id
-        if E_ALIGNED:  # noqa: SIM108 - Triton constexpr branch pruning
-            e_h = tl.multiple_of(num_experts, 16)
-        else:
-            e_h = num_experts
-        e64 = zero64 + e_h
-        k64 = zero64 + top_k
-        e_offs = tl.arange(0, BLOCK_E)
-        e_mask = e_offs < num_experts
-        k_offs = tl.arange(0, BLOCK_K)
-        k_mask = k_offs < top_k
-
-        acc_dscale = tl.zeros((BLOCK_E,), dtype=tl.float32)
-
-        for row in range(cta_id, n_rows, num_ctas):
-            row64 = zero64 + row
-            k_base = row64 * k64 + k_offs
-            w = tl.load(w_norm_ptr + k_base, mask=k_mask, other=0.0).to(tl.float32)
-            idx = tl.load(topk_idx_ptr + k_base, mask=k_mask, other=0).to(tl.int64)
-            g = tl.load(g_out_ptr + k_base, mask=k_mask, other=0.0).to(tl.float32)
-
-            match = (e_offs.to(tl.int64)[:, None] == idx[None, :]) & k_mask[None, :]
-            if WRITE_DSCALE:
-                gw = g * w
-                acc_dscale = acc_dscale + tl.sum(tl.where(match, gw[None, :], 0.0), axis=1)
-            if WRITE_DSCORES:
-                alpha = tl.load(scale_ptr + idx, mask=k_mask, other=0.0).to(tl.float32)
-                u = g * alpha
-                dot = tl.sum(u * w, axis=0)
-                dz = w * (u - dot)
-                dz_row = tl.sum(tl.where(match, dz[None, :], 0.0), axis=1)
-                tl.store(
-                    d_scores_ptr + row64 * e64 + e_offs,
-                    dz_row.to(d_scores_ptr.dtype.element_ty),
-                    mask=e_mask,
-                )
-
-        if WRITE_DSCALE:
-            tl.store(pd_scale_ptr + cta64 * e64 + e_offs, acc_dscale, mask=e_mask)
-
     @triton.jit
     def _reduce_plane_col_block(
         pdw_ptr,
@@ -2896,106 +2783,14 @@ def gemma4_qk_norm_rope(
     return q_out, k_out, v_out
 
 
-class _RouterTopkSoftmaxScaleFunction(torch.autograd.Function):
-    """Fused router post-projection: ``topk`` -> softmax renorm over selected experts -> ``* per_expert_scale[idx]``,
-    with an atomic-free deterministic Triton backward eliminating PyTorch's contending bf16 ``index_add_``."""
-
-    @staticmethod
-    def forward(ctx, expert_scores: torch.Tensor, per_expert_scale: torch.Tensor, top_k: int):
-        scores_2d = expert_scores if expert_scores.is_contiguous() else expert_scores.contiguous()
-        scale_1d = per_expert_scale if per_expert_scale.is_contiguous() else per_expert_scale.contiguous()
-        n_rows, num_experts = scores_2d.shape
-        top_k_logits, top_k_index = torch.topk(scores_2d, k=top_k, dim=-1)
-        top_k_logits = top_k_logits if top_k_logits.is_contiguous() else top_k_logits.contiguous()
-        top_k_index = top_k_index if top_k_index.is_contiguous() else top_k_index.contiguous()
-
-        w_norm = torch.empty((n_rows, top_k), dtype=torch.float32, device=scores_2d.device)
-        out_weights = torch.empty((n_rows, top_k), dtype=torch.float32, device=scores_2d.device)
-        if n_rows > 0:
-            block_k = _next_pow2(top_k)
-            _router_softmax_scale_fwd_kernel[(triton.cdiv(n_rows, _ROUTER_FWD_BLOCK_R),)](
-                top_k_logits,
-                top_k_index,
-                scale_1d,
-                w_norm,
-                out_weights,
-                n_rows,
-                top_k,
-                BLOCK_R=_ROUTER_FWD_BLOCK_R,
-                BLOCK_K=block_k,
-                num_warps=4,
-            )
-
-        ctx.mark_non_differentiable(top_k_index)
-        if any(ctx.needs_input_grad[:2]):
-            ctx.save_for_backward(w_norm, top_k_index, scale_1d)
-            ctx.meta = (num_experts, top_k, scores_2d.dtype, per_expert_scale.dtype)
-        return out_weights, top_k_index
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_weights: torch.Tensor, _grad_index):
-        w_norm, top_k_index, scale_1d = ctx.saved_tensors
-        num_experts, top_k, scores_dtype, scale_dtype = ctx.meta
-        n_rows = w_norm.shape[0]
-        needs_scores, needs_scale = ctx.needs_input_grad[:2]
-
-        if not (needs_scores or needs_scale):
-            return None, None, None
-        if n_rows == 0 or grad_weights is None:
-            d_scores = (
-                torch.zeros((n_rows, num_experts), dtype=scores_dtype, device=w_norm.device) if needs_scores else None
-            )
-            d_scale = torch.zeros((num_experts,), dtype=scale_dtype, device=w_norm.device) if needs_scale else None
-            return d_scores, d_scale, None
-
-        g_out_c = grad_weights if grad_weights.is_contiguous() else grad_weights.contiguous()
-        num_ctas = min(n_rows, _sm_count(w_norm.device))
-        d_scores = (
-            torch.empty((n_rows, num_experts), dtype=scores_dtype, device=w_norm.device) if needs_scores else None
-        )
-        pd_scale = (
-            torch.empty((num_ctas, num_experts), dtype=torch.float32, device=w_norm.device) if needs_scale else None
-        )
-        empty_f32 = _empty_f32(w_norm.device)
-        block_e = _next_pow2(num_experts)
-        block_k = _next_pow2(top_k)
-        _router_softmax_scale_bwd_kernel[(num_ctas,)](
-            w_norm,
-            top_k_index,
-            scale_1d,
-            g_out_c,
-            d_scores if d_scores is not None else w_norm,
-            pd_scale if pd_scale is not None else empty_f32,
-            n_rows,
-            num_experts,
-            top_k,
-            num_ctas,
-            WRITE_DSCORES=needs_scores,
-            WRITE_DSCALE=needs_scale,
-            E_ALIGNED=(num_experts % 16 == 0),
-            BLOCK_E=block_e,
-            BLOCK_K=block_k,
-            num_warps=4,
-        )
-        if pd_scale is None:
-            d_scale = None
-        else:
-            d_scale_2d, _ = _reduce_grouped_partials(pd_scale.unsqueeze(0), scale_dtype)
-            d_scale = d_scale_2d.squeeze(0)
-        return d_scores, d_scale, None
-
-
 def gemma4_router_topk_softmax_scale(
     expert_scores: torch.Tensor,
     per_expert_scale: torch.Tensor,
     *,
     top_k: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused Gemma 4 router post-projection: ``topk(softmax(scores)) / sum * per_expert_scale[idx]``."""
-    if _uses_triton_router(expert_scores, per_expert_scale, top_k):
-        with _autocast_off(expert_scores.device):
-            return _RouterTopkSoftmaxScaleFunction.apply(expert_scores, per_expert_scale, int(top_k))
+    """Select experts on FP32 softmax probabilities, then renormalize and apply expert scales."""
+    # Softmax can introduce FP32 ties that are absent in the logits.
     wide = wide_dtype(expert_scores.dtype)
     router_probs = F.softmax(expert_scores, dim=-1, dtype=wide)
     top_k_weights, top_k_index = torch.topk(router_probs, k=top_k, dim=-1)
@@ -3010,10 +2805,8 @@ def warm_gemma4_op_kernels(
     *,
     hidden_size: int = 2816,
     head_dims: tuple[int, ...] = (256, 512),
-    num_experts: int = 128,
-    top_k: int = 8,
 ) -> None:
-    """Compile all fused Gemma 4 layer, router, and attention Triton kernels (fwd + bwd) rank-locally."""
+    """Compile all fused Gemma 4 layer and attention Triton kernels (fwd + bwd) rank-locally."""
     if triton is None or device.type != "cuda" or dtype not in FUSED_GEMMA4_DTYPES:
         return
     if 0 < hidden_size <= _MAX_NORM_DIM:
@@ -3045,14 +2838,6 @@ def warm_gemma4_op_kernels(
             gemma4_post_ffn_merge_norm_scale(
                 res2.detach(), h1.detach(), h2.detach(), w2.detach(), w2.detach(), w2.detach(), scalar.detach()
             )
-
-    if 0 < num_experts <= _MAX_ROUTER_EXPERTS and 0 < top_k <= min(_MAX_ROUTER_TOP_K, num_experts):
-        scores = torch.zeros((8, num_experts), device=device, dtype=dtype, requires_grad=True)
-        r_scale = torch.ones((num_experts,), device=device, dtype=dtype, requires_grad=True)
-        rw, _ = gemma4_router_topk_softmax_scale(scores, r_scale, top_k=top_k)
-        rw.sum().backward()
-        with torch.no_grad():
-            gemma4_router_topk_softmax_scale(scores.detach(), r_scale.detach(), top_k=top_k)
 
     for head_dim in sorted(set(head_dims)):
         if not (0 < head_dim <= _MAX_HEAD_DIM and head_dim % 2 == 0):
