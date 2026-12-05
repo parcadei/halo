@@ -5817,5 +5817,73 @@ def test_gemma4_wave8_quack_epilogue_normalization_parity_and_host_cleanup(monke
     assert prof_calls == []
 
 
+def test_gemma4_valid_count_ring_earliest_completed_slot_scan(monkeypatch):
+    """_ValidCountRing.acquire() scans all bounded slots for an already-completed slot before synchronizing, and
+    falls back cleanly to synchronizing the oldest slot when every slot is still in flight."""
+
+    class _FakeEvent:
+        def __init__(self, done: bool = False):
+            self.done = done
+            self.sync_calls = 0
+
+        def query(self) -> bool:
+            return self.done
+
+        def synchronize(self) -> None:
+            self.sync_calls += 1
+            self.done = True
+
+    class _FakeSlot:
+        def __init__(self):
+            self.host_count = torch.zeros((), dtype=torch.int64)
+            self.ready = _FakeEvent(done=False)
+            self.recorded = False
+
+    monkeypatch.setattr(gemma4_family, "_ValidCountSlot", _FakeSlot)
+    ring = gemma4_family._ValidCountRing()
+    assert len(ring._slots) == gemma4_family._ValidCountRing._SLOTS
+
+    # Mark every slot recorded with distinct payloads; slot 0 is busy while slot 1 is already completed.
+    for i, s in enumerate(ring._slots):
+        s.host_count.fill_(100 + i)
+        s.recorded = True
+        s.ready.done = i == 1
+    ring._next = 0
+
+    got = ring.acquire()
+    assert got is ring._slots[1]
+    assert sum(s.ready.sync_calls for s in ring._slots) == 0
+    assert int(ring._slots[0].host_count.item()) == 100  # Busy slot 0 untouched.
+
+    # When ALL slots are busy, acquire() falls back to synchronizing only the oldest slot at _next.
+    for s in ring._slots:
+        s.recorded = True
+        s.ready.done = False
+    ring._next = 2
+
+    fallback = ring.acquire()
+    assert fallback is ring._slots[2]
+    assert [s.ready.sync_calls for s in ring._slots] == [0, 0, 1, 0]
+    assert [int(s.host_count.item()) for s in ring._slots] == [100, 101, 102, 103]
+
+    # _PendingValidCompaction.resolve() skips synchronize() when the event is already complete.
+    valid_mask = torch.tensor([True, False, True, True])
+    done_slot = _FakeSlot()
+    done_slot.host_count.fill_(3)
+    done_slot.recorded = True
+    done_slot.ready.done = True
+    pending_done = gemma4_family._PendingValidCompaction(valid_mask, 4, done_slot)
+    assert torch.equal(pending_done.resolve(), torch.tensor([0, 2, 3]))
+    assert done_slot.ready.sync_calls == 0
+
+    busy_slot = _FakeSlot()
+    busy_slot.host_count.fill_(3)
+    busy_slot.recorded = True
+    busy_slot.ready.done = False
+    pending_busy = gemma4_family._PendingValidCompaction(valid_mask, 4, busy_slot)
+    assert torch.equal(pending_busy.resolve(), torch.tensor([0, 2, 3]))
+    assert busy_slot.ready.sync_calls == 1
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

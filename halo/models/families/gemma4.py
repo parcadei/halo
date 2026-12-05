@@ -126,8 +126,18 @@ class _ValidCountRing:
         self._next = 0
 
     def acquire(self) -> _ValidCountSlot:
+        # Scan all bounded slots starting at _next for an already-completed slot before synchronizing.
+        n_slots = len(self._slots)
+        for offset in range(n_slots):
+            idx = (self._next + offset) % n_slots
+            slot = self._slots[idx]
+            if not slot.recorded or slot.ready.query():
+                self._next = (idx + 1) % n_slots
+                return slot
         slot = self._slots[self._next]
-        self._next = (self._next + 1) % self._SLOTS
+        self._next = (self._next + 1) % n_slots
+        if slot.recorded and not slot.ready.query():
+            slot.ready.synchronize()
         return slot
 
 
@@ -155,7 +165,7 @@ class _PendingValidCompaction:
         self.slot = slot
 
     def resolve(self) -> torch.Tensor | None:
-        if self.slot.recorded:
+        if self.slot.recorded and not self.slot.ready.query():
             self.slot.ready.synchronize()
         num_valid = int(self.slot.host_count.item())
         if num_valid >= self.total_rows:
@@ -543,8 +553,6 @@ def _prepare_valid_token_indices(
     valid_mask = (shift_labels != LABEL_IGNORE_INDEX) & (shift_labels >= 0) & (shift_labels < vocab_size)
     if labels.is_cuda and torch.cuda.is_available() and hasattr(torch, "nonzero_static"):
         slot = _valid_count_ring_for(labels.device).acquire()
-        if slot.recorded:
-            slot.ready.synchronize()
         valid_count = valid_mask.sum(dtype=torch.int64)
         slot.host_count.copy_(valid_count, non_blocking=True)
         slot.ready.record(torch.cuda.current_stream(labels.device))
