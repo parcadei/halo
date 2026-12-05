@@ -86,6 +86,23 @@ if triton is not None:
         t_exp = tl.where(x >= 0.0, t_abs, -t_abs)
         return tl.where(ax < 1e-3, x - x * x * x * 0.3333333432674408, t_exp)
 
+    @triton.jit
+    def _softcap_t_and_z2(
+        u,
+        inv_softcap,
+        softcap_log2,
+        USE_PTX_TANH: tl.constexpr,
+        BF16_SOFTCAP: tl.constexpr,
+    ):
+        """Return ``(t, z * log2(e))`` matching HF's BF16 softcap rounding when logits are BF16."""
+        if BF16_SOFTCAP:
+            u_scaled = (u * inv_softcap).to(tl.bfloat16).to(tl.float32)
+            t = _fast_tanh(u_scaled, USE_PTX_TANH).to(tl.bfloat16).to(tl.float32)
+            z = (t * (softcap_log2 * 0.6931471805599453)).to(tl.bfloat16).to(tl.float32)
+            return t, z * 1.4426950408889634
+        t = _fast_tanh(u * inv_softcap, USE_PTX_TANH)
+        return t, t * softcap_log2
+
     @triton.jit(do_not_specialize=["vocab_size"])
     def _softcap_ce_chunk_kernel(
         logits_ptr,
@@ -143,7 +160,9 @@ if triton is not None:
                     in_v = cols < vocab_size
                     u = tl.load(logits_ptr + row_base + cols, mask=in_v, other=0.0).to(tl.float32)
                 if HAS_SOFTCAP:  # noqa: SIM108 - Triton constexpr branch pruning
-                    z2 = _fast_tanh(u * inv_softcap, USE_PTX_TANH) * softcap_log2
+                    _, z2 = _softcap_t_and_z2(
+                        u, inv_softcap, softcap_log2, USE_PTX_TANH, logits_ptr.dtype.element_ty == tl.bfloat16
+                    )
                 else:
                     z2 = u * softcap_log2
                 if V_EXACT:
@@ -179,7 +198,9 @@ if triton is not None:
             lse2 = row_max + tl.log2(row_sum)
             u_t = tl.load(logits_ptr + row_base + target).to(tl.float32)
             if HAS_SOFTCAP:  # noqa: SIM108 - Triton constexpr branch pruning
-                z2_t = _fast_tanh(u_t * inv_softcap, USE_PTX_TANH) * softcap_log2
+                _, z2_t = _softcap_t_and_z2(
+                    u_t, inv_softcap, softcap_log2, USE_PTX_TANH, logits_ptr.dtype.element_ty == tl.bfloat16
+                )
             else:
                 z2_t = u_t * softcap_log2
             tl.store(losses_ptr + row, (lse2 - z2_t) * 0.6931471805599453)
@@ -194,8 +215,9 @@ if triton is not None:
                     if V_EXACT:
                         u = tl.load(logits_ptr + row_base + cols).to(tl.float32)
                         if HAS_SOFTCAP:
-                            t = _fast_tanh(u * inv_softcap, USE_PTX_TANH)
-                            z2 = t * softcap_log2
+                            t, z2 = _softcap_t_and_z2(
+                                u, inv_softcap, softcap_log2, USE_PTX_TANH, logits_ptr.dtype.element_ty == tl.bfloat16
+                            )
                             p = tl.exp2(z2 - lse2)
                             grad_z = p - tl.where(cols64 == target, 1.0, 0.0)
                             grad_u = grad_z * (1.0 - t * t)
@@ -213,8 +235,9 @@ if triton is not None:
                         in_v = cols < vocab_size
                         u = tl.load(logits_ptr + row_base + cols, mask=in_v, other=0.0).to(tl.float32)
                         if HAS_SOFTCAP:
-                            t = _fast_tanh(u * inv_softcap, USE_PTX_TANH)
-                            z2 = t * softcap_log2
+                            t, z2 = _softcap_t_and_z2(
+                                u, inv_softcap, softcap_log2, USE_PTX_TANH, logits_ptr.dtype.element_ty == tl.bfloat16
+                            )
                             p = tl.where(in_v, tl.exp2(tl.where(in_v, z2 - lse2, -float("inf"))), 0.0)
                             grad_z = p - tl.where(cols64 == target, 1.0, 0.0)
                             grad_u = tl.where(in_v, grad_z * (1.0 - t * t), 0.0)
