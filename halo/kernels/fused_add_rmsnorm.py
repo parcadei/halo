@@ -62,11 +62,11 @@ if triton is not None:
         pid = tl.program_id(0).to(tl.int64)
         rows = pid * ROWS + tl.arange(0, ROWS).to(tl.int64)
         row_mask = rows < n_rows
-        cols = tl.arange(0, BLOCK_N)
+        cols = tl.max_contiguous(tl.arange(0, BLOCK_N), BLOCK_N)
         col_mask = cols < D
         mask = row_mask[:, None] & col_mask[None, :]
         cols64 = cols.to(tl.int64)
-        offs = rows[:, None] * D + cols64[None, :]
+        offs = tl.multiple_of(rows * D, D & -D)[:, None] + cols64[None, :]
 
         res_f32 = tl.load(res_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         delta_f32 = tl.load(delta_ptr + offs, mask=mask, other=0.0).to(tl.float32)
@@ -77,7 +77,9 @@ if triton is not None:
         w_f32 = tl.load(w_ptr + cols64, mask=col_mask, other=0.0).to(tl.float32)
         w_scale = (1.0 + w_f32) if ZERO_CENTERED else w_f32
 
-        mean_sq = tl.sum(h_f32 * h_f32, axis=1) / D
+        sum_sq = tl.sum(h_f32 * h_f32, axis=1)
+        inv_d: tl.constexpr = 1.0 / D
+        mean_sq = sum_sq * inv_d if (D & (D - 1)) == 0 else sum_sq / D
         rstd = tl.rsqrt(mean_sq + eps)
         y_f32 = (h_f32 * rstd[:, None]) * w_scale[None, :]
 
@@ -106,7 +108,7 @@ if triton is not None:
         pid = tl.program_id(0)
         pid64 = pid.to(tl.int64)
         zero64 = pid64 - pid64
-        cols = tl.arange(0, BLOCK_N)
+        cols = tl.max_contiguous(tl.arange(0, BLOCK_N), BLOCK_N)
         col_mask = cols < D
         cols64 = cols.to(tl.int64)
 
@@ -116,7 +118,7 @@ if triton is not None:
 
         for row in range(pid, n_rows, num_blocks):
             row64 = zero64 + row
-            row_off = row64 * D + cols64
+            row_off = tl.multiple_of(row64 * D, D & -D) + cols64
             dx_f32 = tl.zeros((BLOCK_N,), dtype=tl.float32)
 
             if HAS_DY:
@@ -128,7 +130,9 @@ if triton is not None:
                     dw_acc += dy_f32 * x_hat
                 if COMPUTE_DX:
                     m = dy_f32 * w_scale
-                    c = tl.sum(m * x_hat, axis=0) / D
+                    dot = tl.sum(m * x_hat, axis=0)
+                    inv_d: tl.constexpr = 1.0 / D
+                    c = dot * inv_d if (D & (D - 1)) == 0 else dot / D
                     dx_f32 = rstd * (m - x_hat * c)
 
             if COMPUTE_DX:
@@ -137,7 +141,8 @@ if triton is not None:
                 tl.store(dx_ptr + row_off, dx_f32.to(dx_ptr.dtype.element_ty), mask=col_mask)
 
         if COMPUTE_DW and HAS_DY:
-            tl.store(partial_dw_ptr + pid64 * D + cols64, dw_acc, mask=col_mask)
+            partial_off = tl.multiple_of(pid64 * D, D & -D) + cols64
+            tl.store(partial_dw_ptr + partial_off, dw_acc, mask=col_mask)
 
     @triton.jit(do_not_specialize=["n_rows"])
     def _fused_add_rmsnorm_bwd_nodw_kernel(
@@ -160,11 +165,11 @@ if triton is not None:
         pid = tl.program_id(0).to(tl.int64)
         rows = pid * ROWS + tl.arange(0, ROWS).to(tl.int64)
         row_mask = rows < n_rows
-        cols = tl.arange(0, BLOCK_N)
+        cols = tl.max_contiguous(tl.arange(0, BLOCK_N), BLOCK_N)
         col_mask = cols < D
         mask = row_mask[:, None] & col_mask[None, :]
         cols64 = cols.to(tl.int64)
-        offs = rows[:, None] * D + cols64[None, :]
+        offs = tl.multiple_of(rows * D, D & -D)[:, None] + cols64[None, :]
 
         dx_f32 = tl.zeros((ROWS, BLOCK_N), dtype=tl.float32)
         if HAS_DY:
@@ -175,7 +180,9 @@ if triton is not None:
             rstd = tl.load(rstd_ptr + rows, mask=row_mask, other=0.0).to(tl.float32)
             x_hat = h_f32 * rstd[:, None]
             m = dy_f32 * w_scale[None, :]
-            c = tl.sum(m * x_hat, axis=1) / D
+            dot = tl.sum(m * x_hat, axis=1)
+            inv_d: tl.constexpr = 1.0 / D
+            c = dot * inv_d if (D & (D - 1)) == 0 else dot / D
             dx_f32 = rstd[:, None] * (m - x_hat * c[:, None])
         if HAS_DH:
             dx_f32 += tl.load(dh_out_ptr + offs, mask=mask, other=0.0).to(tl.float32)

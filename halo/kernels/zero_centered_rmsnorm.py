@@ -72,20 +72,24 @@ def _zero_centered_rmsnorm_fwd_kernel(
     pid = tl.program_id(0).to(tl.int64)
     rows = pid * ROWS + tl.arange(0, ROWS).to(tl.int64)
     row_mask = rows < n_rows
-    cols = tl.arange(0, BLOCK_N)
+    cols = tl.max_contiguous(tl.arange(0, BLOCK_N), BLOCK_N)
     col_mask = cols < D
     mask = row_mask[:, None] & col_mask[None, :]
     cols64 = cols.to(tl.int64)
     stride_x64 = (tl.full([], 1, tl.int64) * stride_x_step) * STRIDE_X_SCALE
+    x_row_off = tl.multiple_of(rows * stride_x64, STRIDE_X_SCALE)
+    y_row_off = tl.multiple_of(rows * D, D & -D)
 
-    x_f32 = tl.load(x_ptr + rows[:, None] * stride_x64 + cols64[None, :], mask=mask, other=0.0).to(tl.float32)
+    x_f32 = tl.load(x_ptr + x_row_off[:, None] + cols64[None, :], mask=mask, other=0.0).to(tl.float32)
     w_f32 = tl.load(w_ptr + cols64, mask=col_mask, other=0.0).to(tl.float32)
 
-    mean_sq = tl.sum(x_f32 * x_f32, axis=1) / D
+    sum_sq = tl.sum(x_f32 * x_f32, axis=1)
+    inv_d: tl.constexpr = 1.0 / D
+    mean_sq = sum_sq * inv_d if (D & (D - 1)) == 0 else sum_sq / D
     rstd = tl.rsqrt(mean_sq + eps)
     y_f32 = (x_f32 * rstd[:, None]) * (1.0 + w_f32[None, :])
 
-    tl.store(y_ptr + rows[:, None] * D + cols64[None, :], y_f32.to(y_ptr.dtype.element_ty), mask=mask)
+    tl.store(y_ptr + y_row_off[:, None] + cols64[None, :], y_f32.to(y_ptr.dtype.element_ty), mask=mask)
     tl.store(rstd_ptr + rows, rstd, mask=row_mask)
 
 
@@ -111,7 +115,7 @@ def _zero_centered_rmsnorm_bwd_kernel(
     pid = tl.program_id(0)
     pid64 = pid.to(tl.int64)
     zero64 = pid64 - pid64
-    cols = tl.arange(0, BLOCK_N)
+    cols = tl.max_contiguous(tl.arange(0, BLOCK_N), BLOCK_N)
     col_mask = cols < D
     cols64 = cols.to(tl.int64)
     stride_x64 = (tl.full([], 1, tl.int64) * stride_x_step) * STRIDE_X_SCALE
@@ -122,8 +126,10 @@ def _zero_centered_rmsnorm_bwd_kernel(
 
     for row in range(pid, n_rows, num_blocks):
         row64 = zero64 + row
-        x_f32 = tl.load(x_ptr + row64 * stride_x64 + cols64, mask=col_mask, other=0.0).to(tl.float32)
-        dy_f32 = tl.load(dy_ptr + row64 * stride_dy64 + cols64, mask=col_mask, other=0.0).to(tl.float32)
+        x_row_off = tl.multiple_of(row64 * stride_x64, STRIDE_X_SCALE)
+        dy_row_off = tl.multiple_of(row64 * stride_dy64, STRIDE_DY_SCALE)
+        x_f32 = tl.load(x_ptr + x_row_off + cols64, mask=col_mask, other=0.0).to(tl.float32)
+        dy_f32 = tl.load(dy_ptr + dy_row_off + cols64, mask=col_mask, other=0.0).to(tl.float32)
         rstd = tl.load(rstd_ptr + row64).to(tl.float32)
         x_hat = x_f32 * rstd
 
@@ -131,12 +137,16 @@ def _zero_centered_rmsnorm_bwd_kernel(
             dw_acc += dy_f32 * x_hat
         if COMPUTE_DX:
             m = dy_f32 * w_scale
-            c = tl.sum(m * x_hat, axis=0) / D
+            dot = tl.sum(m * x_hat, axis=0)
+            inv_d: tl.constexpr = 1.0 / D
+            c = dot * inv_d if (D & (D - 1)) == 0 else dot / D
             dx_f32 = rstd * (m - x_hat * c)
-            tl.store(dx_ptr + row64 * D + cols64, dx_f32.to(dx_ptr.dtype.element_ty), mask=col_mask)
+            dx_off = tl.multiple_of(row64 * D, D & -D) + cols64
+            tl.store(dx_ptr + dx_off, dx_f32.to(dx_ptr.dtype.element_ty), mask=col_mask)
 
     if COMPUTE_DW:
-        tl.store(partial_dw_ptr + pid64 * D + cols64, dw_acc, mask=col_mask)
+        partial_off = tl.multiple_of(pid64 * D, D & -D) + cols64
+        tl.store(partial_dw_ptr + partial_off, dw_acc, mask=col_mask)
 
 
 def zero_centered_rmsnorm_eager(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
