@@ -12,6 +12,8 @@ import torch
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.pdl import pdl_launch_kwargs, triton_pdl_enabled
+
 try:
     import triton
     import triton.language as tl
@@ -261,9 +263,12 @@ if triton is not None:
         ROWS: tl.constexpr,
         ST_X_ALIGN: tl.constexpr = 1,
         D_ALIGN: tl.constexpr = 1,
+        USE_PDL: tl.constexpr = False,
     ):
         """Fused ``L2Clip`` / ``ScaledL2Clip`` / ``LogScaledL2Clip`` forward in fp32 registers (supports strided
         packed-projection token stride ``st_x`` with zero copy)."""
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         row0 = tl.program_id(0).to(tl.int64) * ROWS
         rows = row0 + tl.arange(0, ROWS)
         r_mask = rows < n_rows
@@ -303,6 +308,8 @@ if triton is not None:
 
         out = z * factor[:, None]
         tl.store(out_ptr + rows[:, None] * d_i64 + d_offs[None, :], out.to(out_ptr.dtype.element_ty), mask=mask)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(
         do_not_specialize=["n_rows", "S", "H", "sp_b", "write_dx", "write_dz"],
@@ -331,9 +338,12 @@ if triton is not None:
         ROWS: tl.constexpr,
         ST_X_ALIGN: tl.constexpr = 1,
         D_ALIGN: tl.constexpr = 1,
+        USE_PDL: tl.constexpr = False,
     ):
         """Fused ``L2Clip`` / ``ScaledL2Clip`` / ``LogScaledL2Clip`` input backward (and optional ``dz`` save for
         atomic-free ``d_scale`` reduction)."""
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         row0 = tl.program_id(0).to(tl.int64) * ROWS
         rows = row0 + tl.arange(0, ROWS)
         r_mask = rows < n_rows
@@ -388,6 +398,8 @@ if triton is not None:
             if HAS_SCALE:
                 dx = dz * s_vec
             tl.store(dx_ptr + rows[:, None] * d_i64 + d_offs[None, :], dx.to(dx_ptr.dtype.element_ty), mask=mask)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(
         do_not_specialize=["n_tokens", "H", "rows_per_tile"],
@@ -447,8 +459,11 @@ if triton is not None:
         WIDTH_ALIGN: tl.constexpr = 1,
         SX_ALIGN: tl.constexpr = 1,
         SG_ALIGN: tl.constexpr = 1,
+        USE_PDL: tl.constexpr = False,
     ):
         """Fused ``x * sigmoid(g)`` in fp32 registers."""
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         row0 = tl.program_id(0).to(tl.int64) * ROWS
         cols = tl.max_contiguous(tl.multiple_of(tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M), BLOCK_M), BLOCK_M)
         if WIDTH_ALIGN > 1:
@@ -470,6 +485,8 @@ if triton is not None:
             g = tl.load(g_ptr + row * sg_i64 + cols, mask=mask, other=0.0).to(tl.float32)
             out = x * tl.sigmoid(g)
             tl.store(out_ptr + row * w_i64 + cols, out.to(out_ptr.dtype.element_ty), mask=mask)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(
         do_not_specialize=["n_rows"],
@@ -493,8 +510,11 @@ if triton is not None:
         SX_ALIGN: tl.constexpr = 1,
         SG_ALIGN: tl.constexpr = 1,
         SDY_ALIGN: tl.constexpr = 1,
+        USE_PDL: tl.constexpr = False,
     ):
         """Fused backward of ``x * sigmoid(g)`` in fp32 registers."""
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         row0 = tl.program_id(0).to(tl.int64) * ROWS
         cols = tl.max_contiguous(tl.multiple_of(tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M), BLOCK_M), BLOCK_M)
         if WIDTH_ALIGN > 1:
@@ -525,6 +545,8 @@ if triton is not None:
                 x = tl.load(x_ptr + row * sx_i64 + cols, mask=mask, other=0.0).to(tl.float32)
                 dg = dy * x * sig * (1.0 - sig)
                 tl.store(dg_ptr + row * w_i64 + cols, dg.to(dg_ptr.dtype.element_ty), mask=mask)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit
     def _dual_rmsnorm_concat_single_pass_fwd_kernel(
@@ -957,8 +979,11 @@ if triton is not None:
         SF_ALIGN: tl.constexpr = 1,
         SG_ALIGN: tl.constexpr = 1,
         USE_PTX_TANH: tl.constexpr = False,
+        USE_PDL: tl.constexpr = False,
     ):
         """Single-pass fused ``RMSNorm((1 - tanh(f)) * h + tanh(g) * m, w, eps).to(out_dtype)`` for ``H <= 4096``."""
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         row = tl.program_id(0).to(tl.int64)
         offs = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
         h_i64 = tl.cast(H, tl.int64)
@@ -987,6 +1012,8 @@ if triton is not None:
         w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         out = mixed * rstd * w
         tl.store(out_ptr + row * h_i64 + offs, out.to(out_ptr.dtype.element_ty), mask=mask)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(
         do_not_specialize=["write_dh", "write_dm", "write_df", "write_dg", "write_dw"],
@@ -1024,8 +1051,11 @@ if triton is not None:
         SG_ALIGN: tl.constexpr = 1,
         SDY_ALIGN: tl.constexpr = 1,
         USE_PTX_TANH: tl.constexpr = False,
+        USE_PDL: tl.constexpr = False,
     ):
         """Single-pass backward of fused message-gate mix + Gemma-mode RMSNorm + cast for ``H <= 4096``."""
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         row = tl.program_id(0).to(tl.int64)
         offs = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
         h_i64 = tl.cast(H, tl.int64)
@@ -1073,6 +1103,8 @@ if triton is not None:
                 tl.store(
                     dg_ptr + row * h_i64 + offs, (d_mixed * m * (1.0 - g * g)).to(dg_ptr.dtype.element_ty), mask=mask
                 )
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(
         do_not_specialize=["Q"],
@@ -1092,8 +1124,11 @@ if triton is not None:
         BLOCK_H: tl.constexpr,
         H_ALIGN: tl.constexpr = 1,
         SX_ALIGN: tl.constexpr = 1,
+        USE_PDL: tl.constexpr = False,
     ):
         """Single-pass Gemma-mode RMSNorm + cast directly into ``out_ptr.dtype`` for ``H <= 4096``."""
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         row = tl.program_id(0).to(tl.int64)
         offs = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
         h_i64 = tl.cast(H, tl.int64)
@@ -1115,6 +1150,8 @@ if triton is not None:
                 w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
             y = y * w
         tl.store(out_ptr + row * h_i64 + offs, y.to(out_ptr.dtype.element_ty), mask=mask)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(
         do_not_specialize=["Q", "write_dx", "write_dw"],
@@ -1139,8 +1176,11 @@ if triton is not None:
         H_ALIGN: tl.constexpr = 1,
         SX_ALIGN: tl.constexpr = 1,
         SDY_ALIGN: tl.constexpr = 1,
+        USE_PDL: tl.constexpr = False,
     ):
         """Single-pass backward of Gemma-mode RMSNorm + cast for ``H <= 4096``."""
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         row = tl.program_id(0).to(tl.int64)
         offs = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
         h_i64 = tl.cast(H, tl.int64)
@@ -1171,6 +1211,8 @@ if triton is not None:
             coeff = (rstd * rstd * rstd) * (tl.sum(g * x, axis=0) * inv_h)
             dx = g * rstd - coeff * x
             tl.store(dx_ptr + row * h_i64 + offs, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(
         do_not_specialize=["Q"],
@@ -2033,6 +2075,7 @@ class _Inkling2L2ClipFn(torch.autograd.Function):
             has_log = pos_i32 is not None and alpha != 0.0
             s_arg = s if s is not None else x
             p_arg = pos_i32 if pos_i32 is not None else x
+            use_pdl = triton_pdl_enabled(x.device)
             _l2_clip_fwd_kernel[(triton.cdiv(n_rows, rows),)](
                 x,
                 s_arg,
@@ -2053,7 +2096,9 @@ class _Inkling2L2ClipFn(torch.autograd.Function):
                 ROWS=rows,
                 ST_X_ALIGN=_align_hint(st_x),
                 D_ALIGN=_align_hint(head_dim),
+                USE_PDL=use_pdl,
                 num_warps=4,
+                **pdl_launch_kwargs(use_pdl),
             )
 
         ctx.save_for_backward(x, s, pos_i32)
@@ -2096,6 +2141,7 @@ class _Inkling2L2ClipFn(torch.autograd.Function):
         p_arg = pos_i32 if pos_i32 is not None else x
         dx_arg = dx if dx is not None else x
         dz_arg = dz_buf if dz_buf is not None else dy
+        use_pdl = triton_pdl_enabled(x.device)
         _l2_clip_bwd_dx_kernel[(triton.cdiv(n_rows, rows),)](
             x,
             s_arg,
@@ -2120,7 +2166,9 @@ class _Inkling2L2ClipFn(torch.autograd.Function):
             ROWS=rows,
             ST_X_ALIGN=_align_hint(ctx.st_x),
             D_ALIGN=_align_hint(head_dim),
+            USE_PDL=use_pdl,
             num_warps=4,
+            **pdl_launch_kwargs(use_pdl),
         )
 
         if needs_dscale:
@@ -2157,6 +2205,7 @@ class _Inkling2SigmoidMulFn(torch.autograd.Function):
         out = torch.empty((n_rows, width), device=attn_output.device, dtype=attn_output.dtype)
         if n_rows > 0 and width > 0:
             grid = (triton.cdiv(n_rows, _ELEM_ROWS), triton.cdiv(width, _ELEM_BLOCK))
+            use_pdl = triton_pdl_enabled(x2d.device)
             _sigmoid_mul_fwd_kernel[grid](
                 x2d,
                 g2d,
@@ -2170,7 +2219,9 @@ class _Inkling2SigmoidMulFn(torch.autograd.Function):
                 WIDTH_ALIGN=_align_hint(width),
                 SX_ALIGN=_align_hint(sx),
                 SG_ALIGN=_align_hint(sg),
+                USE_PDL=use_pdl,
                 num_warps=4,
+                **pdl_launch_kwargs(use_pdl),
             )
         ctx.save_for_backward(attn_output, gate_logits)
         return out.view(shape)
@@ -2191,6 +2242,7 @@ class _Inkling2SigmoidMulFn(torch.autograd.Function):
         dg = torch.empty((n_rows, width), device=g.device, dtype=g.dtype) if needs_g else None
         if n_rows > 0 and width > 0:
             grid = (triton.cdiv(n_rows, _ELEM_ROWS), triton.cdiv(width, _ELEM_BLOCK))
+            use_pdl = triton_pdl_enabled(x2d.device)
             _sigmoid_mul_bwd_kernel[grid](
                 x2d,
                 g2d,
@@ -2210,7 +2262,9 @@ class _Inkling2SigmoidMulFn(torch.autograd.Function):
                 SX_ALIGN=_align_hint(sx),
                 SG_ALIGN=_align_hint(sg),
                 SDY_ALIGN=_align_hint(sdy),
+                USE_PDL=use_pdl,
                 num_warps=4,
+                **pdl_launch_kwargs(use_pdl),
             )
         return (None if dx is None else dx.view(shape)), (None if dg is None else dg.view(shape))
 
@@ -2478,6 +2532,7 @@ class _Inkling2MessageGateMixRMSNormFn(torch.autograd.Function):
         if n_rows > 0 and width > 0:
             block_h = max(16, triton.next_power_of_2(width))
             num_warps = 8 if block_h >= 1024 else 4
+            use_pdl = triton_pdl_enabled(h2d.device)
             _message_gate_mix_rmsnorm_single_pass_fwd_kernel[(n_rows,)](
                 h2d,
                 m2d,
@@ -2500,7 +2555,9 @@ class _Inkling2MessageGateMixRMSNormFn(torch.autograd.Function):
                 SF_ALIGN=_align_hint(sf),
                 SG_ALIGN=_align_hint(sg),
                 USE_PTX_TANH=_use_sm90_tanh_approx(h2d.device),
+                USE_PDL=use_pdl,
                 num_warps=num_warps,
+                **pdl_launch_kwargs(use_pdl),
             )
         ctx.save_for_backward(hidden_states, message, forget_logits, message_logits, w, rstd)
         ctx.w_dtype = norm_weight.dtype
@@ -2528,6 +2585,7 @@ class _Inkling2MessageGateMixRMSNormFn(torch.autograd.Function):
         if n_rows > 0 and width > 0:
             block_h = max(16, triton.next_power_of_2(width))
             num_warps = 8 if block_h >= 1024 else 4
+            use_pdl = triton_pdl_enabled(h.device)
             _message_gate_mix_rmsnorm_single_pass_bwd_kernel[(n_rows,)](
                 h2d,
                 m2d,
@@ -2561,7 +2619,9 @@ class _Inkling2MessageGateMixRMSNormFn(torch.autograd.Function):
                 SG_ALIGN=_align_hint(sg),
                 SDY_ALIGN=_align_hint(sdy),
                 USE_PTX_TANH=_use_sm90_tanh_approx(h.device),
+                USE_PDL=use_pdl,
                 num_warps=num_warps,
+                **pdl_launch_kwargs(use_pdl),
             )
         dw = (
             torch.zeros((width,), device=w.device, dtype=ctx.w_dtype)
@@ -2603,6 +2663,7 @@ class _Inkling2RMSNormCastFn(torch.autograd.Function):
             if width <= _MAX_SINGLE_PASS_H:
                 block_h = max(16, triton.next_power_of_2(width))
                 num_warps = 8 if block_h >= 1024 else 4
+                use_pdl = triton_pdl_enabled(x2d.device)
                 _rmsnorm_cast_single_pass_fwd_kernel[(n_rows,)](
                     x2d,
                     w_arg,
@@ -2618,7 +2679,9 @@ class _Inkling2RMSNormCastFn(torch.autograd.Function):
                     BLOCK_H=block_h,
                     H_ALIGN=_align_hint(width),
                     SX_ALIGN=_align_hint(sx),
+                    USE_PDL=use_pdl,
                     num_warps=num_warps,
+                    **pdl_launch_kwargs(use_pdl),
                 )
             else:
                 _rmsnorm_cast_tiled_fwd_kernel[(n_rows,)](
@@ -2666,6 +2729,7 @@ class _Inkling2RMSNormCastFn(torch.autograd.Function):
             if width <= _MAX_SINGLE_PASS_H:
                 block_h = max(16, triton.next_power_of_2(width))
                 num_warps = 8 if block_h >= 1024 else 4
+                use_pdl = triton_pdl_enabled(x2d.device)
                 _rmsnorm_cast_single_pass_bwd_kernel[(n_rows,)](
                     x2d,
                     w_arg,
@@ -2686,7 +2750,9 @@ class _Inkling2RMSNormCastFn(torch.autograd.Function):
                     H_ALIGN=_align_hint(width),
                     SX_ALIGN=_align_hint(sx),
                     SDY_ALIGN=_align_hint(sdy),
+                    USE_PDL=use_pdl,
                     num_warps=num_warps,
+                    **pdl_launch_kwargs(use_pdl),
                 )
             else:
                 _rmsnorm_cast_tiled_bwd_kernel[(n_rows,)](
