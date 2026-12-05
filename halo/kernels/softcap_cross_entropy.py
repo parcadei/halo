@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
+from halo.env import env_flag
 from halo.kernels.fp32_matmul import GEMM_ALIGNMENT, mm_fp32, wide_dtype
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
@@ -323,14 +324,11 @@ def _run_chunked_softcap_ce(
     v_exact = vocab_size == v_pad and block_v > 0 and vocab_size % block_v == 0
     scale_in_kernel = use_triton and need_any_grad
     single_chunk = n_rows <= chunk_size
-    direct_bf16_dh = scale_in_kernel and compute_dtype == torch.bfloat16 and hidden.dtype == torch.bfloat16
-    direct_bf16_dw = (
-        scale_in_kernel
-        and single_chunk
-        and vocab_size == v_pad
-        and compute_dtype == torch.bfloat16
-        and weight.dtype == torch.bfloat16
+    direct_bf16 = (
+        scale_in_kernel and compute_dtype == torch.bfloat16 and env_flag("HALO_LCE_DIRECT_BF16", default=True)
     )
+    direct_bf16_dh = direct_bf16 and hidden.dtype == torch.bfloat16
+    direct_bf16_dw = direct_bf16 and single_chunk and vocab_size == v_pad and weight.dtype == torch.bfloat16
 
     for start in range(0, n_rows, chunk_size):
         end = min(start + chunk_size, n_rows)

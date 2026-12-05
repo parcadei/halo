@@ -990,8 +990,14 @@ def test_flex_sliding_hopper_fa3_dispatch_and_blackwell_guard(monkeypatch):
     assert flex_batched_opts == [((2, 8, 1152, 256), sdpa_flex_sliding._SM100_SLIDING_KERNEL_OPTIONS)]
 
 
-def test_flex_sliding_routes_1024_wide_global_to_causal_wide_attention(monkeypatch):
-    """Unmasked D=512 global layers at S=1024 exceed the 64 MiB matmul budget and route to causal_wide_attention."""
+@pytest.mark.parametrize(("budget_mb", "uses_matmul"), [(None, False), ("96", True), ("0", False), ("bad", False)])
+def test_flex_sliding_routes_1024_wide_global_by_matmul_budget(monkeypatch, budget_mb, uses_matmul):
+    """Unmasked D=512 global layers at S=1024 need a 96 MiB matmul budget."""
+    if budget_mb is None:
+        monkeypatch.delenv("HALO_MATMUL_GLOBAL_BUDGET_MB", raising=False)
+    else:
+        monkeypatch.setenv("HALO_MATMUL_GLOBAL_BUDGET_MB", budget_mb)
+
     wide_calls = []
     matmul_calls = []
     monkeypatch.setattr(
@@ -1013,15 +1019,15 @@ def test_flex_sliding_routes_1024_wide_global_to_causal_wide_attention(monkeypat
     module = causal_attention(heads=16, kv_heads=2, head_dim=512, sliding_window=None)
     module.scaling = 1.0
 
-    # S=1024, H=16 -> 16 * 1024 * 1024 * 6 = 96 MiB > 64 MiB -> causal_wide_attention.
     q_1k = CudaLike(torch.empty((1, 16, 1024, 512), dtype=torch.bfloat16))
     k_1k = CudaLike(torch.empty((1, 2, 1024, 512), dtype=torch.bfloat16))
     v_1k = CudaLike(torch.empty((1, 2, 1024, 512), dtype=torch.bfloat16))
     flex_sliding_attention(module, q_1k, k_1k, v_1k, attention_mask=None, scaling=1.0)
-    assert wide_calls == [((1, 16, 1024, 512), 1.0)]
-    assert matmul_calls == []
+    assert wide_calls == ([] if uses_matmul else [((1, 16, 1024, 512), 1.0)])
+    assert matmul_calls == ([(1, 16, 1024, 512)] if uses_matmul else [])
 
-    # S=512, H=16 -> 16 * 512 * 512 * 6 = 24 MiB <= 64 MiB -> _matmul_global_attention.
+    # The smaller shape saves only 24 MiB, which fits every budget under test.
+    matmul_calls.clear()
     q_512 = CudaLike(torch.empty((1, 16, 512, 512), dtype=torch.bfloat16))
     k_512 = CudaLike(torch.empty((1, 2, 512, 512), dtype=torch.bfloat16))
     v_512 = CudaLike(torch.empty((1, 2, 512, 512), dtype=torch.bfloat16))

@@ -13,7 +13,7 @@ from torch.nn.attention.flex_attention import BlockMask, flex_attention
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from halo.env import env_flag
+from halo.env import env_flag, env_positive_int
 from halo.hardware import is_blackwell_gpu, is_hopper_gpu, supports_flash_attention
 from halo.kernels.causal_wide_attention import (
     CAUSAL_WIDE_DTYPES,
@@ -99,6 +99,10 @@ _compiled_flex_batched = torch.compile(flex_attention, dynamic=True)
 _warmed_deterministic: bool | None = None
 
 _warned_unwarmed_calls: set[tuple] = set()
+
+
+def _matmul_global_budget_bytes() -> int:
+    return env_positive_int("HALO_MATMUL_GLOBAL_BUDGET_MB", MATMUL_GLOBAL_BUDGET_BYTES // 2**20) * 2**20
 
 
 def _pad_to_tile(length: int) -> int:
@@ -745,7 +749,7 @@ def flex_sliding_attention(
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
     if (
         mem_efficient_only
-        and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
+        and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= _matmul_global_budget_bytes()
     ):
         return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
     if mem_efficient_only and _tiled_causal_wide_serves(query, key, value, attention_mask, causal):
