@@ -1336,7 +1336,7 @@ def _try_softcap_head_graph(
     weight = lm_head.weight
     n_rows = hidden.shape[1] - 1 if valid_idx is None else valid_idx.numel()
     if (
-        not env_flag("HALO_INKLING2_SOFTCAP_HEAD_GRAPHS", default=True)
+        not env_flag("HALO_INKLING2_SOFTCAP_HEAD_GRAPHS", default=False)
         or not static_cuda_graphs_enabled()
         or not torch.is_grad_enabled()
         or is_multi_rank_run()

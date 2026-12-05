@@ -115,7 +115,37 @@ def supports_inkling2_sonic_moe() -> bool:
     return triton is not None
 
 
+def _align_hint(n: int) -> int:
+    if n % 16 == 0:
+        return 16
+    if n % 8 == 0:
+        return 8
+    return 1
+
+
+def _use_sm90_tanh_approx(device: torch.device) -> bool:
+    """Use Hopper+ native ``tanh.approx.f32`` inline PTX on SM90+ CUDA outside Triton interpret mode."""
+    if os.environ.get("TRITON_INTERPRET", "0") == "1":
+        return False
+    if device.type != "cuda" or not torch.cuda.is_available() or getattr(torch.version, "hip", None) is not None:
+        return False
+    return torch.cuda.get_device_capability(device)[0] >= 9
+
+
 if triton is not None:
+
+    @triton.jit
+    def _tanh_f32(x, USE_PTX_TANH: tl.constexpr):
+        if USE_PTX_TANH:
+            return tl.inline_asm_elementwise(
+                asm="tanh.approx.f32 $0, $1;",
+                constraints="=f,f",
+                args=[x.to(tl.float32)],
+                dtype=tl.float32,
+                is_pure=True,
+                pack=1,
+            )
+        return _tl_tanh(x)
 
     @triton.jit(do_not_specialize=["n_rows"])
     def _sonic_softcapped_swiglu_fwd_kernel(
@@ -129,19 +159,26 @@ if triton is not None:
         inv_up_cap,
         BLOCK_M: tl.constexpr,
         ROWS: tl.constexpr,
+        WIDTH_ALIGN: tl.constexpr = 1,
+        USE_PTX_TANH: tl.constexpr = False,
     ):
         """Packed ``[N, 2*M]`` softcapped SwiGLU forward writing contiguous ``[N, M]``."""
         rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
-        cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+        cols = tl.max_contiguous(tl.multiple_of(tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M), BLOCK_M), BLOCK_M)
+        if WIDTH_ALIGN > 1:
+            width = tl.multiple_of(width, WIDTH_ALIGN)
+        w_i64 = tl.cast(width, tl.int64)
+        if WIDTH_ALIGN > 1:
+            w_i64 = tl.multiple_of(w_i64, WIDTH_ALIGN)
         mask = (rows[:, None] < n_rows) & (cols[None, :] < width)
-        stride_2m = tl.cast(width, tl.int64) * 2
+        stride_2m = w_i64 * 2
         row_base = rows[:, None] * stride_2m
         g = tl.load(gate_up_ptr + row_base + cols[None, :], mask=mask, other=0.0).to(tl.float32)
-        u = tl.load(gate_up_ptr + row_base + width + cols[None, :], mask=mask, other=0.0).to(tl.float32)
-        a_g = gate_cap * _tl_tanh(g * inv_gate_cap)
-        a_u = up_cap * _tl_tanh(u * inv_up_cap)
+        u = tl.load(gate_up_ptr + row_base + w_i64 + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        a_g = gate_cap * _tanh_f32(g * inv_gate_cap, USE_PTX_TANH)
+        a_u = up_cap * _tanh_f32(u * inv_up_cap, USE_PTX_TANH)
         out = a_g * tl.sigmoid(g) * a_u
-        tl.store(out_ptr + rows[:, None] * width + cols[None, :], out.to(out_ptr.dtype.element_ty), mask=mask)
+        tl.store(out_ptr + rows[:, None] * w_i64 + cols[None, :], out.to(out_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit(do_not_specialize=["n_rows"])
     def _sonic_dswiglu_ds_kernel(
@@ -161,6 +198,8 @@ if triton is not None:
         WRITE_DS: tl.constexpr,
         WRITE_APRIME: tl.constexpr,
         BLOCK_M: tl.constexpr,
+        WIDTH_ALIGN: tl.constexpr = 1,
+        USE_PTX_TANH: tl.constexpr = False,
     ):
         """Single-pass SonicMoE adjoint backward per sorted row: recomputes ``A = softcapped_swiglu(gate, up)`` in
         registers, reduces ``ds_i = <dA_tilde_i, A_i>`` without atomics, writes contiguous ``d_gate_up`` ``[N, 2M]``,
@@ -168,23 +207,27 @@ if triton is not None:
         row = tl.program_id(0).to(tl.int64)
         if row >= n_rows:
             return
+        if WIDTH_ALIGN > 1:
+            width = tl.multiple_of(width, WIDTH_ALIGN)
         w_i64 = tl.cast(width, tl.int64)
+        if WIDTH_ALIGN > 1:
+            w_i64 = tl.multiple_of(w_i64, WIDTH_ALIGN)
         gu_base = row * (w_i64 * 2)
         m_base = row * w_i64
         s = tl.load(weights_ptr + row).to(tl.float32)
         ds_acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
 
         for m0 in range(0, width, BLOCK_M):
-            cols = m0 + tl.arange(0, BLOCK_M)
+            cols = tl.max_contiguous(tl.multiple_of(m0 + tl.arange(0, BLOCK_M), BLOCK_M), BLOCK_M)
             mask = cols < width
             g = tl.load(gate_up_ptr + gu_base + cols, mask=mask, other=0.0).to(tl.float32)
             u = tl.load(gate_up_ptr + gu_base + w_i64 + cols, mask=mask, other=0.0).to(tl.float32)
             dat = tl.load(da_tilde_ptr + m_base + cols, mask=mask, other=0.0).to(tl.float32)
 
-            t_g = _tl_tanh(g * inv_gate_cap)
+            t_g = _tanh_f32(g * inv_gate_cap, USE_PTX_TANH)
             a_g = gate_cap * t_g
             sig = tl.sigmoid(g)
-            t_u = _tl_tanh(u * inv_up_cap)
+            t_u = _tanh_f32(u * inv_up_cap, USE_PTX_TANH)
             a_u = up_cap * t_u
             a_fp32 = a_g * sig * a_u
 
@@ -230,6 +273,8 @@ def _softcapped_swiglu_packed_fwd(gate_up: torch.Tensor, gate_cap: float, up_cap
                 1.0 / up_cap,
                 BLOCK_M=_FWD_BLOCK_M,
                 ROWS=_FWD_ROWS,
+                WIDTH_ALIGN=_align_hint(width),
+                USE_PTX_TANH=_use_sm90_tanh_approx(gu.device),
                 num_warps=4,
             )
         return out
@@ -284,6 +329,8 @@ def _dswiglu_ds_bwd(
             WRITE_DS=write_ds,
             WRITE_APRIME=write_aprime,
             BLOCK_M=_BWD_BLOCK_M,
+            WIDTH_ALIGN=_align_hint(width),
+            USE_PTX_TANH=_use_sm90_tanh_approx(device),
             num_warps=4,
         )
         return d_gate_up, d_weights, a_prime

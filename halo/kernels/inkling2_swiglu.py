@@ -5,6 +5,7 @@ softcap(up, c_u)`` computed in fp32 registers over strided ``gate_up.chunk(2, di
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 from torch.autograd.function import once_differentiable
@@ -75,7 +76,37 @@ def eager_softcapped_swiglu(
     return (a_g * torch.sigmoid(g) * a_u).to(gate.dtype)
 
 
+def _align_hint(n: int) -> int:
+    if n % 16 == 0:
+        return 16
+    if n % 8 == 0:
+        return 8
+    return 1
+
+
+def _use_sm90_tanh_approx(device: torch.device) -> bool:
+    """Use Hopper+ native ``tanh.approx.f32`` inline PTX on SM90+ CUDA outside Triton interpret mode."""
+    if os.environ.get("TRITON_INTERPRET", "0") == "1":
+        return False
+    if device.type != "cuda" or not torch.cuda.is_available() or getattr(torch.version, "hip", None) is not None:
+        return False
+    return torch.cuda.get_device_capability(device)[0] >= 9
+
+
 if triton is not None:
+
+    @triton.jit
+    def _tanh_f32(x, USE_PTX_TANH: tl.constexpr):
+        if USE_PTX_TANH:
+            return tl.inline_asm_elementwise(
+                asm="tanh.approx.f32 $0, $1;",
+                constraints="=f,f",
+                args=[x.to(tl.float32)],
+                dtype=tl.float32,
+                is_pure=True,
+                pack=1,
+            )
+        return _tl_tanh(x)
 
     @triton.jit(
         do_not_specialize=["n_rows"],
@@ -94,17 +125,32 @@ if triton is not None:
         inv_up_cap,
         BLOCK_M: tl.constexpr,
         ROWS: tl.constexpr,
+        WIDTH_ALIGN: tl.constexpr = 1,
+        STRIDE_G_ALIGN: tl.constexpr = 1,
+        STRIDE_U_ALIGN: tl.constexpr = 1,
+        USE_PTX_TANH: tl.constexpr = False,
     ):
         """Strided 2D-tiled forward: ``c_g * tanh(g / c_g) * sigmoid(g) * c_u * tanh(u / c_u)`` in fp32 registers."""
         rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
-        cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+        cols = tl.max_contiguous(tl.multiple_of(tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M), BLOCK_M), BLOCK_M)
+        if WIDTH_ALIGN > 1:
+            width = tl.multiple_of(width, WIDTH_ALIGN)
+        width_i64 = tl.cast(width, tl.int64)
+        stride_g_i64 = tl.cast(stride_gate, tl.int64)
+        stride_u_i64 = tl.cast(stride_up, tl.int64)
+        if WIDTH_ALIGN > 1:
+            width_i64 = tl.multiple_of(width_i64, WIDTH_ALIGN)
+        if STRIDE_G_ALIGN > 1:
+            stride_g_i64 = tl.multiple_of(stride_g_i64, STRIDE_G_ALIGN)
+        if STRIDE_U_ALIGN > 1:
+            stride_u_i64 = tl.multiple_of(stride_u_i64, STRIDE_U_ALIGN)
         mask = (rows[:, None] < n_rows) & (cols[None, :] < width)
-        g = tl.load(gate_ptr + rows[:, None] * stride_gate + cols[None, :], mask=mask, other=0.0).to(tl.float32)
-        u = tl.load(up_ptr + rows[:, None] * stride_up + cols[None, :], mask=mask, other=0.0).to(tl.float32)
-        a_g = gate_cap * _tl_tanh(g * inv_gate_cap)
-        a_u = up_cap * _tl_tanh(u * inv_up_cap)
+        g = tl.load(gate_ptr + rows[:, None] * stride_g_i64 + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(up_ptr + rows[:, None] * stride_u_i64 + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        a_g = gate_cap * _tanh_f32(g * inv_gate_cap, USE_PTX_TANH)
+        a_u = up_cap * _tanh_f32(u * inv_up_cap, USE_PTX_TANH)
         out = a_g * tl.sigmoid(g) * a_u
-        tl.store(out_ptr + rows[:, None] * width + cols[None, :], out.to(out_ptr.dtype.element_ty), mask=mask)
+        tl.store(out_ptr + rows[:, None] * width_i64 + cols[None, :], out.to(out_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit(
         do_not_specialize=["n_rows"],
@@ -128,27 +174,46 @@ if triton is not None:
         WRITE_DUP: tl.constexpr,
         BLOCK_M: tl.constexpr,
         ROWS: tl.constexpr,
+        WIDTH_ALIGN: tl.constexpr = 1,
+        STRIDE_G_ALIGN: tl.constexpr = 1,
+        STRIDE_U_ALIGN: tl.constexpr = 1,
+        STRIDE_DO_ALIGN: tl.constexpr = 1,
+        USE_PTX_TANH: tl.constexpr = False,
     ):
         """Strided 2D-tiled backward recomputing ``tanh`` and ``sigmoid`` in fp32 registers from saved ``(gate, up)``."""
         rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
-        cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+        cols = tl.max_contiguous(tl.multiple_of(tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M), BLOCK_M), BLOCK_M)
+        if WIDTH_ALIGN > 1:
+            width = tl.multiple_of(width, WIDTH_ALIGN)
+        width_i64 = tl.cast(width, tl.int64)
+        stride_g_i64 = tl.cast(stride_gate, tl.int64)
+        stride_u_i64 = tl.cast(stride_up, tl.int64)
+        stride_do_i64 = tl.cast(stride_dout, tl.int64)
+        if WIDTH_ALIGN > 1:
+            width_i64 = tl.multiple_of(width_i64, WIDTH_ALIGN)
+        if STRIDE_G_ALIGN > 1:
+            stride_g_i64 = tl.multiple_of(stride_g_i64, STRIDE_G_ALIGN)
+        if STRIDE_U_ALIGN > 1:
+            stride_u_i64 = tl.multiple_of(stride_u_i64, STRIDE_U_ALIGN)
+        if STRIDE_DO_ALIGN > 1:
+            stride_do_i64 = tl.multiple_of(stride_do_i64, STRIDE_DO_ALIGN)
         mask = (rows[:, None] < n_rows) & (cols[None, :] < width)
-        g = tl.load(gate_ptr + rows[:, None] * stride_gate + cols[None, :], mask=mask, other=0.0).to(tl.float32)
-        u = tl.load(up_ptr + rows[:, None] * stride_up + cols[None, :], mask=mask, other=0.0).to(tl.float32)
-        dout = tl.load(dout_ptr + rows[:, None] * stride_dout + cols[None, :], mask=mask, other=0.0).to(tl.float32)
-        t_g = _tl_tanh(g * inv_gate_cap)
+        g = tl.load(gate_ptr + rows[:, None] * stride_g_i64 + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(up_ptr + rows[:, None] * stride_u_i64 + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        dout = tl.load(dout_ptr + rows[:, None] * stride_do_i64 + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        t_g = _tanh_f32(g * inv_gate_cap, USE_PTX_TANH)
         a_g = gate_cap * t_g
         sig = tl.sigmoid(g)
-        t_u = _tl_tanh(u * inv_up_cap)
+        t_u = _tanh_f32(u * inv_up_cap, USE_PTX_TANH)
         a_u = up_cap * t_u
         if WRITE_DGATE:
             dgate = dout * a_u * sig * ((1.0 - t_g * t_g) + a_g * (1.0 - sig))
             tl.store(
-                dgate_ptr + rows[:, None] * width + cols[None, :], dgate.to(dgate_ptr.dtype.element_ty), mask=mask
+                dgate_ptr + rows[:, None] * width_i64 + cols[None, :], dgate.to(dgate_ptr.dtype.element_ty), mask=mask
             )
         if WRITE_DUP:
             dup = dout * (a_g * sig) * (1.0 - t_u * t_u)
-            tl.store(dup_ptr + rows[:, None] * width + cols[None, :], dup.to(dup_ptr.dtype.element_ty), mask=mask)
+            tl.store(dup_ptr + rows[:, None] * width_i64 + cols[None, :], dup.to(dup_ptr.dtype.element_ty), mask=mask)
 
 
 class _SoftcappedSwiGLU(torch.autograd.Function):
@@ -175,6 +240,10 @@ class _SoftcappedSwiGLU(torch.autograd.Function):
                 1.0 / up_cap,
                 BLOCK_M=_BLOCK_M,
                 ROWS=_ROWS_PER_CTA,
+                WIDTH_ALIGN=_align_hint(width),
+                STRIDE_G_ALIGN=_align_hint(stride_g),
+                STRIDE_U_ALIGN=_align_hint(stride_u),
+                USE_PTX_TANH=_use_sm90_tanh_approx(gate.device),
                 num_warps=4,
             )
         # Save only the original (possibly strided) input views: 0 bytes extra VRAM.
@@ -218,6 +287,11 @@ class _SoftcappedSwiGLU(torch.autograd.Function):
                 WRITE_DUP=needs_u,
                 BLOCK_M=_BLOCK_M,
                 ROWS=_ROWS_PER_CTA,
+                WIDTH_ALIGN=_align_hint(width),
+                STRIDE_G_ALIGN=_align_hint(stride_g),
+                STRIDE_U_ALIGN=_align_hint(stride_u),
+                STRIDE_DO_ALIGN=_align_hint(stride_dout),
+                USE_PTX_TANH=_use_sm90_tanh_approx(gate.device),
                 num_warps=4,
             )
         return (

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 
 import torch
 from torch.autograd.function import once_differentiable
@@ -110,11 +111,40 @@ def _block_v_for_vocab(vocab_size: int) -> int:
     return min(_MAX_BLOCK_V, max(_MIN_BLOCK_V, triton.next_power_of_2(max(vocab_size, 1))))
 
 
+def _align_hint(n: int) -> int:
+    if n % 16 == 0:
+        return 16
+    if n % 8 == 0:
+        return 8
+    return 1
+
+
+def _use_sm90_tanh_approx(device: torch.device) -> bool:
+    """Use Hopper+ native ``tanh.approx.f32`` inline PTX on SM90+ CUDA outside Triton interpret mode."""
+    if os.environ.get("TRITON_INTERPRET", "0") == "1":
+        return False
+    if device.type != "cuda" or not torch.cuda.is_available() or getattr(torch.version, "hip", None) is not None:
+        return False
+    return torch.cuda.get_device_capability(device)[0] >= 9
+
+
 if triton is not None:
 
+    @triton.jit
+    def _tanh_f32(x, USE_PTX_TANH: tl.constexpr):
+        if USE_PTX_TANH:
+            return tl.inline_asm_elementwise(
+                asm="tanh.approx.f32 $0, $1;",
+                constraints="=f,f",
+                args=[x.to(tl.float32)],
+                dtype=tl.float32,
+                is_pure=True,
+                pack=1,
+            )
+        return _tl_tanh(x)
+
     @triton.jit(
-        do_not_specialize=["V", "stride_logits_row", "ignore_index"],
-        do_not_specialize_on_alignment=["logits_ptr"],
+        do_not_specialize=["V", "ignore_index"],
     )
     def _softcap_ce_fwd_bwd_kernel(
         logits_ptr,
@@ -128,11 +158,17 @@ if triton is not None:
         ignore_index,
         COMPUTE_GRAD: tl.constexpr,
         BLOCK_V: tl.constexpr,
+        STRIDE_ALIGN: tl.constexpr = 1,
+        USE_PTX_TANH: tl.constexpr = False,
     ):
         """One token row: online softcapped log-sum-exp, argmax accuracy, and in-place un-divided gradient
         ``(p - 1_y) * (1 - tanh(z / softcap)^2)``."""
         row = tl.program_id(0).to(tl.int64)
-        row_offset = row * stride_logits_row
+        stride_i64 = tl.cast(stride_logits_row, tl.int64)
+        if STRIDE_ALIGN > 1:
+            stride_i64 = tl.multiple_of(stride_i64, STRIDE_ALIGN)
+        row_offset = row * stride_i64
+        v_full = (V // BLOCK_V) * BLOCK_V
         y = tl.load(targets_ptr + row).to(tl.int64)
 
         if y == ignore_index:
@@ -140,22 +176,38 @@ if triton is not None:
             tl.store(correct_ptr + row, 0.0)
             if COMPUTE_GRAD:
                 zeros = tl.zeros((BLOCK_V,), dtype=logits_ptr.dtype.element_ty)
-                for col0 in range(0, V, BLOCK_V):
-                    cols = col0 + tl.arange(0, BLOCK_V)
+                for col0 in range(0, v_full, BLOCK_V):
+                    cols = tl.max_contiguous(tl.multiple_of(col0 + tl.arange(0, BLOCK_V), BLOCK_V), BLOCK_V)
+                    tl.store(logits_ptr + row_offset + cols, zeros)
+                if v_full < V:
+                    cols = tl.max_contiguous(tl.multiple_of(v_full + tl.arange(0, BLOCK_V), BLOCK_V), BLOCK_V)
                     tl.store(logits_ptr + row_offset + cols, zeros, mask=cols < V)
         else:
             row_max = tl.full((), float("-inf"), dtype=tl.float32)
             row_sum_exp = tl.full((), 0.0, dtype=tl.float32)
             row_argmax = tl.full((), 0, dtype=tl.int64)
 
-            for col0 in range(0, V, BLOCK_V):
-                cols = col0 + tl.arange(0, BLOCK_V)
+            for col0 in range(0, v_full, BLOCK_V):
+                cols = tl.max_contiguous(tl.multiple_of(col0 + tl.arange(0, BLOCK_V), BLOCK_V), BLOCK_V)
+                z = tl.load(logits_ptr + row_offset + cols).to(tl.float32)
+                capped_log2 = softcap * _tanh_f32(z * inv_softcap, USE_PTX_TANH) * _LOG2E
+                block_max, block_argmax_rel = tl.max(capped_log2, axis=0, return_indices=True)
+                block_argmax = (col0 + block_argmax_rel).to(tl.int64)
+                is_new_max = block_max > row_max
+                new_max = tl.where(is_new_max, block_max, row_max)
+                row_argmax = tl.where(is_new_max, block_argmax, row_argmax)
+                rescale = tl.where(row_sum_exp == 0.0, 0.0, tl.exp2(row_max - new_max))
+                row_sum_exp = row_sum_exp * rescale + tl.sum(tl.exp2(capped_log2 - new_max), axis=0)
+                row_max = new_max
+
+            if v_full < V:
+                cols = tl.max_contiguous(tl.multiple_of(v_full + tl.arange(0, BLOCK_V), BLOCK_V), BLOCK_V)
                 col_mask = cols < V
                 z = tl.load(logits_ptr + row_offset + cols, mask=col_mask, other=0.0).to(tl.float32)
-                capped_log2 = softcap * _tl_tanh(z * inv_softcap) * _LOG2E
+                capped_log2 = softcap * _tanh_f32(z * inv_softcap, USE_PTX_TANH) * _LOG2E
                 capped_masked = tl.where(col_mask, capped_log2, float("-inf"))
                 block_max, block_argmax_rel = tl.max(capped_masked, axis=0, return_indices=True)
-                block_argmax = (col0 + block_argmax_rel).to(tl.int64)
+                block_argmax = (v_full + block_argmax_rel).to(tl.int64)
                 is_new_max = block_max > row_max
                 new_max = tl.where(is_new_max, block_max, row_max)
                 row_argmax = tl.where(is_new_max, block_argmax, row_argmax)
@@ -174,11 +226,20 @@ if triton is not None:
             tl.store(correct_ptr + row, tl.where(row_argmax == y, 1.0, 0.0))
 
             if COMPUTE_GRAD:
-                for col0 in range(0, V, BLOCK_V):
-                    cols = col0 + tl.arange(0, BLOCK_V)
+                for col0 in range(0, v_full, BLOCK_V):
+                    cols = tl.max_contiguous(tl.multiple_of(col0 + tl.arange(0, BLOCK_V), BLOCK_V), BLOCK_V)
+                    z = tl.load(logits_ptr + row_offset + cols).to(tl.float32)
+                    t = _tanh_f32(z * inv_softcap, USE_PTX_TANH)
+                    capped_log2 = softcap * t * _LOG2E
+                    p = tl.exp2(capped_log2 - log2_z)
+                    is_target = cols.to(tl.int64) == y
+                    grad = (p - tl.where(is_target, 1.0, 0.0)) * (1.0 - t * t)
+                    tl.store(logits_ptr + row_offset + cols, grad.to(logits_ptr.dtype.element_ty))
+                if v_full < V:
+                    cols = tl.max_contiguous(tl.multiple_of(v_full + tl.arange(0, BLOCK_V), BLOCK_V), BLOCK_V)
                     col_mask = cols < V
                     z = tl.load(logits_ptr + row_offset + cols, mask=col_mask, other=0.0).to(tl.float32)
-                    t = _tl_tanh(z * inv_softcap)
+                    t = _tanh_f32(z * inv_softcap, USE_PTX_TANH)
                     capped_log2 = softcap * t * _LOG2E
                     p = tl.exp2(capped_log2 - log2_z)
                     is_target = cols.to(tl.int64) == y
@@ -354,6 +415,8 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
                 )
                 block_v = _block_v_for_vocab(vocab_size)
                 num_warps = 8 if block_v >= 1024 else 4
+                stride_align = _align_hint(logits_buf.stride(0))
+                use_ptx_tanh = _use_sm90_tanh_approx(device)
 
             logits_view = None
             for lo in range(0, n_work, chunk_rows):
@@ -385,6 +448,8 @@ class _SoftcapLinearCrossEntropy(torch.autograd.Function):
                         ignore_index,
                         COMPUTE_GRAD=compute_any_grad,
                         BLOCK_V=block_v,
+                        STRIDE_ALIGN=stride_align,
+                        USE_PTX_TANH=use_ptx_tanh,
                         num_warps=num_warps,
                     )
                     loss_sum.add_(row_losses[:c].sum())

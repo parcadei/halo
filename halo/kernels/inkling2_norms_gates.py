@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import os
 
 import torch
 import torch.nn.functional as F
@@ -205,10 +206,40 @@ def eager_rmsnorm_cast(
     return out.to(out_dtype)
 
 
+def _align_hint(n: int) -> int:
+    if n % 16 == 0:
+        return 16
+    if n % 8 == 0:
+        return 8
+    return 1
+
+
+def _use_sm90_tanh_approx(device: torch.device) -> bool:
+    """Use Hopper+ native ``tanh.approx.f32`` inline PTX on SM90+ CUDA outside Triton interpret mode."""
+    if os.environ.get("TRITON_INTERPRET", "0") == "1":
+        return False
+    if device.type != "cuda" or not torch.cuda.is_available() or getattr(torch.version, "hip", None) is not None:
+        return False
+    return torch.cuda.get_device_capability(device)[0] >= 9
+
+
 if triton is not None:
 
+    @triton.jit
+    def _tanh_f32(x, USE_PTX_TANH: tl.constexpr):
+        if USE_PTX_TANH:
+            return tl.inline_asm_elementwise(
+                asm="tanh.approx.f32 $0, $1;",
+                constraints="=f,f",
+                args=[x.to(tl.float32)],
+                dtype=tl.float32,
+                is_pure=True,
+                pack=1,
+            )
+        return _tl_tanh(x)
+
     @triton.jit(
-        do_not_specialize=["n_rows", "S", "H", "st_x", "sp_b"],
+        do_not_specialize=["n_rows", "S", "H", "sp_b"],
     )
     def _l2_clip_fwd_kernel(
         x_ptr,
@@ -228,23 +259,33 @@ if triton is not None:
         HAS_LOG_SCALE: tl.constexpr,
         BLOCK_D: tl.constexpr,
         ROWS: tl.constexpr,
+        ST_X_ALIGN: tl.constexpr = 1,
+        D_ALIGN: tl.constexpr = 1,
     ):
         """Fused ``L2Clip`` / ``ScaledL2Clip`` / ``LogScaledL2Clip`` forward in fp32 registers (supports strided
         packed-projection token stride ``st_x`` with zero copy)."""
         row0 = tl.program_id(0).to(tl.int64) * ROWS
         rows = row0 + tl.arange(0, ROWS)
         r_mask = rows < n_rows
-        d_offs = tl.arange(0, BLOCK_D)
+        d_offs = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_D), BLOCK_D), BLOCK_D)
+        if D_ALIGN > 1:
+            D = tl.multiple_of(D, D_ALIGN)
+        d_i64 = tl.cast(D, tl.int64)
+        st_x_i64 = tl.cast(st_x, tl.int64)
+        if D_ALIGN > 1:
+            d_i64 = tl.multiple_of(d_i64, D_ALIGN)
+        if ST_X_ALIGN > 1:
+            st_x_i64 = tl.multiple_of(st_x_i64, ST_X_ALIGN)
         d_mask = d_offs < D
         mask = r_mask[:, None] & d_mask[None, :]
 
         tok = rows // H
         h_idx = rows % H
-        x = tl.load(x_ptr + tok[:, None] * st_x + h_idx[:, None] * D + d_offs[None, :], mask=mask, other=0.0).to(
+        x = tl.load(x_ptr + tok[:, None] * st_x_i64 + h_idx[:, None] * d_i64 + d_offs[None, :], mask=mask, other=0.0).to(
             tl.float32
         )
         if HAS_SCALE:
-            s_vec = tl.load(scale_ptr + h_idx[:, None] * D + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
+            s_vec = tl.load(scale_ptr + h_idx[:, None] * d_i64 + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
             z = x * s_vec
         else:
             z = x
@@ -261,10 +302,10 @@ if triton is not None:
             factor = factor * tau
 
         out = z * factor[:, None]
-        tl.store(out_ptr + rows[:, None] * D + d_offs[None, :], out.to(out_ptr.dtype.element_ty), mask=mask)
+        tl.store(out_ptr + rows[:, None] * d_i64 + d_offs[None, :], out.to(out_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit(
-        do_not_specialize=["n_rows", "S", "H", "st_x", "sp_b", "write_dx", "write_dz"],
+        do_not_specialize=["n_rows", "S", "H", "sp_b", "write_dx", "write_dz"],
     )
     def _l2_clip_bwd_dx_kernel(
         x_ptr,
@@ -288,25 +329,35 @@ if triton is not None:
         HAS_LOG_SCALE: tl.constexpr,
         BLOCK_D: tl.constexpr,
         ROWS: tl.constexpr,
+        ST_X_ALIGN: tl.constexpr = 1,
+        D_ALIGN: tl.constexpr = 1,
     ):
         """Fused ``L2Clip`` / ``ScaledL2Clip`` / ``LogScaledL2Clip`` input backward (and optional ``dz`` save for
         atomic-free ``d_scale`` reduction)."""
         row0 = tl.program_id(0).to(tl.int64) * ROWS
         rows = row0 + tl.arange(0, ROWS)
         r_mask = rows < n_rows
-        d_offs = tl.arange(0, BLOCK_D)
+        d_offs = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_D), BLOCK_D), BLOCK_D)
+        if D_ALIGN > 1:
+            D = tl.multiple_of(D, D_ALIGN)
+        d_i64 = tl.cast(D, tl.int64)
+        st_x_i64 = tl.cast(st_x, tl.int64)
+        if D_ALIGN > 1:
+            d_i64 = tl.multiple_of(d_i64, D_ALIGN)
+        if ST_X_ALIGN > 1:
+            st_x_i64 = tl.multiple_of(st_x_i64, ST_X_ALIGN)
         d_mask = d_offs < D
         mask = r_mask[:, None] & d_mask[None, :]
 
         tok = rows // H
         h_idx = rows % H
-        x = tl.load(x_ptr + tok[:, None] * st_x + h_idx[:, None] * D + d_offs[None, :], mask=mask, other=0.0).to(
+        x = tl.load(x_ptr + tok[:, None] * st_x_i64 + h_idx[:, None] * d_i64 + d_offs[None, :], mask=mask, other=0.0).to(
             tl.float32
         )
-        dy = tl.load(dy_ptr + rows[:, None] * D + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(dy_ptr + rows[:, None] * d_i64 + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
 
         if HAS_SCALE:
-            s_vec = tl.load(scale_ptr + h_idx[:, None] * D + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
+            s_vec = tl.load(scale_ptr + h_idx[:, None] * d_i64 + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
             z = x * s_vec
         else:
             z = x
@@ -331,15 +382,15 @@ if triton is not None:
         dz = c[:, None] * g - proj_coeff[:, None] * z
 
         if write_dz != 0:
-            tl.store(dz_ptr + rows[:, None] * D + d_offs[None, :], dz, mask=mask)
+            tl.store(dz_ptr + rows[:, None] * d_i64 + d_offs[None, :], dz, mask=mask)
         if write_dx != 0:
             dx = dz
             if HAS_SCALE:
                 dx = dz * s_vec
-            tl.store(dx_ptr + rows[:, None] * D + d_offs[None, :], dx.to(dx_ptr.dtype.element_ty), mask=mask)
+            tl.store(dx_ptr + rows[:, None] * d_i64 + d_offs[None, :], dx.to(dx_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit(
-        do_not_specialize=["n_tokens", "H", "st_x", "rows_per_tile"],
+        do_not_specialize=["n_tokens", "H", "rows_per_tile"],
     )
     def _l2_clip_bwd_dscale_partial_kernel(
         x_ptr,
@@ -351,11 +402,21 @@ if triton is not None:
         st_x,
         rows_per_tile,
         BLOCK_D: tl.constexpr,
+        ST_X_ALIGN: tl.constexpr = 1,
+        D_ALIGN: tl.constexpr = 1,
     ):
         """Atomic-free two-stage ``d_scale`` reduction over token rows for each ``(tile, head)``."""
         tid = tl.program_id(0).to(tl.int64)
         h = tl.program_id(1).to(tl.int64)
-        d_offs = tl.arange(0, BLOCK_D)
+        d_offs = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_D), BLOCK_D), BLOCK_D)
+        if D_ALIGN > 1:
+            D = tl.multiple_of(D, D_ALIGN)
+        d_i64 = tl.cast(D, tl.int64)
+        st_x_i64 = tl.cast(st_x, tl.int64)
+        if D_ALIGN > 1:
+            d_i64 = tl.multiple_of(d_i64, D_ALIGN)
+        if ST_X_ALIGN > 1:
+            st_x_i64 = tl.multiple_of(st_x_i64, ST_X_ALIGN)
         d_mask = d_offs < D
 
         t_start = tl.program_id(0) * rows_per_tile
@@ -364,11 +425,11 @@ if triton is not None:
 
         for t_i in range(t_start, t_end):
             t64 = tl.cast(t_i, tl.int64)
-            x = tl.load(x_ptr + t64 * st_x + h * D + d_offs, mask=d_mask, other=0.0).to(tl.float32)
-            dz = tl.load(dz_ptr + (t64 * H + h) * D + d_offs, mask=d_mask, other=0.0)
+            x = tl.load(x_ptr + t64 * st_x_i64 + h * d_i64 + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+            dz = tl.load(dz_ptr + (t64 * H + h) * d_i64 + d_offs, mask=d_mask, other=0.0)
             acc += dz * x
 
-        tl.store(ds_partial_ptr + (tid * H + h) * D + d_offs, acc, mask=d_mask)
+        tl.store(ds_partial_ptr + (tid * H + h) * d_i64 + d_offs, acc, mask=d_mask)
 
     @triton.jit(
         do_not_specialize=["n_rows"],
@@ -383,18 +444,32 @@ if triton is not None:
         sg,
         BLOCK_M: tl.constexpr,
         ROWS: tl.constexpr,
+        WIDTH_ALIGN: tl.constexpr = 1,
+        SX_ALIGN: tl.constexpr = 1,
+        SG_ALIGN: tl.constexpr = 1,
     ):
         """Fused ``x * sigmoid(g)`` in fp32 registers."""
         row0 = tl.program_id(0).to(tl.int64) * ROWS
-        cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+        cols = tl.max_contiguous(tl.multiple_of(tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M), BLOCK_M), BLOCK_M)
+        if WIDTH_ALIGN > 1:
+            width = tl.multiple_of(width, WIDTH_ALIGN)
+        w_i64 = tl.cast(width, tl.int64)
+        sx_i64 = tl.cast(sx, tl.int64)
+        sg_i64 = tl.cast(sg, tl.int64)
+        if WIDTH_ALIGN > 1:
+            w_i64 = tl.multiple_of(w_i64, WIDTH_ALIGN)
+        if SX_ALIGN > 1:
+            sx_i64 = tl.multiple_of(sx_i64, SX_ALIGN)
+        if SG_ALIGN > 1:
+            sg_i64 = tl.multiple_of(sg_i64, SG_ALIGN)
         col_mask = cols < width
         for r in tl.static_range(ROWS):
             row = row0 + r
             mask = col_mask & (row < n_rows)
-            x = tl.load(x_ptr + row * sx + cols, mask=mask, other=0.0).to(tl.float32)
-            g = tl.load(g_ptr + row * sg + cols, mask=mask, other=0.0).to(tl.float32)
+            x = tl.load(x_ptr + row * sx_i64 + cols, mask=mask, other=0.0).to(tl.float32)
+            g = tl.load(g_ptr + row * sg_i64 + cols, mask=mask, other=0.0).to(tl.float32)
             out = x * tl.sigmoid(g)
-            tl.store(out_ptr + row * width + cols, out.to(out_ptr.dtype.element_ty), mask=mask)
+            tl.store(out_ptr + row * w_i64 + cols, out.to(out_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit(
         do_not_specialize=["n_rows"],
@@ -414,24 +489,42 @@ if triton is not None:
         WRITE_DG: tl.constexpr,
         BLOCK_M: tl.constexpr,
         ROWS: tl.constexpr,
+        WIDTH_ALIGN: tl.constexpr = 1,
+        SX_ALIGN: tl.constexpr = 1,
+        SG_ALIGN: tl.constexpr = 1,
+        SDY_ALIGN: tl.constexpr = 1,
     ):
         """Fused backward of ``x * sigmoid(g)`` in fp32 registers."""
         row0 = tl.program_id(0).to(tl.int64) * ROWS
-        cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+        cols = tl.max_contiguous(tl.multiple_of(tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M), BLOCK_M), BLOCK_M)
+        if WIDTH_ALIGN > 1:
+            width = tl.multiple_of(width, WIDTH_ALIGN)
+        w_i64 = tl.cast(width, tl.int64)
+        sx_i64 = tl.cast(sx, tl.int64)
+        sg_i64 = tl.cast(sg, tl.int64)
+        sdy_i64 = tl.cast(sdy, tl.int64)
+        if WIDTH_ALIGN > 1:
+            w_i64 = tl.multiple_of(w_i64, WIDTH_ALIGN)
+        if SX_ALIGN > 1:
+            sx_i64 = tl.multiple_of(sx_i64, SX_ALIGN)
+        if SG_ALIGN > 1:
+            sg_i64 = tl.multiple_of(sg_i64, SG_ALIGN)
+        if SDY_ALIGN > 1:
+            sdy_i64 = tl.multiple_of(sdy_i64, SDY_ALIGN)
         col_mask = cols < width
         for r in tl.static_range(ROWS):
             row = row0 + r
             mask = col_mask & (row < n_rows)
-            g = tl.load(g_ptr + row * sg + cols, mask=mask, other=0.0).to(tl.float32)
-            dy = tl.load(dy_ptr + row * sdy + cols, mask=mask, other=0.0).to(tl.float32)
+            g = tl.load(g_ptr + row * sg_i64 + cols, mask=mask, other=0.0).to(tl.float32)
+            dy = tl.load(dy_ptr + row * sdy_i64 + cols, mask=mask, other=0.0).to(tl.float32)
             sig = tl.sigmoid(g)
             if WRITE_DX:
                 dx = dy * sig
-                tl.store(dx_ptr + row * width + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+                tl.store(dx_ptr + row * w_i64 + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
             if WRITE_DG:
-                x = tl.load(x_ptr + row * sx + cols, mask=mask, other=0.0).to(tl.float32)
+                x = tl.load(x_ptr + row * sx_i64 + cols, mask=mask, other=0.0).to(tl.float32)
                 dg = dy * x * sig * (1.0 - sig)
-                tl.store(dg_ptr + row * width + cols, dg.to(dg_ptr.dtype.element_ty), mask=mask)
+                tl.store(dg_ptr + row * w_i64 + cols, dg.to(dg_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
     def _dual_rmsnorm_concat_single_pass_fwd_kernel(
@@ -660,18 +753,19 @@ if triton is not None:
         sg,
         BLOCK_M: tl.constexpr,
         ROWS: tl.constexpr,
+        USE_PTX_TANH: tl.constexpr = False,
     ):
         """Fused ``(1 - tanh(f_logits)) * h + tanh(g_logits) * m`` writing fp32 output."""
         row0 = tl.program_id(0).to(tl.int64) * ROWS
-        cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+        cols = tl.max_contiguous(tl.multiple_of(tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M), BLOCK_M), BLOCK_M)
         col_mask = cols < width
         for r in tl.static_range(ROWS):
             row = row0 + r
             mask = col_mask & (row < n_rows)
             h = tl.load(h_ptr + row * sh + cols, mask=mask, other=0.0).to(tl.float32)
             m = tl.load(m_ptr + row * sm + cols, mask=mask, other=0.0).to(tl.float32)
-            f = _tl_tanh(tl.load(f_ptr + row * sf + cols, mask=mask, other=0.0).to(tl.float32))
-            g = _tl_tanh(tl.load(g_ptr + row * sg + cols, mask=mask, other=0.0).to(tl.float32))
+            f = _tanh_f32(tl.load(f_ptr + row * sf + cols, mask=mask, other=0.0).to(tl.float32), USE_PTX_TANH)
+            g = _tanh_f32(tl.load(g_ptr + row * sg + cols, mask=mask, other=0.0).to(tl.float32), USE_PTX_TANH)
             out = (1.0 - f) * h + g * m
             tl.store(out_ptr + row * width + cols, out, mask=mask)
 
@@ -707,17 +801,18 @@ if triton is not None:
         write_dg,
         BLOCK_M: tl.constexpr,
         ROWS: tl.constexpr,
+        USE_PTX_TANH: tl.constexpr = False,
     ):
         """Fused backward of ``(1 - tanh(f_logits)) * h + tanh(g_logits) * m``."""
         row0 = tl.program_id(0).to(tl.int64) * ROWS
-        cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+        cols = tl.max_contiguous(tl.multiple_of(tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M), BLOCK_M), BLOCK_M)
         col_mask = cols < width
         for r in tl.static_range(ROWS):
             row = row0 + r
             mask = col_mask & (row < n_rows)
             dy = tl.load(dy_ptr + row * sdy + cols, mask=mask, other=0.0).to(tl.float32)
             if (write_dh != 0) | (write_df != 0):
-                f = _tl_tanh(tl.load(f_ptr + row * sf + cols, mask=mask, other=0.0).to(tl.float32))
+                f = _tanh_f32(tl.load(f_ptr + row * sf + cols, mask=mask, other=0.0).to(tl.float32), USE_PTX_TANH)
                 if write_dh != 0:
                     dh = dy * (1.0 - f)
                     tl.store(dh_ptr + row * width + cols, dh.to(dh_ptr.dtype.element_ty), mask=mask)
@@ -726,7 +821,7 @@ if triton is not None:
                     df = -dy * h * (1.0 - f * f)
                     tl.store(df_ptr + row * width + cols, df.to(df_ptr.dtype.element_ty), mask=mask)
             if (write_dm != 0) | (write_dg != 0):
-                g = _tl_tanh(tl.load(g_ptr + row * sg + cols, mask=mask, other=0.0).to(tl.float32))
+                g = _tanh_f32(tl.load(g_ptr + row * sg + cols, mask=mask, other=0.0).to(tl.float32), USE_PTX_TANH)
                 if write_dm != 0:
                     dm = dy * g
                     tl.store(dm_ptr + row * width + cols, dm.to(dm_ptr.dtype.element_ty), mask=mask)
@@ -751,15 +846,16 @@ if triton is not None:
         sg,
         eps,
         BLOCK_H: tl.constexpr,
+        USE_PTX_TANH: tl.constexpr = False,
     ):
         """Single-pass fused ``RMSNorm((1 - tanh(f)) * h + tanh(g) * m, w, eps).to(out_dtype)`` for ``H <= 4096``."""
         row = tl.program_id(0).to(tl.int64)
-        offs = tl.arange(0, BLOCK_H)
+        offs = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
         mask = offs < H
         h = tl.load(h_ptr + row * sh + offs, mask=mask, other=0.0).to(tl.float32)
         m = tl.load(m_ptr + row * sm + offs, mask=mask, other=0.0).to(tl.float32)
-        f = _tl_tanh(tl.load(f_ptr + row * sf + offs, mask=mask, other=0.0).to(tl.float32))
-        g = _tl_tanh(tl.load(g_ptr + row * sg + offs, mask=mask, other=0.0).to(tl.float32))
+        f = _tanh_f32(tl.load(f_ptr + row * sf + offs, mask=mask, other=0.0).to(tl.float32), USE_PTX_TANH)
+        g = _tanh_f32(tl.load(g_ptr + row * sg + offs, mask=mask, other=0.0).to(tl.float32), USE_PTX_TANH)
         mixed = (1.0 - f) * h + g * m
         rstd = tl.rsqrt(tl.sum(mixed * mixed, axis=0) / H + eps)
         tl.store(rstd_ptr + row, rstd)
@@ -795,15 +891,16 @@ if triton is not None:
         write_dg,
         write_dw,
         BLOCK_H: tl.constexpr,
+        USE_PTX_TANH: tl.constexpr = False,
     ):
         """Single-pass backward of fused message-gate mix + Gemma-mode RMSNorm + cast for ``H <= 4096``."""
         row = tl.program_id(0).to(tl.int64)
-        offs = tl.arange(0, BLOCK_H)
+        offs = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
         mask = offs < H
         h = tl.load(h_ptr + row * sh + offs, mask=mask, other=0.0).to(tl.float32)
         m = tl.load(m_ptr + row * sm + offs, mask=mask, other=0.0).to(tl.float32)
-        f = _tl_tanh(tl.load(f_ptr + row * sf + offs, mask=mask, other=0.0).to(tl.float32))
-        g = _tl_tanh(tl.load(g_ptr + row * sg + offs, mask=mask, other=0.0).to(tl.float32))
+        f = _tanh_f32(tl.load(f_ptr + row * sf + offs, mask=mask, other=0.0).to(tl.float32), USE_PTX_TANH)
+        g = _tanh_f32(tl.load(g_ptr + row * sg + offs, mask=mask, other=0.0).to(tl.float32), USE_PTX_TANH)
         mixed = (1.0 - f) * h + g * m
         rstd = tl.load(rstd_ptr + row)
         dy = tl.load(dy_ptr + row * sdy + offs, mask=mask, other=0.0).to(tl.float32)
@@ -1106,21 +1203,27 @@ if triton is not None:
         SHARED_H: tl.constexpr,
         MULTI_W: tl.constexpr,
         BLOCK_H: tl.constexpr,
+        H_ALIGN: tl.constexpr = 1,
+        USE_PTX_TANH: tl.constexpr = False,
     ):
         """Fused 3-way (Q, K, V) message-gate mix + Gemma-mode RMSNorm + cast over contiguous ``fg [3, n_rows, 2*H]``."""
         row = tl.program_id(0).to(tl.int64)
         g = tl.program_id(1).to(tl.int64)
         n_i64 = tl.cast(n_rows, tl.int64)
+        if H_ALIGN > 1:
+            H = tl.multiple_of(H, H_ALIGN)
         h_i64 = tl.cast(H, tl.int64)
+        if H_ALIGN > 1:
+            h_i64 = tl.multiple_of(h_i64, H_ALIGN)
         fg_base = g * (n_i64 * (h_i64 * 2)) + row * (h_i64 * 2)
-        offs = tl.arange(0, BLOCK_H)
+        offs = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
         mask = offs < H
 
         h_base = row * sh_t if SHARED_H else (g * sh_g + row * sh_t)
         h = tl.load(h_ptr + h_base + offs, mask=mask, other=0.0).to(tl.float32)
         m = tl.load(m_ptr + row * sm_t + g * sm_g + offs, mask=mask, other=0.0).to(tl.float32)
-        f = _tl_tanh(tl.load(fg_ptr + fg_base + offs, mask=mask, other=0.0).to(tl.float32))
-        mg = _tl_tanh(tl.load(fg_ptr + fg_base + h_i64 + offs, mask=mask, other=0.0).to(tl.float32))
+        f = _tanh_f32(tl.load(fg_ptr + fg_base + offs, mask=mask, other=0.0).to(tl.float32), USE_PTX_TANH)
+        mg = _tanh_f32(tl.load(fg_ptr + fg_base + h_i64 + offs, mask=mask, other=0.0).to(tl.float32), USE_PTX_TANH)
         mixed = (1.0 - f) * h + mg * m
         rstd = tl.rsqrt(tl.sum(mixed * mixed, axis=0) / H + norm_eps)
         tl.store(rstd_out_ptr + g * n_i64 + row, rstd)
@@ -1158,14 +1261,20 @@ if triton is not None:
         SHARED_H: tl.constexpr,
         MULTI_W: tl.constexpr,
         BLOCK_H: tl.constexpr,
+        H_ALIGN: tl.constexpr = 1,
+        USE_PTX_TANH: tl.constexpr = False,
     ):
         """Single-pass backward of 3-way message-gate mix + RMSNorm for ``H <= 1024`` (zero register spilling)."""
         row = tl.program_id(0).to(tl.int64)
         n_i64 = tl.cast(n_rows, tl.int64)
+        if H_ALIGN > 1:
+            H = tl.multiple_of(H, H_ALIGN)
         h_i64 = tl.cast(H, tl.int64)
+        if H_ALIGN > 1:
+            h_i64 = tl.multiple_of(h_i64, H_ALIGN)
         fg_st = h_i64 * 2
         fg_sg = n_i64 * fg_st
-        offs = tl.arange(0, BLOCK_H)
+        offs = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
         mask = offs < H
 
         if SHARED_H:
@@ -1180,8 +1289,10 @@ if triton is not None:
             for g in tl.static_range(3):
                 m = tl.load(m_ptr + row * sm_t + g * sm_g + offs, mask=mask, other=0.0).to(tl.float32)
                 fg_base = g * fg_sg + row * fg_st
-                f = _tl_tanh(tl.load(fg_ptr + fg_base + offs, mask=mask, other=0.0).to(tl.float32))
-                mg = _tl_tanh(tl.load(fg_ptr + fg_base + h_i64 + offs, mask=mask, other=0.0).to(tl.float32))
+                f = _tanh_f32(tl.load(fg_ptr + fg_base + offs, mask=mask, other=0.0).to(tl.float32), USE_PTX_TANH)
+                mg = _tanh_f32(
+                    tl.load(fg_ptr + fg_base + h_i64 + offs, mask=mask, other=0.0).to(tl.float32), USE_PTX_TANH
+                )
                 mixed = (1.0 - f) * h + mg * m
                 rstd = tl.load(rstd_out_ptr + g * n_i64 + row)
                 dy = tl.load(dy_ptr + g * sdy_g + row * sdy_t + offs, mask=mask, other=0.0).to(tl.float32)
@@ -1220,8 +1331,8 @@ if triton is not None:
             h = tl.load(h_ptr + g * sh_g + row * sh_t + offs, mask=mask, other=0.0).to(tl.float32)
             m = tl.load(m_ptr + row * sm_t + g * sm_g + offs, mask=mask, other=0.0).to(tl.float32)
             fg_base = g * fg_sg + row * fg_st
-            f = _tl_tanh(tl.load(fg_ptr + fg_base + offs, mask=mask, other=0.0).to(tl.float32))
-            mg = _tl_tanh(tl.load(fg_ptr + fg_base + h_i64 + offs, mask=mask, other=0.0).to(tl.float32))
+            f = _tanh_f32(tl.load(fg_ptr + fg_base + offs, mask=mask, other=0.0).to(tl.float32), USE_PTX_TANH)
+            mg = _tanh_f32(tl.load(fg_ptr + fg_base + h_i64 + offs, mask=mask, other=0.0).to(tl.float32), USE_PTX_TANH)
             mixed = (1.0 - f) * h + mg * m
             rstd = tl.load(rstd_out_ptr + g * n_i64 + row)
             dy = tl.load(dy_ptr + g * sdy_g + row * sdy_t + offs, mask=mask, other=0.0).to(tl.float32)
@@ -1278,13 +1389,19 @@ if triton is not None:
         SHARED_H: tl.constexpr,
         MULTI_W: tl.constexpr,
         BLOCK_H: tl.constexpr,
+        H_ALIGN: tl.constexpr = 1,
+        USE_PTX_TANH: tl.constexpr = False,
     ):
         """Zero-spill tiled 3-way mix + RMSNorm backward over ``grid=(n_rows, 3)`` for ``H > 1024``: keeps live
         register footprint under 16 KiB/CTA (512-wide slabs, 4 warps) and hoists the reduction out of the H loop."""
         row = tl.program_id(0).to(tl.int64)
         g = tl.program_id(1).to(tl.int64)
         n_i64 = tl.cast(n_rows, tl.int64)
+        if H_ALIGN > 1:
+            H = tl.multiple_of(H, H_ALIGN)
         h_i64 = tl.cast(H, tl.int64)
+        if H_ALIGN > 1:
+            h_i64 = tl.multiple_of(h_i64, H_ALIGN)
         fg_st = h_i64 * 2
         fg_sg = n_i64 * fg_st
         fg_base = g * fg_sg + row * fg_st
@@ -1296,12 +1413,12 @@ if triton is not None:
 
         dot_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
         for h0 in range(0, H, BLOCK_H):
-            offs = h0 + tl.arange(0, BLOCK_H)
+            offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
             mask = offs < H
             h = tl.load(h_ptr + h_base + offs, mask=mask, other=0.0).to(tl.float32)
             m = tl.load(m_ptr + m_base + offs, mask=mask, other=0.0).to(tl.float32)
-            f = _tl_tanh(tl.load(fg_ptr + fg_base + offs, mask=mask, other=0.0).to(tl.float32))
-            mg = _tl_tanh(tl.load(fg_ptr + fg_base + h_i64 + offs, mask=mask, other=0.0).to(tl.float32))
+            f = _tanh_f32(tl.load(fg_ptr + fg_base + offs, mask=mask, other=0.0).to(tl.float32), USE_PTX_TANH)
+            mg = _tanh_f32(tl.load(fg_ptr + fg_base + h_i64 + offs, mask=mask, other=0.0).to(tl.float32), USE_PTX_TANH)
             mixed = (1.0 - f) * h + mg * m
             dy = tl.load(dy_ptr + dy_base + offs, mask=mask, other=0.0).to(tl.float32)
             if WRITE_DW:
@@ -1313,12 +1430,14 @@ if triton is not None:
         if WRITE_DH or WRITE_DM or WRITE_DFG:
             coeff = (rstd * rstd * rstd) * (tl.sum(dot_acc, axis=0) / H)
             for h0 in range(0, H, BLOCK_H):
-                offs = h0 + tl.arange(0, BLOCK_H)
+                offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
                 mask = offs < H
                 h = tl.load(h_ptr + h_base + offs, mask=mask, other=0.0).to(tl.float32)
                 m = tl.load(m_ptr + m_base + offs, mask=mask, other=0.0).to(tl.float32)
-                f = _tl_tanh(tl.load(fg_ptr + fg_base + offs, mask=mask, other=0.0).to(tl.float32))
-                mg = _tl_tanh(tl.load(fg_ptr + fg_base + h_i64 + offs, mask=mask, other=0.0).to(tl.float32))
+                f = _tanh_f32(tl.load(fg_ptr + fg_base + offs, mask=mask, other=0.0).to(tl.float32), USE_PTX_TANH)
+                mg = _tanh_f32(
+                    tl.load(fg_ptr + fg_base + h_i64 + offs, mask=mask, other=0.0).to(tl.float32), USE_PTX_TANH
+                )
                 mixed = (1.0 - f) * h + mg * m
                 dy = tl.load(dy_ptr + dy_base + offs, mask=mask, other=0.0).to(tl.float32)
                 w = tl.load(w_ptr + w_base + offs, mask=mask, other=0.0).to(tl.float32)
@@ -1609,6 +1728,8 @@ class _Inkling2L2ClipFn(torch.autograd.Function):
                 HAS_LOG_SCALE=has_log,
                 BLOCK_D=block_d,
                 ROWS=rows,
+                ST_X_ALIGN=_align_hint(st_x),
+                D_ALIGN=_align_hint(head_dim),
                 num_warps=4,
             )
 
@@ -1674,6 +1795,8 @@ class _Inkling2L2ClipFn(torch.autograd.Function):
             HAS_LOG_SCALE=has_log,
             BLOCK_D=block_d,
             ROWS=rows,
+            ST_X_ALIGN=_align_hint(ctx.st_x),
+            D_ALIGN=_align_hint(head_dim),
             num_warps=4,
         )
 
@@ -1692,6 +1815,8 @@ class _Inkling2L2ClipFn(torch.autograd.Function):
                 ctx.st_x,
                 rows_per_tile,
                 BLOCK_D=block_d,
+                ST_X_ALIGN=_align_hint(ctx.st_x),
+                D_ALIGN=_align_hint(head_dim),
                 num_warps=4,
             )
             ds = ds_partial.sum(dim=0).to(ctx.scale_dtype)
@@ -1719,6 +1844,9 @@ class _Inkling2SigmoidMulFn(torch.autograd.Function):
                 sg,
                 BLOCK_M=_ELEM_BLOCK,
                 ROWS=_ELEM_ROWS,
+                WIDTH_ALIGN=_align_hint(width),
+                SX_ALIGN=_align_hint(sx),
+                SG_ALIGN=_align_hint(sg),
                 num_warps=4,
             )
         ctx.save_for_backward(attn_output, gate_logits)
@@ -1755,6 +1883,10 @@ class _Inkling2SigmoidMulFn(torch.autograd.Function):
                 WRITE_DG=needs_g,
                 BLOCK_M=_ELEM_BLOCK,
                 ROWS=_ELEM_ROWS,
+                WIDTH_ALIGN=_align_hint(width),
+                SX_ALIGN=_align_hint(sx),
+                SG_ALIGN=_align_hint(sg),
+                SDY_ALIGN=_align_hint(sdy),
                 num_warps=4,
             )
         return (None if dx is None else dx.view(shape)), (None if dg is None else dg.view(shape))
@@ -1910,6 +2042,7 @@ class _Inkling2MessageGateMixFn(torch.autograd.Function):
                 sg,
                 BLOCK_M=_ELEM_BLOCK,
                 ROWS=_ELEM_ROWS,
+                USE_PTX_TANH=_use_sm90_tanh_approx(h2d.device),
                 num_warps=4,
             )
         ctx.save_for_backward(hidden_states, message, forget_logits, message_logits)
@@ -1958,6 +2091,7 @@ class _Inkling2MessageGateMixFn(torch.autograd.Function):
                 int(needs_g),
                 BLOCK_M=_ELEM_BLOCK,
                 ROWS=_ELEM_ROWS,
+                USE_PTX_TANH=_use_sm90_tanh_approx(h.device),
                 num_warps=4,
             )
         return (
@@ -2007,6 +2141,7 @@ class _Inkling2MessageGateMixRMSNormFn(torch.autograd.Function):
                 sg,
                 float(eps),
                 BLOCK_H=block_h,
+                USE_PTX_TANH=_use_sm90_tanh_approx(h2d.device),
                 num_warps=num_warps,
             )
         ctx.save_for_backward(hidden_states, message, forget_logits, message_logits, w, rstd)
@@ -2060,6 +2195,7 @@ class _Inkling2MessageGateMixRMSNormFn(torch.autograd.Function):
                 int(needs_g),
                 int(needs_w),
                 BLOCK_H=block_h,
+                USE_PTX_TANH=_use_sm90_tanh_approx(h.device),
                 num_warps=num_warps,
             )
         dw = (
@@ -2400,6 +2536,8 @@ class _Inkling2BatchedQKVMessageGateFn(torch.autograd.Function):
                 SHARED_H=shared_h,
                 MULTI_W=multi_w,
                 BLOCK_H=block_h,
+                H_ALIGN=_align_hint(hidden),
+                USE_PTX_TANH=_use_sm90_tanh_approx(device),
                 num_warps=num_warps,
             )
         else:
@@ -2507,6 +2645,8 @@ class _Inkling2BatchedQKVMessageGateFn(torch.autograd.Function):
                 SHARED_H=shared_h,
                 MULTI_W=multi_w,
                 BLOCK_H=_NORM_BLOCK_H,
+                H_ALIGN=_align_hint(hidden),
+                USE_PTX_TANH=_use_sm90_tanh_approx(device),
                 num_warps=4,
             )
         else:
@@ -2539,6 +2679,8 @@ class _Inkling2BatchedQKVMessageGateFn(torch.autograd.Function):
                 SHARED_H=shared_h,
                 MULTI_W=multi_w,
                 BLOCK_H=block_h,
+                H_ALIGN=_align_hint(hidden),
+                USE_PTX_TANH=_use_sm90_tanh_approx(device),
                 num_warps=num_warps,
             )
 

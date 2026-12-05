@@ -13,6 +13,7 @@ def _positions(*lengths: int) -> torch.Tensor:
 
 @pytest.mark.parametrize("lengths", [(12,), (3, 3, 3, 3), (2, 6, 4)])
 def test_prefetched_plan_matches_eager_without_second_host_read(lengths, monkeypatch):
+    monkeypatch.setenv("HALO_INKLING2_FULL_ATTENTION_GRAPHS", "1")
     position_ids = _positions(*lengths)
     eager = relative._distant_doc_plan(position_ids.clone(), 3, 2, 12)
     labels = torch.zeros_like(position_ids)
@@ -34,6 +35,7 @@ def test_prefetched_plan_matches_eager_without_second_host_read(lengths, monkeyp
 
 
 def test_full_attention_signature_uses_sizes_but_replays_live_descriptors(monkeypatch):
+    monkeypatch.setenv("HALO_INKLING2_FULL_ATTENTION_GRAPHS", "1")
     monkeypatch.setattr(
         relative,
         "_resolve_distant_flash_backend",

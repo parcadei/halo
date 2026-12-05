@@ -44,9 +44,17 @@ _GATHER_ROWS = 4
 _GATHER_BLOCK_K = 256
 
 
+def _align_hint(n: int) -> int:
+    if n % 16 == 0:
+        return 16
+    if n % 8 == 0:
+        return 8
+    return 1
+
+
 if triton is not None:
 
-    @triton.jit(do_not_specialize=["n_rows", "src_stride_0"])
+    @triton.jit(do_not_specialize=["n_rows"])
     def _gather_rows_i32_kernel(
         src_ptr,
         idx_ptr,
@@ -56,20 +64,32 @@ if triton is not None:
         src_stride_0,
         ROWS: tl.constexpr,
         BLOCK_K: tl.constexpr,
+        SRC_STRIDE_ALIGN: tl.constexpr = 1,
+        WIDTH_ALIGN: tl.constexpr = 1,
     ):
         """Coalesced 128-bit ``int32``-indexed row gather (eliminates ``int32 -> int64`` cast kernels before QuACK)."""
         row_offs = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
-        col_offs = tl.program_id(1) * BLOCK_K + tl.arange(0, BLOCK_K)
+        col_offs = tl.max_contiguous(
+            tl.multiple_of(tl.program_id(1) * BLOCK_K + tl.arange(0, BLOCK_K), BLOCK_K), BLOCK_K
+        )
+        if WIDTH_ALIGN > 1:
+            width = tl.multiple_of(width, WIDTH_ALIGN)
+        src_stride_i64 = tl.cast(src_stride_0, tl.int64)
+        if SRC_STRIDE_ALIGN > 1:
+            src_stride_i64 = tl.multiple_of(src_stride_i64, SRC_STRIDE_ALIGN)
+        width_i64 = tl.cast(width, tl.int64)
+        if WIDTH_ALIGN > 1:
+            width_i64 = tl.multiple_of(width_i64, WIDTH_ALIGN)
         row_mask = row_offs < n_rows
         col_mask = col_offs < width
         src_rows = tl.load(idx_ptr + row_offs, mask=row_mask, other=0).to(tl.int64)
         mask = row_mask[:, None] & col_mask[None, :]
         vals = tl.load(
-            src_ptr + src_rows[:, None] * tl.cast(src_stride_0, tl.int64) + col_offs[None, :],
+            src_ptr + src_rows[:, None] * src_stride_i64 + col_offs[None, :],
             mask=mask,
             other=0.0,
         )
-        tl.store(out_ptr + row_offs[:, None] * tl.cast(width, tl.int64) + col_offs[None, :], vals, mask=mask)
+        tl.store(out_ptr + row_offs[:, None] * width_i64 + col_offs[None, :], vals, mask=mask)
 
 
 def gather_rows_i32(src: torch.Tensor, idx_i32: torch.Tensor) -> torch.Tensor:
@@ -101,6 +121,8 @@ def gather_rows_i32(src: torch.Tensor, idx_i32: torch.Tensor) -> torch.Tensor:
             src.stride(0),
             ROWS=_GATHER_ROWS,
             BLOCK_K=_GATHER_BLOCK_K,
+            SRC_STRIDE_ALIGN=_align_hint(src.stride(0)),
+            WIDTH_ALIGN=_align_hint(width),
             num_warps=4,
         )
         return out

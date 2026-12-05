@@ -200,7 +200,7 @@ _EMPTY_DISTANT_PLAN = _DistantDocPlan("none", None, None, None, 0, 0)
 
 
 def inkling2_full_attention_graphs_enabled() -> bool:
-    return env_flag("HALO_INKLING2_FULL_ATTENTION_GRAPHS", default=True)
+    return env_flag("HALO_INKLING2_FULL_ATTENTION_GRAPHS", default=False)
 
 
 def inkling2_position_cache_version(position_ids: torch.Tensor) -> int | None:
