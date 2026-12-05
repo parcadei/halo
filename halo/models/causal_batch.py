@@ -1,5 +1,6 @@
 """CPU-prepared targets and live attention layout checks for causal SFT."""
 
+import weakref
 from collections.abc import Mapping
 
 import torch
@@ -9,7 +10,47 @@ from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 CAUSAL_BATCH_KEY = "halo_causal_batch"
+_SEAL_KEY = "_seal"
 _LAYOUT_FIELDS = ("attention_mask", "position_ids", "cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k")
+
+
+def _sig(t: torch.Tensor):
+    return (t._version, t.shape, t.stride(), t.data_ptr())
+
+
+class _CausalTargetSeal:
+    def __init__(self, *ts: torch.Tensor):
+        self._e = tuple((weakref.ref(t), _sig(t)) for t in ts)
+
+    def matches(self, *ts: torch.Tensor) -> bool:
+        return all(r() is t and _sig(t) == s for (r, s), t in zip(self._e, ts, strict=True))
+
+    def __reduce__(self):
+        return (type(None), ())
+
+
+def _to_device(v, dev, nb: bool):
+    if isinstance(v, torch.Tensor):
+        return v.to(dev, non_blocking=nb)
+    if isinstance(v, Mapping):
+        return {k: _to_device(x, dev, nb) for k, x in v.items()}
+    return type(v)(_to_device(x, dev, nb) for x in v) if isinstance(v, (tuple, list)) else v
+
+
+class _CausalBatch(dict):
+    def to(self, device, non_blocking: bool = False):
+        lbl, ids, meta = self.get("labels"), self.get("input_ids"), self.get(CAUSAL_BATCH_KEY)
+        on_cpu = isinstance(lbl, torch.Tensor) and lbl.device.type == "cpu"
+        ok = on_cpu and self.get("shift_labels") is None and resolve_causal_targets(meta, lbl, ids, LABEL_IGNORE_INDEX)
+        moved = _CausalBatch({k: _to_device(v, device, non_blocking) for k, v in self.items()})
+        if isinstance(m := moved.get(CAUSAL_BATCH_KEY), dict):
+            if ok:
+                lbl_m = moved["labels"]
+                m["labels_version"] = lbl_m._version
+                m[_SEAL_KEY] = _CausalTargetSeal(lbl_m, m["shifted"], m["valid_idx"])
+            elif on_cpu or moved.get("labels") is not lbl:
+                m.pop(_SEAL_KEY, None)
+        return moved
 
 
 def causal_batch_metadata_enabled() -> bool:
@@ -82,8 +123,9 @@ class CausalBatchCollator:
             "shifted": shifted,
             "valid_idx": valid_idx,
             "labels_version": labels._version,
+            _SEAL_KEY: _CausalTargetSeal(labels, shifted, valid_idx),
         }
-        return batch
+        return _CausalBatch(batch)
 
 
 def resolve_causal_targets(
@@ -103,7 +145,7 @@ def resolve_causal_targets(
         or ignore_index != LABEL_IGNORE_INDEX
     ):
         return None
-    expected_version = 0 if labels.is_cuda else metadata.get("labels_version")
+    expected_version = 0 if (labels.is_cuda or labels.is_pinned()) else metadata.get("labels_version")
     if type(expected_version) is not int or labels._version != expected_version:
         return None
     shifted, valid_idx = metadata.get("shifted"), metadata.get("valid_idx")
@@ -121,6 +163,8 @@ def resolve_causal_targets(
         or not valid_idx.is_contiguous()
     ):
         return None
+    if isinstance(seal := metadata.get(_SEAL_KEY), _CausalTargetSeal) and seal.matches(labels, shifted, valid_idx):
+        return shifted, valid_idx
     if not torch.equal(shifted[:, :-1], labels[:, 1:]) or not bool((shifted[:, -1] == ignore_index).all()):
         return None
     # Compare the full index set before any gather, including order, bounds and completeness.

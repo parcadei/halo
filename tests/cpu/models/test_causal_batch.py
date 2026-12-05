@@ -1,7 +1,10 @@
 """Collator metadata and the fixed buffer used by causal graph replay."""
 
+import pickle
+
 import pytest
 import torch
+from accelerate.utils.operations import send_to_device
 from torch.nn import functional as F
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
@@ -106,3 +109,107 @@ def test_device_header_reuses_addresses_for_changing_loss_masks():
             torch.testing.assert_close(targets[:-1], labels[0, 1:], rtol=0, atol=0)
             assert targets[-1] == LABEL_IGNORE_INDEX
             torch.testing.assert_close(positions, torch.arange(17).view_as(positions), rtol=0, atol=0)
+
+
+def test_fast_path_skips_sync_validation_for_collated_and_transferred_batches(monkeypatch):
+    ids = torch.arange(34).view(2, 17)
+    labels = ids.clone()
+    labels[:, ::4] = LABEL_IGNORE_INDEX
+    batch = CausalBatchCollator(lambda _: {"input_ids": ids, "labels": labels})([])
+
+    # Simulate CPU->CUDA transfer producing fresh tensor objects on device.
+    orig_to = torch.Tensor.to
+    monkeypatch.setattr(torch.Tensor, "to", lambda self, *a, **kw: orig_to(self, *a, **kw).clone())
+    moved = send_to_device(batch, torch.device("cpu"))
+    monkeypatch.setattr(torch.Tensor, "to", orig_to)
+    assert moved["labels"] is not batch["labels"]
+
+    # Simulate DataLoader worker IPC (pickle drops weakref seal) followed by transfer.
+    unpickled = pickle.loads(pickle.dumps(batch))
+    transferred_ipc = send_to_device(unpickled, torch.device("cpu"))
+
+    def _forbid(*_args, **_kwargs):
+        raise AssertionError("synchronizing validation should be skipped on sealed fast path")
+
+    monkeypatch.setattr(torch, "equal", _forbid)
+    monkeypatch.setattr(torch.Tensor, "nonzero", _forbid)
+
+    for candidate in (batch, moved, transferred_ipc):
+        resolved = resolve_causal_targets(
+            candidate[CAUSAL_BATCH_KEY], candidate["labels"], candidate["input_ids"], LABEL_IGNORE_INDEX
+        )
+        assert resolved is not None
+        shifted, valid_idx = resolved
+        expected = F.pad(candidate["labels"], (0, 1), value=LABEL_IGNORE_INDEX)[:, 1:]
+        assert shifted.shape == expected.shape and valid_idx.numel() == int((expected != LABEL_IGNORE_INDEX).sum())
+
+
+def test_fast_path_falls_back_on_foreign_mutated_replaced_or_sliced_tensors(monkeypatch):
+    ids = torch.arange(34).view(2, 17)
+    labels = torch.where(ids % 5 == 0, LABEL_IGNORE_INDEX, ids)  # _version == 0 so replacements reach seal check
+    batch = CausalBatchCollator(lambda _: {"input_ids": ids, "labels": labels})([])
+    meta = batch[CAUSAL_BATCH_KEY]
+
+    real_equal = torch.equal
+    calls = 0
+
+    def _spy_equal(a, b):
+        nonlocal calls
+        calls += 1
+        return real_equal(a, b)
+
+    monkeypatch.setattr(torch, "equal", _spy_equal)
+
+    # Foreign dict (no seal) and forged seal must fall back to full validation.
+    foreign = {"shifted": meta["shifted"], "valid_idx": meta["valid_idx"], "labels_version": meta["labels_version"]}
+    assert resolve_causal_targets(foreign, labels, ids, LABEL_IGNORE_INDEX) is not None
+    assert calls > 0
+
+    calls = 0
+    forged = dict(meta, _seal=object())
+    assert resolve_causal_targets(forged, labels, ids, LABEL_IGNORE_INDEX) is not None
+    assert calls > 0
+
+    # Replaced, reordered, and view tensors must fall back and reject mismatched labels.
+    for bad_labels in (labels.flip(0), labels.flip(1), torch.full_like(labels, LABEL_IGNORE_INDEX)):
+        calls = 0
+        assert resolve_causal_targets(meta, bad_labels, ids, LABEL_IGNORE_INDEX) is None
+        assert calls > 0
+
+    calls = 0
+    assert resolve_causal_targets(meta, labels.view_as(labels), ids, LABEL_IGNORE_INDEX) is not None
+    assert calls > 0
+
+    # Mutated shifted / valid_idx in place must fall back and reject.
+    lbl_s = labels.clone()
+    meta_s = CausalBatchCollator(lambda _: {"input_ids": ids, "labels": lbl_s})([])[CAUSAL_BATCH_KEY]
+    meta_s["shifted"][0, 0] = 999
+    calls = 0
+    assert resolve_causal_targets(meta_s, lbl_s, ids, LABEL_IGNORE_INDEX) is None
+    assert calls > 0
+
+    lbl_v = labels.clone()
+    meta_v = CausalBatchCollator(lambda _: {"input_ids": ids, "labels": lbl_v})([])[CAUSAL_BATCH_KEY]
+    meta_v["valid_idx"][0] = 999
+    calls = 0
+    assert resolve_causal_targets(meta_v, lbl_v, ids, LABEL_IGNORE_INDEX) is None
+    assert calls > 0
+
+    # Storage swap without changing Python object identity must reject.
+    swap_labels = ids.clone()
+    swap_meta = CausalBatchCollator(lambda _: {"input_ids": ids, "labels": swap_labels})([])[CAUSAL_BATCH_KEY]
+    other = torch.full_like(swap_labels, LABEL_IGNORE_INDEX)
+    swap_labels.set_(other.untyped_storage(), 0, swap_labels.shape, swap_labels.stride())
+    assert resolve_causal_targets(swap_meta, swap_labels, ids, LABEL_IGNORE_INDEX) is None
+
+    # Pre-transfer CPU mutation must prevent sealing during batch.to().
+    tampered = CausalBatchCollator(lambda _: {"input_ids": ids, "labels": ids.clone()})([])
+    tampered["labels"][0, 1] = 999
+    moved_tampered = send_to_device(tampered, torch.device("cpu"))
+    assert "_seal" not in moved_tampered[CAUSAL_BATCH_KEY]
+    assert (
+        resolve_causal_targets(
+            moved_tampered[CAUSAL_BATCH_KEY], moved_tampered["labels"], moved_tampered["input_ids"], LABEL_IGNORE_INDEX
+        )
+        is None
+    )
