@@ -195,11 +195,10 @@ if triton is not None:
         ffn2 = (u_mid * w_ffn2).to(ffn2_ptr.dtype.element_ty)
         tl.store(ffn2_ptr + base, ffn2, mask=mask, eviction_policy="evict_first")
 
-        # Match HF router BF16 rounding: round both router.norm(res_mid) and (* router.scale) before scalar_root_size.
+        # Round router.norm(res_mid) in-register before applying router.scale * scalar_root_size.
         w_router = tl.load(w_router_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         u_mid_q = u_mid.to(router_ptr.dtype.element_ty).to(tl.float32)
-        scaled = (u_mid_q * w_router).to(router_ptr.dtype.element_ty).to(tl.float32)
-        router_in = (scaled * scalar_root_size).to(router_ptr.dtype.element_ty)
+        router_in = (u_mid_q * w_router * scalar_root_size).to(router_ptr.dtype.element_ty)
         tl.store(router_ptr + base, router_in, mask=mask, eviction_policy="evict_first")
 
         if SAVE_RSTD:
@@ -776,32 +775,35 @@ if triton is not None:
         seq64 = zero64 + seq_len
         hq64 = zero64 + h_q
         hkv64 = zero64 + h_kv
-        d64 = zero64 + head_dim
-        if D_ALIGNED:
-            d64 = tl.multiple_of(d64, 16)
+        if D_ALIGNED:  # noqa: SIM108 - Triton constexpr branch pruning
+            d_h = tl.multiple_of(head_dim, 16)
+        else:
+            d_h = head_dim
+        d64 = zero64 + d_h
         half_d = head_dim // 2
-        half_d64 = zero64 + half_d
-        if HALF_D_ALIGNED:
-            half_d64 = tl.multiple_of(half_d64, 16)
-        cos_b_s = zero64 + cos_b_stride
-        cos_s_s = zero64 + cos_s_stride
-        sin_b_s = zero64 + sin_b_stride
-        sin_s_s = zero64 + sin_s_stride
+        if HALF_D_ALIGNED:  # noqa: SIM108 - Triton constexpr branch pruning
+            half_d_h = tl.multiple_of(half_d, 16)
+        else:
+            half_d_h = half_d
+        half_d64 = zero64 + half_d_h
         if COS_SIN_ALIGNED:
-            cos_b_s = tl.multiple_of(cos_b_s, 16)
-            cos_s_s = tl.multiple_of(cos_s_s, 16)
-            sin_b_s = tl.multiple_of(sin_b_s, 16)
-            sin_s_s = tl.multiple_of(sin_s_s, 16)
+            cos_b_s = zero64 + tl.multiple_of(cos_b_stride, 16)
+            cos_s_s = zero64 + tl.multiple_of(cos_s_stride, 16)
+            sin_b_s = zero64 + tl.multiple_of(sin_b_stride, 16)
+            sin_s_s = zero64 + tl.multiple_of(sin_s_stride, 16)
+        else:
+            cos_b_s = zero64 + cos_b_stride
+            cos_s_s = zero64 + cos_s_stride
+            sin_b_s = zero64 + sin_b_stride
+            sin_s_s = zero64 + sin_s_stride
         if BATCH_ONE:
             b = tl.zeros((BLOCK_T,), dtype=tl.int64)
             s = t64
         else:
             b = t64 // seq64
             s = t64 % seq64
-        offs = tl.max_contiguous(tl.arange(0, BLOCK_HALF_D), BLOCK_HALF_D)
+        offs = tl.arange(0, BLOCK_HALF_D)
         d_mask = offs < half_d
-        if HALF_D_ALIGNED:
-            d_mask = tl.max_constancy(d_mask, 16)
         if EXACT_HALF_D:  # noqa: SIM108 - Triton constexpr branch pruning
             mask_2d = t_mask[:, None]
         else:
@@ -1024,45 +1026,49 @@ if triton is not None:
         seq64 = zero64 + seq_len
         hq64 = zero64 + h_q
         hkv64 = zero64 + h_kv
-        d64 = zero64 + head_dim
-        if D_ALIGNED:
-            d64 = tl.multiple_of(d64, 16)
+        if D_ALIGNED:  # noqa: SIM108 - Triton constexpr branch pruning
+            d_h = tl.multiple_of(head_dim, 16)
+        else:
+            d_h = head_dim
+        d64 = zero64 + d_h
         half_d = head_dim // 2
-        half_d64 = zero64 + half_d
-        if HALF_D_ALIGNED:
-            half_d64 = tl.multiple_of(half_d64, 16)
-        cos_b_s = zero64 + cos_b_stride
-        cos_s_s = zero64 + cos_s_stride
-        sin_b_s = zero64 + sin_b_stride
-        sin_s_s = zero64 + sin_s_stride
+        if HALF_D_ALIGNED:  # noqa: SIM108 - Triton constexpr branch pruning
+            half_d_h = tl.multiple_of(half_d, 16)
+        else:
+            half_d_h = half_d
+        half_d64 = zero64 + half_d_h
         if COS_SIN_ALIGNED:
-            cos_b_s = tl.multiple_of(cos_b_s, 16)
-            cos_s_s = tl.multiple_of(cos_s_s, 16)
-            sin_b_s = tl.multiple_of(sin_b_s, 16)
-            sin_s_s = tl.multiple_of(sin_s_s, 16)
-        dq_bs = zero64 + dq_b_stride
-        dq_hs = zero64 + dq_h_stride
-        dq_ss = zero64 + dq_s_stride
-        dk_bs = zero64 + dk_b_stride
-        dk_hs = zero64 + dk_h_stride
-        dk_ss = zero64 + dk_s_stride
-        dv_bs = zero64 + dv_b_stride
-        dv_hs = zero64 + dv_h_stride
-        dv_ss = zero64 + dv_s_stride
+            cos_b_s = zero64 + tl.multiple_of(cos_b_stride, 16)
+            cos_s_s = zero64 + tl.multiple_of(cos_s_stride, 16)
+            sin_b_s = zero64 + tl.multiple_of(sin_b_stride, 16)
+            sin_s_s = zero64 + tl.multiple_of(sin_s_stride, 16)
+        else:
+            cos_b_s = zero64 + cos_b_stride
+            cos_s_s = zero64 + cos_s_stride
+            sin_b_s = zero64 + sin_b_stride
+            sin_s_s = zero64 + sin_s_stride
         if OUT_STRIDES_ALIGNED:
-            dq_bs = tl.multiple_of(dq_bs, 16)
-            dq_hs = tl.multiple_of(dq_hs, 16)
-            dq_ss = tl.multiple_of(dq_ss, 16)
-            dk_bs = tl.multiple_of(dk_bs, 16)
-            dk_hs = tl.multiple_of(dk_hs, 16)
-            dk_ss = tl.multiple_of(dk_ss, 16)
-            dv_bs = tl.multiple_of(dv_bs, 16)
-            dv_hs = tl.multiple_of(dv_hs, 16)
-            dv_ss = tl.multiple_of(dv_ss, 16)
-        offs = tl.max_contiguous(tl.arange(0, BLOCK_HALF_D), BLOCK_HALF_D)
+            dq_bs = zero64 + tl.multiple_of(dq_b_stride, 16)
+            dq_hs = zero64 + tl.multiple_of(dq_h_stride, 16)
+            dq_ss = zero64 + tl.multiple_of(dq_s_stride, 16)
+            dk_bs = zero64 + tl.multiple_of(dk_b_stride, 16)
+            dk_hs = zero64 + tl.multiple_of(dk_h_stride, 16)
+            dk_ss = zero64 + tl.multiple_of(dk_s_stride, 16)
+            dv_bs = zero64 + tl.multiple_of(dv_b_stride, 16)
+            dv_hs = zero64 + tl.multiple_of(dv_h_stride, 16)
+            dv_ss = zero64 + tl.multiple_of(dv_s_stride, 16)
+        else:
+            dq_bs = zero64 + dq_b_stride
+            dq_hs = zero64 + dq_h_stride
+            dq_ss = zero64 + dq_s_stride
+            dk_bs = zero64 + dk_b_stride
+            dk_hs = zero64 + dk_h_stride
+            dk_ss = zero64 + dk_s_stride
+            dv_bs = zero64 + dv_b_stride
+            dv_hs = zero64 + dv_h_stride
+            dv_ss = zero64 + dv_s_stride
+        offs = tl.arange(0, BLOCK_HALF_D)
         d_mask = offs < half_d
-        if HALF_D_ALIGNED:
-            d_mask = tl.max_constancy(d_mask, 16)
         inv_d = 1.0 / head_dim
         t_lane = tl.arange(0, BLOCK_T)
         n_t_blocks = (n_tokens + BLOCK_T - 1) // BLOCK_T
@@ -1655,13 +1661,14 @@ if triton is not None:
         zero64 = tl.full((), 0, tl.int64)
         cta_id = tl.program_id(0)
         cta64 = zero64 + cta_id
-        e64 = zero64 + num_experts
+        if E_ALIGNED:  # noqa: SIM108 - Triton constexpr branch pruning
+            e_h = tl.multiple_of(num_experts, 16)
+        else:
+            e_h = num_experts
+        e64 = zero64 + e_h
         k64 = zero64 + top_k
-        e_offs = tl.max_contiguous(tl.arange(0, BLOCK_E), BLOCK_E)
+        e_offs = tl.arange(0, BLOCK_E)
         e_mask = e_offs < num_experts
-        if E_ALIGNED:
-            e64 = tl.multiple_of(e64, 16)
-            e_mask = tl.max_constancy(e_mask, 16)
         k_offs = tl.arange(0, BLOCK_K)
         k_mask = k_offs < top_k
 
@@ -1701,19 +1708,15 @@ if triton is not None:
         num_rows,
         dim,
         n_col_blocks,
-        DIM_ALIGNED: tl.constexpr,
         BLOCK_R: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
         zero64 = tl.full((), 0, tl.int64)
         g = zero64 + (pid // n_col_blocks)
         cb = pid % n_col_blocks
-        cols = tl.max_contiguous(cb * BLOCK_D + tl.arange(0, BLOCK_D), BLOCK_D)
+        cols = cb * BLOCK_D + tl.arange(0, BLOCK_D)
         c_mask = cols < dim
         dim64 = zero64 + dim
-        if DIM_ALIGNED:
-            dim64 = tl.multiple_of(dim64, 16)
-            c_mask = tl.max_constancy(c_mask, 16)
         rows64 = zero64 + num_rows
         plane_base = g * rows64 * dim64
         acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
@@ -1737,7 +1740,6 @@ if triton is not None:
         n_groups,
         n_col_blocks,
         HAS_SCALAR: tl.constexpr,
-        DIM_ALIGNED: tl.constexpr,
         BLOCK_R: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
@@ -1755,13 +1757,9 @@ if triton is not None:
                     acc_s = acc_s + vals
                 tl.store(d_scalar_ptr, tl.sum(acc_s, axis=0).to(d_scalar_ptr.dtype.element_ty))
             else:
-                _reduce_plane_col_block(
-                    pdw_ptr, out_ptr, pid, num_rows, dim, n_col_blocks, DIM_ALIGNED, BLOCK_R, BLOCK_D
-                )
+                _reduce_plane_col_block(pdw_ptr, out_ptr, pid, num_rows, dim, n_col_blocks, BLOCK_R, BLOCK_D)
         else:
-            _reduce_plane_col_block(
-                pdw_ptr, out_ptr, pid, num_rows, dim, n_col_blocks, DIM_ALIGNED, BLOCK_R, BLOCK_D
-            )
+            _reduce_plane_col_block(pdw_ptr, out_ptr, pid, num_rows, dim, n_col_blocks, BLOCK_R, BLOCK_D)
 
     @triton.jit(do_not_specialize=["rows_q", "rows_k", "dim", "n_col_blocks"])
     def _reduce_qk_partials_kernel(
@@ -1775,7 +1773,6 @@ if triton is not None:
         n_col_blocks,
         HAS_Q: tl.constexpr,
         HAS_K: tl.constexpr,
-        DIM_ALIGNED: tl.constexpr,
         BLOCK_R: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
@@ -1783,15 +1780,11 @@ if triton is not None:
         zero64 = tl.full((), 0, tl.int64)
         pid = tl.program_id(0)
         dim64 = zero64 + dim
-        if DIM_ALIGNED:
-            dim64 = tl.multiple_of(dim64, 16)
         r_lane = tl.arange(0, BLOCK_R)
         if HAS_Q and HAS_K:
             if pid < n_col_blocks:
-                cols = tl.max_contiguous(pid * BLOCK_D + tl.arange(0, BLOCK_D), BLOCK_D)
+                cols = pid * BLOCK_D + tl.arange(0, BLOCK_D)
                 c_mask = cols < dim
-                if DIM_ALIGNED:
-                    c_mask = tl.max_constancy(c_mask, 16)
                 acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
                 for r0 in range(0, rows_q, BLOCK_R):
                     r = r0 + r_lane
@@ -1805,10 +1798,8 @@ if triton is not None:
                     acc = acc + tl.sum(tile, axis=0)
                 tl.store(dwq_ptr + cols, acc.to(dwq_ptr.dtype.element_ty), mask=c_mask)
             else:
-                cols = tl.max_contiguous((pid - n_col_blocks) * BLOCK_D + tl.arange(0, BLOCK_D), BLOCK_D)
+                cols = (pid - n_col_blocks) * BLOCK_D + tl.arange(0, BLOCK_D)
                 c_mask = cols < dim
-                if DIM_ALIGNED:
-                    c_mask = tl.max_constancy(c_mask, 16)
                 acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
                 for r0 in range(0, rows_k, BLOCK_R):
                     r = r0 + r_lane
@@ -1822,10 +1813,8 @@ if triton is not None:
                     acc = acc + tl.sum(tile, axis=0)
                 tl.store(dwk_ptr + cols, acc.to(dwk_ptr.dtype.element_ty), mask=c_mask)
         elif HAS_Q:
-            cols = tl.max_contiguous(pid * BLOCK_D + tl.arange(0, BLOCK_D), BLOCK_D)
+            cols = pid * BLOCK_D + tl.arange(0, BLOCK_D)
             c_mask = cols < dim
-            if DIM_ALIGNED:
-                c_mask = tl.max_constancy(c_mask, 16)
             acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
             for r0 in range(0, rows_q, BLOCK_R):
                 r = r0 + r_lane
@@ -1839,10 +1828,8 @@ if triton is not None:
                 acc = acc + tl.sum(tile, axis=0)
             tl.store(dwq_ptr + cols, acc.to(dwq_ptr.dtype.element_ty), mask=c_mask)
         elif HAS_K:
-            cols = tl.max_contiguous(pid * BLOCK_D + tl.arange(0, BLOCK_D), BLOCK_D)
+            cols = pid * BLOCK_D + tl.arange(0, BLOCK_D)
             c_mask = cols < dim
-            if DIM_ALIGNED:
-                c_mask = tl.max_constancy(c_mask, 16)
             acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
             for r0 in range(0, rows_k, BLOCK_R):
                 r = r0 + r_lane
@@ -1884,7 +1871,6 @@ def _reduce_grouped_partials(
             n_groups,
             n_col_blocks,
             HAS_SCALAR=has_scalar,
-            DIM_ALIGNED=(dim % 16 == 0),
             BLOCK_R=64,
             BLOCK_D=block_d,
             num_warps=4,
@@ -1926,7 +1912,6 @@ def _reduce_qk_partials(
             n_col_blocks,
             HAS_Q=has_q,
             HAS_K=has_k,
-            DIM_ALIGNED=(dim % 16 == 0),
             BLOCK_R=64,
             BLOCK_D=block_d,
             num_warps=4,
@@ -2917,15 +2902,26 @@ class _RouterTopkSoftmaxScaleFunction(torch.autograd.Function):
         scores_2d = expert_scores if expert_scores.is_contiguous() else expert_scores.contiguous()
         scale_1d = per_expert_scale if per_expert_scale.is_contiguous() else per_expert_scale.contiguous()
         n_rows, num_experts = scores_2d.shape
-        # Match HF FP32-softmax-then-topk semantics so tie-breaking and routing match bit-for-bit,
-        # while retaining the atomic-free deterministic Triton backward below.
-        router_probs = F.softmax(scores_2d, dim=-1, dtype=torch.float32)
-        top_k_probs, top_k_index = torch.topk(router_probs, k=top_k, dim=-1)
-        denom = top_k_probs.sum(dim=-1, keepdim=True)
-        w_norm = torch.where(denom > 0.0, top_k_probs / torch.where(denom > 0.0, denom, torch.ones_like(denom)), 0.0)
-        w_norm = w_norm if w_norm.is_contiguous() else w_norm.contiguous()
+        top_k_logits, top_k_index = torch.topk(scores_2d, k=top_k, dim=-1)
+        top_k_logits = top_k_logits if top_k_logits.is_contiguous() else top_k_logits.contiguous()
         top_k_index = top_k_index if top_k_index.is_contiguous() else top_k_index.contiguous()
-        out_weights = w_norm * scale_1d[top_k_index].to(torch.float32)
+
+        w_norm = torch.empty((n_rows, top_k), dtype=torch.float32, device=scores_2d.device)
+        out_weights = torch.empty((n_rows, top_k), dtype=torch.float32, device=scores_2d.device)
+        if n_rows > 0:
+            block_k = _next_pow2(top_k)
+            _router_softmax_scale_fwd_kernel[(triton.cdiv(n_rows, _ROUTER_FWD_BLOCK_R),)](
+                top_k_logits,
+                top_k_index,
+                scale_1d,
+                w_norm,
+                out_weights,
+                n_rows,
+                top_k,
+                BLOCK_R=_ROUTER_FWD_BLOCK_R,
+                BLOCK_K=block_k,
+                num_warps=4,
+            )
 
         ctx.mark_non_differentiable(top_k_index)
         if any(ctx.needs_input_grad[:2]):

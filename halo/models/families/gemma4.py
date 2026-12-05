@@ -35,6 +35,7 @@ from halo.kernels.gemma4_sonic_moe import (
     warm_gemma4_sonic_moe_kernels,
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.lowp.sm90_fp8 import try_sm90_rowwise_fp8_geglu_mlp
 from halo.kernels.softcap_cross_entropy import (
     FUSED_CE_DTYPES,
     fused_softcap_linear_cross_entropy,
@@ -1019,11 +1020,24 @@ def _patch_decoder_layer(cls: type) -> bool:
 
             sac_tier = getattr(self, TAPE_SAC_TIER_ATTR, TIER_0)
             plain_mlp = _is_plain_gemma4_mlp(getattr(self, "mlp", None), res_mid)
+            raw_layer_idx = getattr(self, "layer_idx", None)
+            mlp_layer_idx = raw_layer_idx if isinstance(raw_layer_idx, int) else layer_idx
+            mlp_num_layers = get_config_field(getattr(self, "config", None), "num_hidden_layers")
 
             def _run_mlp(inp: torch.Tensor) -> torch.Tensor:
                 if sac_tier == TIER_1 and torch.is_grad_enabled() and inp.requires_grad:
                     return torch.utils.checkpoint.checkpoint(self.mlp, inp, use_reentrant=False)
                 if plain_mlp:
+                    fp8_out = try_sm90_rowwise_fp8_geglu_mlp(
+                        self.mlp.gate_proj,
+                        self.mlp.up_proj,
+                        self.mlp.down_proj,
+                        inp,
+                        layer_idx=mlp_layer_idx,
+                        num_layers=mlp_num_layers,
+                    )
+                    if fp8_out is not None:
+                        return fp8_out
                     return gemma4_fused_dense_mlp(
                         inp, self.mlp.gate_proj.weight, self.mlp.up_proj.weight, self.mlp.down_proj.weight
                     )
@@ -1037,13 +1051,7 @@ def _patch_decoder_layer(cls: type) -> bool:
             ):
                 # TapeSAC Tier-2: keep attention + dense MLP uncheckpointed while checkpointing ONLY the routed MoE
                 # sub-block through the layer's already-scoped checkpoint function (preserving RecomputeScope).
-                mlp_out = (
-                    gemma4_fused_dense_mlp(
-                        ffn1_in, self.mlp.gate_proj.weight, self.mlp.up_proj.weight, self.mlp.down_proj.weight
-                    )
-                    if plain_mlp
-                    else self.mlp(ffn1_in)
-                )
+                mlp_out = _run_mlp(ffn1_in)
                 experts_in, top_k_index, top_k_weights = _prepare_moe_inputs()
 
                 def _moe_subblock(inp: torch.Tensor, w: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
