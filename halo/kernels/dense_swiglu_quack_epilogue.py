@@ -1042,6 +1042,11 @@ def try_fused_dense_swiglu_mlp(
         return None
     if not supports_dense_swiglu_quack_evt(x.device, x.dtype):
         return None
+    # Below 8192 tokens, cuBLAS + PDL beats 128x192 pingpong wave occupancy; at >=8192 tokens
+    # QuACK EVT wins both throughput (+4.0% at 4k x 6) and activation memory (-33.5 GiB).
+    min_tokens = int(os.environ.get("HALO_DENSE_SWIGLU_QUACK_MIN_TOKENS", "8192"))
+    if x.numel() // int(x.shape[-1]) < min_tokens:
+        return None
 
     for mod in (gate_proj, up_proj, down_proj):
         if type(mod) is not nn.Linear or "forward" in mod.__dict__ or _has_module_hooks(mod):
