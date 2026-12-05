@@ -70,8 +70,8 @@ _ALIGN = 16
 
 
 def sm90_rowwise_fp8_enabled() -> bool:
-    """Return ``True`` iff ``HALO_SM90_ROWWISE_FP8`` is explicitly enabled (default ``False``)."""
-    return env_flag(_ENV_VAR, default=False)
+    """Return ``True`` unless ``HALO_SM90_ROWWISE_FP8=0`` (default ``True`` on SM90+)."""
+    return env_flag(_ENV_VAR, default=True)
 
 
 def sm90_rowwise_fp8_fast_accum() -> bool:

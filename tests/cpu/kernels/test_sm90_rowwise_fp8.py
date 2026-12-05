@@ -17,9 +17,9 @@ def _rel_l2(got: torch.Tensor, ref: torch.Tensor) -> float:
     return (got.float() - ref.float()).norm().item() / denom
 
 
-def test_default_off_leaves_bf16_path_untouched(monkeypatch):
+def test_default_on_and_opt_out_leaves_bf16_path_untouched(monkeypatch):
     monkeypatch.delenv("HALO_SM90_ROWWISE_FP8", raising=False)
-    assert sm90_fp8.sm90_rowwise_fp8_enabled() is False
+    assert sm90_fp8.sm90_rowwise_fp8_enabled() is True
 
     monkeypatch.setenv("HALO_SM90_ROWWISE_FP8", "0")
     assert sm90_fp8.sm90_rowwise_fp8_enabled() is False
@@ -29,7 +29,7 @@ def test_default_off_leaves_bf16_path_untouched(monkeypatch):
     down = nn.Linear(64, 32, bias=False, dtype=torch.bfloat16)
     x = torch.randn(16, 32, dtype=torch.bfloat16)
 
-    # Even if SM90 support is mocked True, default-off must return None without touching BF16 path.
+    # Even if SM90 support is mocked True, opt-out must return None without touching BF16 path.
     monkeypatch.setattr(sm90_fp8, "supports_sm90_rowwise_fp8", lambda _dev, _dt: True)
     assert sm90_fp8.try_sm90_rowwise_fp8_swiglu_mlp(gate, up, down, x, layer_idx=4, num_layers=12) is None
 
