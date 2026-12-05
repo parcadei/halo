@@ -441,13 +441,12 @@ if triton is not None:
         row = zero64 + tl.program_id(0)
         if row >= zero64 + n_rows:
             return
-        if DIM_ALIGNED:  # noqa: SIM108 - Triton constexpr branch pruning
-            dim_h = tl.multiple_of(dim, 16)
-        else:
-            dim_h = dim
-        dim64 = zero64 + dim_h
-        offs = tl.arange(0, BLOCK_D)
+        offs = tl.max_contiguous(tl.arange(0, BLOCK_D), BLOCK_D)
         mask = offs < dim
+        dim64 = zero64 + dim
+        if DIM_ALIGNED:
+            dim64 = tl.multiple_of(dim64, 16)
+            mask = tl.max_constancy(mask, 16)
         base = row * dim64 + offs
         inv_d = 1.0 / dim
 
@@ -510,13 +509,12 @@ if triton is not None:
         zero64 = tl.full((), 0, tl.int64)
         cta_id = tl.program_id(0)
         cta64 = zero64 + cta_id
-        if DIM_ALIGNED:  # noqa: SIM108 - Triton constexpr branch pruning
-            dim_h = tl.multiple_of(dim, 16)
-        else:
-            dim_h = dim
-        dim64 = zero64 + dim_h
-        offs = tl.arange(0, BLOCK_D)
+        offs = tl.max_contiguous(tl.arange(0, BLOCK_D), BLOCK_D)
         mask = offs < dim
+        dim64 = zero64 + dim
+        if DIM_ALIGNED:
+            dim64 = tl.multiple_of(dim64, 16)
+            mask = tl.max_constancy(mask, 16)
         inv_d = 1.0 / dim
 
         scalar = tl.load(scalar_ptr).to(tl.float32)
@@ -628,13 +626,12 @@ if triton is not None:
         zero64 = tl.full((), 0, tl.int64)
         cta_id = tl.program_id(0)
         cta64 = zero64 + cta_id
-        if DIM_ALIGNED:  # noqa: SIM108 - Triton constexpr branch pruning
-            dim_h = tl.multiple_of(dim, 16)
-        else:
-            dim_h = dim
-        dim64 = zero64 + dim_h
-        offs = tl.arange(0, BLOCK_D)
+        offs = tl.max_contiguous(tl.arange(0, BLOCK_D), BLOCK_D)
         mask = offs < dim
+        dim64 = zero64 + dim
+        if DIM_ALIGNED:
+            dim64 = tl.multiple_of(dim64, 16)
+            mask = tl.max_constancy(mask, 16)
         inv_d = 1.0 / dim
 
         write_d_res = (flags & 1) != 0

@@ -86,11 +86,11 @@ if triton is not None:
         row = zero64 + tl.program_id(0)
         target = tl.load(targets_ptr + row).to(tl.int64)
         is_valid = (target != ignore_index) & (target >= 0) & (target < vocab_size)
-        if STRIDE_ALIGNED:  # noqa: SIM108 - Triton constexpr branch pruning
-            stride_h = tl.multiple_of(stride_row, 16)
-        else:
-            stride_h = stride_row
-        row_base = row * (zero64 + stride_h)
+        stride64 = zero64 + stride_row
+        if STRIDE_ALIGNED:
+            stride64 = tl.multiple_of(stride64, 16)
+        row_base = row * stride64
+        col_offs = tl.max_contiguous(tl.arange(0, BLOCK_V), BLOCK_V)
 
         if not is_valid:
             tl.store(losses_ptr + row, 0.0)
@@ -98,18 +98,21 @@ if triton is not None:
             if WRITE_GRAD:
                 zeros = tl.zeros((BLOCK_V,), dtype=logits_ptr.dtype.element_ty)
                 for col_start in range(0, stride_row, BLOCK_V):
-                    cols = col_start + tl.arange(0, BLOCK_V)
+                    cols = tl.max_contiguous(col_start + col_offs, BLOCK_V)
                     if V_EXACT:
                         tl.store(logits_ptr + row_base + cols, zeros)
                     else:
-                        tl.store(logits_ptr + row_base + cols, zeros, mask=cols < stride_row)
+                        in_row = cols < stride_row
+                        if STRIDE_ALIGNED:
+                            in_row = tl.max_constancy(in_row, 16)
+                        tl.store(logits_ptr + row_base + cols, zeros, mask=in_row)
         else:
             row_max = -float("inf")
             row_sum = 0.0
             row_argmax = tl.full((), 0, dtype=tl.int64)
 
             for col_start in range(0, vocab_size, BLOCK_V):
-                cols = col_start + tl.arange(0, BLOCK_V)
+                cols = tl.max_contiguous(col_start + col_offs, BLOCK_V)
                 if V_EXACT:
                     u = tl.load(logits_ptr + row_base + cols).to(tl.float32)
                 else:
@@ -162,7 +165,7 @@ if triton is not None:
                 if SCALE_GRAD:
                     inv_denom = tl.load(inv_denom_ptr).to(tl.float32)
                 for col_start in range(0, stride_row, BLOCK_V):
-                    cols = col_start + tl.arange(0, BLOCK_V)
+                    cols = tl.max_contiguous(col_start + col_offs, BLOCK_V)
                     cols64 = cols.to(tl.int64)
                     if V_EXACT:
                         u = tl.load(logits_ptr + row_base + cols).to(tl.float32)
@@ -181,6 +184,8 @@ if triton is not None:
                         tl.store(logits_ptr + row_base + cols, grad_u.to(logits_ptr.dtype.element_ty))
                     else:
                         in_row = cols < stride_row
+                        if STRIDE_ALIGNED:
+                            in_row = tl.max_constancy(in_row, 16)
                         in_v = cols < vocab_size
                         u = tl.load(logits_ptr + row_base + cols, mask=in_v, other=0.0).to(tl.float32)
                         if HAS_SOFTCAP:
