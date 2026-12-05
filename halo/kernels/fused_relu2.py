@@ -42,17 +42,20 @@ if triton is not None and tl is not None:
     ):
         pid = tl.program_id(0).to(tl.int64)
         n_i64 = tl.full((), 0, dtype=tl.int64) + n_elements
-        base = pid * BLOCK_SIZE
-        offs = base + tl.arange(0, BLOCK_SIZE).to(tl.int64)
-        if base + BLOCK_SIZE <= n_i64:
-            x = tl.load(x_ptr + offs).to(tl.float32)
-            r = tl.where(x <= 0.0, 0.0, x)
-            tl.store(y_ptr + offs, (r * r).to(y_ptr.dtype.element_ty))
-        else:
-            mask = offs < n_i64
-            x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-            r = tl.where(x <= 0.0, 0.0, x)
-            tl.store(y_ptr + offs, (r * r).to(y_ptr.dtype.element_ty), mask=mask)
+        base = tl.multiple_of(pid * BLOCK_SIZE, BLOCK_SIZE)
+        offs = base + tl.max_contiguous(tl.arange(0, BLOCK_SIZE), BLOCK_SIZE).to(tl.int64)
+        bulk = tl.multiple_of(n_i64 - n_i64 % 8, 8)
+        mask = offs < bulk
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        r = tl.where(x <= 0.0, 0.0, x)
+        tl.store(y_ptr + offs, (r * r).to(y_ptr.dtype.element_ty), mask=mask)
+
+        if bulk < tl.minimum(n_i64, base + BLOCK_SIZE):
+            tail_offs = bulk + tl.arange(0, 8).to(tl.int64)
+            tail_mask = tail_offs < n_i64
+            tail_x = tl.load(x_ptr + tail_offs, mask=tail_mask, other=0.0).to(tl.float32)
+            tail_r = tl.where(tail_x <= 0.0, 0.0, tail_x)
+            tl.store(y_ptr + tail_offs, (tail_r * tail_r).to(y_ptr.dtype.element_ty), mask=tail_mask)
 
     @triton.jit(do_not_specialize=["n_elements"])
     def _relu2_bwd_kernel(
@@ -64,19 +67,22 @@ if triton is not None and tl is not None:
     ):
         pid = tl.program_id(0).to(tl.int64)
         n_i64 = tl.full((), 0, dtype=tl.int64) + n_elements
-        base = pid * BLOCK_SIZE
-        offs = base + tl.arange(0, BLOCK_SIZE).to(tl.int64)
-        if base + BLOCK_SIZE <= n_i64:
-            x = tl.load(x_ptr + offs).to(tl.float32)
-            dout = tl.load(dout_ptr + offs).to(tl.float32)
-            dx = tl.where(x <= 0.0, 0.0, (2.0 * x) * dout)
-            tl.store(dx_ptr + offs, dx.to(dx_ptr.dtype.element_ty))
-        else:
-            mask = offs < n_i64
-            x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-            dout = tl.load(dout_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-            dx = tl.where(x <= 0.0, 0.0, (2.0 * x) * dout)
-            tl.store(dx_ptr + offs, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+        base = tl.multiple_of(pid * BLOCK_SIZE, BLOCK_SIZE)
+        offs = base + tl.max_contiguous(tl.arange(0, BLOCK_SIZE), BLOCK_SIZE).to(tl.int64)
+        bulk = tl.multiple_of(n_i64 - n_i64 % 8, 8)
+        mask = offs < bulk
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        dout = tl.load(dout_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        dx = tl.where(x <= 0.0, 0.0, (2.0 * x) * dout)
+        tl.store(dx_ptr + offs, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+
+        if bulk < tl.minimum(n_i64, base + BLOCK_SIZE):
+            tail_offs = bulk + tl.arange(0, 8).to(tl.int64)
+            tail_mask = tail_offs < n_i64
+            tail_x = tl.load(x_ptr + tail_offs, mask=tail_mask, other=0.0).to(tl.float32)
+            tail_dout = tl.load(dout_ptr + tail_offs, mask=tail_mask, other=0.0).to(tl.float32)
+            tail_dx = tl.where(tail_x <= 0.0, 0.0, (2.0 * tail_x) * tail_dout)
+            tl.store(dx_ptr + tail_offs, tail_dx.to(dx_ptr.dtype.element_ty), mask=tail_mask)
 
 
 class _FusedReLU2(torch.autograd.Function):
