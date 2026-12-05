@@ -550,7 +550,7 @@ def _fa3_func_parameters(fn) -> frozenset[str]:
 
 
 def _gemma4_sliding_fa3_enabled() -> bool:
-    return env_flag("HALO_GEMMA4_SLIDING_FA3", default=True)
+    return env_flag("HALO_GEMMA4_SLIDING_FA3", default=False)
 
 
 def prefers_fa3_bshd_sliding(
