@@ -94,6 +94,24 @@ def _glu_launch(n_rows: int, width: int) -> tuple[tuple[int, int], dict]:
     return (triton.cdiv(n_rows, rows), triton.cdiv(width, block_m)), {"BLOCK_M": block_m, "ROWS": rows}
 
 
+def _glu_row_align(tensors: tuple[torch.Tensor, ...], strides: tuple[int, ...], block_m: int) -> int:
+    """Return 16-byte vector element alignment (8 for bf16/fp16, 4 for fp32) when every base pointer, row stride,
+    and tile width is 16-byte aligned; otherwise ``1`` for safe unaligned fallback."""
+    elem_bytes = tensors[0].element_size()
+    if elem_bytes <= 0 or 16 % elem_bytes != 0:
+        return 1
+    vec_elems = 16 // elem_bytes
+    if block_m % vec_elems != 0:
+        return 1
+    for t in tensors:
+        if t.element_size() != elem_bytes or t.data_ptr() % 16 != 0:
+            return 1
+    for s in strides:
+        if (s * elem_bytes) % 16 != 0:
+            return 1
+    return vec_elems
+
+
 @triton.jit
 def _gelu_tanh_terms(gate):
     """tanh-GELU of ``gate``, and the tanh its derivative reuses."""
@@ -131,16 +149,30 @@ def _glu_fwd_kernel(
     UP_PLUS_ONE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
+    ROW_ALIGN: tl.constexpr,
 ):
     # int64, as rows * stride can exceed 2**31.
     row0 = tl.program_id(0).to(tl.int64) * ROWS
-    cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+    base_cols = tl.max_contiguous(tl.arange(0, BLOCK_M), BLOCK_M)
+    col_base = tl.program_id(1) * BLOCK_M
+    cols = col_base + base_cols
     col_mask = cols < width
+    col_base64 = col_base.to(tl.int64)
+    if ROW_ALIGN > 1:
+        col_base64 = tl.multiple_of(col_base64, ROW_ALIGN)
+    cols64 = col_base64 + base_cols.to(tl.int64)
     for r in tl.static_range(ROWS):
         row = row0 + r
         mask = col_mask & (row < n_rows)
-        gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
-        up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
+        gate_row = row * stride_gate
+        up_row = row * stride_up
+        out_row = row * width
+        if ROW_ALIGN > 1:
+            gate_row = tl.multiple_of(gate_row, ROW_ALIGN)
+            up_row = tl.multiple_of(up_row, ROW_ALIGN)
+            out_row = tl.multiple_of(out_row, ROW_ALIGN)
+        gate = tl.load(gate_ptr + gate_row + cols64, mask=mask).to(tl.float32)
+        up = tl.load(up_ptr + up_row + cols64, mask=mask).to(tl.float32)
         if ACTIVATION == 0:
             out = gate * tl.sigmoid(gate) * up
         elif ACTIVATION == 1:
@@ -149,7 +181,7 @@ def _glu_fwd_kernel(
         else:
             activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
             out = activated * up_g
-        tl.store(out_ptr + row * width + cols, out, mask=mask)
+        tl.store(out_ptr + out_row + cols64, out, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -172,16 +204,34 @@ def _glu_bwd_kernel(
     UP_PLUS_ONE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
+    ROW_ALIGN: tl.constexpr,
 ):
     row0 = tl.program_id(0).to(tl.int64) * ROWS
-    cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+    base_cols = tl.max_contiguous(tl.arange(0, BLOCK_M), BLOCK_M)
+    col_base = tl.program_id(1) * BLOCK_M
+    cols = col_base + base_cols
     col_mask = cols < width
+    col_base64 = col_base.to(tl.int64)
+    if ROW_ALIGN > 1:
+        col_base64 = tl.multiple_of(col_base64, ROW_ALIGN)
+    cols64 = col_base64 + base_cols.to(tl.int64)
     for r in tl.static_range(ROWS):
         row = row0 + r
         mask = col_mask & (row < n_rows)
-        gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
-        up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
-        dout = tl.load(dout_ptr + row * width + cols, mask=mask).to(tl.float32)
+        gate_row = row * stride_gate
+        up_row = row * stride_up
+        dout_row = row * width
+        dgate_row = row * stride_dgate
+        dup_row = row * stride_dup
+        if ROW_ALIGN > 1:
+            gate_row = tl.multiple_of(gate_row, ROW_ALIGN)
+            up_row = tl.multiple_of(up_row, ROW_ALIGN)
+            dout_row = tl.multiple_of(dout_row, ROW_ALIGN)
+            dgate_row = tl.multiple_of(dgate_row, ROW_ALIGN)
+            dup_row = tl.multiple_of(dup_row, ROW_ALIGN)
+        gate = tl.load(gate_ptr + gate_row + cols64, mask=mask).to(tl.float32)
+        up = tl.load(up_ptr + up_row + cols64, mask=mask).to(tl.float32)
+        dout = tl.load(dout_ptr + dout_row + cols64, mask=mask).to(tl.float32)
         if ACTIVATION == 0:
             sigmoid = tl.sigmoid(gate)
             activated = gate * sigmoid
@@ -201,8 +251,8 @@ def _glu_bwd_kernel(
             gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
             dgate = dout * up_g * dglu * gate_in
             dup = dout * activated * up_in
-        tl.store(dgate_ptr + row * stride_dgate + cols, dgate, mask=mask)
-        tl.store(dup_ptr + row * stride_dup + cols, dup, mask=mask)
+        tl.store(dgate_ptr + dgate_row + cols64, dgate, mask=mask)
+        tl.store(dup_ptr + dup_row + cols64, dup, mask=mask)
 
 
 def _as_rows(t: torch.Tensor) -> torch.Tensor:
@@ -225,7 +275,19 @@ def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> t
     n_rows, width = gate.shape
     out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
     grid, tile = _glu_launch(n_rows, width)
-    _glu_fwd_kernel[grid](gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **_kernel_args(combine), **tile)
+    row_align = _glu_row_align((gate, up, out), (gate.stride(0), up.stride(0), width), tile["BLOCK_M"])
+    _glu_fwd_kernel[grid](
+        gate,
+        up,
+        out,
+        n_rows,
+        width,
+        gate.stride(0),
+        up.stride(0),
+        **_kernel_args(combine),
+        **tile,
+        ROW_ALIGN=row_align,
+    )
     return out
 
 
@@ -238,11 +300,17 @@ def _glu_backward(
     combine: GluCombine,
 ) -> None:
     n_rows, width = gate.shape
+    grad_out_2d = grad_out.contiguous().view(n_rows, width)
     grid, tile = _glu_launch(n_rows, width)
+    row_align = _glu_row_align(
+        (gate, up, grad_out_2d, dgate, dup),
+        (gate.stride(0), up.stride(0), width, dgate.stride(0), dup.stride(0)),
+        tile["BLOCK_M"],
+    )
     _glu_bwd_kernel[grid](
         gate,
         up,
-        grad_out.contiguous().view(n_rows, width),
+        grad_out_2d,
         dgate,
         dup,
         n_rows,
@@ -253,6 +321,7 @@ def _glu_backward(
         dup.stride(0),
         **_kernel_args(combine),
         **tile,
+        ROW_ALIGN=row_align,
     )
 
 

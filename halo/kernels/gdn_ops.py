@@ -40,6 +40,24 @@ def _uniform_row_stride(t: torch.Tensor) -> tuple[torch.Tensor, int]:
     return t_c, t_c.shape[-1]
 
 
+def _qkv_row_align(tensors: tuple[torch.Tensor, ...], strides: tuple[int, ...], block_c: int) -> int:
+    """Return 16-byte vector element alignment (8 for bf16/fp16, 4 for fp32) when every base pointer, row stride,
+    segment offset, and tile width is 16-byte aligned; otherwise ``1`` for safe unaligned fallback."""
+    elem_bytes = tensors[0].element_size()
+    if elem_bytes <= 0 or 16 % elem_bytes != 0:
+        return 1
+    vec_elems = 16 // elem_bytes
+    if block_c % vec_elems != 0:
+        return 1
+    for t in tensors:
+        if t.element_size() != elem_bytes or t.data_ptr() % 16 != 0:
+            return 1
+    for s in strides:
+        if (s * elem_bytes) % 16 != 0:
+            return 1
+    return vec_elems
+
+
 def split_qkv_contiguous_eager(
     mixed_qkv: torch.Tensor,
     key_dim: int,
@@ -75,40 +93,70 @@ if triton is not None:
         STRIDE_SCALE: tl.constexpr,
         BLOCK_C: tl.constexpr,
         ROWS: tl.constexpr,
+        ROW_ALIGN: tl.constexpr,
     ):
         """Single-pass segmented copy splitting ``[N, 2*KEY_DIM + VAL_DIM]`` into contiguous Q, K, and V buffers."""
         pid_r = tl.program_id(0).to(tl.int64)
         pid_c = tl.program_id(1)
         row0 = pid_r * ROWS
         stride_src64 = (tl.full([], 1, tl.int64) * stride_src_step) * STRIDE_SCALE
+        base_cols = tl.max_contiguous(tl.arange(0, BLOCK_C), BLOCK_C)
+        base_cols64 = base_cols.to(tl.int64)
 
         if pid_c < N_BLOCKS_K:
-            col_offs = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+            col_base = pid_c * BLOCK_C
+            col_offs = col_base + base_cols
             col_mask = col_offs < KEY_DIM
-            col64 = col_offs.to(tl.int64)
+            col_base64 = col_base.to(tl.int64)
+            if ROW_ALIGN > 1:
+                col_base64 = tl.multiple_of(col_base64, ROW_ALIGN)
+            col64 = col_base64 + base_cols64
             for r in tl.static_range(ROWS):
                 row = row0 + r
                 mask = col_mask & (row < n_rows)
-                val = tl.load(src_ptr + row * stride_src64 + col64, mask=mask, other=0.0)
-                tl.store(q_ptr + row * KEY_DIM + col64, val, mask=mask)
+                src_row = row * stride_src64
+                dst_row = row * KEY_DIM
+                if ROW_ALIGN > 1:
+                    src_row = tl.multiple_of(src_row, ROW_ALIGN)
+                    dst_row = tl.multiple_of(dst_row, ROW_ALIGN)
+                val = tl.load(src_ptr + src_row + col64, mask=mask, other=0.0)
+                tl.store(q_ptr + dst_row + col64, val, mask=mask)
         elif pid_c < 2 * N_BLOCKS_K:
-            col_offs = (pid_c - N_BLOCKS_K) * BLOCK_C + tl.arange(0, BLOCK_C)
+            col_base = (pid_c - N_BLOCKS_K) * BLOCK_C
+            col_offs = col_base + base_cols
             col_mask = col_offs < KEY_DIM
-            col64 = col_offs.to(tl.int64)
+            col_base64 = col_base.to(tl.int64)
+            if ROW_ALIGN > 1:
+                col_base64 = tl.multiple_of(col_base64, ROW_ALIGN)
+            col64 = col_base64 + base_cols64
             for r in tl.static_range(ROWS):
                 row = row0 + r
                 mask = col_mask & (row < n_rows)
-                val = tl.load(src_ptr + row * stride_src64 + KEY_DIM + col64, mask=mask, other=0.0)
-                tl.store(k_ptr + row * KEY_DIM + col64, val, mask=mask)
+                src_row = row * stride_src64 + KEY_DIM
+                dst_row = row * KEY_DIM
+                if ROW_ALIGN > 1:
+                    src_row = tl.multiple_of(src_row, ROW_ALIGN)
+                    dst_row = tl.multiple_of(dst_row, ROW_ALIGN)
+                val = tl.load(src_ptr + src_row + col64, mask=mask, other=0.0)
+                tl.store(k_ptr + dst_row + col64, val, mask=mask)
         else:
-            col_offs = (pid_c - 2 * N_BLOCKS_K) * BLOCK_C + tl.arange(0, BLOCK_C)
+            col_base = (pid_c - 2 * N_BLOCKS_K) * BLOCK_C
+            col_offs = col_base + base_cols
             col_mask = col_offs < VAL_DIM
-            col64 = col_offs.to(tl.int64)
+            col_base64 = col_base.to(tl.int64)
+            if ROW_ALIGN > 1:
+                col_base64 = tl.multiple_of(col_base64, ROW_ALIGN)
+            col64 = col_base64 + base_cols64
             for r in tl.static_range(ROWS):
                 row = row0 + r
                 mask = col_mask & (row < n_rows)
-                val = tl.load(src_ptr + row * stride_src64 + (2 * KEY_DIM) + col64, mask=mask, other=0.0)
-                tl.store(v_ptr + row * VAL_DIM + col64, val, mask=mask)
+                src_row = row * stride_src64 + (2 * KEY_DIM)
+                dst_row = row * VAL_DIM
+                if ROW_ALIGN > 1:
+                    src_row = tl.multiple_of(src_row, ROW_ALIGN)
+                    dst_row = tl.multiple_of(dst_row, ROW_ALIGN)
+                val = tl.load(src_ptr + src_row + col64, mask=mask, other=0.0)
+                tl.store(v_ptr + dst_row + col64, val, mask=mask)
 
     @triton.jit(do_not_specialize=["n_rows", "stride_dq_step", "stride_dk_step", "stride_dv_step"])
     def _merge_qkv_bwd_kernel(
@@ -132,43 +180,73 @@ if triton is not None:
         HAS_DV: tl.constexpr,
         BLOCK_C: tl.constexpr,
         ROWS: tl.constexpr,
+        ROW_ALIGN: tl.constexpr,
     ):
         """Single-pass segmented copy merging ``(dq, dk, dv)`` directly into contiguous ``d_mixed_qkv``."""
         pid_r = tl.program_id(0).to(tl.int64)
         pid_c = tl.program_id(1)
         row0 = pid_r * ROWS
         zero_vec = tl.zeros((BLOCK_C,), dtype=dst_ptr.dtype.element_ty)
+        base_cols = tl.max_contiguous(tl.arange(0, BLOCK_C), BLOCK_C)
+        base_cols64 = base_cols.to(tl.int64)
 
         if pid_c < N_BLOCKS_K:
-            col_offs = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+            col_base = pid_c * BLOCK_C
+            col_offs = col_base + base_cols
             col_mask = col_offs < KEY_DIM
-            col64 = col_offs.to(tl.int64)
+            col_base64 = col_base.to(tl.int64)
+            if ROW_ALIGN > 1:
+                col_base64 = tl.multiple_of(col_base64, ROW_ALIGN)
+            col64 = col_base64 + base_cols64
             stride_dq64 = (tl.full([], 1, tl.int64) * stride_dq_step) * DQ_SCALE
             for r in tl.static_range(ROWS):
                 row = row0 + r
                 mask = col_mask & (row < n_rows)
-                val = tl.load(dq_ptr + row * stride_dq64 + col64, mask=mask, other=0.0) if HAS_DQ else zero_vec
-                tl.store(dst_ptr + row * TOTAL_DIM + col64, val, mask=mask)
+                src_row = row * stride_dq64
+                dst_row = row * TOTAL_DIM
+                if ROW_ALIGN > 1:
+                    src_row = tl.multiple_of(src_row, ROW_ALIGN)
+                    dst_row = tl.multiple_of(dst_row, ROW_ALIGN)
+                val = tl.load(dq_ptr + src_row + col64, mask=mask, other=0.0) if HAS_DQ else zero_vec
+                tl.store(dst_ptr + dst_row + col64, val, mask=mask)
         elif pid_c < 2 * N_BLOCKS_K:
-            col_offs = (pid_c - N_BLOCKS_K) * BLOCK_C + tl.arange(0, BLOCK_C)
+            col_base = (pid_c - N_BLOCKS_K) * BLOCK_C
+            col_offs = col_base + base_cols
             col_mask = col_offs < KEY_DIM
-            col64 = col_offs.to(tl.int64)
+            col_base64 = col_base.to(tl.int64)
+            if ROW_ALIGN > 1:
+                col_base64 = tl.multiple_of(col_base64, ROW_ALIGN)
+            col64 = col_base64 + base_cols64
             stride_dk64 = (tl.full([], 1, tl.int64) * stride_dk_step) * DK_SCALE
             for r in tl.static_range(ROWS):
                 row = row0 + r
                 mask = col_mask & (row < n_rows)
-                val = tl.load(dk_ptr + row * stride_dk64 + col64, mask=mask, other=0.0) if HAS_DK else zero_vec
-                tl.store(dst_ptr + row * TOTAL_DIM + KEY_DIM + col64, val, mask=mask)
+                src_row = row * stride_dk64
+                dst_row = row * TOTAL_DIM + KEY_DIM
+                if ROW_ALIGN > 1:
+                    src_row = tl.multiple_of(src_row, ROW_ALIGN)
+                    dst_row = tl.multiple_of(dst_row, ROW_ALIGN)
+                val = tl.load(dk_ptr + src_row + col64, mask=mask, other=0.0) if HAS_DK else zero_vec
+                tl.store(dst_ptr + dst_row + col64, val, mask=mask)
         else:
-            col_offs = (pid_c - 2 * N_BLOCKS_K) * BLOCK_C + tl.arange(0, BLOCK_C)
+            col_base = (pid_c - 2 * N_BLOCKS_K) * BLOCK_C
+            col_offs = col_base + base_cols
             col_mask = col_offs < VAL_DIM
-            col64 = col_offs.to(tl.int64)
+            col_base64 = col_base.to(tl.int64)
+            if ROW_ALIGN > 1:
+                col_base64 = tl.multiple_of(col_base64, ROW_ALIGN)
+            col64 = col_base64 + base_cols64
             stride_dv64 = (tl.full([], 1, tl.int64) * stride_dv_step) * DV_SCALE
             for r in tl.static_range(ROWS):
                 row = row0 + r
                 mask = col_mask & (row < n_rows)
-                val = tl.load(dv_ptr + row * stride_dv64 + col64, mask=mask, other=0.0) if HAS_DV else zero_vec
-                tl.store(dst_ptr + row * TOTAL_DIM + (2 * KEY_DIM) + col64, val, mask=mask)
+                src_row = row * stride_dv64
+                dst_row = row * TOTAL_DIM + (2 * KEY_DIM)
+                if ROW_ALIGN > 1:
+                    src_row = tl.multiple_of(src_row, ROW_ALIGN)
+                    dst_row = tl.multiple_of(dst_row, ROW_ALIGN)
+                val = tl.load(dv_ptr + src_row + col64, mask=mask, other=0.0) if HAS_DV else zero_vec
+                tl.store(dst_ptr + dst_row + col64, val, mask=mask)
 
     @triton.jit(do_not_specialize=["n_out_rows"])
     def _gqa_sum_qk_kernel(
@@ -274,6 +352,7 @@ class _SplitQKVContiguousFunction(torch.autograd.Function):
         if n_rows > 0:
             src_view, stride_src = _uniform_row_stride(mixed_qkv)
             stride_scale = 8 if stride_src % 8 == 0 else 1
+            row_align = _qkv_row_align((src_view, q, k, v), (stride_src, key_dim, value_dim), _SPLIT_BLOCK_C)
             n_blocks_k = triton.cdiv(key_dim, _SPLIT_BLOCK_C)
             n_blocks_v = triton.cdiv(value_dim, _SPLIT_BLOCK_C)
             grid = (triton.cdiv(n_rows, _SPLIT_ROWS), 2 * n_blocks_k + n_blocks_v)
@@ -290,6 +369,7 @@ class _SplitQKVContiguousFunction(torch.autograd.Function):
                 STRIDE_SCALE=stride_scale,
                 BLOCK_C=_SPLIT_BLOCK_C,
                 ROWS=_SPLIT_ROWS,
+                ROW_ALIGN=row_align,
                 num_warps=_SPLIT_NUM_WARPS,
             )
 
@@ -323,6 +403,15 @@ class _SplitQKVContiguousFunction(torch.autograd.Function):
         dk_scale = 8 if (dk_2d is not None and s_dk % 8 == 0) else 1
         dv_scale = 8 if (dv_2d is not None and s_dv % 8 == 0) else 1
 
+        align_tensors = tuple(t for t in (dst, dq_2d, dk_2d, dv_2d) if t is not None)
+        align_strides = (
+            total_dim,
+            key_dim,
+            value_dim,
+            *(s for t, s in ((dq_2d, s_dq), (dk_2d, s_dk), (dv_2d, s_dv)) if t is not None),
+        )
+        row_align = _qkv_row_align(align_tensors, align_strides, _SPLIT_BLOCK_C)
+
         n_blocks_k = triton.cdiv(key_dim, _SPLIT_BLOCK_C)
         n_blocks_v = triton.cdiv(value_dim, _SPLIT_BLOCK_C)
         grid = (triton.cdiv(n_rows, _SPLIT_ROWS), 2 * n_blocks_k + n_blocks_v)
@@ -347,6 +436,7 @@ class _SplitQKVContiguousFunction(torch.autograd.Function):
             HAS_DV=dv_2d is not None,
             BLOCK_C=_SPLIT_BLOCK_C,
             ROWS=_SPLIT_ROWS,
+            ROW_ALIGN=row_align,
             num_warps=_SPLIT_NUM_WARPS,
         )
         return dst, None, None, None, None

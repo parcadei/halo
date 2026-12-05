@@ -57,6 +57,14 @@ def monolithic_cuda_graph_enabled() -> bool:
     return raw not in {"0", "false", "off", "no"}
 
 
+def backbone_cuda_graph_enabled() -> bool:
+    """Opt-out switch for 2-graph backbone (``embed -> L layers -> norm`` Fwd / Bwd) with eager compacted CE."""
+    if not (static_cuda_graphs_enabled() and static_cuda_graphs_full_layer_enabled()):
+        return False
+    raw = os.environ.get("HALO_BACKBONE_CUDA_GRAPH", "1").strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
 def monolithic_cuda_graph_max_tokens() -> int:
     """Maximum ``batch_size * seq_len`` eligible for monolithic Fwd+CE / Bwd capture (default 4096)."""
     raw = os.environ.get("HALO_MONOLITHIC_CUDA_GRAPH_MAX_TOKENS")
@@ -1599,4 +1607,431 @@ def get_or_create_monolithic_graph_runner(model: nn.Module) -> MonolithicFullIte
     if not isinstance(runner, MonolithicFullIterGraphRunner):
         runner = MonolithicFullIterGraphRunner()
         model._halo_monolithic_graph_runner = runner
+    return runner
+
+
+@dataclass(frozen=True)
+class BackboneCaptureSignature:
+    num_layers: int
+    batch_size: int
+    seq_len: int
+    input_ids_dtype: torch.dtype
+    autocast_enabled: bool
+    autocast_dtype: torch.dtype | None
+    device: torch.device
+    tied_embed_weight: bool
+
+
+class _BackboneGraphState:
+    """Captured 2-graph backbone (``embed -> L full layers -> final_norm`` Fwd + Bwd) state."""
+
+    __slots__ = (
+        "fwd_graph",
+        "bwd_graph",
+        "static_input_ids",
+        "static_pos_ids",
+        "static_h_norm",
+        "static_grad_h",
+        "gpu_step_seed",
+        "param_grad_pairs",
+        "tied_embed_grad_buf",
+    )
+
+    def __init__(
+        self,
+        *,
+        fwd_graph,
+        bwd_graph,
+        static_input_ids: torch.Tensor,
+        static_pos_ids: torch.Tensor,
+        static_h_norm: torch.Tensor,
+        static_grad_h: torch.Tensor,
+        gpu_step_seed: torch.Tensor,
+        param_grad_pairs: tuple[tuple[nn.Parameter, torch.Tensor], ...],
+        tied_embed_grad_buf: torch.Tensor | None,
+    ) -> None:
+        self.fwd_graph = fwd_graph
+        self.bwd_graph = bwd_graph
+        self.static_input_ids = static_input_ids
+        self.static_pos_ids = static_pos_ids
+        self.static_h_norm = static_h_norm
+        self.static_grad_h = static_grad_h
+        self.gpu_step_seed = gpu_step_seed
+        self.param_grad_pairs = param_grad_pairs
+        self.tied_embed_grad_buf = tied_embed_grad_buf
+
+
+class _BackboneGraphFn(torch.autograd.Function):
+    """Single-node autograd bridge executing Graph #1 (backbone Fwd) and Graph #2 (backbone Bwd), leaving
+    compacted cross-entropy eager outside the graph."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        runner: BackboneGraphRunner,
+        state: _BackboneGraphState,
+        replay_token: int,
+        _anchor_or_tied_embed: torch.Tensor,
+    ) -> torch.Tensor:
+        ctx.runner = runner
+        ctx.state = state
+        ctx.replay_token = replay_token
+        weakref.finalize(ctx, runner._mark_replay_complete, replay_token)
+        state.fwd_graph.replay()
+        return state.static_h_norm.clone()
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_h: torch.Tensor | None):
+        runner: BackboneGraphRunner = ctx.runner
+        state: _BackboneGraphState = ctx.state
+        replay_token: int = ctx.replay_token
+        try:
+            if grad_h is None:
+                state.static_grad_h.zero_()
+            else:
+                g_src = grad_h.detach()
+                if g_src.dtype != state.static_grad_h.dtype:
+                    g_src = g_src.to(dtype=state.static_grad_h.dtype)
+                if not g_src.is_contiguous():
+                    g_src = g_src.contiguous()
+                if state.static_grad_h.data_ptr() != g_src.data_ptr():
+                    state.static_grad_h.copy_(g_src, non_blocking=True)
+
+            pairs = state.param_grad_pairs
+            has_existing = any(p.grad is not None for p, _ in pairs)
+            if not has_existing:
+                state.bwd_graph.replay()
+                for param, g_buf in pairs:
+                    param.grad = g_buf
+            else:
+                # Safe gradient-accumulation / set_to_none=False path: preserve any existing grad before replay
+                # overwrites ``g_buf``, then accumulate in-place.
+                saved_prev: list[torch.Tensor | None] = []
+                for param, g_buf in pairs:
+                    existing = param.grad
+                    if existing is None:
+                        saved_prev.append(None)
+                    elif existing.data_ptr() == g_buf.data_ptr():
+                        saved_prev.append(existing.clone())
+                    else:
+                        saved_prev.append(existing)
+                state.bwd_graph.replay()
+                for (param, g_buf), prev in zip(pairs, saved_prev, strict=True):
+                    if prev is None:
+                        param.grad = g_buf
+                    else:
+                        prev.add_(g_buf)
+                        param.grad = prev
+
+            tied_grad = state.tied_embed_grad_buf.clone() if state.tied_embed_grad_buf is not None else None
+        finally:
+            runner._mark_replay_complete(replay_token)
+        return None, None, None, tied_grad
+
+
+class BackboneGraphRunner:
+    """Captures the single-GPU causal-LM backbone (``embed -> L full layers -> final_norm``) into 2 CUDA Graphs
+    (Fwd and Bwd), leaving compacted cross-entropy eager outside the graph so full-SFT (trainable ``embed_tokens`` /
+    ``lm_head``), ``B*S > 4096``, ``label_smoothing > 0``, and ``use_token_scaling=True`` all collapse ``2L`` layer
+    graphs into 2 graphs."""
+
+    def __init__(self, *, allow_cpu_for_test: bool = False) -> None:
+        self._allow_cpu_for_test = allow_cpu_for_test
+        self._disabled: bool = not backbone_cuda_graph_enabled()
+        self._failed: bool = False
+        self._state: _BackboneGraphState | None = None
+        self._captured_sig: BackboneCaptureSignature | None = None
+        self._abandoned_sigs: set[BackboneCaptureSignature] = set()
+        self._param_guards: tuple[tuple[nn.Parameter, int, bool], ...] = ()
+        self._anchor: torch.Tensor | None = None
+        self._in_flight_replay: bool = False
+        self._replay_gen: int = 0
+        self._in_flight_token: int = 0
+        self._seen_uncalibrated_steps: int = 0
+
+    @property
+    def is_captured(self) -> bool:
+        return self._state is not None
+
+    def _mark_replay_complete(self, token: int | None = None) -> None:
+        if token is None or token == self._in_flight_token:
+            self._in_flight_token = 0
+            self._in_flight_replay = False
+
+    def invalidate(self, *, abandon_current: bool = False) -> None:
+        if abandon_current and self._captured_sig is not None:
+            self._abandoned_sigs.add(self._captured_sig)
+        self._state = None
+        self._captured_sig = None
+        self._param_guards = ()
+        self._anchor = None
+        self._in_flight_token = 0
+        self._in_flight_replay = False
+
+    def _has_sufficient_vram(self, device: torch.device) -> bool:
+        if self._allow_cpu_for_test or device.type != "cuda":
+            return True
+        try:
+            free_bytes, _ = torch.cuda.mem_get_info(device)
+            return int(free_bytes) >= _MONOLITHIC_MIN_FREE_VRAM_BYTES
+        except Exception:
+            return False
+
+    def _try_capture(
+        self,
+        *,
+        sig: BackboneCaptureSignature,
+        layers: Sequence[nn.Module],
+        embed_tokens: nn.Module,
+        rotary_emb: nn.Module,
+        final_norm: nn.Module,
+        tied_embed_weight: nn.Parameter | None,
+        run_full_layer_fn: Callable[[nn.Module, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+    ) -> bool:
+        if not self._has_sufficient_vram(sig.device):
+            self._disabled = True
+            if is_global_main_process():
+                logger.info("BackboneGraphRunner skipped: insufficient free VRAM headroom (<16 GiB)")
+            return False
+
+        all_modules = [*layers, embed_tokens, final_norm]
+        if not self._allow_cpu_for_test and not _is_single_gpu_plain_model(
+            all_modules, allow_input_grad_hook_modules=(embed_tokens,)
+        ):
+            self._disabled = True
+            if is_global_main_process():
+                logger.info("BackboneGraphRunner skipped: model has distributed wrappers or non-trivial hooks")
+            return False
+
+        trainable_params = _unique_trainable_params([embed_tokens, *layers, final_norm])
+        if not trainable_params or _params_have_grad_hooks(trainable_params):
+            self._disabled = True
+            if is_global_main_process():
+                logger.info(
+                    "BackboneGraphRunner skipped: "
+                    f"{'no trainable params' if not trainable_params else 'trainable params have grad hooks'}"
+                )
+            return False
+
+        t0 = time.perf_counter()
+        device = sig.device
+        bsz, seq_len = sig.batch_size, sig.seq_len
+        try:
+            mempool = torch.cuda.graph_pool_handle()
+            fwd_graph = torch.cuda.CUDAGraph()
+            bwd_graph = torch.cuda.CUDAGraph()
+
+            static_input_ids = torch.zeros((bsz, seq_len), device=device, dtype=sig.input_ids_dtype)
+            static_pos_ids = torch.arange(seq_len, device=device, dtype=torch.long).expand(bsz, seq_len).contiguous()
+            gpu_step_seed = torch.ones((), device=device, dtype=torch.int64)
+
+            ac_ctx = (
+                torch.amp.autocast(
+                    device_type="cuda",
+                    enabled=True,
+                    dtype=sig.autocast_dtype if sig.autocast_dtype is not None else torch.bfloat16,
+                    cache_enabled=False,
+                )
+                if sig.autocast_enabled
+                else torch.amp.autocast(device_type="cuda", enabled=False)
+            )
+
+            def _run_fwd():
+                h = embed_tokens(static_input_ids)
+                cos, sin = rotary_emb(h, static_pos_ids)
+                for idx, layer in enumerate(layers):
+                    with lora_graph_seed_context(gpu_step_seed, base_salt=idx * 1009 + 17):
+                        h = run_full_layer_fn(layer, h, cos, sin)
+                return final_norm(h)
+
+            torch.cuda.synchronize(device)
+            capture_stream = torch.cuda.Stream(device=device)
+
+            static_grad_h: torch.Tensor | None = None
+            with torch.cuda.stream(capture_stream), ac_ctx:
+                for _ in range(_DEFAULT_WARMUP_ITERS):
+                    h_w = _run_fwd()
+                    if not h_w.requires_grad:
+                        self._disabled = True
+                        return False
+                    if static_grad_h is None:
+                        static_grad_h = torch.zeros_like(h_w)
+                    g_p = torch.autograd.grad(
+                        outputs=(h_w,),
+                        inputs=trainable_params,
+                        grad_outputs=(static_grad_h,),
+                        only_inputs=True,
+                        allow_unused=True,
+                    )
+                    del h_w, g_p
+
+            assert static_grad_h is not None
+            torch.cuda.synchronize(device)
+
+            with ac_ctx:
+                with torch.cuda.graph(fwd_graph, stream=capture_stream, pool=mempool):
+                    h_live = _run_fwd()
+
+                with torch.cuda.graph(bwd_graph, stream=capture_stream, pool=mempool):
+                    raw_grads = torch.autograd.grad(
+                        outputs=(h_live,),
+                        inputs=trainable_params,
+                        grad_outputs=(static_grad_h,),
+                        only_inputs=True,
+                        allow_unused=True,
+                    )
+                static_h_norm = h_live.detach()
+                del h_live
+
+            torch.cuda.synchronize(device)
+
+            pairs: list[tuple[nn.Parameter, torch.Tensor]] = []
+            tied_embed_grad_buf: torch.Tensor | None = None
+            for p, g in zip(trainable_params, raw_grads, strict=True):
+                if g is None:
+                    continue
+                if tied_embed_weight is not None and p is tied_embed_weight:
+                    tied_embed_grad_buf = g.detach()
+                else:
+                    pairs.append((p, g.detach()))
+
+            if tied_embed_weight is not None and tied_embed_grad_buf is None:
+                self._failed = True
+                return False
+            if not pairs and tied_embed_grad_buf is None:
+                self._failed = True
+                return False
+
+            self._state = _BackboneGraphState(
+                fwd_graph=fwd_graph,
+                bwd_graph=bwd_graph,
+                static_input_ids=static_input_ids,
+                static_pos_ids=static_pos_ids,
+                static_h_norm=static_h_norm,
+                static_grad_h=static_grad_h,
+                gpu_step_seed=gpu_step_seed,
+                param_grad_pairs=tuple(pairs),
+                tied_embed_grad_buf=tied_embed_grad_buf,
+            )
+            self._captured_sig = sig
+            self._param_guards = _all_layer_param_guards(all_modules)
+            self._anchor = torch.zeros((), device=device, dtype=torch.float32, requires_grad=True)
+            elapsed = time.perf_counter() - t0
+            if is_global_main_process():
+                n_grads = len(pairs) + (1 if tied_embed_grad_buf is not None else 0)
+                logger.info(
+                    f"BackboneGraphRunner captured 2 backbone CUDA graphs (Fwd, Bwd -> "
+                    f"{n_grads} static grads, tied_embed={tied_embed_grad_buf is not None}) "
+                    f"for ({bsz}, {seq_len}) across {len(layers)} layers in {elapsed:.2f}s"
+                )
+            return True
+        except Exception as exc:
+            self.invalidate()
+            self._failed = True
+            if is_global_main_process():
+                logger.warning(
+                    f"BackboneGraphRunner disabled after capture error ({type(exc).__name__}: {exc}); "
+                    "falling back to chained layer graphs."
+                )
+            return False
+
+    def _replay_state(
+        self,
+        state: _BackboneGraphState,
+        *,
+        input_ids: torch.Tensor,
+        tied_embed_weight: nn.Parameter | None,
+    ) -> torch.Tensor:
+        if state.static_input_ids.data_ptr() != input_ids.data_ptr():
+            state.static_input_ids.copy_(input_ids, non_blocking=True)
+        state.gpu_step_seed.add_(1)
+        self._replay_gen += 1
+        token = self._replay_gen
+        self._in_flight_token = token
+        self._in_flight_replay = True
+        anchor_or_embed = tied_embed_weight if tied_embed_weight is not None else self._anchor
+        assert anchor_or_embed is not None
+        return _BackboneGraphFn.apply(self, state, token, anchor_or_embed)
+
+    def try_run_backbone(
+        self,
+        *,
+        layers: Sequence[nn.Module],
+        embed_tokens: nn.Module,
+        rotary_emb: nn.Module,
+        final_norm: nn.Module,
+        input_ids: torch.Tensor,
+        tied_embed_weight: nn.Parameter | None,
+        all_tier_0: bool,
+        tape_sac_calibrated: bool,
+        run_full_layer_fn: Callable[[nn.Module, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+    ) -> torch.Tensor | None:
+        """Attempt 2-graph backbone execution (``embed -> L layers -> final_norm``); return ``None`` to fall back."""
+        if not all_tier_0:
+            if self._state is not None:
+                self.invalidate(abandon_current=True)
+            return None
+        if self._disabled or self._failed or not layers:
+            return None
+        if not self._allow_cpu_for_test and (input_ids.device.type != "cuda" or not torch.cuda.is_available()):
+            return None
+        if input_ids.ndim != 2:
+            return None
+        bsz, seq_len = int(input_ids.shape[0]), int(input_ids.shape[1])
+        if bsz <= 0 or seq_len <= 0:
+            return None
+
+        device = input_ids.device
+        ac_enabled = bool(torch.is_autocast_enabled("cuda")) if device.type == "cuda" else False
+        ac_dtype = torch.get_autocast_dtype("cuda") if ac_enabled else None
+        sig = BackboneCaptureSignature(
+            num_layers=len(layers),
+            batch_size=bsz,
+            seq_len=seq_len,
+            input_ids_dtype=input_ids.dtype,
+            autocast_enabled=ac_enabled,
+            autocast_dtype=ac_dtype,
+            device=device,
+            tied_embed_weight=tied_embed_weight is not None,
+        )
+
+        if self._state is not None:
+            if self._in_flight_replay:
+                return None
+            if self._captured_sig == sig and _validate_param_guards(self._param_guards):
+                return self._replay_state(self._state, input_ids=input_ids, tied_embed_weight=tied_embed_weight)
+            if not _validate_param_guards(self._param_guards):
+                self.invalidate(abandon_current=True)
+            return None
+
+        if sig in self._abandoned_sigs:
+            return None
+
+        # Always let at least 1 real eager step run (for packed weight caching, lazy handles & step-1 parity).
+        if not tape_sac_calibrated:
+            self._seen_uncalibrated_steps += 1
+            if self._seen_uncalibrated_steps < 2:
+                return None
+
+        if not self._try_capture(
+            sig=sig,
+            layers=layers,
+            embed_tokens=embed_tokens,
+            rotary_emb=rotary_emb,
+            final_norm=final_norm,
+            tied_embed_weight=tied_embed_weight,
+            run_full_layer_fn=run_full_layer_fn,
+        ):
+            return None
+        assert self._state is not None
+        return self._replay_state(self._state, input_ids=input_ids, tied_embed_weight=tied_embed_weight)
+
+
+def get_or_create_backbone_graph_runner(model: nn.Module) -> BackboneGraphRunner:
+    """Attach and return a persistent :class:`BackboneGraphRunner` on a CausalLM ``model``."""
+    runner = getattr(model, "_halo_backbone_graph_runner", None)
+    if not isinstance(runner, BackboneGraphRunner):
+        runner = BackboneGraphRunner()
+        model._halo_backbone_graph_runner = runner
     return runner

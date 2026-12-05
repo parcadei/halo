@@ -79,7 +79,7 @@ if triton is not None:
 
         sum_sq = tl.sum(h_f32 * h_f32, axis=1)
         inv_d: tl.constexpr = 1.0 / D
-        mean_sq = sum_sq * inv_d if (D & (D - 1)) == 0 else sum_sq / D
+        mean_sq = sum_sq * inv_d
         rstd = tl.rsqrt(mean_sq + eps)
         y_f32 = (h_f32 * rstd[:, None]) * w_scale[None, :]
 
@@ -132,7 +132,7 @@ if triton is not None:
                     m = dy_f32 * w_scale
                     dot = tl.sum(m * x_hat, axis=0)
                     inv_d: tl.constexpr = 1.0 / D
-                    c = dot * inv_d if (D & (D - 1)) == 0 else dot / D
+                    c = dot * inv_d
                     dx_f32 = rstd * (m - x_hat * c)
 
             if COMPUTE_DX:
@@ -182,7 +182,7 @@ if triton is not None:
             m = dy_f32 * w_scale[None, :]
             dot = tl.sum(m * x_hat, axis=1)
             inv_d: tl.constexpr = 1.0 / D
-            c = dot * inv_d if (D & (D - 1)) == 0 else dot / D
+            c = dot * inv_d
             dx_f32 = rstd[:, None] * (m - x_hat * c[:, None])
         if HAS_DH:
             dx_f32 += tl.load(dh_out_ptr + offs, mask=mask, other=0.0).to(tl.float32)

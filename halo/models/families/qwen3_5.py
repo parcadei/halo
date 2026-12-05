@@ -97,6 +97,8 @@ from halo.models.causal_batch import (
 )
 from halo.models.cuda_graph_blocks import (
     active_static_graph_runner,
+    backbone_cuda_graph_enabled,
+    get_or_create_backbone_graph_runner,
     get_or_create_monolithic_graph_runner,
     get_or_create_static_graph_runner,
     has_only_input_require_grads_hook,
@@ -596,6 +598,123 @@ def _try_run_monolithic_qwen3_step(
     return result
 
 
+def _log_backbone_decline_once(model: nn.Module, reason: str) -> None:
+    if getattr(model, "_halo_backbone_decline_logged", False):
+        return
+    model._halo_backbone_decline_logged = True
+    if is_global_main_process():
+        logger.info(f"BackboneGraphRunner declined for Qwen3: {reason}")
+
+
+def _try_run_backbone_qwen3_step(
+    model: nn.Module,
+    *,
+    input_ids: torch.LongTensor | None,
+    attention_mask: torch.Tensor | None,
+    position_ids: torch.LongTensor | None,
+    cache,
+    inputs_embeds: torch.Tensor | None,
+    labels: torch.LongTensor | None,
+    shift_labels: torch.Tensor | None,
+    use_cache: bool | None,
+    call_kwargs: dict,
+    causal_metadata: object | None = None,
+) -> torch.Tensor | None:
+    """Run the Qwen3 backbone (``embed -> L full layers -> final_norm``) through 2 CUDA graphs (Fwd, Bwd), leaving
+    compacted cross-entropy eager outside the graph (supports full-SFT, ``B*S > 4096``, ``label_smoothing > 0``, and
+    ``use_token_scaling=True``)."""
+    if not backbone_cuda_graph_enabled() or not model.training or not torch.is_grad_enabled():
+        return None
+    runner = get_or_create_backbone_graph_runner(model)
+    if runner._disabled or runner._failed:
+        return None
+    if input_ids is None or inputs_embeds is not None or cache is not None or bool(use_cache):
+        return None
+    if not input_ids.is_cuda or input_ids.ndim != 2:
+        return None
+    bsz, seq_len = int(input_ids.shape[0]), int(input_ids.shape[1])
+    if bsz <= 0 or seq_len <= 0:
+        return None
+    if call_kwargs.get("output_hidden_states", False) or call_kwargs.get("output_attentions", False):
+        return None
+
+    target_src = shift_labels if shift_labels is not None else labels
+    if target_src is None or target_src.numel() != input_ids.numel():
+        return None
+
+    backbone = getattr(model, "model", None)
+    if not isinstance(backbone, qwen3_modeling.Qwen3Model) or getattr(backbone, "has_sliding_layers", False):
+        return None
+    layers = list(getattr(backbone, "layers", ()))
+    if not layers or not _supports_qwen3_static_graphs(layers):
+        _log_backbone_decline_once(model, "layers_not_static_graph_eligible")
+        return None
+
+    ctrl = get_or_create_tape_sac_controller(backbone)
+    if ctrl.calibrated:
+        all_t0 = bool(
+            ctrl.plan is not None and len(ctrl.plan.tiers) == len(layers) and all(t == 0 for t in ctrl.plan.tiers)
+        )
+    elif getattr(backbone, "gradient_checkpointing", False) or any(
+        bool(getattr(ly, "gradient_checkpointing", False)) for ly in layers
+    ):
+        all_t0 = False
+    else:
+        all_t0 = True
+    if not all_t0:
+        if runner.is_captured:
+            runner.invalidate(abandon_current=True)
+        return None
+
+    embed_tokens = getattr(backbone, "embed_tokens", None)
+    rotary_emb = getattr(backbone, "rotary_emb", None)
+    final_norm = getattr(backbone, "norm", None)
+    lm_head = getattr(model, "lm_head", None)
+    if (
+        not isinstance(embed_tokens, nn.Embedding)
+        or not has_only_input_require_grads_hook(embed_tokens)
+        or not isinstance(lm_head, nn.Linear)
+        or lm_head.bias is not None
+        or rotary_emb is None
+        or final_norm is None
+        or _has_any_hooks(rotary_emb)
+        or _has_any_hooks(final_norm)
+    ):
+        _log_backbone_decline_once(model, "module_guard")
+        runner._disabled = True
+        return None
+
+    probe_t = embed_tokens.weight.new_empty((1,))
+    for ly in layers:
+        if not _can_use_direct_bshd_fa_for_qwen3(ly.self_attn, probe_t, None, call_kwargs):
+            _log_backbone_decline_once(model, "attn_not_direct_bshd_fa")
+            return None
+
+    if not _is_plain_uniform_causal_batch(
+        layers, bsz, seq_len, attention_mask, position_ids, call_kwargs, causal_metadata=causal_metadata
+    ):
+        _log_backbone_decline_once(model, "batch_not_plain_uniform_causal")
+        return None
+
+    embed_w = embed_tokens.weight
+    tied_embed_weight = (
+        embed_w
+        if (embed_w.requires_grad and (embed_w is lm_head.weight or embed_w.data_ptr() == lm_head.weight.data_ptr()))
+        else None
+    )
+    return runner.try_run_backbone(
+        layers=layers,
+        embed_tokens=embed_tokens,
+        rotary_emb=rotary_emb,
+        final_norm=final_norm,
+        input_ids=input_ids,
+        tied_embed_weight=tied_embed_weight,
+        all_tier_0=all_t0,
+        tape_sac_calibrated=bool(ctrl.calibrated),
+        run_full_layer_fn=_run_qwen3_full_layer_dense_fa,
+    )
+
+
 def _run_causal_lm_flce(
     self,
     *,
@@ -657,21 +776,41 @@ def _run_causal_lm_flce(
     elif target_src is not None and target_src.is_cuda:
         shift_labels_1d, valid_idx, valid_targets = _prepare_compacted_targets(labels, shift_labels, ignore_index)
 
-    if is_moe:
-        call_kwargs["output_router_logits"] = False
-    if active_metadata is not None and getattr(type(self.model).forward, "_halo_causal_batch_metadata", False):
-        call_kwargs[CAUSAL_BATCH_KEY] = active_metadata
-    outputs = self.model(
-        input_ids=input_ids,
-        attention_mask=attention_mask,
-        position_ids=position_ids,
-        cache=cache,
-        inputs_embeds=inputs_embeds,
-        use_cache=use_cache,
-        **call_kwargs,
-    )
+    backbone_hidden = None
+    if not is_moe:
+        backbone_hidden = _try_run_backbone_qwen3_step(
+            self,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            labels=labels,
+            shift_labels=shift_labels,
+            use_cache=use_cache,
+            call_kwargs=call_kwargs,
+            causal_metadata=active_metadata,
+        )
 
-    hidden_states = outputs.last_hidden_state
+    if backbone_hidden is not None:
+        hidden_states = backbone_hidden
+        outputs = None
+    else:
+        if is_moe:
+            call_kwargs["output_router_logits"] = False
+        if active_metadata is not None and getattr(type(self.model).forward, "_halo_causal_batch_metadata", False):
+            call_kwargs[CAUSAL_BATCH_KEY] = active_metadata
+        outputs = self.model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **call_kwargs,
+        )
+        hidden_states = outputs.last_hidden_state
+
     if valid_idx is None:
         shift_labels_1d, valid_idx, valid_targets = _prepare_compacted_targets(labels, shift_labels, ignore_index)
 
@@ -687,6 +826,7 @@ def _run_causal_lm_flce(
         vocab_size = getattr(self, "vocab_size", self.config.vocab_size)
         loss = self.loss_function(logits=logits, labels=labels, vocab_size=vocab_size, **loss_kw)
         if is_moe:
+            assert outputs is not None
             return MoeCausalLMOutputWithPast(
                 loss=loss,
                 aux_loss=None,
@@ -699,9 +839,9 @@ def _run_causal_lm_flce(
         return CausalLMOutputWithPast(
             loss=loss,
             logits=logits,
-            **_output_cache_kwargs(CausalLMOutputWithPast, outputs),
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
+            **(_output_cache_kwargs(CausalLMOutputWithPast, outputs) if outputs is not None else {}),
+            hidden_states=outputs.hidden_states if outputs is not None else None,
+            attentions=outputs.attentions if outputs is not None else None,
         )
 
     loss, token_accuracy = _compute_compacted_flce(
@@ -716,6 +856,7 @@ def _run_causal_lm_flce(
         label_smoothing=label_smoothing,
     )
     if is_moe:
+        assert outputs is not None
         result = MoeCausalLMOutputWithPast(
             loss=loss,
             aux_loss=None,
@@ -729,9 +870,9 @@ def _run_causal_lm_flce(
         result = CausalLMOutputWithPast(
             loss=loss,
             logits=None,
-            **_output_cache_kwargs(CausalLMOutputWithPast, outputs),
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
+            **(_output_cache_kwargs(CausalLMOutputWithPast, outputs) if outputs is not None else {}),
+            hidden_states=outputs.hidden_states if outputs is not None else None,
+            attentions=outputs.attentions if outputs is not None else None,
         )
     if token_accuracy is not None:
         result["token_accuracy"] = token_accuracy

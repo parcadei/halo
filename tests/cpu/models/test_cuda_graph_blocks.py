@@ -900,3 +900,189 @@ def test_has_only_input_require_grads_hook_allows_hf_embed_hook_and_rejects_othe
     h3.remove()
     h1.remove()
     assert cgb.has_only_input_require_grads_hook(emb) is True
+
+
+@pytest.mark.parametrize("tie_weights", [True, False])
+def test_backbone_graph_runner_full_sft_parity_grad_accum_and_guards(
+    monkeypatch: pytest.MonkeyPatch,
+    tie_weights: bool,
+) -> None:
+    """Verify 2-graph BackboneGraphRunner (embed -> layers -> norm) + eager CE preserves exact loss and gradients
+    for both tied and untied trainable embeddings, across grad_accum, set_to_none=False, and overlapping forwards."""
+    torch.manual_seed(77 if tie_weights else 88)
+    vocab, hidden, bsz, seq_len = 64, 16, 2, 12
+
+    class _TinyFullSFTModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(vocab, hidden)
+            self.layers = nn.ModuleList([nn.Linear(hidden, hidden, bias=False) for _ in range(2)])
+            self.norm = nn.RMSNorm(hidden)
+            self.lm_head = nn.Linear(hidden, vocab, bias=False)
+            if tie_weights:
+                self.lm_head.weight = self.embed.weight
+
+        def rotary(self, h: torch.Tensor, pos_ids: torch.Tensor):
+            return torch.ones_like(h), torch.zeros_like(h)
+
+        def run_layer(self, layer: nn.Module, h: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+            return h + layer(h) * 0.25
+
+        def eager_loss(self, ids: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+            h = self.embed(ids)
+            cos, sin = self.rotary(h, torch.arange(ids.shape[1]).expand_as(ids))
+            for ly in self.layers:
+                h = self.run_layer(ly, h, cos, sin)
+            h_n = self.norm(h)
+            logits = self.lm_head(h_n)
+            return torch.nn.functional.cross_entropy(
+                logits[:, :-1, :].reshape(-1, vocab),
+                labels[:, 1:].reshape(-1),
+                ignore_index=-100,
+            )
+
+    m_eager = _TinyFullSFTModel()
+    m_graph = copy.deepcopy(m_eager)
+    if tie_weights:
+        m_graph.lm_head.weight = m_graph.embed.weight
+
+    runner = cgb.BackboneGraphRunner(allow_cpu_for_test=True)
+
+    def _mock_try_capture(
+        *,
+        sig: cgb.BackboneCaptureSignature,
+        layers,
+        embed_tokens,
+        rotary_emb,
+        final_norm,
+        tied_embed_weight,
+        run_full_layer_fn,
+    ) -> bool:
+        trainable = cgb._unique_trainable_params([embed_tokens, *layers, final_norm])
+        static_ids = torch.zeros((sig.batch_size, sig.seq_len), dtype=sig.input_ids_dtype)
+        static_pos = torch.arange(sig.seq_len, dtype=torch.long).expand(sig.batch_size, sig.seq_len).contiguous()
+        static_h_norm = torch.zeros((sig.batch_size, sig.seq_len, hidden), dtype=torch.float32)
+        static_grad_h = torch.zeros_like(static_h_norm)
+        gpu_step_seed = torch.ones((), dtype=torch.int64)
+        all_grad_bufs = [torch.zeros_like(p) for p in trainable]
+        holder: dict[str, torch.Tensor | None] = {"h_live": None}
+
+        class _FwdGraph:
+            def replay(self) -> None:
+                with torch.enable_grad():
+                    h = embed_tokens(static_ids)
+                    cos, sin = rotary_emb(h, static_pos)
+                    for ly in layers:
+                        h = run_full_layer_fn(ly, h, cos, sin)
+                    h_n = final_norm(h)
+                holder["h_live"] = h_n
+                static_h_norm.copy_(h_n.detach())
+
+        class _BwdGraph:
+            def replay(self) -> None:
+                h_n = holder["h_live"]
+                assert h_n is not None
+                grads = torch.autograd.grad((h_n,), trainable, grad_outputs=(static_grad_h,), only_inputs=True)
+                for buf, g in zip(all_grad_bufs, grads, strict=True):
+                    buf.copy_(g)
+                holder["h_live"] = None
+
+        pairs = []
+        tied_buf = None
+        for p, buf in zip(trainable, all_grad_bufs, strict=True):
+            if tied_embed_weight is not None and p is tied_embed_weight:
+                tied_buf = buf
+            else:
+                pairs.append((p, buf))
+
+        runner._state = cgb._BackboneGraphState(
+            fwd_graph=_FwdGraph(),
+            bwd_graph=_BwdGraph(),
+            static_input_ids=static_ids,
+            static_pos_ids=static_pos,
+            static_h_norm=static_h_norm,
+            static_grad_h=static_grad_h,
+            gpu_step_seed=gpu_step_seed,
+            param_grad_pairs=tuple(pairs),
+            tied_embed_grad_buf=tied_buf,
+        )
+        runner._captured_sig = sig
+        runner._param_guards = cgb._all_layer_param_guards([*layers, embed_tokens, final_norm])
+        runner._anchor = torch.zeros((), dtype=torch.float32, requires_grad=True)
+        return True
+
+    monkeypatch.setattr(runner, "_try_capture", _mock_try_capture)
+    tied_w = m_graph.embed.weight if tie_weights else None
+
+    def _run_graph_loss(ids: torch.Tensor, labels: torch.Tensor, *, calibrated: bool = True) -> torch.Tensor | None:
+        h = runner.try_run_backbone(
+            layers=list(m_graph.layers),
+            embed_tokens=m_graph.embed,
+            rotary_emb=m_graph.rotary,
+            final_norm=m_graph.norm,
+            input_ids=ids,
+            tied_embed_weight=tied_w,
+            all_tier_0=True,
+            tape_sac_calibrated=calibrated,
+            run_full_layer_fn=m_graph.run_layer,
+        )
+        if h is None:
+            return None
+        logits = m_graph.lm_head(h)
+        return torch.nn.functional.cross_entropy(
+            logits[:, :-1, :].reshape(-1, vocab),
+            labels[:, 1:].reshape(-1),
+            ignore_index=-100,
+        )
+
+    # 1. Step 1 uncalibrated MUST return None (preserves eager step-1 parity).
+    ids1 = torch.randint(0, vocab, (bsz, seq_len))
+    lbl1 = ids1.clone()
+    lbl1[0, 4] = -100
+    assert _run_graph_loss(ids1, lbl1, calibrated=False) is None
+    assert not runner.is_captured
+
+    # 2. Step 2 captures and matches eager loss and ALL parameter grads (including tied/untied embed + lm_head).
+    l_e1 = m_eager.eager_loss(ids1, lbl1)
+    l_e1.backward()
+    l_g1 = _run_graph_loss(ids1, lbl1, calibrated=True)
+    assert l_g1 is not None and runner.is_captured
+    assert runner._in_flight_replay is True
+    # Overlapping forward while first backward is pending MUST return None.
+    assert _run_graph_loss(ids1, lbl1, calibrated=True) is None
+    l_g1.backward()
+    assert runner._in_flight_replay is False
+    torch.testing.assert_close(l_g1, l_e1)
+    for (ng, pg), (ne, pe) in zip(m_graph.named_parameters(), m_eager.named_parameters(), strict=True):
+        assert ng == ne and pg.grad is not None and pe.grad is not None
+        torch.testing.assert_close(pg.grad, pe.grad, atol=1e-5, rtol=1e-5)
+
+    # 3. Gradient accumulation (2nd micro-step without zero_grad) matches eager across ALL params!
+    ids2 = torch.randint(0, vocab, (bsz, seq_len))
+    lbl2 = ids2.clone()
+    (m_eager.eager_loss(ids2, lbl2) * 0.5).backward()
+    l_g2 = _run_graph_loss(ids2, lbl2, calibrated=True)
+    assert l_g2 is not None
+    (l_g2 * 0.5).backward()
+    for (ng, pg), (ne, pe) in zip(m_graph.named_parameters(), m_eager.named_parameters(), strict=True):
+        assert ng == ne and pg.grad is not None and pe.grad is not None
+        torch.testing.assert_close(pg.grad, pe.grad, atol=1e-5, rtol=1e-5)
+
+    # 4. zero_grad(set_to_none=False) safety + dynamic shape fallback without invalidation.
+    for p in m_graph.parameters():
+        assert p.grad is not None
+        p.grad.zero_()
+    for p in m_eager.parameters():
+        assert p.grad is not None
+        p.grad.zero_()
+    ids_dyn = torch.randint(0, vocab, (bsz, seq_len + 3))
+    assert _run_graph_loss(ids_dyn, ids_dyn.clone(), calibrated=True) is None
+    assert runner.is_captured
+
+    m_eager.eager_loss(ids2, lbl2).backward()
+    l_g3 = _run_graph_loss(ids2, lbl2, calibrated=True)
+    assert l_g3 is not None
+    l_g3.backward()
+    for (ng, pg), (ne, pe) in zip(m_graph.named_parameters(), m_eager.named_parameters(), strict=True):
+        assert ng == ne and pg.grad is not None and pe.grad is not None
+        torch.testing.assert_close(pg.grad, pe.grad, atol=1e-5, rtol=1e-5)

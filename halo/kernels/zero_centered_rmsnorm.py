@@ -85,7 +85,7 @@ def _zero_centered_rmsnorm_fwd_kernel(
 
     sum_sq = tl.sum(x_f32 * x_f32, axis=1)
     inv_d: tl.constexpr = 1.0 / D
-    mean_sq = sum_sq * inv_d if (D & (D - 1)) == 0 else sum_sq / D
+    mean_sq = sum_sq * inv_d
     rstd = tl.rsqrt(mean_sq + eps)
     y_f32 = (x_f32 * rstd[:, None]) * (1.0 + w_f32[None, :])
 
@@ -139,7 +139,7 @@ def _zero_centered_rmsnorm_bwd_kernel(
             m = dy_f32 * w_scale
             dot = tl.sum(m * x_hat, axis=0)
             inv_d: tl.constexpr = 1.0 / D
-            c = dot * inv_d if (D & (D - 1)) == 0 else dot / D
+            c = dot * inv_d
             dx_f32 = rstd * (m - x_hat * c)
             dx_off = tl.multiple_of(row64 * D, D & -D) + cols64
             tl.store(dx_ptr + dx_off, dx_f32.to(dx_ptr.dtype.element_ty), mask=col_mask)

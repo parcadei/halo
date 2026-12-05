@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from halo.kernels.gdn_ops import (
+    _qkv_row_align,
     _supports_triton_gqa_sum_qk,
     _supports_triton_split_qkv,
     _uniform_row_stride,
@@ -163,6 +164,19 @@ def test_split_qkv_contiguous_and_gqa_guards():
 def test_gdn_ops_triton_kernels_match_eager_interpreted():
     pytest.importorskip("triton")
     assert probe_findings(_INTERPRET_PROBE, _INTERPRET_MARKER) == []
+
+
+def test_qkv_row_align_guards_16b_and_unaligned_fallback():
+    x_bf16 = torch.empty((4, 256), dtype=torch.bfloat16)
+    x_fp32 = torch.empty((4, 256), dtype=torch.float32)
+    if x_bf16.data_ptr() % 16 == 0:
+        assert _qkv_row_align((x_bf16,), (256, 64, 128), 1024) == 8
+        assert _qkv_row_align((x_bf16,), (256, 62, 128), 1024) == 1
+        assert _qkv_row_align((x_bf16[:, 1:],), (256, 64, 128), 1024) == 1
+    if x_fp32.data_ptr() % 16 == 0:
+        assert _qkv_row_align((x_fp32,), (256, 64, 128), 1024) == 4
+        assert _qkv_row_align((x_fp32,), (256, 62, 128), 1024) == 1
+        assert _qkv_row_align((x_fp32[:, 1:],), (256, 64, 128), 1024) == 1
 
 
 if __name__ == "__main__":
