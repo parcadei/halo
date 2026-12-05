@@ -18,6 +18,7 @@ inspectors, callbacks, and checkpointing re-enables always observe clean state.
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import functools
 import inspect
@@ -25,7 +26,7 @@ import logging
 import math
 import os
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from enum import IntEnum
 from typing import Any
@@ -35,6 +36,7 @@ import torch.nn as nn
 import torch.utils.checkpoint
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.env import env_flag
 from halo.models.bf16_archive import BF16Archive
 from halo.models.gradient_checkpointing import _declares_non_reentrant, in_backward_pass
 from halo.runtime.consensus import rank_max
@@ -102,6 +104,7 @@ _CGROUP_UNLIMITED_SENTINEL = 1 << 60
 
 _ENV_VAR = "HALO_TAPE_SAC"
 _OFFLOAD_ENV_VAR = "HALO_TAPE_SAC_OFFLOAD"
+_LAMINAR_DP_ENV_VAR = "HALO_TAPE_SAC_LAMINAR_DP"
 _CONTROLLER_ATTR = "_halo_tape_sac_controller"
 _TIER_ATTR = "_halo_tape_sac_tier"
 _OFFLOAD_SLOT_ATTR = "_halo_tape_sac_offload_slot"
@@ -319,6 +322,11 @@ def tape_sac_offload_env_enabled() -> bool:
     """Whether ``HALO_TAPE_SAC_OFFLOAD`` permits PCIe pinned-host ``TIER_1_OFFLOAD`` (enabled by default)."""
     raw = os.environ.get(_OFFLOAD_ENV_VAR, "1").strip().lower()
     return raw not in ("0", "false", "off", "no")
+
+
+def tape_sac_laminar_dp_env_enabled() -> bool:
+    """Whether ``HALO_TAPE_SAC_LAMINAR_DP`` enables the exact laminar LIFO DP planner (disabled by default)."""
+    return env_flag(_LAMINAR_DP_ENV_VAR, default=False)
 
 
 def active_tape_sac_region() -> TapeSACRegion | None:
@@ -1167,6 +1175,736 @@ def world_reduce_calibration(local: CalibrationReading) -> CalibrationReading:
     )
 
 
+# Maximum retained Pareto frontier states per layer in heterogeneous 3D DP before conservative ceiling bucketing.
+_LAMINAR_DP_MAX_FRONTIER = 128
+_LAMINAR_DP_COST_EPS = 1e-12
+
+
+@dataclass(frozen=True)
+class LaminarLayerCost:
+    """Per-layer activation footprint and overhead profile for laminar LIFO DP tier planning."""
+
+    vram_bytes: int
+    host_bytes: int
+    recompute_cost: float
+    offload_cost: float
+    keep_cost: float = 0.0
+    offload_vram_bytes: int = 0
+    recompute_vram_bytes: int = 0
+    keep_tier: LayerTier = LayerTier.TIER_0
+    offload_tier: LayerTier = LayerTier.TIER_1_OFFLOAD
+    recompute_tier: LayerTier = LayerTier.TIER_F
+    extra_tiers: tuple[tuple[LayerTier, int, int, float], ...] = ()
+
+
+@dataclass(frozen=True)
+class LaminarDPResult:
+    """Resolved per-layer tier assignment from the laminar LIFO tree-knapsack DP planner."""
+
+    tiers: tuple[LayerTier, ...]
+    total_cost: float
+    vram_bytes: int
+    host_bytes: int
+    feasible: bool
+    states_evaluated: int
+
+
+def _normalize_laminar_layer_options(
+    spec: LaminarLayerCost | tuple[int, int, float, float],
+) -> tuple[LayerTier, tuple[tuple[LayerTier, int, int, float], ...]]:
+    """Convert a layer cost spec into ``(fallback_tier, ((tier, vram, host, cost), ...))``."""
+    if isinstance(spec, LaminarLayerCost):
+        recompute_tier = spec.recompute_tier
+        raw_options: list[tuple[LayerTier, int, int, float]] = [
+            (spec.keep_tier, max(0, int(spec.vram_bytes)), 0, float(spec.keep_cost)),
+            (
+                spec.offload_tier,
+                max(0, int(spec.offload_vram_bytes)),
+                max(0, int(spec.host_bytes)),
+                float(spec.offload_cost),
+            ),
+            (recompute_tier, max(0, int(spec.recompute_vram_bytes)), 0, float(spec.recompute_cost)),
+        ]
+        for tier, vram, host, cost in spec.extra_tiers:
+            raw_options.append((tier, max(0, int(vram)), max(0, int(host)), float(cost)))
+    else:
+        vram_bytes, host_bytes, recompute_cost, offload_cost = spec
+        recompute_tier = LayerTier.TIER_F
+        raw_options = [
+            (LayerTier.TIER_0, max(0, int(vram_bytes)), 0, 0.0),
+            (LayerTier.TIER_1_OFFLOAD, 0, max(0, int(host_bytes)), float(offload_cost)),
+            (LayerTier.TIER_F, 0, 0, float(recompute_cost)),
+        ]
+
+    # Deduplicate identical (tier, vram, host) options deterministically, keeping minimum cost.
+    best_by_key: dict[tuple[LayerTier, int, int], float] = {}
+    for tier, vram, host, cost in raw_options:
+        if cost < 0.0 or not math.isfinite(cost):
+            raise ValueError(f"Layer tier cost must be finite and non-negative, got {cost!r}.")
+        key = (tier, vram, host)
+        prev = best_by_key.get(key)
+        if prev is None or cost < prev:
+            best_by_key[key] = cost
+
+    options = tuple((tier, vram, host, cost) for (tier, vram, host), cost in best_by_key.items())
+    return recompute_tier, options
+
+
+def _pareto_prune_3d(
+    candidates: list[tuple[int, int, float, int, int, int, int]],
+) -> list[tuple[int, int, float, int, int, int, int]]:
+    """Exact 3D Pareto pruning over ``(v_key, h_key, cost)`` in ``O(K log K)``.
+
+    State ``(v1, h1, c1)`` dominates ``(v2, h2, c2)`` iff ``v1 <= v2``, ``h1 <= h2``, and ``c1 <= c2``.
+    """
+    if len(candidates) <= 1:
+        return candidates
+
+    candidates.sort()
+    kept: list[tuple[int, int, float, int, int, int, int]] = []
+    frontier_h: list[int] = []
+    frontier_c: list[float] = []
+    bisect_right = bisect.bisect_right
+    bisect_left = bisect.bisect_left
+
+    for item in candidates:
+        h_key = item[1]
+        cost = item[2]
+        idx = bisect_right(frontier_h, h_key) - 1
+        if idx >= 0 and frontier_c[idx] <= cost + _LAMINAR_DP_COST_EPS:
+            continue
+        kept.append(item)
+        pos = bisect_left(frontier_h, h_key)
+        end = pos
+        n_frontier = len(frontier_h)
+        while end < n_frontier and frontier_c[end] >= cost - _LAMINAR_DP_COST_EPS:
+            end += 1
+        frontier_h[pos:end] = [h_key]
+        frontier_c[pos:end] = [cost]
+
+    return kept
+
+
+def _solve_homogeneous_laminar_dp(
+    num_layers: int,
+    options: tuple[tuple[LayerTier, int, int, float], ...],
+    fallback_tier: LayerTier,
+    vram_budget_bytes: int,
+    host_budget_bytes: int,
+) -> LaminarDPResult:
+    """Exact fast path for homogeneous decoder stacks with at most one host-offload tier."""
+    v_opts = [(tier, vram, cost) for tier, vram, host, cost in options if host == 0]
+    h_opts = [(tier, vram, host, cost) for tier, vram, host, cost in options if host > 0]
+    h_opt = h_opts[0] if h_opts else None
+
+    # Closed-form O(N) path when HBM has at most two tiers (e.g. keep_vram vs recompute).
+    if len(v_opts) <= 2:
+        max_off = 0
+        if h_opt is not None:
+            _, v_off, h_off, _ = h_opt
+            max_off = min(num_layers, host_budget_bytes // h_off)
+            if v_off > 0:
+                max_off = min(max_off, vram_budget_bytes // v_off)
+
+        best_key: tuple[float, int, int] | None = None
+        best_counts: tuple[tuple[LayerTier, int], ...] = ()
+        states_eval = 0
+
+        for n_off in range(max_off + 1):
+            rem_n = num_layers - n_off
+            v_off_used = n_off * h_opt[1] if h_opt is not None else 0
+            h_off_used = n_off * h_opt[2] if h_opt is not None else 0
+            c_off_used = n_off * h_opt[3] if h_opt is not None else 0.0
+            v_rem = vram_budget_bytes - v_off_used
+
+            if rem_n == 0:
+                states_eval += 1
+                cand_key = (c_off_used, v_off_used, h_off_used)
+                if best_key is None or cand_key < best_key:
+                    best_key = cand_key
+                    best_counts = ((h_opt[0], n_off),) if h_opt is not None and n_off > 0 else ()
+                continue
+
+            if not v_opts:
+                continue
+
+            if len(v_opts) == 1:
+                t_a, v_a, c_a = v_opts[0]
+                if rem_n * v_a <= v_rem:
+                    states_eval += 1
+                    cand_key = (c_off_used + rem_n * c_a, v_off_used + rem_n * v_a, h_off_used)
+                    if best_key is None or cand_key < best_key:
+                        best_key = cand_key
+                        best_counts = (
+                            ((t_a, rem_n), (h_opt[0], n_off)) if h_opt is not None and n_off > 0 else ((t_a, rem_n),)
+                        )
+                continue
+
+            # Two HBM options: order so v_lo <= v_hi.
+            (t_lo, v_lo, c_lo), (t_hi, v_hi, c_hi) = sorted(v_opts, key=lambda o: (o[1], o[2]))
+            if rem_n * v_lo > v_rem:
+                continue
+            dv = v_hi - v_lo
+            max_hi = rem_n if dv == 0 else min(rem_n, (v_rem - rem_n * v_lo) // dv)
+            # Linear objective over n_hi in [0, max_hi] attains its minimum at an endpoint.
+            for n_hi in (0, max_hi):
+                n_lo = rem_n - n_hi
+                states_eval += 1
+                tot_v = v_off_used + n_lo * v_lo + n_hi * v_hi
+                tot_c = c_off_used + n_lo * c_lo + n_hi * c_hi
+                cand_key = (tot_c, tot_v, h_off_used)
+                if best_key is None or cand_key < best_key:
+                    best_key = cand_key
+                    parts: list[tuple[LayerTier, int]] = []
+                    if n_lo > 0:
+                        parts.append((t_lo, n_lo))
+                    if h_opt is not None and n_off > 0:
+                        parts.append((h_opt[0], n_off))
+                    if n_hi > 0:
+                        parts.append((t_hi, n_hi))
+                    best_counts = tuple(parts)
+
+        if best_key is None:
+            return LaminarDPResult(
+                tiers=(fallback_tier,) * num_layers,
+                total_cost=math.inf,
+                vram_bytes=0,
+                host_bytes=0,
+                feasible=False,
+                states_evaluated=states_eval,
+            )
+        tiers_out: list[LayerTier] = []
+        for tier, count in best_counts:
+            tiers_out.extend([tier] * count)
+        return LaminarDPResult(
+            tiers=tuple(tiers_out),
+            total_cost=best_key[0],
+            vram_bytes=best_key[1],
+            host_bytes=best_key[2],
+            feasible=True,
+            states_evaluated=states_eval,
+        )
+
+    # Exact 2D (vram, cost) Pareto frontier over HBM-only options, then combine with n_off via binary search.
+    zero_counts = (0,) * len(v_opts)
+    frontiers: list[list[tuple[int, float, tuple[int, ...]]]] = [[(0, 0.0, zero_counts)]]
+    frontier_vs: list[list[int]] = [[0]]
+    states_eval = 1
+
+    for _ in range(num_layers):
+        prev = frontiers[-1]
+        best_by_v: dict[int, tuple[float, tuple[int, ...]]] = {}
+        for v, cost, counts in prev:
+            for opt_i, (_, dv, dc) in enumerate(v_opts):
+                nv = v + dv
+                if nv <= vram_budget_bytes:
+                    nc = cost + dc
+                    existing = best_by_v.get(nv)
+                    if existing is None or nc < existing[0] - _LAMINAR_DP_COST_EPS:
+                        best_by_v[nv] = (nc, counts[:opt_i] + (counts[opt_i] + 1,) + counts[opt_i + 1 :])
+        states_eval += len(best_by_v)
+        kept: list[tuple[int, float, tuple[int, ...]]] = []
+        kept_v: list[int] = []
+        best_c = math.inf
+        for nv in sorted(best_by_v):
+            nc, new_counts = best_by_v[nv]
+            if nc < best_c - _LAMINAR_DP_COST_EPS:
+                best_c = nc
+                kept.append((nv, nc, new_counts))
+                kept_v.append(nv)
+        frontiers.append(kept)
+        frontier_vs.append(kept_v)
+
+    best_key = None
+    best_hbm_counts: tuple[int, ...] = zero_counts
+    best_n_off = 0
+
+    if h_opt is None:
+        if frontiers[num_layers]:
+            v_hbm, c_hbm, counts = frontiers[num_layers][-1]
+            best_key = (c_hbm, v_hbm, 0)
+            best_hbm_counts = counts
+    else:
+        _, v_off, h_off, c_off = h_opt
+        max_off = min(num_layers, host_budget_bytes // h_off)
+        if v_off > 0:
+            max_off = min(max_off, vram_budget_bytes // v_off)
+        for n_off in range(max_off + 1):
+            v_rem = vram_budget_bytes - n_off * v_off
+            rem_n = num_layers - n_off
+            f_v = frontier_vs[rem_n]
+            if not f_v:
+                continue
+            idx = bisect.bisect_right(f_v, v_rem) - 1
+            if idx < 0:
+                continue
+            v_hbm, c_hbm, counts = frontiers[rem_n][idx]
+            cand_key = (c_hbm + n_off * c_off, v_hbm + n_off * v_off, n_off * h_off)
+            if best_key is None or cand_key < best_key:
+                best_key = cand_key
+                best_hbm_counts = counts
+                best_n_off = n_off
+
+    if best_key is None:
+        return LaminarDPResult(
+            tiers=(fallback_tier,) * num_layers,
+            total_cost=math.inf,
+            vram_bytes=0,
+            host_bytes=0,
+            feasible=False,
+            states_evaluated=states_eval,
+        )
+
+    tiers_out = []
+    for (tier, _, _), count in zip(v_opts, best_hbm_counts, strict=True):
+        if count > 0:
+            tiers_out.extend([tier] * count)
+    if h_opt is not None and best_n_off > 0:
+        tiers_out.extend([h_opt[0]] * best_n_off)
+
+    return LaminarDPResult(
+        tiers=tuple(tiers_out),
+        total_cost=best_key[0],
+        vram_bytes=best_key[1],
+        host_bytes=best_key[2],
+        feasible=True,
+        states_evaluated=states_eval,
+    )
+
+
+def _solve_laminar_tier_dp(
+    layers: Sequence[LaminarLayerCost | tuple[int, int, float, float]],
+    vram_budget_bytes: int,
+    host_budget_bytes: int,
+    *,
+    max_frontier_states: int = _LAMINAR_DP_MAX_FRONTIER,
+) -> LaminarDPResult:
+    """Solve the exact minimum-overhead laminar LIFO tier assignment under VRAM and host-pinned budgets.
+
+    Each decoder layer ``0 .. N-1`` is pushed onto the activation tape in forward and popped in LIFO order
+    during backward, so live VRAM and host-pinned bytes accumulate across all ``N`` nested layers while
+    latency/recompute overheads sum additively.
+
+    Exact 3D Pareto pruning over ``(cum_vram, cum_host, total_cost)`` discards strictly dominated prefixes
+    without losing optimality. For homogeneous stacks, an exact count/2D-frontier fast path runs in sub-ms;
+    for large heterogeneous stacks, conservative ceiling bucketing activates only if the exact frontier
+    exceeds ``max_frontier_states`` while always checking exact unquantized bytes against the budgets.
+    """
+    n_layers = len(layers)
+    if n_layers == 0:
+        return LaminarDPResult(
+            tiers=(),
+            total_cost=0.0,
+            vram_bytes=0,
+            host_bytes=0,
+            feasible=True,
+            states_evaluated=1,
+        )
+
+    normalized = [_normalize_laminar_layer_options(spec) for spec in layers]
+    fallback_tiers = tuple(item[0] for item in normalized)
+    layer_options = [item[1] for item in normalized]
+
+    if vram_budget_bytes < 0 or host_budget_bytes < 0:
+        return LaminarDPResult(
+            tiers=fallback_tiers,
+            total_cost=math.inf,
+            vram_bytes=0,
+            host_bytes=0,
+            feasible=False,
+            states_evaluated=0,
+        )
+
+    # Homogeneous fast path: identical layer profiles with at most one host-offload option.
+    first_opts = layer_options[0]
+    if all(opts == first_opts for opts in layer_options) and sum(1 for opt in first_opts if opt[2] > 0) <= 1:
+        return _solve_homogeneous_laminar_dp(
+            n_layers,
+            first_opts,
+            fallback_tiers[0],
+            vram_budget_bytes,
+            host_budget_bytes,
+        )
+
+    # Suffix maximum resource bounds for exact slack clamping: any prefix whose usage plus the maximum
+    # possible suffix usage still fits inside the budget cannot overflow and collapses to key 0.
+    rem_v = [0] * (n_layers + 1)
+    rem_h = [0] * (n_layers + 1)
+    for i in range(n_layers - 1, -1, -1):
+        rem_v[i] = rem_v[i + 1] + max(opt[1] for opt in layer_options[i])
+        rem_h[i] = rem_h[i + 1] + max(opt[2] for opt in layer_options[i])
+
+    # State tuple: (v_key, h_key, total_cost, prev_idx, chosen_tier_int, true_vram, true_host)
+    frontier: list[tuple[int, int, float, int, int, int, int]] = [(0, 0, 0.0, -1, int(fallback_tiers[0]), 0, 0)]
+    tables: list[list[tuple[int, int, float, int, int, int, int]]] = []
+    states_eval = 1
+    v_unit = 1
+    h_unit = 1
+
+    for i, opts in enumerate(layer_options):
+        int_opts = [(int(tier), dv, dh, dc) for tier, dv, dh, dc in opts]
+        slack_v = vram_budget_bytes - rem_v[i + 1]
+        slack_h = host_budget_bytes - rem_h[i + 1]
+        candidates: list[tuple[int, int, float, int, int, int, int]] = []
+        append = candidates.append
+
+        if v_unit == 1 and h_unit == 1:
+            for prev_idx, state in enumerate(frontier):
+                cur_cost = state[2]
+                true_v = state[5]
+                true_h = state[6]
+                for tier_int, dv, dh, dc in int_opts:
+                    nv = true_v + dv
+                    if nv > vram_budget_bytes:
+                        continue
+                    nh = true_h + dh
+                    if nh > host_budget_bytes:
+                        continue
+                    vk = 0 if nv <= slack_v else nv
+                    hk = 0 if nh <= slack_h else nh
+                    append((vk, hk, cur_cost + dc, prev_idx, tier_int, nv, nh))
+        else:
+            for prev_idx, state in enumerate(frontier):
+                cur_cost = state[2]
+                true_v = state[5]
+                true_h = state[6]
+                for tier_int, dv, dh, dc in int_opts:
+                    nv = true_v + dv
+                    if nv > vram_budget_bytes:
+                        continue
+                    nh = true_h + dh
+                    if nh > host_budget_bytes:
+                        continue
+                    vk = 0 if nv <= slack_v else ((nv + v_unit - 1) // v_unit) * v_unit
+                    hk = 0 if nh <= slack_h else ((nh + h_unit - 1) // h_unit) * h_unit
+                    append((vk, hk, cur_cost + dc, prev_idx, tier_int, nv, nh))
+
+        states_eval += len(candidates)
+        if not candidates:
+            return LaminarDPResult(
+                tiers=fallback_tiers,
+                total_cost=math.inf,
+                vram_bytes=0,
+                host_bytes=0,
+                feasible=False,
+                states_evaluated=states_eval,
+            )
+
+        kept = _pareto_prune_3d(candidates)
+        if max_frontier_states > 0 and len(kept) > max_frontier_states:
+            v_unit = max(v_unit * 2, max(1, vram_budget_bytes // 16))
+            h_unit = max(h_unit * 2, max(1, host_budget_bytes // 16))
+            re_cands = [
+                (
+                    0 if st[5] <= slack_v else ((st[5] + v_unit - 1) // v_unit) * v_unit,
+                    0 if st[6] <= slack_h else ((st[6] + h_unit - 1) // h_unit) * h_unit,
+                    st[2],
+                    st[3],
+                    st[4],
+                    st[5],
+                    st[6],
+                )
+                for st in kept
+            ]
+            kept = _pareto_prune_3d(re_cands)
+
+        frontier = kept
+        tables.append(frontier)
+
+    best_idx = min(range(len(frontier)), key=lambda idx: (frontier[idx][2], frontier[idx][5], frontier[idx][6]))
+    best_state = frontier[best_idx]
+
+    tiers_rev: list[LayerTier] = []
+    ptr = best_idx
+    for tbl in reversed(tables):
+        st = tbl[ptr]
+        tiers_rev.append(LayerTier(st[4]))
+        ptr = st[3]
+    tiers_rev.reverse()
+
+    dp_result = LaminarDPResult(
+        tiers=tuple(tiers_rev),
+        total_cost=best_state[2],
+        vram_bytes=best_state[5],
+        host_bytes=best_state[6],
+        feasible=True,
+        states_evaluated=states_eval,
+    )
+
+    # When conservative ceiling bucketing activated on a large heterogeneous stack, verify that
+    # a fast greedy pass cannot improve on the bucketed DP solution.
+    if v_unit > 1 or h_unit > 1:
+        greedy_tiers = list(fallback_tiers)
+        # Start from the minimum-resource option per layer, then greedily upgrade by cost saved per byte.
+        base_opts = [min(opts, key=lambda o: (o[1], o[2], o[3])) for opts in layer_options]
+        g_v = sum(o[1] for o in base_opts)
+        g_h = sum(o[2] for o in base_opts)
+        if g_v <= vram_budget_bytes and g_h <= host_budget_bytes:
+            chosen = list(base_opts)
+            # Phase 1: upgrade using VRAM-only options ranked by cost saved per extra VRAM byte.
+            v_upgrades: list[tuple[float, int, tuple[LayerTier, int, int, float]]] = []
+            for idx_l, opts in enumerate(layer_options):
+                cur = chosen[idx_l]
+                for opt in opts:
+                    dv = opt[1] - cur[1]
+                    if opt[2] == cur[2] and dv > 0 and opt[3] < cur[3]:
+                        v_upgrades.append(((cur[3] - opt[3]) / dv, idx_l, opt))
+            v_upgrades.sort(key=lambda item: (-item[0], item[1]))
+            for _, idx_l, opt in v_upgrades:
+                cur = chosen[idx_l]
+                dv = opt[1] - cur[1]
+                if opt[3] < cur[3] and g_v + dv <= vram_budget_bytes:
+                    chosen[idx_l] = opt
+                    g_v += dv
+            # Phase 2: upgrade remaining layers using host-offload options ranked by cost saved per extra host byte.
+            h_upgrades: list[tuple[float, int, tuple[LayerTier, int, int, float]]] = []
+            for idx_l, opts in enumerate(layer_options):
+                cur = chosen[idx_l]
+                for opt in opts:
+                    dh = opt[2] - cur[2]
+                    if dh > 0 and opt[3] < cur[3]:
+                        h_upgrades.append(((cur[3] - opt[3]) / dh, idx_l, opt))
+            h_upgrades.sort(key=lambda item: (-item[0], item[1]))
+            for _, idx_l, opt in h_upgrades:
+                cur = chosen[idx_l]
+                dv = opt[1] - cur[1]
+                dh = opt[2] - cur[2]
+                if opt[3] < cur[3] and g_v + dv <= vram_budget_bytes and g_h + dh <= host_budget_bytes:
+                    chosen[idx_l] = opt
+                    g_v += dv
+                    g_h += dh
+            g_cost = sum(o[3] for o in chosen)
+            greedy_tiers = [o[0] for o in chosen]
+            if (g_cost, g_v, g_h) < (dp_result.total_cost, dp_result.vram_bytes, dp_result.host_bytes):
+                return LaminarDPResult(
+                    tiers=tuple(greedy_tiers),
+                    total_cost=g_cost,
+                    vram_bytes=g_v,
+                    host_bytes=g_h,
+                    feasible=True,
+                    states_evaluated=states_eval,
+                )
+
+    return dp_result
+
+
+def _resolve_tape_sac_plan_laminar_dp(
+    reading: CalibrationReading,
+    num_layers: int,
+    *,
+    is_ep: bool,
+    allow_tier2: bool = True,
+    attn_work_frac: float | None = None,
+) -> TapeSACPlan:
+    """Resolve the TapeSAC tier plan using exact laminar LIFO DP over VRAM and host-pinned budgets."""
+    budget_bytes = tape_sac_budget_bytes(reading, is_ep=is_ep)
+    baseline_peak = max(reading.head_phase_peak, reading.backward_peak, reading.peak)
+    extra_budget = max(0, budget_bytes - baseline_peak)
+
+    delta_t0 = max(0, reading.layer_t0_bytes - reading.layer_input_bytes)
+    delta_t1 = max(0, min(reading.layer_t1_bytes, reading.layer_t0_bytes) - reading.layer_input_bytes)
+    delta_t2 = max(0, min(reading.layer_t2_bytes, reading.layer_t1_bytes) - reading.layer_input_bytes)
+
+    if extra_budget == 0 or delta_t0 == 0:
+        return TapeSACPlan(
+            tiers=(LayerTier.TIER_F,) * num_layers,
+            predicted_peak_bytes=baseline_peak,
+            budget_bytes=budget_bytes,
+            extra_bytes=0,
+            counts=(0, 0, 0, num_layers),
+        )
+
+    v_attn = (
+        attn_work_frac
+        if attn_work_frac is not None
+        else (DEFAULT_EP_ATTN_WORK_FRAC if is_ep else DEFAULT_DENSE_ATTN_WORK_FRAC)
+    )
+    v_t1 = DEFAULT_TIER1_WORK_FRAC
+    v_off = DEFAULT_TIER1_OFFLOAD_WORK_FRAC
+
+    cost_t0 = 0.0
+    cost_t1 = max(0.0, 1.0 - v_t1)
+    cost_t2 = max(0.0, 1.0 - v_attn)
+    cost_off = max(0.0, 1.0 - v_off)
+    cost_tf = 1.0
+
+    offload_slot_bytes = max(0, reading.layer_offload_bytes)
+    offload_credit = min(delta_t1, int(OFFLOAD_CREDIT_FACTOR * offload_slot_bytes))
+    delta_t1_off = max(0, delta_t1 - offload_credit)
+    staging_overhead = 2 * offload_slot_bytes
+    offload_eligible = (
+        tape_sac_offload_env_enabled()
+        and offload_slot_bytes > 0
+        and offload_credit > 0
+        and delta_t1_off < delta_t1
+        and reading.host_offload_budget_bytes >= offload_slot_bytes
+    )
+
+    zero_recompute_base = max(reading.head_phase_peak, reading.backward_peak - reading.layer_t0_bytes)
+    zero_recompute_budget = max(0, budget_bytes - zero_recompute_base)
+
+    def _build_plan(
+        dp_res: LaminarDPResult,
+        *,
+        staging: int,
+        slot_bytes: int,
+    ) -> tuple[float, TapeSACPlan] | None:
+        if not dp_res.feasible:
+            return None
+        n0 = sum(1 for t in dp_res.tiers if t == LayerTier.TIER_0)
+        n1 = sum(1 for t in dp_res.tiers if t == LayerTier.TIER_1)
+        n2 = sum(1 for t in dp_res.tiers if t == LayerTier.TIER_2)
+        nf = sum(1 for t in dp_res.tiers if t == LayerTier.TIER_F)
+        n_off = sum(1 for t in dp_res.tiers if t == LayerTier.TIER_1_OFFLOAD)
+        if staging > 0 and n_off == 0:
+            return None
+        extra_used = (staging if n_off > 0 else 0) + dp_res.vram_bytes
+        if nf == 0 and n2 == 0:
+            pred_peak = max(
+                reading.head_phase_peak + extra_used,
+                reading.backward_peak + extra_used - reading.layer_t0_bytes,
+                reading.peak,
+            )
+        else:
+            pred_peak = baseline_peak + extra_used
+        if pred_peak > budget_bytes:
+            return None
+        if n_off > 0 and n_off * slot_bytes > reading.host_offload_budget_bytes:
+            return None
+        # Place Tier-F on early layers and higher tiers on later layers for LIFO backward scratch freeing.
+        ordered_tiers = (
+            (LayerTier.TIER_F,) * nf
+            + (LayerTier.TIER_2,) * n2
+            + (LayerTier.TIER_1_OFFLOAD,) * n_off
+            + (LayerTier.TIER_1,) * n1
+            + (LayerTier.TIER_0,) * n0
+        )
+        plan = TapeSACPlan(
+            tiers=ordered_tiers,
+            predicted_peak_bytes=pred_peak,
+            budget_bytes=budget_bytes,
+            extra_bytes=extra_used,
+            counts=(n0, n1, n2, nf),
+            n_offload=n_off,
+            offload_slot_bytes=slot_bytes if n_off > 0 else 0,
+        )
+        return dp_res.total_cost, plan
+
+    hbm_extra: list[tuple[LayerTier, int, int, float]] = []
+    if delta_t1 < delta_t0:
+        hbm_extra.append((LayerTier.TIER_1, delta_t1, 0, cost_t1))
+    if allow_tier2 and delta_t2 > 0 and delta_t2 < delta_t1:
+        hbm_extra.append((LayerTier.TIER_2, delta_t2, 0, cost_t2))
+
+    # 1. HBM-only candidates (standard and zero-recompute regimes).
+    hbm_spec = LaminarLayerCost(
+        vram_bytes=delta_t0,
+        host_bytes=0,
+        recompute_cost=cost_tf,
+        offload_cost=cost_tf,
+        keep_cost=cost_t0,
+        offload_tier=LayerTier.TIER_F,
+        extra_tiers=tuple(hbm_extra),
+    )
+    hbm_candidates: list[tuple[float, TapeSACPlan]] = []
+    cand = _build_plan(
+        _solve_laminar_tier_dp([hbm_spec] * num_layers, extra_budget, 0),
+        staging=0,
+        slot_bytes=0,
+    )
+    if cand is not None:
+        hbm_candidates.append(cand)
+
+    if zero_recompute_budget > 0:
+        zr_hbm_spec = LaminarLayerCost(
+            vram_bytes=delta_t0,
+            host_bytes=0,
+            recompute_cost=cost_t1,
+            offload_cost=cost_t1,
+            keep_cost=cost_t0,
+            offload_vram_bytes=delta_t1,
+            recompute_vram_bytes=delta_t1,
+            offload_tier=LayerTier.TIER_1,
+            recompute_tier=LayerTier.TIER_1,
+        )
+        zr_cand = _build_plan(
+            _solve_laminar_tier_dp([zr_hbm_spec] * num_layers, zero_recompute_budget, 0),
+            staging=0,
+            slot_bytes=0,
+        )
+        if zr_cand is not None:
+            hbm_candidates.append(zr_cand)
+
+    best_hbm = (
+        min(hbm_candidates, key=lambda item: (item[0], item[1].predicted_peak_bytes)) if hbm_candidates else None
+    )
+
+    # 2. Offload-enabled candidates (only preferred if strictly beating HBM by > 1e-6, matching greedy policy).
+    best_off: tuple[float, TapeSACPlan] | None = None
+    if offload_eligible:
+        off_candidates: list[tuple[float, TapeSACPlan]] = []
+        if extra_budget > staging_overhead:
+            off_spec = LaminarLayerCost(
+                vram_bytes=delta_t0,
+                host_bytes=offload_slot_bytes,
+                recompute_cost=cost_tf,
+                offload_cost=cost_off,
+                keep_cost=cost_t0,
+                offload_vram_bytes=delta_t1_off,
+                extra_tiers=tuple(hbm_extra),
+            )
+            off_cand = _build_plan(
+                _solve_laminar_tier_dp(
+                    [off_spec] * num_layers,
+                    extra_budget - staging_overhead,
+                    reading.host_offload_budget_bytes,
+                ),
+                staging=staging_overhead,
+                slot_bytes=offload_slot_bytes,
+            )
+            if off_cand is not None:
+                off_candidates.append(off_cand)
+
+        if zero_recompute_budget > staging_overhead:
+            zr_off_spec = LaminarLayerCost(
+                vram_bytes=delta_t0,
+                host_bytes=offload_slot_bytes,
+                recompute_cost=cost_t1,
+                offload_cost=cost_off,
+                keep_cost=cost_t0,
+                offload_vram_bytes=delta_t1_off,
+                recompute_vram_bytes=delta_t1,
+                recompute_tier=LayerTier.TIER_1,
+            )
+            zr_off_cand = _build_plan(
+                _solve_laminar_tier_dp(
+                    [zr_off_spec] * num_layers,
+                    zero_recompute_budget - staging_overhead,
+                    reading.host_offload_budget_bytes,
+                ),
+                staging=staging_overhead,
+                slot_bytes=offload_slot_bytes,
+            )
+            if zr_off_cand is not None:
+                off_candidates.append(zr_off_cand)
+
+        if off_candidates:
+            best_off = min(off_candidates, key=lambda item: (item[0], item[1].predicted_peak_bytes))
+
+    if best_off is not None and (best_hbm is None or best_off[0] < best_hbm[0] - 1e-6):
+        return best_off[1]
+    if best_hbm is not None:
+        return best_hbm[1]
+
+    return TapeSACPlan(
+        tiers=(LayerTier.TIER_F,) * num_layers,
+        predicted_peak_bytes=baseline_peak,
+        budget_bytes=budget_bytes,
+        extra_bytes=0,
+        counts=(0, 0, 0, num_layers),
+    )
+
+
 def resolve_tape_sac_plan(
     reading: CalibrationReading,
     num_layers: int,
@@ -1184,6 +1922,15 @@ def resolve_tape_sac_plan(
     if num_layers <= 0:
         return TapeSACPlan(
             tiers=(), predicted_peak_bytes=reading.peak, budget_bytes=0, extra_bytes=0, counts=(0, 0, 0, 0)
+        )
+
+    if tape_sac_laminar_dp_env_enabled():
+        return _resolve_tape_sac_plan_laminar_dp(
+            reading,
+            num_layers,
+            is_ep=is_ep,
+            allow_tier2=allow_tier2,
+            attn_work_frac=attn_work_frac,
         )
 
     budget_bytes = tape_sac_budget_bytes(reading, is_ep=is_ep)
