@@ -69,6 +69,7 @@ from halo.kernels.gdn_persistent import (
     warm_persistent_gdn_kernels,
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.lowp.sm90_fp8 import try_sm90_rowwise_fp8_swiglu_mlp
 from halo.kernels.packed_lora import (
     _FusedSingleLoraLinear,
     fused_single_lora_linear,
@@ -1789,10 +1790,17 @@ def _build_fused_qwen3_attn_forward(orig_forward):
     return forward
 
 
-def _fused_swiglu_mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
-    """Packed frozen-base LoRA Gate+Up feeding ``GluCombine.silu().packed`` (zero split/cat copies), SM90 dense
-    QuACK EVT SwiGLU MLP (dropping saved ``act [T, I]``), or full-SFT shared-input multi-linear Gate+Up feeding
-    ``GluCombine.silu()``; registers Tier-1 TapeSAC replay when active."""
+def _fused_swiglu_mlp_forward(
+    self,
+    x: torch.Tensor,
+    *,
+    layer_idx: int | None = None,
+    num_layers: int | None = None,
+) -> torch.Tensor:
+    """Packed frozen-base LoRA Gate+Up feeding ``GluCombine.silu().packed`` (zero split/cat copies), opt-in SM90
+    rowwise FP8 dense SwiGLU MLP on interior layers, SM90 dense QuACK EVT SwiGLU MLP (dropping saved ``act [T, I]``),
+    or full-SFT shared-input multi-linear Gate+Up feeding ``GluCombine.silu()``; registers Tier-1 TapeSAC replay when
+    active."""
     projs = (self.gate_proj, self.up_proj)
     packed_gu = try_fused_packed_lora_linear(self, "_halo_packed_gate_up", projs, x, return_packed=True)
     if packed_gu is not None:
@@ -1800,6 +1808,16 @@ def _fused_swiglu_mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
         if active_tape_sac_region() is not None:
             register_tape_sac_replay(act, _SILU_COMBINE.packed, (packed_gu,))
         return self.down_proj(act)
+    fp8_out = try_sm90_rowwise_fp8_swiglu_mlp(
+        self.gate_proj,
+        self.up_proj,
+        self.down_proj,
+        x,
+        layer_idx=getattr(self, "_halo_layer_idx", None) if layer_idx is None else layer_idx,
+        num_layers=getattr(self, "_halo_num_layers", None) if num_layers is None else num_layers,
+    )
+    if fp8_out is not None:
+        return fp8_out
     dense_out = try_fused_dense_swiglu_mlp(self.gate_proj, self.up_proj, self.down_proj, x)
     if dense_out is not None:
         return dense_out
@@ -2036,6 +2054,15 @@ def rebind_qwen3_5_and_qwen3_norms(model: nn.Module) -> tuple[int, int]:
     native_llama = 0
     swiglu_mlps = 0
     for module in model.modules():
+        if is_qwen3 or is_qwen3_5:
+            layers = getattr(module, "layers", None)
+            if isinstance(layers, nn.ModuleList) and len(layers) > 0:
+                n_layers = len(layers)
+                for idx, layer in enumerate(layers):
+                    mlp = getattr(layer, "mlp", None)
+                    if mlp is not None and _is_rebindable_swiglu_mlp(mlp):
+                        mlp._halo_layer_idx = idx
+                        mlp._halo_num_layers = n_layers
         if (is_qwen3 or is_qwen3_5) and _is_rebindable_swiglu_mlp(module):
             module.forward = functools.partial(_fused_swiglu_mlp_forward, module)
             swiglu_mlps += 1
