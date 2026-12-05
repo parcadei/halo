@@ -51,6 +51,18 @@ def _block_v(vocab_size: int) -> int:
     return min(_MAX_BLOCK_V, max(_MIN_BLOCK_V, pow2))
 
 
+def _ce_row_align(logits: torch.Tensor, stride_row: int, block_v: int) -> int:
+    """Return 16-byte vector element alignment (8 for bf16/fp16, 4 for fp32) when base pointer, row stride, and tile
+    width are all 16-byte aligned; otherwise ``1`` for safe unaligned fallback."""
+    elem_bytes = logits.element_size()
+    if elem_bytes <= 0 or 16 % elem_bytes != 0:
+        return 1
+    vec_elems = 16 // elem_bytes
+    if logits.data_ptr() % 16 == 0 and (stride_row * elem_bytes) % 16 == 0 and block_v % vec_elems == 0:
+        return vec_elems
+    return 1
+
+
 def compacted_ce_chunk_rows(vocab_size: int, dtype: torch.dtype = torch.bfloat16) -> int:
     """64-row WGMMA-aligned chunk size capping transient logits at <= 512 MiB (e.g. 1728 rows at V=151936 bf16,
     1024 rows at V=248320 bf16)."""
@@ -73,7 +85,7 @@ if triton is not None:
 
     @triton.jit(
         do_not_specialize=["vocab_size", "stride_row", "ignore_index", "label_smoothing"],
-        do_not_specialize_on_alignment=["logits_ptr", "targets_ptr", "losses_ptr", "correct_ptr", "inv_denom_ptr"],
+        do_not_specialize_on_alignment=["targets_ptr", "losses_ptr", "correct_ptr", "inv_denom_ptr"],
     )
     def _compacted_ce_chunk_kernel(
         logits_ptr,
@@ -90,10 +102,15 @@ if triton is not None:
         WRITE_GRAD: tl.constexpr,
         PRESCALE_GRAD: tl.constexpr,
         BLOCK_V: tl.constexpr,
+        ROW_ALIGN: tl.constexpr,
     ):
         pid64 = tl.program_id(0).to(tl.int64)
         zero64 = pid64 - pid64
         row_base = pid64 * (zero64 + stride_row)
+        if ROW_ALIGN > 1:
+            row_base = tl.multiple_of(row_base, ROW_ALIGN)
+        base_cols = tl.max_contiguous(tl.arange(0, BLOCK_V), BLOCK_V)
+        base_cols64 = base_cols.to(tl.int64)
         target = tl.load(targets_ptr + pid64).to(tl.int64)
         is_valid = ((target != ignore_index) & (target >= 0) & (target < vocab_size)).to(tl.int32)
 
@@ -104,8 +121,11 @@ if triton is not None:
             if WRITE_GRAD:
                 zeros = tl.zeros((BLOCK_V,), dtype=logits_ptr.dtype.element_ty)
                 for col_start in range(0, stride_row, BLOCK_V):
-                    cols = col_start + tl.arange(0, BLOCK_V)
-                    cols64 = cols.to(tl.int64)
+                    cols = col_start + base_cols
+                    col_base64 = zero64 + col_start
+                    if ROW_ALIGN > 1:
+                        col_base64 = tl.multiple_of(col_base64, ROW_ALIGN)
+                    cols64 = col_base64 + base_cols64
                     tl.store(logits_ptr + row_base + cols64, zeros, mask=cols < stride_row)
         else:
             row_max = -float("inf")
@@ -115,8 +135,11 @@ if triton is not None:
             row_count = 0.0
 
             for col_start in range(0, vocab_size, BLOCK_V):
-                cols = col_start + tl.arange(0, BLOCK_V)
-                cols64 = cols.to(tl.int64)
+                cols = col_start + base_cols
+                col_base64 = zero64 + col_start
+                if ROW_ALIGN > 1:
+                    col_base64 = tl.multiple_of(col_base64, ROW_ALIGN)
+                cols64 = col_base64 + base_cols64
                 in_v = cols < vocab_size
                 u = tl.load(logits_ptr + row_base + cols64, mask=in_v, other=0.0).to(tl.float32)
                 z2 = u * 1.4426950408889634
@@ -171,8 +194,11 @@ if triton is not None:
                     target_sub = 1.0
                     smooth_sub = 0.0
                 for col_start in range(0, stride_row, BLOCK_V):
-                    cols = col_start + tl.arange(0, BLOCK_V)
-                    cols64 = cols.to(tl.int64)
+                    cols = col_start + base_cols
+                    col_base64 = zero64 + col_start
+                    if ROW_ALIGN > 1:
+                        col_base64 = tl.multiple_of(col_base64, ROW_ALIGN)
+                    cols64 = col_base64 + base_cols64
                     in_row = cols < stride_row
                     in_v = cols < vocab_size
                     u = tl.load(logits_ptr + row_base + cols64, mask=in_v, other=0.0).to(tl.float32)
@@ -391,6 +417,7 @@ def _run_compacted_ce(
             torch.mm(h_chunk, w_padded_t, out=logits_view)
 
         if use_triton:
+            row_align = _ce_row_align(logits_view, v_pad, block_v)
             _compacted_ce_chunk_kernel[(c_len,)](
                 logits_view,
                 t_chunk,
@@ -406,6 +433,7 @@ def _run_compacted_ce(
                 WRITE_GRAD=need_any_grad,
                 PRESCALE_GRAD=prescale_grad,
                 BLOCK_V=block_v,
+                ROW_ALIGN=row_align,
                 num_warps=8,
             )
             loss_sum = loss_sum + chunk_losses[:c_len].sum()
@@ -672,6 +700,7 @@ def warm_compacted_ce_kernels(
     correct = torch.empty((n_warm,), device=device, dtype=torch.int32)
     inv_denom = torch.ones((), device=device, dtype=torch.float32)
     prescale_grad = dtype != torch.float16
+    row_align = _ce_row_align(logits, v_warm, block_v)
     for write_grad in (True, False):
         for return_acc in (True, False):
             _compacted_ce_chunk_kernel[(n_warm,)](
@@ -689,5 +718,6 @@ def warm_compacted_ce_kernels(
                 WRITE_GRAD=write_grad,
                 PRESCALE_GRAD=prescale_grad,
                 BLOCK_V=block_v,
+                ROW_ALIGN=row_align,
                 num_warps=8,
             )

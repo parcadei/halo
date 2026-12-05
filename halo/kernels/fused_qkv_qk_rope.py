@@ -109,10 +109,12 @@ if triton is not None:
 
         toks = pid_r * ROWS + tl.arange(0, ROWS).to(tl.int64)
         t_mask = toks < n_tokens
-        cols = tl.arange(0, BLOCK_H)
+        cols = tl.max_contiguous(tl.arange(0, BLOCK_H), BLOCK_H)
         c_mask = cols < HALF_D
         mask = t_mask[:, None] & c_mask[None, :]
         cols64 = cols.to(tl.int64)
+        HALF_ALIGN: tl.constexpr = HALF_D & -HALF_D
+        INV_D: tl.constexpr = 1.0 / D
 
         total_d = (HQ + 2 * HK) * D
         q_dim = HQ * D
@@ -129,13 +131,14 @@ if triton is not None:
             s2 = tl.load(sin_ptr + sin_row[:, None] + HALF_D + cols64[None, :], mask=mask, other=0.0).to(tl.float32)
 
             if pid_h < HQ:
-                src_base = toks[:, None] * total_d + pid_h * D
+                src_base = tl.multiple_of(toks * total_d + pid_h * D, HALF_ALIGN)[:, None]
                 x1 = tl.load(qkv_ptr + src_base + cols64[None, :], mask=mask, other=0.0).to(tl.float32)
                 x2 = tl.load(qkv_ptr + src_base + HALF_D + cols64[None, :], mask=mask, other=0.0).to(tl.float32)
                 w1 = tl.load(qw_ptr + cols64, mask=c_mask, other=0.0).to(tl.float32)
                 w2 = tl.load(qw_ptr + HALF_D + cols64, mask=c_mask, other=0.0).to(tl.float32)
 
-                mean_sq = (tl.sum(x1 * x1, axis=1) + tl.sum(x2 * x2, axis=1)) / D
+                sum_sq = tl.sum(x1 * x1, axis=1) + tl.sum(x2 * x2, axis=1)
+                mean_sq = sum_sq * INV_D if (D & (D - 1)) == 0 else sum_sq / D
                 rstd = tl.rsqrt(mean_sq + q_eps)
                 n1 = (x1 * rstd[:, None]) * w1[None, :]
                 n2 = (x2 * rstd[:, None]) * w2[None, :]
@@ -143,19 +146,20 @@ if triton is not None:
                 o1 = n1 * c1 - n2 * s1
                 o2 = n2 * c2 + n1 * s2
 
-                dst_base = (toks[:, None] * HQ + pid_h) * D
+                dst_base = tl.multiple_of((toks * HQ + pid_h) * D, HALF_ALIGN)[:, None]
                 tl.store(q_out_ptr + dst_base + cols64[None, :], o1.to(q_out_ptr.dtype.element_ty), mask=mask)
                 tl.store(q_out_ptr + dst_base + HALF_D + cols64[None, :], o2.to(q_out_ptr.dtype.element_ty), mask=mask)
                 tl.store(q_rstd_ptr + toks * HQ + pid_h, rstd, mask=t_mask)
             else:
                 ih = pid_h - HQ
-                src_base = toks[:, None] * total_d + q_dim + ih * D
+                src_base = tl.multiple_of(toks * total_d + q_dim + ih * D, HALF_ALIGN)[:, None]
                 x1 = tl.load(qkv_ptr + src_base + cols64[None, :], mask=mask, other=0.0).to(tl.float32)
                 x2 = tl.load(qkv_ptr + src_base + HALF_D + cols64[None, :], mask=mask, other=0.0).to(tl.float32)
                 w1 = tl.load(kw_ptr + cols64, mask=c_mask, other=0.0).to(tl.float32)
                 w2 = tl.load(kw_ptr + HALF_D + cols64, mask=c_mask, other=0.0).to(tl.float32)
 
-                mean_sq = (tl.sum(x1 * x1, axis=1) + tl.sum(x2 * x2, axis=1)) / D
+                sum_sq = tl.sum(x1 * x1, axis=1) + tl.sum(x2 * x2, axis=1)
+                mean_sq = sum_sq * INV_D if (D & (D - 1)) == 0 else sum_sq / D
                 rstd = tl.rsqrt(mean_sq + k_eps)
                 n1 = (x1 * rstd[:, None]) * w1[None, :]
                 n2 = (x2 * rstd[:, None]) * w2[None, :]
@@ -163,14 +167,14 @@ if triton is not None:
                 o1 = n1 * c1 - n2 * s1
                 o2 = n2 * c2 + n1 * s2
 
-                dst_base = (toks[:, None] * HK + ih) * D
+                dst_base = tl.multiple_of((toks * HK + ih) * D, HALF_ALIGN)[:, None]
                 tl.store(k_out_ptr + dst_base + cols64[None, :], o1.to(k_out_ptr.dtype.element_ty), mask=mask)
                 tl.store(k_out_ptr + dst_base + HALF_D + cols64[None, :], o2.to(k_out_ptr.dtype.element_ty), mask=mask)
                 tl.store(k_rstd_ptr + toks * HK + ih, rstd, mask=t_mask)
         else:
             ih = pid_h - HQ - HK
-            src_base = toks[:, None] * total_d + (q_dim + kv_dim) + ih * D
-            dst_base = (toks[:, None] * HK + ih) * D
+            src_base = tl.multiple_of(toks * total_d + (q_dim + kv_dim) + ih * D, HALF_ALIGN)[:, None]
+            dst_base = tl.multiple_of((toks * HK + ih) * D, HALF_ALIGN)[:, None]
             v1 = tl.load(qkv_ptr + src_base + cols64[None, :], mask=mask, other=0.0)
             v2 = tl.load(qkv_ptr + src_base + HALF_D + cols64[None, :], mask=mask, other=0.0)
             tl.store(v_out_ptr + dst_base + cols64[None, :], v1.to(v_out_ptr.dtype.element_ty), mask=mask)
@@ -225,6 +229,7 @@ if triton is not None:
         HAS_DQ: tl.constexpr,
         HAS_DK: tl.constexpr,
         HAS_DV: tl.constexpr,
+        GRAD_ALIGN: tl.constexpr,
     ):
         """High-parallelism LoRA backward (frozen ``q_norm`` / ``k_norm`` weights): fuses inverse RoPE, Q/K RMSNorm
         backward, and QKV merge straight into contiguous ``d_packed_qkv`` in one HBM pass."""
@@ -233,17 +238,19 @@ if triton is not None:
 
         toks = pid_r * ROWS + tl.arange(0, ROWS).to(tl.int64)
         t_mask = toks < n_tokens
-        cols = tl.arange(0, BLOCK_H)
+        cols = tl.max_contiguous(tl.arange(0, BLOCK_H), BLOCK_H)
         c_mask = cols < HALF_D
         mask = t_mask[:, None] & c_mask[None, :]
         cols64 = cols.to(tl.int64)
+        HALF_ALIGN: tl.constexpr = HALF_D & -HALF_D
+        INV_D: tl.constexpr = 1.0 / D
 
         total_d = (HQ + 2 * HK) * D
         q_dim = HQ * D
         kv_dim = HK * D
 
         if pid_h < HQ:
-            dst_base = toks[:, None] * total_d + pid_h * D
+            dst_base = tl.multiple_of(toks * total_d + pid_h * D, HALF_ALIGN)[:, None]
             if HAS_DQ:
                 b_idx = toks // seq_len
                 s_idx = toks % seq_len
@@ -258,7 +265,10 @@ if triton is not None:
                     tl.float32
                 )
 
-                dq_base = toks[:, None] * dq_stride_t + pid_h * dq_stride_h
+                dq_row = toks * dq_stride_t + pid_h * dq_stride_h
+                if GRAD_ALIGN > 1:
+                    dq_row = tl.multiple_of(dq_row, GRAD_ALIGN)
+                dq_base = dq_row[:, None]
                 do1 = tl.load(dq_ptr + dq_base + cols64[None, :], mask=mask, other=0.0).to(tl.float32)
                 do2 = tl.load(dq_ptr + dq_base + HALF_D + cols64[None, :], mask=mask, other=0.0).to(tl.float32)
                 dn1 = do1 * c1 + do2 * s2
@@ -274,7 +284,8 @@ if triton is not None:
                 xh2 = x2 * rstd[:, None]
                 m1 = dn1 * w1[None, :]
                 m2 = dn2 * w2[None, :]
-                dot = (tl.sum(m1 * xh1, axis=1) + tl.sum(m2 * xh2, axis=1)) / D
+                dot_sum = tl.sum(m1 * xh1, axis=1) + tl.sum(m2 * xh2, axis=1)
+                dot = dot_sum * INV_D if (D & (D - 1)) == 0 else dot_sum / D
                 dx1 = rstd[:, None] * (m1 - xh1 * dot[:, None])
                 dx2 = rstd[:, None] * (m2 - xh2 * dot[:, None])
             else:
@@ -287,7 +298,7 @@ if triton is not None:
             )
         elif pid_h < HQ + HK:
             ih = pid_h - HQ
-            dst_base = toks[:, None] * total_d + q_dim + ih * D
+            dst_base = tl.multiple_of(toks * total_d + q_dim + ih * D, HALF_ALIGN)[:, None]
             if HAS_DK:
                 b_idx = toks // seq_len
                 s_idx = toks % seq_len
@@ -302,7 +313,10 @@ if triton is not None:
                     tl.float32
                 )
 
-                dk_base = toks[:, None] * dk_stride_t + ih * dk_stride_h
+                dk_row = toks * dk_stride_t + ih * dk_stride_h
+                if GRAD_ALIGN > 1:
+                    dk_row = tl.multiple_of(dk_row, GRAD_ALIGN)
+                dk_base = dk_row[:, None]
                 do1 = tl.load(dk_ptr + dk_base + cols64[None, :], mask=mask, other=0.0).to(tl.float32)
                 do2 = tl.load(dk_ptr + dk_base + HALF_D + cols64[None, :], mask=mask, other=0.0).to(tl.float32)
                 dn1 = do1 * c1 + do2 * s2
@@ -318,7 +332,8 @@ if triton is not None:
                 xh2 = x2 * rstd[:, None]
                 m1 = dn1 * w1[None, :]
                 m2 = dn2 * w2[None, :]
-                dot = (tl.sum(m1 * xh1, axis=1) + tl.sum(m2 * xh2, axis=1)) / D
+                dot_sum = tl.sum(m1 * xh1, axis=1) + tl.sum(m2 * xh2, axis=1)
+                dot = dot_sum * INV_D if (D & (D - 1)) == 0 else dot_sum / D
                 dx1 = rstd[:, None] * (m1 - xh1 * dot[:, None])
                 dx2 = rstd[:, None] * (m2 - xh2 * dot[:, None])
             else:
@@ -331,9 +346,12 @@ if triton is not None:
             )
         else:
             ih = pid_h - HQ - HK
-            dst_base = toks[:, None] * total_d + (q_dim + kv_dim) + ih * D
+            dst_base = tl.multiple_of(toks * total_d + (q_dim + kv_dim) + ih * D, HALF_ALIGN)[:, None]
             if HAS_DV:
-                dv_base = toks[:, None] * dv_stride_t + ih * dv_stride_h
+                dv_row = toks * dv_stride_t + ih * dv_stride_h
+                if GRAD_ALIGN > 1:
+                    dv_row = tl.multiple_of(dv_row, GRAD_ALIGN)
+                dv_base = dv_row[:, None]
                 v1 = tl.load(dv_ptr + dv_base + cols64[None, :], mask=mask, other=0.0)
                 v2 = tl.load(dv_ptr + dv_base + HALF_D + cols64[None, :], mask=mask, other=0.0)
                 tl.store(dqkv_out_ptr + dst_base + cols64[None, :], v1.to(dqkv_out_ptr.dtype.element_ty), mask=mask)
@@ -400,6 +418,7 @@ if triton is not None:
         COMPUTE_DQKV: tl.constexpr,
         COMPUTE_DQW: tl.constexpr,
         COMPUTE_DKW: tl.constexpr,
+        GRAD_ALIGN: tl.constexpr,
     ):
         """Full-SFT persistent backward accumulating deterministic per-(block, head) ``q_norm`` / ``k_norm`` weight
         gradients without atomics while writing ``d_packed_qkv`` in the same pass."""
@@ -408,9 +427,11 @@ if triton is not None:
         zero64 = pid_r64 - pid_r64
         pid_h = tl.program_id(1).to(tl.int64)
 
-        cols = tl.arange(0, BLOCK_H)
+        cols = tl.max_contiguous(tl.arange(0, BLOCK_H), BLOCK_H)
         c_mask = cols < HALF_D
         cols64 = cols.to(tl.int64)
+        HALF_ALIGN: tl.constexpr = HALF_D & -HALF_D
+        INV_D: tl.constexpr = 1.0 / D
 
         total_d = (HQ + 2 * HK) * D
         q_dim = HQ * D
@@ -424,7 +445,7 @@ if triton is not None:
 
             for tok in range(pid_r, n_tokens, num_blocks):
                 tok64 = zero64 + tok
-                dst_base = tok64 * total_d + pid_h * D
+                dst_base = tl.multiple_of(tok64 * total_d + pid_h * D, HALF_ALIGN)
                 if HAS_DQ:
                     b_idx = tok64 // seq_len
                     s_idx = tok64 % seq_len
@@ -436,6 +457,8 @@ if triton is not None:
                     s2 = tl.load(sin_ptr + sin_row + HALF_D + cols64, mask=c_mask, other=0.0).to(tl.float32)
 
                     dq_base = tok64 * dq_stride_t + pid_h * dq_stride_h
+                    if GRAD_ALIGN > 1:
+                        dq_base = tl.multiple_of(dq_base, GRAD_ALIGN)
                     do1 = tl.load(dq_ptr + dq_base + cols64, mask=c_mask, other=0.0).to(tl.float32)
                     do2 = tl.load(dq_ptr + dq_base + HALF_D + cols64, mask=c_mask, other=0.0).to(tl.float32)
                     dn1 = do1 * c1 + do2 * s2
@@ -452,7 +475,8 @@ if triton is not None:
                     if COMPUTE_DQKV:
                         m1 = dn1 * w1
                         m2 = dn2 * w2
-                        dot = (tl.sum(m1 * xh1, axis=0) + tl.sum(m2 * xh2, axis=0)) / D
+                        dot_sum = tl.sum(m1 * xh1, axis=0) + tl.sum(m2 * xh2, axis=0)
+                        dot = dot_sum * INV_D if (D & (D - 1)) == 0 else dot_sum / D
                         dx1 = rstd * (m1 - xh1 * dot)
                         dx2 = rstd * (m2 - xh2 * dot)
                         tl.store(dqkv_out_ptr + dst_base + cols64, dx1.to(dqkv_out_ptr.dtype.element_ty), mask=c_mask)
@@ -467,7 +491,7 @@ if triton is not None:
                     tl.store(dqkv_out_ptr + dst_base + HALF_D + cols64, z, mask=c_mask)
 
             if COMPUTE_DQW:
-                out_row = (pid_r64 * HQ + pid_h) * D
+                out_row = tl.multiple_of((pid_r64 * HQ + pid_h) * D, HALF_ALIGN)
                 tl.store(partial_dqw_ptr + out_row + cols64, dw1, mask=c_mask)
                 tl.store(partial_dqw_ptr + out_row + HALF_D + cols64, dw2, mask=c_mask)
         elif pid_h < HQ + HK:
@@ -479,7 +503,7 @@ if triton is not None:
 
             for tok in range(pid_r, n_tokens, num_blocks):
                 tok64 = zero64 + tok
-                dst_base = tok64 * total_d + q_dim + ih * D
+                dst_base = tl.multiple_of(tok64 * total_d + q_dim + ih * D, HALF_ALIGN)
                 if HAS_DK:
                     b_idx = tok64 // seq_len
                     s_idx = tok64 % seq_len
@@ -491,6 +515,8 @@ if triton is not None:
                     s2 = tl.load(sin_ptr + sin_row + HALF_D + cols64, mask=c_mask, other=0.0).to(tl.float32)
 
                     dk_base = tok64 * dk_stride_t + ih * dk_stride_h
+                    if GRAD_ALIGN > 1:
+                        dk_base = tl.multiple_of(dk_base, GRAD_ALIGN)
                     do1 = tl.load(dk_ptr + dk_base + cols64, mask=c_mask, other=0.0).to(tl.float32)
                     do2 = tl.load(dk_ptr + dk_base + HALF_D + cols64, mask=c_mask, other=0.0).to(tl.float32)
                     dn1 = do1 * c1 + do2 * s2
@@ -507,7 +533,8 @@ if triton is not None:
                     if COMPUTE_DQKV:
                         m1 = dn1 * w1
                         m2 = dn2 * w2
-                        dot = (tl.sum(m1 * xh1, axis=0) + tl.sum(m2 * xh2, axis=0)) / D
+                        dot_sum = tl.sum(m1 * xh1, axis=0) + tl.sum(m2 * xh2, axis=0)
+                        dot = dot_sum * INV_D if (D & (D - 1)) == 0 else dot_sum / D
                         dx1 = rstd * (m1 - xh1 * dot)
                         dx2 = rstd * (m2 - xh2 * dot)
                         tl.store(dqkv_out_ptr + dst_base + cols64, dx1.to(dqkv_out_ptr.dtype.element_ty), mask=c_mask)
@@ -522,16 +549,18 @@ if triton is not None:
                     tl.store(dqkv_out_ptr + dst_base + HALF_D + cols64, z, mask=c_mask)
 
             if COMPUTE_DKW:
-                out_row = (pid_r64 * HK + ih) * D
+                out_row = tl.multiple_of((pid_r64 * HK + ih) * D, HALF_ALIGN)
                 tl.store(partial_dkw_ptr + out_row + cols64, dw1, mask=c_mask)
                 tl.store(partial_dkw_ptr + out_row + HALF_D + cols64, dw2, mask=c_mask)
         elif COMPUTE_DQKV:
             ih = pid_h - HQ - HK
             for tok in range(pid_r, n_tokens, num_blocks):
                 tok64 = zero64 + tok
-                dst_base = tok64 * total_d + (q_dim + kv_dim) + ih * D
+                dst_base = tl.multiple_of(tok64 * total_d + (q_dim + kv_dim) + ih * D, HALF_ALIGN)
                 if HAS_DV:
                     dv_base = tok64 * dv_stride_t + ih * dv_stride_h
+                    if GRAD_ALIGN > 1:
+                        dv_base = tl.multiple_of(dv_base, GRAD_ALIGN)
                     v1 = tl.load(dv_ptr + dv_base + cols64, mask=c_mask, other=0.0)
                     v2 = tl.load(dv_ptr + dv_base + HALF_D + cols64, mask=c_mask, other=0.0)
                     tl.store(dqkv_out_ptr + dst_base + cols64, v1.to(dqkv_out_ptr.dtype.element_ty), mask=c_mask)
@@ -740,6 +769,17 @@ class _FusedQkvQkNormRopeFunction(torch.autograd.Function):
 
         dqkv_out = torch.empty_like(qkv_c) if need_dqkv else qkv_c
         half_d = head_dim // 2
+        half_align = half_d & -half_d
+        grad_align = (
+            half_align
+            if all(
+                (stride % half_align == 0)
+                for present, st, sh in ((has_dq, dq_st, dq_sh), (has_dk, dk_st, dk_sh), (has_dv, dv_st, dv_sh))
+                if present
+                for stride in (st, sh)
+            )
+            else 1
+        )
         block_h = max(triton.next_power_of_2(half_d), 16)
         num_warps = 4 if block_h <= 128 else 8
 
@@ -781,6 +821,7 @@ class _FusedQkvQkNormRopeFunction(torch.autograd.Function):
                 HAS_DQ=has_dq,
                 HAS_DK=has_dk,
                 HAS_DV=has_dv,
+                GRAD_ALIGN=grad_align,
                 num_warps=num_warps,
             )
         else:
@@ -833,6 +874,7 @@ class _FusedQkvQkNormRopeFunction(torch.autograd.Function):
                 COMPUTE_DQKV=need_dqkv,
                 COMPUTE_DQW=bool(need_dqw and has_dq),
                 COMPUTE_DKW=bool(need_dkw and has_dk),
+                GRAD_ALIGN=grad_align,
                 num_warps=num_warps,
             )
             if need_dqw:

@@ -282,7 +282,14 @@ def test_compacted_ce_triton_kernel_obeys_static_guardrails():
         for arg in kernel.args.args
         if isinstance(arg.annotation, ast.Attribute) and arg.annotation.attr == "constexpr"
     }
-    assert constexpr_names == {"HAS_LABEL_SMOOTHING", "RETURN_ACCURACY", "WRITE_GRAD", "PRESCALE_GRAD", "BLOCK_V"}
+    assert constexpr_names == {
+        "HAS_LABEL_SMOOTHING",
+        "RETURN_ACCURACY",
+        "WRITE_GRAD",
+        "PRESCALE_GRAD",
+        "BLOCK_V",
+        "ROW_ALIGN",
+    }
     for node in ast.walk(kernel):
         if isinstance(node, ast.If):
             # Runtime if-tests must be explicit comparisons (e.g. is_valid == 0), never bare variables.
@@ -291,6 +298,19 @@ def test_compacted_ce_triton_kernel_obeys_static_guardrails():
             elif isinstance(node.test, ast.UnaryOp) and isinstance(node.test.op, ast.Not):
                 assert isinstance(node.test.operand, ast.Name) and node.test.operand.id in constexpr_names
     assert Path(ce_mod.__file__).name == "compacted_ce.py"
+
+
+def test_compacted_ce_row_align_guard_and_unaligned_fallback():
+    bf16_aligned = torch.empty((4, 128), dtype=torch.bfloat16)
+    assert ce_mod._ce_row_align(bf16_aligned, 128, 128) == 8
+    assert ce_mod._ce_row_align(bf16_aligned, 130, 128) == 1  # stride not 16B aligned
+    # Slice offset by 1 bf16 element (2 bytes) is not 16B aligned -> safe fallback to 1.
+    bf16_unaligned = torch.empty((4, 129), dtype=torch.bfloat16)[:, 1:]
+    assert ce_mod._ce_row_align(bf16_unaligned, 128, 128) == 1
+
+    f32_aligned = torch.empty((4, 128), dtype=torch.float32)
+    assert ce_mod._ce_row_align(f32_aligned, 128, 128) == 4
+    assert ce_mod._ce_row_align(f32_aligned, 130, 128) == 1
 
 
 def test_run_static_compacted_ce_negative_zero_and_positive_denom_parity():

@@ -3178,13 +3178,141 @@ class _FusedMultiLinearFunction(torch.autograd.Function):
         return d_x, None, None, *d_ws, *d_bs
 
 
+class _FusedMultiLinearPackedFunction(torch.autograd.Function):
+    """Packed sibling linear projections writing directly into one contiguous ``[..., sum(out_j)]`` buffer so
+    downstream fused kernels (e.g. QKV -> QK-Norm+RoPE) consume packed outputs without split/cat copies."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        compute_dtype: torch.dtype,
+        has_biases: tuple[bool, ...],
+        *weights_and_biases: torch.Tensor | None,
+    ) -> torch.Tensor:
+        n_proj = len(has_biases)
+        weights = weights_and_biases[:n_proj]
+        biases = weights_and_biases[n_proj:]
+        orig_shape = x.shape
+        in_features = orig_shape[-1]
+        n_rows = x.numel() // in_features if in_features else 0
+        lead = orig_shape[:-1]
+        out_dims = tuple(int(w.shape[0]) for w in weights)  # type: ignore[union-attr]
+        total_out = sum(out_dims)
+
+        ctx.set_materialize_grads(False)
+        ctx.orig_shape = orig_shape
+        ctx.x_dtype = x.dtype
+        ctx.compute_dtype = compute_dtype
+        ctx.has_biases = has_biases
+        ctx.out_dims = out_dims
+        ctx.w_dtypes = tuple(w.dtype for w in weights)  # type: ignore[union-attr]
+        ctx.b_dtypes = tuple(None if b is None else b.dtype for b in biases)
+        ctx.empty = n_rows == 0
+
+        if n_rows == 0:
+            ctx.save_for_backward(None, *weights)
+            return torch.empty((*lead, total_out), device=x.device, dtype=compute_dtype)
+
+        with _no_autocast(x.device.type):
+            x_2d = _as_contiguous_2d(x, n_rows, in_features, compute_dtype)
+            out_2d = torch.empty((n_rows, total_out), device=x.device, dtype=compute_dtype)
+            w_cs: list[torch.Tensor] = []
+            offset = 0
+            for j in range(n_proj):
+                wj = weights[j]
+                assert wj is not None
+                wj_c = wj if wj.dtype == compute_dtype else wj.to(compute_dtype)
+                bj = biases[j]
+                bj_c = None if bj is None else (bj if bj.dtype == compute_dtype else bj.to(compute_dtype))
+                w_cs.append(wj_c)
+                out_j = out_dims[j]
+                dst = out_2d[:, offset : offset + out_j]
+                if bj_c is None:
+                    torch.mm(x_2d, wj_c.t(), out=dst)
+                else:
+                    torch.addmm(bj_c, x_2d, wj_c.t(), out=dst)
+                offset += out_j
+
+        needs_any_w = any(ctx.needs_input_grad[3 + j] for j in range(n_proj))
+        ctx.save_for_backward(x_2d if needs_any_w else None, *w_cs)
+        return out_2d.view(*lead, total_out)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor | None):
+        n_proj = len(ctx.has_biases)
+        needs_x = ctx.needs_input_grad[0]
+        needs_w = [ctx.needs_input_grad[3 + j] for j in range(n_proj)]
+        needs_b = [ctx.needs_input_grad[3 + n_proj + j] for j in range(n_proj)]
+        saved = ctx.saved_tensors
+        x_2d = saved[0]
+        w_cs = saved[1:]
+
+        if ctx.empty:
+            device = w_cs[0].device
+            d_x = torch.zeros(ctx.orig_shape, device=device, dtype=ctx.x_dtype) if needs_x else None
+            d_ws = [
+                torch.zeros(w_cs[j].shape, device=device, dtype=ctx.w_dtypes[j]) if needs_w[j] else None
+                for j in range(n_proj)
+            ]
+            d_bs = [
+                torch.zeros((w_cs[j].shape[0],), device=device, dtype=ctx.b_dtypes[j])
+                if (ctx.has_biases[j] and needs_b[j])
+                else None
+                for j in range(n_proj)
+            ]
+            return d_x, None, None, *d_ws, *d_bs
+
+        if grad_out is None:
+            return None, None, None, *((None,) * (2 * n_proj))
+
+        compute_dtype = ctx.compute_dtype
+        n_rows = math.prod(ctx.orig_shape[:-1])
+        total_out = sum(ctx.out_dims)
+        device = w_cs[0].device
+
+        d_x_2d: torch.Tensor | None = None
+        d_ws: list[torch.Tensor | None] = [None] * n_proj
+        d_bs: list[torch.Tensor | None] = [None] * n_proj
+
+        with _no_autocast(device.type):
+            grad_2d = _as_contiguous_2d(grad_out, n_rows, total_out, compute_dtype)
+            offset = 0
+            for j in range(n_proj):
+                out_j = ctx.out_dims[j]
+                wj_c = w_cs[j]
+                dy_j = grad_2d[:, offset : offset + out_j]
+                offset += out_j
+                if needs_x:
+                    if d_x_2d is None:
+                        d_x_2d = torch.mm(dy_j, wj_c)
+                    else:
+                        torch.addmm(d_x_2d, dy_j, wj_c, beta=1.0, alpha=1.0, out=d_x_2d)
+                if needs_w[j]:
+                    d_ws[j] = _mm_lora_grad(dy_j.t(), x_2d, 1.0, ctx.w_dtypes[j], compute_dtype)
+                if ctx.has_biases[j] and needs_b[j]:
+                    gb = dy_j.sum(dim=0)
+                    d_bs[j] = gb if gb.dtype == ctx.b_dtypes[j] else gb.to(ctx.b_dtypes[j])
+
+        d_x: torch.Tensor | None = None
+        if needs_x:
+            if d_x_2d is None:
+                d_x = torch.zeros(ctx.orig_shape, device=device, dtype=ctx.x_dtype)
+            else:
+                d_x = (d_x_2d if d_x_2d.dtype == ctx.x_dtype else d_x_2d.to(ctx.x_dtype)).view(ctx.orig_shape)
+        return d_x, None, None, *d_ws, *d_bs
+
+
 def try_fused_multi_linear(
     modules: tuple[nn.Module, ...],
     x: torch.Tensor,
-) -> tuple[torch.Tensor, ...] | None:
-    """Run 2+ sibling plain ``nn.Linear`` projections sharing ``x`` through :class:`_FusedMultiLinearFunction` when
-    eligible on CUDA (eliminating backward ``dX`` temporary buffers and ``CUDAFunctor_add`` launches), returning
-    ``None`` when any member is ineligible (e.g. LoRA, DTensor, hooks, non-CUDA, mismatched dtype)."""
+    *,
+    return_packed: bool = False,
+) -> tuple[torch.Tensor, ...] | torch.Tensor | None:
+    """Run 2+ sibling plain ``nn.Linear`` projections sharing ``x`` through :class:`_FusedMultiLinearFunction` (or
+    :class:`_FusedMultiLinearPackedFunction` when ``return_packed=True``) on CUDA (eliminating backward ``dX``
+    temporary buffers and ``CUDAFunctor_add`` launches), returning ``None`` when any member is ineligible."""
     if (
         len(modules) < 2
         or not x.is_cuda
@@ -3230,6 +3358,25 @@ def try_fused_multi_linear(
         orig_shape = x.shape
         n_rows = x.numel() // in_features if in_features else 0
         lead = orig_shape[:-1]
+        if return_packed:
+            total_out = sum(int(w.shape[0]) for w in weights)
+            if n_rows == 0:
+                return torch.empty((*lead, total_out), device=x.device, dtype=compute_dtype)
+            with _no_autocast(x.device.type):
+                x_2d = _as_contiguous_2d(x, n_rows, in_features, compute_dtype)
+                out_2d = torch.empty((n_rows, total_out), device=x.device, dtype=compute_dtype)
+                offset = 0
+                for w, b in zip(weights, biases, strict=True):
+                    w_c = w if w.dtype == compute_dtype else w.to(compute_dtype)
+                    b_c = None if b is None else (b if b.dtype == compute_dtype else b.to(compute_dtype))
+                    out_j = int(w_c.shape[0])
+                    dst = out_2d[:, offset : offset + out_j]
+                    if b_c is None:
+                        torch.mm(x_2d, w_c.t(), out=dst)
+                    else:
+                        torch.addmm(b_c, x_2d, w_c.t(), out=dst)
+                    offset += out_j
+                return out_2d.view(*lead, total_out)
         if n_rows == 0:
             return tuple(torch.empty((*lead, w.shape[0]), device=x.device, dtype=compute_dtype) for w in weights)
         with _no_autocast(x.device.type):
@@ -3242,6 +3389,8 @@ def try_fused_multi_linear(
                 ).view(*lead, w.shape[0])
                 for w, b in zip(weights, biases, strict=True)
             )
+    if return_packed:
+        return _FusedMultiLinearPackedFunction.apply(x, compute_dtype, tuple(has_biases), *weights, *biases)
     return _FusedMultiLinearFunction.apply(x, compute_dtype, tuple(has_biases), *weights, *biases)
 
 

@@ -696,5 +696,64 @@ def test_sc_lora_geometric_skip_rate_exact_complement_parity_and_guards(monkeypa
     assert pl._can_use_sc_lora(fake_x, [0.05], 16) is False  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize("use_bias", [False, True])
+def test_fused_multi_linear_packed_matches_separate_linears(use_bias: bool):
+    torch.manual_seed(77)
+    bsz, seq_len, in_dim = 2, 5, 16
+    out_dims = (32, 8, 8)
+    x0 = torch.randn(bsz, seq_len, in_dim, dtype=torch.float32)
+    ws0 = [torch.randn(d, in_dim, dtype=torch.float32) for d in out_dims]
+    bs0 = [torch.randn(d, dtype=torch.float32) if use_bias else None for d in out_dims]
+    grad_out = torch.randn(bsz, seq_len, sum(out_dims), dtype=torch.float32)
+
+    x_ref = x0.clone().requires_grad_(True)
+    ws_ref = [w.clone().requires_grad_(True) for w in ws0]
+    bs_ref = [None if b is None else b.clone().requires_grad_(True) for b in bs0]
+    y_ref = torch.cat(
+        [torch.nn.functional.linear(x_ref, w, b) for w, b in zip(ws_ref, bs_ref, strict=True)],
+        dim=-1,
+    )
+    (y_ref * grad_out).sum().backward()
+
+    x_pk = x0.clone().requires_grad_(True)
+    ws_pk = [w.clone().requires_grad_(True) for w in ws0]
+    bs_pk = [None if b is None else b.clone().requires_grad_(True) for b in bs0]
+    y_pk = pl._FusedMultiLinearPackedFunction.apply(
+        x_pk,
+        torch.float32,
+        tuple(b is not None for b in bs_pk),
+        *ws_pk,
+        *bs_pk,
+    )
+    assert y_pk.is_contiguous()
+    (y_pk * grad_out).sum().backward()
+
+    torch.testing.assert_close(y_pk, y_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(x_pk.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
+    for w_pk, w_ref in zip(ws_pk, ws_ref, strict=True):
+        torch.testing.assert_close(w_pk.grad, w_ref.grad, rtol=1e-5, atol=1e-5)
+    if use_bias:
+        for b_pk, b_ref in zip(bs_pk, bs_ref, strict=True):
+            assert b_pk is not None and b_ref is not None
+            torch.testing.assert_close(b_pk.grad, b_ref.grad, rtol=1e-5, atol=1e-5)
+
+    # Empty batch edge case produces exact empty output and zero gradients.
+    x_empty = torch.empty(0, seq_len, in_dim, dtype=torch.float32, requires_grad=True)
+    ws_e = [w.clone().requires_grad_(True) for w in ws0]
+    bs_e = [None if b is None else b.clone().requires_grad_(True) for b in bs0]
+    y_e = pl._FusedMultiLinearPackedFunction.apply(
+        x_empty,
+        torch.float32,
+        tuple(b is not None for b in bs_e),
+        *ws_e,
+        *bs_e,
+    )
+    assert y_e.shape == (0, seq_len, sum(out_dims))
+    y_e.sum().backward()
+    assert x_empty.grad is not None and x_empty.grad.shape == x_empty.shape
+    for w_e in ws_e:
+        assert w_e.grad is not None and torch.equal(w_e.grad, torch.zeros_like(w_e))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -11,11 +11,23 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 CAUSAL_BATCH_KEY = "halo_causal_batch"
 _SEAL_KEY = "_seal"
+_LAYOUT_SEAL_KEY = "_layout_seal"
 _LAYOUT_FIELDS = ("attention_mask", "position_ids", "cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k")
 
 
 def _sig(t: torch.Tensor):
     return (t._version, t.shape, t.stride(), t.data_ptr())
+
+
+def _all_layout_fields_on_cpu(batch: Mapping) -> bool:
+    for key in _LAYOUT_FIELDS:
+        val = batch.get(key)
+        if isinstance(val, torch.Tensor):
+            if val.device.type != "cpu" or val.is_inference():
+                return False
+        elif val is not None and type(val) is not int:
+            return False
+    return True
 
 
 class _CausalTargetSeal:
@@ -24,6 +36,42 @@ class _CausalTargetSeal:
 
     def matches(self, *ts: torch.Tensor) -> bool:
         return all(r() is t and _sig(t) == s for (r, s), t in zip(self._e, ts, strict=True))
+
+    def __reduce__(self):
+        return (type(None), ())
+
+
+class _CausalLayoutSeal:
+    def __init__(self, batch_size: int, seq_len: int, uniform: bool, batch: Mapping):
+        self.batch_size = batch_size
+        self.seq_len = seq_len
+        self.uniform = uniform
+        entries = []
+        for key in _LAYOUT_FIELDS:
+            val = batch.get(key)
+            if isinstance(val, torch.Tensor):
+                entries.append((key, True, weakref.ref(val), _sig(val)))
+            else:
+                entries.append((key, False, None, val))
+        self._entries = tuple(entries)
+
+    def matches(self, batch: Mapping, batch_size: int, seq_len: int) -> bool:
+        if batch_size != self.batch_size or seq_len != self.seq_len:
+            return False
+        for key, is_tensor, ref, expected in self._entries:
+            cur = batch.get(key)
+            if is_tensor:
+                if (
+                    not isinstance(cur, torch.Tensor)
+                    or cur.is_inference()
+                    or ref is None
+                    or ref() is not cur
+                    or _sig(cur) != expected
+                ):
+                    return False
+            elif isinstance(cur, torch.Tensor) or type(cur) is not type(expected) or cur != expected:
+                return False
+        return True
 
     def __reduce__(self):
         return (type(None), ())
@@ -42,6 +90,14 @@ class _CausalBatch(dict):
         lbl, ids, meta = self.get("labels"), self.get("input_ids"), self.get(CAUSAL_BATCH_KEY)
         on_cpu = isinstance(lbl, torch.Tensor) and lbl.device.type == "cpu"
         ok = on_cpu and self.get("shift_labels") is None and resolve_causal_targets(meta, lbl, ids, LABEL_IGNORE_INDEX)
+        layout_ok = (
+            on_cpu
+            and isinstance(meta, dict)
+            and lbl.ndim == 2
+            and all(lbl.shape)
+            and _all_layout_fields_on_cpu(self)
+        )
+        uniform_layout = is_uniform_causal_layout(self, int(lbl.shape[0]), int(lbl.shape[1])) if layout_ok else None
         moved = _CausalBatch({k: _to_device(v, device, non_blocking) for k, v in self.items()})
         if isinstance(m := moved.get(CAUSAL_BATCH_KEY), dict):
             if ok:
@@ -50,15 +106,25 @@ class _CausalBatch(dict):
                 m[_SEAL_KEY] = _CausalTargetSeal(lbl_m, m["shifted"], m["valid_idx"])
             elif on_cpu or moved.get("labels") is not lbl:
                 m.pop(_SEAL_KEY, None)
+            if uniform_layout is not None:
+                m[_LAYOUT_SEAL_KEY] = _CausalLayoutSeal(int(lbl.shape[0]), int(lbl.shape[1]), uniform_layout, moved)
+            elif on_cpu or any(moved.get(k) is not self.get(k) for k in _LAYOUT_FIELDS):
+                m.pop(_LAYOUT_SEAL_KEY, None)
         return moved
 
 
 def causal_batch_metadata_enabled() -> bool:
-    return env_flag("HALO_CAUSAL_BATCH_METADATA")
+    return env_flag("HALO_CAUSAL_BATCH_METADATA", default=True)
 
 
 def is_uniform_causal_layout(batch: Mapping, batch_size: int, seq_len: int) -> bool:
     """Test the mask and segment values against the dense causal graph's layout."""
+    if (
+        isinstance(meta := batch.get(CAUSAL_BATCH_KEY), dict)
+        and isinstance(seal := meta.get(_LAYOUT_SEAL_KEY), _CausalLayoutSeal)
+        and seal.matches(batch, batch_size, seq_len)
+    ):
+        return seal.uniform
     mask, positions, cu_q, cu_k, max_q, max_k = (batch.get(key) for key in _LAYOUT_FIELDS)
     checks = []
     if mask is not None:
@@ -119,12 +185,17 @@ class CausalBatchCollator:
             return batch
         shifted = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:].contiguous()
         valid_idx = (shifted.flatten() != LABEL_IGNORE_INDEX).nonzero().flatten()
-        batch[CAUSAL_BATCH_KEY] = {
+        meta = {
             "shifted": shifted,
             "valid_idx": valid_idx,
             "labels_version": labels._version,
             _SEAL_KEY: _CausalTargetSeal(labels, shifted, valid_idx),
         }
+        if _all_layout_fields_on_cpu(batch):
+            batch_size, seq_len = int(labels.shape[0]), int(labels.shape[1])
+            uniform_layout = is_uniform_causal_layout(batch, batch_size, seq_len)
+            meta[_LAYOUT_SEAL_KEY] = _CausalLayoutSeal(batch_size, seq_len, uniform_layout, batch)
+        batch[CAUSAL_BATCH_KEY] = meta
         return _CausalBatch(batch)
 
 

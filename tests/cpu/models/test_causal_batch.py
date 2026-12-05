@@ -12,6 +12,7 @@ from halo.models.causal_batch import (
     CAUSAL_BATCH_KEY,
     CausalBatchCollator,
     build_causal_device_header,
+    causal_batch_metadata_enabled,
     is_uniform_causal_layout,
     resolve_causal_targets,
 )
@@ -213,3 +214,76 @@ def test_fast_path_falls_back_on_foreign_mutated_replaced_or_sliced_tensors(monk
         )
         is None
     )
+
+
+def test_causal_batch_metadata_defaults_enabled(monkeypatch):
+    monkeypatch.delenv("HALO_CAUSAL_BATCH_METADATA", raising=False)
+    assert causal_batch_metadata_enabled() is True
+    monkeypatch.setenv("HALO_CAUSAL_BATCH_METADATA", "0")
+    assert causal_batch_metadata_enabled() is False
+    monkeypatch.setenv("HALO_CAUSAL_BATCH_METADATA", "1")
+    assert causal_batch_metadata_enabled() is True
+
+
+@pytest.mark.parametrize("padded", [False, True])
+def test_layout_seal_skips_sync_for_collated_transferred_and_ipc_batches(monkeypatch, padded):
+    ids = torch.arange(34).view(2, 17)
+    labels = ids.clone()
+    mask = torch.ones_like(ids)
+    if padded:
+        mask[:, -2:] = 0
+    positions = torch.arange(17).expand(2, 17).clone()
+    batch = CausalBatchCollator(
+        lambda _: {"input_ids": ids, "labels": labels, "attention_mask": mask, "position_ids": positions}
+    )([])
+
+    orig_to = torch.Tensor.to
+    monkeypatch.setattr(torch.Tensor, "to", lambda self, *a, **kw: orig_to(self, *a, **kw).clone())
+    moved = send_to_device(batch, torch.device("cpu"))
+    monkeypatch.setattr(torch.Tensor, "to", orig_to)
+    assert moved["attention_mask"] is not batch["attention_mask"]
+
+    unpickled = pickle.loads(pickle.dumps(batch))
+    transferred_ipc = send_to_device(unpickled, torch.device("cpu"))
+
+    def _forbid(*_args, **_kwargs):
+        raise AssertionError("live layout reduction should be skipped on sealed fast path")
+
+    monkeypatch.setattr(torch, "stack", _forbid)
+    monkeypatch.setattr(torch.Tensor, "all", _forbid)
+
+    for candidate in (batch, moved, transferred_ipc):
+        assert is_uniform_causal_layout(candidate, 2, 17) is (not padded)
+
+
+def test_layout_seal_falls_back_on_mutation_replacement_or_pre_transfer_edit():
+    ids = torch.arange(34).view(2, 17)
+    labels = ids.clone()
+    mask = torch.ones_like(ids)
+    batch = CausalBatchCollator(lambda _: {"input_ids": ids, "labels": labels, "attention_mask": mask})([])
+    assert is_uniform_causal_layout(batch, 2, 17) is True
+
+    # In-place mutation invalidates the layout seal and falls back to live evaluation.
+    batch["attention_mask"][0, -1] = 0
+    assert is_uniform_causal_layout(batch, 2, 17) is False
+
+    # Pre-transfer CPU mutation is re-evaluated on CPU before sealing the transferred batch.
+    moved = send_to_device(batch, torch.device("cpu"))
+    assert is_uniform_causal_layout(moved, 2, 17) is False
+
+    # Replacing or adding a layout field falls back to live evaluation.
+    fresh = CausalBatchCollator(lambda _: {"input_ids": ids, "labels": labels, "attention_mask": torch.ones_like(ids)})(
+        []
+    )
+    replaced = dict(fresh, attention_mask=torch.zeros_like(ids))
+    assert is_uniform_causal_layout(replaced, 2, 17) is False
+
+    packed_pos = torch.arange(17).view(1, 17).clone()
+    packed_pos[0, 8:] -= 8
+    added = dict(fresh, position_ids=packed_pos)
+    assert is_uniform_causal_layout(added, 2, 17) is False
+
+    # Forged seal falls back to live evaluation.
+    forged = dict(fresh)
+    forged[CAUSAL_BATCH_KEY] = dict(fresh[CAUSAL_BATCH_KEY], _layout_seal=object())
+    assert is_uniform_causal_layout(forged, 2, 17) is True
