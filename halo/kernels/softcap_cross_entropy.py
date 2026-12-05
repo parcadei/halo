@@ -612,6 +612,7 @@ def warm_softcap_cross_entropy_kernels(
     softcap_f = float(softcap) if has_softcap else 1.0
     softcap_log2_f = softcap_f * _LOG2E
     inv_softcap_f = (1.0 / softcap_f) if has_softcap else 1.0
+    use_ptx_tanh = _supports_ptx_tanh_approx(device)
     for write_grad in (True, False):
         _softcap_ce_chunk_kernel[(n_warm,)](
             logits,
@@ -629,6 +630,7 @@ def warm_softcap_cross_entropy_kernels(
             SCALE_GRAD=write_grad,
             STRIDE_ALIGNED=stride_aligned,
             V_EXACT=v_exact,
+            USE_PTX_TANH=use_ptx_tanh,
             BLOCK_V=block_v,
             num_warps=8,
         )
