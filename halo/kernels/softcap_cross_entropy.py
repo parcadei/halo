@@ -5,6 +5,7 @@ back to the same chunked math on CPU or when Triton is unavailable."""
 from __future__ import annotations
 
 import contextlib
+import os
 
 import torch
 import torch.nn as nn
@@ -114,6 +115,26 @@ def _block_v(vocab_size: int) -> int:
     return max(128, min(4096, triton.next_power_of_2(max(vocab_size, 1))))
 
 
+_SM90_TANH_CACHE: dict[int, bool] = {}
+
+
+def _use_sm90_hw_tanh(device: torch.device) -> bool:
+    """Use Hopper+ ``tanh.approx.f32`` PTX (``|err| <= 2e-6``) outside Triton interpret mode."""
+    if device.type != "cuda":
+        return False
+    if os.environ.get("TRITON_INTERPRET", "0").strip().lower() in {"1", "true", "yes", "on"}:
+        return False
+    if not torch.cuda.is_available():
+        return False
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _SM90_TANH_CACHE.get(dev_idx)
+    if cached is None:
+        major, _ = torch.cuda.get_device_capability(dev_idx)
+        cached = major >= 9
+        _SM90_TANH_CACHE[dev_idx] = cached
+    return cached
+
+
 def can_fuse_lm_head(
     model: nn.Module,
     *,
@@ -158,6 +179,14 @@ def can_fuse_lm_head(
 
 if triton is not None:
 
+    @triton.jit
+    def _fast_tanh(x, USE_HW_TANH: tl.constexpr):
+        if USE_HW_TANH:
+            return tl.inline_asm_elementwise(
+                "tanh.approx.f32 $0, $1;", "=f,f", [x], dtype=tl.float32, is_pure=True, pack=1
+            )
+        return tl_tanh(x)
+
     @triton.jit(do_not_specialize=["n_rows"])
     def _chunk_softcap_ce_kernel(
         logits_ptr,
@@ -176,11 +205,16 @@ if triton is not None:
         HAS_SOFTCAP: tl.constexpr,
         WRITE_GRAD: tl.constexpr,
         BLOCK_V: tl.constexpr,
+        DIVISIBLE_V: tl.constexpr,
+        USE_HW_TANH: tl.constexpr,
     ):
         log2e: tl.constexpr = 1.4426950408889634
         row_id = tl.program_id(0).to(tl.int64)
         if row_id < n_rows:
-            row_offset = row_id * stride_logits
+            v_size = tl.multiple_of(vocab_size, 8) if DIVISIBLE_V else vocab_size
+            s_logits = tl.multiple_of(stride_logits, 8) if DIVISIBLE_V else stride_logits
+            row_offset = row_id * s_logits
+            row_ptr = logits_ptr + row_offset
             target = tl.load(targets_ptr + row_id)
             if target == ignore_index:
                 tl.store(row_losses_ptr + row_id, 0.0)
@@ -188,19 +222,23 @@ if triton is not None:
                 tl.store(row_valid_ptr + row_id, 0)
                 if WRITE_GRAD:
                     zeros = tl.zeros((BLOCK_V,), dtype=logits_ptr.dtype.element_ty)
-                    for v_start in range(0, vocab_size, BLOCK_V):
+                    for v_start in range(0, v_size, BLOCK_V):
                         cols = v_start + tl.arange(0, BLOCK_V)
-                        tl.store(logits_ptr + row_offset + cols.to(tl.int64), zeros, mask=cols < vocab_size)
+                        if DIVISIBLE_V:
+                            cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+                        tl.store(row_ptr + cols, zeros, mask=cols < v_size)
             else:
                 row_max = float("-inf")
                 row_sum_exp = 0.0
                 row_argmax = 0
-                for v_start in range(0, vocab_size, BLOCK_V):
+                for v_start in range(0, v_size, BLOCK_V):
                     cols = v_start + tl.arange(0, BLOCK_V)
-                    mask = cols < vocab_size
-                    z = tl.load(logits_ptr + row_offset + cols.to(tl.int64), mask=mask, other=0.0).to(tl.float32)
+                    if DIVISIBLE_V:
+                        cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+                    mask = cols < v_size
+                    z = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
                     if HAS_SOFTCAP:
-                        y = softcap * tl_tanh(z * mult_over_cap)
+                        y = softcap * _fast_tanh(z * mult_over_cap, USE_HW_TANH)
                     elif HAS_SCALE:
                         y = z * mult
                     else:
@@ -225,10 +263,10 @@ if triton is not None:
                     row_sum_exp = row_sum_exp * rescale + tl.sum(tile_exp, axis=0)
                     row_max = new_max
 
-                valid_target = (target >= 0) & (target < vocab_size)
-                target_z = tl.load(logits_ptr + row_offset + target, mask=valid_target, other=0.0).to(tl.float32)
+                valid_target = (target >= 0) & (target < v_size)
+                target_z = tl.load(row_ptr + target, mask=valid_target, other=0.0).to(tl.float32)
                 if HAS_SOFTCAP:
-                    target_y = softcap * tl_tanh(target_z * mult_over_cap)
+                    target_y = softcap * _fast_tanh(target_z * mult_over_cap, USE_HW_TANH)
                 elif HAS_SCALE:
                     target_y = target_z * mult
                 else:
@@ -239,12 +277,14 @@ if triton is not None:
                 tl.store(row_valid_ptr + row_id, 1)
 
                 if WRITE_GRAD:
-                    for v_start in range(0, vocab_size, BLOCK_V):
+                    for v_start in range(0, v_size, BLOCK_V):
                         cols = v_start + tl.arange(0, BLOCK_V)
-                        mask = cols < vocab_size
-                        z = tl.load(logits_ptr + row_offset + cols.to(tl.int64), mask=mask, other=0.0).to(tl.float32)
+                        if DIVISIBLE_V:
+                            cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+                        mask = cols < v_size
+                        z = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
                         if HAS_SOFTCAP:
-                            t = tl_tanh(z * mult_over_cap)
+                            t = _fast_tanh(z * mult_over_cap, USE_HW_TANH)
                             y = softcap * t
                             d_cap = 1.0 - t * t
                         elif HAS_SCALE:
@@ -258,7 +298,7 @@ if triton is not None:
                         d_y = prob - tl.where(is_target, 1.0, 0.0)
                         d_z = d_y * mult * d_cap
                         tl.store(
-                            logits_ptr + row_offset + cols.to(tl.int64),
+                            row_ptr + cols,
                             d_z.to(logits_ptr.dtype.element_ty),
                             mask=mask,
                         )
@@ -327,6 +367,8 @@ def _chunk_softcap_ce_triton(
     mult_over_cap = mult / cap if softcap is not None else mult
     block_v = _block_v(vocab_size)
     num_warps = 8 if block_v >= 2048 else 4
+    divisible_v = vocab_size % 8 == 0 and logits_slice.stride(0) % 8 == 0 and logits_slice.data_ptr() % 16 == 0
+    use_hw_tanh = _use_sm90_hw_tanh(logits_slice.device)
     _chunk_softcap_ce_kernel[(cur_c,)](
         logits_slice,
         targets_slice,
@@ -344,6 +386,8 @@ def _chunk_softcap_ce_triton(
         HAS_SOFTCAP=softcap is not None,
         WRITE_GRAD=write_grad,
         BLOCK_V=block_v,
+        DIVISIBLE_V=divisible_v,
+        USE_HW_TANH=use_hw_tanh,
         num_warps=num_warps,
     )
     return (

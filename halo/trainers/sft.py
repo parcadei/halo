@@ -14,6 +14,7 @@ from trl.trainer.utils import entropy_from_logits
 
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.softcap_cross_entropy import shift_causal_labels
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -29,6 +30,24 @@ from halo.trainers.metrics.world_metrics import WorldMetrics
 logger = logging.getLogger(__name__)
 
 _CTOR_POSITIONS = resolve_ctor_positions(SFTTrainer, "model", "args", "data_collator", "train_dataset")
+
+
+class _PrecomputeValidLabelIndicesCollator:
+    """Pre-compute shifted valid-label indices on CPU during collation so fused LM heads skip per-step
+    GPU->CPU ``torch.nonzero`` syncs while keeping SFT compaction exact."""
+
+    def __init__(self, collator):
+        self._collator = collator
+
+    def __call__(self, features):
+        batch = self._collator(features)
+        if isinstance(batch, dict) and "valid_label_indices" not in batch:
+            labels = batch.get("labels")
+            if isinstance(labels, torch.Tensor) and labels.device.type == "cpu" and labels.ndim >= 2:
+                shift = shift_causal_labels(labels, ignore_index=LABEL_IGNORE_INDEX)
+                flat = shift.reshape(-1)
+                batch["valid_label_indices"] = torch.nonzero(flat != LABEL_IGNORE_INDEX, as_tuple=False).squeeze(-1)
+        return batch
 
 
 def _hand_trl_a_row_stand_in(ctor_args: tuple, kwargs: dict) -> tuple[tuple, dict, torch.utils.data.Dataset | None]:
@@ -149,6 +168,19 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
 
+    def _loader_collate_fn(self, collator):
+        base = super()._loader_collate_fn(collator)
+        if (
+            self.parallelism_config.is_cp_mode
+            or self._pp_runner is not None
+            or getattr(self.accelerator, "split_batches", False)
+            or getattr(self.accelerator, "dispatch_batches", False)
+        ):
+            return base
+        if getattr(base_transformers_model(self.model), "_accepts_valid_label_indices", False):
+            return _PrecomputeValidLabelIndicesCollator(base)
+        return base
+
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
         TRL gathers and reads them per micro-batch."""
@@ -158,7 +190,10 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         config = self.parallelism_config
         cp_shard = (self.cp_config.cp_rank, config.cp_size) if config.is_cp_mode else None
         if cp_shard is not None:
+            inputs.pop("valid_label_indices", None)
             self._pad_to_cp_multiple(inputs)
+        elif not getattr(base_transformers_model(model), "_accepts_valid_label_indices", False):
+            inputs.pop("valid_label_indices", None)
         # Set aside: HF pops the labels under a label smoother or a compute_loss_func.
         labels = inputs.get("labels")
         if cp_shard is not None:

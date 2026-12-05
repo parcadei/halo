@@ -5,6 +5,7 @@ falls back cleanly to exact PyTorch math on CPU or when Triton is absent."""
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 from torch.autograd.function import once_differentiable
@@ -41,6 +42,36 @@ def _norm_launch_config(hidden_size: int) -> tuple[int, int]:
     return block_h, num_warps
 
 
+_SM90_TANH_CACHE: dict[int, bool] = {}
+
+
+def _use_sm90_hw_tanh(device: torch.device) -> bool:
+    """Use Hopper+ ``tanh.approx.f32`` PTX (``|err| <= 2e-6``) outside Triton interpret mode."""
+    if device.type != "cuda":
+        return False
+    if os.environ.get("TRITON_INTERPRET", "0").strip().lower() in {"1", "true", "yes", "on"}:
+        return False
+    if not torch.cuda.is_available():
+        return False
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _SM90_TANH_CACHE.get(dev_idx)
+    if cached is None:
+        major, _ = torch.cuda.get_device_capability(dev_idx)
+        cached = major >= 9
+        _SM90_TANH_CACHE[dev_idx] = cached
+    return cached
+
+
+def _is_div8_aligned(size: int, *tensors: torch.Tensor | None) -> bool:
+    """Whether ``size`` is 8-element aligned and every provided tensor base pointer is 16-byte aligned."""
+    if size % 8 != 0:
+        return False
+    for tensor in tensors:
+        if tensor is not None and (tensor.data_ptr() % 16 != 0):
+            return False
+    return True
+
+
 def _supports_triton_norm(x: torch.Tensor, weight: torch.Tensor, hidden_size: int) -> bool:
     return (
         triton is not None
@@ -57,6 +88,21 @@ def _supports_triton_norm(x: torch.Tensor, weight: torch.Tensor, hidden_size: in
 
 if triton is not None:
 
+    @triton.jit
+    def _fast_tanh(x, USE_HW_TANH: tl.constexpr):
+        if USE_HW_TANH:
+            return tl.inline_asm_elementwise(
+                "tanh.approx.f32 $0, $1;", "=f,f", [x], dtype=tl.float32, is_pure=True, pack=1
+            )
+        return tl.math.tanh(x)
+
+    @triton.jit
+    def _fast_gate_sigmoids(gw, USE_HW_TANH: tl.constexpr):
+        if USE_HW_TANH:
+            t_gw = _fast_tanh(0.5 * gw, USE_HW_TANH)
+            return 0.5 + 0.5 * t_gw, 0.5 - 0.5 * t_gw
+        return tl.sigmoid(gw), tl.sigmoid(-gw)
+
     @triton.jit(do_not_specialize=["n_rows"])
     def _centered_rms_norm_fwd_kernel(
         x_ptr,
@@ -70,12 +116,16 @@ if triton is not None:
         ADD_IN_WEIGHT_DTYPE: tl.constexpr,
         HAS_RESIDUAL: tl.constexpr,
         BLOCK_H: tl.constexpr,
+        DIVISIBLE_8: tl.constexpr,
     ):
         row_id = tl.program_id(0).to(tl.int64)
         if row_id < n_rows:
+            h_dim = tl.multiple_of(hidden_size, 8) if DIVISIBLE_8 else hidden_size
             cols = tl.arange(0, BLOCK_H)
-            mask = cols < hidden_size
-            row_off = row_id * hidden_size
+            if DIVISIBLE_8:
+                cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+            mask = cols < h_dim
+            row_off = row_id * h_dim
             x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
             rstd = tl.rsqrt(tl.sum(x_f32 * x_f32, axis=0) / hidden_size + eps)
             w_f32 = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
@@ -100,12 +150,16 @@ if triton is not None:
         hidden_size,
         ADD_IN_WEIGHT_DTYPE: tl.constexpr,
         BLOCK_H: tl.constexpr,
+        DIVISIBLE_8: tl.constexpr,
     ):
         row_id = tl.program_id(0).to(tl.int64)
         if row_id < n_rows:
+            h_dim = tl.multiple_of(hidden_size, 8) if DIVISIBLE_8 else hidden_size
             cols = tl.arange(0, BLOCK_H)
-            mask = cols < hidden_size
-            row_off = row_id * hidden_size
+            if DIVISIBLE_8:
+                cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+            mask = cols < h_dim
+            row_off = row_id * h_dim
             dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
             x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
             w_f32 = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
@@ -130,11 +184,15 @@ if triton is not None:
         ADD_IN_WEIGHT_DTYPE: tl.constexpr,
         COMPUTE_DX: tl.constexpr,
         BLOCK_H: tl.constexpr,
+        DIVISIBLE_8: tl.constexpr,
     ):
         part_id = tl.program_id(0)
         if part_id < n_parts:
+            h_dim = tl.multiple_of(hidden_size, 8) if DIVISIBLE_8 else hidden_size
             cols = tl.arange(0, BLOCK_H)
-            mask = cols < hidden_size
+            if DIVISIBLE_8:
+                cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+            mask = cols < h_dim
             w_f32 = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
             scale = (1.0 + w_f32).to(w_ptr.dtype.element_ty).to(tl.float32) if ADD_IN_WEIGHT_DTYPE else 1.0 + w_f32
             rows_per_part = (n_rows + n_parts - 1) // n_parts
@@ -144,7 +202,7 @@ if triton is not None:
             one_i64 = tl.full([], 1, tl.int64)
             for row in range(start_row, end_row):
                 row_i64 = row * one_i64
-                row_off = row_i64 * hidden_size
+                row_off = row_i64 * h_dim
                 dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
                 x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
                 rstd = tl.load(rstd_ptr + row_i64)
@@ -154,7 +212,7 @@ if triton is not None:
                     dot = tl.sum(g * x_f32, axis=0) / hidden_size
                     dx = rstd * (g - x_f32 * (rstd * rstd * dot))
                     tl.store(dx_ptr + row_off + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
-            tl.store(partial_dw_ptr + part_id.to(tl.int64) * hidden_size + cols, dw_acc, mask=mask)
+            tl.store(partial_dw_ptr + part_id.to(tl.int64) * h_dim + cols, dw_acc, mask=mask)
 
     @triton.jit(do_not_specialize=["n_rows", "n_parts", "hidden_size"])
     def _centered_rms_norm_bwd_dw_tiled_kernel(
@@ -166,11 +224,15 @@ if triton is not None:
         n_parts,
         hidden_size,
         BLOCK_H: tl.constexpr,
+        DIVISIBLE_8: tl.constexpr,
     ):
         part_id = tl.program_id(0)
         if part_id < n_parts:
+            h_dim = tl.multiple_of(hidden_size, 8) if DIVISIBLE_8 else hidden_size
             cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
-            mask = cols < hidden_size
+            if DIVISIBLE_8:
+                cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+            mask = cols < h_dim
             rows_per_part = (n_rows + n_parts - 1) // n_parts
             start_row = part_id * rows_per_part
             end_row = tl.minimum(start_row + rows_per_part, n_rows)
@@ -178,12 +240,12 @@ if triton is not None:
             one_i64 = tl.full([], 1, tl.int64)
             for row in range(start_row, end_row):
                 row_i64 = row * one_i64
-                row_off = row_i64 * hidden_size
+                row_off = row_i64 * h_dim
                 dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
                 x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
                 rstd = tl.load(rstd_ptr + row_i64)
                 dw_acc += dy * (x_f32 * rstd)
-            tl.store(partial_dw_ptr + part_id.to(tl.int64) * hidden_size + cols, dw_acc, mask=mask)
+            tl.store(partial_dw_ptr + part_id.to(tl.int64) * h_dim + cols, dw_acc, mask=mask)
 
     @triton.jit(do_not_specialize=["n_rows"])
     def _input_scaled_rms_norm_fwd_kernel(
@@ -345,18 +407,22 @@ if triton is not None:
         eps,
         BLOCK_H: tl.constexpr,
         ROWS: tl.constexpr,
+        DIVISIBLE_8: tl.constexpr,
+        USE_HW_TANH: tl.constexpr,
     ):
         row0 = tl.program_id(0).to(tl.int64) * ROWS
+        h_dim = tl.multiple_of(hidden_size, 8) if DIVISIBLE_8 else hidden_size
         cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
-        col_mask = cols < hidden_size
+        if DIVISIBLE_8:
+            cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+        col_mask = cols < h_dim
         w = tl.load(gate_ptr + cols, mask=col_mask, other=0.0).to(tl.float32) / temperature
-        beta = tl.sigmoid(w)
-        neg_sig = tl.sigmoid(-w)
+        beta, neg_sig = _fast_gate_sigmoids(w, USE_HW_TANH)
         alpha = tl.sqrt(tl.maximum(neg_sig * (1.0 + beta), eps))
         for r in tl.static_range(ROWS):
             row = row0 + r
             mask = col_mask & (row < n_rows)
-            off = row * hidden_size + cols
+            off = row * h_dim + cols
             res = tl.load(res_ptr + off, mask=mask, other=0.0).to(tl.float32)
             hid = tl.load(hid_ptr + off, mask=mask, other=0.0).to(tl.float32)
             out = alpha * res + beta * hid
@@ -376,18 +442,22 @@ if triton is not None:
         COMPUTE_DHID: tl.constexpr,
         BLOCK_H: tl.constexpr,
         ROWS: tl.constexpr,
+        DIVISIBLE_8: tl.constexpr,
+        USE_HW_TANH: tl.constexpr,
     ):
         row0 = tl.program_id(0).to(tl.int64) * ROWS
+        h_dim = tl.multiple_of(hidden_size, 8) if DIVISIBLE_8 else hidden_size
         cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
-        col_mask = cols < hidden_size
+        if DIVISIBLE_8:
+            cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+        col_mask = cols < h_dim
         w = tl.load(gate_ptr + cols, mask=col_mask, other=0.0).to(tl.float32) / temperature
-        beta = tl.sigmoid(w)
-        neg_sig = tl.sigmoid(-w)
+        beta, neg_sig = _fast_gate_sigmoids(w, USE_HW_TANH)
         alpha = tl.sqrt(tl.maximum(neg_sig * (1.0 + beta), eps))
         for r in tl.static_range(ROWS):
             row = row0 + r
             mask = col_mask & (row < n_rows)
-            off = row * hidden_size + cols
+            off = row * h_dim + cols
             dy = tl.load(dy_ptr + off, mask=mask, other=0.0).to(tl.float32)
             if COMPUTE_DRES:
                 tl.store(dres_ptr + off, (dy * alpha).to(dres_ptr.dtype.element_ty), mask=mask)
@@ -411,14 +481,18 @@ if triton is not None:
         COMPUTE_DRES: tl.constexpr,
         COMPUTE_DHID: tl.constexpr,
         BLOCK_H: tl.constexpr,
+        DIVISIBLE_8: tl.constexpr,
+        USE_HW_TANH: tl.constexpr,
     ):
         part_id = tl.program_id(0)
         if part_id < n_parts:
+            h_dim = tl.multiple_of(hidden_size, 8) if DIVISIBLE_8 else hidden_size
             cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
-            col_mask = cols < hidden_size
+            if DIVISIBLE_8:
+                cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+            col_mask = cols < h_dim
             w = tl.load(gate_ptr + cols, mask=col_mask, other=0.0).to(tl.float32) / temperature
-            beta = tl.sigmoid(w)
-            neg_sig = tl.sigmoid(-w)
+            beta, neg_sig = _fast_gate_sigmoids(w, USE_HW_TANH)
             radicand = neg_sig * (1.0 + beta)
             alpha = tl.sqrt(tl.maximum(radicand, eps))
             rows_per_part = (n_rows + n_parts - 1) // n_parts
@@ -428,7 +502,7 @@ if triton is not None:
             d_beta = tl.zeros((BLOCK_H,), dtype=tl.float32)
             one_i64 = tl.full([], 1, tl.int64)
             for row in range(start_row, end_row):
-                off = (row * one_i64) * hidden_size + cols
+                off = (row * one_i64) * h_dim + cols
                 dy = tl.load(dy_ptr + off, mask=col_mask, other=0.0).to(tl.float32)
                 res = tl.load(res_ptr + off, mask=col_mask, other=0.0).to(tl.float32)
                 hid = tl.load(hid_ptr + off, mask=col_mask, other=0.0).to(tl.float32)
@@ -440,7 +514,7 @@ if triton is not None:
                     tl.store(dhid_ptr + off, (dy * beta).to(dhid_ptr.dtype.element_ty), mask=col_mask)
             dv = tl.where(radicand >= eps, d_alpha / (2.0 * alpha), 0.0)
             dg_part = (beta * neg_sig * (d_beta - 2.0 * beta * dv)) / temperature
-            tl.store(partial_dg_ptr + part_id.to(tl.int64) * hidden_size + cols, dg_part, mask=col_mask)
+            tl.store(partial_dg_ptr + part_id.to(tl.int64) * h_dim + cols, dg_part, mask=col_mask)
 
     @triton.jit(
         do_not_specialize=[
@@ -1036,12 +1110,16 @@ if triton is not None:
         pre_eps,
         ADD_IN_WEIGHT_DTYPE: tl.constexpr,
         BLOCK_H: tl.constexpr,
+        DIVISIBLE_8: tl.constexpr,
     ):
         row_id = tl.program_id(0).to(tl.int64)
         if row_id < n_rows:
+            h_dim = tl.multiple_of(hidden_size, 8) if DIVISIBLE_8 else hidden_size
             cols = tl.arange(0, BLOCK_H)
-            mask = cols < hidden_size
-            row_off = row_id * hidden_size
+            if DIVISIBLE_8:
+                cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+            mask = cols < h_dim
+            row_off = row_id * h_dim
             x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
             rstd1 = tl.rsqrt(tl.sum(x_f32 * x_f32, axis=0) / hidden_size + post_eps)
             w1_f32 = tl.load(w1_ptr + cols, mask=mask, other=0.0).to(tl.float32)
@@ -1079,12 +1157,16 @@ if triton is not None:
         WRITE_DRES: tl.constexpr,
         COMPUTE_DX: tl.constexpr,
         BLOCK_H: tl.constexpr,
+        DIVISIBLE_8: tl.constexpr,
     ):
         row_id = tl.program_id(0).to(tl.int64)
         if row_id < n_rows:
+            h_dim = tl.multiple_of(hidden_size, 8) if DIVISIBLE_8 else hidden_size
             cols = tl.arange(0, BLOCK_H)
-            mask = cols < hidden_size
-            row_off = row_id * hidden_size
+            if DIVISIBLE_8:
+                cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+            mask = cols < h_dim
+            row_off = row_id * h_dim
             if HAS_DFFN:
                 dffn = tl.load(dffn_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
                 mid_f32 = tl.load(mid_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
@@ -1131,20 +1213,25 @@ if triton is not None:
         gate_eps,
         pre_eps,
         BLOCK_H: tl.constexpr,
+        DIVISIBLE_8: tl.constexpr,
+        USE_HW_TANH: tl.constexpr,
     ):
         row_id = tl.program_id(0).to(tl.int64)
         if row_id < n_rows:
+            h_dim = tl.multiple_of(hidden_size, 8) if DIVISIBLE_8 else hidden_size
             cols = tl.arange(0, BLOCK_H)
-            mask = cols < hidden_size
-            row_off = row_id * hidden_size
+            if DIVISIBLE_8:
+                cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+            mask = cols < h_dim
+            row_off = row_id * h_dim
             x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
             rstd1 = tl.rsqrt(tl.sum(x_f32 * x_f32, axis=0) / hidden_size + post_eps)
             normed1 = (x_f32 * rstd1).to(x_ptr.dtype.element_ty).to(tl.float32)
             tl.store(rstd1_ptr + row_id, rstd1)
             res_f32 = tl.load(res_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
             gw = tl.load(gate_ptr + cols, mask=mask, other=0.0).to(tl.float32) / temperature
-            beta = tl.sigmoid(gw)
-            alpha = tl.sqrt(tl.maximum(tl.sigmoid(-gw) * (1.0 + beta), gate_eps))
+            beta, neg_sig = _fast_gate_sigmoids(gw, USE_HW_TANH)
+            alpha = tl.sqrt(tl.maximum(neg_sig * (1.0 + beta), gate_eps))
             mid = (alpha * res_f32 + beta * normed1).to(mid_ptr.dtype.element_ty)
             tl.store(mid_ptr + row_off + cols, mid, mask=mask)
             mid_f32 = mid.to(tl.float32)
@@ -1178,12 +1265,17 @@ if triton is not None:
         COMPUTE_DRES: tl.constexpr,
         COMPUTE_DX: tl.constexpr,
         BLOCK_H: tl.constexpr,
+        DIVISIBLE_8: tl.constexpr,
+        USE_HW_TANH: tl.constexpr,
     ):
         row_id = tl.program_id(0).to(tl.int64)
         if row_id < n_rows:
+            h_dim = tl.multiple_of(hidden_size, 8) if DIVISIBLE_8 else hidden_size
             cols = tl.arange(0, BLOCK_H)
-            mask = cols < hidden_size
-            row_off = row_id * hidden_size
+            if DIVISIBLE_8:
+                cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+            mask = cols < h_dim
+            row_off = row_id * h_dim
             if HAS_DFFN:
                 dffn = tl.load(dffn_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
                 mid_f32 = tl.load(mid_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
@@ -1201,9 +1293,9 @@ if triton is not None:
                 tl.store(dmid_tot_ptr + row_off + cols, d_mid_tot.to(dmid_tot_ptr.dtype.element_ty), mask=mask)
             if COMPUTE_DRES or COMPUTE_DX:
                 gw = tl.load(gate_ptr + cols, mask=mask, other=0.0).to(tl.float32) / temperature
-                beta = tl.sigmoid(gw)
+                beta, neg_sig = _fast_gate_sigmoids(gw, USE_HW_TANH)
                 if COMPUTE_DRES:
-                    alpha = tl.sqrt(tl.maximum(tl.sigmoid(-gw) * (1.0 + beta), gate_eps))
+                    alpha = tl.sqrt(tl.maximum(neg_sig * (1.0 + beta), gate_eps))
                     tl.store(dres_ptr + row_off + cols, (d_mid_tot * alpha).to(dres_ptr.dtype.element_ty), mask=mask)
                 if COMPUTE_DX:
                     d_normed = d_mid_tot * beta
@@ -1227,15 +1319,19 @@ if triton is not None:
         temperature,
         gate_eps,
         BLOCK_H: tl.constexpr,
+        DIVISIBLE_8: tl.constexpr,
+        USE_HW_TANH: tl.constexpr,
     ):
         part_id = tl.program_id(0)
         if part_id < n_parts:
+            h_dim = tl.multiple_of(hidden_size, 8) if DIVISIBLE_8 else hidden_size
             cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
-            col_mask = cols < hidden_size
+            if DIVISIBLE_8:
+                cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+            col_mask = cols < h_dim
             x_dtype = x_ptr.dtype.element_ty
             gw = tl.load(gate_ptr + cols, mask=col_mask, other=0.0).to(tl.float32) / temperature
-            beta = tl.sigmoid(gw)
-            neg_sig = tl.sigmoid(-gw)
+            beta, neg_sig = _fast_gate_sigmoids(gw, USE_HW_TANH)
             radicand = neg_sig * (1.0 + beta)
             alpha = tl.sqrt(tl.maximum(radicand, gate_eps))
             rows_per_part = (n_rows + n_parts - 1) // n_parts
@@ -1246,7 +1342,7 @@ if triton is not None:
             one_i64 = tl.full([], 1, tl.int64)
             for row in range(start_row, end_row):
                 row_i64 = row * one_i64
-                off = row_i64 * hidden_size + cols
+                off = row_i64 * h_dim + cols
                 dy = tl.load(dmid_tot_ptr + off, mask=col_mask, other=0.0).to(tl.float32)
                 res = tl.load(res_ptr + off, mask=col_mask, other=0.0).to(tl.float32)
                 x_f32 = tl.load(x_ptr + off, mask=col_mask, other=0.0).to(tl.float32)
@@ -1256,7 +1352,7 @@ if triton is not None:
                 d_beta += dy * normed1
             dv = tl.where(radicand >= gate_eps, d_alpha / (2.0 * alpha), 0.0)
             dg_part = (beta * neg_sig * (d_beta - 2.0 * beta * dv)) / temperature
-            tl.store(partial_dg_ptr + part_id.to(tl.int64) * hidden_size + cols, dg_part, mask=col_mask)
+            tl.store(partial_dg_ptr + part_id.to(tl.int64) * h_dim + cols, dg_part, mask=col_mask)
 
     @triton.jit(do_not_specialize=["n_rows"])
     def _input_scaled_rms_norm_res_gate_fwd_kernel(
@@ -1272,12 +1368,17 @@ if triton is not None:
         temperature,
         gate_eps,
         BLOCK_H: tl.constexpr,
+        DIVISIBLE_8: tl.constexpr,
+        USE_HW_TANH: tl.constexpr,
     ):
         row_id = tl.program_id(0).to(tl.int64)
         if row_id < n_rows:
+            h_dim = tl.multiple_of(hidden_size, 8) if DIVISIBLE_8 else hidden_size
             cols = tl.arange(0, BLOCK_H)
-            mask = cols < hidden_size
-            row_off = row_id * hidden_size
+            if DIVISIBLE_8:
+                cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+            mask = cols < h_dim
+            row_off = row_id * h_dim
             x_dtype = x_ptr.dtype.element_ty
             w_dtype = w_ptr.dtype.element_ty
             x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
@@ -1289,8 +1390,8 @@ if triton is not None:
             tl.store(rstd_ptr + row_id, rstd)
             res_f32 = tl.load(res_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
             gw = tl.load(gate_ptr + cols, mask=mask, other=0.0).to(tl.float32) / temperature
-            beta = tl.sigmoid(gw)
-            alpha = tl.sqrt(tl.maximum(tl.sigmoid(-gw) * (1.0 + beta), gate_eps))
+            beta, neg_sig = _fast_gate_sigmoids(gw, USE_HW_TANH)
+            alpha = tl.sqrt(tl.maximum(neg_sig * (1.0 + beta), gate_eps))
             out = (alpha * res_f32 + beta * normed).to(out_ptr.dtype.element_ty)
             tl.store(out_ptr + row_off + cols, out, mask=mask)
 
@@ -1312,17 +1413,22 @@ if triton is not None:
         COMPUTE_DX: tl.constexpr,
         WRITE_DOT: tl.constexpr,
         BLOCK_H: tl.constexpr,
+        DIVISIBLE_8: tl.constexpr,
+        USE_HW_TANH: tl.constexpr,
     ):
         row_id = tl.program_id(0).to(tl.int64)
         if row_id < n_rows:
+            h_dim = tl.multiple_of(hidden_size, 8) if DIVISIBLE_8 else hidden_size
             cols = tl.arange(0, BLOCK_H)
-            mask = cols < hidden_size
-            row_off = row_id * hidden_size
+            if DIVISIBLE_8:
+                cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+            mask = cols < h_dim
+            row_off = row_id * h_dim
             dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
             gw = tl.load(gate_ptr + cols, mask=mask, other=0.0).to(tl.float32) / temperature
-            beta = tl.sigmoid(gw)
+            beta, neg_sig = _fast_gate_sigmoids(gw, USE_HW_TANH)
             if COMPUTE_DRES:
-                alpha = tl.sqrt(tl.maximum(tl.sigmoid(-gw) * (1.0 + beta), gate_eps))
+                alpha = tl.sqrt(tl.maximum(neg_sig * (1.0 + beta), gate_eps))
                 tl.store(dres_ptr + row_off + cols, (dy * alpha).to(dres_ptr.dtype.element_ty), mask=mask)
             if COMPUTE_DX or WRITE_DOT:
                 d_normed = dy * beta
@@ -1364,18 +1470,22 @@ if triton is not None:
         COMPUTE_DW: tl.constexpr,
         COMPUTE_DG: tl.constexpr,
         BLOCK_H: tl.constexpr,
+        DIVISIBLE_8: tl.constexpr,
+        USE_HW_TANH: tl.constexpr,
     ):
         part_id = tl.program_id(0)
         if part_id < n_parts:
+            h_dim = tl.multiple_of(hidden_size, 8) if DIVISIBLE_8 else hidden_size
             cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
-            col_mask = cols < hidden_size
+            if DIVISIBLE_8:
+                cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+            col_mask = cols < h_dim
             x_dtype = x_ptr.dtype.element_ty
             w_dtype = w_ptr.dtype.element_ty
             w_f32 = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
             scale = (1.0 + w_f32).to(w_dtype).to(tl.float32)
             gw = tl.load(gate_ptr + cols, mask=col_mask, other=0.0).to(tl.float32) / temperature
-            beta = tl.sigmoid(gw)
-            neg_sig = tl.sigmoid(-gw)
+            beta, neg_sig = _fast_gate_sigmoids(gw, USE_HW_TANH)
             radicand = neg_sig * (1.0 + beta)
             alpha = tl.sqrt(tl.maximum(radicand, gate_eps))
             rows_per_part = (n_rows + n_parts - 1) // n_parts
@@ -1387,7 +1497,7 @@ if triton is not None:
             one_i64 = tl.full([], 1, tl.int64)
             for row in range(start_row, end_row):
                 row_i64 = row * one_i64
-                off = row_i64 * hidden_size + cols
+                off = row_i64 * h_dim + cols
                 dy = tl.load(dy_ptr + off, mask=col_mask, other=0.0).to(tl.float32)
                 x_f32 = tl.load(x_ptr + off, mask=col_mask, other=0.0).to(tl.float32)
                 u = (x_f32 * scale).to(x_dtype).to(tl.float32)
@@ -1403,11 +1513,11 @@ if triton is not None:
                     d_alpha += dy * res
                     d_beta += dy * y_rounded
             if COMPUTE_DW:
-                tl.store(partial_dw_ptr + part_id.to(tl.int64) * hidden_size + cols, dw_acc, mask=col_mask)
+                tl.store(partial_dw_ptr + part_id.to(tl.int64) * h_dim + cols, dw_acc, mask=col_mask)
             if COMPUTE_DG:
                 dv = tl.where(radicand >= gate_eps, d_alpha / (2.0 * alpha), 0.0)
                 dg_part = (beta * neg_sig * (d_beta - 2.0 * beta * dv)) / temperature
-                tl.store(partial_dg_ptr + part_id.to(tl.int64) * hidden_size + cols, dg_part, mask=col_mask)
+                tl.store(partial_dg_ptr + part_id.to(tl.int64) * h_dim + cols, dg_part, mask=col_mask)
 
 
 def _centered_scale_torch(weight: torch.Tensor, add_in_weight_dtype: bool) -> torch.Tensor:
@@ -1446,6 +1556,7 @@ def _centered_rms_norm_bwd_impl(
                     hidden_size,
                     ADD_IN_WEIGHT_DTYPE=add_in_weight_dtype,
                     BLOCK_H=block_h,
+                    DIVISIBLE_8=_is_div8_aligned(hidden_size, grad_out_2d, x_2d, weight, dx),
                     num_warps=num_warps,
                 )
             if not needs_dw:
@@ -1462,6 +1573,7 @@ def _centered_rms_norm_bwd_impl(
                 n_parts,
                 hidden_size,
                 BLOCK_H=_DW_TILE_H,
+                DIVISIBLE_8=_is_div8_aligned(hidden_size, grad_out_2d, x_2d, partial_dw),
                 num_warps=4,
             )
             dw = partial_dw.sum(dim=0).to(weight.dtype)
@@ -1482,6 +1594,7 @@ def _centered_rms_norm_bwd_impl(
             ADD_IN_WEIGHT_DTYPE=add_in_weight_dtype,
             COMPUTE_DX=needs_dx,
             BLOCK_H=block_h,
+            DIVISIBLE_8=_is_div8_aligned(hidden_size, grad_out_2d, x_2d, weight, dx_arg, partial_dw),
             num_warps=num_warps,
         )
         dw = partial_dw.sum(dim=0).to(weight.dtype)
@@ -1527,6 +1640,7 @@ class _CenteredRMSNorm(torch.autograd.Function):
                 ADD_IN_WEIGHT_DTYPE=add_in_weight_dtype,
                 HAS_RESIDUAL=False,
                 BLOCK_H=block_h,
+                DIVISIBLE_8=_is_div8_aligned(hidden_size, x_2d, w, out),
                 num_warps=num_warps,
             )
         else:
@@ -1598,6 +1712,7 @@ class _CenteredRMSNormResidualAdd(torch.autograd.Function):
                 ADD_IN_WEIGHT_DTYPE=add_in_weight_dtype,
                 HAS_RESIDUAL=True,
                 BLOCK_H=block_h,
+                DIVISIBLE_8=_is_div8_aligned(hidden_size, x_2d, res_2d, w, out),
                 num_warps=num_warps,
             )
         else:
@@ -1816,6 +1931,8 @@ class _FusedResidualGate(torch.autograd.Function):
                 eps,
                 BLOCK_H=_GATE_BLOCK_H,
                 ROWS=_GATE_ROWS,
+                DIVISIBLE_8=_is_div8_aligned(hidden_size, res_2d, hid_2d, g, out),
+                USE_HW_TANH=_use_sm90_hw_tanh(res_2d.device),
             )
         else:
             w = g.float() / temp
@@ -1874,6 +1991,8 @@ class _FusedResidualGate(torch.autograd.Function):
                         COMPUTE_DHID=needs_dhid,
                         BLOCK_H=_GATE_BLOCK_H,
                         ROWS=_GATE_ROWS,
+                        DIVISIBLE_8=_is_div8_aligned(hidden_size, dy_2d, g, dres_arg, dhid_arg),
+                        USE_HW_TANH=_use_sm90_hw_tanh(dy_2d.device),
                     )
                 return (
                     None if dres is None else dres.view(ctx.orig_shape),
@@ -1902,6 +2021,8 @@ class _FusedResidualGate(torch.autograd.Function):
                 COMPUTE_DRES=needs_dres,
                 COMPUTE_DHID=needs_dhid,
                 BLOCK_H=_GATE_BLOCK_H,
+                DIVISIBLE_8=_is_div8_aligned(hidden_size, dy_2d, res_2d, hid_2d, g, dres_arg, dhid_arg, partial_dg),
+                USE_HW_TANH=_use_sm90_hw_tanh(dy_2d.device),
             )
             dg = partial_dg.sum(dim=0).to(g.dtype)
             return (
@@ -2741,6 +2862,7 @@ class _CenteredRMSNormResidualAddAndNorm(torch.autograd.Function):
                 float(pre_eps),
                 ADD_IN_WEIGHT_DTYPE=add_in_weight_dtype,
                 BLOCK_H=block_h,
+                DIVISIBLE_8=_is_div8_aligned(hidden_size, res_2d, x_2d, w1, w2, mid_2d, ffn_2d),
                 num_warps=num_warps,
             )
         else:
@@ -2833,6 +2955,9 @@ class _CenteredRMSNormResidualAddAndNorm(torch.autograd.Function):
                     WRITE_DRES=write_dres,
                     COMPUTE_DX=needs_dx,
                     BLOCK_H=block_h,
+                    DIVISIBLE_8=_is_div8_aligned(
+                        hidden_size, dmid_2d, dffn_2d, x_2d, mid_2d, w1, w2, dres_buf, dx_2d
+                    ),
                     num_warps=num_warps,
                 )
             dw1 = None
@@ -2850,6 +2975,7 @@ class _CenteredRMSNormResidualAddAndNorm(torch.autograd.Function):
                     n_parts,
                     hidden_size,
                     BLOCK_H=_DW_TILE_H,
+                    DIVISIBLE_8=_is_div8_aligned(hidden_size, dres_buf, x_2d, partial_dw1),
                     num_warps=4,
                 )
                 dw1 = partial_dw1.sum(dim=0).to(w1.dtype)
@@ -2870,6 +2996,7 @@ class _CenteredRMSNormResidualAddAndNorm(torch.autograd.Function):
                         n_parts,
                         hidden_size,
                         BLOCK_H=_DW_TILE_H,
+                        DIVISIBLE_8=_is_div8_aligned(hidden_size, dffn_2d, mid_2d, partial_dw2),
                         num_warps=4,
                     )
                     dw2 = partial_dw2.sum(dim=0).to(w2.dtype)
@@ -2968,6 +3095,8 @@ class _RMSNormResidualGateAndCenteredNorm(torch.autograd.Function):
                 g_eps,
                 float(pre_eps),
                 BLOCK_H=block_h,
+                DIVISIBLE_8=_is_div8_aligned(hidden_size, res_2d, x_2d, g, w2, mid_2d, ffn_2d),
+                USE_HW_TANH=_use_sm90_hw_tanh(res_2d.device),
                 num_warps=num_warps,
             )
         else:
@@ -3068,6 +3197,10 @@ class _RMSNormResidualGateAndCenteredNorm(torch.autograd.Function):
                     COMPUTE_DRES=needs_dres,
                     COMPUTE_DX=needs_dx,
                     BLOCK_H=block_h,
+                    DIVISIBLE_8=_is_div8_aligned(
+                        hidden_size, dmid_2d, dffn_2d, x_2d, mid_2d, g, w2, dmid_tot_buf, dres_2d, dx_2d
+                    ),
+                    USE_HW_TANH=_use_sm90_hw_tanh(x_2d.device),
                     num_warps=num_warps,
                 )
             dg = None
@@ -3089,6 +3222,8 @@ class _RMSNormResidualGateAndCenteredNorm(torch.autograd.Function):
                     ctx.temperature,
                     ctx.gate_eps,
                     BLOCK_H=_DW_TILE_H,
+                    DIVISIBLE_8=_is_div8_aligned(hidden_size, dmid_tot_buf, res_2d, x_2d, g, partial_dg),
+                    USE_HW_TANH=_use_sm90_hw_tanh(x_2d.device),
                     num_warps=4,
                 )
                 dg = partial_dg.sum(dim=0).to(g.dtype)
@@ -3109,6 +3244,7 @@ class _RMSNormResidualGateAndCenteredNorm(torch.autograd.Function):
                         n_parts,
                         hidden_size,
                         BLOCK_H=_DW_TILE_H,
+                        DIVISIBLE_8=_is_div8_aligned(hidden_size, dffn_2d, mid_2d, partial_dw2),
                         num_warps=4,
                     )
                     dw2 = partial_dw2.sum(dim=0).to(w2.dtype)
@@ -3214,6 +3350,8 @@ class _InputScaledRMSNormResidualGate(torch.autograd.Function):
                 temp,
                 g_eps,
                 BLOCK_H=block_h,
+                DIVISIBLE_8=_is_div8_aligned(hidden_size, res_2d, x_2d, w, g, out_2d),
+                USE_HW_TANH=_use_sm90_hw_tanh(res_2d.device),
                 num_warps=num_warps,
             )
         else:
@@ -3273,6 +3411,8 @@ class _InputScaledRMSNormResidualGate(torch.autograd.Function):
                     COMPUTE_DX=needs_dx,
                     WRITE_DOT=needs_dw,
                     BLOCK_H=block_h,
+                    DIVISIBLE_8=_is_div8_aligned(hidden_size, dy_2d, x_2d, w, g, dres_2d, dx_2d),
+                    USE_HW_TANH=_use_sm90_hw_tanh(x_2d.device),
                     num_warps=num_warps,
                 )
             dw = None
@@ -3304,6 +3444,10 @@ class _InputScaledRMSNormResidualGate(torch.autograd.Function):
                     COMPUTE_DW=needs_dw,
                     COMPUTE_DG=needs_dg,
                     BLOCK_H=_DW_TILE_H,
+                    DIVISIBLE_8=_is_div8_aligned(
+                        hidden_size, dy_2d, res_2d, x_2d, w, g, partial_dw, partial_dg
+                    ),
+                    USE_HW_TANH=_use_sm90_hw_tanh(x_2d.device),
                     num_warps=4,
                 )
                 if partial_dw is not None:

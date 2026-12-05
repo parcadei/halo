@@ -1160,6 +1160,7 @@ def _build_conditional_generation_forward(upstream):
         mm_encoder_outputs=None,
         **kwargs,
     ):
+        valid_label_indices = kwargs.pop("valid_label_indices", None)
         tokens = infer_batch_tokens(input_ids, inputs_embeds)
         is_multimodal = pixel_values is not None or pixel_values_videos is not None or mm_encoder_outputs is not None
         tape_sac = get_tape_sac_controller(self)
@@ -1211,7 +1212,18 @@ def _build_conditional_generation_forward(upstream):
         # Compact masked tokens before the backbone so CUDA nonzero does not drain a deep decoder queue.
         if shift_labels is None:
             shift_labels = shift_causal_labels(labels, ignore_index=ignore_index)
-        valid_idx = resolve_valid_label_indices(shift_labels, ignore_index=ignore_index)
+            if (
+                valid_label_indices is not None
+                and ignore_index == LABEL_IGNORE_INDEX
+                and isinstance(valid_label_indices, torch.Tensor)
+                and valid_label_indices.ndim == 1
+                and valid_label_indices.dtype == torch.int64
+            ):
+                valid_idx = None if valid_label_indices.shape[0] == shift_labels.numel() else valid_label_indices
+            else:
+                valid_idx = resolve_valid_label_indices(shift_labels, ignore_index=ignore_index)
+        else:
+            valid_idx = resolve_valid_label_indices(shift_labels, ignore_index=ignore_index)
 
         src = inputs_embeds if inputs_embeds is not None else input_ids
         text_cfg = self.config.text_config
@@ -1228,7 +1240,7 @@ def _build_conditional_generation_forward(upstream):
             and (not torch.is_autocast_enabled("cuda") or torch.get_autocast_dtype("cuda") == torch.bfloat16)
             and text_cfg._attn_implementation in _FLASH_GRAPH_IMPLS
         )
-        if offload_eligible and env_flag("HALO_MUSE_GLIMMER_OFFLOAD_TUNING", default=True):
+        if offload_eligible and env_flag("HALO_MUSE_GLIMMER_OFFLOAD_TUNING", default=False):
             offload_priority = functools.partial(_uses_long_global_attention, seq_len=src.shape[1])
         with tape_sac.step_context(
             tokens=tokens,
@@ -1237,7 +1249,7 @@ def _build_conditional_generation_forward(upstream):
             graph_extra_bytes=graph_extra_bytes,
             offload_priority=offload_priority,
             offload_deadlines=offload_priority is not None
-            and env_flag("HALO_MUSE_GLIMMER_OFFLOAD_DEADLINES", default=True),
+            and env_flag("HALO_MUSE_GLIMMER_OFFLOAD_DEADLINES", default=False),
             bf16_archive=offload_eligible and env_flag("HALO_MUSE_GLIMMER_BF16_ARCHIVE", default=False),
         ) as step_plan:
             active_layers = tape_sac.active_layers
@@ -1547,6 +1559,7 @@ def apply_muse_glimmer_patches() -> None:
     patch_layer_forward(attn_cls, _build_attention_forward(attn_cls.forward))
     patch_layer_forward(layer_cls, _build_decoder_layer_forward(layer_cls.forward))
     patch_layer_forward(head_cls, _build_conditional_generation_forward(head_cls.forward))
+    head_cls._accepts_valid_label_indices = True
     register_kernel_warmup(warm_muse_glimmer_kernels)
     if is_global_main_process():
         logger.info("Patched Muse Glimmer text norms, MLP, QK-RoPE, LoRA, attention gating, and fused softcap LM head")

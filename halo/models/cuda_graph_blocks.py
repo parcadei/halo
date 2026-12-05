@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_WARMUP_ITERS = 2
 _MIN_FREE_HEADROOM_AFTER_CAPTURE_BYTES = 8 * 1024**3
-_MAX_MONOLITHIC_TOKENS = 4096
+_MAX_MONOLITHIC_TOKENS = 8192
 _tls = threading.local()
 
 

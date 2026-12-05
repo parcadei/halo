@@ -646,9 +646,12 @@ if triton is not None:
         lane_offs = pid * BLOCK_LANES + tl.arange(0, BLOCK_LANES)
         lane_mask = lane_offs < n_lanes
         lane_i64 = lane_offs.to(tl.int64)
-        numel_i64 = tl.full([], 1, tl.int64) * numel
+        numel_aligned = tl.multiple_of(numel, 8) if NUMEL_DIV8 else numel
+        numel_i64 = tl.full([], 1, tl.int64) * numel_aligned
         n_lanes_i64 = tl.full([], 1, tl.int64) * n_lanes
         elem_offs = lane_i64[:, None] * 8 + tl.arange(0, 8)[None, :]
+        if NUMEL_DIV8:
+            elem_offs = tl.max_contiguous(tl.multiple_of(elem_offs, [1, 8]), [1, 8])
         elem_mask = lane_mask[:, None] if NUMEL_DIV8 else (elem_offs < numel_i64)
         bit_shifts = tl.arange(0, 8).to(tl.uint8)
 
@@ -775,9 +778,12 @@ if triton is not None:
         lane_offs = pid * BLOCK_LANES + tl.arange(0, BLOCK_LANES)
         lane_mask = lane_offs < n_lanes
         lane_i64 = lane_offs.to(tl.int64)
-        numel_i64 = tl.full([], 1, tl.int64) * numel
+        numel_aligned = tl.multiple_of(numel, 8) if NUMEL_DIV8 else numel
+        numel_i64 = tl.full([], 1, tl.int64) * numel_aligned
         n_lanes_i64 = tl.full([], 1, tl.int64) * n_lanes
         elem_offs = lane_i64[:, None] * 8 + tl.arange(0, 8)[None, :]
+        if NUMEL_DIV8:
+            elem_offs = tl.max_contiguous(tl.multiple_of(elem_offs, [1, 8]), [1, 8])
         elem_mask = lane_mask[:, None] if NUMEL_DIV8 else (elem_offs < numel_i64)
         bit_shifts = tl.arange(0, 8).to(tl.uint8)
 
@@ -838,9 +844,12 @@ if triton is not None:
         lane_offs = pid * BLOCK_LANES + tl.arange(0, BLOCK_LANES)
         lane_mask = lane_offs < n_lanes
         lane_i64 = lane_offs.to(tl.int64)
-        numel_i64 = tl.full([], 1, tl.int64) * numel
+        numel_aligned = tl.multiple_of(numel, 8) if NUMEL_DIV8 else numel
+        numel_i64 = tl.full([], 1, tl.int64) * numel_aligned
         n_lanes_i64 = tl.full([], 1, tl.int64) * n_lanes
         elem_offs = lane_i64[:, None] * 8 + tl.arange(0, 8)[None, :]
+        if NUMEL_DIV8:
+            elem_offs = tl.max_contiguous(tl.multiple_of(elem_offs, [1, 8]), [1, 8])
         elem_mask = lane_mask[:, None] if NUMEL_DIV8 else (elem_offs < numel_i64)
         bit_shifts = tl.arange(0, 8).to(tl.uint8)
 
@@ -899,8 +908,11 @@ if triton is not None:
         n_lanes = tl.cdiv(numel, 8)
         lane_mask = lane_offs < n_lanes
         lane_i64 = lane_offs.to(tl.int64)
-        numel_i64 = tl.full([], 1, tl.int64) * numel
+        numel_aligned = tl.multiple_of(numel, 8) if NUMEL_DIV8 else numel
+        numel_i64 = tl.full([], 1, tl.int64) * numel_aligned
         elem_offs = lane_i64[:, None] * 8 + tl.arange(0, 8)[None, :]
+        if NUMEL_DIV8:
+            elem_offs = tl.max_contiguous(tl.multiple_of(elem_offs, [1, 8]), [1, 8])
         elem_mask = lane_mask[:, None] if NUMEL_DIV8 else (elem_offs < numel_i64)
 
         dx_acc = tl.load(dx_ptr + elem_offs, mask=elem_mask, other=0.0).to(tl.float32)
