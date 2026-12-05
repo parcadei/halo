@@ -2085,8 +2085,14 @@ def test_sonic_kernel_restored_fast_tile_and_split_schedule():
     assert not hasattr(gptoss_sonic_moe, "_SONIC_MAX_SPLITS")
     assert set(gptoss_sonic_moe._SM90_QUACK_BY_NAME) == {
         "128x192_pp",
+        "128x192_pp_c11",
         "128x160_pp",
+        "128x160_pp_c11",
         "128x128_pp",
+        "128x128_pp_c11",
+        "64x192_1wg_c11",
+        "64x160_1wg_c11",
+        "64x128_1wg_c11",
         "256x192_coop",
         "256x160_coop",
         "256x128_coop",

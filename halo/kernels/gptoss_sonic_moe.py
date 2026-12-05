@@ -78,24 +78,36 @@ class _QuackBackendPlan(NamedTuple):
     cfg_fc2: _QuackTileConfig | None = None
     cfg_dx2: _QuackTileConfig | None = None
     cfg_dx1: _QuackTileConfig | None = None
+    cfg_fc1_small_m: _QuackTileConfig | None = None
+    cfg_fc2_small_m: _QuackTileConfig | None = None
+    cfg_dx2_small_m: _QuackTileConfig | None = None
+    cfg_dx1_small_m: _QuackTileConfig | None = None
     cfg_dw1: _QuackTileConfig | None = None
     cfg_dw2: _QuackTileConfig | None = None
     fc1_mode: str = ""
     dx2_mode: str = ""
 
 
-# Valid SM90 gather_A-legal 2-warpgroup candidates (cluster_n=1, tile_n <= 208, is_dynamic_persistent=False):
-# 128x192/160/128_pp are 2-WG ping-pong; 256x192/160/128_coop are 2-WG cooperative.
+# Valid SM90 gather_A-legal 1/2-warpgroup candidates (cluster_n=1, tile_n <= 208, is_dynamic_persistent=False):
+# 128x192/160/128_pp[_c11] are 2-WG ping-pong; 64x192/160/128_1wg_c11 are 1-WG small-M tiles avoiding cluster CTA
+# waste at small M; 256x192/160/128_coop are 2-WG cooperative.
 # 160 and 192 divide GptOss hidden/intermediate dims (2880, 5760) with zero N-tile remainder.
 _SM90_QUACK_CANDIDATES: tuple[_QuackTileConfig, ...] = (
     _QuackTileConfig("128x192_pp", 128, 192, 2, 1, True),
+    _QuackTileConfig("128x192_pp_c11", 128, 192, 1, 1, True),
     _QuackTileConfig("128x160_pp", 128, 160, 2, 1, True),
+    _QuackTileConfig("128x160_pp_c11", 128, 160, 1, 1, True),
     _QuackTileConfig("128x128_pp", 128, 128, 2, 1, True),
+    _QuackTileConfig("128x128_pp_c11", 128, 128, 1, 1, True),
+    _QuackTileConfig("64x192_1wg_c11", 64, 192, 1, 1, False),
+    _QuackTileConfig("64x160_1wg_c11", 64, 160, 1, 1, False),
+    _QuackTileConfig("64x128_1wg_c11", 64, 128, 1, 1, False),
     _QuackTileConfig("256x192_coop", 256, 192, 2, 1, False),
     _QuackTileConfig("256x160_coop", 256, 160, 2, 1, False),
     _QuackTileConfig("256x128_coop", 256, 128, 2, 1, False),
 )
 _SM90_QUACK_BY_NAME: dict[str, _QuackTileConfig] = {cfg.name: cfg for cfg in _SM90_QUACK_CANDIDATES}
+_QUACK_SMALL_M_ROWS_PER_EXPERT = 64
 _QUACK_MAX_REGRESSION_RATIO = 1.00
 
 # Roofline Triton adjoint tiling: 1024 bf16 elems / 128 threads (4 warps) = 8 bf16/thread (LDG.128/STG.128),
@@ -965,6 +977,7 @@ def _arbitrate_quack_per_op(
     str,
     _QuackTileConfig | None,
     _QuackTileConfig | None,
+    dict[str, _QuackTileConfig | None],
     _QuackTileConfig | None,
     _QuackTileConfig | None,
     bool,
@@ -1067,6 +1080,99 @@ def _arbitrate_quack_per_op(
     cfg_fc2 = _arb_plain_vm("fc2", act, w2, out_h)
     cfg_dx1 = _arb_plain_vm("dx1", dh, w1.transpose(-1, -2), out_h)
 
+    # Tune small-M (mean <= 64 rows/expert) 1-CTA cluster=(1,1) configs for 1K/2K/4K batch=1 regimes.
+    small_m_cfgs: dict[str, _QuackTileConfig | None] = {}
+    small_m_pool = [c for c in vm_verified if c.cluster_m == 1 and c.cluster_n == 1 and c.tile_m <= 128]
+    if small_m_pool and any(c is not None for c in (cfg_fc1, cfg_fc2, cfg_dx2, cfg_dx1)):
+        counts_sm = _skewed_bench_counts(e_bench, e_bench * 48)
+        total_rows_sm = sum(counts_sm)
+        if 0 < total_rows_sm <= total_rows:
+            offs_sm = torch.tensor(counts_sm, dtype=torch.int32, device=device).cumsum(0, dtype=torch.int32)
+            cu_sm = F.pad(offs_sm, (1, 0)).to(torch.int32)
+            lpt_sm = torch.argsort(
+                torch.tensor(counts_sm, dtype=torch.int32, device=device), descending=True, stable=True
+            ).to(torch.int32)
+            a_idx_sm_i32 = ((torch.arange(total_rows_sm, dtype=torch.int32, device=device) * 13) % n_recv).to(
+                torch.int32
+            )
+            a_idx_sm_i64 = a_idx_sm_i32.long()
+
+            def _arb_small_m(
+                label: str,
+                base_cfg: _QuackTileConfig | None,
+                op_mode: str,
+                a_mat_sm: torch.Tensor,
+                b_mat: torch.Tensor,
+                dst_sm: torch.Tensor,
+                *,
+                gathered_op: bool,
+            ) -> None:
+                if base_cfg is None or op_mode == "grouped_mm":
+                    return
+                cands = small_m_pool if base_cfg in small_m_pool else [base_cfg, *small_m_pool]
+                use_gather = gathered_op and op_mode == "gather"
+                if use_gather:
+                    best_sm, best_us = _best_quack_cfg_time(
+                        cands,
+                        lambda c: _run_quack_direct_cached(
+                            c,
+                            a_mat_sm,
+                            b_mat,
+                            dst_sm,
+                            cu_seqlens_m=cu_sm,
+                            A_idx=a_idx_sm_i32,
+                            batch_idx_permute=lpt_sm,
+                            direct_fns=direct_fns,
+                        ),
+                    )
+                elif gathered_op:
+                    best_sm, best_us = _best_quack_cfg_time(
+                        cands,
+                        lambda c: _run_quack_direct_cached(
+                            c,
+                            a_mat_sm.index_select(0, a_idx_sm_i64),
+                            b_mat,
+                            dst_sm,
+                            cu_seqlens_m=cu_sm,
+                            A_idx=None,
+                            batch_idx_permute=lpt_sm,
+                            direct_fns=direct_fns,
+                        ),
+                    )
+                else:
+                    best_sm, best_us = _best_quack_cfg_time(
+                        cands,
+                        lambda c: _run_quack_direct_cached(
+                            c,
+                            a_mat_sm,
+                            b_mat,
+                            dst_sm,
+                            cu_seqlens_m=cu_sm,
+                            A_idx=None,
+                            batch_idx_permute=lpt_sm,
+                            direct_fns=direct_fns,
+                        ),
+                    )
+                if best_sm is not None:
+                    small_m_cfgs[label] = best_sm
+                    if best_sm != base_cfg:
+                        tags.append(f"{label}_sm={best_sm.name}({best_us:.0f}us)")
+
+            _arb_small_m("fc1", cfg_fc1, fc1_mode, x_slice, w1, out_2m[:total_rows_sm], gathered_op=True)
+            _arb_small_m(
+                "dx2", cfg_dx2, dx2_mode, x_slice, w2.transpose(-1, -2), out_m[:total_rows_sm], gathered_op=True
+            )
+            _arb_small_m("fc2", cfg_fc2, "plain", act[:total_rows_sm], w2, out_h[:total_rows_sm], gathered_op=False)
+            _arb_small_m(
+                "dx1",
+                cfg_dx1,
+                "plain",
+                dh[:total_rows_sm],
+                w1.transpose(-1, -2),
+                out_h[:total_rows_sm],
+                gathered_op=False,
+            )
+
     vk_all_cfgs = [cfg for cfg, _ in vk_verified]
     vk_full_cfgs = [cfg for cfg, mode in vk_verified if mode == "quack_full"]
     try:
@@ -1154,6 +1260,7 @@ def _arbitrate_quack_per_op(
         dx2_mode,
         cfg_dx2,
         cfg_dx1,
+        small_m_cfgs,
         cfg_dw1,
         cfg_dw2,
         dw2_nmajor,
@@ -1238,11 +1345,12 @@ def _select_best_quack_plan(
             != "grouped_mm"
         ):
             vm_verified.append(cfg)
-        vk_mode = verify_quack_distinct_buffer_parity(
-            runner, device=device, dtype=dtype, check_varlen_m=False, check_varlen_k=True, varlen_k_lpt=False
-        )
-        if vk_mode != "grouped_mm":
-            vk_verified.append((cfg, vk_mode))
+        if cfg.tile_m >= 128:
+            vk_mode = verify_quack_distinct_buffer_parity(
+                runner, device=device, dtype=dtype, check_varlen_m=False, check_varlen_k=True, varlen_k_lpt=False
+            )
+            if vk_mode != "grouped_mm":
+                vk_verified.append((cfg, vk_mode))
 
     if not vm_verified and not vk_verified:
         return _QuackBackendPlan("grouped_mm", None, None), "all SM90 QuACK candidates failed parity"
@@ -1254,6 +1362,7 @@ def _select_best_quack_plan(
         dx2_mode,
         cfg_dx2,
         cfg_dx1,
+        small_m_cfgs,
         cfg_dw1,
         cfg_dw2,
         dw2_nmajor,
@@ -1325,6 +1434,10 @@ def _select_best_quack_plan(
             cfg_fc2=cfg_fc2,
             cfg_dx2=cfg_dx2,
             cfg_dx1=cfg_dx1,
+            cfg_fc1_small_m=small_m_cfgs.get("fc1"),
+            cfg_fc2_small_m=small_m_cfgs.get("fc2"),
+            cfg_dx2_small_m=small_m_cfgs.get("dx2"),
+            cfg_dx1_small_m=small_m_cfgs.get("dx1"),
             cfg_dw1=cfg_dw1,
             cfg_dw2=cfg_dw2,
             fc1_mode=fc1_mode,
@@ -1437,20 +1550,53 @@ def _alloc_varlen_k_output(
     return torch.empty(shape, device=device, dtype=dtype)
 
 
-def _resolve_varlen_m_op(plan: _QuackBackendPlan | None, op_kind: str) -> tuple[str, _QuackTileConfig | None]:
-    """Return ``(dispatch_mode, tile_cfg)`` for a ``varlen_m`` op (``fc1``/``fc2``/``dx2``/``dx1``)."""
+def _resolve_varlen_m_op(
+    plan: _QuackBackendPlan | None,
+    op_kind: str,
+    *,
+    total_m: int | None = None,
+    num_experts: int | None = None,
+) -> tuple[str, _QuackTileConfig | None]:
+    """Return ``(dispatch_mode, tile_cfg)`` for a ``varlen_m`` op (``fc1``/``fc2``/``dx2``/``dx1``),
+    routing ``total_m <= 64 * E_local`` to small-M cluster=(1,1) tiles with zero host sync."""
     if plan is None:
         return "default", None
+    use_small_m = (
+        total_m is not None
+        and num_experts is not None
+        and num_experts > 0
+        and total_m <= _QUACK_SMALL_M_ROWS_PER_EXPERT * num_experts
+    )
     has_per_op = bool(plan.fc1_mode or plan.dx2_mode)
     if has_per_op:
         if op_kind == "fc1":
-            return plan.fc1_mode, plan.cfg_fc1
+            cfg = (
+                plan.cfg_fc1_small_m
+                if (use_small_m and plan.cfg_fc1 is not None and plan.cfg_fc1_small_m is not None)
+                else plan.cfg_fc1
+            )
+            return plan.fc1_mode, cfg
         if op_kind == "dx2":
-            return plan.dx2_mode, plan.cfg_dx2
+            cfg = (
+                plan.cfg_dx2_small_m
+                if (use_small_m and plan.cfg_dx2 is not None and plan.cfg_dx2_small_m is not None)
+                else plan.cfg_dx2
+            )
+            return plan.dx2_mode, cfg
         if op_kind == "fc2":
-            return ("plain", plan.cfg_fc2) if plan.cfg_fc2 is not None else ("grouped_mm", None)
+            cfg = (
+                plan.cfg_fc2_small_m
+                if (use_small_m and plan.cfg_fc2 is not None and plan.cfg_fc2_small_m is not None)
+                else plan.cfg_fc2
+            )
+            return ("plain", cfg) if cfg is not None else ("grouped_mm", None)
         if op_kind == "dx1":
-            return ("plain", plan.cfg_dx1) if plan.cfg_dx1 is not None else ("grouped_mm", None)
+            cfg = (
+                plan.cfg_dx1_small_m
+                if (use_small_m and plan.cfg_dx1 is not None and plan.cfg_dx1_small_m is not None)
+                else plan.cfg_dx1
+            )
+            return ("plain", cfg) if cfg is not None else ("grouped_mm", None)
     if plan.varlen_m_cfg is None:
         return "grouped_mm", None
     return "default", plan.varlen_m_cfg
@@ -1493,7 +1639,12 @@ def sonic_varlen_m_gemm(
     if mode.startswith("quack") and cu_offs is not None and A.is_cuda:
         if plan is None:
             plan = _lookup_quack_plan(A.device, A.dtype)
-        op_mode, op_cfg = _resolve_varlen_m_op(plan, op_kind)
+        op_mode, op_cfg = _resolve_varlen_m_op(
+            plan,
+            op_kind,
+            total_m=total_m,
+            num_experts=int(offs_i32.shape[0]),
+        )
         if op_mode == "grouped_mm":
             res = _ref_varlen_m(A, B, offs_i32, A_idx_i32)
             if out is not None:

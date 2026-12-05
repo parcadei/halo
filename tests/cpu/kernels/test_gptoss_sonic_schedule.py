@@ -220,5 +220,110 @@ def test_transposed_dw2_keeps_the_rounded_add_without_copy(monkeypatch, dtype):
     assert torch.equal(accum[1], first_wave[1])
 
 
+def test_small_m_quack_presets_and_zero_sync_bucket_dispatch(monkeypatch):
+    for name, tile_m, tile_n, pingpong in (
+        ("64x192_1wg_c11", 64, 192, False),
+        ("64x160_1wg_c11", 64, 160, False),
+        ("64x128_1wg_c11", 64, 128, False),
+        ("128x192_pp_c11", 128, 192, True),
+        ("128x160_pp_c11", 128, 160, True),
+        ("128x128_pp_c11", 128, 128, True),
+    ):
+        cfg = sonic._SM90_QUACK_BY_NAME[name]
+        assert cfg in sonic._SM90_QUACK_CANDIDATES
+        assert (cfg.tile_m, cfg.tile_n, cfg.cluster_m, cfg.cluster_n, cfg.pingpong) == (
+            tile_m,
+            tile_n,
+            1,
+            1,
+            pingpong,
+        )
+
+    large_cfg = sonic._SM90_QUACK_BY_NAME["128x192_pp"]
+    small_cfg = sonic._SM90_QUACK_BY_NAME["64x192_1wg_c11"]
+    plan = sonic._QuackBackendPlan(
+        mode="quack_full",
+        varlen_m_cfg=large_cfg,
+        varlen_k_cfg=large_cfg,
+        cfg_fc1=large_cfg,
+        cfg_fc2=large_cfg,
+        cfg_dx2=large_cfg,
+        cfg_dx1=large_cfg,
+        cfg_fc1_small_m=small_cfg,
+        cfg_fc2_small_m=small_cfg,
+        cfg_dx2_small_m=small_cfg,
+        cfg_dx1_small_m=None,
+        fc1_mode="gather",
+        dx2_mode="gather",
+    )
+
+    # Boundary check: total_m <= 64 * E_local -> small_cfg; total_m > 64 * E_local -> large_cfg.
+    assert sonic._resolve_varlen_m_op(plan, "fc1", total_m=256, num_experts=4) == ("gather", small_cfg)
+    assert sonic._resolve_varlen_m_op(plan, "fc1", total_m=257, num_experts=4) == ("gather", large_cfg)
+    assert sonic._resolve_varlen_m_op(plan, "fc2", total_m=128, num_experts=4) == ("plain", small_cfg)
+    assert sonic._resolve_varlen_m_op(plan, "dx1", total_m=64, num_experts=4) == ("plain", large_cfg)
+    assert sonic._resolve_varlen_m_op(
+        plan._replace(fc1_mode="grouped_mm", cfg_fc1=None), "fc1", total_m=64, num_experts=4
+    ) == (
+        "grouped_mm",
+        None,
+    )
+
+    seen_cfgs = []
+
+    def fake_run_quack(cfg, *args, **kwargs):
+        seen_cfgs.append(cfg)
+
+    monkeypatch.setattr(sonic, "_load_quack_direct", lambda: (object(), object()))
+    monkeypatch.setattr(sonic, "_quack_direct_checked", False)
+    monkeypatch.setattr(sonic, "_run_quack_direct_cached", fake_run_quack)
+
+    offs = torch.tensor([64, 128, 192, 256], dtype=torch.int32)
+    cu = torch.tensor([0, 64, 128, 192, 256], dtype=torch.int32)
+    w = torch.empty((4, 8, 8), dtype=torch.bfloat16)
+
+    # Gather op at small M (total_m == 256 == 64 * 4) -> small_cfg; at 257 -> large_cfg.
+    sonic.sonic_varlen_m_gemm(
+        torch.empty((16, 8), dtype=torch.bfloat16).as_subclass(_QuackInput),
+        w,
+        offs,
+        cu,
+        A_idx_i32=torch.zeros(256, dtype=torch.int32),
+        mode="quack_full",
+        plan=plan,
+        op_kind="fc1",
+    )
+    sonic.sonic_varlen_m_gemm(
+        torch.empty((16, 8), dtype=torch.bfloat16).as_subclass(_QuackInput),
+        w,
+        offs,
+        cu,
+        A_idx_i32=torch.zeros(257, dtype=torch.int32),
+        mode="quack_full",
+        plan=plan,
+        op_kind="fc1",
+    )
+    # Plain op at small M (total_m == 256 == 64 * 4) -> small_cfg; at 257 -> large_cfg.
+    sonic.sonic_varlen_m_gemm(
+        torch.empty((256, 8), dtype=torch.bfloat16).as_subclass(_QuackInput),
+        w,
+        offs,
+        cu,
+        mode="quack_full",
+        plan=plan,
+        op_kind="fc2",
+    )
+    sonic.sonic_varlen_m_gemm(
+        torch.empty((257, 8), dtype=torch.bfloat16).as_subclass(_QuackInput),
+        w,
+        offs,
+        cu,
+        mode="quack_full",
+        plan=plan,
+        op_kind="fc2",
+    )
+    assert seen_cfgs == [small_cfg, large_cfg, small_cfg, large_cfg]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
