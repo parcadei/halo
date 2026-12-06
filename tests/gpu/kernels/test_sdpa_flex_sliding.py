@@ -12,6 +12,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.flex_attention import flex_attention
 from transformers import Gemma4ForCausalLM, Gemma4TextConfig, GptOssConfig, MistralConfig, MistralForCausalLM
 
+from halo.kernels.causal_wide_attention import _causal_softmax_bwd_tile, _causal_softmax_tile
 from halo.models.attention import sdpa_flex_sliding
 from halo.models.attention.backend_setup import patch_sdpa_for_wide_heads
 from halo.models.attention.sdpa_flex_sliding import (
@@ -267,6 +268,24 @@ def test_global_logits_stay_fp32_at_gemma4_scale():
         )
     for name, got, floor in zip(("output", "query grad", "key grad", "value grad"), matmul, sdpa, strict=True):
         assert got <= 1.5 * floor, f"{name}: matmul error {got:.2e} against mem-efficient SDPA's {floor:.2e}"
+
+
+def test_tiled_softmax_backward_reduces_across_blocks():
+    # The first row sees 2,048 keys; the final key must not affect its reduction.
+    scores = torch.full((2, 2, 2049), 2.0**26, device="cuda", dtype=torch.float32)
+    d_p = torch.ones_like(scores, dtype=torch.bfloat16)
+    d_p[..., -1] = 2048
+    lse = torch.empty((1, 2, 2, 2049), device="cuda", dtype=torch.float32)
+    for scale in (1.0, 0.5):
+        probs = _causal_softmax_tile(scores, 2, 2047, scale, torch.bfloat16, lse, save_lse=True)
+        actual_probs, actual_grad = _causal_softmax_bwd_tile(scores, lse, d_p.clone(), 2, 2047, scale, True)
+        logits = scores * scale
+        logits[:, 0, -1] = -torch.inf
+        expected_probs = logits.softmax(dim=-1)
+        expected_grad = expected_probs * (d_p - (d_p * expected_probs).sum(dim=-1, keepdim=True)) * scale
+        torch.testing.assert_close(probs, expected_probs.bfloat16(), rtol=0, atol=0)
+        torch.testing.assert_close(actual_probs, probs, rtol=0, atol=0)
+        torch.testing.assert_close(actual_grad, expected_grad.bfloat16(), rtol=0.01, atol=1e-8)
 
 
 def test_global_matmul_saves_the_budgeted_bytes():
@@ -701,6 +720,9 @@ def run(ctx) -> dict:
     )
     record_check(checks, "global_layers_leave_matmul_past_the_budget", test_global_layers_leave_matmul_past_the_budget)
     record_check(checks, "global_logits_stay_fp32_at_gemma4_scale", test_global_logits_stay_fp32_at_gemma4_scale)
+    record_check(
+        checks, "tiled_softmax_backward_reduces_across_blocks", test_tiled_softmax_backward_reduces_across_blocks
+    )
     record_check(checks, "global_matmul_saves_the_budgeted_bytes", test_global_matmul_saves_the_budgeted_bytes)
     record_check(
         checks, "global_layers_without_a_mask_attend_as_sdpa", test_global_layers_without_a_mask_attend_as_sdpa
