@@ -22,6 +22,9 @@ The dense conversion is in place, not a rebuild. `LowPrecisionLinear.convert_` (
 
 Under TP a projection also carries an instance-level `forward`: the [local-shard forward](../parallelism/tensor-parallelism.md#local-shard-linears) that runs Colwise's and Rowwise's collectives as explicit c10d calls. It would shadow the retyped class's `forward` and keep the module computing in bf16, so `convert_` refuses a module that still carries one, and `apply_lowp_compute` strips it, retypes, and re-installs it around the low-precision matmul (transformers' own forward for a style the local-shard path does not cover). An instance-level `forward` that is not a TP-plan style raises.
 
+Gemma 4 also has an independent [Hopper FP8 expert path](../models/gemma4.md#hopper-fp8-expert-projections)
+that does not use DeepGEMM or the `lowp_precision` config.
+
 ## Why bf16 is the default
 
 **Whole steps.** tok/s/GPU on 8× B300 at 4,096-token rows, gradient checkpointing on, uniform token ids, a 1.2.0 development build, with each arm as a ratio to bf16 on its shape. The simulated columns time the eager activation round trip, not the fused one. mxfp8 and mxfp4 take the fused round trip, whose mxfp4 whole step on H200 is under [The simulated path](#the-simulated-path). The native columns time that build's adapter (DeepGEMM's Python casts, a bf16 backward), not the [current one](#deepgemm-the-native-fp8fp4-path):

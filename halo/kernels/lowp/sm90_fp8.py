@@ -484,8 +484,8 @@ def _fused_glu_quantize_rowwise_fp8(
     *,
     is_geglu: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    gate_c = gate.contiguous()
-    up_c = up.contiguous()
+    gate_c = gate if gate.stride(-1) == 1 else gate.contiguous()
+    up_c = up if up.stride(-1) == 1 else up.contiguous()
     if triton is not None and gate_c.is_cuda and gate_c.numel() > 0:
         rows, cols = gate_c.shape
         q = torch.empty((rows, cols), device=gate_c.device, dtype=torch.float8_e4m3fn)

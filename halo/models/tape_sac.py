@@ -618,11 +618,35 @@ def compute_available_budget_bytes(
     return max(0, usable_alloc - peak_alloc_bytes)
 
 
+def _place_tiers_by_layer_type(
+    tiers: tuple[int, ...],
+    is_sliding: tuple[bool, ...] | None,
+) -> tuple[int, ...]:
+    """Place full recompute tiers on sliding-attention layers before global-attention layers."""
+    if is_sliding is None:
+        return tiers
+    if len(is_sliding) != len(tiers):
+        raise ValueError("is_sliding must have one entry per decoder layer")
+    # Keep the PCIe schedule fixed while reassigning recompute.
+    eligible = [idx for idx, tier in enumerate(tiers) if tier != TIER_OFFLOAD]
+    if not any(is_sliding[idx] for idx in eligible) or all(is_sliding[idx] for idx in eligible):
+        return tiers
+    f_count = sum(tiers[idx] == TIER_F for idx in eligible)
+    ordered = sorted(eligible, key=lambda idx: (not is_sliding[idx], idx))
+    f_targets = set(ordered[:f_count])
+    non_f = iter(tiers[idx] for idx in eligible if tiers[idx] != TIER_F)
+    placed = list(tiers)
+    for idx in eligible:
+        placed[idx] = TIER_F if idx in f_targets else next(non_f)
+    return tuple(placed)
+
+
 def solve_tape_sac_tiers(
     num_layers: int,
     cal: TapeSACCalibration,
     *,
     token_scale: float = 1.0,
+    is_sliding: tuple[bool, ...] | None = None,
 ) -> tuple[int, ...]:
     """Deterministic 5-tier Pareto knapsack assigning ``TIER_0 / TIER_OFFLOAD / TIER_1 / TIER_2 / TIER_F`` per layer.
 
@@ -701,7 +725,7 @@ def solve_tape_sac_tiers(
             tiers[idx] = TIER_2
             rem -= cost_t2
 
-    return tuple(tiers)
+    return _place_tiers_by_layer_type(tuple(tiers), is_sliding)
 
 
 def solve_defensive_gc_off_tiers(
@@ -714,7 +738,7 @@ def solve_defensive_gc_off_tiers(
     offload_host_budget_bytes: int,
     offload_pcie_ok: bool,
 ) -> tuple[int, ...]:
-    """Solve a world-uniform defensive tier plan when ``gradient_checkpointing=False`` is predicted to OOM.
+    """Plan defensive tiers across ranks when ``gradient_checkpointing=False`` is predicted to OOM.
 
     Layers ``0 .. start_layer - 1`` have already run uncheckpointed (``TIER_0``). For remaining layers
     ``start_layer .. num_layers - 1``, maximizes zero-recompute layers under the HBM ceiling using two-pass
@@ -857,6 +881,9 @@ class TapeSACController:
         self.ep_group_size = ep_group_size
         self.sonic_moe_active = sonic_moe_active
         self.gc_originally_on = gc_originally_on
+        self.is_sliding = tuple(
+            getattr(getattr(layer, "self_attn", None), "sliding_window", None) is not None for layer in layers
+        )
 
         for idx, layer in enumerate(self.layers):
             setattr(layer, _LAYER_IDX_ATTR, idx)
@@ -1016,7 +1043,9 @@ class TapeSACController:
             offload_host_budget_bytes=w_host_budget,
             offload_pcie_ok=w_pcie_ok,
         )
-        self.base_tiers = solve_tape_sac_tiers(len(self.layers), self.calibration, token_scale=1.0)
+        self.base_tiers = solve_tape_sac_tiers(
+            len(self.layers), self.calibration, token_scale=1.0, is_sliding=self.is_sliding
+        )
         self.phase = "active"
 
         if is_global_main_process():
@@ -1076,7 +1105,9 @@ class TapeSACController:
             world_tokens = self.calibration.cal_tokens
         if world_tokens > int(self.calibration.cal_tokens * 1.05):
             scale = world_tokens / float(self.calibration.cal_tokens)
-            return solve_tape_sac_tiers(len(self.layers), self.calibration, token_scale=scale)
+            return solve_tape_sac_tiers(
+                len(self.layers), self.calibration, token_scale=scale, is_sliding=self.is_sliding
+            )
         return self.base_tiers
 
     def _apply_tiers(self, tiers: tuple[int, ...], *, start_idx: int = 0, layer_delta_bytes: int = 0) -> None:

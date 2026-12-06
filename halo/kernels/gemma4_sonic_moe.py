@@ -49,6 +49,13 @@ from halo.kernels.gemma4_quack_epilogue import (
     run_gemma4_fc1_geglu_epilogue,
 )
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
+from halo.kernels.lowp.sm90_fp8_moe import (
+    gemma4_fp8_projection_window,
+    resolve_gemma4_fp8_projections,
+    sm90_fp8_grouped_mm,
+    warm_gemma4_fp8_grouped_mm,
+)
+from halo.kernels.pdl import pdl_launch_kwargs, triton_pdl_enabled
 
 try:
     import triton
@@ -398,13 +405,18 @@ if triton is not None:
         K_PAD: tl.constexpr,
         ROWS: tl.constexpr,
         E_PAD: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ):
         """Per-block expert histogram for Gemma 4 zero-copy routing sort."""
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         _, _, _, expert, local = _gemma4_route_block_slots(
             experts_ptr, valid_rows_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS
         )
         counts = tl.histogram(tl.where(local, expert, 0).to(tl.int32), E_PAD, mask=local)
         tl.store(hist_ptr + tl.program_id(0).to(tl.int64) * E_PAD + tl.arange(0, E_PAD), counts)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(do_not_specialize=["n_blocks", "n_valid", "n_rows"])
     def _gemma4_route_scan_lpt_kernel(
@@ -423,10 +435,13 @@ if triton is not None:
         E_PAD: tl.constexpr,
         CHUNK: tl.constexpr,
         COMPUTE_LPT: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ):
         """Fused prefix scan emitting 16-byte-aligned ``cu_seqlens [E+1]`` and ``offs [E]``, per-block scatter shifts,
         count-integrity flag, AND exact stable descending LPT ``lpt_perm [E]`` in registers (eliminates ``F.pad``,
         ``sub``, ``argsort``, and ``.to``)."""
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         e = tl.arange(0, E_PAD)
         totals = tl.zeros((E_PAD,), dtype=tl.int32)
         for b0 in range(0, n_blocks, CHUNK):
@@ -469,6 +484,8 @@ if triton is not None:
         else:
             ok = total == n_valid
         tl.store(ok_ptr, ok.to(tl.int32))
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(do_not_specialize=["n_rows", "n_valid"])
     def _gemma4_route_place_kernel(
@@ -490,9 +507,12 @@ if triton is not None:
         E_PAD: tl.constexpr,
         LANE_BITS: tl.constexpr,
         WRITE_TOK_I64: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ):
         """Stable counting-sort scatter emitting ``int32`` ``sorted_token_idx``, ``sorted_expert_ids``, and ``inv_map``
         directly (no ``dest`` buffer, no ``.to(int32)`` cast, optional ``int64`` token index only when needed)."""
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         lane, slot, exists, expert, local = _gemma4_route_block_slots(
             experts_ptr, valid_rows_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS
         )
@@ -515,6 +535,8 @@ if triton is not None:
         dest_2d = tl.reshape(dest, ROWS, K_PAD)
         row_dest = tl.sort(dest_2d, dim=1) if K_PAD > 1 else dest_2d
         tl.store(inv_map_ptr + tl.reshape(slot, ROWS, K_PAD), row_dest, mask=tl.reshape(exists, ROWS, K_PAD))
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(do_not_specialize=["n_rows"])
     def _geglu_tanh_fwd_kernel(
@@ -526,10 +548,13 @@ if triton is not None:
         BLOCK_M: tl.constexpr,
         ROWS: tl.constexpr,
         M_ALIGNED: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ):
         """Fused ``gelu_tanh(gate) * up`` over packed ``[N_sorted, 2*M]`` with int64 row offsets and SFU fast-tanh."""
         pid_r = tl.program_id(0).to(tl.int64)
         pid_c = tl.program_id(1)
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         rows = pid_r * ROWS + tl.arange(0, ROWS).to(tl.int64)
         if valid_rows_ptr is not None:
             n_rows = tl.load(valid_rows_ptr)
@@ -555,6 +580,8 @@ if triton is not None:
             mask=mask,
             eviction_policy="evict_first",
         )
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(do_not_specialize=["compute_ds", "compute_aprime"])
     def _geglu_tanh_bwd_ds_aprime_kernel(
@@ -572,6 +599,7 @@ if triton is not None:
         SINGLE_PASS: tl.constexpr,
         M_ALIGNED: tl.constexpr,
         INTERLEAVED_PREACT: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ):
         """SonicMoE exact-adjoint activation backward: in one pass over ``gate_up`` (either concatenated
         ``[gate, up]`` or interleaved ``[g0, u0, g1, u1, ...]`` from QuACK ``gemm_gated`` via register ``tl.split``)
@@ -581,8 +609,12 @@ if triton is not None:
           - ``dH[row] = dGeGLU(s[row] * dA_tilde[row], gate[row], up[row])`` in concatenated ``[dgate, dup]`` layout.
         """
         row = tl.program_id(0).to(tl.int64)
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         if valid_rows_ptr is not None:  # noqa: SIM102 - Triton specializes away the absent pointer.
             if row >= tl.load(valid_rows_ptr):
+                if USE_PDL:
+                    tl.extra.cuda.gdc_launch_dependents()
                 return
         s = tl.load(weights_ptr + row).to(tl.float32)
         stride_2m = tl.zeros((), dtype=tl.int64) + 2 * M
@@ -696,6 +728,8 @@ if triton is not None:
                 tl.store(dh_ptr + row_2m + M + cols, dup.to(out_dtype), mask=mask, eviction_policy="evict_first")
             if compute_ds:
                 tl.store(ds_ptr + row, ds_acc)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(do_not_specialize=["n_src"])
     def _sonic_gather_reduce_kernel(
@@ -710,10 +744,13 @@ if triton is not None:
         BLOCK_H: tl.constexpr,
         H_ALIGNED: tl.constexpr,
         H_DIVISIBLE: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ):
         """Atomic-free 128-bit gather-reduce with uniform CTA-level skipping of padded sentinel slots."""
         row = tl.program_id(0).to(tl.int64)
         cols_raw = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         if H_ALIGNED:  # noqa: SIM108 - Triton constexpr branch pruning
             cols = tl.max_contiguous(tl.multiple_of(cols_raw, 8), BLOCK_H)
         else:
@@ -739,6 +776,8 @@ if triton is not None:
             tl.store(out_ptr + row * hidden64 + cols, out_vals, eviction_policy="evict_first")
         else:
             tl.store(out_ptr + row * hidden64 + cols, out_vals, mask=col_mask, eviction_policy="evict_first")
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(do_not_specialize=["n_rows", "n_sorted"])
     def _scatter_weights_bwd_kernel(
@@ -753,10 +792,13 @@ if triton is not None:
         n_sorted,
         TOP_K: tl.constexpr,
         BLOCK_ROWS: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ):
         """Map expert-sorted router-weight grads ``ds [N_sorted]`` back to token-slot layout ``[N_recv, TOP_K]``
         without saving a separate ``dest`` tensor. Exact for both distinct and duplicate expert ids per token."""
         rows = tl.program_id(0).to(tl.int64) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS).to(tl.int64)
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         row_mask = rows < n_rows
         read_mask = row_mask
         if valid_rows_ptr is not None:
@@ -783,6 +825,8 @@ if triton is not None:
                 matched_val = matched_val + tl.where(take, w_grad, 0.0)
                 seen = seen + tl.where(is_match, 1, 0)
             tl.store(out_ptr + rows * TOP_K + k, matched_val, mask=row_mask)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(do_not_specialize=["n_elems"])
     def _geglu_tanh_split_fwd_kernel(
@@ -791,16 +835,21 @@ if triton is not None:
         out_ptr,
         n_elems,
         BLOCK_SIZE: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ):
         """1D 128-bit vectorized ``gelu_tanh(gate) * up`` for dense MLP split ``gate`` / ``up`` inputs."""
         pid = tl.program_id(0).to(tl.int64)
         offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
         mask = offs < n_elems
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         gate = tl.load(gate_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         up = tl.load(up_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         t = _fast_tanh(0.7978845608028654 * (gate + 0.044715 * gate * gate * gate))
         out = 0.5 * gate * (1.0 + t) * up
         tl.store(out_ptr + offs, out.to(out_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(do_not_specialize=["n_elems"])
     def _geglu_tanh_split_bwd_kernel(
@@ -815,11 +864,14 @@ if triton is not None:
         WRITE_DG: tl.constexpr,
         WRITE_DU: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ):
         """1D 128-bit vectorized fused dense GeGLU backward + optional ``act`` recompute in one pass."""
         pid = tl.program_id(0).to(tl.int64)
         offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
         mask = offs < n_elems
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         gate = tl.load(gate_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         up = tl.load(up_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         t = _fast_tanh(0.7978845608028654 * (gate + 0.044715 * gate * gate * gate))
@@ -849,6 +901,8 @@ if triton is not None:
                     mask=mask,
                     eviction_policy="evict_first",
                 )
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
 
 def _sort_routing_gemma4(
@@ -911,7 +965,10 @@ def _sort_routing_gemma4(
         ok = _scratch_tensor(device, "sort_ok" if use_scratch else None, 1, 1, torch.int32).reshape(1)
 
         block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
-        _gemma4_route_hist_kernel[(n_blocks,)](experts_c, hist, valid_rows, n_rows, num_local_experts, **block)
+        pdl = pdl_launch_kwargs(triton_pdl_enabled(device))
+        _gemma4_route_hist_kernel[(n_blocks,)](
+            experts_c, hist, valid_rows, n_rows, num_local_experts, **block, **pdl
+        )
         _gemma4_route_scan_lpt_kernel[(1,)](
             hist,
             cu_seqlens,
@@ -928,6 +985,7 @@ def _sort_routing_gemma4(
             E_PAD=e_pad,
             CHUNK=max(1, _SORT_SCAN_TILE // e_pad),
             COMPUTE_LPT=compute_lpt,
+            **pdl,
         )
         torch._assert_async(
             ok,
@@ -974,6 +1032,7 @@ def _sort_routing_gemma4(
             LANE_BITS=_SORT_LANE_BITS,
             WRITE_TOK_I64=need_tok_i64,
             **block,
+            **pdl,
         )
         return (
             sorted_tok_i64,
@@ -1031,6 +1090,7 @@ def _geglu_tanh_split_fwd(gate: torch.Tensor, up: torch.Tensor, *, scratch_slot:
             n_elems,
             BLOCK_SIZE=block_size,
             num_warps=4,
+            **pdl_launch_kwargs(triton_pdl_enabled(gate.device)),
         )
         return out
     acc_dtype = torch.promote_types(gate.dtype, torch.float32)
@@ -1082,6 +1142,7 @@ def _geglu_tanh_split_bwd_recompute(
             WRITE_DU=need_dup,
             BLOCK_SIZE=block_size,
             num_warps=4,
+            **pdl_launch_kwargs(triton_pdl_enabled(device)),
         )
         return dg, du, act
     acc_dtype = torch.promote_types(dtype, torch.float32)
@@ -1127,6 +1188,7 @@ def _geglu_tanh_fwd(
             ROWS=rows,
             M_ALIGNED=m_aligned,
             num_warps=8,
+            **pdl_launch_kwargs(triton_pdl_enabled(gate_up.device)),
         )
         return out
     gate, up = gate_up.chunk(2, dim=-1)
@@ -1189,6 +1251,7 @@ def _geglu_tanh_bwd_ds_aprime(
             M_ALIGNED=m_aligned,
             INTERLEAVED_PREACT=preact_interleaved,
             num_warps=4,
+            **pdl_launch_kwargs(triton_pdl_enabled(device)),
         )
         return dh, ds, a_prime
 
@@ -1248,6 +1311,7 @@ def _sonic_gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch
             H_ALIGNED=h_aligned,
             H_DIVISIBLE=h_divisible,
             num_warps=4,
+            **pdl_launch_kwargs(triton_pdl_enabled(src.device)),
         )
         return out
     acc_dtype = torch.promote_types(src.dtype, torch.float32)
@@ -1292,6 +1356,7 @@ def _scatter_weights_bwd(
             TOP_K=top_k,
             BLOCK_ROWS=block_rows,
             num_warps=4,
+            **pdl_launch_kwargs(triton_pdl_enabled(ds.device)),
         )
         return out
 
@@ -4171,8 +4236,13 @@ def _varlen_m_gemm(
     sorted_token_idx_i32: torch.Tensor | None = None,
     op_kind: str = "fc1",
     scratch_slot: str | None = None,
+    use_fp8_dgrad: bool = False,
 ) -> torch.Tensor:
     """Grouped GEMM ``(A_eff) @ B`` using 3-way arbitration (QuACK gather / scratch+QuACK plain / F.grouped_mm)."""
+    if use_fp8_dgrad:
+        return sm90_fp8_grouped_mm(
+            a_tokens_or_sorted, b_weights.transpose(1, 2), offs, indices=sorted_token_idx_i32, transpose=True
+        )
     is_gather_op = sorted_token_idx is not None or sorted_token_idx_i32 is not None
     if sorted_token_idx_i32 is not None:
         total_m = int(sorted_token_idx_i32.shape[0])
@@ -4342,6 +4412,43 @@ def _varlen_m_fc1_geglu(
     return gate_up, gated, False
 
 
+def _expert_projections(
+    x: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    offs: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    lpt_perm: torch.Tensor | None,
+    caps: _QuackCaps,
+    *,
+    sorted_token_idx: torch.Tensor | None,
+    sorted_token_idx_i32: torch.Tensor | None,
+    valid_rows: torch.Tensor | None = None,
+    fp8_projections: tuple[bool, bool],
+) -> tuple[torch.Tensor, torch.Tensor, bool]:
+    use_fp8_fc1, use_fp8_fc2 = fp8_projections
+    if use_fp8_fc1:
+        gate_up = sm90_fp8_grouped_mm(x, w1, offs, indices=sorted_token_idx_i32)
+        if use_fp8_fc2:
+            return gate_up, sm90_fp8_grouped_mm(gate_up, w2, offs, geglu=True), False
+        gated = _geglu_tanh_fwd(gate_up, scratch_slot="gated")
+        interleaved = False
+    else:
+        gate_up, gated, interleaved = _varlen_m_fc1_geglu(
+            x,
+            w1,
+            offs,
+            cu_seqlens,
+            lpt_perm,
+            caps,
+            sorted_token_idx=sorted_token_idx,
+            sorted_token_idx_i32=sorted_token_idx_i32,
+            valid_rows=valid_rows,
+        )
+    down = _varlen_m_gemm(gated, w2, offs, cu_seqlens, lpt_perm, caps, op_kind="fc2", scratch_slot="down_out")
+    return gate_up, down, interleaved
+
+
 def _varlen_m_dx2_dgeglu(
     d_o: torch.Tensor,
     w2_c: torch.Tensor,
@@ -4358,11 +4465,13 @@ def _varlen_m_dx2_dgeglu(
     compute_aprime: bool,
     preact_interleaved: bool,
     valid_rows: torch.Tensor | None = None,
+    use_fp8: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Compute ``(dH, ds, A_prime)`` for ``fc2_dX -> SonicMoE adjoint dGeGLU``, fusing into ``quack.gemm_dgated``
     when verified, else running QuACK ``dx2`` + interleaved-aware ``_geglu_tanh_bwd_ds_aprime``."""
     if (
-        not preact_interleaved
+        not use_fp8
+        and not preact_interleaved
         and caps.epilogue_bundle is not None
         and caps.epilogue_bundle.bwd_dx2 is not None
         and cu_seqlens is not None
@@ -4397,7 +4506,13 @@ def _varlen_m_dx2_dgeglu(
         a_prime = ap_out if compute_aprime else None
         return dh, ds, a_prime
 
-    if caps.use_quack_dx2 and caps.gemm_dgated_fn is not None and cu_seqlens is not None:
+    if (
+        not use_fp8
+        and preact_interleaved == caps.gemm_gated_preact_interleaved
+        and caps.use_quack_dx2
+        and caps.gemm_dgated_fn is not None
+        and cu_seqlens is not None
+    ):
         use_g = caps.gemm_dgated_use_gather and sorted_token_idx_i32 is not None
         a_in = (
             (d_o if d_o.stride(-1) == 1 else d_o.contiguous())
@@ -4437,6 +4552,7 @@ def _varlen_m_dx2_dgeglu(
         sorted_token_idx_i32=sorted_token_idx_i32,
         op_kind="dx2",
         scratch_slot="da_tilde",
+        use_fp8_dgrad=use_fp8,
     )
     dh, ds, a_prime = _geglu_tanh_bwd_ds_aprime(
         gate_up,
@@ -5355,6 +5471,7 @@ class _Gemma4SonicMoEFunction(torch.autograd.Function):
         pre_dispatch: tuple[Any, ...] | None,
         allow_async: bool,
         perf_ctx: Callable[[str], contextlib.AbstractContextManager] | None,
+        fp8_window: tuple[bool, bool] = (False, False),
     ) -> torch.Tensor:
         perf = perf_ctx if perf_ctx is not None else contextlib.nullcontext
         compute_dtype = x.dtype
@@ -5393,6 +5510,9 @@ class _Gemma4SonicMoEFunction(torch.autograd.Function):
 
         with perf("ep.expert_compute"):
             n_recv = recv_x.shape[0]
+            fp8_projections = resolve_gemma4_fp8_projections(
+                recv_x, w2_c.shape[1], recv_counts, fp8_window
+            )
             gate_up_interleaved = False
             if n_recv == 0:
                 n_sorted = 0
@@ -5423,7 +5543,7 @@ class _Gemma4SonicMoEFunction(torch.autograd.Function):
                     recv_counts,
                     need_cu=caps.any_quack_enabled,
                     need_lpt=caps.need_lpt,
-                    need_tok_i32=caps.need_tok_i32,
+                    need_tok_i32=caps.need_tok_i32 or fp8_projections[0],
                     need_tok_i64=caps.need_tok_i64,
                 )
                 n_sorted = sorted_weights.shape[0]
@@ -5434,20 +5554,18 @@ class _Gemma4SonicMoEFunction(torch.autograd.Function):
                     lpt_perm = None
                     tok_i32 = None
                 else:
-                    gate_up, gated, gate_up_interleaved = _varlen_m_fc1_geglu(
+                    gate_up, down_out, gate_up_interleaved = _expert_projections(
                         recv_x,
                         w1_c,
+                        w2_c,
                         offs,
                         cu_seqlens,
                         lpt_perm,
                         caps,
                         sorted_token_idx=sorted_token_idx,
                         sorted_token_idx_i32=tok_i32,
+                        fp8_projections=fp8_projections,
                     )
-                    down_out = _varlen_m_gemm(
-                        gated, w2_c, offs, cu_seqlens, lpt_perm, caps, op_kind="fc2", scratch_slot="down_out"
-                    )
-                    del gated
                     expert_out = _sonic_gather_reduce(down_out, inv_map, sorted_weights)
                     del down_out
 
@@ -5489,6 +5607,7 @@ class _Gemma4SonicMoEFunction(torch.autograd.Function):
         ctx.compute_dtype = compute_dtype
         ctx.orig_weights_dtype = orig_weights_dtype
         ctx.n_sorted = n_sorted
+        ctx.fp8_projections = fp8_projections
         ctx.gate_up_interleaved = gate_up_interleaved if n_recv > 0 else False
         return combined_x
 
@@ -5570,6 +5689,7 @@ class _Gemma4SonicMoEFunction(torch.autograd.Function):
                 None,
                 None,
                 None,
+                None,
             )
 
         caps = _get_quack_caps(recv_x.device, compute_dtype)
@@ -5592,13 +5712,22 @@ class _Gemma4SonicMoEFunction(torch.autograd.Function):
             compute_ds=needs_w,
             compute_aprime=needs_w2,
             preact_interleaved=bool(getattr(ctx, "gate_up_interleaved", False)),
+            use_fp8=ctx.fp8_projections[1],
         )
 
         # 4. fc1_dX + atomic-free gather_reduce -> dx_recv, and ds scatter -> dw_recv.
         if needs_x or has_ep:
             if needs_x:
                 dx_sorted = _varlen_m_gemm(
-                    dh, w1_c.transpose(1, 2), offs, cu_seqlens, lpt_perm, caps, op_kind="dx1", scratch_slot="dx_sorted"
+                    dh,
+                    w1_c.transpose(1, 2),
+                    offs,
+                    cu_seqlens,
+                    lpt_perm,
+                    caps,
+                    op_kind="dx1",
+                    scratch_slot="dx_sorted",
+                    use_fp8_dgrad=ctx.fp8_projections[0],
                 )
                 dx_recv = _sonic_gather_reduce(dx_sorted, inv_map)
                 del dx_sorted
@@ -5678,6 +5807,7 @@ class _Gemma4SonicMoEFunction(torch.autograd.Function):
             grad_w if needs_w else None,
             d_w1,
             d_w2,
+            None,
             None,
             None,
             None,
@@ -5884,6 +6014,7 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
         split_dense: bool = True,
         pre_expert_gemm_hook: Callable[[], Any] | None = None,
         allow_bounded: bool = False,
+        fp8_window: tuple[bool, bool] = (False, False),
     ) -> tuple[torch.Tensor, torch.Tensor]:
         perf = perf_ctx if perf_ctx is not None else contextlib.nullcontext
         compute_dtype = experts_in.dtype
@@ -6009,6 +6140,9 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
         # 2. SonicMoE expert compute on default_stream.
         with perf("ep.expert_compute"):
             n_recv = recv_x.shape[0]
+            fp8_projections = resolve_gemma4_fp8_projections(
+                recv_x, w2_c.shape[1], recv_counts, fp8_window
+            )
             gate_up_interleaved = False
             if n_recv == 0:
                 n_sorted = 0
@@ -6040,7 +6174,7 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
                     receive_prefixes=receive_prefixes,
                     need_cu=caps.any_quack_enabled,
                     need_lpt=caps.need_lpt,
-                    need_tok_i32=caps.need_tok_i32,
+                    need_tok_i32=caps.need_tok_i32 or fp8_projections[0],
                     need_tok_i64=caps.need_tok_i64,
                 )
                 n_sorted = sorted_weights.shape[0]
@@ -6051,9 +6185,10 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
                     lpt_perm = None
                     tok_i32 = None
                 else:
-                    gate_up, gated, gate_up_interleaved = _varlen_m_fc1_geglu(
+                    gate_up, down_out, gate_up_interleaved = _expert_projections(
                         recv_x,
                         w1_c,
+                        w2_c,
                         offs,
                         cu_seqlens,
                         lpt_perm,
@@ -6061,11 +6196,8 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
                         sorted_token_idx=sorted_token_idx,
                         sorted_token_idx_i32=tok_i32,
                         valid_rows=offs[-1:] if device_counts else None,
+                        fp8_projections=fp8_projections,
                     )
-                    down_out = _varlen_m_gemm(
-                        gated, w2_c, offs, cu_seqlens, lpt_perm, caps, op_kind="fc2", scratch_slot="down_out"
-                    )
-                    del gated
                     expert_out = _sonic_gather_reduce(down_out, inv_map, sorted_weights)
                     del down_out
 
@@ -6119,6 +6251,7 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
         ctx.compute_dtype = compute_dtype
         ctx.orig_weights_dtype = orig_weights_dtype
         ctx.n_sorted = n_sorted
+        ctx.fp8_projections = fp8_projections
         ctx.t0 = t0
         ctx.do_split = do_split
         ctx.gate_up_interleaved = gate_up_interleaved
@@ -6311,6 +6444,7 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
                 compute_ds=needs_w,
                 compute_aprime=needs_w2,
                 preact_interleaved=bool(getattr(ctx, "gate_up_interleaved", False)),
+                use_fp8=ctx.fp8_projections[1],
                 valid_rows=offs[-1:] if valid_recv_rows is not None else None,
             )
 
@@ -6325,6 +6459,7 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
                         caps,
                         op_kind="dx1",
                         scratch_slot="dx_sorted",
+                        use_fp8_dgrad=ctx.fp8_projections[0],
                     )
                     dx_recv = _sonic_gather_reduce(dx_sorted, inv_map)
                     del dx_sorted
@@ -6445,6 +6580,7 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
             d_wd if needs_wd else None,
             d_w1,
             d_w2,
+            None,
             None,
             None,
             None,
@@ -6573,6 +6709,13 @@ def warm_gemma4_sonic_moe_kernels(
         return
     _warmed_sonic_keys.add(key)
 
+    fp8_warmed = warm_gemma4_fp8_grouped_mm(device, dtype, hidden_size, intermediate_size)
+    if fp8_warmed:
+        gate_up = torch.zeros((_WARMUP_TOKENS, 2 * intermediate_size), device=device, dtype=dtype)
+        act = _geglu_tanh_fwd(gate_up)
+        weights = torch.ones(_WARMUP_TOKENS, dtype=torch.float32, device=device)
+        _geglu_tanh_bwd_ds_aprime(gate_up, act, weights, compute_ds=True, compute_aprime=True)
+
     # Probe QuACK capabilities + 2-WG micro-selector before entering any DeepEP barrier so every rank compiles up front.
     _get_quack_caps(
         device,
@@ -6599,16 +6742,17 @@ def warm_gemma4_sonic_moe_kernels(
             w_warm = torch.full((_WARMUP_TOKENS, top_k), 1.0 / max(1, top_k), device=device, dtype=torch.float32)
             for idx_dt in dict.fromkeys((torch.long, _deepep_topk_idx_dtype(idx_base))):
                 idx_warm = idx_base if idx_base.dtype == idx_dt else idx_base.to(idx_dt)
-                _sort_routing_gemma4(
-                    idx_warm,
-                    w_warm,
-                    num_local_experts,
-                    None,
-                    need_cu=caps_w.any_quack_enabled,
-                    need_lpt=caps_w.need_lpt,
-                    need_tok_i32=caps_w.need_tok_i32,
-                    need_tok_i64=caps_w.need_tok_i64,
-                )
+                for need_tok_i32 in dict.fromkeys((caps_w.need_tok_i32, caps_w.need_tok_i32 or fp8_warmed)):
+                    _sort_routing_gemma4(
+                        idx_warm,
+                        w_warm,
+                        num_local_experts,
+                        None,
+                        need_cu=caps_w.any_quack_enabled,
+                        need_lpt=caps_w.need_lpt,
+                        need_tok_i32=need_tok_i32,
+                        need_tok_i64=caps_w.need_tok_i64,
+                    )
             if (
                 env_flag("HALO_GEMMA4_DEVICE_RECV_COUNTS")
                 and triton is not None
@@ -6692,6 +6836,8 @@ def gemma4_parallel_ffn_forward(
     top_k_index: torch.Tensor,
     top_k_weights: torch.Tensor,
     *,
+    layer_idx: int | None = None,
+    num_layers: int | None = None,
     pre_expert_gemm_hook: Callable[[], Any] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Execute Gemma 4 parallel dense MLP + EP routed experts via the 4/4 Dense-MLP Split-Sandwich on
@@ -6752,6 +6898,7 @@ def gemma4_parallel_ffn_forward(
         split_dense,
         pre_expert_gemm_hook,
         not torch.is_grad_enabled(),  # The expert dW kernels need the bulk reduction order.
+        gemma4_fp8_projection_window(layer_idx, num_layers),
     )
 
 
@@ -6762,6 +6909,8 @@ def gemma4_sonic_ep_moe_forward(
     top_k_index: torch.Tensor,
     top_k_weights: torch.Tensor,
     *,
+    layer_idx: int | None = None,
+    num_layers: int | None = None,
     overlap_mlp_fn: Callable[[], torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Execute ``EPGemma4MoELayer`` through SonicMoE exact-adjoint + async DeepEP overlap while preserving every
@@ -6825,6 +6974,7 @@ def gemma4_sonic_ep_moe_forward(
         pre_dispatch,
         allow_async,
         eff_perf,
+        gemma4_fp8_projection_window(layer_idx, num_layers),
     )
     return moe_out, mlp_out
 

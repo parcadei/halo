@@ -2695,6 +2695,31 @@ def test_gemma4_tape_sac_budget_and_four_tier_knapsack():
     assert sum(t == tape_sac_mod.TIER_F for t in tiers_scaled) >= sum(t == tape_sac_mod.TIER_F for t in tiers_ep2)
 
 
+def test_gemma4_tape_sac_places_full_recompute_on_sliding_layers():
+    """Heterogeneous attention layers move only full recompute to sliding layers and keep other tiers ordered."""
+    tiers = (
+        tape_sac_mod.TIER_F,
+        tape_sac_mod.TIER_F,
+        tape_sac_mod.TIER_2,
+        tape_sac_mod.TIER_1,
+        tape_sac_mod.TIER_OFFLOAD,
+        tape_sac_mod.TIER_0,
+    )
+    is_sliding = (False, True, False, True, True, True)
+    assert tape_sac_mod._place_tiers_by_layer_type(tiers, is_sliding) == (
+        tape_sac_mod.TIER_2,
+        tape_sac_mod.TIER_F,
+        tape_sac_mod.TIER_1,
+        tape_sac_mod.TIER_F,
+        tape_sac_mod.TIER_OFFLOAD,
+        tape_sac_mod.TIER_0,
+    )
+    only_offload_slides = (False, False, False, False, True, False)
+    assert tape_sac_mod._place_tiers_by_layer_type(tiers, only_offload_slides) == tiers
+    assert tape_sac_mod._place_tiers_by_layer_type(tiers, (True,) * len(tiers)) == tiers
+    assert tape_sac_mod._place_tiers_by_layer_type(tiers, (False,) * len(tiers)) == tiers
+
+
 def test_gemma4_tape_sac_controller_lifecycle_and_world_consensus(monkeypatch):
     """TapeSAC runs Step 1 warmup (Tier-F), Step 2 calibration (Tier-F) under BOTH use_reentrant=False and
     use_reentrant=True real checkpoint recompute, Step 3 world-uniform MAX consensus + tier activation with

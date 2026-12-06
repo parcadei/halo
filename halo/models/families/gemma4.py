@@ -1074,6 +1074,8 @@ def _patch_decoder_layer(cls: type) -> bool:
                         experts_in,
                         top_k_index,
                         top_k_weights,
+                        layer_idx=mlp_layer_idx,
+                        num_layers=mlp_num_layers,
                         pre_expert_gemm_hook=lambda _lyr=self: wait_pipelined_expert_layer(_lyr),
                     )
                     moe_out = moe_flat.reshape(res_mid.shape)
@@ -1081,7 +1083,14 @@ def _patch_decoder_layer(cls: type) -> bool:
                 else:
                     mlp_out = _run_mlp(ffn1_in)
                     wait_pipelined_expert_layer(self)
-                    moe_flat, _ = gemma4_sonic_ep_moe_forward(self.experts, experts_in, top_k_index, top_k_weights)
+                    moe_flat, _ = gemma4_sonic_ep_moe_forward(
+                        self.experts,
+                        experts_in,
+                        top_k_index,
+                        top_k_weights,
+                        layer_idx=mlp_layer_idx,
+                        num_layers=mlp_num_layers,
+                    )
                     moe_out = moe_flat.reshape(res_mid.shape)
             else:
                 mlp_out = _run_mlp(ffn1_in)

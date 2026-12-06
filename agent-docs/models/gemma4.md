@@ -28,6 +28,9 @@ It admits up to two layers in the first shard group, provided their weights stay
 forward through backward. A change in a captured weight address or layout before forward replay
 drops the graph and runs the region eagerly.
 
+In a calibrated TapeSAC plan, full-layer recompute goes to sliding-attention layers before
+global-attention layers. The defensive planner keeps its original tier order.
+
 ### Precision flags
 
 Gemma 4's router sitting outside the EP layer changes how the precision flags behave:
@@ -43,6 +46,18 @@ Gemma 4's softmax router has no native aux-loss term (no `router_aux_loss_coef` 
 Under `none` nothing is stamped, but `output_router_logits: true` in `model_init_kwargs` cannot bring the `moe/*` load metrics back either: no Gemma 4 config level declares that field, so `apply_config_overrides` rejects the override at load. See [Gemma 4 has no balancing path](../training-methods/callbacks.md#gemma-4-has-no-balancing-path).
 
 The router's top-k field is spelled `top_k_experts` (not `num_experts_per_tok`) and lives on the text sub-config, along with `num_experts`. Halo's shared detection reads both, so `moe/*` metrics and the S-MFU sparsity factor use the real top-k.
+
+### Hopper FP8 expert projections
+
+The [FP8 MoE switch](../reference/configuration-reference.md#environment-variables) uses rowwise
+E4M3 for the SonicMoE expert projections and their input gradients. Weight gradients use the BF16
+path, and the fused FC2 quantizer uses tanh-GeGLU. Startup checks the native grouped GEMM at the
+projection widths before enabling it.
+
+The path requires SM90, BF16 compute, expert intermediate width 704, and exact host receive counts
+showing at least 8,192 assignments in total and at least 128 per local expert. FC1 uses FP8 from
+decoder index 2 through the third-last layer. FC2 uses FP8 from index 6 through the seventh-last
+layer. Local EP1 calls and dispatches with device-only counts keep the BF16 path.
 
 ## Why TP and CP aren't supported
 
