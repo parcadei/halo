@@ -8,11 +8,13 @@ from typing import ClassVar
 
 import datasets
 import torch
-from transformers import Trainer
+from accelerate import Accelerator, DistributedType
+from transformers import Trainer, TrainerCallback
 from trl import SFTTrainer
 from trl.trainer.utils import entropy_from_logits
 
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
+from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
@@ -148,6 +150,28 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._configure_distributed_modes()
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
+
+    def _clip_grad_norm(self, model):
+        """Defer the stock clip only when no trainer callback can observe the unscaled gradients."""
+        accelerator = self.accelerator
+        if (
+            env_flag("HALO_SFT_DEFER_GRAD_SCALE")
+            and accelerator.distributed_type == DistributedType.NO
+            and accelerator.device.type == "cuda"
+            and self.args.n_gpu == 1
+            and not self.args.fp16
+            and accelerator.scaler is None
+            and getattr(accelerator.clip_grad_norm_, "__func__", None) is Accelerator.clip_grad_norm_
+            and all(
+                getattr(cb.on_pre_optimizer_step, "__func__", None) is TrainerCallback.on_pre_optimizer_step
+                and getattr(cb.on_optimizer_step, "__func__", None) is TrainerCallback.on_optimizer_step
+                for cb in self.callback_handler.callbacks
+            )
+        ):
+            norm = self._defer_single_device_clip(list(model.parameters()), float(self.args.max_grad_norm))
+            if norm is not None:
+                return norm
+        return super()._clip_grad_norm(model)
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where

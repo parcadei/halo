@@ -363,6 +363,14 @@ in place (`scale_shards_to_max_norm_`). Under EP with AdamWBF16 stepping exactly
 that hold gradients, the EP clip hands the coefficient to the optimizer instead (`defer_grad_scale`),
 which multiplies it into each gradient inside its fused step; the gradients stay unscaled until then.
 
+### Single-GPU gradient clipping
+
+With [`HALO_SFT_DEFER_GRAD_SCALE`](configuration-reference.md#environment-variables), single-GPU SFT can
+keep PyTorch's norm and apply its clip coefficient in AdamWBF16 instead of writing scaled gradients back to memory.
+This requires unsharded, non-aliasing, contiguous gradients of one dtype (bf16 or fp32) and an exact match between the
+clipped and stepped parameters. SFT keeps the stock clip with a loss scaler, a custom Accelerator clip or an
+optimizer-step trainer callback. Leave this off if optimizer hooks read or modify gradients.
+
 ## Optimizer construction
 
 Each optimizer module under `halo/optimizers/` owns its own builder, and every builder is pure: it

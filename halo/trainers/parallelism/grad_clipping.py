@@ -13,6 +13,7 @@ from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
+from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
 
@@ -121,6 +122,27 @@ class GradientClippingMixin:
             return base_clip(parameters, max_norm, norm_type)
 
         self.accelerator.clip_grad_norm_ = qlora_clip_grad_norm_
+
+    @torch.no_grad()
+    def _defer_single_device_clip(self, params, max_norm: float) -> torch.Tensor | None:
+        """Return PyTorch's norm after deferring its scale, or None if the stock clip must run."""
+        if not is_clipping_enabled(max_norm):
+            return None
+        optimizer = self._grad_scale_deferring_optimizer(params)
+        grads = [p.grad for p in params if p.grad is not None]
+        if type(optimizer) is not AdamWBF16 or not grads:
+            return None
+        first = grads[0]
+        if first.dtype not in (torch.bfloat16, torch.float32) or any(
+            type(g) is not torch.Tensor or not g.is_contiguous() or g.dtype != first.dtype or g.device != first.device
+            for g in grads
+        ):
+            return None
+        if len({g.untyped_storage().data_ptr() for g in grads}) != len(grads):
+            return None
+        norm = torch.nn.utils.get_total_norm(grads)
+        optimizer.defer_grad_scale((max_norm / (norm + 1e-6)).clamp(max=1.0))
+        return norm
 
     def _global_norm_clip(self, path: str, sync: Callable[[list], None], *, defer_to_optimizer: bool):
         """A ``clip_grad_norm_`` that runs ``sync``, then clips to the global L2 norm; with ``defer_to_optimizer`` the
