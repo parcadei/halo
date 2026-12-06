@@ -1,10 +1,7 @@
-"""Process-local compiled C99 acceleration for Parquet PLAIN string unpacking, byte-level BPE, and TRL BFD packing.
+"""Process-local C99 acceleration for Parquet PLAIN unpacking, byte-level BPE, and TRL BFD packing.
 
-The native libraries are compiled lazily on first eligible use into a process-private ``TemporaryDirectory`` cleaned up
-at process exit (zero cross-process disk caching, zero import-time compilation). Parquet PLAIN unpacking builds as its
-own tiny standalone shared library (``-O1``) so dataset loading never blocks on BPE compilation, while the BPE + BFD
-shared library compiles its hot and cold translation units in parallel across CPU cores before linking. Every entry
-point fails closed to ``None`` on any unsupported schema, tokenizer feature, or compiler absence.
+Halo builds each library on first eligible use. Parquet unpacking builds separately from BPE and packing.
+The native path returns ``None`` for unsupported inputs or when no compiler is available.
 """
 
 from __future__ import annotations
