@@ -307,6 +307,10 @@ def _softcapped_swiglu_packed_fwd(gate_up: torch.Tensor, gate_cap: float, up_cap
 def _softcapped_swiglu_fp8(
     gate_up: torch.Tensor, gate_cap: float, up_cap: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if triton is None or not gate_up.is_cuda:
+        from halo.kernels.lowp.sm90_fp8_lora import quantize_rowwise_fp8
+
+        return quantize_rowwise_fp8(_softcapped_swiglu_fwd(gate_up, gate_cap, up_cap))
     rows, doubled = gate_up.shape
     width = doubled // 2
     out = torch.empty((rows, width), device=gate_up.device, dtype=torch.float8_e4m3fn)

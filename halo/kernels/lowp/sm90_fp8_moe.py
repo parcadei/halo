@@ -21,6 +21,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _weight_cache = WeightVersionCache()
+_cached_entry_bytes: dict[int, tuple[torch.device, int]] = {}
+# Cap persistent dual-orientation FP8 cache at 18 GiB per device so 32k peak stays safely under 141 GiB.
+_MAX_CACHE_BYTES = 18 * (1024**3)
 _probe_results: dict[torch.device, bool] = {}
 _active_experts: ContextVar[dict[int, FrozenExpertFp8] | None] = ContextVar("fp8_frozen_experts", default=None)
 
@@ -149,6 +152,18 @@ def resolve_frozen_expert_fp8(
         return cached
     if not probe_sm90_fp8_grouped_mm(source.device, dtype):
         return None
+    device = (
+        torch.device("cuda", torch.cuda.current_device())
+        if source.device.type == "cuda" and source.device.index is None
+        else source.device
+    )
+    entry_bytes = 2 * source.shape[0] * dims[0] * dims[1] + 4 * source.shape[0] * (dims[0] + dims[1])
+    prev = _cached_entry_bytes.get(id(source))
+    used_bytes = sum(n for dev, n in _cached_entry_bytes.values() if dev == device) - (
+        prev[1] if prev is not None and prev[0] == device else 0
+    )
+    if used_bytes + entry_bytes > _MAX_CACHE_BYTES:
+        return None
 
     linear_weight = bank.dequantize_linear() if bank is not None else weight.transpose(1, 2)
     packed = FrozenExpertFp8(_quantize_experts(linear_weight), _quantize_experts(linear_weight.transpose(1, 2)))
@@ -158,6 +173,7 @@ def resolve_frozen_expert_fp8(
         rows = torch.zeros((source.shape[0], width), device=source.device, dtype=dtype)
         packed.project(rows, offs, backward=backward)
     _weight_cache.put(source, fingerprint, packed)
+    _cached_entry_bytes[id(source)] = (device, entry_bytes)
     return packed
 
 
