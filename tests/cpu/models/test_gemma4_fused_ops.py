@@ -13,7 +13,7 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import Gemma4TextConfig
+from transformers import Gemma4Config, Gemma4TextConfig
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import BaseModelOutputWithPast, ModelOutput
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
@@ -1300,6 +1300,36 @@ def _patched_upstream_gemma4():
             cls.forward = fn
 
 
+@pytest.mark.parametrize("path", ["rotary", "softcap", "full"])
+def test_bf16_gemma4_loss_and_grad_norm_match_reference(monkeypatch, path):
+    torch.manual_seed(42)
+    monkeypatch.setenv("HALO_GEMMA4_SONIC_MOE", "0")
+    monkeypatch.setattr(kernel_warmups, "_warmups", [])
+    config = Gemma4Config(text_config=_tiny_moe_gemma4_text_config())
+    config.text_config.final_logit_softcapping = 30.0
+    model = upstream_gemma4.Gemma4ForConditionalGeneration(config).to(torch.bfloat16)
+    input_ids = torch.randint(4, config.text_config.vocab_size, (1, 1024))
+    labels = input_ids.clone()
+    labels[:, :512] = -100
+
+    def loss_and_grad_norm():
+        loss = model(input_ids=input_ids, labels=labels, use_cache=False).loss
+        grads = torch.autograd.grad(loss, tuple(model.parameters()))
+        return torch.stack((loss.detach(), torch.cat([grad.float().flatten() for grad in grads]).norm()))
+
+    if path != "full":
+        monkeypatch.setattr(gemma4_family, "_patch_decoder_layer", lambda _: False)
+    if path == "softcap":
+        monkeypatch.setattr(gemma4_family, "_patch_text_attention", lambda _: False)
+    if path != "rotary":
+        config._halo_liger_applied_config = {"cross_entropy": True}
+
+    expected = loss_and_grad_norm()
+    with _patched_upstream_gemma4():
+        actual = loss_and_grad_norm()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_bf16_decoder_routes_by_probabilities_before_topk(monkeypatch):
     torch.manual_seed(11)
     cfg = _tiny_moe_gemma4_text_config()
@@ -1470,6 +1500,7 @@ def test_gemma4_patched_decoder_layer_and_attention_match_upstream(monkeypatch):
 def test_gemma4_parallel_ffn_split_sandwich_overlap_and_zero_side_stream(monkeypatch):
     """4/4 Dense-MLP Split-Sandwich replaces _mlp_side_stream (0 extra streams), hides all 4 DeepEP collectives
     (dispatch_fwd, combine_fwd, combine_bwd, dispatch_bwd), and matches exact fp64 gradcheck + bf16/fp32 parity."""
+    monkeypatch.setenv("HALO_GEMMA4_DEVICE_RECV_COUNTS", "0")
     # Verify legacy 3rd side-stream machinery is completely removed from gemma4 family module.
     assert not hasattr(gemma4_family, "_mlp_side_streams")
     assert not hasattr(gemma4_family, "_mlp_side_stream_for")
@@ -2067,6 +2098,7 @@ def test_gemma4_qk_norm_rope_bshd_output_and_strided_bwd_parity(head_dim, k_eq_v
 
 def test_fa3_signature_cache_and_bshd_preference(monkeypatch):
     """_fa3_func_parameters caches inspect.signature lookups and prefers_fa3_bshd_sliding gates strictly on Hopper."""
+    monkeypatch.setenv("HALO_GEMMA4_SLIDING_FA3", "1")
     sdpa_flex_sliding._fa3_func_parameters.cache_clear()
 
     def _fake_fa3(q, k, v, softmax_scale=None, causal=False, window_size=(-1, -1), deterministic=False):
@@ -2098,6 +2130,9 @@ def test_gemma4_pending_valid_compaction_resolution():
     class _FakeEvent:
         def __init__(self):
             self.synced = 0
+
+        def query(self):
+            return bool(self.synced)
 
         def synchronize(self):
             self.synced += 1
@@ -3503,6 +3538,7 @@ def test_gemma4_quack_direct_symbolic_plan_cache_and_parity():
 def test_gemma4_parallel_ffn_unsplit_mode_gate_and_parity(monkeypatch):
     """Phase-Split Forward (split_dense=False default) achieves 4/4 DeepEP collective hiding with zero extra kernel
     launches across EP2 & EP8, honors HALO_GEMMA4_SPLIT_SANDWICH override, and passes exact fp64 gradcheck."""
+    monkeypatch.setenv("HALO_GEMMA4_DEVICE_RECV_COUNTS", "0")
     monkeypatch.delenv("HALO_GEMMA4_SPLIT_SANDWICH", raising=False)
     disp_ep2 = types.SimpleNamespace(ep_size=2)
     disp_ep8 = types.SimpleNamespace(ep_size=8)

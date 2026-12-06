@@ -73,6 +73,14 @@ Pipeline parallelism refuses Gemma 4 (`GEMMA4_PP`): the per-layer embeddings are
 
 ETP only shards the expert FFN weights (gate/up/down), leaving attention untouched and the sibling `Gemma4TextRouter` FSDP-managed and replicated across ETP ranks. The fused-GLU `gate_up_proj` is split into separate `gate_proj`/`up_proj` shards at init so each rank holds matching gate/up positions on the intermediate dim. See [Expert Tensor Parallelism](../parallelism/expert-tensor-parallelism.md).
 
+## BF16 attention and loss
+
+BF16 text attention keeps the Transformers rotary operations, which round each product before summing.
+The BF16 language-model head keeps the reference loss when final logit softcapping is set.
+It rounds division, tanh and multiplication before cross-entropy.
+Without SonicMoE, BF16 decoder layers keep the model's input norm and post-FFN merge.
+The dense branch keeps the model's GeGLU unless the separate FP8 dense path is enabled and eligible.
+
 ## Buffer fixes
 
 `finalize_loaded_model()` (`halo/model_loading/finalization.py`), run by every load path, restores two buffers that meta-device init drops. A `_NON_PERSISTENT_FIXERS` fixer (`halo/model_loading/buffer_repair.py`) restores `embed_scale`, the `sqrt(hidden_dim)` scaled-word-embedding factor, from the `scalar_embed_scale` the embedding keeps beside it. The `_ROTARY_FIXERS` chain recomputes the per-layer-type RoPE `inv_freq` buffers, `full_attention_inv_freq` and `sliding_attention_inv_freq`, in FP32.

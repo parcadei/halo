@@ -459,8 +459,10 @@ class _FusedQKVLinearFunction(torch.autograd.Function):
 
 
 def _is_fused_qk_rope_eligible(attn: nn.Module, hidden_states: torch.Tensor) -> bool:
+    # The fused rotary sum does not round each product as the BF16 reference does.
     if (
-        hidden_states.dtype not in FUSED_GEMMA4_DTYPES
+        hidden_states.dtype != torch.float32
+        or (hidden_states.device.type in ("cuda", "cpu") and torch.is_autocast_enabled(hidden_states.device.type))
         or attn.head_dim % 2 != 0
         or not _is_plain_gemma4_rms_norm(getattr(attn, "q_norm", None), with_scale=True)
     ):
@@ -514,13 +516,15 @@ def _uses_fused_softcap_ce(
         or not _has_no_hooks(head)
     ):
         return False
-    if head.weight.dtype not in FUSED_CE_DTYPES:
+    compute_dtype = head.weight.dtype
+    if compute_dtype not in FUSED_CE_DTYPES:
         return False
     dev_type = head.weight.device.type
-    return not (
-        dev_type in ("cuda", "cpu")
-        and torch.is_autocast_enabled(dev_type)
-        and torch.get_autocast_dtype(dev_type) not in FUSED_CE_DTYPES
+    if dev_type in ("cuda", "cpu") and torch.is_autocast_enabled(dev_type):
+        compute_dtype = torch.get_autocast_dtype(dev_type)
+    # The fused head softcaps in FP32, but the reference rounds each operation to the logit dtype.
+    return compute_dtype in FUSED_CE_DTYPES and (
+        compute_dtype == torch.float32 or get_config_field(config, "final_logit_softcapping") is None
     )
 
 
@@ -889,7 +893,10 @@ def _patch_decoder_layer(cls: type) -> bool:
 
         with tape_sac_layer_context(self):
             residual = hidden_states
-            attn_in = _apply_plain_gemma4_rms_norm(self.input_layernorm, hidden_states)
+            if hidden_states.dtype == torch.bfloat16 and not sonic_moe_enabled():
+                attn_in = self.input_layernorm(hidden_states)
+            else:
+                attn_in = _apply_plain_gemma4_rms_norm(self.input_layernorm, hidden_states)
             attn_out, _ = self.self_attn(
                 hidden_states=attn_in,
                 position_embeddings=position_embeddings,
@@ -1002,6 +1009,7 @@ def _patch_decoder_layer(cls: type) -> bool:
 
             sac_tier = getattr(self, TAPE_SAC_TIER_ATTR, TIER_0)
             plain_mlp = _is_plain_gemma4_mlp(getattr(self, "mlp", None), res_mid)
+            use_sonic = _is_sonic_ep_moe_eligible(getattr(self, "experts", None), res_mid)
             raw_layer_idx = getattr(self, "layer_idx", None)
             mlp_layer_idx = raw_layer_idx if isinstance(raw_layer_idx, int) else layer_idx
             mlp_num_layers = get_config_field(getattr(self, "config", None), "num_hidden_layers")
@@ -1020,9 +1028,10 @@ def _patch_decoder_layer(cls: type) -> bool:
                     )
                     if fp8_out is not None:
                         return fp8_out
-                    return gemma4_fused_dense_mlp(
-                        inp, self.mlp.gate_proj.weight, self.mlp.up_proj.weight, self.mlp.down_proj.weight
-                    )
+                    if use_sonic:
+                        return gemma4_fused_dense_mlp(
+                            inp, self.mlp.gate_proj.weight, self.mlp.up_proj.weight, self.mlp.down_proj.weight
+                        )
                 return self.mlp(inp)
 
             if (
@@ -1041,7 +1050,7 @@ def _patch_decoder_layer(cls: type) -> bool:
                     return self.experts(inp, idx, w).reshape(res_mid.shape)
 
                 moe_out = self._gradient_checkpointing_func(_moe_subblock, experts_in, top_k_weights, top_k_index)
-            elif _is_sonic_ep_moe_eligible(getattr(self, "experts", None), res_mid):
+            elif use_sonic:
                 experts_in, top_k_index, top_k_weights = _prepare_moe_inputs()
                 # 4/4 Dense-MLP Split-Sandwich DeepEP overlap strictly on default_stream + comm_stream (0 extra streams):
                 # hides dispatch_fwd, combine_fwd, combine_bwd, and dispatch_bwd while dropping ~18 GiB 3rd-stream pool!
@@ -1081,7 +1090,8 @@ def _patch_decoder_layer(cls: type) -> bool:
                 moe_out = self.experts(experts_in, top_k_index, top_k_weights).reshape(res_mid.shape)
 
             if (
-                mlp_out.dtype == res_mid.dtype
+                (use_sonic or res_mid.dtype == torch.float32)
+                and mlp_out.dtype == res_mid.dtype
                 and moe_out.dtype == res_mid.dtype
                 and _is_fused_merge_eligible(self, res_mid)
             ):
