@@ -74,8 +74,8 @@ _probe_cache: dict[tuple[int, torch.dtype, bool], bool] = {}
 
 
 def sm90_fp8_moe_enabled() -> bool:
-    """Return ``True`` iff ``HALO_SM90_FP8_MOE=1`` (default ``False`` until H200 screen passes)."""
-    return env_flag(_ENV_VAR, default=False)
+    """Return ``True`` unless ``HALO_SM90_FP8_MOE=0`` (default ``True`` on SM90)."""
+    return env_flag(_ENV_VAR, default=True)
 
 
 def sm90_fp8_moe_fast_accum() -> bool:
