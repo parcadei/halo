@@ -90,3 +90,7 @@ def test_grouped_geglu_and_dgrad_with_empty_expert():
     assert_close(da, reference(gather, w2.transpose(1, 2)))
     dx = fp8.sm90_fp8_grouped_mm(gate_up, w1, offs, transpose=True)
     assert_close(dx, reference(gate_up, w1.transpose(1, 2)))
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -1,5 +1,6 @@
 """CPU coverage for the fail-closed Triton PDL helper."""
 
+import pytest
 import torch
 
 from halo.kernels import pdl
@@ -40,3 +41,7 @@ def test_pdl_probe_is_skipped_during_cuda_capture(monkeypatch):
     pdl.clear_pdl_cache()
     assert pdl.pdl_launch_kwargs(False) == {"USE_PDL": False}
     assert pdl.pdl_launch_kwargs(True) == {"USE_PDL": True, "launch_pdl": True}
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

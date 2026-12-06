@@ -325,3 +325,7 @@ def test_end_to_end_protected_stack_loss_drift_under_half_percent(act_kind):
     loss_fp8 = F.cross_entropy(F.linear(F.rms_norm(h_fp8, (hidden,)), lm_head).float(), targets)
     rel_loss_drift = abs(loss_fp8.item() - loss_ref.item()) / abs(loss_ref.item())
     assert rel_loss_drift < 0.005, f"Relative CE loss drift {rel_loss_drift:.6f} exceeded 0.5%"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

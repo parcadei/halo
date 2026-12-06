@@ -1,5 +1,6 @@
 """Gradient clipping and update parity for tiled wide-head attention."""
 
+import pytest
 import torch
 
 from halo.kernels.causal_wide_attention import causal_wide_attention
@@ -42,3 +43,7 @@ def test_bf16_causal_tiles_match_global_attention_through_two_clipped_updates():
         torch.testing.assert_close(tiled, baseline, rtol=0, atol=0)
         tiled_opt.zero_grad()
         baseline_opt.zero_grad()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
