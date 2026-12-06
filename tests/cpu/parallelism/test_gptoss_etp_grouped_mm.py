@@ -15,6 +15,8 @@ from transformers.models.gpt_oss.modeling_gpt_oss import GptOssMLP
 from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
 from halo.distributed.expert_parallel.moe_layer import compute as compute_module
 from halo.models.moe.expert_layout import split_interleaved_gate_up
+from halo.optimizers.adamw_bf16 import AdamWBF16
+from scripts.benchmarks.reference import recording
 from tests.common.ep_reference import dispatched_receive_counts
 from tests.common.ep_stubs import stubbed_rank_ep_layer
 
@@ -264,6 +266,35 @@ def test_grouped_gemm_outside_etp_reads_the_gmm_pair():
         else:
             _assert_close(grads["gate_proj_gmm"], gate, f"{label} gate_proj_gmm grad")
             _assert_close(grads["up_proj_gmm"], up, f"{label} up_proj_gmm grad")
+
+
+def test_packed_ep_experts_all_reach_optimizer_pre_step_hook():
+    block = _block().bfloat16()
+    layers = [_rank_layer(block, "ep2", rank=0, grouped_at_build=True) for _ in range(2)]
+    entries = [(layer, list(_expert_params(layer).values())) for layer in layers]
+    named = {f"{idx}.{name}": param for idx, layer in enumerate(layers) for name, param in layer.expert_named_params()}
+    assert all(
+        set(_expert_params(layer)) == {"gate_up_proj", "gate_up_proj_bias", "down_proj", "down_proj_bias"}
+        for layer in layers
+    )
+    optimizer = AdamWBF16([{"params": list(named.values()), "param_names": list(named)}], use_triton=False)
+    assert optimizer.configure_pipelined_expert_layers(entries, enabled=True) == 2
+    optimizer._defer_eager_for_test = True
+
+    recorder = recording.BatchRecorder()
+    with recording.install_optimizer_step_hook(recorder):
+        for _ in range(2):
+            optimizer.zero_grad()
+            for layer in layers:
+                layer._expert_forward(0, torch.ones(2, H, dtype=torch.bfloat16)).sum().backward()
+            optimizer.step()
+            assert recorder.pending_parameter_steps == {id(param): 1 for param in named.values()}
+            recorder.close_step()
+
+    assert recorder.stepped_parameters == [8, 8]
+    assert recorder.parameter_steps == [1, 1]
+    assert all(param.grad is None for param in entries[1][1])
+    assert optimizer.flush_pipelined_steps() == 1
 
 
 if __name__ == "__main__":

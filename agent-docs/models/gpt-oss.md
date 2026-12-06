@@ -1,6 +1,6 @@
 # GPT-OSS
 
-Two sizes: 20B and 120B. MoE with **attention sinks** (per-head learnable scalars) and an interleaved expert layout de-interleaved at load on the grouped-GEMM and ETP paths, then re-interleaved on save.
+Two sizes: 20B and 120B. MoE with **attention sinks** (per-head learnable scalars) and interleaved gate/up expert weights.
 
 Every axis runs on both sizes ([Compatibility matrix](README.md#compatibility-matrix)). Like every MoE, it runs TP through Halo's selective-TP path, on attention only ([Tensor Parallelism](../parallelism/tensor-parallelism.md#the-selective-tp-plan)). Under pipeline parallelism balance with `bias_update` or `none` (`aux_loss` is severed by the split); two-node recipe: `examples/sft/gptoss/gptoss-20b-multinode-pp2-ep8.yaml` ([Pipeline Parallelism](../parallelism/pipeline-parallelism.md#model-support)).
 
@@ -10,7 +10,7 @@ Every axis runs on both sizes ([Compatibility matrix](README.md#compatibility-ma
 
 - Routing: custom router returning `(logits, weights, experts)`; softmax top-k with FP32 weights for DeepEP.
 - Storage: interleaved `gate_up_proj [E, H, 2M]` (`[g0, u0, g1, u1, …]`), `down_proj [E, M, H]`, plus the optional expert biases `gate_up_proj_bias [E, 2M]` (interleaved the same way) and `down_proj_bias [E, H]`.
-- Compute: **Grouped GEMM** (default on SM90+) reads de-interleaved `gate_proj_gmm` / `up_proj_gmm` stored as separate contiguous tensors at init, avoiding NaN gradients on the stride-2 slice; under ETP it reads the sharded pair ETP stores as `gate_proj` / `up_proj`. The **loop fallback** iterates per expert with `index_add_`.
+- Compute: **Grouped GEMM** (default on SM90+) keeps gate and up in one interleaved weight parameter and one interleaved bias parameter. Both halves receive gradients. Expert LoRA uses separate contiguous gate and up tensors, and ETP uses its sharded `gate_proj` and `up_proj` pair. The **loop fallback** iterates per expert with `index_add_`.
 - Activation: clamped SwiGLU, `(clamp(up) + 1) * clamp(gate) * sigmoid(alpha * clamp(gate))`. Every path (grouped GEMM, ETP and the per-expert loop) runs the same fused Triton kernel forward and backward with fp32 accumulation: `GluCombine.gptoss` in `halo/kernels/fused_glu.py`, latched once per layer and logged as `glu_combine=gptoss`.
 
     A fixed kernel runs in place of `torch.compile`, which would recompile on the per-step routed-token count and whose float arguments go stale once shapes are dynamic. The loop path splits the halves out of its interleaved projection output first.
