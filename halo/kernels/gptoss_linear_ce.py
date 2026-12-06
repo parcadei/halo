@@ -156,6 +156,7 @@ if triton is not None:
         n_elements,
         BLOCKS_PER_PROGRAM: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
+        ALIGN_ELEMS: tl.constexpr,
         USE_PDL: tl.constexpr,
     ):
         """Vectorized 128-bit streaming in-place multiply ``x *= scale_fp32`` with exact fp32 math (replaces
@@ -164,13 +165,13 @@ if triton is not None:
         if USE_PDL:
             tl.extra.cuda.gdc_wait()
             tl.extra.cuda.gdc_launch_dependents()
-        scale = tl.load(scale_ptr).to(tl.float32)
+        scale = tl.load(scale_ptr, eviction_policy="evict_last").to(tl.float32)
         n64 = tl.cast(n_elements, tl.int64)
         first_block = pid * BLOCKS_PER_PROGRAM
         total_blocks = tl.cdiv(n64, BLOCK_SIZE)
         end_block = tl.minimum(first_block + BLOCKS_PER_PROGRAM, total_blocks)
         full_end = tl.minimum(end_block, n64 // BLOCK_SIZE)
-        lane = tl.arange(0, BLOCK_SIZE).to(tl.int64)
+        lane = tl.max_contiguous(tl.arange(0, BLOCK_SIZE).to(tl.int64), BLOCK_SIZE)
 
         for block in range(first_block, full_end):
             offs = block * BLOCK_SIZE + lane
@@ -180,6 +181,8 @@ if triton is not None:
         if end_block > full_end:
             offs = full_end * BLOCK_SIZE + lane
             mask = offs < n64
+            if ALIGN_ELEMS > 1:
+                mask = tl.max_constancy(mask, ALIGN_ELEMS)
             vals = tl.load(x_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             tl.store(x_ptr + offs, (vals * scale).to(x_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
 
@@ -194,12 +197,14 @@ def _scale_tensor_inplace_fp32(tensor: torch.Tensor, scale_fp32: torch.Tensor) -
         elems_per_prog = _SCALE_BLOCK_SIZE * _SCALE_BLOCKS_PER_PROGRAM
         grid = (triton.cdiv(n, elems_per_prog),)
         use_pdl = triton_pdl_enabled(tensor.device)
+        vec_elems = max(1, 16 // tensor.element_size())
         _inplace_scale_by_fp32_scalar_kernel[grid](
             tensor,
             scale_c,
             n,
             BLOCKS_PER_PROGRAM=_SCALE_BLOCKS_PER_PROGRAM,
             BLOCK_SIZE=_SCALE_BLOCK_SIZE,
+            ALIGN_ELEMS=vec_elems if n % vec_elems == 0 else 1,
             num_warps=_SCALE_NUM_WARPS,
             USE_PDL=use_pdl,
             **pdl_launch_kwargs(use_pdl),

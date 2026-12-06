@@ -1983,7 +1983,9 @@ if triton is not None:
         ds_row_base = pid_h.to(tl.int64) * n_rows_i64
 
         if WRITE_DS_BIAS:
-            b = tl.load(bias_ptr + e_i64 * hidden_i64 + cols_i64, mask=mask, other=0.0).to(tl.float32)
+            b = tl.load(
+                bias_ptr + e_i64 * hidden_i64 + cols_i64, mask=mask, other=0.0, eviction_policy="evict_last"
+            ).to(tl.float32)
 
         acc_db = tl.zeros((BLOCK_H,), dtype=tl.float32)
         my_start_i64 = tl.cast(my_start, tl.int64)
@@ -1997,7 +1999,7 @@ if triton is not None:
                 eviction_policy="evict_first",
             ).to(tl.float32)
             if WRITE_DB2:
-                w = tl.load(weight_ptr + row).to(tl.float32)
+                w = tl.load(weight_ptr + row, eviction_policy="evict_last").to(tl.float32)
                 acc_db += (grad * w).to(grad_out_ptr.dtype.element_ty).to(tl.float32)
             if WRITE_DS_BIAS:
                 tl.store(partial_ds_bias_ptr + ds_row_base + row, tl.sum(grad * b, axis=0))
@@ -2008,6 +2010,7 @@ if triton is not None:
                 dbias_out_ptr + out_row * hidden_i64 + cols_i64,
                 acc_db.to(dbias_out_ptr.dtype.element_ty),
                 mask=mask,
+                eviction_policy="evict_first",
             )
 
     @triton.jit(do_not_specialize=["n_rows", "num_splits"])
@@ -2079,8 +2082,12 @@ if triton is not None:
         ds_row_base = pid_w.to(tl.int64) * n_rows_i64
 
         if HAS_BIAS and not PREACT_HAS_BIAS:
-            gb = tl.load(gate_bias_ptr + e_i64 * sgb + cols_i64, mask=col_mask, other=0.0).to(tl.float32)
-            ub = tl.load(up_bias_ptr + e_i64 * sub + cols_i64, mask=col_mask, other=0.0).to(tl.float32)
+            gb = tl.load(
+                gate_bias_ptr + e_i64 * sgb + cols_i64, mask=col_mask, other=0.0, eviction_policy="evict_last"
+            ).to(tl.float32)
+            ub = tl.load(
+                up_bias_ptr + e_i64 * sub + cols_i64, mask=col_mask, other=0.0, eviction_policy="evict_last"
+            ).to(tl.float32)
 
         acc_gb = tl.zeros((BLOCK_W,), dtype=tl.float32)
         acc_ub = tl.zeros((BLOCK_W,), dtype=tl.float32)
@@ -2103,7 +2110,7 @@ if triton is not None:
             da_tilde = tl.load(
                 da_tilde_ptr + row * width_i64 + cols_i64, mask=col_mask, other=0.0, eviction_policy="evict_first"
             ).to(tl.float32)
-            s = tl.load(weight_ptr + row).to(tl.float32)
+            s = tl.load(weight_ptr + row, eviction_policy="evict_last").to(tl.float32)
 
             gate_c = tl.minimum(gate, limit)
             up_c = tl.minimum(tl.maximum(up, -limit), limit)
@@ -2159,17 +2166,23 @@ if triton is not None:
         HAS_BIAS: tl.constexpr,
         CAST_BF16: tl.constexpr,
         BLOCK_W: tl.constexpr,
+        ALIGNED_WIDTH: tl.constexpr,
         USE_PDL: tl.constexpr,
     ):
         """Coalesced LDG.128 forward clamped-SwiGLU + bias for interleaved ``[g0, u0, ...]`` ``gate_up``."""
         row = tl.program_id(0).to(tl.int64)
         pid_w = tl.program_id(1)
-        cols = pid_w * BLOCK_W + tl.arange(0, BLOCK_W)
+        cols = pid_w * BLOCK_W + tl.max_contiguous(tl.arange(0, BLOCK_W), BLOCK_W)
         col_mask = cols < width
         pair_cols = pid_w * (2 * BLOCK_W) + tl.max_contiguous(
             tl.multiple_of(tl.arange(0, 2 * BLOCK_W), 8), 2 * BLOCK_W
         )
         pair_mask = pair_cols < (2 * width)
+        out_row = row * tl.cast(width, tl.int64)
+        if ALIGNED_WIDTH:
+            col_mask = tl.max_constancy(col_mask, 8)
+            pair_mask = tl.max_constancy(pair_mask, 8)
+            out_row = tl.multiple_of(out_row, 8)
         if USE_PDL:
             tl.extra.cuda.gdc_wait()
             tl.extra.cuda.gdc_launch_dependents()
@@ -2185,6 +2198,7 @@ if triton is not None:
                 bias_ptr + e * tl.cast(stride_b, tl.int64) + pair_cols.to(tl.int64),
                 mask=pair_mask,
                 other=0.0,
+                eviction_policy="evict_last",
             ).to(tl.float32)
             gu_pair = gu_pair + b_pair
             if CAST_BF16:
@@ -2194,7 +2208,7 @@ if triton is not None:
         up_c = tl.minimum(tl.maximum(up, -limit), limit)
         out = (up_c + 1.0) * (gate_c * tl.sigmoid(gate_c * alpha))
         tl.store(
-            out_ptr + row * tl.cast(width, tl.int64) + cols.to(tl.int64),
+            out_ptr + out_row + cols.to(tl.int64),
             out.to(out_ptr.dtype.element_ty),
             mask=col_mask,
             eviction_policy="evict_first",
@@ -2264,7 +2278,9 @@ if triton is not None:
         ds_row_base = pid_w.to(tl.int64) * n_rows_i64
 
         if HAS_BIAS and not PREACT_HAS_BIAS:
-            b1_pair = tl.load(b1_ptr + e_i64 * sb1 + pair_cols_i64, mask=pair_mask, other=0.0).to(tl.float32)
+            b1_pair = tl.load(
+                b1_ptr + e_i64 * sb1 + pair_cols_i64, mask=pair_mask, other=0.0, eviction_policy="evict_last"
+            ).to(tl.float32)
 
         acc_gb = tl.zeros((BLOCK_W,), dtype=tl.float32)
         acc_ub = tl.zeros((BLOCK_W,), dtype=tl.float32)
@@ -2283,7 +2299,7 @@ if triton is not None:
             da_tilde = tl.load(
                 da_tilde_ptr + row * width_i64 + cols_i64, mask=col_mask, other=0.0, eviction_policy="evict_first"
             ).to(tl.float32)
-            s = tl.load(weight_ptr + row).to(tl.float32)
+            s = tl.load(weight_ptr + row, eviction_policy="evict_last").to(tl.float32)
 
             gate_c = tl.minimum(gate, limit)
             up_c = tl.minimum(tl.maximum(up, -limit), limit)
@@ -2313,7 +2329,9 @@ if triton is not None:
         if WRITE_DB1:
             out_row = pid_s.to(tl.int64) * tl.cast(num_experts, tl.int64) + e_i64
             db_pair = tl.interleave(acc_gb.to(db1_out_ptr.dtype.element_ty), acc_ub.to(db1_out_ptr.dtype.element_ty))
-            tl.store(db1_out_ptr + out_row * sdb1 + pair_cols_i64, db_pair, mask=pair_mask)
+            tl.store(
+                db1_out_ptr + out_row * sdb1 + pair_cols_i64, db_pair, mask=pair_mask, eviction_policy="evict_first"
+            )
 
     @triton.jit(do_not_specialize=["n_slots", "n_valid"])
     def _gather_grad_weights_kernel(
@@ -2460,6 +2478,7 @@ def _sonic_glu_bias_fwd(
             HAS_BIAS=has_bias,
             CAST_BF16=cast_bf16,
             BLOCK_W=block_w,
+            ALIGNED_WIDTH=width % 8 == 0,
             num_warps=_SONIC_NUM_WARPS,
             USE_PDL=use_pdl,
             **pdl_launch_kwargs(use_pdl),

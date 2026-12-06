@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from unittest.mock import MagicMock
+
 import pytest
 import torch
 import torch.nn.functional as F
 
 from halo.env import env_flag
+from halo.kernels import gptoss_linear_ce
 from halo.kernels.gptoss_linear_ce import _ce_align_elems, big_chunk_linear_cross_entropy_sum
 from halo.kernels.gptoss_rope import (
     _normalize_cos_sin,
@@ -39,6 +42,19 @@ def test_ce_align_elems_gates_on_128bit_alignment_and_contiguity():
     # Offset by 1 bf16 element (2 bytes) breaks 16-byte base alignment -> safe fallback to 1.
     shifted = torch.empty((4, 65), dtype=torch.bfloat16)[:, 1:]
     assert _ce_align_elems(shifted) == 1
+
+
+@pytest.mark.parametrize(("size", "alignment"), [(4104, 8), (4103, 1)])
+def test_ce_scale_mask_groups_only_aligned_tails(monkeypatch, size, alignment):
+    launch = MagicMock()
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    monkeypatch.setattr(gptoss_linear_ce, "triton", MagicMock())
+    monkeypatch.setattr(gptoss_linear_ce, "triton_pdl_enabled", lambda _: False)
+    monkeypatch.setattr(gptoss_linear_ce, "_inplace_scale_by_fp32_scalar_kernel", launch, raising=False)
+
+    grad = torch.empty(size, dtype=torch.bfloat16)
+    assert gptoss_linear_ce._scale_tensor_inplace_fp32(grad, torch.tensor(0.5)) is grad
+    assert launch.__getitem__.return_value.call_args.kwargs["ALIGN_ELEMS"] == alignment
 
 
 @pytest.mark.parametrize("vocab_size", [64, 37])

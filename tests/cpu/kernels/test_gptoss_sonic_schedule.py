@@ -3,6 +3,7 @@
 import sys
 from contextlib import contextmanager
 from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -10,6 +11,20 @@ import torch
 pytest.importorskip("triton")
 
 from halo.kernels import gptoss_sonic_moe as sonic
+
+
+@pytest.mark.parametrize(("width", "aligned"), [(2880, True), (2876, False)])
+def test_interleaved_glu_masks_require_aligned_output_width(monkeypatch, width, aligned):
+    launch = MagicMock()
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    monkeypatch.setattr(sonic, "triton_pdl_enabled", lambda _: False)
+    monkeypatch.setattr(sonic, "_gptoss_glu_bias_fwd_interleaved_kernel", launch)
+
+    gate_up = torch.empty((2, 2 * width), dtype=torch.bfloat16)
+    out = torch.empty((2, width), dtype=torch.bfloat16)
+    eids = torch.zeros(2, dtype=torch.long)
+    assert sonic._sonic_glu_bias_fwd(gate_up, None, eids, 1.702, 7.0, True, out=out, interleaved=True) is out
+    assert launch.__getitem__.return_value.call_args.kwargs["ALIGNED_WIDTH"] is aligned
 
 
 @pytest.mark.parametrize("minor", [0, 3])
