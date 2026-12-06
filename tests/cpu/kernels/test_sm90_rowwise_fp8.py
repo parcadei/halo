@@ -35,14 +35,10 @@ def test_default_on_and_opt_out_leaves_bf16_path_untouched(monkeypatch):
 
 
 def test_layer_protection_excludes_ends_and_missing_metadata(monkeypatch):
-    num_layers = 12
-    protected = {0, 1, num_layers - 2, num_layers - 1}
-    for idx in range(num_layers):
-        expected = idx not in protected
-        assert sm90_fp8.is_eligible_mlp_layer(idx, num_layers) is expected
+    assert [idx for idx in range(36) if sm90_fp8.is_eligible_mlp_layer(idx, 36)] == list(range(3, 33))
 
-    # Small models (<= 4 layers) protect every layer.
-    for n in (0, 1, 2, 3, 4):
+    # Small models (<= 6 layers) protect every layer.
+    for n in range(7):
         for idx in range(max(n, 1)):
             assert sm90_fp8.is_eligible_mlp_layer(idx, n) is False
 
@@ -60,11 +56,11 @@ def test_layer_protection_excludes_ends_and_missing_metadata(monkeypatch):
     down = nn.Linear(64, 32, bias=False, dtype=torch.bfloat16)
     x = torch.randn(16, 32, dtype=torch.bfloat16)
 
-    for idx in (0, 1, 10, 11):
+    for idx in (0, 1, 2, 9, 10, 11):
         assert sm90_fp8.try_sm90_rowwise_fp8_swiglu_mlp(gate, up, down, x, layer_idx=idx, num_layers=12) is None
 
     # Interior layer dispatches cleanly.
-    out = sm90_fp8.try_sm90_rowwise_fp8_swiglu_mlp(gate, up, down, x, layer_idx=2, num_layers=12)
+    out = sm90_fp8.try_sm90_rowwise_fp8_swiglu_mlp(gate, up, down, x, layer_idx=3, num_layers=12)
     assert out is not None
     assert out.shape == x.shape and out.dtype == torch.bfloat16
 
@@ -200,6 +196,46 @@ def test_quantize_rowwise_fp8_transposed_view_matches_contiguous():
     assert torch.equal(s_view, s_contig)
 
 
+def test_scratch_slots_preserve_forward_and_backward(monkeypatch):
+    torch.manual_seed(19)
+    x, gate, up, down = (
+        torch.randn(shape, dtype=torch.bfloat16, requires_grad=True)
+        for shape in ((16, 32), (64, 32), (64, 32), (32, 64))
+    )
+    out = sm90_fp8.sm90_rowwise_fp8_swiglu_mlp(x, gate, up, down)
+    grad = torch.randn_like(out)
+    expected = torch.autograd.grad(out, (x, gate, up, down), grad)
+
+    slots = sm90_fp8._Fp8ScratchSlot(), sm90_fp8._Fp8ScratchSlot()
+    monkeypatch.setattr(sm90_fp8, "_fp8_scratch_slots", lambda _: slots)
+
+    def with_scratch(quantize):
+        def quantize_into_slot(*args, _scratch=None):
+            values, scales = quantize(*args)
+            q, scale = _scratch.buffers(*values.shape, values.device)
+            return q.copy_(values), scale.copy_(scales)
+
+        return quantize_into_slot
+
+    for name in (
+        "quantize_rowwise_fp8",
+        "fused_swiglu_quantize_rowwise_fp8",
+        "fused_swiglu_colwise_quantize_fp8",
+    ):
+        monkeypatch.setattr(sm90_fp8, name, with_scratch(getattr(sm90_fp8, name)))
+
+    pooled_out = sm90_fp8.sm90_rowwise_fp8_swiglu_mlp(x, gate, up, down)
+    pooled_grads = torch.autograd.grad(pooled_out, (x, gate, up, down), grad)
+    assert torch.equal(pooled_out, out)
+    for got, ref in zip(pooled_grads, expected, strict=True):
+        assert torch.equal(got, ref)
+    for slot in slots:
+        assert slot.scales.numel() == 256
+        values = slot.values
+        slot.buffers(15, 16, x.device)
+        assert slot.values is values
+
+
 def test_rowwise_fp8_quantize_edge_cases_no_nan_or_inf():
     torch.manual_seed(7)
     x = torch.randn(8, 64, dtype=torch.bfloat16)
@@ -268,9 +304,9 @@ def test_rowwise_fp8_swiglu_mlp_fwd_bwd_bounded_error(bwd_mode, shape, train_dow
 
 
 def test_end_to_end_protected_stack_loss_drift_under_half_percent():
-    """6-layer pre-RMSNorm residual MLP + CE head with layers [0, 1, 4, 5] in BF16 and [2, 3] in rowwise FP8."""
+    """8-layer pre-RMSNorm residual MLP + CE head with only layers 3 and 4 in rowwise FP8."""
     torch.manual_seed(2026)
-    num_layers, tokens, hidden, inter, vocab = 6, 32, 64, 128, 64
+    num_layers, tokens, hidden, inter, vocab = 8, 32, 64, 128, 64
     in_scale = hidden**-0.5
     down_scale = (2 * num_layers * inter) ** -0.5
 

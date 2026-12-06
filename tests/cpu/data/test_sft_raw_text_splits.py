@@ -3,10 +3,13 @@
 cause behind ``Columns ['seq_lengths'] not in the dataset``, and the test split is mapped for generation only
 when the run generates examples."""
 
+import os
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import datasets
 import pytest
+import torch
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
 from transformers import Qwen3Config
@@ -14,7 +17,7 @@ from transformers import Qwen3Config
 PartialState()
 
 from halo.data.collators.padded import DataCollatorForLanguageModelingWithVarlen
-from scripts.training.sft import _prepare_text_data
+from scripts.training.sft import _configure_sft_allocator, _prepare_text_data
 from tests.common.models import QWEN3_0_6B, TINY_QWEN3_CONFIG
 from tests.common.packed_flash_varlen import VARLEN_KEYS
 from tests.common.tokenizers import load_cached_tokenizer
@@ -22,6 +25,38 @@ from tests.common.tokenizers import load_cached_tokenizer
 _MAX_LENGTH = 64
 _SHORT = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
 _LONG = [{"role": "user", "content": "word " * 400}, {"role": "assistant", "content": "word " * 400}]
+
+
+@pytest.mark.parametrize(
+    ("world_size", "cuda", "override", "enabled"),
+    [
+        (1, True, None, True),
+        (2, True, None, False),
+        (1, False, None, False),
+        (1, True, "PYTORCH_ALLOC_CONF", False),
+        (1, True, "PYTORCH_CUDA_ALLOC_CONF", False),
+    ],
+)
+def test_sft_allocator_default_preserves_overrides(monkeypatch, world_size, cuda, override, enabled):
+    monkeypatch.setattr("scripts.training.sft.launcher_global_world_size", lambda: world_size)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda)
+    configure = Mock()
+    monkeypatch.setattr(torch.cuda.memory, "_set_allocator_settings", configure)
+    monkeypatch.delenv("PYTORCH_ALLOC_CONF", raising=False)
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    if override:
+        monkeypatch.setenv(override, "expandable_segments:False")
+
+    _configure_sft_allocator()
+
+    if enabled:
+        configure.assert_called_once_with("expandable_segments:True")
+        assert os.environ["PYTORCH_ALLOC_CONF"] == "expandable_segments:True"
+        monkeypatch.delenv("PYTORCH_ALLOC_CONF")
+    else:
+        configure.assert_not_called()
+        if override:
+            assert os.environ[override] == "expandable_segments:False"
 
 
 def _args(generate_eval_examples: bool) -> SimpleNamespace:

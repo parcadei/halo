@@ -2,7 +2,9 @@
 """Distributed SFT (text or VLM): the model class follows the checkpoint, the data path the run."""
 
 import logging
+import os
 
+import torch
 from torch.utils.data import IterableDataset
 from trl import SFTConfig
 
@@ -79,7 +81,7 @@ from halo.models.attention.tree import (
 from halo.models.causal_batch import CausalBatchCollator, causal_batch_metadata_enabled
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import agree_probe_across_ranks
-from halo.runtime.ranks import get_global_world_size, is_global_main_process
+from halo.runtime.ranks import get_global_world_size, is_global_main_process, launcher_global_world_size
 from halo.trainers.sft import DistributedSFTTrainer
 from halo.trainers.sft_rules import (
     reject_unsupported_mtp_options,
@@ -90,6 +92,19 @@ from halo.trainers.sft_rules import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _configure_sft_allocator() -> None:
+    if (
+        launcher_global_world_size() == 1
+        and "PYTORCH_ALLOC_CONF" not in os.environ
+        and "PYTORCH_CUDA_ALLOC_CONF" not in os.environ
+        and torch.cuda.is_available()
+    ):
+        # PyTorch may have already read the environment by the time main starts.
+        settings = "expandable_segments:True"
+        torch.cuda.memory._set_allocator_settings(settings)
+        os.environ["PYTORCH_ALLOC_CONF"] = settings
 
 
 def _reject_empty_split(dataset, split: str, max_length: int) -> None:
@@ -294,6 +309,7 @@ def _prepare_vlm_data(
 
 
 def main():
+    _configure_sft_allocator()
     args, sft_config, model_config, dist_args = parse_script_args(
         SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments
     )

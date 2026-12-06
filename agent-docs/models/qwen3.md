@@ -27,6 +27,9 @@ CPU collator. Compacted cross-entropy checks both against the live labels and re
 Dense CUDA graph admission reads the live mask, positions and sequence offsets. Padding and packed document
 resets keep the segmented attention path.
 
+On Hopper, the dense SwiGLU FP8 path leaves the first and last three layers in BF16. The MLP reuses two
+scratch slots for quantized GEMM operands; it allocates separate scratch inside CUDA graph capture.
+
 ### Configs
 
 | Config | Method | Base model |

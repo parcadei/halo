@@ -7,12 +7,12 @@ Tensor Core throughput (opt-out via ``HALO_SM90_ROWWISE_FP8_FAST_ACCUM=0`` for F
 across K-tiles).
 
 Design invariants:
-  * Opt-in via ``HALO_SM90_ROWWISE_FP8=1`` (default ``False`` until speed + parity verified).
+  * Enabled by default; set ``HALO_SM90_ROWWISE_FP8=0`` to opt out.
   * Token-count gate: defaults to ``T >= 8192`` (``HALO_SM90_ROWWISE_FP8_MIN_TOKENS=8192``) so
     small token counts stay on cuBLAS + PDL.
   * Strict layer protection: applies only to interior dense MLP layers
-    ``layer_idx in [keep_first_layers, num_layers - keep_last_layers - 1]`` (default ``[2, N-3]``).
-    Attention, norms, embeddings, LM head, vision towers, and first/last 2 layers always stay
+    ``layer_idx in [keep_first_layers, num_layers - keep_last_layers - 1]`` (default ``[3, N-4]``).
+    Attention, norms, embeddings, LM head, vision towers, and the protected layers stay
     in exact BF16/FP32.
   * Fused forward ``SwiGLU + rowwise FP8 quantize`` (``_fused_swiglu_quant_fp8_kernel``) writes
     ``(act_fp8, act_scale)`` directly from ``(gate, up)`` in one pass without materializing a
@@ -29,6 +29,7 @@ Design invariants:
 from __future__ import annotations
 
 import os
+from threading import local
 from typing import Any
 
 import torch
@@ -60,13 +61,56 @@ _FAST_ACCUM_ENV_VAR = "HALO_SM90_ROWWISE_FP8_FAST_ACCUM"
 _MIN_TOKENS_ENV_VAR = "HALO_SM90_ROWWISE_FP8_MIN_TOKENS"
 _VALID_BWD_MODES = frozenset({"fp8", "dgrad", "bf16"})
 
-DEFAULT_KEEP_FIRST_LAYERS = 2
-DEFAULT_KEEP_LAST_LAYERS = 2
+DEFAULT_KEEP_FIRST_LAYERS = 3
+DEFAULT_KEEP_LAST_LAYERS = 3
 DEFAULT_MIN_TOKENS = 8192
 
 _E4M3_MAX = 448.0
 _SCALE_MIN = 1e-12
 _ALIGN = 16
+_SCRATCH_ROW_ALIGNMENT = 256
+
+_fp8_scratch = local()
+
+
+class _Fp8ScratchSlot:
+    def __init__(self) -> None:
+        self.values: torch.Tensor | None = None
+        self.scales: torch.Tensor | None = None
+
+    def buffers(self, rows: int, cols: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        capacity = ((rows + _SCRATCH_ROW_ALIGNMENT - 1) // _SCRATCH_ROW_ALIGNMENT) * _SCRATCH_ROW_ALIGNMENT
+        if self.values is None or self.values.numel() < capacity * cols:
+            self.values = torch.empty(capacity * cols, device=device, dtype=torch.float8_e4m3fn)
+        if self.scales is None or self.scales.numel() < capacity:
+            self.scales = torch.empty(capacity, device=device, dtype=torch.float32)
+        return self.values[: rows * cols].view(rows, cols), self.scales[:rows].view(rows, 1)
+
+
+def _fp8_scratch_slots(x: torch.Tensor) -> tuple[_Fp8ScratchSlot | None, _Fp8ScratchSlot | None]:
+    if triton is None or not x.is_cuda:
+        return None, None
+    stream = torch.cuda.current_stream(x.device)
+    # Captured addresses must belong to the graph, not the eager stream's arena.
+    with torch.cuda.device(x.device):
+        if torch.cuda.is_current_stream_capturing():
+            return _Fp8ScratchSlot(), _Fp8ScratchSlot()
+    # Each slot is written and consumed on the same stream before its next use.
+    if getattr(_fp8_scratch, "stream", None) != stream:
+        _fp8_scratch.stream = stream
+        _fp8_scratch.slots = _Fp8ScratchSlot(), _Fp8ScratchSlot()
+    return _fp8_scratch.slots
+
+
+def _fp8_quant_buffers(
+    rows: int, cols: int, device: torch.device, scratch: _Fp8ScratchSlot | None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if scratch is not None:
+        return scratch.buffers(rows, cols, device)
+    return (
+        torch.empty((rows, cols), device=device, dtype=torch.float8_e4m3fn),
+        torch.empty((rows, 1), device=device, dtype=torch.float32),
+    )
 
 
 def sm90_rowwise_fp8_enabled() -> bool:
@@ -366,10 +410,11 @@ def _quantize_rowwise_fp8_eager(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch
     return q.contiguous(), scale.contiguous()
 
 
-def _launch_rowwise_fp8_quant(x_contig: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _launch_rowwise_fp8_quant(
+    x_contig: torch.Tensor, scratch: _Fp8ScratchSlot | None
+) -> tuple[torch.Tensor, torch.Tensor]:
     rows, cols = x_contig.shape
-    q = torch.empty((rows, cols), device=x_contig.device, dtype=torch.float8_e4m3fn)
-    scale = torch.empty((rows, 1), device=x_contig.device, dtype=torch.float32)
+    q, scale = _fp8_quant_buffers(rows, cols, x_contig.device, scratch)
     block_k = min(4096, max(128, int(triton.next_power_of_2(cols))))
     num_warps = 8 if block_k >= 2048 else 4
     _rowwise_fp8_quant_kernel[(rows,)](
@@ -388,11 +433,12 @@ def _launch_rowwise_fp8_quant(x_contig: torch.Tensor) -> tuple[torch.Tensor, tor
     return q, scale
 
 
-def _launch_colwise_fp8_quant(x_contig: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _launch_colwise_fp8_quant(
+    x_contig: torch.Tensor, scratch: _Fp8ScratchSlot | None
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize columns of contiguous ``x_contig[N, M]`` into row-major ``(q[M, N], scale[M, 1])``."""
     n_rows, m_cols = x_contig.shape
-    q = torch.empty((m_cols, n_rows), device=x_contig.device, dtype=torch.float8_e4m3fn)
-    scale = torch.empty((m_cols, 1), device=x_contig.device, dtype=torch.float32)
+    q, scale = _fp8_quant_buffers(m_cols, n_rows, x_contig.device, scratch)
     block_m = 32 if m_cols <= 4096 else 64
     block_n = 128
     num_warps = 4 if block_m == 32 else 8
@@ -415,7 +461,9 @@ def _launch_colwise_fp8_quant(x_contig: torch.Tensor) -> tuple[torch.Tensor, tor
     return q, scale
 
 
-def quantize_rowwise_fp8(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def quantize_rowwise_fp8(
+    x_2d: torch.Tensor, *, _scratch: _Fp8ScratchSlot | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize a 2D tensor ``[M, K]`` rowwise into ``(q_fp8 [M, K], scale_fp32 [M, 1])``.
 
     When ``x_2d`` is a transposed view of a contiguous ``[K, M]`` CUDA tensor (``x_2d.t().is_contiguous()``),
@@ -423,22 +471,23 @@ def quantize_rowwise_fp8(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
     """
     if triton is not None and x_2d.is_cuda and x_2d.numel() > 0:
         if x_2d.is_contiguous():
-            return _launch_rowwise_fp8_quant(x_2d)
+            return _launch_rowwise_fp8_quant(x_2d, _scratch)
         x_t = x_2d.t()
         if x_t.is_contiguous():
-            return _launch_colwise_fp8_quant(x_t)
-        return _launch_rowwise_fp8_quant(x_2d.contiguous())
+            return _launch_colwise_fp8_quant(x_t, _scratch)
+        return _launch_rowwise_fp8_quant(x_2d.contiguous(), _scratch)
     return _quantize_rowwise_fp8_eager(x_2d.contiguous())
 
 
-def fused_swiglu_quantize_rowwise_fp8(gate: torch.Tensor, up: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def fused_swiglu_quantize_rowwise_fp8(
+    gate: torch.Tensor, up: torch.Tensor, *, _scratch: _Fp8ScratchSlot | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused ``silu(gate) * up`` + rowwise FP8 quantize without materializing a BF16 ``act`` buffer."""
     gate_c = gate.contiguous()
     up_c = up.contiguous()
     if triton is not None and gate_c.is_cuda and gate_c.numel() > 0:
         rows, cols = gate_c.shape
-        q = torch.empty((rows, cols), device=gate_c.device, dtype=torch.float8_e4m3fn)
-        scale = torch.empty((rows, 1), device=gate_c.device, dtype=torch.float32)
+        q, scale = _fp8_quant_buffers(rows, cols, gate_c.device, _scratch)
         block_k = min(4096, max(128, int(triton.next_power_of_2(cols))))
         num_warps = 8 if block_k >= 2048 else 4
         _fused_swiglu_quant_fp8_kernel[(rows,)](
@@ -461,14 +510,15 @@ def fused_swiglu_quantize_rowwise_fp8(gate: torch.Tensor, up: torch.Tensor) -> t
     return _quantize_rowwise_fp8_eager(act)
 
 
-def fused_swiglu_colwise_quantize_fp8(gate: torch.Tensor, up: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def fused_swiglu_colwise_quantize_fp8(
+    gate: torch.Tensor, up: torch.Tensor, *, _scratch: _Fp8ScratchSlot | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused ``(silu(gate) * up)^T`` + rowwise FP8 quantize for ``dW_down`` without BF16 ``act`` or transpose copies."""
     gate_c = gate.contiguous()
     up_c = up.contiguous()
     if triton is not None and gate_c.is_cuda and gate_c.numel() > 0:
         n_rows, m_cols = gate_c.shape
-        q = torch.empty((m_cols, n_rows), device=gate_c.device, dtype=torch.float8_e4m3fn)
-        scale = torch.empty((m_cols, 1), device=gate_c.device, dtype=torch.float32)
+        q, scale = _fp8_quant_buffers(m_cols, n_rows, gate_c.device, _scratch)
         block_m = 32 if m_cols <= 4096 else 64
         block_n = 128
         num_warps = 4 if block_m == 32 else 8
@@ -574,15 +624,15 @@ class _Sm90RowwiseFp8SwiGLUMLP(torch.autograd.Function):
         x_2d = x.reshape(-1, orig_shape[-1]).contiguous()
         out_dtype = x.dtype
 
-        x_fp8, sx = quantize_rowwise_fp8(x_2d)
-        wg_fp8, swg = quantize_rowwise_fp8(w_gate)
-        wu_fp8, swu = quantize_rowwise_fp8(w_up)
-
+        lhs, rhs = _fp8_scratch_slots(x_2d)
+        x_fp8, sx = quantize_rowwise_fp8(x_2d, _scratch=lhs)
+        wg_fp8, swg = quantize_rowwise_fp8(w_gate, _scratch=rhs)
         gate = _scaled_mm_rowwise(x_fp8, sx, wg_fp8, swg, out_dtype=out_dtype, use_fast_accum=use_fast_accum)
+        wu_fp8, swu = quantize_rowwise_fp8(w_up, _scratch=rhs)
         up = _scaled_mm_rowwise(x_fp8, sx, wu_fp8, swu, out_dtype=out_dtype, use_fast_accum=use_fast_accum)
 
-        act_fp8, sact = fused_swiglu_quantize_rowwise_fp8(gate, up)
-        wd_fp8, swd = quantize_rowwise_fp8(w_down)
+        act_fp8, sact = fused_swiglu_quantize_rowwise_fp8(gate, up, _scratch=lhs)
+        wd_fp8, swd = quantize_rowwise_fp8(w_down, _scratch=rhs)
         out = _scaled_mm_rowwise(act_fp8, sact, wd_fp8, swd, out_dtype=out_dtype, use_fast_accum=use_fast_accum)
 
         ctx.save_for_backward(x_2d, gate, up, w_gate, w_up, w_down)
@@ -601,13 +651,14 @@ class _Sm90RowwiseFp8SwiGLUMLP(torch.autograd.Function):
         dtype = dy.dtype
         use_fp8_dgrad = bwd_mode in ("fp8", "dgrad")
         use_fp8_wgrad = bwd_mode == "fp8"
+        lhs, rhs = _fp8_scratch_slots(dy) if use_fp8_dgrad else (None, None)
 
         dx = dw_gate = dw_up = dw_down = None
 
         if needs_wd:
             if use_fp8_wgrad:
-                dyt_fp8, sdyt = quantize_rowwise_fp8(dy.t())
-                actt_fp8, sactt = fused_swiglu_colwise_quantize_fp8(gate, up)
+                dyt_fp8, sdyt = quantize_rowwise_fp8(dy.t(), _scratch=rhs)
+                actt_fp8, sactt = fused_swiglu_colwise_quantize_fp8(gate, up, _scratch=lhs)
                 dw_down = _scaled_mm_rowwise(
                     dyt_fp8, sdyt, actt_fp8, sactt, out_dtype=w_down.dtype, use_fast_accum=use_fast_accum
                 )
@@ -617,8 +668,8 @@ class _Sm90RowwiseFp8SwiGLUMLP(torch.autograd.Function):
 
         if needs_x or needs_wg or needs_wu:
             if use_fp8_dgrad:
-                dy_fp8, sdy = quantize_rowwise_fp8(dy)
-                wdt_fp8, swdt = quantize_rowwise_fp8(w_down.t())
+                dy_fp8, sdy = quantize_rowwise_fp8(dy, _scratch=lhs)
+                wdt_fp8, swdt = quantize_rowwise_fp8(w_down.t(), _scratch=rhs)
                 d_act = _scaled_mm_rowwise(dy_fp8, sdy, wdt_fp8, swdt, out_dtype=dtype, use_fast_accum=use_fast_accum)
             else:
                 d_act = dy @ w_down
@@ -627,13 +678,14 @@ class _Sm90RowwiseFp8SwiGLUMLP(torch.autograd.Function):
 
             if needs_x:
                 if use_fp8_dgrad:
-                    dg_fp8, sdg = quantize_rowwise_fp8(d_gate)
-                    wgt_fp8, swgt = quantize_rowwise_fp8(w_gate.t())
-                    du_fp8, sdu = quantize_rowwise_fp8(d_up)
-                    wut_fp8, swut = quantize_rowwise_fp8(w_up.t())
-                    dx_2d = _scaled_mm_rowwise(
+                    dg_fp8, sdg = quantize_rowwise_fp8(d_gate, _scratch=lhs)
+                    wgt_fp8, swgt = quantize_rowwise_fp8(w_gate.t(), _scratch=rhs)
+                    dx_gate = _scaled_mm_rowwise(
                         dg_fp8, sdg, wgt_fp8, swgt, out_dtype=x_2d.dtype, use_fast_accum=use_fast_accum
-                    ) + _scaled_mm_rowwise(
+                    )
+                    du_fp8, sdu = quantize_rowwise_fp8(d_up, _scratch=lhs)
+                    wut_fp8, swut = quantize_rowwise_fp8(w_up.t(), _scratch=rhs)
+                    dx_2d = dx_gate + _scaled_mm_rowwise(
                         du_fp8, sdu, wut_fp8, swut, out_dtype=x_2d.dtype, use_fast_accum=use_fast_accum
                     )
                 else:
@@ -642,14 +694,14 @@ class _Sm90RowwiseFp8SwiGLUMLP(torch.autograd.Function):
 
             if needs_wg or needs_wu:
                 if use_fp8_wgrad:
-                    xt_fp8, sxt = quantize_rowwise_fp8(x_2d.t())
+                    xt_fp8, sxt = quantize_rowwise_fp8(x_2d.t(), _scratch=rhs)
                     if needs_wg:
-                        dgt_fp8, sdgt = quantize_rowwise_fp8(d_gate.t())
+                        dgt_fp8, sdgt = quantize_rowwise_fp8(d_gate.t(), _scratch=lhs)
                         dw_gate = _scaled_mm_rowwise(
                             dgt_fp8, sdgt, xt_fp8, sxt, out_dtype=w_gate.dtype, use_fast_accum=use_fast_accum
                         )
                     if needs_wu:
-                        dut_fp8, sdut = quantize_rowwise_fp8(d_up.t())
+                        dut_fp8, sdut = quantize_rowwise_fp8(d_up.t(), _scratch=lhs)
                         dw_up = _scaled_mm_rowwise(
                             dut_fp8, sdut, xt_fp8, sxt, out_dtype=w_up.dtype, use_fast_accum=use_fast_accum
                         )
