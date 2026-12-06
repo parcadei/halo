@@ -308,9 +308,10 @@ def _is_sonic_ep_moe_eligible(experts: nn.Module | None, hidden_states: torch.Te
 
 
 def _is_fused_fork_eligible(layer: nn.Module, hidden_states: torch.Tensor) -> bool:
+    # BF16 routing needs both upstream scale roundings and top-k on FP32 probabilities.
     if (
         not getattr(layer, "enable_moe_block", False)
-        or hidden_states.dtype not in FUSED_GEMMA4_DTYPES
+        or hidden_states.dtype != torch.float32
         or not _is_plain_gemma4_rms_norm(getattr(layer, "post_attention_layernorm", None), with_scale=True)
         or not _is_plain_gemma4_rms_norm(getattr(layer, "pre_feedforward_layernorm", None), with_scale=True)
         or not _is_plain_gemma4_rms_norm(getattr(layer, "pre_feedforward_layernorm_2", None), with_scale=True)

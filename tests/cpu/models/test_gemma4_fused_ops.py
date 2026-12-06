@@ -1300,6 +1300,48 @@ def _patched_upstream_gemma4():
             cls.forward = fn
 
 
+def test_bf16_decoder_routes_by_probabilities_before_topk(monkeypatch):
+    torch.manual_seed(11)
+    cfg = _tiny_moe_gemma4_text_config()
+    layer = upstream_gemma4.Gemma4TextDecoderLayer(cfg, 0).to(torch.bfloat16)
+    inputs = torch.zeros(1, 2, cfg.hidden_size, dtype=torch.bfloat16)
+    inputs[..., 0] = 1
+    positions = upstream_gemma4.Gemma4TextRotaryEmbedding(cfg)(
+        inputs, torch.arange(2).unsqueeze(0), layer_type="sliding_attention"
+    )
+    tied = torch.zeros(cfg.num_experts).topk(cfg.top_k_experts).indices.tolist()
+    favored = next(expert for expert in range(cfg.num_experts) if expert not in tied)
+    with torch.no_grad():
+        layer.self_attn.o_proj.weight.zero_()
+        layer.router.proj.weight.zero_()
+        layer.router.proj.weight[favored, 0] = 2**-27
+        for weight in layer.experts.parameters():
+            weight.normal_(0.0, 0.1)
+
+    # Use the CUDA router's operation order on CPU. Tiny nonzero logits tie after FP32 softmax.
+    def logit_topk(scores, scale, *, top_k):
+        logits, indices = scores.topk(top_k, dim=-1)
+        return logits.float().softmax(dim=-1) * scale[indices], indices
+
+    monkeypatch.setattr(gemma4_family, "gemma4_router_topk_softmax_scale", logit_topk)
+    monkeypatch.setattr(gemma4_family, "_is_plain_gemma4_mlp", lambda *_: False)
+    monkeypatch.setattr(gemma4_family, "_is_fused_merge_eligible", lambda *_: False)
+    monkeypatch.setattr(kernel_warmups, "_warmups", [])
+
+    def loss_and_grad_norm():
+        output = layer(inputs, shared_kv_states={}, position_embeddings=positions)
+        loss = F.cross_entropy(output.float().flatten(0, 1), torch.tensor([0, 1]))
+        grads = torch.autograd.grad(loss, tuple(layer.parameters()))
+        return torch.stack((loss, torch.cat([grad.float().flatten() for grad in grads]).norm()))
+
+    expected = loss_and_grad_norm()
+    with _patched_upstream_gemma4():
+        actual = loss_and_grad_norm()
+    torch.testing.assert_close(
+        actual, expected, rtol=0, atol=0, msg=lambda msg: f"loss and grad norm: {actual} vs {expected}\n{msg}"
+    )
+
+
 def test_gemma4_patched_decoder_layer_and_attention_match_upstream(monkeypatch):
     """Patched Gemma4TextDecoderLayer and Gemma4TextAttention match unpatched upstream outputs and every parameter
     gradient on both sliding and k_eq_v global layers, preserve GradientCheckpointingLayer, and respect hook/DTensor
