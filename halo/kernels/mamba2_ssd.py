@@ -474,6 +474,8 @@ if triton is not None and tl is not None:
         b = pid_bh // H
         h = pid_bh % H
         pn_offs = pid_pn * BLOCK_PN + tl.arange(0, BLOCK_PN)
+        if PN % 8 == 0:
+            pn_offs = tl.max_contiguous(tl.multiple_of(pn_offs, 8), 8)
         in_pn = pn_offs < PN
 
         nchunks_i64 = tl.full((), 0, dtype=tl.int64) + nchunks
@@ -518,6 +520,8 @@ if triton is not None and tl is not None:
         b = pid_bh // H
         h = pid_bh % H
         pn_offs = pid_pn * BLOCK_PN + tl.arange(0, BLOCK_PN)
+        if PN % 8 == 0:
+            pn_offs = tl.max_contiguous(tl.multiple_of(pn_offs, 8), 8)
         in_pn = pn_offs < PN
 
         nchunks_i64 = tl.full((), 0, dtype=tl.int64) + nchunks

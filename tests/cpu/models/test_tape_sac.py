@@ -5,6 +5,7 @@ dynamic token-count rescaling, emergency OOM brake, Tier-1 cheap-op replay exact
 from __future__ import annotations
 
 import types
+from dataclasses import replace
 
 import pytest
 import torch
@@ -130,6 +131,22 @@ def test_pareto_knapsack_prefers_high_ms_per_byte_layers_deterministically():
     assert solve_tape_sac_policy(cal, layer_types) == (tiers, used)
 
 
+def test_laminar_dp_trades_one_mamba_layer_for_gqa_and_moe(monkeypatch):
+    layers = ("linear_attention", "full_attention", "moe")
+    cal = replace(
+        _nemotron_calibration(),
+        layer_input_bytes=0,
+        recompute_bytes_by_type=dict(zip(layers, (10, 6, 6), strict=True)),
+        fwd_us_by_type=dict(zip(layers, (10, 6, 5), strict=True)),
+    )
+    monkeypatch.setattr(ts, "available_activation_budget", lambda _: 12)
+    assert solve_tape_sac_policy(cal, layers) == ((TIER_0, TIER_F, TIER_F), 10)
+
+    opt_in = replace(cal, laminar_dp=True)
+    assert solve_tape_sac_policy(opt_in, layers) == ((TIER_F, TIER_0, TIER_0), 12)
+    assert solve_tape_sac_policy(opt_in, layers, emergency_fallback=True) == ((TIER_F,) * 3, 0)
+
+
 def test_world_max_reduction_produces_identical_policy_across_asymmetric_ranks(monkeypatch):
     """Simulate 8 EP ranks with skewed peak allocations and verify reduce_calibration_across_ranks yields identical
     policies on every rank."""
@@ -160,6 +177,13 @@ def test_world_max_reduction_produces_identical_policy_across_asymmetric_ranks(m
     assert all(p == policies[0] for p in policies)
     # Must reflect worst-case rank 7 peak (65.5 GiB).
     assert reduced[0].peak_alloc == rank_cals[7].peak_alloc
+
+    def _mixed_modes(vec, op=None):
+        vec[-2] = 1  # Another rank opted in; the minimum remains zero.
+
+    monkeypatch.setattr(ts.dist, "all_reduce", _mixed_modes)
+    with pytest.raises(ValueError, match="HALO_TAPE_SAC_LAMINAR_DP"):
+        ts.reduce_calibration_across_ranks(rank_cals[0], torch.device("cpu"))
 
 
 def test_tier1_saved_tensors_replay_matches_exact_gradients_for_relu2_and_rms_norm():

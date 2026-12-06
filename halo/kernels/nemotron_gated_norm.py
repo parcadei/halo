@@ -9,6 +9,8 @@ import torch.nn.functional as F
 from torch import nn
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.pdl import pdl_launch_kwargs, warm_triton_pdl
+
 try:
     import triton
     import triton.language as tl
@@ -81,6 +83,7 @@ if triton is not None and tl is not None:
         BLOCK: tl.constexpr,
         SINGLE_BLOCK: tl.constexpr,
         HAS_GATE: tl.constexpr,
+        USE_PDL: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
         group = tl.program_id(1).to(tl.int64)
@@ -90,6 +93,10 @@ if triton is not None and tl is not None:
         g_row = row * stride_gate + col_base
         y_row = row * stride_y + col_base
         rstd_idx = row * NUM_GROUPS + group
+
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
+            tl.extra.cuda.gdc_launch_dependents()
 
         if SINGLE_BLOCK:
             cols = tl.arange(0, BLOCK)
@@ -153,6 +160,7 @@ if triton is not None and tl is not None:
         BLOCK: tl.constexpr,
         SINGLE_BLOCK: tl.constexpr,
         HAS_GATE: tl.constexpr,
+        USE_PDL: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
         group = tl.program_id(1).to(tl.int64)
@@ -163,8 +171,12 @@ if triton is not None and tl is not None:
         do_row = row * stride_dout + col_base
         dx_row = row * stride_dx + col_base
         dg_row = row * stride_dgate + col_base
-        rstd = tl.load(rstd_ptr + row * NUM_GROUPS + group, mask=in_row, other=0.0)
 
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
+            tl.extra.cuda.gdc_launch_dependents()
+
+        rstd = tl.load(rstd_ptr + row * NUM_GROUPS + group, mask=in_row, other=0.0)
         if SINGLE_BLOCK:
             cols = tl.arange(0, BLOCK)
             in_col = in_row & (cols < GROUP_SIZE)
@@ -244,6 +256,7 @@ if triton is not None and tl is not None:
         GROUP_SIZE: tl.constexpr,
         BLOCK_DW: tl.constexpr,
         HAS_GATE: tl.constexpr,
+        USE_PDL: tl.constexpr,
     ):
         chunk_id = tl.program_id(0).to(tl.int64)
         group = tl.program_id(1).to(tl.int64)
@@ -256,6 +269,10 @@ if triton is not None and tl is not None:
         col_base = group * GROUP_SIZE
         row_start = tl.minimum(chunk_id * rpc_i64, n_rows_i64)
         row_end = tl.minimum(row_start + rpc_i64, n_rows_i64)
+
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
+            tl.extra.cuda.gdc_launch_dependents()
 
         dw_acc = tl.zeros((BLOCK_DW,), dtype=tl.float32)
         for row in range(row_start, row_end):
@@ -314,6 +331,7 @@ class _NemotronGatedRMSNorm(torch.autograd.Function):
             SINGLE_BLOCK=single_block,
             HAS_GATE=has_gate,
             num_warps=warps,
+            **pdl_launch_kwargs(x2d.device),
         )
 
         ctx.save_for_backward(x2d, weight_c, gate2d if has_gate else None, rstd)
@@ -361,6 +379,7 @@ class _NemotronGatedRMSNorm(torch.autograd.Function):
             SINGLE_BLOCK=single_block,
             HAS_GATE=has_gate,
             num_warps=warps,
+            **pdl_launch_kwargs(x2d.device),
         )
 
         dweight = None
@@ -385,6 +404,7 @@ class _NemotronGatedRMSNorm(torch.autograd.Function):
                 BLOCK_DW=block_dw,
                 HAS_GATE=has_gate,
                 num_warps=4,
+                **pdl_launch_kwargs(x2d.device),
             )
             dweight = dw_partial.sum(dim=0).to(weight_c.dtype)
 
@@ -453,6 +473,7 @@ def warm_nemotron_gated_rms_norm_kernels(
     w_dtype = dtype if weight_dtype is None else weight_dtype
     if w_dtype not in _SUPPORTED_DTYPES or group_size < 1 or hidden_size % group_size != 0:
         return
+    warm_triton_pdl(device)
     with (
         torch.inference_mode(False),
         torch.enable_grad(),

@@ -6,12 +6,16 @@ stays under its per-token memory bar."""
 import functools
 import statistics
 import time
+from unittest.mock import patch
 
 import torch
 from torch.utils.checkpoint import checkpoint
 from transformers import NemotronHConfig
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
+from halo.kernels.fused_relu2 import fused_relu2
+from halo.kernels.nemotron_gated_norm import nemotron_gated_rms_norm
+from halo.kernels.pdl import pdl_launch_kwargs, warm_triton_pdl
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.nemotron_cuda_graphs import NemotronMambaGraphRunner
@@ -255,6 +259,43 @@ def _layer_milliseconds(device: torch.device, lengths: tuple[int, ...] | None) -
     return statistics.median(times[1:])
 
 
+def test_pdl_matches_normal_launches_in_cuda_graph(device: torch.device) -> None:
+    if torch.cuda.get_device_capability(device)[0] < 9:
+        return
+    generator = torch.Generator(device=device).manual_seed(_SEED)
+    width = 1153
+    x = torch.randn(3, width, device=device, dtype=torch.bfloat16, generator=generator, requires_grad=True)
+    gate = torch.randn(x.shape, device=device, dtype=x.dtype, generator=generator, requires_grad=True)
+    weight = torch.ones(width, device=device, dtype=x.dtype, requires_grad=True)
+    grad = torch.randn(x.shape, device=device, dtype=x.dtype, generator=generator)
+
+    def forward_backward():
+        out = nemotron_gated_rms_norm(fused_relu2(x), weight, gate, width)
+        return out, *torch.autograd.grad(out, (x, weight, gate), grad)
+
+    with patch.dict("os.environ", {"HALO_TRITON_PDL": "0"}):
+        expected = forward_backward()
+    with patch.dict("os.environ", {"HALO_TRITON_PDL": "1"}):
+        warm_triton_pdl(device)
+        assert pdl_launch_kwargs(device).get("launch_pdl") is True
+        for result, reference in zip(forward_backward(), expected, strict=True):
+            torch.testing.assert_close(result, reference, rtol=0, atol=0)
+        torch.cuda.synchronize(device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = forward_backward()
+
+        for shift in (0, 1):
+            if shift:
+                with torch.no_grad():
+                    x.add_(1)
+                with patch.dict("os.environ", {"HALO_TRITON_PDL": "0"}):
+                    expected = forward_backward()
+            graph.replay()
+            for result, reference in zip(captured, expected, strict=True):
+                torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+
 @gpu_test_main(exact_world_size=1, prefix="nemotron_mamba_mixer")
 def run(ctx):
     stock_scan = nemotron_modeling.mamba2_chunk_scan
@@ -262,6 +303,7 @@ def run(ctx):
     apply_nemotron_h_patches()
     device = ctx.device
     checks: dict[str, bool] = {}
+    record_check(checks, "pdl_cuda_graph_parity", lambda: test_pdl_matches_normal_launches_in_cuda_graph(device))
     record_check(checks, "the_conv_kernel_runs", lambda: test_the_conv_kernel_runs(device))
     record_check(
         checks, "cuda_graph_replays_bf16_loss_forward", lambda: test_cuda_graph_replays_bf16_loss_forward(device)

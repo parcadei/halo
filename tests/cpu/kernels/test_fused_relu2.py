@@ -151,11 +151,31 @@ def test_fused_relu2_triton_kernels_satisfy_static_safety_invariants():
                         names = [elt.value for elt in kw.value.elts if isinstance(elt, ast.Constant)]
                         unknown = set(names) - param_names
                         assert not unknown, f"{node.name} lists unknown {kw.arg}: {unknown}"
-                # Every `if` inside a Triton kernel must use an explicit comparison or constexpr, never a bare int name.
+                constexpr = {
+                    arg.arg
+                    for arg in node.args.args
+                    if ast.unparse(arg.annotation or ast.Constant(None)) == "tl.constexpr"
+                }
                 for sub in ast.walk(node):
                     if isinstance(sub, ast.If):
-                        assert isinstance(sub.test, ast.Compare), f"{node.name}:{sub.lineno} non-compare if predicate"
+                        assert isinstance(sub.test, ast.Compare) or (
+                            isinstance(sub.test, ast.Name) and sub.test.id in constexpr
+                        ), f"{node.name}:{sub.lineno} non-compare, non-constexpr if predicate"
     assert jit_kernels == 2
+
+
+@pytest.mark.parametrize(("module", "kernel_count"), [("fused_relu2", 2), ("nemotron_gated_norm", 3)])
+def test_pdl_kernels_wait_before_global_io(module, kernel_count):
+    tree = ast.parse((REPO_ROOT / "halo/kernels" / f"{module}.py").read_text(encoding="utf-8"))
+    kernels = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef) or not any(arg.arg == "USE_PDL" for arg in node.args.args):
+            continue
+        kernels += 1
+        calls = {(ast.unparse(call.func), call.lineno) for call in ast.walk(node) if isinstance(call, ast.Call)}
+        (wait,) = [line for name, line in calls if name == "tl.extra.cuda.gdc_wait"]
+        assert all(wait < line for name, line in calls if name in {"tl.load", "tl.store"})
+    assert kernels == kernel_count
 
 
 if __name__ == "__main__":

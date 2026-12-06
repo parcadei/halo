@@ -8,6 +8,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.pdl import pdl_launch_kwargs, warm_triton_pdl
 from halo.models.tape_sac import register_tape_sac_replay
 
 try:
@@ -39,6 +40,7 @@ if triton is not None and tl is not None:
         y_ptr,
         n_elements,
         BLOCK_SIZE: tl.constexpr,
+        USE_PDL: tl.constexpr,
     ):
         pid = tl.program_id(0).to(tl.int64)
         n_i64 = tl.full((), 0, dtype=tl.int64) + n_elements
@@ -46,6 +48,9 @@ if triton is not None and tl is not None:
         offs = base + tl.max_contiguous(tl.arange(0, BLOCK_SIZE), BLOCK_SIZE).to(tl.int64)
         bulk = tl.multiple_of(n_i64 - n_i64 % 8, 8)
         mask = offs < bulk
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
+            tl.extra.cuda.gdc_launch_dependents()
         x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         r = tl.where(x <= 0.0, 0.0, x)
         tl.store(y_ptr + offs, (r * r).to(y_ptr.dtype.element_ty), mask=mask)
@@ -64,6 +69,7 @@ if triton is not None and tl is not None:
         dx_ptr,
         n_elements,
         BLOCK_SIZE: tl.constexpr,
+        USE_PDL: tl.constexpr,
     ):
         pid = tl.program_id(0).to(tl.int64)
         n_i64 = tl.full((), 0, dtype=tl.int64) + n_elements
@@ -71,6 +77,9 @@ if triton is not None and tl is not None:
         offs = base + tl.max_contiguous(tl.arange(0, BLOCK_SIZE), BLOCK_SIZE).to(tl.int64)
         bulk = tl.multiple_of(n_i64 - n_i64 % 8, 8)
         mask = offs < bulk
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
+            tl.extra.cuda.gdc_launch_dependents()
         x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         dout = tl.load(dout_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         dx = tl.where(x <= 0.0, 0.0, (2.0 * x) * dout)
@@ -91,7 +100,9 @@ class _FusedReLU2(torch.autograd.Function):
         y = torch.empty_like(x)
         n_elements = x.numel()
         grid = (triton.cdiv(n_elements, _BLOCK_SIZE),)
-        _relu2_fwd_kernel[grid](x, y, n_elements, BLOCK_SIZE=_BLOCK_SIZE, num_warps=_NUM_WARPS)
+        _relu2_fwd_kernel[grid](
+            x, y, n_elements, BLOCK_SIZE=_BLOCK_SIZE, num_warps=_NUM_WARPS, **pdl_launch_kwargs(x.device)
+        )
         ctx.save_for_backward(x)
         return y
 
@@ -109,7 +120,9 @@ class _FusedReLU2(torch.autograd.Function):
         dx = torch.empty_like(x)
         n_elements = x.numel()
         grid = (triton.cdiv(n_elements, _BLOCK_SIZE),)
-        _relu2_bwd_kernel[grid](x, dout, dx, n_elements, BLOCK_SIZE=_BLOCK_SIZE, num_warps=_NUM_WARPS)
+        _relu2_bwd_kernel[grid](
+            x, dout, dx, n_elements, BLOCK_SIZE=_BLOCK_SIZE, num_warps=_NUM_WARPS, **pdl_launch_kwargs(x.device)
+        )
         return dx
 
 
@@ -124,7 +137,9 @@ def fused_relu2_fwd(x: torch.Tensor) -> torch.Tensor:
         y = torch.empty_like(x)
         n_elements = x.numel()
         grid = (triton.cdiv(n_elements, _BLOCK_SIZE),)
-        _relu2_fwd_kernel[grid](x, y, n_elements, BLOCK_SIZE=_BLOCK_SIZE, num_warps=_NUM_WARPS)
+        _relu2_fwd_kernel[grid](
+            x, y, n_elements, BLOCK_SIZE=_BLOCK_SIZE, num_warps=_NUM_WARPS, **pdl_launch_kwargs(x.device)
+        )
         return y
     return fused_relu2_eager(x)
 
@@ -156,6 +171,7 @@ def warm_fused_relu2_kernels(
     """Compile forward and backward ``ReLU^2`` Triton kernels on ``device`` for ``dtypes``. Rank-local."""
     if triton is None or tl is None or device.type != "cuda" or not torch.cuda.is_available():
         return
+    warm_triton_pdl(device)
     with (
         torch.inference_mode(False),
         torch.enable_grad(),

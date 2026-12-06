@@ -79,6 +79,7 @@ _OFFLOAD_BYTES_RATIO: dict[str, float] = {
 
 # Conservative Tier-1 activation retention factors (after evicting norm / ReLU^2 outputs) and replay compute factors.
 _BLOCK_TYPES = ("linear_attention", "full_attention", "moe", "mlp")
+_HYBRID_BLOCK_TYPES = frozenset(("linear_attention", "full_attention", "moe"))
 _TIER1_BYTES_RATIO: dict[str, float] = {
     "linear_attention": 0.90,
     "full_attention": 0.90,
@@ -515,6 +516,7 @@ class TapeSACCalibration:
     fwd_us_by_type: dict[str, int]
     pcie_bw_bytes_per_ms: int = 0
     host_pinned_budget_bytes: int = 0
+    laminar_dp: bool = False
 
 
 def available_activation_budget(cal: TapeSACCalibration) -> int:
@@ -531,6 +533,32 @@ def available_activation_budget(cal: TapeSACCalibration) -> int:
     return max(0, budget_alloc - baseline)
 
 
+@functools.lru_cache(maxsize=8)
+def _solve_heterogeneous_tiers(
+    prices: tuple[tuple[int, int, int, int], ...], budget: int
+) -> tuple[tuple[int, ...], int]:
+    """Maximize saved microseconds within the byte budget across nested tiers."""
+    frontier: dict[int, tuple[int, tuple[int, ...]]] = {0: (0, ())}
+    for bytes_t0, bytes_t1, us_t0, us_t1 in prices:
+        next_states: dict[int, tuple[int, tuple[int, ...]]] = {}
+        for used, (saved, plan) in frontier.items():
+            for tier, cost, gain in ((TIER_0, bytes_t0, us_t0), (TIER_1, bytes_t1, us_t1), (TIER_F, 0, 0)):
+                extra = used + cost
+                value = saved + gain
+                if extra <= budget and value > next_states.get(extra, (-1, ()))[0]:
+                    next_states[extra] = (value, (*plan, tier))
+
+        # A cheaper prefix saving as much time can take every suffix the dearer prefix can.
+        frontier = {}
+        best_saved = -1
+        for extra, state in sorted(next_states.items()):
+            if state[0] > best_saved:
+                frontier[extra] = state
+                best_saved = state[0]
+    used = next(reversed(frontier))
+    return frontier[used][1], used
+
+
 def solve_tape_sac_policy(
     cal: TapeSACCalibration,
     layer_types: Sequence[str],
@@ -538,7 +566,7 @@ def solve_tape_sac_policy(
     current_tokens: int | None = None,
     emergency_fallback: bool = False,
 ) -> tuple[tuple[int, ...], int]:
-    """Deterministic Pareto knapsack mapping each layer index to ``TIER_0``, ``TIER_1``, or ``TIER_F``.
+    """Deterministic tier assignment under the calibrated activation budget.
     Returns ``(tiers, predicted_extra_bytes)``."""
     n_layers = len(layer_types)
     if emergency_fallback or n_layers == 0:
@@ -577,31 +605,35 @@ def solve_tape_sac_policy(
     if total_t0 <= avail:
         return (TIER_0,) * n_layers, total_t0
 
-    tiers = [TIER_F] * n_layers
-    used = 0
+    if cal.laminar_dp and set(layer_types) == _HYBRID_BLOCK_TYPES:
+        plan, used = _solve_heterogeneous_tiers(tuple(zip(bytes_t0, bytes_t1, us_t0, us_t1, strict=True)), avail)
+        tiers = list(plan)
+    else:
+        tiers = [TIER_F] * n_layers
+        used = 0
 
-    # Stage 1: Promote Tier-F -> Tier-1 in descending compute-saved-per-byte order (deterministic tie-break on index).
-    order_t1 = sorted(
-        range(n_layers),
-        key=lambda i: (us_t1[i] / max(bytes_t1[i], 1), -i),
-        reverse=True,
-    )
-    for i in order_t1:
-        if used + bytes_t1[i] <= avail:
-            tiers[i] = TIER_1
-            used += bytes_t1[i]
+        # Stage 1: Promote Tier-F -> Tier-1 in descending compute-saved-per-byte order (deterministic tie-break on index).
+        order_t1 = sorted(
+            range(n_layers),
+            key=lambda i: (us_t1[i] / max(bytes_t1[i], 1), -i),
+            reverse=True,
+        )
+        for i in order_t1:
+            if used + bytes_t1[i] <= avail:
+                tiers[i] = TIER_1
+                used += bytes_t1[i]
 
-    # Stage 2: With remaining headroom, promote Tier-1 -> Tier-0 to drop replay overhead.
-    order_t0 = sorted(
-        (i for i in range(n_layers) if tiers[i] == TIER_1),
-        key=lambda i: ((us_t0[i] - us_t1[i]) / max(bytes_t0[i] - bytes_t1[i], 1), -i),
-        reverse=True,
-    )
-    for i in order_t0:
-        extra = bytes_t0[i] - bytes_t1[i]
-        if used + extra <= avail:
-            tiers[i] = TIER_0
-            used += extra
+        # Stage 2: With remaining headroom, promote Tier-1 -> Tier-0 to drop replay overhead.
+        order_t0 = sorted(
+            (i for i in range(n_layers) if tiers[i] == TIER_1),
+            key=lambda i: ((us_t0[i] - us_t1[i]) / max(bytes_t0[i] - bytes_t1[i], 1), -i),
+            reverse=True,
+        )
+        for i in order_t0:
+            extra = bytes_t0[i] - bytes_t1[i]
+            if used + extra <= avail:
+                tiers[i] = TIER_0
+                used += extra
 
     # Stage 3: Promote remaining Tier-F layers to slack-bounded PCIe Gen5 TIER_OFFLOAD when DMA fits strictly
     # inside 85% of layer compute time and both HBM (residual + 2-slot ring) and host pinned RAM stay in budget.
@@ -730,8 +762,7 @@ def reduce_calibration_across_ranks(
     local: TapeSACCalibration,
     device: torch.device,
 ) -> TapeSACCalibration:
-    """COLLECTIVE (one int64 ``all_reduce(MAX)`` over 15 scalars) guaranteeing every rank resolves the exact same
-    per-layer policy even under asymmetric dropless-EP routing."""
+    """COLLECTIVE (one int64 ``all_reduce(MAX)``); agree prices and reject mismatched solver modes."""
     if not (dist.is_initialized() and dist.get_world_size() > 1):
         return local
 
@@ -749,6 +780,8 @@ def reduce_calibration_across_ranks(
             *(local.fwd_us_by_type.get(bt, _DEFAULT_BLOCK_US[bt]) for bt in _BLOCK_TYPES),
             -local.pcie_bw_bytes_per_ms,
             -local.host_pinned_budget_bytes,
+            int(local.laminar_dp),
+            -int(local.laminar_dp),
         ],
         dtype=torch.int64,
         device=device,
@@ -766,6 +799,8 @@ def reduce_calibration_across_ranks(
     us_map = {bt: int(vals[11 + idx]) for idx, bt in enumerate(_BLOCK_TYPES)}
     pcie_bw = max(0, -int(vals[15]))
     host_budget = max(0, -int(vals[16]))
+    if vals[17] != -vals[18]:
+        raise ValueError("HALO_TAPE_SAC_LAMINAR_DP must be set uniformly across ranks")
     reserved_peak = -(-peak_alloc * world_ratio // _RATIO_SCALE)
     return TapeSACCalibration(
         peak_alloc=peak_alloc,
@@ -780,6 +815,7 @@ def reduce_calibration_across_ranks(
         fwd_us_by_type=us_map,
         pcie_bw_bytes_per_ms=pcie_bw,
         host_pinned_budget_bytes=host_budget,
+        laminar_dp=bool(vals[17]),
     )
 
 
@@ -917,6 +953,7 @@ class _Step2Probe:
             fwd_us_by_type=fwd_us,
             pcie_bw_bytes_per_ms=pcie_bw,
             host_pinned_budget_bytes=host_budget,
+            laminar_dp=env_flag("HALO_TAPE_SAC_LAMINAR_DP"),
         )
 
 

@@ -97,6 +97,14 @@ the mixer's graph buffers for backward. Attention and collectives stay outside t
 captures, skip reasons and the first forward and backward replay counts per rank. See
 [Environment variables](../reference/configuration-reference.md#environment-variables) for the token limit and opt-out.
 
+The Triton state-passing scan can use eight-element vector accesses when the flattened state row is a multiple of
+eight. The decay and recurrence still use fp32. ReLU squared and gated RMSNorm can opt into CUDA programmatic
+dependent launch after the device passes its startup probe.
+
+TapeSAC prices Mamba-2, grouped-query attention and MoE layers separately. The optional dynamic program chooses
+between full checkpointing, cheap-op replay and full activation retention under the existing device-memory budget.
+It maximizes estimated recompute time saved before the existing PCIe offload pass.
+
 **Throughput.** The scan is the bottleneck. At `ep8` on 8× B300, the tower's forward and backward alone, with no optimizer or FSDP2 reduce, stay flat with length:
 
 | Tokens per rank | Experts | tok/s per rank | Step |
