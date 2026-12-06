@@ -2,11 +2,13 @@
 """The clips and transformers keep the gradient norm on the device, since an ``.item()`` host-syncs the whole rank.
 HF reads the norm only in ``_maybe_log_save_evaluate``'s ``should_log`` branch; a bump adding a read fails here."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
-from transformers import Trainer
+from transformers import Trainer, TrainerCallback
 
-from halo.trainers.parallelism.grad_clipping import GradientClippingMixin, pp_clip_grad_norm
+from halo.trainers.parallelism.grad_clipping import GradientClippingMixin, local_grad_norm_sq, pp_clip_grad_norm
 
 
 class _NoHostSync(torch.Tensor):
@@ -76,6 +78,50 @@ def test_the_pipeline_clip_returns_a_device_tensor(monkeypatch):
 
     assert isinstance(norm, torch.Tensor) and norm.device.type == "cpu"
     assert fake.all_reduces == 1, "one collective per step, over the whole pipeline"
+
+
+@pytest.mark.parametrize(
+    "dtype, observer, loss_scaling, defer",
+    [
+        (torch.float32, False, False, True),
+        (torch.bfloat16, False, False, False),
+        (torch.float32, True, False, False),
+        (torch.float32, False, True, False),
+    ],
+)
+def test_tp_clip_defers_only_when_eager_rounding_and_grad_visibility_are_preserved(
+    dtype, observer, loss_scaling, defer
+):
+    class _Observer(TrainerCallback):
+        def on_pre_optimizer_step(self, args, state, control, **kwargs):
+            pass
+
+    class _TPTrainer(GradientClippingMixin):
+        def _sync_tp_replicated_grads(self, params):
+            pass
+
+        def _compute_global_grad_norm(self, params):
+            return local_grad_norm_sq([p.grad for p in params], device="cpu").sqrt()
+
+    param = torch.nn.Parameter(torch.ones(8, dtype=dtype))
+    original = torch.arange(8, dtype=dtype)
+    param.grad = original.clone()
+    scales = []
+    trainer = _TPTrainer()
+    trainer.accelerator = _Accelerator()
+    trainer.accelerator.scaler = object() if loss_scaling else None
+    trainer.callback_handler = SimpleNamespace(callbacks=[_Observer()] if observer else [])
+    trainer.optimizer = SimpleNamespace(param_groups=[{"params": [param]}], defer_grad_scale=scales.append)
+    trainer._install_tp_clip()
+
+    norm = trainer.accelerator.clip_grad_norm_([param], 0.3)
+    expected = original.clone()
+    torch._foreach_mul_([expected], (0.3 / (norm + 1e-6)).clamp(max=1.0))
+    if defer:
+        assert len(scales) == 1 and torch.equal(param.grad, original)
+        assert torch.equal(param.grad * scales[0], expected)
+    else:
+        assert not scales and torch.equal(param.grad, expected)
 
 
 if __name__ == "__main__":

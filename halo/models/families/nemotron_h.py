@@ -22,7 +22,7 @@ from transformers.activations import ReLUSquaredActivation
 
 from halo.env import env_flag
 from halo.kernels.compacted_ce import FUSED_CE_DTYPES, warm_compacted_ce_kernels
-from halo.kernels.fused_grad_norm import fused_grad_norm_enabled, fused_grad_norm_sq, warm_fused_grad_norm_kernels
+from halo.kernels.fused_grad_norm import warm_fused_grad_norm_kernels
 from halo.kernels.fused_lora_linear import fused_lora_linear, fused_lora_linear_supported
 from halo.kernels.fused_relu2 import FusedReLUSquaredActivation, warm_fused_relu2_kernels
 from halo.kernels.mamba2_ssd import (
@@ -1542,14 +1542,14 @@ def _patch_grad_norm_and_expert_divide() -> bool:
 
     if not getattr(grad_clipping_mod.local_grad_norm_sq, _FUSED_GRAD_NORM_ATTR, False):
         orig_local_grad_norm_sq = grad_clipping_mod.local_grad_norm_sq
-        already_fused = bool(getattr(orig_local_grad_norm_sq, "_halo_gemma4_fused_grad_norm", False))
+        already_fused = getattr(orig_local_grad_norm_sq, "_halo_gemma4_fused_grad_norm", False)
 
         @functools.wraps(orig_local_grad_norm_sq)
-        def _nemotron_local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
+        def _nemotron_local_grad_norm_sq(shards: list[torch.Tensor], *, device, fused: bool = True) -> torch.Tensor:
             res = (
                 orig_local_grad_norm_sq(shards, device=device)
-                if (already_fused or not fused_grad_norm_enabled())
-                else fused_grad_norm_sq(shards, device=device)
+                if already_fused
+                else orig_local_grad_norm_sq(shards, device=device, fused=fused)
             )
             pending = getattr(_grad_norm_tls, "deferred_expert", None)
             if pending is not None and pending[0] == id(shards):
@@ -1575,13 +1575,13 @@ def _patch_grad_norm_and_expert_divide() -> bool:
         claim_optimizer_step = grad_sync_mod.claim_optimizer_step
 
         @functools.wraps(orig_global_norm_clip)
-        def _patched_global_norm_clip(self, path: str, sync, *, defer_to_optimizer: bool):
+        def _patched_global_norm_clip(self, path: str, sync, *, defer_to_optimizer):
             def _wrapped_sync(params: list) -> None:
                 # Guarantee any deferred dW1 and coalesced async replicated-param AllReduce buckets finish
                 # before global grad-norm computation and optimizer.step().
                 flush_deferred_nemotron_dw1()
                 flush_all_coalesced_dp_allreduce()
-                if not defer_to_optimizer:
+                if defer_to_optimizer is not True:
                     sync(params)
                     return
                 can_defer = _defer_expert_divide_enabled() and self._grad_scale_deferring_optimizer(params) is not None

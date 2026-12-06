@@ -51,16 +51,23 @@ if triton is not None and tl is not None:
         if USE_PDL:
             tl.extra.cuda.gdc_wait()
             tl.extra.cuda.gdc_launch_dependents()
-        x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         r = tl.where(x <= 0.0, 0.0, x)
-        tl.store(y_ptr + offs, (r * r).to(y_ptr.dtype.element_ty), mask=mask)
+        tl.store(y_ptr + offs, (r * r).to(y_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
 
         if bulk < tl.minimum(n_i64, base + BLOCK_SIZE):
             tail_offs = bulk + tl.arange(0, 8).to(tl.int64)
             tail_mask = tail_offs < n_i64
-            tail_x = tl.load(x_ptr + tail_offs, mask=tail_mask, other=0.0).to(tl.float32)
+            tail_x = tl.load(x_ptr + tail_offs, mask=tail_mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
             tail_r = tl.where(tail_x <= 0.0, 0.0, tail_x)
-            tl.store(y_ptr + tail_offs, (tail_r * tail_r).to(y_ptr.dtype.element_ty), mask=tail_mask)
+            tl.store(
+                y_ptr + tail_offs,
+                (tail_r * tail_r).to(y_ptr.dtype.element_ty),
+                mask=tail_mask,
+                eviction_policy="evict_first",
+            )
 
     @triton.jit(do_not_specialize=["n_elements"])
     def _relu2_bwd_kernel(
@@ -80,18 +87,24 @@ if triton is not None and tl is not None:
         if USE_PDL:
             tl.extra.cuda.gdc_wait()
             tl.extra.cuda.gdc_launch_dependents()
-        x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        dout = tl.load(dout_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        dout = tl.load(dout_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         dx = tl.where(x <= 0.0, 0.0, (2.0 * x) * dout)
-        tl.store(dx_ptr + offs, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+        tl.store(dx_ptr + offs, dx.to(dx_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
 
         if bulk < tl.minimum(n_i64, base + BLOCK_SIZE):
             tail_offs = bulk + tl.arange(0, 8).to(tl.int64)
             tail_mask = tail_offs < n_i64
-            tail_x = tl.load(x_ptr + tail_offs, mask=tail_mask, other=0.0).to(tl.float32)
-            tail_dout = tl.load(dout_ptr + tail_offs, mask=tail_mask, other=0.0).to(tl.float32)
+            tail_x = tl.load(x_ptr + tail_offs, mask=tail_mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            tail_dout = tl.load(dout_ptr + tail_offs, mask=tail_mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
             tail_dx = tl.where(tail_x <= 0.0, 0.0, (2.0 * tail_x) * tail_dout)
-            tl.store(dx_ptr + tail_offs, tail_dx.to(dx_ptr.dtype.element_ty), mask=tail_mask)
+            tl.store(
+                dx_ptr + tail_offs, tail_dx.to(dx_ptr.dtype.element_ty), mask=tail_mask, eviction_policy="evict_first"
+            )
 
 
 class _FusedReLU2(torch.autograd.Function):

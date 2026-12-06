@@ -101,18 +101,22 @@ if triton is not None and tl is not None:
         if SINGLE_BLOCK:
             cols = tl.arange(0, BLOCK)
             in_col = in_row & (cols < GROUP_SIZE)
-            x = tl.load(x_ptr + x_row + cols, mask=in_col, other=0.0).to(tl.float32)
+            x = tl.load(x_ptr + x_row + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
             if HAS_GATE:
-                g = tl.load(gate_ptr + g_row + cols, mask=in_col, other=0.0).to(tl.float32)
+                g = tl.load(gate_ptr + g_row + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
                 z = x * (g * tl.sigmoid(g))
             else:
                 z = x
             variance = tl.sum(z * z, axis=0) / GROUP_SIZE
             rstd = tl.rsqrt(variance + eps)
             tl.store(rstd_ptr + rstd_idx, rstd, mask=in_row)
-            w = tl.load(weight_ptr + col_base + cols, mask=in_col, other=0.0).to(tl.float32)
+            w = tl.load(weight_ptr + col_base + cols, mask=in_col, other=0.0, eviction_policy="evict_last").to(
+                tl.float32
+            )
             y = (z * rstd) * w
-            tl.store(y_ptr + y_row + cols, y.to(y_ptr.dtype.element_ty), mask=in_col)
+            tl.store(y_ptr + y_row + cols, y.to(y_ptr.dtype.element_ty), mask=in_col, eviction_policy="evict_first")
         else:
             sq = tl.zeros((BLOCK,), dtype=tl.float32)
             for start in range(0, GROUP_SIZE, BLOCK):
@@ -136,9 +140,13 @@ if triton is not None and tl is not None:
                     z = x * (g * tl.sigmoid(g))
                 else:
                     z = x
-                w = tl.load(weight_ptr + col_base + cols, mask=in_col, other=0.0).to(tl.float32)
+                w = tl.load(weight_ptr + col_base + cols, mask=in_col, other=0.0, eviction_policy="evict_last").to(
+                    tl.float32
+                )
                 y = (z * rstd) * w
-                tl.store(y_ptr + y_row + cols, y.to(y_ptr.dtype.element_ty), mask=in_col)
+                tl.store(
+                    y_ptr + y_row + cols, y.to(y_ptr.dtype.element_ty), mask=in_col, eviction_policy="evict_first"
+                )
 
     @triton.jit(do_not_specialize=["n_rows"])
     def _gated_rms_norm_bwd_dx_kernel(
@@ -180,11 +188,17 @@ if triton is not None and tl is not None:
         if SINGLE_BLOCK:
             cols = tl.arange(0, BLOCK)
             in_col = in_row & (cols < GROUP_SIZE)
-            dout = tl.load(dout_ptr + do_row + cols, mask=in_col, other=0.0).to(tl.float32)
-            x = tl.load(x_ptr + x_row + cols, mask=in_col, other=0.0).to(tl.float32)
-            w = tl.load(weight_ptr + col_base + cols, mask=in_col, other=0.0).to(tl.float32)
+            dout = tl.load(dout_ptr + do_row + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            x = tl.load(x_ptr + x_row + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            w = tl.load(weight_ptr + col_base + cols, mask=in_col, other=0.0, eviction_policy="evict_last").to(
+                tl.float32
+            )
             if HAS_GATE:
-                g = tl.load(gate_ptr + g_row + cols, mask=in_col, other=0.0).to(tl.float32)
+                g = tl.load(gate_ptr + g_row + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
                 s = tl.sigmoid(g)
                 silu_g = g * s
                 z = x * silu_g
@@ -201,10 +215,19 @@ if triton is not None and tl is not None:
                 dx = dz * silu_g
                 dsilu = s * (1.0 + g * (1.0 - s))
                 dg = dz * x * dsilu
-                tl.store(dx_ptr + dx_row + cols, dx.to(dx_ptr.dtype.element_ty), mask=in_col)
-                tl.store(dgate_ptr + dg_row + cols, dg.to(dgate_ptr.dtype.element_ty), mask=in_col)
+                tl.store(
+                    dx_ptr + dx_row + cols, dx.to(dx_ptr.dtype.element_ty), mask=in_col, eviction_policy="evict_first"
+                )
+                tl.store(
+                    dgate_ptr + dg_row + cols,
+                    dg.to(dgate_ptr.dtype.element_ty),
+                    mask=in_col,
+                    eviction_policy="evict_first",
+                )
             else:
-                tl.store(dx_ptr + dx_row + cols, dz.to(dx_ptr.dtype.element_ty), mask=in_col)
+                tl.store(
+                    dx_ptr + dx_row + cols, dz.to(dx_ptr.dtype.element_ty), mask=in_col, eviction_policy="evict_first"
+                )
         else:
             dot = tl.zeros((BLOCK,), dtype=tl.float32)
             for start in range(0, GROUP_SIZE, BLOCK):
@@ -212,7 +235,9 @@ if triton is not None and tl is not None:
                 in_col = in_row & (cols < GROUP_SIZE)
                 dout = tl.load(dout_ptr + do_row + cols, mask=in_col, other=0.0).to(tl.float32)
                 x = tl.load(x_ptr + x_row + cols, mask=in_col, other=0.0).to(tl.float32)
-                w = tl.load(weight_ptr + col_base + cols, mask=in_col, other=0.0).to(tl.float32)
+                w = tl.load(weight_ptr + col_base + cols, mask=in_col, other=0.0, eviction_policy="evict_last").to(
+                    tl.float32
+                )
                 if HAS_GATE:
                     g = tl.load(gate_ptr + g_row + cols, mask=in_col, other=0.0).to(tl.float32)
                     z = x * (g * tl.sigmoid(g))
@@ -225,7 +250,9 @@ if triton is not None and tl is not None:
                 in_col = in_row & (cols < GROUP_SIZE)
                 dout = tl.load(dout_ptr + do_row + cols, mask=in_col, other=0.0).to(tl.float32)
                 x = tl.load(x_ptr + x_row + cols, mask=in_col, other=0.0).to(tl.float32)
-                w = tl.load(weight_ptr + col_base + cols, mask=in_col, other=0.0).to(tl.float32)
+                w = tl.load(weight_ptr + col_base + cols, mask=in_col, other=0.0, eviction_policy="evict_last").to(
+                    tl.float32
+                )
                 if HAS_GATE:
                     g = tl.load(gate_ptr + g_row + cols, mask=in_col, other=0.0).to(tl.float32)
                     s = tl.sigmoid(g)
@@ -234,11 +261,26 @@ if triton is not None and tl is not None:
                     dz = (dout * w) * rstd - z * coeff
                     dx = dz * silu_g
                     dg = dz * x * (s * (1.0 + g * (1.0 - s)))
-                    tl.store(dx_ptr + dx_row + cols, dx.to(dx_ptr.dtype.element_ty), mask=in_col)
-                    tl.store(dgate_ptr + dg_row + cols, dg.to(dgate_ptr.dtype.element_ty), mask=in_col)
+                    tl.store(
+                        dx_ptr + dx_row + cols,
+                        dx.to(dx_ptr.dtype.element_ty),
+                        mask=in_col,
+                        eviction_policy="evict_first",
+                    )
+                    tl.store(
+                        dgate_ptr + dg_row + cols,
+                        dg.to(dgate_ptr.dtype.element_ty),
+                        mask=in_col,
+                        eviction_policy="evict_first",
+                    )
                 else:
                     dz = (dout * w) * rstd - x * coeff
-                    tl.store(dx_ptr + dx_row + cols, dz.to(dx_ptr.dtype.element_ty), mask=in_col)
+                    tl.store(
+                        dx_ptr + dx_row + cols,
+                        dz.to(dx_ptr.dtype.element_ty),
+                        mask=in_col,
+                        eviction_policy="evict_first",
+                    )
 
     @triton.jit(do_not_specialize=["n_rows", "rows_per_chunk"])
     def _gated_rms_norm_bwd_dw_partial_kernel(
@@ -275,12 +317,22 @@ if triton is not None and tl is not None:
             tl.extra.cuda.gdc_launch_dependents()
 
         dw_acc = tl.zeros((BLOCK_DW,), dtype=tl.float32)
-        for row in range(row_start, row_end):
+        for row_idx in range(row_start, row_end):
+            row = tl.cast(row_idx, tl.int64)
             rstd = tl.load(rstd_ptr + row * NUM_GROUPS + group)
-            dout = tl.load(dout_ptr + row * stride_dout + col_base + cols, mask=in_col, other=0.0).to(tl.float32)
-            x = tl.load(x_ptr + row * stride_x + col_base + cols, mask=in_col, other=0.0).to(tl.float32)
+            dout = tl.load(
+                dout_ptr + row * stride_dout + col_base + cols, mask=in_col, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
+            x = tl.load(
+                x_ptr + row * stride_x + col_base + cols, mask=in_col, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
             if HAS_GATE:
-                g = tl.load(gate_ptr + row * stride_gate + col_base + cols, mask=in_col, other=0.0).to(tl.float32)
+                g = tl.load(
+                    gate_ptr + row * stride_gate + col_base + cols,
+                    mask=in_col,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
                 z = x * (g * tl.sigmoid(g))
             else:
                 z = x

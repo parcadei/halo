@@ -5,14 +5,17 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from typing import Any
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
+from transformers.trainer_callback import TrainerCallback
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
+from halo.kernels.fused_grad_norm import fused_grad_norm_sq
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
 
@@ -45,9 +48,11 @@ def local_grad_shards(params) -> list[torch.Tensor]:
     return [g.to_local() if isinstance(g, DTensor) else g for g in (p.grad for p in params) if g is not None]
 
 
-def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
+def local_grad_norm_sq(shards: list[torch.Tensor], *, device, fused: bool = False) -> torch.Tensor:
     """This rank's summed squared L2 norms, 0-dim on ``device``, accumulated in fp32 rather than the shard's bf16. An
-    empty list returns a zero, since every caller reduces the result across ranks."""
+    empty list returns a zero. The fused reduction uses a different sum order."""
+    if fused:
+        return fused_grad_norm_sq(shards, device=device)
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
     norms = torch._foreach_norm(shards, dtype=torch.float32)
@@ -108,8 +113,22 @@ class GradientClippingMixin:
         """TP mixes DTensor params with plain replicated ones, which accelerate's ``torch._foreach_norm`` refuses
         together. Replicated grads are TP-averaged first, else the weights and the norm diverge across the TP group."""
         self.accelerator.clip_grad_norm_ = self._global_norm_clip(
-            "Tensor-parallel", self._sync_tp_replicated_grads, defer_to_optimizer=False
+            "Tensor-parallel", self._sync_tp_replicated_grads, defer_to_optimizer=self._tp_grad_scale_optimizer
         )
+
+    def _tp_grad_scale_optimizer(self, params: list):
+        # Keep the eager rounding for low-precision grads and preserve post-clip gradient visibility for callbacks.
+        if getattr(self.accelerator, "scaler", None) is not None or any(
+            p.grad is not None and p.grad.dtype != torch.float32 for p in params
+        ):
+            return None
+        if any(
+            type(cb).on_pre_optimizer_step is not TrainerCallback.on_pre_optimizer_step
+            or type(cb).on_optimizer_step is not TrainerCallback.on_optimizer_step
+            for cb in self.callback_handler.callbacks
+        ):
+            return None
+        return self._grad_scale_deferring_optimizer(params)
 
     def _install_qlora_clip(self) -> None:
         """Run the QLoRA DP average, a post-backward sweep, ahead of the norm, so every rank clips by the
@@ -122,9 +141,11 @@ class GradientClippingMixin:
 
         self.accelerator.clip_grad_norm_ = qlora_clip_grad_norm_
 
-    def _global_norm_clip(self, path: str, sync: Callable[[list], None], *, defer_to_optimizer: bool):
-        """A ``clip_grad_norm_`` that runs ``sync``, then clips to the global L2 norm; with ``defer_to_optimizer`` the
-        coefficient goes to :meth:`_grad_scale_deferring_optimizer` instead of a pass over the grads."""
+    def _global_norm_clip(
+        self, path: str, sync: Callable[[list], None], *, defer_to_optimizer: bool | Callable[[list], Any]
+    ):
+        """A ``clip_grad_norm_`` that runs ``sync``, then clips to the global L2 norm or hands the scale to the optimizer."""
+        select_optimizer = self._grad_scale_deferring_optimizer if defer_to_optimizer is True else defer_to_optimizer
 
         def clip_grad_norm_(parameters, max_norm, norm_type=2) -> torch.Tensor:
             require_l2(norm_type, path)
@@ -137,7 +158,7 @@ class GradientClippingMixin:
             # Device-resident: reading the norm back stalls the launch queue.
             if not is_clipping_enabled(max_norm):
                 return global_norm
-            deferred = self._grad_scale_deferring_optimizer(params) if defer_to_optimizer else None
+            deferred = select_optimizer(params) if select_optimizer else None
             if deferred is not None:
                 deferred.defer_grad_scale(clip_coefficient(float(max_norm), global_norm))
             else:

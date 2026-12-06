@@ -262,9 +262,9 @@ if triton is not None and tl is not None:
 
         h_offs = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
         in_h = h_offs < H
-        A_vec = tl.load(A_ptr + h_offs, mask=in_h, other=0.0).to(tl.float32)
+        A_vec = tl.load(A_ptr + h_offs, mask=in_h, other=0.0, eviction_policy="evict_last").to(tl.float32)
         if HAS_DT_BIAS:
-            bias_vec = tl.load(dt_bias_ptr + h_offs, mask=in_h, other=0.0).to(tl.float32)
+            bias_vec = tl.load(dt_bias_ptr + h_offs, mask=in_h, other=0.0, eviction_policy="evict_last").to(tl.float32)
         else:
             bias_vec = tl.zeros((BLOCK_H,), dtype=tl.float32)
 
@@ -316,7 +316,9 @@ if triton is not None and tl is not None:
                 same_seg = gt_k0 & in_t
 
             mask_hk = in_h & in_t
-            dt_raw = tl.load(dt_ptr + dt_b_base + t * stride_dtt + h_offs, mask=mask_hk, other=0.0).to(tl.float32)
+            dt_raw = tl.load(
+                dt_ptr + dt_b_base + t * stride_dtt + h_offs, mask=mask_hk, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
             dt_raw = dt_raw + bias_vec
             dt_val = _safe_softplus(dt_raw) if DT_SOFTPLUS else dt_raw
             if HAS_DT_MIN:
@@ -378,16 +380,18 @@ if triton is not None and tl is not None:
             B_ptr + b_base + t_offs[:, None] * stride_bt + n_offs[None, :],
             mask=valid_t[:, None] & in_n[None, :],
             other=0.0,
+            eviction_policy="evict_first",
         ).to(tl.bfloat16)
         c_val = tl.load(
             C_ptr + c_base + t_offs[:, None] * stride_ct + n_offs[None, :],
             mask=valid_t[:, None] & in_n[None, :],
             other=0.0,
+            eviction_policy="evict_first",
         ).to(tl.bfloat16)
 
         out_off = (pid_bcg * L + l_offs[:, None].to(tl.int64)) * N + n_offs[None, :].to(tl.int64)
-        tl.store(B_pack_ptr + out_off, b_val, mask=in_l[:, None] & in_n[None, :])
-        tl.store(C_pack_ptr + out_off, c_val, mask=in_l[:, None] & in_n[None, :])
+        tl.store(B_pack_ptr + out_off, b_val, mask=in_l[:, None] & in_n[None, :], eviction_policy="evict_first")
+        tl.store(C_pack_ptr + out_off, c_val, mask=in_l[:, None] & in_n[None, :], eviction_policy="evict_first")
 
     @triton.jit(do_not_specialize=["T", "nchunks"])
     def _ssd_prep_xw_kernel(
@@ -449,11 +453,12 @@ if triton is not None and tl is not None:
             x_ptr + x_base + t_offs[:, None] * stride_xt + p_offs[None, :],
             mask=valid_state[:, None] & in_p[None, :],
             other=0.0,
+            eviction_policy="evict_first",
         ).to(tl.float32)
         xw_val = tl.where(valid_state[:, None], x_val * weight_k[:, None], 0.0).to(tl.bfloat16)
 
         out_off = ((bcg * L + l_offs[:, None].to(tl.int64)) * H_PER_G + q) * P + p_offs[None, :].to(tl.int64)
-        tl.store(x_w_ptr + out_off, xw_val, mask=in_l[:, None] & in_p[None, :])
+        tl.store(x_w_ptr + out_off, xw_val, mask=in_l[:, None] & in_p[None, :], eviction_policy="evict_first")
 
     @triton.jit(do_not_specialize=["T", "nchunks"])
     def _ssd_state_passing_fwd_kernel(
@@ -734,7 +739,7 @@ if triton is not None and tl is not None:
             y_acc = tl.dot(w_mk, x_k, y_acc)
 
         if HAS_D:
-            D_h = tl.load(D_ptr + h).to(tl.float32)
+            D_h = tl.load(D_ptr + h, eviction_policy="evict_last").to(tl.float32)
             x_m = tl.load(
                 x_ptr + x_base + t_m[:, None] * stride_xt + p_offs[None, :],
                 mask=valid_m[:, None] & in_p[None, :],
@@ -747,6 +752,7 @@ if triton is not None and tl is not None:
             y_ptr + y_base + t_m[:, None] * stride_yt + p_offs[None, :],
             y_acc.to(y_ptr.dtype.element_ty),
             mask=valid_m[:, None] & in_p[None, :],
+            eviction_policy="evict_first",
         )
 
     @triton.jit(do_not_specialize=["T", "nchunks"])
@@ -815,6 +821,7 @@ if triton is not None and tl is not None:
                 dout_ptr + do_base + t_offs[:, None] * stride_dot + p_offs[None, :],
                 mask=valid_off[:, None] & in_p[None, :],
                 other=0.0,
+                eviction_policy="evict_first",
             ).to(tl.float32)
             y_off_l = tl.zeros((BLOCK_L, P_PAD), dtype=tl.float32)
             c_base = bcg * (L * N)
@@ -1190,7 +1197,7 @@ if triton is not None and tl is not None:
                 mask=valid_s[:, None] & in_p[None, :],
                 other=0.0,
             ).to(tl.float32)
-            D_h = tl.load(D_ptr + h).to(tl.float32)
+            D_h = tl.load(D_ptr + h, eviction_policy="evict_last").to(tl.float32)
             dx_s = dx_s + D_h * dout_s
             dD_tile = tl.sum(dout_s * x_s)
             tl.store(dD_partial_ptr + (pid_bc * H + h) * NUM_M_TILES + m_tile.to(tl.int64), dD_tile)
@@ -1200,6 +1207,7 @@ if triton is not None and tl is not None:
             dx_ptr + dx_base + t_s[:, None] * stride_dxt + p_offs[None, :],
             dx_s.to(dx_ptr.dtype.element_ty),
             mask=valid_s[:, None] & in_p[None, :],
+            eviction_policy="evict_first",
         )
 
     @triton.jit(do_not_specialize=["T", "nchunks"])
@@ -1438,9 +1446,9 @@ if triton is not None and tl is not None:
 
         h_offs = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
         in_h = h_offs < H
-        A_vec = tl.load(A_ptr + h_offs, mask=in_h, other=0.0).to(tl.float32)
+        A_vec = tl.load(A_ptr + h_offs, mask=in_h, other=0.0, eviction_policy="evict_last").to(tl.float32)
         if HAS_DT_BIAS:
-            bias_vec = tl.load(dt_bias_ptr + h_offs, mask=in_h, other=0.0).to(tl.float32)
+            bias_vec = tl.load(dt_bias_ptr + h_offs, mask=in_h, other=0.0, eviction_policy="evict_last").to(tl.float32)
         else:
             bias_vec = tl.zeros((BLOCK_H,), dtype=tl.float32)
 
@@ -1509,7 +1517,9 @@ if triton is not None and tl is not None:
             ddt_scan_k = tl.load(ddt_scan_ptr + dA_base + k_i64, mask=mask_hk, other=0.0)
             ddt_eff_k = ddt_scan_k + ddA_k * A_vec
 
-            dt_raw = tl.load(dt_ptr + dt_b_base + t * stride_dtt + h_offs, mask=mask_hk, other=0.0).to(tl.float32)
+            dt_raw = tl.load(
+                dt_ptr + dt_b_base + t * stride_dtt + h_offs, mask=mask_hk, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
             dt_raw = dt_raw + bias_vec
             dt_unclamped = _safe_softplus(dt_raw) if DT_SOFTPLUS else dt_raw
             in_range = mask_hk
