@@ -11,6 +11,7 @@ from __future__ import annotations
 import torch
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.pdl import pdl_launch_kwargs, triton_pdl_enabled
 
 try:
     import triton
@@ -72,6 +73,7 @@ if triton is not None:
         WANT_PREDICTED: tl.constexpr,
         BLOCK_V: tl.constexpr,
         ALIGN_ELEMS: tl.constexpr,
+        USE_PDL: tl.constexpr,
     ):
         """Two-pass fp32 online log-sum-exp cross-entropy over ``logits [n_rows, vocab_size]``. Writes per-row fp32
         loss, optional int64 argmax (``-1`` on ignored rows), and when ``COMPUTE_GRAD`` overwrites ``logits`` in place
@@ -85,6 +87,9 @@ if triton is not None:
         col_lanes = tl.max_contiguous(tl.arange(0, BLOCK_V), BLOCK_V)
         col_lanes_i64 = col_lanes.to(tl.int64)
 
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
+            tl.extra.cuda.gdc_launch_dependents()
         target = tl.load(targets_ptr + row).to(tl.int64)
         is_valid = (target != ignore_i64) & (target >= 0) & (target < vocab_i64)
 
@@ -151,10 +156,14 @@ if triton is not None:
         n_elements,
         BLOCKS_PER_PROGRAM: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
+        USE_PDL: tl.constexpr,
     ):
         """Vectorized 128-bit streaming in-place multiply ``x *= scale_fp32`` with exact fp32 math (replaces
         unvectorized mixed-dtype ``elementwise_kernel<128, 4>`` and saves the ``[V, H]`` output allocation)."""
         pid = tl.program_id(0).to(tl.int64)
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
+            tl.extra.cuda.gdc_launch_dependents()
         scale = tl.load(scale_ptr).to(tl.float32)
         n64 = tl.cast(n_elements, tl.int64)
         first_block = pid * BLOCKS_PER_PROGRAM
@@ -184,6 +193,7 @@ def _scale_tensor_inplace_fp32(tensor: torch.Tensor, scale_fp32: torch.Tensor) -
         scale_c = scale_fp32 if scale_fp32.is_contiguous() else scale_fp32.contiguous()
         elems_per_prog = _SCALE_BLOCK_SIZE * _SCALE_BLOCKS_PER_PROGRAM
         grid = (triton.cdiv(n, elems_per_prog),)
+        use_pdl = triton_pdl_enabled(tensor.device)
         _inplace_scale_by_fp32_scalar_kernel[grid](
             tensor,
             scale_c,
@@ -191,6 +201,8 @@ def _scale_tensor_inplace_fp32(tensor: torch.Tensor, scale_fp32: torch.Tensor) -
             BLOCKS_PER_PROGRAM=_SCALE_BLOCKS_PER_PROGRAM,
             BLOCK_SIZE=_SCALE_BLOCK_SIZE,
             num_warps=_SCALE_NUM_WARPS,
+            USE_PDL=use_pdl,
+            **pdl_launch_kwargs(use_pdl),
         )
         return tensor
     tensor.mul_(scale_fp32)
@@ -223,6 +235,7 @@ def _chunk_ce_fwd_bwd_inplace(
         block_v = min(_MAX_BLOCK_V, max(_MIN_BLOCK_V, triton.next_power_of_2(vocab_size)))
         num_warps = 8 if block_v >= 4096 else 4
         align_elems = _ce_align_elems(logits)
+        use_pdl = triton_pdl_enabled(logits.device)
         _chunk_ce_fwd_bwd_kernel[(n_rows,)](
             logits,
             targets,
@@ -237,6 +250,8 @@ def _chunk_ce_fwd_bwd_inplace(
             BLOCK_V=block_v,
             ALIGN_ELEMS=align_elems,
             num_warps=num_warps,
+            USE_PDL=use_pdl,
+            **pdl_launch_kwargs(use_pdl),
         )
         return losses.sum(dtype=torch.float32)
 

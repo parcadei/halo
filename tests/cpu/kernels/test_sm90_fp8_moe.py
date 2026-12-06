@@ -66,6 +66,7 @@ def test_env_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     for var in (
         "HALO_SM90_FP8_MOE",
         "HALO_SM90_FP8_MOE_FAST_ACCUM",
+        "HALO_SM90_FP8_MOE_FC2_FAST_ACCUM",
         "HALO_SM90_FP8_MOE_BWD",
         "HALO_SM90_FP8_MOE_MIN_TOKENS",
         "HALO_SM90_FP8_MOE_MIN_ROWS_PER_EXPERT",
@@ -74,6 +75,7 @@ def test_env_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert sm90_fp8_moe.sm90_fp8_moe_enabled() is False
     assert sm90_fp8_moe.sm90_fp8_moe_fast_accum() is True
+    assert sm90_fp8_moe.sm90_fp8_moe_fc2_fast_accum() is True
     assert sm90_fp8_moe.sm90_fp8_moe_backward_mode() == "dgrad"
     assert sm90_fp8_moe.sm90_fp8_moe_min_tokens() == 8192
     assert sm90_fp8_moe.sm90_fp8_moe_min_rows_per_expert() == 128
@@ -86,26 +88,47 @@ def test_env_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert sm90_fp8_moe.sm90_fp8_moe_enabled() is True
     assert sm90_fp8_moe.sm90_fp8_moe_fast_accum() is False
+    assert sm90_fp8_moe.sm90_fp8_moe_fc2_fast_accum() is False
     assert sm90_fp8_moe.sm90_fp8_moe_backward_mode() == "bf16"
     assert sm90_fp8_moe.sm90_fp8_moe_min_tokens() == 4096
     assert sm90_fp8_moe.sm90_fp8_moe_min_rows_per_expert() == 64
+
+    monkeypatch.setenv("HALO_SM90_FP8_MOE_FC2_FAST_ACCUM", "1")
+    assert sm90_fp8_moe.sm90_fp8_moe_fc2_fast_accum() is True
+    monkeypatch.setenv("HALO_SM90_FP8_MOE_FAST_ACCUM", "1")
+    monkeypatch.setenv("HALO_SM90_FP8_MOE_FC2_FAST_ACCUM", "0")
+    assert sm90_fp8_moe.sm90_fp8_moe_fc2_fast_accum() is False
 
     monkeypatch.setenv("HALO_SM90_FP8_MOE_BWD", "invalid_mode")
     assert sm90_fp8_moe.sm90_fp8_moe_backward_mode() == "dgrad"
 
 
-def test_interior_layer_protection() -> None:
-    num_layers = 24
-    for idx in (0, 1, 2, 3, 20, 21, 22, 23):
-        assert sm90_fp8_moe.is_eligible_moe_layer(idx, num_layers) is False
-    for idx in range(4, 20):
-        assert sm90_fp8_moe.is_eligible_moe_layer(idx, num_layers) is True
+@pytest.mark.parametrize(
+    ("projection", "eligible", "keep"),
+    [
+        ("FC1", sm90_fp8_moe.is_eligible_moe_fc1_layer, 2),
+        ("FC2", sm90_fp8_moe.is_eligible_moe_fc2_layer, 6),
+    ],
+)
+def test_projection_layer_protection(monkeypatch: pytest.MonkeyPatch, projection, eligible, keep) -> None:
+    first = f"HALO_SM90_FP8_MOE_{projection}_KEEP_FIRST"
+    last = f"HALO_SM90_FP8_MOE_{projection}_KEEP_LAST"
+    monkeypatch.delenv(first, raising=False)
+    monkeypatch.delenv(last, raising=False)
 
-    # Fail-closed edge cases.
-    assert sm90_fp8_moe.is_eligible_moe_layer(None, num_layers) is False
-    assert sm90_fp8_moe.is_eligible_moe_layer(4, None) is False
-    assert sm90_fp8_moe.is_eligible_moe_layer(4, 8) is False
-    assert sm90_fp8_moe.is_eligible_moe_layer(0, 0) is False
+    for num_layers in (24, 36):
+        assert [idx for idx in range(num_layers) if eligible(idx, num_layers)] == list(range(keep, num_layers - keep))
+    for args in ((None, 24), (4, None), (0, 0), (-1, 24), (24, 24), (keep, 2 * keep)):
+        assert not eligible(*args)
+
+    monkeypatch.setenv(first, "1")
+    monkeypatch.setenv(last, "3")
+    assert [idx for idx in range(8) if eligible(idx, 8)] == [1, 2, 3, 4]
+    monkeypatch.setenv(first, "0")
+    monkeypatch.setenv(last, "0")
+    assert eligible(0, 1)
+    assert not eligible(-1, 1)
+    assert not eligible(1, 1)
 
 
 def test_wave_occupancy_gate(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -247,57 +270,45 @@ def test_sm90_fp8_moe_ffn_fwd_bwd_loss_drift(bwd_mode: str, interleaved: bool) -
         assert cos > 0.99, f"{name} cosine similarity too low: {cos:.5f}"
 
 
-def test_should_use_sm90_fp8_moe_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
-    interior_owner = SimpleNamespace(_halo_layer_idx=5, _halo_num_layers=24)
-    boundary_owner = SimpleNamespace(_halo_layer_idx=1, _halo_num_layers=24)
-    untagged_owner = SimpleNamespace()
-    cpu = torch.device("cpu")
+def test_resolve_fp8_projections(monkeypatch: pytest.MonkeyPatch) -> None:
+    owner = SimpleNamespace(_halo_layer_idx=8, _halo_num_layers=24)
 
-    # Default OFF.
+    def resolve(layer=owner, rows=16384, hidden=2880):
+        return sm90_fp8_moe.resolve_sm90_fp8_moe_projections(
+            layer, rows, 16, hidden, 2880, device=torch.device("cpu"), dtype=torch.bfloat16
+        )
+
     monkeypatch.delenv("HALO_SM90_FP8_MOE", raising=False)
-    assert (
-        sm90_fp8_moe.should_use_sm90_fp8_moe(interior_owner, 16384, 16, 2880, 2880, device=cpu, dtype=torch.bfloat16)
-        is False
-    )
-
-    # Enabled, but CPU has no SM90 CUDA -> fail closed.
+    assert resolve() == (False, False)
     monkeypatch.setenv("HALO_SM90_FP8_MOE", "1")
-    assert (
-        sm90_fp8_moe.should_use_sm90_fp8_moe(interior_owner, 16384, 16, 2880, 2880, device=cpu, dtype=torch.bfloat16)
-        is False
-    )
+    assert resolve() == (False, False)
 
-    # Mock SM90 probe to verify layer, wave-occupancy, and alignment gates independently.
-    monkeypatch.setattr(sm90_fp8_moe, "probe_sm90_fp8_grouped_mm", lambda device, dtype: True)
-    assert (
-        sm90_fp8_moe.should_use_sm90_fp8_moe(interior_owner, 16384, 16, 2880, 2880, device=cpu, dtype=torch.bfloat16)
-        is True
-    )
-    assert (
-        sm90_fp8_moe.should_use_sm90_fp8_moe(boundary_owner, 16384, 16, 2880, 2880, device=cpu, dtype=torch.bfloat16)
-        is False
-    )
-    assert (
-        sm90_fp8_moe.should_use_sm90_fp8_moe(untagged_owner, 16384, 16, 2880, 2880, device=cpu, dtype=torch.bfloat16)
-        is False
-    )
-    assert (
-        sm90_fp8_moe.should_use_sm90_fp8_moe(None, 16384, 16, 2880, 2880, device=cpu, dtype=torch.bfloat16)
-        is False
-    )
-    # Wave occupancy underfill -> fail closed.
-    assert (
-        sm90_fp8_moe.should_use_sm90_fp8_moe(interior_owner, 2048, 16, 2880, 2880, device=cpu, dtype=torch.bfloat16)
-        is False
-    )
-    # Unaligned hidden/inter -> fail closed.
-    assert (
-        sm90_fp8_moe.should_use_sm90_fp8_moe(interior_owner, 16384, 16, 2884, 2880, device=cpu, dtype=torch.bfloat16)
-        is False
-    )
+    def probe(device, dtype, *, use_fast_accum=None):
+        return use_fast_accum is not False
+
+    monkeypatch.setattr(sm90_fp8_moe, "probe_sm90_fp8_grouped_mm", probe)
+    monkeypatch.setenv("HALO_SM90_FP8_MOE_FC2_FAST_ACCUM", "1")
+    assert resolve() == (True, True)
+    monkeypatch.setenv("HALO_SM90_FP8_MOE_FC2_FAST_ACCUM", "0")
+    assert resolve() == (True, False)
+    monkeypatch.setenv("HALO_SM90_FP8_MOE_FC2_FAST_ACCUM", "1")
+    assert resolve(rows=2048) == (False, False)
+    assert resolve(hidden=2884) == (False, False)
+    assert resolve(None) == (False, False)
+    assert resolve(SimpleNamespace()) == (False, False)
+    for layer_idx, expected in ((1, (False, False)), (5, (True, False)), (6, (True, True)), (18, (True, False))):
+        owner._halo_layer_idx = layer_idx
+        assert resolve() == expected
+
+    monkeypatch.setenv("HALO_SM90_FP8_MOE_FC1_KEEP_FIRST", "10")
+    owner._halo_layer_idx = 8
+    assert resolve() == (False, True)
 
 
-def test_sonic_moe_wiring_default_off_and_fp8_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("use_fc1", "use_fc2", "remat"), [(True, False, True), (True, True, False), (False, True, True)]
+)
+def test_sonic_moe_wiring_default_off_and_fp8_parity(monkeypatch: pytest.MonkeyPatch, use_fc1, use_fc2, remat) -> None:
     pytest.importorskip("triton")
     from halo.kernels import gptoss_sonic_moe  # noqa: PLC0415
     from halo.kernels.moe_route_sort import sort_routing_by_expert  # noqa: PLC0415
@@ -373,7 +384,23 @@ def test_sonic_moe_wiring_default_off_and_fp8_parity(monkeypatch: pytest.MonkeyP
     )
 
     # 2. Force FP8 MoE path active on CPU simulation and verify tight fwd+bwd parity.
-    monkeypatch.setattr(gptoss_sonic_moe, "should_use_sm90_fp8_moe", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        gptoss_sonic_moe, "resolve_sm90_fp8_moe_projections", lambda *args, **kwargs: (use_fc1, use_fc2)
+    )
+    monkeypatch.setenv("HALO_SM90_FP8_MOE_BWD", "dgrad")
+    monkeypatch.setenv("HALO_SM90_FP8_MOE_FC2_FAST_ACCUM", "0")
+    calls = []
+
+    def track(name, op):
+        def launch(*args, **kwargs):
+            calls.append((name, kwargs.get("use_fast_accum")))
+            return op(*args, **kwargs)
+
+        return launch
+
+    for name in ("fc1", "prequant", "dx2", "dx1"):
+        attr = f"sm90_fp8_grouped_mm_{name}"
+        monkeypatch.setattr(gptoss_sonic_moe, attr, track(name, getattr(gptoss_sonic_moe, attr)))
     out_fp8, gu_fp8, cu_offs2, lpt2, a_idx2, _, _, pre_has_bias2 = gptoss_sonic_moe._sonic_expert_forward_body(
         recv_x,
         sorted_weights,
@@ -393,6 +420,7 @@ def test_sonic_moe_wiring_default_off_and_fp8_parity(monkeypatch: pytest.MonkeyP
         torch.bfloat16,
         "grouped_mm",
         interleaved=True,
+        remat_gate_up=remat,
         owner=owner,
     )
     dx_fp8, _, _, _, _, _ = gptoss_sonic_moe._sonic_expert_backward_dx_and_db(
@@ -427,6 +455,12 @@ def test_sonic_moe_wiring_default_off_and_fp8_parity(monkeypatch: pytest.MonkeyP
     )
 
     assert pre_has_bias2 is False
+    assert (gu_fp8 is None) == remat
+    assert calls.count(("fc1", None)) == int(use_fc1) * (1 + int(remat))
+    assert calls.count(("dx1", None)) == int(use_fc1)
+    assert calls.count(("prequant", False)) == int(use_fc2)
+    assert calls.count(("dx2", False)) == int(use_fc2)
+    assert len(calls) == int(use_fc1) * (2 + int(remat)) + int(use_fc2) * 2
     target = torch.randn_like(out_bf16, dtype=torch.float32) * 0.25
     loss_bf16 = float(F.mse_loss(out_bf16.float(), target).item())
     loss_fp8 = float(F.mse_loss(out_fp8.float(), target).item())

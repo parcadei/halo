@@ -23,6 +23,14 @@ When a verified QuACK plan writes wave 1's down-projection gradient in transpose
 result directly into the contiguous gradient accumulator instead of copying it first.
 On non-Hopper GPUs, SonicMoE uses `grouped_mm` if QuACK cannot supply a default tile for the device.
 
+SonicMoE can use rowwise FP8 for the gate/up and down projections independently on supported CUDA devices.
+The windows select each forward GEMM and, in FP8 input-gradient mode, its matching backward GEMM.
+Weight gradients remain BF16. See the [environment variables](../reference/configuration-reference.md#environment-variables)
+for the windows and the down-projection accumulation setting.
+
+Selected Triton kernels for SonicMoE and linear cross-entropy can launch early on SM90 and newer.
+They wait for upstream work before reading tensors. CUDA graph capture reuses the device probe from eager warm-up.
+
 ## Packing needs a flash backend
 
 `select_data_collator` refuses `packing: true` on eager, SDPA and flex attention for this family.
@@ -87,7 +95,7 @@ The SFT recipes train from the releases as OpenAI ships them, `openai/gpt-oss-20
 
 The loaded config drops `quantization_config`, so every full-model save is plain bf16. Once whole, stock `from_pretrained` reads it back: a gathered save as written, a sharded one once `merge_ep_shards.py` has merged it, and a pipeline-parallel save on per-node storage once `merge_pp_stages.py` has merged every node's directory. An adapter save holds only the adapter weights. The BF16 mirrors `unsloth/gpt-oss-{20b,120b}-BF16` still load, at about three times the download.
 
-A whole-model load (tensor or context parallelism without an EP group, ep1, or EP with `ep_lazy_loading: false`) hands the release to `from_pretrained`, and transformers decides there. The Halo images ship no `kernels` package, so its MXFP4 quantizer dequantizes to bf16 itself and every rank stages the whole decoded model: gpt-oss-20b at EP8 on 8× H200 takes about 855 s that way, against 5 s lazily, and its worst rank peaks at 50.5 GB of host memory against 6.44 GB (two runs each, warm page cache). The recipes that load a frozen reference or teacher beside the policy (preference, distillation, KL-regularized) keep the BF16 mirror.
+A whole-model load (tensor or context parallelism without an EP group, ep1, or EP with `ep_lazy_loading: false`) hands the release to `from_pretrained`, and transformers decides there. The Halo images ship no `kernels` package, so its MXFP4 quantizer dequantizes to bf16 itself and every rank stages the whole decoded model: gpt-oss-20b at EP8 on 8× H200 takes about 855 s that way, against 5 s lazily, and its worst rank peaks at 50.5 GB of host memory against 6.44 GB (two runs each, warm page cache). The recipes that load a frozen reference or teacher beside the policy (preference, distillation, or KL regularization) keep the BF16 mirror.
 
 MXFP4 still serves on vLLM, but not under weight sync: its expert loader has no branch for a bf16 expert tensor, so a synced update would drop every expert weight while the biases land, and the [startup preflight](../infrastructure/rollout-servers.md#startup-preflight) refuses a quantized server under a bf16 run. On-policy RL serves a BF16 checkpoint, whichever checkpoint the trainer loaded, since the sync pushes bf16 expert tensors.
 

@@ -37,14 +37,18 @@ from halo.kernels.gptoss_quack_epilogue import (
 )
 from halo.kernels.lowp.sm90_fp8_moe import (
     fused_gptoss_glu_bias_quantize_rowwise_fp8,
-    should_use_sm90_fp8_moe,
+    probe_sm90_fp8_grouped_mm,
+    resolve_sm90_fp8_moe_projections,
     sm90_fp8_grouped_mm_dx1,
     sm90_fp8_grouped_mm_dx2,
     sm90_fp8_grouped_mm_fc1,
     sm90_fp8_grouped_mm_prequant,
     sm90_fp8_moe_backward_mode,
+    sm90_fp8_moe_enabled,
+    sm90_fp8_moe_fc2_fast_accum,
 )
 from halo.kernels.moe_route_sort import sort_routing_by_expert_sonic
+from halo.kernels.pdl import pdl_launch_kwargs, triton_pdl_enabled
 from halo.optimizers.adamw_bf16 import wait_for_pipelined_layer
 from halo.runtime.ranks import is_global_main_process
 
@@ -2155,6 +2159,7 @@ if triton is not None:
         HAS_BIAS: tl.constexpr,
         CAST_BF16: tl.constexpr,
         BLOCK_W: tl.constexpr,
+        USE_PDL: tl.constexpr,
     ):
         """Coalesced LDG.128 forward clamped-SwiGLU + bias for interleaved ``[g0, u0, ...]`` ``gate_up``."""
         row = tl.program_id(0).to(tl.int64)
@@ -2165,6 +2170,9 @@ if triton is not None:
             tl.multiple_of(tl.arange(0, 2 * BLOCK_W), 8), 2 * BLOCK_W
         )
         pair_mask = pair_cols < (2 * width)
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
+            tl.extra.cuda.gdc_launch_dependents()
         gu_pair = tl.load(
             gu_ptr + row * tl.cast(stride_gu, tl.int64) + pair_cols.to(tl.int64),
             mask=pair_mask,
@@ -2219,12 +2227,16 @@ if triton is not None:
         CAST_BF16: tl.constexpr,
         PREACT_HAS_BIAS: tl.constexpr,
         BLOCK_W: tl.constexpr,
+        USE_PDL: tl.constexpr,
     ):
         """Coalesced LDG.128/STG.128 exact adjoint epilogue for interleaved ``[g0, u0, ...]`` ``gate_up``."""
         e = tl.program_id(0)
         pid_w = tl.program_id(1)
         pid_s = tl.program_id(2)
 
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
+            tl.extra.cuda.gdc_launch_dependents()
         seg_start = tl.load(offs_ptr + e - 1, mask=e > 0, other=0)
         seg_end = tl.load(offs_ptr + e)
         seg_len = seg_end - seg_start
@@ -2353,6 +2365,7 @@ if triton is not None:
         num_splits,
         total_elems,
         BLOCK: tl.constexpr,
+        USE_PDL: tl.constexpr,
     ):
         """Deterministic fp32 split reduction with fused target-dtype store (eliminates intermediate fp32 tensor and
         ``aten::to`` cast after ``_sonic_db2_and_ds_bias`` / ``_sonic_dglu_ds_aprime_db1``)."""
@@ -2360,6 +2373,9 @@ if triton is not None:
         mask = offs < total_elems
         stride = tl.cast(total_elems, tl.int64)
         acc = tl.zeros((BLOCK,), dtype=tl.float32)
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
+            tl.extra.cuda.gdc_launch_dependents()
         for s in range(0, num_splits):
             acc += tl.load(partial_ptr + s * stride + offs, mask=mask, other=0.0)
         tl.store(out_ptr + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
@@ -2374,6 +2390,7 @@ def _reduce_splits_to_dtype(partial: torch.Tensor, out_dtype: torch.dtype) -> to
         res = partial.sum(dim=0)
         return res if res.dtype is out_dtype else res.to(out_dtype)
     out = torch.empty(out_shape, device=partial.device, dtype=out_dtype)
+    use_pdl = triton_pdl_enabled(partial.device)
     _reduce_splits_to_dtype_kernel[(triton.cdiv(total_elems, 1024),)](
         partial,
         out,
@@ -2381,6 +2398,8 @@ def _reduce_splits_to_dtype(partial: torch.Tensor, out_dtype: torch.dtype) -> to
         total_elems,
         BLOCK=1024,
         num_warps=4,
+        USE_PDL=use_pdl,
+        **pdl_launch_kwargs(use_pdl),
     )
     return out
 
@@ -2426,6 +2445,7 @@ def _sonic_glu_bias_fwd(
     dst = out if out is not None else torch.empty((n_rows, width), device=gate_up.device, dtype=gate_up.dtype)
     if interleaved:
         block_w = _SONIC_BLOCK_W_INTERLEAVED
+        use_pdl = triton_pdl_enabled(gate_up.device)
         _gptoss_glu_bias_fwd_interleaved_kernel[(n_rows, triton.cdiv(width, block_w))](
             gate_up,
             gate_up_bias if has_bias else gate_up,
@@ -2441,6 +2461,8 @@ def _sonic_glu_bias_fwd(
             CAST_BF16=cast_bf16,
             BLOCK_W=block_w,
             num_warps=_SONIC_NUM_WARPS,
+            USE_PDL=use_pdl,
+            **pdl_launch_kwargs(use_pdl),
         )
         return dst
     grid, tile = _glu_tile(n_rows, width)
@@ -2783,6 +2805,7 @@ def _sonic_dglu_ds_aprime_db1(
         db1_out_2d = dh
 
     if interleaved:
+        use_pdl = triton_pdl_enabled(gate_up.device)
         _sonic_dglu_ds_aprime_db1_interleaved_kernel[grid](
             gate_up,
             gate_up_bias if has_bias else gate_up,
@@ -2810,6 +2833,8 @@ def _sonic_dglu_ds_aprime_db1(
             PREACT_HAS_BIAS=preact_has_bias,
             BLOCK_W=block_w,
             num_warps=_SONIC_NUM_WARPS,
+            USE_PDL=use_pdl,
+            **pdl_launch_kwargs(use_pdl),
         )
     else:
         dgb_out, dub_out = db1_out_2d[:, :width], db1_out_2d[:, width:]
@@ -3156,59 +3181,65 @@ def _sonic_expert_forward_body(
             n_sorted=n_sorted,
         )
 
-    use_fp8_moe = should_use_sm90_fp8_moe(
+    use_fp8_fc1, use_fp8_fc2 = resolve_sm90_fp8_moe_projections(
         owner, n_sorted, num_experts, hidden_dim, width, device=x_slice.device, dtype=output_dtype
     )
-    gated_buf = arena.get("gated_fwd", n_sorted, width, device=x_slice.device, dtype=output_dtype) if arena else None
+    gated_buf = (
+        arena.get("gated_fwd", n_sorted, width, device=x_slice.device, dtype=output_dtype)
+        if arena and not use_fp8_fc2
+        else None
+    )
+    use_fused_fc1 = epi_bundle is not None and not use_fp8_fc1 and not use_fp8_fc2
     preact_has_bias = False
-    if use_fp8_moe:
+    gated = None
+    if use_fp8_fc1:
         gate_up = sm90_fp8_grouped_mm_fc1(x_slice, w1_c, offs_i32, a_idx=a_idx_i32, out_dtype=output_dtype)
+    elif use_fused_fc1 and remat_gate_up and epi_bundle.fwd_no_d is not None:
+        gate_up, gated = run_gptoss_fc1_swiglu_epilogue(
+            epi_bundle.fwd_no_d,
+            x_slice,
+            w1_c,
+            b1,
+            cu_offs,
+            a_idx_i32,
+            store_preact=False,
+            postact_out=gated_buf,
+        )
+    elif use_fused_fc1 and epi_bundle.fwd_store_d is not None:
+        gate_up, gated = run_gptoss_fc1_swiglu_epilogue(
+            epi_bundle.fwd_store_d,
+            x_slice,
+            w1_c,
+            b1,
+            cu_offs,
+            a_idx_i32,
+            store_preact=True,
+            postact_out=gated_buf,
+        )
+        preact_has_bias = not remat_gate_up and b1 is not None
+    else:
+        gate_up = sonic_varlen_m_gemm(
+            x_slice,
+            w1_c,
+            offs_i32,
+            cu_offs,
+            A_idx_i32=a_idx_i32,
+            lpt_perm=lpt_perm,
+            mode=quack_mode,
+            plan=plan,
+            op_kind="fc1",
+        )
+
+    if use_fp8_fc2:
         act_fp8, act_scale = fused_gptoss_glu_bias_quantize_rowwise_fp8(
             gate_up, b1, sorted_expert_ids, alpha, limit, interleaved=interleaved
         )
-        down_out = sm90_fp8_grouped_mm_prequant(act_fp8, act_scale, w2_c, offs_i32, out_dtype=output_dtype)
+        down_out = sm90_fp8_grouped_mm_prequant(
+            act_fp8, act_scale, w2_c, offs_i32, out_dtype=output_dtype, use_fast_accum=sm90_fp8_moe_fc2_fast_accum()
+        )
         del act_fp8, act_scale
-        if remat_gate_up:
-            gate_up = None
     else:
-        if epi_bundle is not None and remat_gate_up and epi_bundle.fwd_no_d is not None:
-            gate_up, gated = run_gptoss_fc1_swiglu_epilogue(
-                epi_bundle.fwd_no_d,
-                x_slice,
-                w1_c,
-                b1,
-                cu_offs,
-                a_idx_i32,
-                store_preact=False,
-                postact_out=gated_buf,
-            )
-        elif epi_bundle is not None and epi_bundle.fwd_store_d is not None:
-            gate_up, gated = run_gptoss_fc1_swiglu_epilogue(
-                epi_bundle.fwd_store_d,
-                x_slice,
-                w1_c,
-                b1,
-                cu_offs,
-                a_idx_i32,
-                store_preact=True,
-                postact_out=gated_buf,
-            )
-            if remat_gate_up:
-                gate_up = None
-            else:
-                preact_has_bias = b1 is not None
-        else:
-            gate_up = sonic_varlen_m_gemm(
-                x_slice,
-                w1_c,
-                offs_i32,
-                cu_offs,
-                A_idx_i32=a_idx_i32,
-                lpt_perm=lpt_perm,
-                mode=quack_mode,
-                plan=plan,
-                op_kind="fc1",
-            )
+        if gated is None:
             cast_bf16_b1 = gate_up.dtype == torch.bfloat16 and (b1 is None or b1.dtype == torch.bfloat16)
             gated = _sonic_glu_bias_fwd(
                 gate_up,
@@ -3220,8 +3251,6 @@ def _sonic_expert_forward_body(
                 out=gated_buf,
                 interleaved=interleaved,
             )
-            if remat_gate_up:
-                gate_up = None
 
         down_buf = (
             arena.get("down_out_fwd", n_sorted, hidden_dim, device=gated.device, dtype=gated.dtype) if arena else None
@@ -3239,6 +3268,8 @@ def _sonic_expert_forward_body(
             op_kind="fc2",
         )
         del gated
+    if remat_gate_up:
+        gate_up = None
     cast_bf16_b2 = down_out.dtype == torch.bfloat16 and (b2 is None or b2.dtype == torch.bfloat16)
     out = _sonic_unpermute_fwd(down_out, b2, sorted_weights, sorted_expert_ids, inv_map, wire_hidden, cast_bf16_b2)
     del down_out
@@ -3318,21 +3349,23 @@ def _sonic_expert_backward_dx_and_db(
             n_sorted=n_sorted,
         )
 
-    use_fp8_moe = should_use_sm90_fp8_moe(
+    use_fp8_fc1, use_fp8_fc2 = resolve_sm90_fp8_moe_projections(
         owner, n_sorted, num_experts, hidden_dim, width, device=go_c.device, dtype=output_dtype
     )
-    use_fp8_bwd = use_fp8_moe and sm90_fp8_moe_backward_mode() == "dgrad"
+    use_fp8_dgrad = (use_fp8_fc1 or use_fp8_fc2) and sm90_fp8_moe_backward_mode() == "dgrad"
+    use_fp8_dx2 = use_fp8_fc2 and use_fp8_dgrad
 
     # Selective FC1-only rematerialization (zero comm, zero attention recompute) when forward dropped gate_up.
     if gate_up is None:
         x_slice = recv_x[:, :hidden_dim]
         if x_slice.dtype != output_dtype:
             x_slice = x_slice.to(output_dtype)
-        if use_fp8_moe:
+        if use_fp8_fc1:
             gate_up = sm90_fp8_grouped_mm_fc1(x_slice, w1_c, offs_i32, a_idx=a_idx_i32, out_dtype=output_dtype)
             preact_has_bias = False
         elif (
-            epi_bundle is not None
+            not use_fp8_fc2
+            and epi_bundle is not None
             and epi_bundle.fwd_store_d is not None
             and epi_bundle.bwd_dx2 is not None
             and b1 is not None
@@ -3371,7 +3404,7 @@ def _sonic_expert_backward_dx_and_db(
     )
 
     use_fused_bwd_epi = (
-        (not use_fp8_bwd)
+        (not use_fp8_dx2)
         and epi_bundle is not None
         and epi_bundle.bwd_dx2 is not None
         and (b1 is None or preact_has_bias)
@@ -3410,9 +3443,14 @@ def _sonic_expert_backward_dx_and_db(
             grad_sorted_w = ds_total if ds_total.dtype == sorted_weights.dtype else ds_total.to(sorted_weights.dtype)
     else:
         # B1: unscaled dA_tilde = dO[tok(i)] @ W2^T (zero grad_expert buffer).
-        if use_fp8_bwd:
+        if use_fp8_dx2:
             da_tilde = sm90_fp8_grouped_mm_dx2(
-                go_c[:, :hidden_dim], w2_c, offs_i32, a_idx=a_idx_i32, out_dtype=output_dtype
+                go_c[:, :hidden_dim],
+                w2_c,
+                offs_i32,
+                a_idx=a_idx_i32,
+                out_dtype=output_dtype,
+                use_fast_accum=sm90_fp8_moe_fc2_fast_accum(),
             )
         else:
             da_buf = (
@@ -3490,7 +3528,7 @@ def _sonic_expert_backward_dx_and_db(
     # B4: dX_sorted = dH @ W1^T -> atomic-free gather_reduce(inv_map).
     dx_recv = None
     if need_dx:
-        if use_fp8_bwd:
+        if use_fp8_fc1 and use_fp8_dgrad:
             dx_sorted = sm90_fp8_grouped_mm_dx1(dh, w1_c, offs_i32, out_dtype=dh.dtype)
         else:
             dx_sorted_buf = (
@@ -4765,6 +4803,46 @@ def warm_gptoss_sonic_kernels(
     b2 = (
         torch.zeros((num_experts, hidden), device=device, dtype=b_dtype, requires_grad=True) if has_down_bias else None
     )
+    with torch.no_grad():
+        if triton_pdl_enabled(device) and interleaved and b1 is None:
+            gate_up = recv_x.new_zeros((rows, 2 * intermediate))
+            _sonic_glu_bias_fwd(gate_up, None, eids, alpha, limit, dtype == torch.bfloat16, interleaved=True)
+        if sm90_fp8_moe_enabled() and hidden % 16 == 0 and intermediate % 16 == 0:
+            x_slice = recv_x[:, :hidden]
+            dgrad = sm90_fp8_moe_backward_mode() == "dgrad"
+            if probe_sm90_fp8_grouped_mm(device, dtype):
+                gate_up = sm90_fp8_grouped_mm_fc1(
+                    x_slice, w1, offs, a_idx=sorted_token_idx_i32, out_dtype=dtype, use_weight_cache=False
+                )
+                if dgrad:
+                    sm90_fp8_grouped_mm_dx1(gate_up, w1, offs, out_dtype=dtype, use_weight_cache=False)
+                del gate_up
+            fc2_fast_accum = sm90_fp8_moe_fc2_fast_accum()
+            if probe_sm90_fp8_grouped_mm(device, dtype, use_fast_accum=fc2_fast_accum):
+                gate_up = recv_x.new_zeros((rows, 2 * intermediate))
+                act_fp8, act_scale = fused_gptoss_glu_bias_quantize_rowwise_fp8(
+                    gate_up, b1, eids, alpha, limit, interleaved=interleaved
+                )
+                sm90_fp8_grouped_mm_prequant(
+                    act_fp8,
+                    act_scale,
+                    w2,
+                    offs,
+                    out_dtype=dtype,
+                    use_fast_accum=fc2_fast_accum,
+                    use_weight_cache=False,
+                )
+                del gate_up, act_fp8, act_scale
+                if dgrad:
+                    sm90_fp8_grouped_mm_dx2(
+                        x_slice,
+                        w2,
+                        offs,
+                        a_idx=sorted_token_idx_i32,
+                        out_dtype=dtype,
+                        use_fast_accum=fc2_fast_accum,
+                        use_weight_cache=False,
+                    )
     out = GptOssSonicExpertFFN.apply(
         recv_x,
         sw,
@@ -4858,6 +4936,7 @@ def warm_gptoss_sonic_kernels(
                     dtype == torch.bfloat16 and b_dtype == torch.bfloat16,
                     interleaved=True,
                 )
+                use_pdl = triton_pdl_enabled(device)
                 _sonic_dglu_ds_aprime_db1_interleaved_kernel[(num_experts, n_tiles, 1)](
                     gu_d,
                     b1_d,
@@ -4885,6 +4964,8 @@ def warm_gptoss_sonic_kernels(
                     PREACT_HAS_BIAS=False,
                     BLOCK_W=block_w,
                     num_warps=_SONIC_NUM_WARPS,
+                    USE_PDL=use_pdl,
+                    **pdl_launch_kwargs(use_pdl),
                 )
             else:
                 n_tiles = triton.cdiv(intermediate, _SONIC_BLOCK_W)

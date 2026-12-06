@@ -1,44 +1,18 @@
-"""Hopper SM90 fast-accum rowwise FP8 (``torch.float8_e4m3fn``) grouped MoE GEMMs.
+"""Rowwise FP8 grouped expert GEMMs for SonicMoE.
 
-Uses PyTorch's native SM90 ``torch._scaled_grouped_mm(..., out_dtype=torch.bfloat16, use_fast_accum=True)``
-with FP32 rowwise/columnwise scales for interior MoE expert projections (``fc1``, ``fc2``, and backward
-``dx2`` / ``dx1``). Weight gradients (``dw1``, ``dw2``) remain in BF16 so they stay overlapped with async
-DeepEP communication and preserve exact FP32/BF16 master-weight gradient accumulation.
-
-Design invariants:
-  * Opt-in via ``HALO_SM90_FP8_MOE=1`` (default ``False`` until live H200 speed + ``loss_band``/``loss_mean``
-    parity are confirmed).
-  * ``use_fast_accum=True`` default (opt-out via ``HALO_SM90_FP8_MOE_FAST_ACCUM=0``) to unlock Hopper's full
-    FP8 WGMMA Tensor Core throughput.
-  * Wave-occupancy gate: requires ``total_m >= HALO_SM90_FP8_MOE_MIN_TOKENS`` (default ``8192``) AND
-    ``total_m >= num_experts * HALO_SM90_FP8_MOE_MIN_ROWS_PER_EXPERT`` (default ``128`` rows/expert) so
-    small-M regimes stay on QuACK BF16 small-M tiles without wave underfill.
-  * Strict interior-layer protection: applies ONLY to interior MoE layers
-    ``layer_idx in [keep_first_layers, num_layers - keep_last_layers - 1]`` (default ``[4, N-5]``).
-    Layers ``0..3, N-4..N-1``, Routers, Attention (``q/k/v/o_proj``), Norms, Embeddings, and LM Head always
-    stay in exact BF16/FP32.
-  * Zero extra BF16 materialization and zero transpose HBM copies:
-      - Fused gather + rowwise FP8 quantize (``fused_gather_quantize_rowwise_fp8``) reads ``recv_x[a_idx]``
-        directly into ``(q_fp8, scale_1d)`` in one pass.
-      - Fused GPT-OSS clamped-SwiGLU + bias + rowwise FP8 quantize
-        (``fused_gptoss_glu_bias_quantize_rowwise_fp8``) writes ``(act_fp8, act_scale)`` directly from
-        ``gate_up`` without materializing a ``[M, I]`` BF16 intermediate.
-      - Zero-copy 3D tiled transpose-quantize (``quantize_experts_colwise_fp8``) + per-step
-        :class:`WeightVersionCache` amortize expert weight quantization once per optimizer step.
-  * One-time CUDA SM90 distinct-buffer + empty-expert + odd-M parity probe fails closed to BF16 if the
-    runtime PyTorch/driver build does not support ``torch._scaled_grouped_mm`` accurately.
+FP8 applies to selected forward projections and their input gradients.
+Weight gradients remain in BF16.
 """
 
 from __future__ import annotations
 
 import logging
-import os
 import weakref
 from typing import Any
 
 import torch
 
-from halo.env import env_flag, env_non_negative_int
+from halo.env import env_flag, env_non_negative_int, env_str
 
 try:
     from halo.kernels.lowp.quantization import WeightVersionCache
@@ -84,8 +58,6 @@ _MIN_TOKENS_ENV_VAR = "HALO_SM90_FP8_MOE_MIN_TOKENS"
 _MIN_ROWS_PER_EXPERT_ENV_VAR = "HALO_SM90_FP8_MOE_MIN_ROWS_PER_EXPERT"
 _VALID_BWD_MODES = frozenset({"dgrad", "bf16"})
 
-DEFAULT_KEEP_FIRST_LAYERS = 4
-DEFAULT_KEEP_LAST_LAYERS = 4
 DEFAULT_MIN_TOKENS = 8192
 DEFAULT_MIN_ROWS_PER_EXPERT = 128
 
@@ -111,9 +83,14 @@ def sm90_fp8_moe_fast_accum() -> bool:
     return env_flag(_FAST_ACCUM_ENV_VAR, default=True)
 
 
+def sm90_fp8_moe_fc2_fast_accum() -> bool:
+    """Read the FC2 override, inheriting the global accumulation setting if unset."""
+    return env_flag("HALO_SM90_FP8_MOE_FC2_FAST_ACCUM", default=sm90_fp8_moe_fast_accum())
+
+
 def sm90_fp8_moe_backward_mode() -> str:
     """Backward precision mode: ``'dgrad'`` (dx2/dx1 FP8, dw BF16) or ``'bf16'`` (all bwd BF16)."""
-    raw = os.environ.get(_BWD_ENV_VAR, "dgrad").strip().lower()
+    raw = env_str(_BWD_ENV_VAR, "dgrad").strip().lower()
     return raw if raw in _VALID_BWD_MODES else "dgrad"
 
 
@@ -127,12 +104,12 @@ def sm90_fp8_moe_min_rows_per_expert() -> int:
     return env_non_negative_int(_MIN_ROWS_PER_EXPERT_ENV_VAR, DEFAULT_MIN_ROWS_PER_EXPERT)
 
 
-def is_eligible_moe_layer(
+def _is_eligible_moe_layer(
     layer_idx: int | None,
     num_layers: int | None,
     *,
-    keep_first_layers: int = DEFAULT_KEEP_FIRST_LAYERS,
-    keep_last_layers: int = DEFAULT_KEEP_LAST_LAYERS,
+    keep_first_layers: int,
+    keep_last_layers: int,
 ) -> bool:
     """Fail-closed interior-layer predicate: ``True`` iff ``layer_idx in [keep_first, num_layers - keep_last - 1]``."""
     if layer_idx is None or num_layers is None or num_layers <= 0:
@@ -140,6 +117,24 @@ def is_eligible_moe_layer(
     if keep_first_layers < 0 or keep_last_layers < 0:
         return False
     return keep_first_layers <= layer_idx < (num_layers - keep_last_layers)
+
+
+def is_eligible_moe_fc1_layer(layer_idx: int | None, num_layers: int | None) -> bool:
+    return _is_eligible_moe_layer(
+        layer_idx,
+        num_layers,
+        keep_first_layers=env_non_negative_int("HALO_SM90_FP8_MOE_FC1_KEEP_FIRST", 2),
+        keep_last_layers=env_non_negative_int("HALO_SM90_FP8_MOE_FC1_KEEP_LAST", 2),
+    )
+
+
+def is_eligible_moe_fc2_layer(layer_idx: int | None, num_layers: int | None) -> bool:
+    return _is_eligible_moe_layer(
+        layer_idx,
+        num_layers,
+        keep_first_layers=env_non_negative_int("HALO_SM90_FP8_MOE_FC2_KEEP_FIRST", 6),
+        keep_last_layers=env_non_negative_int("HALO_SM90_FP8_MOE_FC2_KEEP_LAST", 6),
+    )
 
 
 def meets_wave_occupancy_gate(
@@ -768,7 +763,7 @@ def probe_sm90_fp8_grouped_mm(
         return False
 
 
-def should_use_sm90_fp8_moe(
+def resolve_sm90_fp8_moe_projections(
     owner: Any,
     total_m: int,
     num_experts: int,
@@ -777,29 +772,20 @@ def should_use_sm90_fp8_moe(
     *,
     device: torch.device,
     dtype: torch.dtype,
-) -> bool:
-    """Fail-closed dispatch gate for SM90 fast-accum FP8 MoE.
-
-    Checks:
-      1. ``HALO_SM90_FP8_MOE=1`` (default ``False``).
-      2. Strict interior-layer protection ``[2..N-3]`` via ``owner._halo_layer_idx`` / ``owner._halo_num_layers``.
-      3. Wave-occupancy gate (``total_m >= 8192`` and ``total_m / num_experts >= 128`` by default).
-      4. Alignment (``hidden_dim % 16 == 0`` and ``intermediate % 16 == 0``).
-      5. SM90+ CUDA capability and one-time ``torch._scaled_grouped_mm`` parity probe.
-    """
-    if not sm90_fp8_moe_enabled():
-        return False
-    if owner is None:
-        return False
+) -> tuple[bool, bool]:
+    """Return FP8 eligibility for FC1 and FC2, in that order."""
+    if not sm90_fp8_moe_enabled() or not meets_wave_occupancy_gate(total_m, num_experts):
+        return False, False
+    if hidden_dim <= 0 or intermediate <= 0 or hidden_dim % _ALIGN or intermediate % _ALIGN:
+        return False, False
     layer_idx = getattr(owner, "_halo_layer_idx", None)
     num_layers = getattr(owner, "_halo_num_layers", None)
-    if not is_eligible_moe_layer(layer_idx, num_layers):
-        return False
-    if not meets_wave_occupancy_gate(total_m, num_experts):
-        return False
-    if hidden_dim <= 0 or intermediate <= 0 or (hidden_dim % _ALIGN) != 0 or (intermediate % _ALIGN) != 0:
-        return False
-    return probe_sm90_fp8_grouped_mm(device, dtype)
+    use_fc1 = is_eligible_moe_fc1_layer(layer_idx, num_layers)
+    use_fc2 = is_eligible_moe_fc2_layer(layer_idx, num_layers)
+    return (
+        use_fc1 and probe_sm90_fp8_grouped_mm(device, dtype),
+        use_fc2 and probe_sm90_fp8_grouped_mm(device, dtype, use_fast_accum=sm90_fp8_moe_fc2_fast_accum()),
+    )
 
 
 def sm90_fp8_grouped_mm_fc1(
@@ -1008,18 +994,17 @@ def sm90_fp8_moe_ffn(
 
 
 __all__ = [
-    "DEFAULT_KEEP_FIRST_LAYERS",
-    "DEFAULT_KEEP_LAST_LAYERS",
     "DEFAULT_MIN_ROWS_PER_EXPERT",
     "DEFAULT_MIN_TOKENS",
     "fused_gather_quantize_rowwise_fp8",
     "fused_gptoss_glu_bias_quantize_rowwise_fp8",
-    "is_eligible_moe_layer",
+    "is_eligible_moe_fc1_layer",
+    "is_eligible_moe_fc2_layer",
     "meets_wave_occupancy_gate",
     "probe_sm90_fp8_grouped_mm",
     "quantize_experts_colwise_fp8",
     "quantize_experts_rowwise_fp8",
-    "should_use_sm90_fp8_moe",
+    "resolve_sm90_fp8_moe_projections",
     "sm90_fp8_grouped_mm",
     "sm90_fp8_grouped_mm_dx1",
     "sm90_fp8_grouped_mm_dx2",
@@ -1028,6 +1013,7 @@ __all__ = [
     "sm90_fp8_moe_backward_mode",
     "sm90_fp8_moe_enabled",
     "sm90_fp8_moe_fast_accum",
+    "sm90_fp8_moe_fc2_fast_accum",
     "sm90_fp8_moe_ffn",
     "sm90_fp8_moe_min_rows_per_expert",
     "sm90_fp8_moe_min_tokens",
