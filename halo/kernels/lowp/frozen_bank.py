@@ -19,6 +19,7 @@ from torch.autograd import Function
 from halo.kernels.grouped_mm import grouped_mm_grads, grouped_mm_varlen_m
 from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
+from halo.kernels.lowp.sm90_fp8_moe import try_fp8_expert_projection
 from halo.kernels.lowp.spec import QuantFormat
 from halo.log import warn_once
 
@@ -271,6 +272,9 @@ def frozen_bank_grouped_mm(
     sibling_nbytes: int | None = None,
 ) -> torch.Tensor:
     """``[total_tokens, K]`` activations stacked by expert times the bank's ``[E, K, N]`` weights."""
+    fp8 = try_fp8_expert_projection(mat_a, bank.data, offs)
+    if fp8 is not None:
+        return fp8
     # Checked outside ``Function.forward`` because autograd disables grad mode inside ``forward``.
     in_recompute = (
         torch.is_grad_enabled() and mat_a.requires_grad and mat_a.is_cuda and torch._C._current_graph_task_id() != -1

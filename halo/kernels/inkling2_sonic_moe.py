@@ -23,6 +23,12 @@ from halo.kernels.inkling2_quack_epilogue import (
     run_inkling2_fc1_swiglu_epilogue,
     supports_inkling2_quack_epilogue,
 )
+from halo.kernels.lowp.sm90_fp8_moe import (
+    FrozenExpertFp8,
+    meets_wave_occupancy_gate,
+    probe_sm90_fp8_grouped_mm,
+    sm90_fp8_moe_enabled,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -174,6 +180,24 @@ if triton is not None:
         out = a_g * tl.sigmoid(g) * a_u
         tl.store(out_ptr + rows[:, None] * w_i64 + cols[None, :], out.to(out_ptr.dtype.element_ty), mask=mask)
 
+    @triton.jit(do_not_specialize=["width", "gate_cap", "up_cap", "inv_gate_cap", "inv_up_cap"])
+    def _sonic_swiglu_fp8_kernel(
+        gate_up, out, scales, width, gate_cap, up_cap, inv_gate_cap, inv_up_cap, BLOCK: tl.constexpr
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        col = tl.arange(0, BLOCK)
+        base = gate_up + row * (2 * width)
+        g = tl.load(base + col, col < width, 0).to(tl.float32)
+        u = tl.load(base + width + col, col < width, 0).to(tl.float32)
+        ag = gate_cap * _tanh_f32(g * inv_gate_cap, True)
+        au = up_cap * _tanh_f32(u * inv_up_cap, True)
+        act = (ag * tl.sigmoid(g) * au).to(tl.bfloat16).to(tl.float32)
+        amax = tl.max(tl.abs(act), axis=0)
+        scale = tl.where(amax > 0, tl.maximum(amax / 448.0, 1e-12), 1.0)
+        q = tl.clamp(act / scale, -448.0, 448.0).to(tl.float8e4nv)
+        tl.store(out + row * width + col, q, col < width)
+        tl.store(scales + row, scale)
+
     @triton.jit(do_not_specialize=["n_rows"])
     def _sonic_dswiglu_ds_kernel(
         gate_up_ptr,
@@ -278,6 +302,27 @@ def _softcapped_swiglu_packed_fwd(gate_up: torch.Tensor, gate_cap: float, up_cap
     a_g = gate_cap * torch.tanh(g / gate_cap)
     a_u = up_cap * torch.tanh(u / up_cap)
     return (a_g * torch.sigmoid(g) * a_u).to(gate_up.dtype)
+
+
+def _softcapped_swiglu_fp8(
+    gate_up: torch.Tensor, gate_cap: float, up_cap: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, doubled = gate_up.shape
+    width = doubled // 2
+    out = torch.empty((rows, width), device=gate_up.device, dtype=torch.float8_e4m3fn)
+    scales = torch.empty((rows,), device=gate_up.device, dtype=torch.float32)
+    _sonic_swiglu_fp8_kernel[(rows,)](
+        gate_up.contiguous(),
+        out,
+        scales,
+        width,
+        gate_cap,
+        up_cap,
+        1.0 / gate_cap,
+        1.0 / up_cap,
+        BLOCK=triton.next_power_of_2(width),
+    )
+    return out, scales
 
 
 def _dswiglu_ds_bwd(
@@ -488,6 +533,7 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
         up_cap: float,
         in_recompute: bool,
         grad_enabled: bool,
+        fp8: tuple[FrozenExpertFp8 | None, FrozenExpertFp8 | None],
     ) -> torch.Tensor:
         n_recv, hidden = tokens.shape
         compute_dtype = tokens.dtype
@@ -525,9 +571,13 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
 
         sw_compute = sorted_weights if sorted_weights.dtype == compute_dtype else sorted_weights.to(compute_dtype)
 
+        fp8_w1, fp8_w2 = fp8
+        ctx.fp8 = fp8
         w2_prefetched: torch.Tensor | None = None
         w2_evt: torch.cuda.Event | None = None
-        if w1_bank is not None:
+        if fp8_w1 is not None:
+            w1 = None
+        elif w1_bank is not None:
             w1 = _dequant_bank_matmul(w1_bank, offs, compute_dtype)
             if (
                 in_recompute
@@ -542,6 +592,7 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
             # Double-buffered async side-stream prefetch of w2_bank overlapped with fc1 + SwiGLU (EP4 Inkling-2-Small).
             if (
                 w2_bank is not None
+                and fp8_w2 is None
                 and tokens.is_cuda
                 and not _is_cuda_graph_capturing()
                 and _has_bank_recompute_headroom is not None
@@ -561,15 +612,17 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
             assert w1_param is not None
             w1 = w1_param if w1_param.dtype == compute_dtype else w1_param.to(compute_dtype)
 
-        epi_bundle = _resolve_sonic_epilogue_bundle(
-            tokens,
-            w1,
-            w2_param,
-            w2_bank,
-            n_sorted=n_sorted,
-            gate_cap=gate_cap,
-            up_cap=up_cap,
-        )
+        epi_bundle = None
+        if fp8_w1 is None and fp8_w2 is None:
+            epi_bundle = _resolve_sonic_epilogue_bundle(
+                tokens,
+                w1,
+                w2_param,
+                w2_bank,
+                n_sorted=n_sorted,
+                gate_cap=gate_cap,
+                up_cap=up_cap,
+            )
         if epi_bundle is not None and epi_bundle.fwd_fc1 is not None:
             gate_up, gated = run_inkling2_fc1_swiglu_epilogue(
                 epi_bundle.fwd_fc1, tokens, w1, cu_seqlens, sorted_token_idx_i32
@@ -578,15 +631,22 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
             if _OFFLOAD_BYTES_OBSERVER is not None:
                 _OFFLOAD_BYTES_OBSERVER(gate_up.nbytes)
         else:
-            gate_up = grouped_mm_varlen_m(
-                tokens, w1, offs, cu_seqlens=cu_seqlens, a_idx_i32=sorted_token_idx_i32, lpt_perm=lpt_perm
-            )
+            if fp8_w1 is not None:
+                gate_up = fp8_w1.project(gather_rows_i32(tokens, sorted_token_idx_i32), offs)
+            else:
+                gate_up = grouped_mm_varlen_m(
+                    tokens, w1, offs, cu_seqlens=cu_seqlens, a_idx_i32=sorted_token_idx_i32, lpt_perm=lpt_perm
+                )
             del w1
 
             if _OFFLOAD_BYTES_OBSERVER is not None:
                 _OFFLOAD_BYTES_OBSERVER(gate_up.nbytes)
 
-            gated = _softcapped_swiglu_packed_fwd(gate_up, gate_cap, up_cap)
+            gated = (
+                _softcapped_swiglu_packed_fwd(gate_up, gate_cap, up_cap)
+                if fp8_w2 is None
+                else _softcapped_swiglu_fp8(gate_up, gate_cap, up_cap)
+            )
 
         gate_up_offload = None
         if (
@@ -602,7 +662,9 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
                 if gate_up_offload is not None:
                     gate_up = None
 
-        if w2_bank is not None:
+        if fp8_w2 is not None:
+            w2 = None
+        elif w2_bank is not None:
             if w2_prefetched is not None and w2_evt is not None:
                 cur_stream = torch.cuda.current_stream(tokens.device)
                 cur_stream.wait_event(w2_evt)
@@ -625,7 +687,11 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
             assert w2_param is not None
             w2 = w2_param if w2_param.dtype == compute_dtype else w2_param.to(compute_dtype)
 
-        down_out = grouped_mm_varlen_m(gated, w2, offs, cu_seqlens=cu_seqlens, lpt_perm=lpt_perm)
+        down_out = (
+            grouped_mm_varlen_m(gated, w2, offs, cu_seqlens=cu_seqlens, lpt_perm=lpt_perm)
+            if fp8_w2 is None
+            else fp8_w2.project(gated, offs)
+        )
         del gated, w2
 
         out = _gather_reduce(down_out, inv_map, sw_compute)
@@ -693,7 +759,7 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
             recompute_tag._recompute_w2 = None
 
         if not (needs_x or needs_sw or needs_w1 or needs_w2):
-            return (None,) * 15
+            return (None,) * 16
 
         if ctx.empty:
             gx = (
@@ -704,7 +770,7 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
             gsw = torch.zeros((0,), device=grad_out.device, dtype=ctx.sw_dtype) if needs_sw else None
             gw1 = torch.zeros_like(w1_param) if (needs_w1 and w1_param is not None) else None
             gw2 = torch.zeros_like(w2_param) if (needs_w2 and w2_param is not None) else None
-            return gx, gsw, gw1, gw2, None, None, None, None, None, None, None, None, None, None, None
+            return (gx, gsw, gw1, gw2) + (None,) * 12
 
         compute_dtype = ctx.compute_dtype
         do = grad_out.contiguous() if any(s == 0 for s in grad_out.stride()) or grad_out.stride(-1) != 1 else grad_out
@@ -719,7 +785,10 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
         # 1. Unscaled fc2_dX: dA_tilde[i] = dO[tok(i)] @ W2[e(i)]^T (zero grad_expert buffer).
         w1_prefetched: torch.Tensor | None = None
         w1_evt: torch.cuda.Event | None = None
-        if ctx.w2_bank is not None:
+        fp8_w1, fp8_w2 = ctx.fp8
+        if fp8_w2 is not None:
+            w2 = None
+        elif ctx.w2_bank is not None:
             if cached_w2 is not None and cached_w2.dtype == compute_dtype:
                 w2 = cached_w2
             else:
@@ -733,6 +802,8 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
         if (
             needs_x
             and ctx.w1_bank is not None
+            and fp8_w1 is None
+            and w2 is not None
             and cached_w1 is None
             and do.is_cuda
             and not _is_cuda_graph_capturing()
@@ -751,7 +822,7 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
             w1_evt.record(deq_stream)
 
         epi_dx2_op = getattr(ctx, "epi_dx2_op", None)
-        w2_b_kn = bool(w2.stride(1) == 1 and w2.stride(2) != 1)
+        w2_b_kn = w2 is not None and w2.stride(1) == 1 and w2.stride(2) != 1
         if (
             epi_dx2_op is not None
             and offload_handle is None
@@ -778,14 +849,17 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
             if not needs_w2:
                 a_prime = None
         else:
-            da_tilde = grouped_mm_varlen_m(
-                do,
-                w2.transpose(-2, -1),
-                offs,
-                cu_seqlens=cu_seqlens,
-                a_idx_i32=sorted_token_idx_i32,
-                lpt_perm=lpt_perm,
-            )
+            if fp8_w2 is not None:
+                da_tilde = fp8_w2.project(gather_rows_i32(do, sorted_token_idx_i32), offs, backward=True)
+            else:
+                da_tilde = grouped_mm_varlen_m(
+                    do,
+                    w2.transpose(-2, -1),
+                    offs,
+                    cu_seqlens=cu_seqlens,
+                    a_idx_i32=sorted_token_idx_i32,
+                    lpt_perm=lpt_perm,
+                )
             del w2
 
             # 2. Fused dSoftcappedSwiGLU + exact adjoint dS (+ optional a_prime for trainable dW2).
@@ -825,25 +899,28 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
         # 4. fc1_dX + atomic-free gather_reduce.
         grad_tokens = None
         if needs_x and d_gate_up is not None:
-            if ctx.w1_bank is not None:
-                if w1_prefetched is not None and w1_evt is not None:
-                    cur_stream = torch.cuda.current_stream(do.device)
-                    cur_stream.wait_event(w1_evt)
-                    w1_prefetched.record_stream(cur_stream)
-                    w1 = w1_prefetched
-                    w1_prefetched = None
-                elif cached_w1 is not None and cached_w1.dtype == compute_dtype:
-                    w1 = cached_w1
-                else:
-                    w1 = _dequant_bank_matmul(ctx.w1_bank, offs, compute_dtype)
-                cached_w1 = None
+            if fp8_w1 is not None:
+                dx_sorted = fp8_w1.project(d_gate_up, offs, backward=True)
             else:
-                assert w1_param is not None
-                w1 = w1_param if w1_param.dtype == compute_dtype else w1_param.to(compute_dtype)
-            dx_sorted = grouped_mm_varlen_m(
-                d_gate_up, w1.transpose(-2, -1), offs, cu_seqlens=cu_seqlens, lpt_perm=lpt_perm
-            )
-            del w1
+                if ctx.w1_bank is not None:
+                    if w1_prefetched is not None and w1_evt is not None:
+                        cur_stream = torch.cuda.current_stream(do.device)
+                        cur_stream.wait_event(w1_evt)
+                        w1_prefetched.record_stream(cur_stream)
+                        w1 = w1_prefetched
+                        w1_prefetched = None
+                    elif cached_w1 is not None and cached_w1.dtype == compute_dtype:
+                        w1 = cached_w1
+                    else:
+                        w1 = _dequant_bank_matmul(ctx.w1_bank, offs, compute_dtype)
+                    cached_w1 = None
+                else:
+                    assert w1_param is not None
+                    w1 = w1_param if w1_param.dtype == compute_dtype else w1_param.to(compute_dtype)
+                dx_sorted = grouped_mm_varlen_m(
+                    d_gate_up, w1.transpose(-2, -1), offs, cu_seqlens=cu_seqlens, lpt_perm=lpt_perm
+                )
+                del w1
             grad_tokens = _gather_reduce(dx_sorted, inv_map)
             del dx_sorted
 
@@ -862,7 +939,7 @@ class _Inkling2SonicMoEFunction(torch.autograd.Function):
                 grad_w1 = grad_w1.to(ctx.w1_dtype)
 
         grad_sw = None if d_sw_fp32 is None else d_sw_fp32.to(ctx.sw_dtype)
-        return grad_tokens, grad_sw, grad_w1, grad_w2, None, None, None, None, None, None, None, None, None, None, None
+        return (grad_tokens, grad_sw, grad_w1, grad_w2) + (None,) * 12
 
 
 def inkling2_sonic_moe_experts(
@@ -878,12 +955,15 @@ def inkling2_sonic_moe_experts(
     w1_bank: FrozenExpertBank | None = None,
     w2_bank: FrozenExpertBank | None = None,
     recv_counts: tuple[int, ...] | None = None,
+    fp8: tuple[FrozenExpertFp8 | None, FrozenExpertFp8 | None] = (None, None),
 ) -> torch.Tensor:
     """Run Inkling 2's routed experts through exact SonicMoE adjoint differentiation and QuACK SM90+ grouped GEMMs."""
     sort_fn = _sort_routing_by_expert if _sort_routing_by_expert is not None else _cpu_sort_routing_by_expert
     sorted_token_idx, sorted_weights, _, offs, inv_map = sort_fn(topk_idx, topk_weights, experts_per_rank, recv_counts)
     cu_seqlens, lpt_perm = build_cu_seqlens_and_lpt(offs, counts=recv_counts)
     sorted_token_idx_i32 = sorted_token_idx.to(torch.int32).contiguous()
+    if any(fp8) and not meets_wave_occupancy_gate(sorted_token_idx_i32.numel()):
+        fp8 = (None, None)
     grad_enabled = torch.is_grad_enabled()
     in_recompute = (
         grad_enabled
@@ -907,6 +987,7 @@ def inkling2_sonic_moe_experts(
         float(up_cap),
         in_recompute,
         grad_enabled,
+        fp8,
     )
 
 
@@ -916,11 +997,14 @@ def warm_inkling2_sonic_moe_kernels(
     *,
     width: int = 128,
     needs_w2_grad: bool = False,
+    fp8_width: int | None = None,
 ) -> None:
     """Compile the SonicMoE Triton kernels and probe QuACK grouped GEMM capabilities on ``device``. Rank-local."""
     if triton is None or device.type != "cuda" or dtype not in SONIC_MOE_DTYPES:
         return
     get_quack_grouped_caps(device, dtype)
+    if fp8_width and sm90_fp8_moe_enabled() and probe_sm90_fp8_grouped_mm(device, dtype):
+        _softcapped_swiglu_fp8(torch.zeros((16, 2 * fp8_width), device=device, dtype=dtype), 4.0, 25.0)
     gu = torch.zeros((16, 2 * width), device=device, dtype=dtype)
     dat = torch.zeros((16, width), device=device, dtype=dtype)
     sw = torch.zeros((16,), device=device, dtype=dtype)

@@ -8,6 +8,7 @@ import torch
 from halo.kernels.grouped_mm import grouped_mm
 from halo.kernels.lowp.deepgemm import deepgemm_grouped_gemm
 from halo.kernels.lowp.quantization import cached_fake_quant, fake_quant
+from halo.kernels.lowp.sm90_fp8_moe import try_fp8_expert_projection
 from halo.kernels.lowp.spec import LOWP_RECIPES, LowpSpec
 
 
@@ -23,6 +24,10 @@ def expert_gemm(
     ``lowp``. ``weight_cacheable`` is False for FSDP2-managed weights, as FSDP2 pins the unsharded param's version counter and a cache keyed on it
     would serve the step-0 quantization forever."""
     if lowp is None or not lowp.enabled:
+        if weight_cacheable and mat_b.ndim == 3:
+            fp8 = try_fp8_expert_projection(mat_a, mat_b, offs)
+            if fp8 is not None:
+                return fp8
         return grouped_mm(mat_a, mat_b, offs=offs)
     if lowp.native:
         return deepgemm_grouped_gemm(mat_a, mat_b, offs=offs, lowp=lowp, weight_cacheable=weight_cacheable)

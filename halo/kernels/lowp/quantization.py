@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import functools
 import logging
-import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -21,6 +20,7 @@ from halo.kernels.lowp.fake_quant_triton import (
     nvfp4_fake_quant_kernel,
 )
 from halo.kernels.lowp.spec import QuantFormat
+from halo.kernels.lowp.weight_cache import WeightVersionCache as WeightVersionCache
 
 logger = logging.getLogger(__name__)
 
@@ -380,32 +380,6 @@ class _FakeQuant(torch.autograd.Function):
 def fake_quant(t: torch.Tensor, fmt: QuantFormat, axis: int = -1) -> torch.Tensor:
     """The axis must divide by the format's block size. EP expert weights use :func:`cached_fake_quant`."""
     return _FakeQuant.apply(t, fmt, axis)
-
-
-class WeightVersionCache:
-    """Keyed by tensor identity plus a caller fingerprint, for values derived once per optimizer step. A ``weakref``
-    finalizer evicts a collected weight's entry, so its reused ``id`` never serves a stale hit."""
-
-    def __init__(self) -> None:
-        self._entries: dict[int, tuple[weakref.ref, tuple, object]] = {}
-
-    def get(self, weight: torch.Tensor, fingerprint: tuple) -> object | None:
-        entry = self._entries.get(id(weight))
-        if entry is None:
-            return None
-        ref, cached_fingerprint, value = entry
-        if ref() is not weight or cached_fingerprint != fingerprint:
-            return None
-        return value
-
-    def put(self, weight: torch.Tensor, fingerprint: tuple, value: object) -> None:
-        wid = id(weight)
-        entries = self._entries
-        ref = weakref.ref(weight, lambda _ref, wid=wid: entries.pop(wid, None))
-        entries[wid] = (ref, fingerprint, value)
-
-    def __len__(self) -> int:
-        return len(self._entries)
 
 
 # Correct only for EP expert weights, plain 3D params whose `_version` tracks the optimizer step exactly, unlike a

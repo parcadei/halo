@@ -93,6 +93,14 @@ from halo.kernels.inkling2_swiglu import (
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.lowp.sm90_fp8_lora import try_sm90_fp8_frozen_lora_linear
+from halo.kernels.lowp.sm90_fp8_moe import (
+    FrozenExpertFp8,
+    eligible_projections,
+    meets_wave_occupancy_gate,
+    resolve_frozen_expert_fp8,
+    run_with_fp8_experts,
+    sm90_fp8_moe_enabled,
+)
 from halo.kernels.softcap_cross_entropy import (
     FUSED_CE_DTYPES,
     SoftcapCESlab,
@@ -1748,7 +1756,11 @@ def _try_run_batched_qkv_message_gate(
     return out_3.unbind(0)
 
 
-def _try_run_inkling2_sonic_moe(mlp: nn.Module, mlp_in: torch.Tensor) -> torch.Tensor | None:
+def _try_run_inkling2_sonic_moe(
+    mlp: nn.Module,
+    mlp_in: torch.Tensor,
+    fp8: tuple[FrozenExpertFp8 | None, FrozenExpertFp8 | None] = (None, None),
+) -> torch.Tensor | None:
     """Intercept ``EPInkling2MoELayer`` / ``EPInkling2LoopMoELayer`` through Inkling 2's SonicMoE exact adjoint engine
     (0 sensitive paths, ~71% lower MoE activation VRAM, SM90+ QuACK persistent WGMMA) when all safety invariants hold;
     returns ``None`` to fall back to ``mlp(mlp_in)``."""
@@ -1836,6 +1848,7 @@ def _try_run_inkling2_sonic_moe(mlp: nn.Module, mlp_in: torch.Tensor) -> torch.T
                 w1_bank=w1_bank,
                 w2_bank=w2_bank,
                 recv_counts=recv_counts,
+                fp8=fp8,
             )
         with mlp._perf("ep.combine"):
             combined = mlp.dispatcher.combine(output, recv_topk_weights, handle, owner=mlp)
@@ -1854,8 +1867,44 @@ def _try_run_inkling2_sonic_moe(mlp: nn.Module, mlp_in: torch.Tensor) -> torch.T
             w1_bank=w1_bank,
             w2_bank=w2_bank,
             recv_counts=None,
+            fp8=fp8,
         )
     return out.view(*orig_shape)
+
+
+def _run_inkling2_fp8_mlp(layer: nn.Module, x: torch.Tensor) -> torch.Tensor | None:
+    mlp = layer.mlp
+    if not (
+        x.is_cuda and x.dtype == torch.bfloat16
+        and getattr(mlp, "_use_grouped_mm", False)
+        and getattr(mlp, "expert_tp_size", 0) == 1
+        and getattr(mlp, "_lowp", None) is None
+        and (mlp.ep_size > 1 or meets_wave_occupancy_gate(x.numel() // x.shape[-1] * mlp.top_k))
+    ):
+        return None
+    fc1, fc2 = eligible_projections(
+        getattr(layer, "_halo_layer_idx", None), getattr(layer, "_halo_num_layers", None)
+    )
+    if not (fc1 or fc2):
+        return None
+    banked = mlp.has_frozen_banks
+    sources = {}
+    packed = {}
+    for name, eligible in (("gate_up_proj", fc1), ("down_proj", fc2)):
+        if not eligible or getattr(mlp, f"{name}_bias", None) is not None:
+            continue
+        bank = mlp.build_frozen_bank(name) if banked else None
+        weight = getattr(mlp, name, None) if getattr(mlp, "_lowp_weight_cacheable", False) else None
+        projection = resolve_frozen_expert_fp8(weight, bank, x.dtype)
+        if projection is not None:
+            packed[name] = projection
+            sources[id(bank.data if bank is not None else weight)] = projection
+    if packed:
+        sonic = _try_run_inkling2_sonic_moe(mlp, x, (packed.get("gate_up_proj"), packed.get("down_proj")))
+        if sonic is not None:
+            return sonic
+        return run_with_fp8_experts(mlp, x, sources)
+    return None
 
 
 def _run_layer_mlp(layer: nn.Module, mlp_in: torch.Tensor) -> torch.Tensor:
@@ -1863,6 +1912,10 @@ def _run_layer_mlp(layer: nn.Module, mlp_in: torch.Tensor) -> torch.Tensor:
     calibration measurement."""
 
     def _exec_mlp(x: torch.Tensor) -> torch.Tensor:
+        if sm90_fp8_moe_enabled():
+            fp8 = _run_inkling2_fp8_mlp(layer, x)
+            if fp8 is not None:
+                return fp8
         sonic = _try_run_inkling2_sonic_moe(layer.mlp, x)
         if sonic is not None:
             return sonic
@@ -4535,7 +4588,9 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
     if has_swiglu:
         for device, run_dtype in sorted(run_dtype_by_device.items(), key=str):
             warm_inkling2_swiglu_kernels(device, run_dtype)
-            warm_inkling2_sonic_moe_kernels(device, run_dtype)
+            warm_inkling2_sonic_moe_kernels(
+                device, run_dtype, fp8_width=getattr(text_cfg, "moe_intermediate_size", None)
+            )
 
     for device, weight_dtype, vocab, softcap in sorted(head_specs, key=str):
         warm_dtypes = {weight_dtype}

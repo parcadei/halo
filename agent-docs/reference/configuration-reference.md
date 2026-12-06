@@ -177,6 +177,12 @@ keys) in [Dev Environment](../contributing/development-environment.md).
 | `HALO_SM90_FP8_LORA_BWD` | `fp8` | Precision for the frozen-base input gradient: `fp8` or `bf16`. |
 | `HALO_SM90_FP8_LORA_FAST_ACCUM` | on | Use fast accumulation for Hopper FP8 LoRA GEMMs. |
 | `HALO_SM90_FP8_LORA_MIN_TOKENS` | `1024` | Minimum flattened token count for Hopper FP8 LoRA dispatch. |
+| `HALO_SM90_FP8_MOE` | off | Use fast-accumulation FP8 for eligible Inkling 2 frozen expert projections. Set before loading the model. |
+| `HALO_SM90_FP8_MOE_FC1_KEEP_FIRST` | `2` | Number of initial decoder layers to keep in BF16 for the gate/up projection. |
+| `HALO_SM90_FP8_MOE_FC1_KEEP_LAST` | `2` | Number of final decoder layers to keep in BF16 for the gate/up projection. |
+| `HALO_SM90_FP8_MOE_FC2_KEEP_FIRST` | `6` | Number of initial decoder layers to keep in BF16 for the down projection. |
+| `HALO_SM90_FP8_MOE_FC2_KEEP_LAST` | `6` | Number of final decoder layers to keep in BF16 for the down projection. |
+| `HALO_SM90_FP8_MOE_MIN_TOKENS` | `8192` | Minimum number of local token–expert assignments after routing, not the input sequence length. |
 | `HALO_STATIC_CUDA_GRAPHS` | on | Opt out of both piecewise and monolithic Inkling 2 CUDA Graph capture. |
 | `HALO_STATIC_CUDA_GRAPHS_MAX_SEQ` | `0` | Per-sequence capture cap. Zero or a negative integer leaves only the total token cap. |
 | `HALO_STATIC_CUDA_GRAPHS_MAX_TOKENS` | `4096` | Total token cap for piecewise capture. Zero or a negative integer removes this cap. |

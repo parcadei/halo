@@ -121,7 +121,11 @@ The native path requires the `deep_gemm` wheel, built into the **Blackwell** ima
 
 ## Frozen expert banks
 
-`frozen_quantized_experts: true` keeps each rank's slice of a release's packed NVFP4 or MXFP8 experts in the shipped layout as a frozen base under LoRA. Each expert GEMM dequantizes its bank to bf16, forward and backward (`FrozenExpertBank`, `halo/kernels/lowp/frozen_bank.py`). No bf16 copy persists between GEMMs, and the banks take no gradient. This is the release's own precision, not QAT. The releases it reads: [Inkling 2](../models/inkling2.md#frozen-quantized-experts), Inkling-2-Mini's included, and [Muse Spark's NVFP4 release](../models/muse-spark.md#nvfp4-release).
+`frozen_quantized_experts: true` keeps each rank's slice of a release's packed NVFP4 or MXFP8 experts in the shipped layout as a frozen base under LoRA. By default, each expert GEMM dequantizes its bank to bf16, forward and backward (`FrozenExpertBank`, `halo/kernels/lowp/frozen_bank.py`). No bf16 copy persists between GEMMs, and the banks take no gradient. This is the release's own precision, not QAT. The releases it reads: [Inkling 2](../models/inkling2.md#frozen-quantized-experts), Inkling-2-Mini's included, and [Muse Spark's NVFP4 release](../models/muse-spark.md#nvfp4-release).
+
+On Inkling 2, [`HALO_SM90_FP8_MOE`](../reference/configuration-reference.md#environment-variables) opts into rowwise FP8 grouped GEMMs on SM90 or newer. Only the frozen base projection and its input gradient use FP8. Expert LoRA still uses BF16 operands for its forward and gradient GEMMs. The same switch can use plain frozen BF16 expert weights outside FSDP2.
+
+The FP8 path requires 16-aligned matrix widths and keeps configurable edge layers in BF16. A one-time device probe compares ragged groups against a BF16-input reference. CUDA graph capture only uses weights already in the versioned cache. Training holds both FP8 orientations per eligible projection in memory, in addition to the original weights.
 
 **Requirements**, enforced at config time:
 
