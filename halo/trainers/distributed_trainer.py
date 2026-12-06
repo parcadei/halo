@@ -11,6 +11,7 @@ from halo.checkpoint.parallel.ep import reject_unmergeable_ep_sharded_save
 from halo.configs.script_arguments import DEFAULT_MAX_CONSECUTIVE_NONFINITE_STEPS
 from halo.distributed.expert_parallel.deepep.backends import free_retired_ep_buffers, free_unclaimed_ep_buffers
 from halo.distributed.expert_parallel.deepep.capacity import register_forward_generation_hook
+from halo.distributed.expert_parallel.families.nemotron_training import configure_nemotron_training
 from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     install_ep_aware_disable_adapter,
     model_has_expert_lora,
@@ -37,6 +38,7 @@ from halo.model_loading.parallel.peft_setup import (
     verify_adapters_trainable,
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
+from halo.models.families.nemotron_h import is_nemotron_h_model, register_nemotron_training_hooks
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
@@ -99,11 +101,14 @@ from halo.trainers.parallelism.ep_layers import EPLayersMixin, apply_checkpointi
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
 from halo.trainers.parallelism.grad_sync import GradientSyncMixin
 from halo.trainers.parallelism.mode_setup import ModeSetupMixin, reject_unsynced_trainable_params
+from halo.trainers.parallelism.nemotron_gradients import install_nemotron_gradient_hooks
 from halo.trainers.parallelism.pipeline_rules import reject_pp_named_optimizer
 from halo.trainers.parallelism.pipeline_trainer import PipelineTrainerMixin
 from halo.trainers.parallelism.tp_leader import TPLeaderBroadcastMixin
 
 logger = logging.getLogger(__name__)
+
+register_nemotron_training_hooks(install_nemotron_gradient_hooks)
 
 # Peak-allocated device fraction: a rank this close to full after the first optimizer step OOMs on a later backward.
 MEMORY_MARGIN_WARN_RATIO = 0.92
@@ -373,6 +378,8 @@ class DistributedTrainerMixin(
         config = self.parallelism_config
         self._restore_trl_overrides()
         model_config = getattr(self.model, "config", None)
+        if is_nemotron_h_model(self.model):
+            configure_nemotron_training()
         if self.POLICY_GRADIENT_LOSS and model_config is not None:
             warn_if_flce_unreachable(model_config, type(self).__name__)
         if is_global_main_process():

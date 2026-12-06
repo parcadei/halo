@@ -92,11 +92,11 @@ def test_nemotron_deferred_expert_divide_hooks_parity_and_safety_guards(monkeypa
     """Nemotron-H 0-sensitive-path hooks fold power-of-two single-group EP expert division into AdamWBF16, scale
     ONLY the expert bucket's squared norm by ``(1/divisor)^2``, and fail closed on every opt-out condition."""
     pytest.importorskip("peft")
-    import halo.models.families.nemotron_h as nh  # noqa: PLC0415
     import halo.trainers.parallelism.grad_clipping as gc_mod  # noqa: PLC0415
     import halo.trainers.parallelism.grad_sync as gs_mod  # noqa: PLC0415
+    from halo.trainers.parallelism.nemotron_gradients import install_nemotron_gradient_hooks  # noqa: PLC0415
 
-    nh._patch_grad_norm_and_expert_divide()
+    install_nemotron_gradient_hooks()
     monkeypatch.setattr(gc_mod, "current_device", lambda: torch.device("cpu"))
 
     class _MockOpt:

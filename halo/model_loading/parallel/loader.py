@@ -12,6 +12,7 @@ import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, PreTrainedModel, PreTrainedTokenizer
 
 from halo.checkpoint.weights_source import LOADED_WEIGHTS_FROM_ATTR, LOADED_WEIGHTS_REVISION_ATTR
+from halo.distributed.expert_parallel.families.nemotron_training import configure_nemotron_training
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
@@ -55,7 +56,7 @@ from halo.models.attention.selection import (
     select_supported_attn_implementation,
     supports_fa4_backward,
 )
-from halo.models.introspection.config_access import apply_config_overrides, text_config
+from halo.models.introspection.config_access import apply_config_overrides, model_type_matches, text_config
 from halo.models.moe import family_specs
 from halo.models.mtp.spec import MtpHeadRequest
 from halo.runtime.ranks import get_local_rank, is_global_main_process
@@ -147,6 +148,8 @@ def _resolve_run_attention(
 
     # Gemma 4 builds `sdpa_flex_sliding` for `sdpa` and Inkling 2 runs `inkling2_relative_flex`, whose FlexAttention
     # graphs warm_attention_kernels compiles on every rank before training.
+    if model_type_matches(model_config, "nemotron_h"):
+        configure_nemotron_training()
     return apply_family_patches(model_config, attn_implementation)
 
 

@@ -2,7 +2,7 @@
 
 import logging
 import sys
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 from typing import Any
 
 # How many offending keys a message lists before truncating.
@@ -29,6 +29,19 @@ _SILENCED_LOGGERS = (
     "aiobotocore",
     "s3fs",
 )
+
+
+_global_main_process: Callable[[], bool]
+
+
+def configure_log_rank(predicate: Callable[[], bool]) -> None:
+    """Bind the live rank predicate after torch imports."""
+    global _global_main_process
+    _global_main_process = predicate
+
+
+def is_global_main_process() -> bool:
+    return _global_main_process()
 
 
 def configure_root_logging() -> None:

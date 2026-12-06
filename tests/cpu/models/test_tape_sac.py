@@ -9,11 +9,13 @@ from dataclasses import replace
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 import halo.models.tape_sac as ts
+from halo.distributed.expert_parallel.families.nemotron_training import get_world_max_reducer
 from halo.kernels.fused_relu2 import fused_relu2
 from halo.models.tape_sac import (
     TIER_0,
@@ -157,18 +159,19 @@ def test_world_max_reduction_produces_identical_policy_across_asymmetric_ranks(m
     # Simulate a real MAX all_reduce across all 8 rank tensors in Python.
     collected: list[torch.Tensor] = []
 
-    monkeypatch.setattr(ts.dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(ts.dist, "get_world_size", lambda: 8)
+    monkeypatch.setattr(ts, "get_world_max_reducer", get_world_max_reducer)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 8)
 
     def _collect(vec, op=None):
         collected.append(vec.clone())
 
-    monkeypatch.setattr(ts.dist, "all_reduce", _collect)
+    monkeypatch.setattr(dist, "all_reduce", _collect)
     for cal in rank_cals:
         ts.reduce_calibration_across_ranks(cal, torch.device("cpu"))
     world_max = torch.stack(collected, dim=0).max(dim=0).values
 
-    monkeypatch.setattr(ts.dist, "all_reduce", lambda vec, op=None: vec.copy_(world_max))
+    monkeypatch.setattr(dist, "all_reduce", lambda vec, op=None: vec.copy_(world_max))
     reduced = [ts.reduce_calibration_across_ranks(cal, torch.device("cpu")) for cal in rank_cals]
     assert all(r == reduced[0] for r in reduced)
 
@@ -181,7 +184,7 @@ def test_world_max_reduction_produces_identical_policy_across_asymmetric_ranks(m
     def _mixed_modes(vec, op=None):
         vec[-2] = 1  # Another rank opted in; the minimum remains zero.
 
-    monkeypatch.setattr(ts.dist, "all_reduce", _mixed_modes)
+    monkeypatch.setattr(dist, "all_reduce", _mixed_modes)
     with pytest.raises(ValueError, match="HALO_TAPE_SAC_LAMINAR_DP"):
         ts.reduce_calibration_across_ranks(rank_cals[0], torch.device("cpu"))
 
@@ -369,13 +372,14 @@ def test_tier_offload_stage3_slack_bound_budget_and_world_consensus(monkeypatch)
         for r in range(4)
     ]
     collected: list[torch.Tensor] = []
-    monkeypatch.setattr(ts.dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(ts.dist, "get_world_size", lambda: 4)
-    monkeypatch.setattr(ts.dist, "all_reduce", lambda vec, op=None: collected.append(vec.clone()))
+    monkeypatch.setattr(ts, "get_world_max_reducer", get_world_max_reducer)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 4)
+    monkeypatch.setattr(dist, "all_reduce", lambda vec, op=None: collected.append(vec.clone()))
     for c in rank_cals:
         ts.reduce_calibration_across_ranks(c, torch.device("cpu"))
     world_max = torch.stack(collected, dim=0).max(dim=0).values
-    monkeypatch.setattr(ts.dist, "all_reduce", lambda vec, op=None: vec.copy_(world_max))
+    monkeypatch.setattr(dist, "all_reduce", lambda vec, op=None: vec.copy_(world_max))
     reduced = [ts.reduce_calibration_across_ranks(c, torch.device("cpu")) for c in rank_cals]
     assert all(r == reduced[0] for r in reduced)
     assert reduced[0].pcie_bw_bytes_per_ms == 40_000_000  # min across ranks 0..3

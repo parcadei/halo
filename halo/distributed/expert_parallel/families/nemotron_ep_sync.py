@@ -1,25 +1,9 @@
-"""Coalesced asynchronous FP32 bucketed AllReduce for replicated EP MoE parameters (0 sensitive paths).
-
-In single-group EP (e.g. 8xH200 EP8), ``EPGradSyncMixin`` installs one synchronous post-accumulate
-``reduce_grad()`` hook per replicated trainable parameter (``router`` + ``shared_experts`` across all
-23 MoE layers = 69-72 blocking ``AllReduce_f32`` barriers per step). This module replaces those per-parameter
-handles on ``EPNemotronHMoELayer`` with a strictly ordered, 4-layer coalesced async bucket coordinator running
-on a dedicated CUDA communication stream overlapped with backward compute.
-
-Safety invariants:
-- Strictly identical FP32 sum + divide semantics to per-parameter ``reduce_grad(op=SUM, divisor=W, fp32=fp32)``.
-- Monotonic bucket watermark (``_next_bucket_idx``) guarantees every rank enqueues ``dist.all_reduce`` in the
-  exact same canonical bucket order regardless of C++ autograd ``AccumulateGrad`` scheduling jitter.
-- Respects ``should_sync_gradients()`` (no-op on non-final gradient accumulation microbatches).
-- Automatic backward-end ``queue_callback(flush)`` plus idempotent pre-clip/pre-step flush backstops.
-- Opt-out via ``HALO_NEMOTRON_COALESCED_ALLREDUCE=0``.
-"""
+"""Coalesced asynchronous AllReduce for replicated Nemotron-H expert-parallel parameters."""
 
 from __future__ import annotations
 
 import contextlib
 import logging
-import os
 import weakref
 from dataclasses import dataclass, field
 from typing import Any
@@ -28,7 +12,9 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
-from halo.env import env_flag
+from halo.distributed.expert_parallel.moe_layer.grad_sync import should_sync_gradients
+from halo.distributed.grad_reduce import agree_grad_presence
+from halo.env import env_flag, env_str
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -47,7 +33,7 @@ def coalesced_dp_allreduce_enabled() -> bool:
 
 
 def _layers_per_bucket() -> int:
-    raw = os.environ.get("HALO_NEMOTRON_ALLREDUCE_LAYERS_PER_BUCKET")
+    raw = env_str("HALO_NEMOTRON_ALLREDUCE_LAYERS_PER_BUCKET")
     if raw is None or not raw.strip():
         return _DEFAULT_LAYERS_PER_BUCKET
     try:
@@ -58,8 +44,6 @@ def _layers_per_bucket() -> int:
 
 def _should_sync_gradients() -> bool:
     try:
-        from halo.distributed.expert_parallel.moe_layer.grad_sync import should_sync_gradients  # noqa: PLC0415
-
         return bool(should_sync_gradients())
     except Exception:
         return True
@@ -266,8 +250,6 @@ class CoalescedDPAllReduceCoordinator:
                 # Partial backward (rare): agree presence across peers if distributed is live so ranks never hang.
                 if dist.is_available() and dist.is_initialized():
                     try:
-                        from halo.distributed.grad_reduce import agree_grad_presence  # noqa: PLC0415
-
                         present_params = agree_grad_presence(list(bucket.params), self._group)
                     except Exception:
                         present_params = [p for p in bucket.params if id(p) in bucket.ready_ids and p.grad is not None]

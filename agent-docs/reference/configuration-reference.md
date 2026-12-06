@@ -141,6 +141,18 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_GATED_RESIDUAL_KERNELS` | on | `1` runs both gated residuals of every Qwen3.8-Flash-Next layer, and the injection of each block's output into the four streams, on the [gated-residual kernels](../optimization/hyper-connection-kernels.md#flash-next-gated-residual) where a module can (CUDA bf16, fp16 or fp32 streams, plain hook-free mix projections in the streams' dtype), else on upstream's forward, logging the reason once on rank 0; trained and frozen weights both run on them. `0` runs upstream's forward. Read per call, and at load by the kernel warm-up, so the launch must set it on every rank. |
 | `HALO_MAMBA2_SSD_KERNEL` | on | `1` runs Nemotron-H's Mamba-2 chunk scan (CUDA bf16 training rows with native per-document `seq_idx` isolation) and `NemotronHRMSNormGated` on deterministic Triton kernels; fp32 inputs, cached-state calls and unsupported shapes fall back to the per-group fp32 scan and eager norm. `0` forces the per-group fp32 scan and stock `NemotronHRMSNormGated` forward. Read per call, and at load by the rank-local kernel warm-up ([Nemotron-H](../models/nemotron-h.md#mamba-layers)). |
 | `HALO_TRITON_PDL` | off | `1` enables programmatic dependent launch for Nemotron's ReLU squared and gated RMSNorm kernels on Hopper or newer CUDA GPUs after a successful device probe at warm-up. Set before load. |
+| `HALO_TAPE_SAC` | on | `0` disables dynamic activation checkpointing for Nemotron-H. |
+| `HALO_TAPE_SAC_OFFLOAD` | on | `0` disables the pinned host memory offload tier in dynamic activation checkpointing. |
+| `HALO_NEMOTRON_SONIC_MOE` | on | `0` disables the grouped SonicMoE path for eligible Nemotron-H experts. |
+| `HALO_NEMOTRON_QUACK_MOE` | on | `0` disables QuACK grouped matrix multiplications. |
+| `HALO_NEMOTRON_SPLIT_SANDWICH` | on | `0` disables the path that overlaps DeepEP collectives with shared-expert computation. |
+| `HALO_NEMOTRON_DEFER_DW1` | on | `0` disables deferral of the expert up-projection weight gradient into the preceding layer's combine backward. |
+| `HALO_NEMOTRON_SHARED_OVERLAP` | on | `0` disables shared-expert overlap on the standard Nemotron-H EP path. |
+| `HALO_NEMOTRON_COALESCED_ALLREDUCE` | on | `0` keeps the per-parameter reduction hooks for replicated Nemotron-H EP parameters. |
+| `HALO_NEMOTRON_ALLREDUCE_LAYERS_PER_BUCKET` | `4` | Number of Nemotron-H MoE layers per coalesced gradient reduction bucket. Integers below `1` clamp to `1`; blank or invalid values use the default. |
+| `HALO_DEFER_EXPERT_DIVIDE` | on | `0` disables folding the expert gradient divisor into AdamWBF16 on eligible single-group Nemotron-H EP runs. |
+| `HALO_FUSED_GRAD_NORM` | on | `0` leaves squared gradient norm computation to PyTorch. |
+| `HALO_STEP_PIPELINED_ADAMW` | on | `0` disables overlapping eligible expert AdamWBF16 updates with the next forward pass. |
 | `HALO_TAPE_SAC_LAMINAR_DP` | off | `1` uses dynamic programming instead of greedy tier selection when TapeSAC sees Mamba-2, attention and MoE layers together. Set identically on every rank. See [Nemotron-H](../models/nemotron-h.md#mamba-layers). |
 | `HALO_NEMOTRON_MAMBA_CUDA_GRAPHS` | on | `0` keeps the [Nemotron-H Mamba mixer](../models/nemotron-h.md#mamba-layers) eager. Capture eligibility is local to each rank. |
 | `HALO_NEMOTRON_MAMBA_CUDA_GRAPHS_MAX_TOKENS` | `4096` | Maximum batch size times sequence length for Mamba graph capture. `0` removes the token limit; the memory check still applies. |

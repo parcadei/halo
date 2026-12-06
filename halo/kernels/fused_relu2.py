@@ -9,7 +9,7 @@ from torch import nn
 from torch.autograd.function import once_differentiable
 
 from halo.kernels.pdl import pdl_launch_kwargs, warm_triton_pdl
-from halo.models.tape_sac import register_tape_sac_replay
+from halo.kernels.saved_tensor_replay import register_tape_sac_replay
 
 try:
     import triton

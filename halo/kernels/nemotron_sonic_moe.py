@@ -1,19 +1,4 @@
-"""Hopper SM90 2-warpgroup ping-pong QuACK grouped GEMM engine, fused WGMMA ``ReLU^2`` epilogue support,
-256-row bucketed MoE scratch arena, exact-adjoint SonicMoE, and 4/4 Shared-Expert Split-Sandwich DeepEP overlap.
-
-Design invariants (0 sensitive paths, 100% pure lossless BF16 math):
-- Never calls ``quack.gemm(..., tuned=False, config=None)`` blindly (which falls back to a slow 1-warpgroup kernel);
-  instead selects the fastest live-verified SM90 2-warpgroup ping-pong / cooperative ``GemmConfig`` and enforces a
-  no-regression gate against ``torch.nn.functional.grouped_mm``.
-- Every QuACK metadata tensor (``cu_seqlens_m``, ``cu_seqlens_k``, ``A_idx``, ``batch_idx_permute``) is strictly
-  ``torch.int32`` and constructed on-device with zero D2H/H2D host syncs.
-- All transient MoE scratch tensors come from a 256-row bucketed single-stream arena so varying per-layer ``N_sorted``
-  counts never split ``CUDACachingAllocator`` segments.
-- Split-Sandwich hides all 4/4 DeepEP collectives (``dispatch_fwd``, ``combine_fwd``, ``combine_bwd``, ``dispatch_bwd``)
-  behind the token-split dense ``shared_experts`` branch using only ``default_stream`` + DeepEP's ``comm_stream``
-  (zero 3rd stream, ``allocate_on_comm_stream=True`` whenever ``async_finish=True``, and deterministic single-node
-  backward ordering so ``shared_experts`` and ``router`` DP grad-sync hooks never deadlock).
-"""
+"""Nemotron-H expert GEMMs, their adjoints, and shared-expert overlap."""
 
 from __future__ import annotations
 
@@ -22,7 +7,6 @@ import dataclasses
 import functools
 import inspect
 import logging
-import os
 import struct
 import sys
 import threading
@@ -34,9 +18,9 @@ import torch
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
-from halo.env import env_flag
+from halo.env import env_flag, env_str
 from halo.kernels.fused_relu2 import fused_relu2_fwd
-from halo.runtime.ranks import is_global_main_process
+from halo.log import is_global_main_process
 
 try:
     import triton
@@ -125,15 +109,15 @@ _SM90_VARLEN_K_PRESETS: tuple[tuple[str, int, int, int, int, bool], ...] = (
 
 
 def nemotron_sonic_moe_enabled() -> bool:
-    return os.environ.get("HALO_NEMOTRON_SONIC_MOE", "1").strip().lower() not in ("0", "false", "no", "off")
+    return env_str("HALO_NEMOTRON_SONIC_MOE", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 def quack_grouped_mm_enabled() -> bool:
-    return os.environ.get("HALO_NEMOTRON_QUACK_MOE", "1").strip().lower() not in ("0", "false", "no", "off")
+    return env_str("HALO_NEMOTRON_QUACK_MOE", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 def split_sandwich_enabled() -> bool:
-    return os.environ.get("HALO_NEMOTRON_SPLIT_SANDWICH", "1").strip().lower() not in ("0", "false", "no", "off")
+    return env_str("HALO_NEMOTRON_SPLIT_SANDWICH", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 def device_receive_counts_enabled() -> bool:
@@ -143,7 +127,7 @@ def device_receive_counts_enabled() -> bool:
 
 def nemotron_defer_dw1_enabled() -> bool:
     """Opt-out switch for deferring Split-Sandwich ``dW1(L)`` into Layer ``L-1``'s ``combine_bwd`` overlap window."""
-    return os.environ.get("HALO_NEMOTRON_DEFER_DW1", "1").strip().lower() not in ("0", "false", "no", "off")
+    return env_str("HALO_NEMOTRON_DEFER_DW1", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 _deferred_dw1_tls = threading.local()
@@ -3246,31 +3230,6 @@ def _is_legacy_backend(backend: Any) -> bool:
     )
 
 
-@functools.lru_cache(maxsize=1)
-def _deepep_num_qps() -> int:
-    try:
-        from halo.distributed.expert_parallel.deepep.settings import DEEPEP_NUM_QPS  # noqa: PLC0415
-
-        return int(DEEPEP_NUM_QPS)
-    except Exception:
-        return 0
-
-
-@functools.lru_cache(maxsize=1)
-def _deepep_topk_idx_dtype_cached() -> torch.dtype | None:
-    try:
-        from halo.distributed.expert_parallel.deepep.backends import deep_ep  # noqa: PLC0415
-
-        return deep_ep().topk_idx_t
-    except Exception:
-        return None
-
-
-def _deepep_topk_idx_dtype(topk_idx: torch.Tensor) -> torch.dtype:
-    cached = _deepep_topk_idx_dtype_cached()
-    return cached if cached is not None else topk_idx.dtype
-
-
 def _elastic_async_padded_hidden(dispatcher: Any, allow_async: bool) -> int | None:
     """Return ``backend._padded_hidden`` iff the elastic async combine path needs wire padding and is active, so
     ``_gather_reduce_rows_padded`` writes the padded buffer directly with zero extra copy."""
@@ -3517,7 +3476,8 @@ def _deepep_dispatch_async(
         return x, topk_idx, topk_weights, None, None, None, ()
 
     x_c = x if x.is_contiguous() else x.contiguous()
-    idx_dtype = _deepep_topk_idx_dtype(topk_idx)
+    backend = dispatcher.backend
+    idx_dtype = getattr(backend, "topk_idx_dtype", None) or topk_idx.dtype
     idx_c = (
         topk_idx if (topk_idx.dtype == idx_dtype and topk_idx.is_contiguous()) else topk_idx.to(idx_dtype).contiguous()
     )
@@ -3526,7 +3486,6 @@ def _deepep_dispatch_async(
         if (topk_weights.dtype == torch.float32 and topk_weights.is_contiguous())
         else topk_weights.to(dtype=torch.float32).contiguous()
     )
-    backend = dispatcher.backend
 
     if allow_async and _is_elastic_backend(backend):
         buf = backend.buffer
@@ -3540,7 +3499,7 @@ def _deepep_dispatch_async(
                 "num_experts": backend._d.num_experts,
                 "num_max_tokens_per_rank": backend._arena.capacity,
                 "num_sms": backend._resolved_num_sms,
-                "num_qps": _deepep_num_qps(),
+                "num_qps": getattr(backend, "num_qps", 0),
                 "previous_event": prev_evt,
                 spec.dispatch_async_kw: True,
             }
@@ -3627,7 +3586,7 @@ def _deepep_combine_async(
             kw: dict[str, Any] = {
                 "handle": handle,
                 "topk_weights": w_c,
-                "num_qps": _deepep_num_qps(),
+                "num_qps": getattr(backend, "num_qps", 0),
                 "previous_event": buf.capture(),
                 spec.combine_async_kw: True,
             }
@@ -3677,7 +3636,7 @@ def _deepep_combine_bwd_async(
             kw: dict[str, Any] = {
                 "handle": handle,
                 "num_sms": backend._resolved_num_sms,
-                "num_qps": _deepep_num_qps(),
+                "num_qps": getattr(backend, "num_qps", 0),
                 "previous_event": buf.capture(),
                 spec.dispatch_async_kw: True,
             }
@@ -3736,7 +3695,7 @@ def _deepep_dispatch_bwd_async(
             kw: dict[str, Any] = {
                 "handle": handle,
                 "topk_weights": gw_c,
-                "num_qps": _deepep_num_qps(),
+                "num_qps": getattr(backend, "num_qps", 0),
                 "previous_event": buf.capture(),
                 spec.combine_async_kw: True,
             }

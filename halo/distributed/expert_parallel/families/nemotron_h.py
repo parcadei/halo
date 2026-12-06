@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from halo.distributed.expert_parallel.families.nemotron_training import configure_nemotron_training
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.models.moe.family_specs import NEMOTRON_H
 
@@ -29,6 +30,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         return experts.up_proj.shape[2]
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
+        configure_nemotron_training()
         super()._adopt_expert_compute(original_layer, experts)
         self.fc1_latent_proj = original_layer.fc1_latent_proj
         self.fc2_latent_proj = original_layer.fc2_latent_proj

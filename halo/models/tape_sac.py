@@ -1,32 +1,23 @@
-"""Memory-budgeted selective activation checkpointing (TapeSAC) with live steady-state calibration, world-uniform
-rank consensus, and exact cheap-op saved-tensor replay.
-
-Why this exists:
-- Whole-layer gradient checkpointing recomputes every layer even when tens of GiB of HBM sit idle.
-- Flipping ``layer.gradient_checkpointing`` inside the model backbone's forward loop (and restoring the original
-  flags in ``finally``) leaves Halo's sensitive checkpointing/trainer modules untouched, keeps ``RecomputeScope``
-  intact on any layer remaining at Tier-F, and guarantees identical policy decisions across all FSDP2/EP ranks via
-  one world-wide ``all_reduce(MAX)``.
-"""
+"""Memory-budgeted activation checkpointing with live calibration and asynchronous offload."""
 
 from __future__ import annotations
 
 import contextlib
 import functools
 import logging
-import threading
 import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
-import torch.nn.functional as F
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.env import env_flag
+from halo.kernels.saved_tensor_replay import register_tape_sac_replay as register_tape_sac_replay
+from halo.kernels.saved_tensor_replay import replay_rms_norm as replay_rms_norm
+from halo.kernels.saved_tensor_replay import tape_sac_tier1_region as tape_sac_tier1_region
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.runtime.ranks import get_local_world_size, is_global_main_process
 
@@ -34,13 +25,6 @@ try:
     from accelerate.state import GradientState as _GradientState
 except ImportError:
     _GradientState = None  # type: ignore[assignment]
-
-try:
-    from halo.distributed.mesh import MeshDim as _MeshDim
-    from halo.distributed.mesh import has_mesh_dim as _has_mesh_dim
-except ImportError:
-    _MeshDim = None  # type: ignore[assignment]
-    _has_mesh_dim = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +83,7 @@ _DEFAULT_BLOCK_US: dict[str, int] = {
     "mlp": 250,
 }
 
-_replay_tls = threading.local()
+get_world_max_reducer: Callable[[], Callable[[torch.Tensor], None] | None] | None = None
 
 
 def tape_sac_enabled() -> bool:
@@ -167,17 +151,9 @@ def _should_sync_gradients() -> bool:
 
 
 def _is_pp_enabled(model_layers: Sequence[nn.Module], config: Any) -> bool:
-    """Detect pipeline parallelism via layer-count mismatch or active PP mesh dim."""
+    """Detect a pipeline stage by its local layer count."""
     num_hidden = getattr(config, "num_hidden_layers", None)
-    if isinstance(num_hidden, int) and num_hidden > 0 and len(model_layers) != num_hidden:
-        return True
-    if _has_mesh_dim is not None and _MeshDim is not None:
-        try:
-            if _has_mesh_dim(_MeshDim.PP):
-                return True
-        except Exception:
-            pass
-    return False
+    return isinstance(num_hidden, int) and num_hidden > 0 and len(model_layers) != num_hidden
 
 
 def _is_ep_model(layers: Sequence[nn.Module]) -> bool:
@@ -223,70 +199,6 @@ def _block_type_of(layer: nn.Module) -> str:
     if "moe" in mixer_name:
         return "moe"
     return "mlp"
-
-
-# ---------------------------------------------------------------------------
-# Tier-1 saved-tensor replay hooks (cheap elementwise/norm eviction)
-# ---------------------------------------------------------------------------
-
-
-class _ReplayToken:
-    __slots__ = ("fn", "args")
-
-    def __init__(self, fn: Callable[..., torch.Tensor], args: tuple[Any, ...]):
-        self.fn = fn
-        self.args = args
-
-
-def _replay_stack() -> list[dict[int, _ReplayToken]]:
-    stack = getattr(_replay_tls, "stack", None)
-    if stack is None:
-        stack = _replay_tls.stack = []
-    return stack
-
-
-def register_tape_sac_replay(tensor: torch.Tensor, fn: Callable[..., torch.Tensor], args: tuple[Any, ...]) -> None:
-    """Register a zero-extra-byte replay recipe for ``tensor`` when executing inside an active Tier-1 region."""
-    stack = _replay_stack()
-    if stack and torch.is_grad_enabled() and isinstance(tensor, torch.Tensor):
-        stack[-1][id(tensor)] = _ReplayToken(fn, args)
-
-
-def replay_rms_norm(x: torch.Tensor, norm_module: nn.Module, eps: float) -> torch.Tensor:
-    """Recompute ``NemotronHRMSNorm`` using the module's live (FSDP2-unsharded) weight during backward unpack."""
-    weight = norm_module.weight
-    shape = (x.shape[-1],)
-    with torch.no_grad():
-        if weight.dtype == x.dtype:
-            return F.rms_norm(x, shape, weight, eps)
-        if not weight.requires_grad and x.dtype in (torch.bfloat16, torch.float16):
-            return F.rms_norm(x, shape, weight.to(x.dtype), eps)
-        return F.rms_norm(x.float(), shape, weight.float(), eps).type_as(x)
-
-
-@contextlib.contextmanager
-def tape_sac_tier1_region():
-    """Active Tier-1 ``saved_tensors_hooks`` region that evicts registered cheap-FLOP activations on pack and
-    recomputes them deterministically on backward unpack."""
-    registry: dict[int, _ReplayToken] = {}
-    stack = _replay_stack()
-    stack.append(registry)
-
-    def _pack(tensor: torch.Tensor):
-        token = registry.get(id(tensor))
-        return token if token is not None else tensor
-
-    def _unpack(packed):
-        if isinstance(packed, _ReplayToken):
-            return packed.fn(*packed.args)
-        return packed
-
-    try:
-        with torch.autograd.graph.saved_tensors_hooks(_pack, _unpack):
-            yield
-    finally:
-        stack.pop()
-        registry.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -763,7 +675,8 @@ def reduce_calibration_across_ranks(
     device: torch.device,
 ) -> TapeSACCalibration:
     """COLLECTIVE (one int64 ``all_reduce(MAX)``); agree prices and reject mismatched solver modes."""
-    if not (dist.is_initialized() and dist.get_world_size() > 1):
+    reduce_max = get_world_max_reducer() if get_world_max_reducer is not None else None
+    if reduce_max is None:
         return local
 
     ratio_fp = -(-local.reserved_peak * _RATIO_SCALE // max(local.peak_alloc, 1))
@@ -786,7 +699,7 @@ def reduce_calibration_across_ranks(
         dtype=torch.int64,
         device=device,
     )
-    dist.all_reduce(vec, op=dist.ReduceOp.MAX)
+    reduce_max(vec)
     vals = vec.tolist()
     peak_alloc = int(vals[0])
     head_phase_peak = int(vals[1])
@@ -833,10 +746,11 @@ def world_step_guard(
     emergency = (
         1 if (local_force_fallback or allocated_bytes > int(total_device_bytes * EMERGENCY_ALLOC_FRACTION)) else 0
     )
-    if not (dist.is_initialized() and dist.get_world_size() > 1):
+    reduce_max = get_world_max_reducer() if get_world_max_reducer is not None else None
+    if reduce_max is None:
         return current_tokens, bool(emergency)
     vec = torch.tensor([current_tokens, emergency], dtype=torch.int64, device=device)
-    dist.all_reduce(vec, op=dist.ReduceOp.MAX)
+    reduce_max(vec)
     world_tokens, world_emergency = vec.tolist()
     return int(world_tokens), bool(world_emergency)
 

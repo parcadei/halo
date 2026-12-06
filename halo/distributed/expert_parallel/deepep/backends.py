@@ -55,6 +55,14 @@ def deep_ep() -> ModuleType:
     return deep_ep
 
 
+@lru_cache(maxsize=1)
+def _topk_idx_dtype() -> torch.dtype | None:
+    try:
+        return deep_ep().topk_idx_t
+    except Exception:
+        return None
+
+
 def deep_ep_available() -> bool:
     try:
         deep_ep()
@@ -236,6 +244,10 @@ class DeepEPBackend(ABC):
     def buffer(self):
         return self._arena.buffer if self._arena is not None else None
 
+    @property
+    def topk_idx_dtype(self) -> torch.dtype | None:
+        return _topk_idx_dtype()
+
     @abstractmethod
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         """COLLECTIVE over the EP group. Build or grow the buffer to serve ``num_tokens`` per rank."""
@@ -268,6 +280,8 @@ class _ElasticBackend(DeepEPBackend):
     256 on the wire and sliced back before results re-enter autograd."""
 
     _arena: _ElasticArena | None
+
+    num_qps = DEEPEP_NUM_QPS
 
     def __init__(self, dispatcher: DeepEPDispatcher):
         super().__init__(dispatcher)

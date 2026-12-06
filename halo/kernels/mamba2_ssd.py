@@ -1,10 +1,4 @@
-"""Deterministic hybrid cuBLAS-WGMMA + Triton Mamba-2 SSD v4 kernels with native per-document isolation via
-``seq_idx`` and 2-stage associative Intra-Card-CP state passing. Forward runs segmented chunk cumsum, group-packed
-BF16 ``CB`` and L2-resident BF16 chunk-state WGMMA contractions, parallel Intra-Card-CP FP32 state passing into compact
-BF16 ``prev_states``, cuBLAS ``y_off`` projection, and zero-spill causal chunk scan; backward computes exact
-zero-atomic adjoints via parallel reverse Intra-Card-CP state passing, transposed-read ``dx``/``ddt`` with fused
-``x_w`` emission, a single lower-triangular ``dCB`` + cancellation-free ``ddA_cs`` kernel, and grouped ``bmm_fp32``
-contractions."""
+"""Mamba-2 SSD kernels with document isolation and parallel chunk-state propagation."""
 
 from __future__ import annotations
 

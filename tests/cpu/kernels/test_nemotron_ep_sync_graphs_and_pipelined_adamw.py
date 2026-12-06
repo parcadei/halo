@@ -11,6 +11,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from halo.distributed.expert_parallel.families.nemotron_ep_sync import (
+    CoalescedDPAllReduceCoordinator,
+    flush_all_coalesced_dp_allreduce,
+    install_coalesced_dp_allreduce,
+)
 from halo.kernels.mamba2_ssd import (
     mamba2_ssd_packed_xbc,
     mamba2_ssd_reference,
@@ -32,11 +37,6 @@ from halo.kernels.nemotron_sonic_moe import (
 from halo.models.nemotron_cuda_graphs import (
     NemotronMambaGraphRunner,
     vram_allows_mamba_cuda_graphs,
-)
-from halo.models.nemotron_ep_sync import (
-    CoalescedDPAllReduceCoordinator,
-    flush_all_coalesced_dp_allreduce,
-    install_coalesced_dp_allreduce,
 )
 
 # ---------------------------------------------------------------------------
