@@ -1,18 +1,10 @@
-"""Zero-cast fused LoRA linear and packed multi-projection LoRA for PEFT ``LoraLinear`` modules.
-
-Keeps activations and dropout in the base compute dtype, caches low-rank adapter casts across forward and backward,
-packs sibling frozen base weights into contiguous storage with zero extra VRAM (preserving exact ``state_dict`` views),
-routes all base and LoRA GEMMs through Hopper cuBLAS WGMMA (using batched ``bmm``/``baddbmm`` and ``beta=0, alpha=s``
-epilogues to eliminate separate scaling launches), and uses pure-bandwidth 1-bit-packed multi-branch dropout + in-place
-``masked_scale_add`` Triton kernels (reading shared ``x`` and ``dX`` once, 8x smaller bitmasks, and zero masks on
-no-grad passes). Transparently falls back on unsupported adapters, DTensors, unfrozen weights, or hooks."""
+"""Fused LoRA linears and packed multi-projection LoRA for PEFT modules."""
 
 from __future__ import annotations
 
 import contextlib
 import logging
 import math
-import os
 import sys
 import threading
 from typing import Any
@@ -22,6 +14,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
+from halo.env import env_str
+from halo.kernels.checkpoint_regions import active_tape_sac_region
 from halo.kernels.fp32_matmul import bmm_fp32, mm_fp32
 from halo.kernels.lowp.sm90_fp8_lora import (
     FrozenFp8Weight,
@@ -32,7 +26,6 @@ from halo.kernels.lowp.sm90_fp8_lora import (
     try_blockwise_fp8_lora,
     warm_sm90_fp8_lora_kernels,
 )
-from halo.models.tape_sac import active_tape_sac_region
 
 logger = logging.getLogger(__name__)
 
@@ -126,12 +119,12 @@ def _lora_zero_drop_env_mode() -> str:
     # Default off: live H200 SM90 A/B benchmarks measured cuBLAS batched GEMM + 1-bit pure-bandwidth dropout/add
     # at 1.5x-6.2x faster than fused Philox-LoRA across all 3 Glimmer projections (qkv_3b 0.337 vs 2.092ms,
     # gate_up_2b 0.251 vs 0.672ms, down_1b 0.447 vs 1.248ms). Opt in via HALO_LORA_ZERO_DROP=1|dx_only|auto.
-    return os.environ.get("HALO_LORA_ZERO_DROP", "0").strip().lower()
+    return env_str("HALO_LORA_ZERO_DROP", "0").strip().lower()
 
 
 def _tc_regmask_lora_env_mode() -> str:
     """Mode for Coalesced Tensor-Core Register-Mask Fused LoRA (``HALO_LORA_TC_REGMASK``, default ``"1"`` = auto-gated)."""
-    return os.environ.get("HALO_LORA_TC_REGMASK", "1").strip().lower()
+    return env_str("HALO_LORA_TC_REGMASK", "1").strip().lower()
 
 
 def tc_regmask_lora_enabled() -> bool:
@@ -165,7 +158,7 @@ def _can_use_tc_regmask_lora(
 
 def sparse_complement_lora_enabled() -> bool:
     """Opt-in switch for Sparse-Complement LoRA dropout (``HALO_LORA_SPARSE_COMPLEMENT``, disabled by default)."""
-    raw = os.environ.get("HALO_LORA_SPARSE_COMPLEMENT", "0").strip().lower()
+    raw = env_str("HALO_LORA_SPARSE_COMPLEMENT", "0").strip().lower()
     return raw in ("1", "true", "on", "yes")
 
 

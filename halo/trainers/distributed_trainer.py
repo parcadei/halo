@@ -49,11 +49,13 @@ from halo.models.introspection.context_window import bounded_row_length
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
+from halo.models.tape_sac import configure_tape_sac_rank_max
 from halo.optimizers.registry import (
     NAMED_OPTIMIZER_BUILDERS,
     optim_name,
 )
 from halo.runtime.collectives import barrier
+from halo.runtime.consensus import rank_max
 from halo.runtime.filesystem import verify_output_filesystem_sharing
 from halo.runtime.ranks import (
     get_global_rank,
@@ -372,6 +374,7 @@ class DistributedTrainerMixin(
         ``super().__init__()``."""
         config = self.parallelism_config
         self._restore_trl_overrides()
+        configure_tape_sac_rank_max(self.model, rank_max)
         model_config = getattr(self.model, "config", None)
         if self.POLICY_GRADIENT_LOSS and model_config is not None:
             warn_if_flce_unreachable(model_config, type(self).__name__)

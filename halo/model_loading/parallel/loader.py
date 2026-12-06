@@ -58,6 +58,8 @@ from halo.models.attention.selection import (
 from halo.models.introspection.config_access import apply_config_overrides, text_config
 from halo.models.moe import family_specs
 from halo.models.mtp.spec import MtpHeadRequest
+from halo.models.tape_sac import configure_tape_sac_rank_max
+from halo.runtime.consensus import rank_max
 from halo.runtime.ranks import get_local_rank, is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -431,6 +433,7 @@ def load_distributed_model(
         wraps_experts=wraps_experts,
         model_kwargs=model_kwargs,
     )
+    configure_tape_sac_rank_max(model, rank_max)
     if mtp_head is not None:
         # Before the run policies and the kernel warm-up, which walk the modules it adds.
         attach_mtp_head(

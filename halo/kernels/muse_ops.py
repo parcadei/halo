@@ -10,8 +10,8 @@ import os
 import torch
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.checkpoint_regions import active_tape_sac_region
 from halo.kernels.pdl import pdl_launch_kwargs, triton_pdl_enabled
-from halo.models.tape_sac import active_tape_sac_region
 
 try:
     import triton

@@ -47,6 +47,7 @@ from halo.models.tape_sac import (
     active_tape_sac_controller,
     active_tape_sac_region,
     can_checkpoint_subblock,
+    configure_tape_sac_rank_max,
     layer_tape_sac_tier,
     rescale_reading_for_step,
     resolve_tape_sac_plan,
@@ -299,7 +300,7 @@ def test_dynamic_rescaling_handles_delayed_optimizer_state_allocation():
     assert plan_after.extra_bytes == 0
 
 
-def test_world_reduce_calibration_takes_conservative_extrema(monkeypatch):
+def test_world_reduce_calibration_takes_conservative_extrema():
     r0 = _make_glimmer_reading(peak_gib=58.0, reserved_gib=60.0, non_torch_gib=2.0, total_gib=141.0)
     r1 = _make_glimmer_reading(peak_gib=64.0, reserved_gib=70.0, non_torch_gib=4.0, total_gib=140.0)
     r0 = CalibrationReading(
@@ -330,8 +331,7 @@ def test_world_reduce_calibration_takes_conservative_extrema(monkeypatch):
         ]
         return [max(a, b) for a, b in zip(values, r1_vec, strict=True)]
 
-    monkeypatch.setattr(tape_sac, "rank_max", _fake_rank_max)
-    reduced = world_reduce_calibration(r0)
+    reduced = world_reduce_calibration(r0, _fake_rank_max)
     assert reduced.peak == r1.peak
     assert reduced.non_torch_bytes == r1.non_torch_bytes
     assert reduced.total_device_bytes == r1.total_device_bytes
@@ -1105,7 +1105,11 @@ def test_controller_multi_rank_multimodal_consensus_and_step_memory_probe_opt_ou
         return out
 
     monkeypatch.setattr(tape_sac, "is_multi_rank_run", lambda: True)
-    monkeypatch.setattr(tape_sac, "rank_max", _fake_rank_max)
+    with pytest.raises(RuntimeError, match="configure_tape_sac_rank_max"):
+        with ctrl.step_context(tokens=4096):
+            pass
+    model.config.model_type = "muse_glimmer"
+    configure_tape_sac_rank_max(model, _fake_rank_max)
 
     with ctrl.step_context(tokens=4096, is_multimodal=False) as plan:
         assert plan is None

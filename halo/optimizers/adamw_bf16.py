@@ -5,7 +5,6 @@ invisible to ATen and the low-precision weight cache keys on the counter."""
 import functools
 import logging
 import math
-import os
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, NamedTuple
@@ -15,6 +14,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from halo.env import env_str
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -86,7 +86,7 @@ _PLAIN_TENSOR_TYPES = (Tensor, torch.nn.Parameter)
 
 def adamw_cuda_graph_enabled() -> bool:
     """Opt-out switch for persistent static-pointer CUDA Graph capture in ``AdamWBF16.step``."""
-    raw = os.environ.get("HALO_ADAMW_CUDA_GRAPH", "1").strip().lower()
+    raw = env_str("HALO_ADAMW_CUDA_GRAPH", "1").strip().lower()
     return raw not in ("0", "false", "off", "no")
 
 

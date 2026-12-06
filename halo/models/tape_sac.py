@@ -1,20 +1,4 @@
-"""Memory-budgeted Pareto selective activation checkpointing (TapeSAC) for decoder-layer stacks.
-
-Replaces uniform whole-layer activation checkpointing with a per-layer 4-tier Pareto policy calibrated from live
-allocator readings on step 2, agreed across all ranks via a single MAX all-reduce, and dynamically rescaled on every
-micro-batch for sequence-length growth or delayed optimizer-state allocation:
-
-- ``TIER_0``: uncheckpointed layer (zero recompute, zero replay).
-- ``TIER_1``: uncheckpointed layer with ``torch.autograd.graph.saved_tensors_hooks`` evicting low arithmetic-intensity
-  elementwise/norm/RoPE/SwiGLU/dropout-copy intermediates while retaining high-FLOP/byte base GEMM and FlashAttention
-  outputs (zero base GEMM or attention recomputation).
-- ``TIER_2``: uncheckpointed attention (under ``TIER_1`` eviction) with checkpointed MLP sub-block via the layer's
-  scoped ``_gradient_checkpointing_func`` (preserving EP recompute scopes).
-- ``TIER_F``: full whole-layer checkpointing (zero extra VRAM; mandatory auto-fallback whenever headroom is tight).
-
-Every forward restores all ``layer.gradient_checkpointing`` flags and checkpoint wrappers in ``finally:`` so external
-inspectors, callbacks, and checkpointing re-enables always observe clean state.
-"""
+"""Memory-budgeted selective activation checkpointing for decoder-layer stacks."""
 
 from __future__ import annotations
 
@@ -36,10 +20,14 @@ import torch.nn as nn
 import torch.utils.checkpoint
 from transformers.modeling_layers import GradientCheckpointingLayer
 
-from halo.env import env_flag
+from halo.env import env_flag, env_str
+from halo.kernels.checkpoint_regions import (
+    active_tape_sac_region as active_tape_sac_region,
+)
+from halo.kernels.checkpoint_regions import pop_tape_sac_region, push_tape_sac_region
 from halo.models.bf16_archive import BF16Archive
 from halo.models.gradient_checkpointing import _declares_non_reentrant, in_backward_pass
-from halo.runtime.consensus import rank_max
+from halo.models.introspection.config_access import model_type_matches
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 
 try:
@@ -108,6 +96,7 @@ _LAMINAR_DP_ENV_VAR = "HALO_TAPE_SAC_LAMINAR_DP"
 _INVERTED_TIER2_ENV_VAR = "HALO_MUSE_GLIMMER_INVERTED_TIER2"
 _SLIDING_FIRST_ENV_VAR = "HALO_TAPE_SAC_SLIDING_FIRST"
 _CONTROLLER_ATTR = "_halo_tape_sac_controller"
+_RANK_MAX_ATTR = "_halo_tape_sac_rank_max"
 _TIER_ATTR = "_halo_tape_sac_tier"
 _OFFLOAD_SLOT_ATTR = "_halo_tape_sac_offload_slot"
 
@@ -316,13 +305,13 @@ class _OffloadDeadlineLedger:
 
 def tape_sac_env_enabled() -> bool:
     """Whether ``HALO_TAPE_SAC`` permits TapeSAC (enabled by default; set ``0``/``false``/``off`` to disable)."""
-    raw = os.environ.get(_ENV_VAR, "1").strip().lower()
+    raw = env_str(_ENV_VAR, "1").strip().lower()
     return raw not in ("0", "false", "off", "no")
 
 
 def tape_sac_offload_env_enabled() -> bool:
     """Whether ``HALO_TAPE_SAC_OFFLOAD`` permits PCIe pinned-host ``TIER_1_OFFLOAD`` (enabled by default)."""
-    raw = os.environ.get(_OFFLOAD_ENV_VAR, "1").strip().lower()
+    raw = env_str(_OFFLOAD_ENV_VAR, "1").strip().lower()
     return raw not in ("0", "false", "off", "no")
 
 
@@ -356,12 +345,6 @@ def _tier2_profile(
         )
         return delta_t2, max(0.0, v_t1 - v_attn)
     return delta_t2_attn, v_attn
-
-
-def active_tape_sac_region() -> TapeSACRegion | None:
-    """Return the innermost active :class:`TapeSACRegion` on the current thread, or ``None``."""
-    stack: list[TapeSACRegion] | None = getattr(_tls, "region_stack", None)
-    return stack[-1] if stack else None
 
 
 def active_calibration_probe() -> _LayerCalibrationContext | None:
@@ -1083,10 +1066,7 @@ class TapeSACRegion:
         self.evicted_count += 1
 
     def __enter__(self) -> TapeSACRegion:
-        stack = getattr(_tls, "region_stack", None)
-        if stack is None:
-            stack = _tls.region_stack = []
-        stack.append(self)
+        push_tape_sac_region(self)
         if not self.dry_run:
             self._hooks = torch.autograd.graph.saved_tensors_hooks(self._pack, self._unpack)
             self._hooks.__enter__()
@@ -1109,9 +1089,7 @@ class TapeSACRegion:
                 self._hooks.__exit__(exc_type, exc_val, exc_tb)
                 self._hooks = None
         finally:
-            stack = getattr(_tls, "region_stack", None)
-            if stack and stack[-1] is self:
-                stack.pop()
+            pop_tape_sac_region(self)
             # Release all live tensor pins and lookup tables immediately so evicted/offloaded storages free now.
             self._live_refs.clear()
             self._registry.clear()
@@ -1158,7 +1136,9 @@ def tape_sac_budget_bytes(reading: CalibrationReading, *, is_ep: bool) -> int:
     return max(0, device_share - frag_margin)
 
 
-def world_reduce_calibration(local: CalibrationReading) -> CalibrationReading:
+def world_reduce_calibration(
+    local: CalibrationReading, rank_max: Callable[[list[int]], list[int]]
+) -> CalibrationReading:
     """COLLECTIVE (one MAX all-reduce): combine per-rank calibration readings so every rank computes an identical plan.
 
     ``layer_input_bytes`` and ``total_device_bytes`` take the world MIN (via negation); peaks, layer activation deltas,
@@ -2657,7 +2637,7 @@ class TapeSACController:
             layer_offload_bytes=layer_offload,
             host_offload_budget_bytes=host_offload_budget,
         )
-        world_reading = world_reduce_calibration(local_reading)
+        world_reading = world_reduce_calibration(local_reading, self._rank_max)
         self._cal_reading = world_reading
         self._is_ep = _detect_is_ep(layers)
         self._num_layers = len(layers)
@@ -2836,7 +2816,7 @@ class TapeSACController:
 
         if not self._calibrated:
             if is_multi_rank_run():
-                if rank_max([int(is_multimodal)])[0] != 0:
+                if self._rank_max([int(is_multimodal)])[0] != 0:
                     yield None
                     return
             elif is_multimodal:
@@ -2883,7 +2863,7 @@ class TapeSACController:
         extra_graph_bytes = max(0, int(graph_extra_bytes))
         cur_base_alloc = max(0, self._reader.allocated() - pinned_graph_bytes)
         if is_multi_rank_run():
-            world_tokens, world_base_alloc, world_mm = rank_max([cur_tokens, cur_base_alloc, int(is_multimodal)])
+            world_tokens, world_base_alloc, world_mm = self._rank_max([cur_tokens, cur_base_alloc, int(is_multimodal)])
             if world_mm != 0:
                 yield None
                 return
@@ -3030,6 +3010,21 @@ class TapeSACController:
                 layer.gradient_checkpointing = orig_flag
                 setattr(layer, _TIER_ATTR, LayerTier.TIER_F)
                 setattr(layer, _OFFLOAD_SLOT_ATTR, -1)
+
+    def _rank_max(self, values: list[int]) -> list[int]:
+        rank_max = getattr(self._model, _RANK_MAX_ATTR, None)
+        if rank_max is not None:
+            return rank_max(values)
+        if is_multi_rank_run():
+            raise RuntimeError("Multi-rank TapeSAC requires configure_tape_sac_rank_max before training.")
+        return list(values)
+
+
+def configure_tape_sac_rank_max(model: nn.Module, rank_max: Callable[[list[int]], list[int]]) -> None:
+    """Bind TapeSAC's world MAX collective to the underlying Muse model."""
+    if model_type_matches(getattr(model, "config", None), "muse_glimmer", "muse_spark"):
+        base = _base_transformers_model(model) if _base_transformers_model is not None else model
+        setattr(base, _RANK_MAX_ATTR, rank_max)
 
 
 def get_tape_sac_controller(

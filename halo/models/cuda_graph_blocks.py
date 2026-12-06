@@ -1,25 +1,9 @@
-"""Low-VRAM static-shape Tier-0 CUDA Graph runner for Muse decoder-layer subgraphs outside FlashAttention.
-
-In packed SFT training, FlashAttention consumes per-step variable ``cu_seqlens`` while every surrounding RMSNorm,
-packed QKVG/GateUp LoRA projection, QK-norm/RoPE (or NoPE), sigmoid attention gate, SwiGLU, O/Down projection, and
-residual add operates on fixed ``[B, S, H]`` shapes.
-
-This runner captures each layer's pre-attention (Subgraph A) and post-attention+MLP (Subgraph B) blocks in two
-lifetime-isomorphic phases over ONE shared ``graph_pool_handle``, while:
-- Chaining ``Subgraph B[i-1] -> Subgraph A[i]`` and ``gate_logits`` (``Subgraph A[i] -> Subgraph B[i]``) directly
-  on zero-copy shared static storages inside the graph pool (zero inter-layer VRAM duplication or ``copy_``).
-- Sharing ONE single set of backward activation gradient buffers across all ``L`` layers (cutting backward static
-  VRAM by ``L``x — ~4.4 GiB total vs ~34 GiB naive on a 52-layer 30B model!).
-- Supporting mixed RoPE + NoPE layer schedules (e.g. Muse Glimmer's 39 sliding-RoPE + 13 full-NoPE layers).
-- Advancing an async GPU-scalar Philox seed every replay for fresh deterministic LoRA dropout masks.
-- Guarding against ``zero_grad(set_to_none=True)``, gradient accumulation aliasing, multi-forward overlap, dynamic
-  shapes, tight VRAM headroom, distributed/DTensor parameters, hooks, eval, and capture errors."""
+"""Static CUDA graphs for Muse decoder layers with fixed activation shapes."""
 
 from __future__ import annotations
 
 import contextlib
 import logging
-import os
 import threading
 import time
 import weakref
@@ -27,11 +11,11 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 
+from halo.env import env_str
 from halo.kernels.fused_lora import lora_graph_seed_context
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
@@ -43,19 +27,19 @@ _tls = threading.local()
 
 def static_cuda_graphs_enabled() -> bool:
     """Opt-out switch for Tier-0 static-shape decoder-layer CUDA Graphs (enabled by default)."""
-    raw = os.environ.get("HALO_STATIC_CUDA_GRAPHS", "1").strip().lower()
+    raw = env_str("HALO_STATIC_CUDA_GRAPHS", "1").strip().lower()
     return raw not in {"0", "false", "off", "no"}
 
 
 def static_cuda_graphs_full_layer_enabled() -> bool:
     """Opt-out switch for full-layer chained CUDA Graphs capturing dense FlashAttention inside each layer."""
-    raw = os.environ.get("HALO_STATIC_CUDA_GRAPHS_FULL_LAYER", "1").strip().lower()
+    raw = env_str("HALO_STATIC_CUDA_GRAPHS_FULL_LAYER", "1").strip().lower()
     return raw not in {"0", "false", "off", "no"}
 
 
 def static_cuda_graphs_monolithic_enabled() -> bool:
     """Opt-out switch for monolithic full-backbone CUDA Graphs (all L layers in 1 fwd + 1 bwd graph)."""
-    raw = os.environ.get("HALO_STATIC_CUDA_GRAPHS_MONOLITHIC", "1").strip().lower()
+    raw = env_str("HALO_STATIC_CUDA_GRAPHS_MONOLITHIC", "1").strip().lower()
     return raw not in {"0", "false", "off", "no"}
 
 
@@ -76,7 +60,7 @@ def _has_any_hooks(module: nn.Module) -> bool:
 
 def _is_single_gpu_plain_model(layers: Sequence[nn.Module]) -> bool:
     """Strictly restrict static CUDA Graphs to single-GPU non-FSDP2/non-DTensor/hook-free models."""
-    if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+    if is_multi_rank_run():
         return False
     for layer in layers:
         for sub in layer.modules():
