@@ -4243,7 +4243,6 @@ def test_gemma4_cuda_graph_max_tokens_and_causal_wide_single_tile_bshd_bwd(monke
         atol=1e-5,
         rtol=1e-4,
     )
-    assert cwa_mod._BWD_BLOCK_K == 1024
 
 
 def test_gemma4_tape_sac_offload_engine_fsdp2_dtensor_and_invalid_storage_safe():
