@@ -115,12 +115,12 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 
 | Variable | Default | Description |
 |---|---|---|
-| `HALO_TRITON_PDL` | off | Enables Triton programmatic dependent launch for Muse RMSNorm, QK/RoPE and softcap cross-entropy on a device that passes the eager probe. A graph capture does not run the probe. |
-| `HALO_SM90_FP8_LORA` | off | Enables frozen-base FP8 on eligible fused LoRA linears. Without a blockwise option, Halo caches rowwise weights. |
+| `HALO_TRITON_PDL` | on | `0` disables Triton programmatic dependent launch for Muse RMSNorm, QK/RoPE and softcap cross-entropy on a device that passes the eager probe. A graph capture does not run the probe. |
+| `HALO_SM90_FP8_LORA` | on | `0` disables frozen-base FP8 on eligible fused LoRA linears. Without a blockwise option, Halo caches rowwise weights. |
 | `HALO_SM90_FP8_LORA_BWD` | `fp8` | Set `bf16` to use the original weights for input gradients in rowwise mode. Blockwise mode requires `fp8`. |
 | `HALO_SM90_FP8_LORA_FAST_ACCUM` | on | Enables fast accumulation in rowwise FP8 GEMMs. Blockwise GEMMs do not use this setting. |
-| `HALO_SM90_FP8_LORA_MIN_TOKENS` | `1024` | Minimum flattened row count before a frozen linear enters FP8. |
-| `HALO_SM90_FP8_LORA_SINGLE_COPY` | off | With `HALO_SM90_FP8_LORA=1`, use one block-scaled copy of each eligible frozen weight on a single Hopper GPU. The startup probe checks both GEMM directions before Halo offloads the exact BF16 weights to host memory. |
+| `HALO_SM90_FP8_LORA_MIN_TOKENS` | `8192` | Minimum flattened row count before a frozen linear enters FP8. |
+| `HALO_SM90_FP8_LORA_SINGLE_COPY` | on | With `HALO_SM90_FP8_LORA=1`, use one block-scaled copy of each eligible frozen weight on a single Hopper GPU. The startup probe checks both GEMM directions before Halo offloads the exact BF16 weights to host memory. |
 | `HALO_SM90_FP8_LORA_PAD_SVD` | off | With `HALO_SM90_FP8_LORA=1`, use the probed blockwise path and put frozen quantization-residual factors in the unused adapter columns below rank 64. This can extend FP8 to the outer layers only for groups with spare adapter columns. |
 | `HALO_LORA_ZERO_DROP` | `0` | Set `1` to select fused LoRA dropout kernels, `dx_only` to select only the fused input-gradient kernel, or `auto` to time the eligible paths on the GPU. |
 | `HALO_LORA_TC_REGMASK` | `1` | Checks parity and times tensor-core register-mask LoRA against one-bit dropout with cuBLAS. `0` disables the register-mask path; `force` skips the comparison on eligible inputs. |
@@ -152,7 +152,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_TAPE_SAC` | on | `0` disables memory-budgeted selective activation checkpointing on supported Muse models. |
 | `HALO_TAPE_SAC_OFFLOAD` | on | `0` removes pinned-host activation offload from the tiers the TapeSAC planner can select. |
 | `HALO_TAPE_SAC_LAMINAR_DP` | off | Uses the dynamic-programming planner for nested activation lifetimes instead of the default TapeSAC planner. |
-| `HALO_TAPE_SAC_SLIDING_FIRST` | off | `1` assigns whole-layer recompute to sliding-attention layers before global-attention layers in heterogeneous decoder stacks. |
+| `HALO_TAPE_SAC_SLIDING_FIRST` | on | `0` disables assigning whole-layer recompute to sliding-attention layers before global-attention layers in heterogeneous decoder stacks. |
 | `HALO_STATIC_CUDA_GRAPHS` | on | `0` disables static decoder-layer CUDA graphs for eligible single-GPU Muse Glimmer runs. |
 | `HALO_STATIC_CUDA_GRAPHS_FULL_LAYER` | on | `0` disables full-layer capture, leaving FlashAttention outside the captured layer blocks. |
 | `HALO_STATIC_CUDA_GRAPHS_MONOLITHIC` | on | `0` disables capturing the eligible backbone in one forward graph and one backward graph. |

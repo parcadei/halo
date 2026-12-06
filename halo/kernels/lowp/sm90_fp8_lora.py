@@ -41,7 +41,7 @@ _VALID_BWD_MODES = frozenset({"fp8", "bf16"})
 
 DEFAULT_KEEP_FIRST_LAYERS = 2
 DEFAULT_KEEP_LAST_LAYERS = 2
-DEFAULT_MIN_TOKENS = 1024
+DEFAULT_MIN_TOKENS = 8192
 
 _E4M3_MAX = 448.0
 _SCALE_MIN = 1e-12
@@ -55,8 +55,8 @@ blockwise_probe_cache: dict[torch.device, bool] = {}
 
 
 def sm90_fp8_lora_enabled() -> bool:
-    """Return ``True`` iff ``HALO_SM90_FP8_LORA=1`` (default ``False`` until H200 parity-verified)."""
-    return env_flag(_ENV_VAR, default=False)
+    """Return ``True`` unless ``HALO_SM90_FP8_LORA=0`` (default ``True`` on SM90)."""
+    return env_flag(_ENV_VAR, default=True)
 
 
 def sm90_fp8_lora_fast_accum() -> bool:
@@ -65,7 +65,7 @@ def sm90_fp8_lora_fast_accum() -> bool:
 
 
 def sm90_fp8_lora_min_tokens() -> int:
-    """Minimum flattened token count required to dispatch frozen-base FP8 LoRA (default ``1024``)."""
+    """Minimum flattened token count required to dispatch frozen-base FP8 LoRA (default ``8192``)."""
     return env_non_negative_int(_MIN_TOKENS_ENV_VAR, DEFAULT_MIN_TOKENS)
 
 
@@ -695,7 +695,7 @@ def _blockwise_mm(
 
 
 def _blockwise_requested() -> bool:
-    return env_flag("HALO_SM90_FP8_LORA_SINGLE_COPY", default=False) or env_flag(
+    return env_flag("HALO_SM90_FP8_LORA_SINGLE_COPY", default=True) or env_flag(
         "HALO_SM90_FP8_LORA_PAD_SVD", default=False
     )
 
@@ -934,7 +934,7 @@ def try_blockwise_fp8_lora(
     ) or any(layer.bias is not None for layer in layers):
         return None
     idx, total = getattr(owner, "_halo_layer_idx", None), getattr(owner, "_halo_num_layers", None)
-    offload = env_flag("HALO_SM90_FP8_LORA_SINGLE_COPY", default=False)
+    offload = env_flag("HALO_SM90_FP8_LORA_SINGLE_COPY", default=True)
     pad = env_flag("HALO_SM90_FP8_LORA_PAD_SVD", default=False)
     ranks = tuple(
         _padded_rank(a.size(0), layout[2]) if pad else 0 for a, layout in zip(adapters[::2], layouts, strict=True)

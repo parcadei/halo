@@ -2641,7 +2641,7 @@ class TapeSACController:
         self._cal_reading = world_reading
         self._is_ep = _detect_is_ep(layers)
         self._num_layers = len(layers)
-        self._is_sliding = _sliding_attention_mask(layers) if env_flag(_SLIDING_FIRST_ENV_VAR, default=False) else None
+        self._is_sliding = _sliding_attention_mask(layers) if env_flag(_SLIDING_FIRST_ENV_VAR, default=True) else None
         self._base_plan = resolve_tape_sac_plan(
             world_reading,
             self._num_layers,

@@ -89,8 +89,8 @@ def _resolve_cuda_device(device: torch.device | str | int | None) -> torch.devic
 
 
 def triton_pdl_enabled(device: torch.device | str | int | None = None) -> bool:
-    """Return whether the opt-in PDL path was probed successfully for ``device``."""
-    if not env_flag(_PDL_ENV_VAR, default=False) or _is_triton_interpret():
+    """Return whether the PDL path was probed successfully for ``device``."""
+    if not env_flag(_PDL_ENV_VAR, default=True) or _is_triton_interpret():
         return False
     if getattr(torch.version, "hip", None) is not None or not torch.cuda.is_available():
         return False

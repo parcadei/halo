@@ -24,15 +24,15 @@ def test_env_defaults_are_fail_closed_and_fast_accum(monkeypatch: pytest.MonkeyP
     monkeypatch.delenv("HALO_SM90_FP8_LORA_BWD", raising=False)
     monkeypatch.delenv("HALO_SM90_FP8_LORA_MIN_TOKENS", raising=False)
 
-    assert mod.sm90_fp8_lora_enabled() is False
+    assert mod.sm90_fp8_lora_enabled() is True
     assert mod.sm90_fp8_lora_fast_accum() is True
     assert mod.sm90_fp8_lora_backward_mode() == "fp8"
     assert mod.sm90_fp8_lora_min_tokens() == mod.DEFAULT_MIN_TOKENS
 
-    monkeypatch.setenv("HALO_SM90_FP8_LORA", "1")
+    monkeypatch.setenv("HALO_SM90_FP8_LORA", "0")
     monkeypatch.setenv("HALO_SM90_FP8_LORA_FAST_ACCUM", "0")
     monkeypatch.setenv("HALO_SM90_FP8_LORA_BWD", "bf16")
-    assert mod.sm90_fp8_lora_enabled() is True
+    assert mod.sm90_fp8_lora_enabled() is False
     assert mod.sm90_fp8_lora_fast_accum() is False
     assert mod.sm90_fp8_lora_backward_mode() == "bf16"
 
@@ -279,8 +279,8 @@ def test_fused_lora_dispatch_default_off_and_opt_in_fp8_parity(monkeypatch: pyte
     x_off = x_ref.detach().clone().requires_grad_(True)
     x_fp8 = x_ref.detach().clone().requires_grad_(True)
 
-    # Default off: HALO_SM90_FP8_LORA unset -> exact BF16 path, zero FP8 cache created.
-    monkeypatch.delenv("HALO_SM90_FP8_LORA", raising=False)
+    # Explicit opt-out: HALO_SM90_FP8_LORA=0 -> exact BF16 path, zero FP8 cache created.
+    monkeypatch.setenv("HALO_SM90_FP8_LORA", "0")
     y_ref = fused_lora.fused_lora_linear(lora_ref, x_ref)
     y_off = fused_lora.fused_lora_linear(lora_fp8, x_off)
     assert torch.equal(y_ref, y_off)
@@ -339,7 +339,7 @@ def test_fused_packed_lora_dispatch_opt_in_fp8_mixed_lora_and_plain(monkeypatch:
     x_ref = torch.randn(2, 32, hidden, dtype=torch.bfloat16, requires_grad=True)
     x_fp8 = x_ref.detach().clone().requires_grad_(True)
 
-    monkeypatch.delenv("HALO_SM90_FP8_LORA", raising=False)
+    monkeypatch.setenv("HALO_SM90_FP8_LORA", "0")
     ref_packed = fused_lora.try_fused_packed_lora_linear(
         owner_ref, "_packed", (q_ref, k_ref, gate_ref), x_ref, return_packed=True
     )
