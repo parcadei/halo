@@ -20,6 +20,7 @@ from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag, env_str
 from halo.kernels.fused_relu2 import fused_relu2_fwd
+from halo.kernels.lowp.sm90_fp8_moe import resolve_fp8_projections, sm90_fp8_grouped_mm, warm_sm90_fp8_moe
 from halo.log import is_global_main_process
 
 try:
@@ -122,7 +123,7 @@ def split_sandwich_enabled() -> bool:
 
 def device_receive_counts_enabled() -> bool:
     """Use DeepEP's GPU prefix sums to avoid the fresh-dispatch CPU count poll when the API supports it."""
-    return env_flag("HALO_NEMOTRON_DEVICE_RECEIVE_COUNTS", False)
+    return env_flag("HALO_NEMOTRON_DEVICE_RECEIVE_COUNTS", True)
 
 
 def nemotron_defer_dw1_enabled() -> bool:
@@ -2468,7 +2469,11 @@ def _sonic_varlen_m_gemm(
     a_idx_i32: torch.Tensor | None = None,
     scratch_slot: str | None = None,
     op_kind: str = "",
+    fp8: bool = False,
 ) -> torch.Tensor:
+    if fp8:
+        src = mat_a if sorted_token_idx is None else mat_a.index_select(0, sorted_token_idx)
+        return sm90_fp8_grouped_mm(src, mat_b, offs_i32)
     total_m = sorted_token_idx.shape[0] if sorted_token_idx is not None else mat_a.shape[0]
     out_n = mat_b.shape[-1]
     if total_m == 0:
@@ -2535,7 +2540,7 @@ def _sonic_varlen_m_gemm(
     return _grouped_mm_varlen_m_eager(mat_a, mat_b, offs_i32)
 
 
-def _sonic_up_relu2_fwd(
+def _sonic_expert_fwd(
     tokens: torch.Tensor,
     w1: torch.Tensor,
     offs_i32: torch.Tensor,
@@ -2545,13 +2550,16 @@ def _sonic_up_relu2_fwd(
     *,
     sorted_token_idx: torch.Tensor,
     a_idx_i32: torch.Tensor | None,
+    w2: torch.Tensor,
+    fp8: tuple[bool, bool],
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute ``(u, a = relu(u)^2)`` using fused WGMMA ``gemm_act('relu_sq')`` when verified, else 2-WG ``gemm`` +
-    single-pass Triton ``fused_relu2_fwd``."""
+    """Return the up preactivation and the routed down projection."""
+    fp8_fc1, fp8_fc2 = fp8
     total_m = sorted_token_idx.shape[0]
     inter_dim = w1.shape[2]
     if (
-        caps.gemm_act_fn is not None
+        not (fp8_fc1 or fp8_fc2)
+        and caps.gemm_act_fn is not None
         and cu_offs is not None
         and a_idx_i32 is not None
         and tokens.is_cuda
@@ -2564,7 +2572,7 @@ def _sonic_up_relu2_fwd(
         small_m = total_m <= _QUACK_SMALL_M_AVG_THRESHOLD * max(int(offs_i32.shape[0]), 1)
         cfg = caps.cfg_varlen_m_gather_small if small_m else caps.cfg_varlen_m_gather
         cfg_act = None if isinstance(cfg, _QuackTileConfig) else (cfg if caps.pass_config else None)
-        return _invoke_quack_gemm_act(
+        u, a = _invoke_quack_gemm_act(
             caps.gemm_act_fn,
             caps.gemm_act_mode,
             tok_use,
@@ -2577,19 +2585,25 @@ def _sonic_up_relu2_fwd(
             preact_out=u,
             postact_out=a_scratch,
         )
-    u = _sonic_varlen_m_gemm(
-        tokens,
-        w1,
-        offs_i32,
-        cu_offs,
-        lpt_perm,
-        caps,
-        sorted_token_idx=sorted_token_idx,
-        a_idx_i32=a_idx_i32,
-        op_kind="fc1",
+    else:
+        u = _sonic_varlen_m_gemm(
+            tokens,
+            w1,
+            offs_i32,
+            cu_offs,
+            lpt_perm,
+            caps,
+            sorted_token_idx=sorted_token_idx,
+            a_idx_i32=a_idx_i32,
+            op_kind="fc1",
+            fp8=fp8_fc1,
+        )
+        if fp8_fc2:
+            return u, sm90_fp8_grouped_mm(u, w2, offs_i32, relu2=True)
+        a = fused_relu2_fwd(u)
+    return u, _sonic_varlen_m_gemm(
+        a, w2, offs_i32, cu_offs, lpt_perm, caps, scratch_slot="y_exp", op_kind="fc2"
     )
-    a = fused_relu2_fwd(u)
-    return u, a
 
 
 def _sonic_bwd_da_and_relu2(
@@ -2608,6 +2622,7 @@ def _sonic_bwd_da_and_relu2(
     need_aw: bool,
     need_ds: bool,
     ds_dtype: torch.dtype | None = None,
+    fp8: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Compute ``(du, a_weighted, ds)`` via fused WGMMA ``gemm_dact('relu_sq')`` when verified (zero ``da_unscaled``
     HBM round-trip!), else 2-WG ``gemm`` + arena-backed ``_nemotron_sonic_relu2_bwd_kernel``."""
@@ -2615,7 +2630,8 @@ def _sonic_bwd_da_and_relu2(
         return None, None, None
     w2_t = w2_c.transpose(-2, -1)
     if (
-        caps.gemm_dact_fn is not None
+        not fp8
+        and caps.gemm_dact_fn is not None
         and cu_offs is not None
         and a_idx_i32 is not None
         and do_c.is_cuda
@@ -2673,6 +2689,7 @@ def _sonic_bwd_da_and_relu2(
             a_idx_i32=a_idx_i32,
             scratch_slot="da",
             op_kind="dx2",
+            fp8=fp8,
         )
         if (need_du or need_ds)
         else None
@@ -3470,7 +3487,7 @@ def _deepep_dispatch_async(
     """Launch DeepEP dispatch asynchronously with ``allocate_on_comm_stream=True`` whenever supported.
 
     On the existing CPU-count path, ``on_captured`` runs after ``buf.capture()`` and before ``buf.dispatch(...)``.
-    On the opt-in device-count path, dispatch skips the CPU poll, stages its device prefixes, and then queues the
+    On the device-count path, dispatch skips the CPU poll, stages its device prefixes, and then queues the
     callback so independent ``default_stream`` work overlaps the communication stream."""
     if dispatcher._noop:
         return x, topk_idx, topk_weights, None, None, None, ()
@@ -3745,7 +3762,7 @@ def _null_ctx() -> _NullCtx:
 
 
 class _NemotronSonicMoEFunction(torch.autograd.Function):
-    """Exact-adjoint gateless ``ReLU^2`` MoE expert compute with 2-WG QuACK and 256-row bucketed scratch arena."""
+    """Gateless ``ReLU^2`` expert projections and their backward pass."""
 
     @staticmethod
     def forward(
@@ -3760,7 +3777,9 @@ class _NemotronSonicMoEFunction(torch.autograd.Function):
         output_dtype: torch.dtype,
         may_have_empty: bool,
         empty_experts: tuple[int, ...] | None,
+        fp8: tuple[bool, bool],
     ) -> torch.Tensor:
+        ctx.fp8 = fp8
         n_sorted = sorted_token_idx.shape[0]
         ctx.output_dtype = output_dtype
         ctx.w1_dtype = w1.dtype
@@ -3790,7 +3809,7 @@ class _NemotronSonicMoEFunction(torch.autograd.Function):
         a_idx_i32 = sorted_token_idx.to(torch.int32) if caps.gemm_fn is not None else None
 
         with torch.amp.autocast("cuda", enabled=False) if tok_c.is_cuda else _null_ctx():
-            u, a = _sonic_up_relu2_fwd(
+            u, y_exp = _sonic_expert_fwd(
                 tok_c,
                 w1_c,
                 offs_i32,
@@ -3799,11 +3818,9 @@ class _NemotronSonicMoEFunction(torch.autograd.Function):
                 caps,
                 sorted_token_idx=sorted_token_idx,
                 a_idx_i32=a_idx_i32,
+                w2=w2_c,
+                fp8=fp8,
             )
-            y_exp = _sonic_varlen_m_gemm(
-                a, w2_c, offs_i32, cu_offs, lpt_perm, caps, scratch_slot="y_exp", op_kind="fc2"
-            )
-            del a
             out = _dispatch_gather_reduce_rows(y_exp, inv_map, sw_out)
             del y_exp
 
@@ -3846,7 +3863,7 @@ class _NemotronSonicMoEFunction(torch.autograd.Function):
             dw1 = torch.zeros(w1_c.shape, device=w1_c.device, dtype=ctx.w1_dtype) if need_dw1 else None
             dw2 = torch.zeros(w2_c.shape, device=w2_c.device, dtype=ctx.w2_dtype) if need_dw2 else None
             ds = torch.zeros_like(sw_out, dtype=ctx.weights_dtype) if need_ds else None
-            return dx, dw1, dw2, ds, None, None, None, None, None, None
+            return dx, dw1, dw2, ds, None, None, None, None, None, None, None
 
         output_dtype = ctx.output_dtype
         do_c = grad_out if grad_out.dtype == output_dtype else grad_out.to(output_dtype)
@@ -3871,6 +3888,7 @@ class _NemotronSonicMoEFunction(torch.autograd.Function):
                 need_du=need_du,
                 need_aw=need_dw2,
                 need_ds=need_ds,
+                fp8=ctx.fp8[1],
             )
 
             dw2 = None
@@ -3917,6 +3935,7 @@ class _NemotronSonicMoEFunction(torch.autograd.Function):
                     caps,
                     scratch_slot="dx_sorted",
                     op_kind="dx1",
+                    fp8=ctx.fp8[0],
                 )
                 del du
                 dx_c = _dispatch_gather_reduce_rows(dx_sorted, inv_map)
@@ -3926,7 +3945,7 @@ class _NemotronSonicMoEFunction(torch.autograd.Function):
             if need_ds:
                 ds = ds_out if ds_out.dtype == ctx.weights_dtype else ds_out.to(ctx.weights_dtype)
 
-        return dx, dw1, dw2, ds, None, None, None, None, None, None
+        return dx, dw1, dw2, ds, None, None, None, None, None, None, None
 
 
 # ---------------------------------------------------------------------------
@@ -4037,11 +4056,12 @@ class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
         output_dtype: torch.dtype,
         allow_async: bool,
         defer_dw1: bool,
+        fp8_window: tuple[bool, bool],
     ) -> torch.Tensor:
         x_flat = normed_flat if normed_flat.is_contiguous() else normed_flat.contiguous()
         x_c = x_flat if x_flat.dtype == output_dtype else x_flat.to(output_dtype)
         # If expert weights need a dtype cast, fence any pipelined AdamW update before reading them; otherwise
-        # defer the fence until right before _sonic_up_relu2_fwd so AdamW overlaps with dispatch + shared[:T0]!
+        # defer the fence until right before _sonic_expert_fwd so AdamW overlaps with dispatch + shared[:T0]!
         fenced_pipe = False
         if w1_exp.dtype != output_dtype or w2_exp.dtype != output_dtype:
             _wait_pipelined_expert_params(w1_exp)
@@ -4142,6 +4162,8 @@ class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
             ctx.may_have_empty = may_have_empty
             ctx.empty_experts = empty_experts
             ctx.empty = is_empty
+            # Dispatch already resolved the staged prefix for sort and compaction.
+            ctx.fp8 = resolve_fp8_projections(recv_x, w1_c.shape[-1], counts, fp8_window)
             ctx.recv_w_leaf = recv_w_leaf
             ctx.sorted_weights_graph = sorted_weights_graph
 
@@ -4177,7 +4199,7 @@ class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
                 )
                 if not fenced_pipe:
                     _wait_pipelined_expert_params(w1_exp)
-                u_exp, a_exp = _sonic_up_relu2_fwd(
+                u_exp, y_exp = _sonic_expert_fwd(
                     tok_c,
                     w1_c,
                     offs_i32,
@@ -4186,11 +4208,9 @@ class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
                     caps,
                     sorted_token_idx=sorted_token_idx,
                     a_idx_i32=a_idx_i32,
+                    w2=w2_c,
+                    fp8=ctx.fp8,
                 )
-                y_exp = _sonic_varlen_m_gemm(
-                    a_exp, w2_c, offs_i32, cu_offs, lpt_perm, caps, scratch_slot="y_exp", op_kind="fc2"
-                )
-                del a_exp
                 expert_out = _gather_reduce_rows_padded(y_exp, inv_map, sw_out, padded_hidden=padded_hidden)
                 del y_exp
 
@@ -4334,6 +4354,7 @@ class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
                     need_aw=need_dw2,
                     need_ds=need_dtw,
                     ds_dtype=sorted_weights_graph.dtype,
+                    fp8=ctx.fp8[1],
                 )
 
                 if need_dx and du is not None:
@@ -4346,6 +4367,7 @@ class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
                         caps,
                         scratch_slot="dx_sorted",
                         op_kind="dx1",
+                        fp8=ctx.fp8[0],
                     )
                     d_recv_x = _gather_reduce_rows_padded(dx_sorted, inv_map, padded_hidden=padded_hidden)
                     del dx_sorted
@@ -4515,7 +4537,7 @@ class _NemotronSplitSandwichMoEFunction(torch.autograd.Function):
                 else None
             )
 
-        return dx_out, None, dtw_out, dw1, dw2, dwsu_out, dwsd_out, None, None, None, None, None, None
+        return dx_out, None, dtw_out, dw1, dw2, dwsu_out, dwsd_out, None, None, None, None, None, None, None
 
 
 # ---------------------------------------------------------------------------
@@ -4534,9 +4556,9 @@ def nemotron_sonic_moe_grouped(
     *,
     recv_counts: tuple[int, ...] | None,
     ep_size: int = 1,
+    fp8_window: tuple[bool, bool] = (False, False),
 ) -> torch.Tensor:
-    """Drop-in exact-adjoint replacement for ``EPNemotronHMoELayer._compute_experts_grouped`` (BF16/FP16 gateless
-    ``ReLU^2`` without active expert LoRA)."""
+    """Run grouped gateless ``ReLU^2`` experts without active expert LoRA."""
     if ep_size > 1:
         if recv_counts is None or len(recv_counts) != num_local_experts:
             raise RuntimeError(
@@ -4565,6 +4587,9 @@ def nemotron_sonic_moe_grouped(
         output_dtype,
         may_have_empty,
         empty_experts,
+        resolve_fp8_projections(tokens, w1.shape[-1], counts, fp8_window)
+        if output_dtype == torch.bfloat16
+        else (False, False),
     )
 
 
@@ -4583,6 +4608,7 @@ def nemotron_split_sandwich_moe_forward(
     *,
     allow_async: bool = True,
     defer_dw1: bool = False,
+    fp8_window: tuple[bool, bool] = (False, False),
 ) -> torch.Tensor:
     """4/4 Shared-Expert Split-Sandwich DeepEP + SonicMoE forward/backward (0 sensitive paths, zero 3rd stream)."""
     return _NemotronSplitSandwichMoEFunction.apply(
@@ -4599,6 +4625,7 @@ def nemotron_split_sandwich_moe_forward(
         output_dtype,
         allow_async,
         defer_dw1,
+        fp8_window,
     )
 
 
@@ -4621,6 +4648,7 @@ def warm_nemotron_sonic_moe_kernels(
         torch.amp.autocast("cuda", enabled=False),
         torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
     ):
+        warm_sm90_fp8_moe(device, dtype, hidden_dim, inter_dim)
         get_quack_caps(device, dtype)
         if triton is not None and tl is not None and inter_dim > 0:
             n_rows = max(1, min(num_experts * 2, 32))

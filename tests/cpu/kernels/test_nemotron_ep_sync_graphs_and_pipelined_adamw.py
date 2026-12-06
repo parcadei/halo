@@ -36,6 +36,7 @@ from halo.kernels.nemotron_sonic_moe import (
 )
 from halo.models.nemotron_cuda_graphs import (
     NemotronMambaGraphRunner,
+    mamba_cuda_graphs_max_tokens,
     vram_allows_mamba_cuda_graphs,
 )
 
@@ -304,6 +305,13 @@ class _MockMambaBlock(nn.Module):
         self.mixer = _MockMambaMixer(dim, frozen_base=frozen_base)
         if fsdp:
             self.unshard = lambda: None
+
+
+def test_mamba_cuda_graph_token_cap_default_and_override(monkeypatch) -> None:
+    monkeypatch.delenv("HALO_NEMOTRON_MAMBA_CUDA_GRAPHS_MAX_TOKENS", raising=False)
+    assert mamba_cuda_graphs_max_tokens() == 16384
+    monkeypatch.setenv("HALO_NEMOTRON_MAMBA_CUDA_GRAPHS_MAX_TOKENS", "0")
+    assert mamba_cuda_graphs_max_tokens() == 0
 
 
 def test_mamba_cuda_graph_runner_lifecycle_fsdp_moving_ptrs_and_invariants() -> None:

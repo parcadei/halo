@@ -25,6 +25,7 @@ from halo.kernels.compacted_ce import FUSED_CE_DTYPES, warm_compacted_ce_kernels
 from halo.kernels.fused_grad_norm import warm_fused_grad_norm_kernels
 from halo.kernels.fused_lora_linear import fused_lora_linear, fused_lora_linear_supported
 from halo.kernels.fused_relu2 import FusedReLUSquaredActivation, warm_fused_relu2_kernels
+from halo.kernels.lowp.sm90_fp8_moe import fp8_projection_window
 from halo.kernels.mamba2_ssd import (
     mamba2_ssd,
     mamba2_ssd_enabled,
@@ -864,6 +865,7 @@ def _nemotron_sonic_compute_experts_grouped(
             output_dtype,
             recv_counts=recv_counts,
             ep_size=int(getattr(moe, "ep_size", 1)),
+            fp8_window=getattr(moe, "_halo_fp8_moe_window", (False, False)),
         )
     return stock_fn(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
@@ -1007,6 +1009,7 @@ def _run_split_sandwich_moe(moe: nn.Module, normed_hidden: torch.Tensor) -> torc
         normed_hidden.dtype,
         allow_async=True,
         defer_dw1=bool(moe.training and int(getattr(moe, "ep_size", 1)) > 1),
+        fp8_window=getattr(moe, "_halo_fp8_moe_window", (False, False)),
     )
     return out_flat.view(*orig_shape)
 
@@ -1032,6 +1035,16 @@ def _patch_block_forward() -> None:
             if self.block_type == "moe":
                 if not getattr(self.mixer, "_halo_sonic_moe_installed", False):
                     _install_nemotron_sonic_moe(self.mixer)
+                if (
+                    getattr(self.mixer, "_halo_sonic_moe_installed", False)
+                    and not hasattr(self.mixer, "_halo_fp8_moe_window")
+                    and getattr(self.mixer, "ep_size", 1) > 1
+                    and getattr(self.mixer, "expert_tp_size", 1) == 1
+                    and isinstance(getattr(self.mixer, "fc1_latent_proj", None), nn.Identity)
+                ):
+                    layer_types = self.config.layers_block_type
+                    moe_idx = layer_types[: self.layer_idx].count("moe")
+                    self.mixer._halo_fp8_moe_window = fp8_projection_window(moe_idx, layer_types.count("moe"))
                 use_split = _can_run_split_sandwich_moe(self.mixer, hidden_states, self.norm)
                 use_overlap = (not use_split) and _can_overlap_ep_shared_expert(self.mixer, hidden_states)
                 if use_split or use_overlap:

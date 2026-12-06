@@ -251,7 +251,7 @@ def test_tables_keep_per_tensor_scalars_and_seeds():
     assert torch.equal(hparams[:, 1], torch.tensor(second.hparams, dtype=torch.float32))
 
 
-def test_launch_plan_dynamic_refresh_reuse_is_opt_in(monkeypatch):
+def test_launch_plan_dynamic_refresh_reuse_is_on_by_default(monkeypatch):
     p = _CudaParameter(torch.ones(32, dtype=torch.bfloat16))
     p.grad = torch.ones_like(p)
     optimizer = AdamWBF16([("weight", p)])
@@ -264,16 +264,16 @@ def test_launch_plan_dynamic_refresh_reuse_is_opt_in(monkeypatch):
     )
 
     monkeypatch.delenv("HALO_ADAMW_BF16_LAUNCH_PLAN_REUSE", raising=False)
-    assert not adamw_bf16_launch_plan_reuse_enabled()
-    optimizer.step()
-    assert caches[-1] is False
-
-    optimizer.zero_grad()
-    p.grad = torch.ones_like(p)
-    monkeypatch.setenv("HALO_ADAMW_BF16_LAUNCH_PLAN_REUSE", "1")
     assert adamw_bf16_launch_plan_reuse_enabled()
     optimizer.step()
     assert caches[-1] is True
+
+    optimizer.zero_grad()
+    p.grad = torch.ones_like(p)
+    monkeypatch.setenv("HALO_ADAMW_BF16_LAUNCH_PLAN_REUSE", "0")
+    assert not adamw_bf16_launch_plan_reuse_enabled()
+    optimizer.step()
+    assert caches[-1] is False
 
 
 def test_static_layout_skips_unchanged_dynamic_rows_when_enabled():

@@ -111,9 +111,12 @@ def test_deferred_receive_rows_rejects_mismatched_operand_rows():
         )
 
 
-@pytest.mark.parametrize(("scaleout_ranks", "input_rows", "weight_rows"), [(1, 1, 1), (2, 1, 1), (1, 2, 1), (1, 1, 2)])
+@pytest.mark.parametrize(
+    ("scaleout_ranks", "input_rows", "weight_rows", "capturing"),
+    [(1, 1, 1, False), (2, 1, 1, False), (1, 2, 1, False), (1, 1, 2, False), (1, 1, 1, True)],
+)
 def test_dispatch_queues_shared_work_after_staging_only_with_direct_device_counts(
-    monkeypatch, scaleout_ranks, input_rows, weight_rows
+    monkeypatch, scaleout_ranks, input_rows, weight_rows, capturing
 ):
     launches = []
     pending = object()
@@ -162,8 +165,8 @@ def test_dispatch_queues_shared_work_after_staging_only_with_direct_device_count
         _pad=lambda tensor: tensor,
         _slice=lambda tensor: tensor,
     )
-    monkeypatch.setenv("HALO_NEMOTRON_DEVICE_RECEIVE_COUNTS", "1")
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.delenv("HALO_NEMOTRON_DEVICE_RECEIVE_COUNTS", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
     monkeypatch.setattr(nemotron_sonic_moe, "_stage_device_receive_counts", stage)
 
     *_, result, event, keepalive = nemotron_sonic_moe._deepep_dispatch_async(
@@ -175,7 +178,7 @@ def test_dispatch_queues_shared_work_after_staging_only_with_direct_device_count
         on_captured=lambda: launches.append("shared"),
     )
 
-    if scaleout_ranks == input_rows == weight_rows == 1:
+    if scaleout_ranks == input_rows == weight_rows == 1 and not capturing:
         assert launches == [("dispatch", False), "stage", "shared"]
         assert result is pending
     else:

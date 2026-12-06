@@ -35,7 +35,7 @@ On sm_100 and sm_103 (B200, B300) one launch steps up to 256 bf16 parameters tha
 
 A per-step table, copied to the device pinned and non-blocking, holds one row per tensor: its local-shard offsets, element count, scalars, seed and first program. Each program steps up to 16 consecutive 1024-element blocks of one tensor, which it finds by binary search over the first-program column (8 probes at the cap). The block's index within its tensor keys the Philox counter, so every element draws the noise a launch over its tensor alone would, and the result is bit-identical to stepping each tensor in its own launch.
 
-The opt-in launch plan checks the current shard layout before reusing a table. It rewrites the gradient
+The launch plan checks the current shard layout before reusing a table. It rewrites the gradient
 offset and seed rows only when their values change. Pipelined launches keep the full grid.
 See [Environment variables](../reference/configuration-reference.md#environment-variables).
 

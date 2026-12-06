@@ -116,7 +116,7 @@ def step_pipelined_adamw_enabled() -> bool:
 
 def adamw_bf16_launch_plan_reuse_enabled() -> bool:
     """Whether AdamWBF16 may reuse validated launch tables between steps."""
-    return env_flag("HALO_ADAMW_BF16_LAUNCH_PLAN_REUSE", False)
+    return env_flag("HALO_ADAMW_BF16_LAUNCH_PLAN_REUSE", True)
 
 
 def wait_pipelined_param_updates(param: Tensor) -> None:

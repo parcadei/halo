@@ -29,7 +29,7 @@ _RUNNER_ATTR = "_halo_nemotron_mamba_graph_runner"
 _VRAM_HEADROOM_FLOOR_BYTES = 16 * (1024**3)
 _WEIGHT_MULTIPLIER = 2.5
 _ESTIMATED_POOL_BYTES_PER_TOKEN = 150 * 1024
-_DEFAULT_MAX_TOKENS = 4096
+_DEFAULT_MAX_TOKENS = 16384
 _DEFAULT_WARMUP_ITERS = 2
 _PLAIN_TENSOR_TYPES = (torch.Tensor, nn.Parameter)
 
@@ -42,7 +42,7 @@ def mamba_cuda_graphs_enabled() -> bool:
 
 
 def mamba_cuda_graphs_max_tokens() -> int:
-    """Maximum ``batch * seq_len`` allowed for Mamba-2 CUDA Graph capture (default 4096; ``0`` disables cap)."""
+    """Maximum ``batch * seq_len`` allowed for Mamba-2 CUDA Graph capture; ``0`` disables the cap."""
     return max(0, env_int("HALO_NEMOTRON_MAMBA_CUDA_GRAPHS_MAX_TOKENS", _DEFAULT_MAX_TOKENS))
 
 

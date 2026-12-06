@@ -312,17 +312,17 @@ def test_adamw_bf16_deferred_divisor_bit_exact_and_staging_pool_reuse(monkeypatc
     u1 = ab._FusedUpdate(pa, (pa, g1, ea, easq), hp1, 11, ab._divisibility((pa, g1, ea, easq)))
     u2 = ab._FusedUpdate(pa, (pa, g2, ea, easq), hp2, 22, ab._divisibility((pa, g2, ea, easq)))
     idx, hparams, n_prog = ab._launch_tables([u1])
-    layout = ab._StaticChunkLayout([u1], idx, hparams, n_prog)
-    refreshed = layout.try_refresh([u2])
+    layout = ab._StaticChunkLayout([u1], idx, hparams, n_prog, reuse_dynamic=True)
+    refreshed = layout.try_refresh([u2], reuse_dynamic=True)
     assert refreshed is not None
-    idx2, hp_t2, n_prog2 = refreshed
+    idx2, hp_t2, n_prog2, _ = refreshed
     assert n_prog2 == n_prog
     assert idx2[ab._ROW_SEED.value, 0].item() == 22
     assert torch.allclose(hp_t2[:, 0], torch.tensor(hp2, dtype=torch.float32))
     # Invalidates when parameter storage changes.
     pb = torch.zeros(32, dtype=torch.bfloat16)
     u_bad = ab._FusedUpdate(pa, (pb, g2, ea, easq), hp2, 22, ab._divisibility((pb, g2, ea, easq)))
-    assert layout.try_refresh([u_bad]) is None
+    assert layout.try_refresh([u_bad], reuse_dynamic=True) is None
 
     # Packed launch table layout keeps BOTH index and hparam slices 16-byte aligned for odd & even tensor counts.
     for k in (1, 2, 3, 5, 15, 16, 17, 255, 256):
