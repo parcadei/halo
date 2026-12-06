@@ -96,15 +96,15 @@ def test_env_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_interior_layer_protection() -> None:
     num_layers = 24
-    for idx in (0, 1, 22, 23):
+    for idx in (0, 1, 2, 3, 20, 21, 22, 23):
         assert sm90_fp8_moe.is_eligible_moe_layer(idx, num_layers) is False
-    for idx in range(2, 22):
+    for idx in range(4, 20):
         assert sm90_fp8_moe.is_eligible_moe_layer(idx, num_layers) is True
 
     # Fail-closed edge cases.
     assert sm90_fp8_moe.is_eligible_moe_layer(None, num_layers) is False
     assert sm90_fp8_moe.is_eligible_moe_layer(4, None) is False
-    assert sm90_fp8_moe.is_eligible_moe_layer(2, 4) is False
+    assert sm90_fp8_moe.is_eligible_moe_layer(4, 8) is False
     assert sm90_fp8_moe.is_eligible_moe_layer(0, 0) is False
 
 

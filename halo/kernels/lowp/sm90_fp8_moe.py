@@ -14,8 +14,8 @@ Design invariants:
     ``total_m >= num_experts * HALO_SM90_FP8_MOE_MIN_ROWS_PER_EXPERT`` (default ``128`` rows/expert) so
     small-M regimes stay on QuACK BF16 small-M tiles without wave underfill.
   * Strict interior-layer protection: applies ONLY to interior MoE layers
-    ``layer_idx in [keep_first_layers, num_layers - keep_last_layers - 1]`` (default ``[2, N-3]``).
-    Layers ``0, 1, N-2, N-1``, Routers, Attention (``q/k/v/o_proj``), Norms, Embeddings, and LM Head always
+    ``layer_idx in [keep_first_layers, num_layers - keep_last_layers - 1]`` (default ``[4, N-5]``).
+    Layers ``0..3, N-4..N-1``, Routers, Attention (``q/k/v/o_proj``), Norms, Embeddings, and LM Head always
     stay in exact BF16/FP32.
   * Zero extra BF16 materialization and zero transpose HBM copies:
       - Fused gather + rowwise FP8 quantize (``fused_gather_quantize_rowwise_fp8``) reads ``recv_x[a_idx]``
@@ -84,8 +84,8 @@ _MIN_TOKENS_ENV_VAR = "HALO_SM90_FP8_MOE_MIN_TOKENS"
 _MIN_ROWS_PER_EXPERT_ENV_VAR = "HALO_SM90_FP8_MOE_MIN_ROWS_PER_EXPERT"
 _VALID_BWD_MODES = frozenset({"dgrad", "bf16"})
 
-DEFAULT_KEEP_FIRST_LAYERS = 2
-DEFAULT_KEEP_LAST_LAYERS = 2
+DEFAULT_KEEP_FIRST_LAYERS = 4
+DEFAULT_KEEP_LAST_LAYERS = 4
 DEFAULT_MIN_TOKENS = 8192
 DEFAULT_MIN_ROWS_PER_EXPERT = 128
 
