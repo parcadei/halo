@@ -73,20 +73,20 @@ def test_env_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     ):
         monkeypatch.delenv(var, raising=False)
 
-    assert sm90_fp8_moe.sm90_fp8_moe_enabled() is True
+    assert sm90_fp8_moe.sm90_fp8_moe_enabled() is False
     assert sm90_fp8_moe.sm90_fp8_moe_fast_accum() is True
     assert sm90_fp8_moe.sm90_fp8_moe_fc2_fast_accum() is True
     assert sm90_fp8_moe.sm90_fp8_moe_backward_mode() == "dgrad"
     assert sm90_fp8_moe.sm90_fp8_moe_min_tokens() == 8192
     assert sm90_fp8_moe.sm90_fp8_moe_min_rows_per_expert() == 128
 
-    monkeypatch.setenv("HALO_SM90_FP8_MOE", "0")
+    monkeypatch.setenv("HALO_SM90_FP8_MOE", "1")
     monkeypatch.setenv("HALO_SM90_FP8_MOE_FAST_ACCUM", "0")
     monkeypatch.setenv("HALO_SM90_FP8_MOE_BWD", "bf16")
     monkeypatch.setenv("HALO_SM90_FP8_MOE_MIN_TOKENS", "4096")
     monkeypatch.setenv("HALO_SM90_FP8_MOE_MIN_ROWS_PER_EXPERT", "64")
 
-    assert sm90_fp8_moe.sm90_fp8_moe_enabled() is False
+    assert sm90_fp8_moe.sm90_fp8_moe_enabled() is True
     assert sm90_fp8_moe.sm90_fp8_moe_fast_accum() is False
     assert sm90_fp8_moe.sm90_fp8_moe_fc2_fast_accum() is False
     assert sm90_fp8_moe.sm90_fp8_moe_backward_mode() == "bf16"

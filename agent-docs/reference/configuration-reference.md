@@ -159,7 +159,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_GPTOSS_DEFER_DW1` | on | `0` disables deferring the GPT-OSS expert gate/up weight gradient across layers to overlap it with DeepEP backward combine. |
 | `HALO_GPTOSS_SCRATCH_ARENA` | off | `1` reuses device scratch buffers for GPT-OSS SonicMoE. |
 | `HALO_GPTOSS_TWO_WAVE_BWD` | on | Uses split-wave DeepEP backward on eligible EP8 or larger groups at sufficient token counts. `0` disables it; `force` bypasses the group-size and token thresholds but still needs at least two tokens. |
-| `HALO_SM90_FP8_MOE` | on | `0` disables rowwise FP8 expert GEMMs in GPT-OSS SonicMoE where the device probe and routed-row thresholds pass. |
+| `HALO_SM90_FP8_MOE` | off | Enables rowwise FP8 expert GEMMs in GPT-OSS SonicMoE where the device probe and routed-row thresholds pass. |
 | `HALO_SM90_FP8_MOE_BWD` | `dgrad` | `dgrad` uses FP8 for eligible expert input gradients and BF16 for weight gradients. `bf16` keeps all expert backward GEMMs in BF16. |
 | `HALO_SM90_FP8_MOE_FAST_ACCUM` | on | `0` disables fast accumulation in eligible FP8 expert GEMMs unless overridden for the down projection. |
 | `HALO_SM90_FP8_MOE_MIN_TOKENS` | `8192` | Minimum total routed token-expert rows for SM90 FP8 expert GEMMs. |
