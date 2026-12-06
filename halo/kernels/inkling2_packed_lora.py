@@ -1,15 +1,4 @@
-"""Zero-VRAM packed frozen-base linear + batched LoRA projections for Inkling 2 attention and message gates.
-
-Sibling projections reading the same activation tensor (such as ``o_proj.gate_proj``, ``q_proj.linear``,
-``relative_position_bias.linear``, ``sink_proj``, ``k_proj.linear``, ``v_proj.linear`` in attention, or
-``forget_gate_proj`` + ``message_gate_proj`` in ``Inkling2LoopMessageGate``) have their frozen base weights packed
-in-place into one contiguous buffer (zero extra VRAM, preserving exact ``state_dict`` parameter views). Forward runs
-one wide base GEMM, one batched ``lora_A`` GEMM (reusing version-keyed casted/concatenated LoRA weights across looped
-passes within a step), and in-place ``addmm_`` ``lora_B`` updates directly into the output slices; backward writes
-``dh`` directly into contiguous ``dh_cat`` slices with zero ``torch.cat`` copies and zero ``.mul_(scaling)`` kernels
-for exact power-of-2 LoRA scales, accumulates ``dX`` in-place via ``addmm_``, and computes fp32-accumulated LoRA weight
-gradients via ``mm_fp32``. Also provides 0-VRAM in-place ``[3, ...]`` frozen weight packing for batched QKV message
-gates."""
+"""Packed frozen-base and batched LoRA projections for Inkling 2 attention and message gates."""
 
 from __future__ import annotations
 

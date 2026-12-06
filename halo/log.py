@@ -2,7 +2,7 @@
 
 import logging
 import sys
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 from typing import Any
 
 # How many offending keys a message lists before truncating.
@@ -29,6 +29,19 @@ _SILENCED_LOGGERS = (
     "aiobotocore",
     "s3fs",
 )
+
+_is_global_main_process: Callable[[], bool] | None = None
+
+
+def configure_log_rank(is_global_main_process: Callable[[], bool]) -> None:
+    """Supply the live rank check after the process runtime is available."""
+    global _is_global_main_process
+    _is_global_main_process = is_global_main_process
+
+
+def is_main_log_rank() -> bool:
+    """Whether to emit a rank-zero-only message."""
+    return _is_global_main_process is None or _is_global_main_process()
 
 
 def configure_root_logging() -> None:

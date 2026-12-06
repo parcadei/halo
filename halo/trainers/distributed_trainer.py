@@ -31,6 +31,7 @@ from halo.model_loading.parallel.frozen_models import (
     ReferenceAlternatives,
     warn_unparallelized_reference,
 )
+from halo.model_loading.parallel.loader import configure_distributed_tape_sac
 from halo.model_loading.parallel.peft_setup import (
     apply_cp_adapter_trainability,
     apply_expert_lora_trainability,
@@ -384,6 +385,7 @@ class DistributedTrainerMixin(
         # Latched, so an entry script's own pre-load call makes this free; a trainer built without the script
         # scaffold needs it for the bucketed grad sweeps (TP replicated, QLoRA) over groups spanning OS nodes.
         agree_rank_uniform_env()
+        configure_distributed_tape_sac()
 
         # Before any wrapping: adapters sit outside the TP graph and would train rank-inconsistently.
         if config.is_tp_mode:

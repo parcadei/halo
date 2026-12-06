@@ -7,8 +7,10 @@ import dataclasses
 import logging
 import os
 from collections.abc import Callable
+from typing import Literal
 
 import torch
+import torch.distributed as dist
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, PreTrainedModel, PreTrainedTokenizer
 
 from halo.checkpoint.weights_source import LOADED_WEIGHTS_FROM_ATTR, LOADED_WEIGHTS_REVISION_ATTR
@@ -58,9 +60,20 @@ from halo.models.attention.selection import (
 from halo.models.introspection.config_access import apply_config_overrides, text_config
 from halo.models.moe import family_specs
 from halo.models.mtp.spec import MtpHeadRequest
+from halo.models.tape_sac import configure_tape_sac_reduction
 from halo.runtime.ranks import get_local_rank, is_global_main_process
 
 logger = logging.getLogger(__name__)
+
+
+def _reduce_tape_sac_across_ranks(payload: torch.Tensor, operation: Literal["min", "max"]) -> None:
+    """COLLECTIVE: reduce the TapeSAC payload in place across the default process group."""
+    dist.all_reduce(payload, op=dist.ReduceOp.MIN if operation == "min" else dist.ReduceOp.MAX)
+
+
+def configure_distributed_tape_sac() -> None:
+    """Supply the default-group reduction before a training forward can calibrate TapeSAC."""
+    configure_tape_sac_reduction(_reduce_tape_sac_across_ranks)
 
 
 def _backend_sinks_policy(sinks_policy: SinksPolicy, sinks_drawn: bool) -> SinksPolicy:
@@ -356,6 +369,7 @@ def load_distributed_model(
     keep the handling the run started with. ``init_from_scratch`` implies it."""
     # Latched: free after the entry script's own pre-load call, a backstop for a caller without it.
     agree_rank_uniform_env()
+    configure_distributed_tape_sac()
     reject_unsupported_run(parallelism_config, dtype)
     sinks_policy = SinksPolicy.from_flags(reset_sinks=reset_sinks, train_sinks=train_sinks)
     sinks_drawn = sinks_drawn or init_from_scratch

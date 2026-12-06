@@ -1,28 +1,10 @@
-"""Piecewise static-shape CUDA Graph runner for Inkling 2 and Inkling-2-Mini looped decoder layers.
-
-In Inkling-2-Mini, 24 physical layers execute 48 decoder-layer invocations per step (6 pre + 12 looped x 3 passes +
-6 post). Only two seams per invocation are shape-dynamic or async-offloaded across steps:
-1. Attention core (``inkling2_relative_attention``, which handles variable packed-document ``cu_seqlens`` / distant
-   prefix splits on full layers), and
-2. MoE experts (SonicMoE QuACK grouped GEMMs + optional ``TIER_OFFLOAD`` PCIe DMA).
-
-Everything else in each invocation -- Piece A (AttnRes + 3-way MessageGate + packed QKVR/KV LoRA + L2Clip +
-ShortConv+Norm), Piece B (SigmoidMul + O-LoRA + post-attention ShortConv + block-boundary residual + MLP AttnRes +
-MLP MessageGate), and Piece C (post-MLP ShortConv + mixed-dtype residual add) -- has static shapes per invocation
-index ``call_idx`` (even when ``position_ids`` restarts on packed SFT batches).
-
-Capturing all ``3 * N_calls`` pieces in one lifetime-isomorphic 2-phase pass over a single shared
-``graph_pool_handle`` (deduplicating static ``block_states`` per block group and aliasing ``gate_raw`` / ``residual``
-between adjacent pieces) collapses ~4,000 Python/CUDA kernel launches per step into static graph replays while
-preserving exact looped multi-pass gradient accumulation, ``zero_grad(set_to_none=True|False)``, and automatic eager
-fallback on shape drift, distributed/DTensor parameters, hooks, low VRAM headroom, or capture errors."""
+"""Piecewise and monolithic CUDA Graph capture for Inkling 2 decoder layers."""
 
 from __future__ import annotations
 
 import contextlib
 import logging
 import math
-import os
 import threading
 import time
 import weakref
@@ -30,10 +12,10 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 
-from halo.runtime.ranks import is_global_main_process
+from halo.env import env_str
+from halo.runtime.ranks import get_global_world_size, is_global_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +43,7 @@ _tls = threading.local()
 
 def static_cuda_graphs_enabled() -> bool:
     """Opt-out switch for Inkling 2 piecewise static-shape CUDA Graphs (enabled by default)."""
-    raw = os.environ.get("HALO_STATIC_CUDA_GRAPHS", "1").strip().lower()
+    raw = env_str("HALO_STATIC_CUDA_GRAPHS", "1").strip().lower()
     return raw not in {"0", "false", "off", "no"}
 
 
@@ -69,14 +51,14 @@ def monolithic_cuda_graphs_enabled() -> bool:
     """Opt-out switch for Inkling 2 monolithic/segment-chained backbone CUDA Graphs (enabled by default)."""
     if not static_cuda_graphs_enabled():
         return False
-    raw = os.environ.get("HALO_MONOLITHIC_CUDA_GRAPHS", "1").strip().lower()
+    raw = env_str("HALO_MONOLITHIC_CUDA_GRAPHS", "1").strip().lower()
     return raw not in {"0", "false", "off", "no"}
 
 
 def _max_monolithic_capture_tokens() -> int:
     """Maximum ``batch_size * seq_len`` tokens eligible for monolithic backbone CUDA Graph capture (default 8192;
     0 disables the token cap; still bounded by live pre-capture VRAM headroom + in-graph pool compression)."""
-    raw = os.environ.get("HALO_MONOLITHIC_CUDA_GRAPHS_MAX_TOKENS", "").strip()
+    raw = env_str("HALO_MONOLITHIC_CUDA_GRAPHS_MAX_TOKENS", "").strip()
     if raw:
         try:
             return max(0, int(raw))
@@ -138,7 +120,7 @@ def _solve_monolithic_compression(
 
 
 def _min_free_capture_bytes() -> int:
-    raw = os.environ.get("HALO_STATIC_CUDA_GRAPHS_MIN_FREE_GB", "").strip()
+    raw = env_str("HALO_STATIC_CUDA_GRAPHS_MIN_FREE_GB", "").strip()
     if raw:
         try:
             return max(0, int(float(raw) * (1 << 30)))
@@ -150,7 +132,7 @@ def _min_free_capture_bytes() -> int:
 def _max_capture_tokens() -> int:
     """Maximum ``batch_size * seq_len`` tokens eligible for static piecewise CUDA Graph capture (default 4096;
     0 disables the token cap)."""
-    raw = os.environ.get("HALO_STATIC_CUDA_GRAPHS_MAX_TOKENS", "").strip()
+    raw = env_str("HALO_STATIC_CUDA_GRAPHS_MAX_TOKENS", "").strip()
     if raw:
         try:
             return max(0, int(raw))
@@ -162,7 +144,7 @@ def _max_capture_tokens() -> int:
 def _max_capture_seq_len() -> int:
     """Optional explicit per-sequence cap (``HALO_STATIC_CUDA_GRAPHS_MAX_SEQ``; default 0 defers to
     ``HALO_STATIC_CUDA_GRAPHS_MAX_TOKENS``)."""
-    raw = os.environ.get("HALO_STATIC_CUDA_GRAPHS_MAX_SEQ", "").strip()
+    raw = env_str("HALO_STATIC_CUDA_GRAPHS_MAX_SEQ", "").strip()
     if raw:
         try:
             return max(0, int(raw))
@@ -205,8 +187,8 @@ def _check_single_gpu_plain_model(layers: Sequence[nn.Module]) -> tuple[bool, st
     Hook checks apply ONLY to the layer root and captured Pieces A/B/C submodules, excluding ``layer.mlp`` (and its
     children such as ``layer.mlp.gate`` / ``layer.mlp.experts``), which execute eagerly in Seam 2 outside every CUDA
     graph and legitimately host router/MoE metric hooks."""
-    if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
-        return False, f"distributed world_size={dist.get_world_size()} > 1"
+    if (world_size := get_global_world_size()) > 1:
+        return False, f"distributed world_size={world_size} > 1"
     for layer_idx, layer in enumerate(layers):
         for name, sub in layer.named_modules():
             if name == "mlp" or name.startswith("mlp."):
@@ -1397,8 +1379,8 @@ def get_or_create_inkling2_graph_runner(backbone: nn.Module) -> Inkling2StaticGr
 def _check_monolithic_backbone_plain(backbone: nn.Module, *, allow_cpu: bool = False) -> tuple[bool, str]:
     """Verify single-GPU non-DTensor hook-free eligibility across the ENTIRE captured backbone (all ``layers``
     including ``mlp``/``gate``/``act_fn``, plus ``message_input``, ``final_input``, and ``norm``)."""
-    if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
-        return False, f"distributed world_size={dist.get_world_size()} > 1"
+    if (world_size := get_global_world_size()) > 1:
+        return False, f"distributed world_size={world_size} > 1"
     try:
         from halo.models.moe.balancing import _expert_load_weights  # noqa: PLC0415
 

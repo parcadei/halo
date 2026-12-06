@@ -6,7 +6,6 @@ an exact eager fallback off CUDA."""
 from __future__ import annotations
 
 import math
-import os
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -15,7 +14,7 @@ from contextvars import ContextVar
 import torch
 from torch.autograd.function import once_differentiable
 
-from halo.env import env_flag
+from halo.env import env_flag, env_str
 from halo.kernels.inkling2_norms_gates import eager_rmsnorm_cast, inkling2_rmsnorm_cast
 
 try:
@@ -94,7 +93,7 @@ def _can_single_pass(m_pad: int, hidden: int) -> bool:
 def _attn_res_m8_stream_enabled() -> bool:
     """Opt-in gate for the experimental ``4 < M <= 8`` scalar-streaming AttnRes kernel (disabled by default:
     measured slower than the vectorized tiled path on Hopper H200)."""
-    return os.environ.get("HALO_ATTN_RES_M8_STREAM", "0").strip().lower() in ("1", "true", "yes", "on")
+    return env_str("HALO_ATTN_RES_M8_STREAM", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _can_m8_stream(m_pad: int, q_pad: int, hidden: int) -> bool:

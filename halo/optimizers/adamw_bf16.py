@@ -6,7 +6,6 @@ import ctypes
 import functools
 import logging
 import math
-import os
 import struct
 import weakref
 from collections import defaultdict
@@ -19,7 +18,7 @@ import triton.language as tl
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 
-from halo.env import env_flag
+from halo.env import env_flag, env_str
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -96,13 +95,13 @@ _pipelined_opt_streams: dict[int, torch.cuda.Stream] = {}
 
 def step_pipelined_expert_adamw_enabled() -> bool:
     """Opt-out switch for step-boundary layer-pipelined local EP expert AdamW overlap."""
-    raw = os.environ.get("HALO_STEP_PIPE_EXPERT_ADAMW", "1").strip().lower()
+    raw = env_str("HALO_STEP_PIPE_EXPERT_ADAMW", "1").strip().lower()
     return raw not in {"0", "false", "off", "no"}
 
 
 def adamw_cuda_graph_enabled() -> bool:
     """Opt-out switch for single-GPU static CUDA Graph capture of fused AdamWBF16 launches."""
-    raw = os.environ.get("HALO_ADAMW_CUDA_GRAPH", "1").strip().lower()
+    raw = env_str("HALO_ADAMW_CUDA_GRAPH", "1").strip().lower()
     return raw not in {"0", "false", "off", "no"}
 
 

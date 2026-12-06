@@ -111,7 +111,14 @@ Every training script parses these. `reset_sinks`, `train_sinks` and `text_only_
 
 ## Environment variables
 
-Read from the environment (not the YAML); set in the launch command / `.env`. Toolkit knobs plus the third-party variables a run sets or depends on. A toolkit boolean takes `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off` in any case; another value warns once and keeps the default, as a malformed number does. The image-baked CuTe DSL variables are in [Docker](../infrastructure/docker.md#baked-in-environment-variables), the Liger RoPE pin in [Liger Kernels](../optimization/liger-kernels.md#kernel-implementation), and third-party credentials (`WANDB_API_KEY`, `HF_TOKEN`, `OPENAI_API_KEY`, the web-search backend keys) in [Dev Environment](../contributing/development-environment.md).
+Set these variables in the launch command or `.env`, not in the YAML. Boolean values are
+`1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`, in any case, unless a row specifies an
+exact value. Unrecognized values keep the default. The standard flag and number readers warn
+on malformed values, while the explicit opt-in and opt-out switches below keep their defaults silently.
+The image-baked CuTe DSL variables are in [Docker](../infrastructure/docker.md#baked-in-environment-variables),
+the Liger RoPE pin in [Liger Kernels](../optimization/liger-kernels.md#kernel-implementation), and
+third-party credentials (`WANDB_API_KEY`, `HF_TOKEN`, `OPENAI_API_KEY`, and web-search backend
+keys) in [Dev Environment](../contributing/development-environment.md).
 
 | Variable | Default | Description |
 |---|---|---|
@@ -146,6 +153,37 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_INKLING2_DKV_REORDER_GRID` | off | `1` launches each split-Q dK/dV key tile across all query heads in a row before advancing to the next key tile. It leaves the selected kernel profile and arithmetic unchanged. Set before model load so warm-up and CUDA graph capture use the same launch order. |
 | `HALO_INKLING2_FULL_ATTENTION_GRAPHS` | on | `0` keeps Inkling 2's full-attention calls outside the CUDA graphs and uses the flag-only batch metadata transfer. |
 | `HALO_INKLING2_SOFTCAP_HEAD_GRAPHS` | on | `0` keeps Inkling 2's frozen softcapped head outside the CUDA graphs. |
+| `HALO_ADAMW_CUDA_GRAPH` | on | Opt out of single-GPU CUDA Graph capture for fused AdamWBF16 updates. |
+| `HALO_STEP_PIPE_EXPERT_ADAMW` | on | Opt out of pipelining local expert AdamW updates across layer boundaries. |
+| `HALO_ATTN_RES_M8_STREAM` | off | Opt in to the streaming M=8 attention residual kernel. |
+| `HALO_INKLING2_CUTE_REL_ATTN` | on | Opt out of the CuTe relative-attention backend. |
+| `HALO_INKLING2_DISTANT_FA` | on | An exact `0` disables the FlashAttention path for distant tokens. |
+| `HALO_INKLING2_QUACK_EPILOGUE` | on | Opt out of testing fused Hopper MoE epilogues for parity and speed before dispatch. |
+| `HALO_INKLING2_REL_ATTN_ALIGNED_BIAS` | `auto` | Consider aligned bias in Hopper profile selection; without selection, the fixed profile defaults to unaligned bias. |
+| `HALO_INKLING2_REL_ATTN_AUTO` | on | Opt out of the Hopper relative-attention variant parity and speed checks. |
+| `HALO_INKLING2_REL_ATTN_BENCH` | off | Opt in to the full Hopper relative-attention tile search. |
+| `HALO_INKLING2_REL_ATTN_SPLIT_Q` | `auto` | Opt out of considering split-Q key/value backward tiles during the Hopper profile search. |
+| `HALO_INKLING2_REL_ATTN_TMA` | `auto` | Opt out of considering TMA tiles during the Hopper profile search. |
+| `HALO_INKLING2_SONIC_MOE` | on | Opt out of the SonicMoE expert path. |
+| `HALO_INKLING2_TOEPLITZ_ONCHIP` | off | Enable the on-chip Toeplitz relative-attention bias path when eligible. |
+| `HALO_MONOLITHIC_CUDA_GRAPHS` | on | Opt out of monolithic or segment-chained backbone capture while leaving piecewise capture available. Requires static CUDA Graphs. |
+| `HALO_MONOLITHIC_CUDA_GRAPHS_MAX_TOKENS` | `8192` | Total token cap for monolithic capture. Zero or a negative integer removes this cap; the free-memory check still applies. |
+| `HALO_QUACK_GROUPED_MM` | on | Opt out of persistent QuACK grouped GEMM dispatch. |
+| `HALO_QUACK_SEARCH` | off | Opt in to the full Hopper QuACK preset search. |
+| `HALO_QUACK_SM90_PROBE` | on | Opt out of the Hopper QuACK comparison against the native grouped GEMM. |
+| `HALO_QUACK_TMA_GATHER` | off on Hopper | Opt in to TMA gather candidates on Hopper; Blackwell considers them automatically where supported. |
+| `HALO_QUACK_TUNED` | off | Opt in to QuACK online autotuning. |
+| `HALO_SM90_FP8_LORA` | off | Enable Hopper FP8 GEMMs for eligible frozen LoRA base projections. |
+| `HALO_SM90_FP8_LORA_BWD` | `fp8` | Precision for the frozen-base input gradient: `fp8` or `bf16`. |
+| `HALO_SM90_FP8_LORA_FAST_ACCUM` | on | Use fast accumulation for Hopper FP8 LoRA GEMMs. |
+| `HALO_SM90_FP8_LORA_MIN_TOKENS` | `1024` | Minimum flattened token count for Hopper FP8 LoRA dispatch. |
+| `HALO_STATIC_CUDA_GRAPHS` | on | Opt out of both piecewise and monolithic Inkling 2 CUDA Graph capture. |
+| `HALO_STATIC_CUDA_GRAPHS_MAX_SEQ` | `0` | Per-sequence capture cap. Zero or a negative integer leaves only the total token cap. |
+| `HALO_STATIC_CUDA_GRAPHS_MAX_TOKENS` | `4096` | Total token cap for piecewise capture. Zero or a negative integer removes this cap. |
+| `HALO_STATIC_CUDA_GRAPHS_MIN_FREE_GB` | `20` | Free GPU memory to leave outside the estimated capture pool, in GiB. Negative values clamp to zero. |
+| `HALO_TAPE_SAC` | on | An exact `0` disables loop-aware selective activation checkpointing. |
+| `HALO_TAPE_SAC_OFFLOAD` | on | Opt out of overlapping expert activation offload with computation. |
+| `HALO_TAPE_SAC_OFFLOAD_MAX_GB` | `64` | Pinned host-memory cap per rank, in GiB; the available-memory limit still applies. Zero or a negative value disables offload. |
 | `HALO_EP_SHARED_OVERLAP` | off | `1` runs the shared-expert FFN on a side stream concurrent with the routed dispatch all-to-all (shared-expert families only; GPT-OSS, Qwen3 MoE, LFM-2, Gemma 4 and Zaya have none). See [DeepEP](../infrastructure/deepep.md). |
 | `HALO_EP_CAPACITY_DEDUP` | `1` | `0` restores the per-MoE-layer DeepEP buffer-capacity all-reduce instead of reusing the first layer's capacity for the whole forward. One capacity per forward is also what lets every MoE layer share one `ElasticBuffer`, so `0` additionally gives each layer its own arena — multiplying it by the MoE layer count ([DeepEP](../infrastructure/deepep.md)). Rank-uniform, refused at startup when ranks differ. Read once at import, with the other DeepEP knobs, in `halo/distributed/expert_parallel/deepep/settings.py`. |
 | `HALO_GRAD_BUCKET_MB` | `256` | Flat-buffer size of the bucketed gradient reduction — the deferred cross-replica EP sweep, the TP replicated / per-head-norm sweep, and the QLoRA sweep. (The per-parameter EP grad hooks reduce one tensor at a time and ignore it.) It sets the chunk boundaries every rank must agree on, so it belongs to the rank-uniform set verified in distributed setup ([DeepEP](../infrastructure/deepep.md)). Two buckets run at once, so peak transient is two flat buffers, and under `fp32_grad_reduce` each also holds an fp32 copy — ~3× the bucket size from bf16. Must be `>= 1`; a non-positive value warns and keeps the default. |

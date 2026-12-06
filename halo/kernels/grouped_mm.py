@@ -7,7 +7,6 @@ from __future__ import annotations
 import contextlib
 import inspect
 import logging
-import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import fields as dataclass_fields
@@ -16,6 +15,8 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from torch.autograd import Function
+
+from halo.env import env_str
 
 try:
     import triton
@@ -131,7 +132,7 @@ def gather_rows_i32(src: torch.Tensor, idx_i32: torch.Tensor) -> torch.Tensor:
 
 def _quack_tma_gather_enabled() -> bool:
     """Opt-in switch for SM90 TMA gather (``HALO_QUACK_TMA_GATHER=1``; enabled automatically on SM100+)."""
-    return os.environ.get(QUACK_TMA_GATHER_ENV, "0").strip().lower() in ("1", "true", "yes", "on")
+    return env_str(QUACK_TMA_GATHER_ENV, "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _has_quack_16b_alignment(
@@ -274,19 +275,19 @@ _quack_direct_checked: bool = False
 
 def quack_grouped_mm_enabled() -> bool:
     """Whether SM90+ QuACK persistent grouped GEMM dispatch is enabled via ``HALO_QUACK_GROUPED_MM``."""
-    return os.environ.get(QUACK_GROUPED_MM_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
+    return env_str(QUACK_GROUPED_MM_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 def _quack_tuned_enabled() -> bool:
     """Whether QuACK online autotuner (``gemm_tuned``) is explicitly opted in via ``HALO_QUACK_TUNED=1``."""
-    return os.environ.get(QUACK_TUNED_ENV, "0").strip().lower() in ("1", "true", "yes", "on")
+    return env_str(QUACK_TUNED_ENV, "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _quack_search_enabled() -> bool:
     """Whether full 5-config SM90 QuACK preset sweep is opted in via ``HALO_QUACK_SEARCH=1`` (default uses the
     live-verified SM90 fast path: ``grouped_mm`` at ``m_bkt <= 64`` and targeted ``128x192_pp`` / TMA-gather probes at
     ``m_bkt >= 128``, eliminating ~40s of losing cooperative-config cold compiles)."""
-    return os.environ.get(QUACK_SEARCH_ENV, "0").strip().lower() in ("1", "true", "yes", "on")
+    return env_str(QUACK_SEARCH_ENV, "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _ensure_offs_i32(offs: torch.Tensor) -> torch.Tensor:
@@ -621,7 +622,7 @@ def _make_direct_quack_runner(
 
 def _quack_sm90_probe_enabled() -> bool:
     """Whether the fast 4-way SM90 ping-pong cluster/tile micro-probe (c21/c11/c12) is enabled (default on)."""
-    return os.environ.get("HALO_QUACK_SM90_PROBE", "1").strip().lower() not in ("0", "false", "no", "off")
+    return env_str("HALO_QUACK_SM90_PROBE", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 def _quack_outputs_close(got: torch.Tensor, ref: torch.Tensor) -> tuple[bool, float]:

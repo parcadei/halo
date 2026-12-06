@@ -17,7 +17,7 @@ from dataclasses import dataclass
 import torch
 from torch.autograd.function import once_differentiable
 
-from halo.env import env_flag
+from halo.env import env_flag, env_str
 from halo.kernels.fp32_matmul import mm_fp32
 from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
 
@@ -157,7 +157,7 @@ class _CuteLocalRelAttnBackend:
 
 def _cute_rel_attn_enabled() -> bool:
     """Opt-out switch for live-probed CuTeDSL SM90+ local-window relative attention."""
-    return os.environ.get(_CUTE_REL_ATTN_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
+    return env_str(_CUTE_REL_ATTN_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 def _toeplitz_onchip_enabled() -> bool:
@@ -723,7 +723,7 @@ def _probe_distant_flash_backend(
 
 def _resolve_distant_flash_backend(device: torch.device, dtype: torch.dtype) -> _DistantFlashBackend | None:
     """Resolve and cache a live-probed FlashAttention backend for distant-prefix factorization on ``(device, dtype)``."""
-    if os.environ.get(_DISTANT_FA_ENV, "1") == "0":
+    if env_str(_DISTANT_FA_ENV, "1") == "0":
         return None
     if triton is None or device.type != "cuda" or dtype not in _DISTANT_FA_DTYPES:
         return None
@@ -4471,7 +4471,7 @@ def _default_rel_attn_profile(dtype: torch.dtype, device: torch.device, head_dim
         return _RelAttnProfile((32, 32, 4, 2), (32, 32, 4, 2), (32, 32, 4, 2), False)
     major, _ = _device_capability(device)
     if major == 9:
-        env_aligned = os.environ.get(_REL_ATTN_ALIGNED_BIAS_ENV, "0").strip().lower()
+        env_aligned = env_str(_REL_ATTN_ALIGNED_BIAS_ENV, "0").strip().lower()
         use_aligned = env_aligned in ("1", "true", "yes", "on")
         # Hopper's verified tiles avoid a cold search.
         dk_cfg = (64, 64, 4, 3) if head_dim <= 64 else (64, 64, 8, 2)
@@ -4482,13 +4482,13 @@ def _default_rel_attn_profile(dtype: torch.dtype, device: torch.device, head_dim
 def _rel_attn_bench_enabled() -> bool:
     """Whether full online Hopper relative-attention tile grid search is opted in via
     ``HALO_INKLING2_REL_ATTN_BENCH=1``."""
-    return os.environ.get(_REL_ATTN_BENCH_ENV, "0").strip().lower() in ("1", "true", "yes", "on")
+    return env_str(_REL_ATTN_BENCH_ENV, "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _rel_attn_auto_enabled() -> bool:
     """Whether the fast Hopper variant parity+speed gate (TMA, warp specialization, GQA split-Q backward, and
     aligned bias vs the zero-search incumbent) is enabled (default on; opt out via ``HALO_INKLING2_REL_ATTN_AUTO=0``)."""
-    return os.environ.get(_REL_ATTN_AUTO_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
+    return env_str(_REL_ATTN_AUTO_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 def _rel_attn_parity_ok(got: torch.Tensor, ref: torch.Tensor, *, rtol: float = 2.5e-2, atol: float = 3e-2) -> bool:
@@ -4552,9 +4552,9 @@ def _select_rel_attn_profile(dtype: torch.dtype, device: torch.device, head_dim:
                 )
         return default
 
-    env_aligned = os.environ.get(_REL_ATTN_ALIGNED_BIAS_ENV, "auto").strip().lower()
-    env_split_q = os.environ.get(_REL_ATTN_SPLIT_Q_ENV, "auto").strip().lower()
-    env_tma = os.environ.get(_REL_ATTN_TMA_ENV, "auto").strip().lower()
+    env_aligned = env_str(_REL_ATTN_ALIGNED_BIAS_ENV, "auto").strip().lower()
+    env_split_q = env_str(_REL_ATTN_SPLIT_Q_ENV, "auto").strip().lower()
+    env_tma = env_str(_REL_ATTN_TMA_ENV, "auto").strip().lower()
     allow_tma = env_tma not in ("0", "false", "no", "off") and _ensure_triton_tma_allocator()
     allow_split_q = env_split_q not in ("0", "false", "no", "off")
 
@@ -7997,7 +7997,7 @@ def bench_rel_attn_cuda(
     results: dict[str, float] = {}
 
     def _measure(label: str, window: int | None, disable_fa: bool) -> None:
-        prev = os.environ.get(_DISTANT_FA_ENV)
+        prev = env_str(_DISTANT_FA_ENV)
         if disable_fa:
             os.environ[_DISTANT_FA_ENV] = "0"
         elif prev is not None:

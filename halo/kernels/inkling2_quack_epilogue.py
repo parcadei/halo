@@ -1,38 +1,18 @@
-"""SM90 fused CuTeDSL QuACK epilogues for Inkling 2 softcapped-SwiGLU MoE forward and adjoint backward.
-
-Operates directly on Inkling 2's native concatenated ``[gate, up]`` weight and activation layout without mutating
-model parameter layouts or breaking FSDP2/checkpoint compatibility:
-  * Forward split-FC1 (``inkling2_fc1_up_mod`` + ``inkling2_fc1_gate_swiglu_mod``): computes ``up = X[A_idx] @ W1_up``
-    into ``gate_up[:, M:]`` followed by ``gate = X[A_idx] @ W1_gate`` fused with
-    ``postact = softcap(gate, 4.0) * sigmoid(gate) * softcap(up, 25.0)`` reading ``C = gate_up[:, M:]`` in WGMMA
-    epilogue registers.
-  * Backward dX2 (``inkling2_dsoftcapped_swiglu_concat_no_aprime_mod`` for frozen-expert LoRA and
-    ``inkling2_dsoftcapped_swiglu_concat_moe_mod`` when ``dW2`` is needed): computes ``acc = dO[A_idx] @ W2^T``, reads
-    zero-copy ``C = gate_up[:, :M]`` and ``TileLoad("up") = gate_up[:, M:]``, evaluates exact softcapped
-    ``dSwiGLU(gate, up, acc * score)``, and emits ``D = dh[:, :M]``, ``TileStore("dup") = dh[:, M:]``,
-    ``ColVecReduce("dscore") = <out, acc>``, and (only when needed) ``TileStore("postact") = out * score`` in one
-    persistent SM90 WGMMA pass, eliminating the ``da_tilde`` HBM round-trip and standalone Triton backward kernel.
-
-Every compiled epilogue plan is gated by:
-  1. Multi-call distinct-buffer, 4x dynamic-M expansion, changing ``stride(0)``, empty-expert, and softcap-saturation
-     (``|gate| > 4.0``, ``|up| > 25.0``) exact parity checks against an fp32 reference.
-  2. Live CUDA-event micro-benchmarking against the unfused QuACK + Triton softcapped-SwiGLU baseline so each fused
-     operation activates only when strictly lossless and strictly faster.
-"""
+"""Parity- and speed-gated SM90 QuACK epilogues for Inkling 2 softcapped SwiGLU."""
 
 from __future__ import annotations
 
 import logging
 import math
-import os
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 import torch.nn.functional as F
 
+from halo.env import env_str
 from halo.kernels.grouped_mm import gather_rows_i32
-from halo.runtime.ranks import is_global_main_process
+from halo.log import is_main_log_rank
 
 logger = logging.getLogger(__name__)
 
@@ -175,7 +155,7 @@ def _verify_cuda_graph_capture_ok(device: torch.device, fn: Any) -> bool:
 
 def inkling2_quack_epilogue_enabled() -> bool:
     """Opt-out switch for SM90 fused QuACK softcapped-SwiGLU epilogues (enabled by default on SM90+)."""
-    return os.environ.get(_INKLING2_QUACK_EPI_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
+    return env_str(_INKLING2_QUACK_EPI_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 def supports_inkling2_quack_epilogue(
@@ -1083,7 +1063,7 @@ def resolve_inkling2_quack_epilogue(
     )
     if not bundle.fwd_verified and not bundle.bwd_verified:
         _EPILOGUE_BUNDLE_CACHE[key] = None
-        if key not in _EPILOGUE_LOGGED and is_global_main_process():
+        if key not in _EPILOGUE_LOGGED and is_main_log_rank():
             _EPILOGUE_LOGGED.add(key)
             logger.info(
                 "Inkling2 QuACK fused SM90 softcapped-SwiGLU epilogue inactive on %s "
@@ -1098,7 +1078,7 @@ def resolve_inkling2_quack_epilogue(
             )
         return None
     _EPILOGUE_BUNDLE_CACHE[key] = bundle
-    if key not in _EPILOGUE_LOGGED and is_global_main_process():
+    if key not in _EPILOGUE_LOGGED and is_main_log_rank():
         _EPILOGUE_LOGGED.add(key)
         logger.info(
             "Inkling2 QuACK fused SM90 softcapped-SwiGLU epilogue active on %s "

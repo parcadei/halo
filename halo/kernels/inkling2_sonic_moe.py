@@ -1,11 +1,4 @@
-"""SonicMoE exact adjoint backward and SM90+ QuACK persistent grouped GEMM for Inkling 2 MoE.
-
-Eliminates saving ``sorted_tokens``, ``gated``, and ``down_out`` across forward and backward (a ~71% MoE activation
-VRAM reduction) and eliminates materializing ``grad_expert`` in backward via the exact bias-free adjoint identity
-``ds_i = <dO[tok(i)] W_2^T, A_i>`` (100% lossless, zero token rounding), while fusing ``dSoftcappedSwiGLU + dS``
-directly into a contiguous ``[N_sorted, 2M]`` buffer (eliminating ``chunk`` concat backward) and dispatching all
-grouped GEMMs through SM90+ QuACK persistent WGMMA (with ``A_idx`` TMA gather and LPT scheduling) when verified.
-"""
+"""Inkling 2 SonicMoE exact-adjoint backward and persistent grouped GEMMs."""
 
 from __future__ import annotations
 
@@ -16,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch.autograd.function import once_differentiable
 
+from halo.env import env_str
 from halo.kernels.grouped_mm import (
     build_cu_seqlens_and_lpt,
     gather_rows_i32,
@@ -107,7 +101,7 @@ def set_sonic_offload_session_getter(getter: Callable[[], Any] | None) -> None:
 
 def inkling2_sonic_moe_enabled() -> bool:
     """Whether Inkling 2's SonicMoE exact adjoint engine is enabled via ``HALO_INKLING2_SONIC_MOE``."""
-    return os.environ.get(SONIC_MOE_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
+    return env_str(SONIC_MOE_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 def supports_inkling2_sonic_moe() -> bool:

@@ -1,22 +1,4 @@
-"""Loop-aware selective activation checkpointing (TapeSAC) for Inkling 2 and Inkling-2-Mini.
-
-Assigns each decoder-layer invocation (including all looped passes) one of four execution tiers:
-- ``TIER_0``: uncheckpointed layer (zero forward recompute),
-- ``TIER_OFFLOAD``: uncheckpointed layer (zero forward recompute) with SonicMoE's ``gate_up`` buffer streamed
-  asynchronously over PCIe into a pre-allocated pinned host slab and prefetched 1 layer ahead into a 2-slot GPU
-  staging ring (activated only when pure ``TIER_0`` exceeds HBM budget and PCIe transfer fits within 85% of layer
-  compute time),
-- ``TIER_2``: attention, short convolutions, residuals, and message gates uncheckpointed; only the MoE/MLP sub-block
-  checkpointed through the layer's existing scoped checkpoint function,
-- ``TIER_F``: whole-layer activation checkpointing (baseline).
-
-Step 1 (warmup) and Step 2 (steady-state live calibration after the first optimizer step allocates optimizer states)
-run at 100% ``TIER_F``. During Step 2's backward recompute, exact per-invocation activation footprints, offloadable
-SonicMoE footprints, and layer forward times are measured (subtracting ephemeral recompute-only caches), reconciled
-across ranks via a single collective when distributed, and fed into a deterministic Pareto solver bounded by
-conservative VRAM and host-RAM headroom. Subsequent steps automatically tighten tiers if sequence length grows or live
-single-GPU usage nears the emergency threshold.
-"""
+"""Loop-aware activation checkpointing and host offload for Inkling 2."""
 
 from __future__ import annotations
 
@@ -29,14 +11,16 @@ import threading
 import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 import torch.utils.checkpoint as torch_checkpoint
 
+from halo.env import env_str
 from halo.kernels.inkling2_relative_attn import set_recompute_ephemeral_observer
 from halo.models.gradient_checkpointing import in_backward_pass
+from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +62,19 @@ _SLIDING_LAYER_TIER0_GAIN = 1.00
 _SLIDING_LAYER_TIER2_GAIN = 0.42
 
 _local = threading.local()
+_tape_sac_reduction: Callable[[torch.Tensor, Literal["min", "max"]], None] | None = None
+
+
+def configure_tape_sac_reduction(reduce: Callable[[torch.Tensor, Literal["min", "max"]], None]) -> None:
+    """Supply the in-place min/max reduction for distributed TapeSAC."""
+    global _tape_sac_reduction
+    _tape_sac_reduction = reduce
+
+
+def _reduce_across_ranks(payload: torch.Tensor, operation: Literal["min", "max"]) -> None:
+    if _tape_sac_reduction is None:
+        raise RuntimeError("Distributed TapeSAC requires configure_tape_sac_reduction before calibration.")
+    _tape_sac_reduction(payload, operation)
 
 
 def _ctx_stack() -> list[TapeSACStepContext]:
@@ -124,7 +121,7 @@ def active_sonic_offload_session() -> _OffloadSession | None:
 
 def tape_sac_offload_enabled() -> bool:
     """Opt-out switch for slack-bounded PCIe ``TIER_OFFLOAD`` (enabled by default)."""
-    return os.environ.get(TAPE_SAC_OFFLOAD_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
+    return env_str(TAPE_SAC_OFFLOAD_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 def _detect_host_offload_budget_bytes(*, allow_cpu_for_testing: bool = False) -> int:
@@ -132,7 +129,7 @@ def _detect_host_offload_budget_bytes(*, allow_cpu_for_testing: bool = False) ->
     if not tape_sac_offload_enabled():
         return 0
     max_cap = OFFLOAD_MAX_HOST_BYTES
-    raw_gb = os.environ.get("HALO_TAPE_SAC_OFFLOAD_MAX_GB", "").strip()
+    raw_gb = env_str("HALO_TAPE_SAC_OFFLOAD_MAX_GB", "").strip()
     if raw_gb:
         with contextlib.suppress(ValueError):
             max_cap = max(0, int(float(raw_gb) * (1 << 30)))
@@ -860,7 +857,7 @@ class TapeSACController:
             self._last_param_version = cur_ver
 
     def _is_eligible(self, backbone: nn.Module, hidden: torch.Tensor, cache: object) -> bool:
-        if os.environ.get(TAPE_SAC_ENV, "1") == "0":
+        if env_str(TAPE_SAC_ENV, "1") == "0":
             return False
         if not backbone.training or not torch.is_grad_enabled() or cache is not None:
             return False
@@ -879,9 +876,6 @@ class TapeSACController:
             and _is_standard_checkpoint_func(getattr(layer, "_gradient_checkpointing_func", None))
             for layer in layers
         )
-
-    def _is_distributed(self) -> bool:
-        return dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
 
     def _log_emergency_brake(self, call_idx: int) -> None:
         if not self._emergency_logged:
@@ -983,7 +977,7 @@ class TapeSACController:
             self._phase = "disabled"
             return
 
-        is_dist = self._is_distributed()
+        is_dist = is_multi_rank_run()
         self._single_rank = not is_dist
         peak_alloc = int(torch.cuda.max_memory_allocated(device))
         peak_reserved = int(torch.cuda.max_memory_reserved(device))
@@ -1058,7 +1052,7 @@ class TapeSACController:
                 dtype=torch.int64,
                 device=device,
             )
-            dist.all_reduce(min_payload, op=dist.ReduceOp.MIN)
+            _reduce_across_ranks(min_payload, "min")
             min_vals = min_payload.tolist()
             local_budget = int(min_vals[0])
             host_budget = int(min_vals[1])
@@ -1069,7 +1063,7 @@ class TapeSACController:
                 dtype=torch.int64,
                 device=device,
             )
-            dist.all_reduce(max_payload, op=dist.ReduceOp.MAX)
+            _reduce_across_ranks(max_payload, "max")
             vals = max_payload.tolist()
             cal_tokens = int(vals[0])
             tier0_list = [int(v) for v in vals[1 : 1 + n_calls]]
@@ -1103,7 +1097,7 @@ class TapeSACController:
         )
         self._phase = "active"
 
-        if not is_dist or dist.get_rank() == 0:
+        if not is_dist or is_global_main_process():
             n_t0 = sum(1 for t in self._base_tiers if t == TIER_0)
             n_to = sum(1 for t in self._base_tiers if t == TIER_OFFLOAD)
             n_t2 = sum(1 for t in self._base_tiers if t == TIER_2)
@@ -1162,9 +1156,9 @@ class TapeSACController:
         if self._manual_tiers is not None:
             return self._manual_tiers
         assert self._base_tiers is not None
-        if self._is_distributed():
+        if is_multi_rank_run():
             tok_t = torch.tensor([cur_tokens], dtype=torch.int64, device=device)
-            dist.all_reduce(tok_t, op=dist.ReduceOp.MAX)
+            _reduce_across_ranks(tok_t, "max")
             cur_tokens = int(tok_t.item())
         if cur_tokens <= int(self._calib_tokens * TOKEN_GROWTH_TOLERANCE):
             return self._base_tiers

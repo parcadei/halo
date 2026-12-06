@@ -1,41 +1,15 @@
-"""Hopper SM90 pre-quantized frozen-base Fast-Accum FP8 (``torch.float8_e4m3fn``) LoRA GEMMs.
-
-In LoRA fine-tuning (such as Inkling-2-Mini), base weights ``W`` are frozen (``requires_grad=False``),
-so ``dW_base`` is never needed and ``W`` never mutates across training steps. Pre-quantizing each
-eligible frozen base weight ONCE into rowwise ``(W_fp8_row [N, K], scale_row [N, 1])`` and colwise
-``(W_fp8_col [K, N], scale_col [K, 1])`` eliminates all per-step weight quantization and transpose
-overhead while running both forward ``X_fp8 @ W_fp8_row^T`` and backward ``dY_fp8 @ W_fp8_col^T``
-on Hopper SM90 FP8 Tensor Cores via ``torch._scaled_mm(..., out_dtype=torch.bfloat16,
-use_fast_accum=True)``. All LoRA adapter math (``lora_A``, ``lora_B``, ``dA``, ``dB``) remains in
-exact BF16/FP32.
-
-Design invariants:
-  * Opt-in via ``HALO_SM90_FP8_LORA=1`` (default ``False`` until live H200 parity + speed verified).
-  * Fast-accum enabled by default (``HALO_SM90_FP8_LORA_FAST_ACCUM=1``; set ``0`` to force FP32
-    promotion across K-tiles).
-  * Strict interior-layer protection: applies only to layers
-    ``layer_idx in [keep_first_layers, num_layers - keep_last_layers - 1]`` (default ``[2, N-3]``).
-    First/last 2 layers, routers, norms, embeddings, and LM head always stay in exact BF16/FP32.
-  * Strict frozen-weight invariant: fails closed (returns ``None``) if ``base_w.requires_grad`` is
-    ``True`` or if ``base_w`` is a DTensor.
-  * CUDA-graph capture safe: zero host syncs; cache hits during capture perform zero allocations,
-    and cache misses during capture fail closed to BF16 rather than allocating cache buffers inside
-    the capture pool.
-  * Zero-copy 128-bit vectorized Triton rowwise and tiled colwise FP8 quantization kernels on CUDA
-    with exact PyTorch fallback on CPU for deterministic unit testing.
-"""
+"""Hopper FP8 GEMMs for frozen LoRA base weights, quantized once for forward and backward."""
 
 from __future__ import annotations
 
 import math
-import os
 from typing import Any
 
 import torch
 import torch.nn as nn
 from torch.autograd.function import once_differentiable
 
-from halo.env import env_flag, env_non_negative_int
+from halo.env import env_flag, env_non_negative_int, env_str
 from halo.kernels.fp32_matmul import mm_fp32
 
 try:
@@ -79,7 +53,7 @@ def sm90_fp8_lora_min_tokens() -> int:
 
 def sm90_fp8_lora_backward_mode() -> str:
     """Backward precision mode for frozen base ``dX``: ``'fp8'`` (default) or ``'bf16'``."""
-    raw = os.environ.get(_BWD_ENV_VAR, "fp8").strip().lower()
+    raw = env_str(_BWD_ENV_VAR, "fp8").strip().lower()
     return raw if raw in _VALID_BWD_MODES else "fp8"
 
 
