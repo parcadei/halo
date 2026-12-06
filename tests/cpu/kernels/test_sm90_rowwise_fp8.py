@@ -65,9 +65,9 @@ def test_layer_protection_excludes_ends_and_missing_metadata(monkeypatch):
     assert out.shape == x.shape and out.dtype == torch.bfloat16
 
 
-def test_min_tokens_gate_defaults_to_8192_and_respects_env_override(monkeypatch):
+def test_min_tokens_gate_defaults_to_4096_and_respects_env_override(monkeypatch):
     monkeypatch.delenv("HALO_SM90_ROWWISE_FP8_MIN_TOKENS", raising=False)
-    assert sm90_fp8.sm90_rowwise_fp8_min_tokens() == 8192
+    assert sm90_fp8.sm90_rowwise_fp8_min_tokens() == 4096
 
     monkeypatch.setenv("HALO_SM90_ROWWISE_FP8", "1")
     monkeypatch.setattr(sm90_fp8, "supports_sm90_rowwise_fp8", lambda _dev, _dt: True)
@@ -75,15 +75,13 @@ def test_min_tokens_gate_defaults_to_8192_and_respects_env_override(monkeypatch)
     up = nn.Linear(16, 32, bias=False, dtype=torch.bfloat16)
     down = nn.Linear(32, 16, bias=False, dtype=torch.bfloat16)
 
-    # Default min_tokens=8192 keeps T=4096 on fast cuBLAS + PDL.
-    x_small = torch.randn(4096, 16, dtype=torch.bfloat16)
+    x_small = torch.randn(4080, 16, dtype=torch.bfloat16)
     assert sm90_fp8.try_sm90_rowwise_fp8_swiglu_mlp(gate, up, down, x_small, layer_idx=4, num_layers=12) is None
 
-    # T=8192 meets the default threshold and dispatches.
-    x_large = torch.randn(8192, 16, dtype=torch.bfloat16)
-    out_large = sm90_fp8.try_sm90_rowwise_fp8_swiglu_mlp(gate, up, down, x_large, layer_idx=4, num_layers=12)
-    assert out_large is not None
-    assert out_large.shape == x_large.shape and out_large.dtype == torch.bfloat16
+    x_at_threshold = torch.randn(1, 4096, 16, dtype=torch.bfloat16)
+    out = sm90_fp8.try_sm90_rowwise_fp8_swiglu_mlp(gate, up, down, x_at_threshold, layer_idx=4, num_layers=12)
+    assert out is not None
+    assert out.shape == x_at_threshold.shape and out.dtype == torch.bfloat16
 
     # Explicit override lowers/raises the gate cleanly.
     monkeypatch.setenv("HALO_SM90_ROWWISE_FP8_MIN_TOKENS", "32")

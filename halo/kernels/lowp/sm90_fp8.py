@@ -36,7 +36,7 @@ _VALID_BWD_MODES = frozenset({"fp8", "dgrad", "bf16"})
 
 DEFAULT_KEEP_FIRST_LAYERS = 3
 DEFAULT_KEEP_LAST_LAYERS = 3
-DEFAULT_MIN_TOKENS = 8192
+DEFAULT_MIN_TOKENS = 4096
 
 _E4M3_MAX = 448.0
 _SCALE_MIN = 1e-12
@@ -100,7 +100,7 @@ def sm90_rowwise_fp8_fast_accum() -> bool:
 
 
 def sm90_rowwise_fp8_min_tokens() -> int:
-    """Minimum flattened token count required to dispatch rowwise FP8 MLP (default ``8192``)."""
+    """Minimum flattened token count required to dispatch rowwise FP8 MLP (default ``4096``)."""
     return env_non_negative_int(_MIN_TOKENS_ENV_VAR, DEFAULT_MIN_TOKENS)
 
 
@@ -731,7 +731,7 @@ def try_sm90_rowwise_fp8_swiglu_mlp(
 
     Returns ``None`` unless ``HALO_SM90_ROWWISE_FP8=1``, ``layer_idx`` is an eligible interior
     layer, the device is SM90+ with BF16 inputs, flattened token count meets
-    ``HALO_SM90_ROWWISE_FP8_MIN_TOKENS`` (default ``8192``), all three projections are plain
+    ``HALO_SM90_ROWWISE_FP8_MIN_TOKENS`` (default ``4096``), all three projections are plain
     bias-free ``nn.Linear`` modules, and ``M, H, I`` are multiples of 16.
     """
     if not sm90_rowwise_fp8_enabled():

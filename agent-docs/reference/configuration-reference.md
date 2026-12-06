@@ -168,7 +168,7 @@ Some kernel switches keep their own parsing. Where a row lists specific disablin
 | `HALO_SM90_ROWWISE_FP8` | on | `0` disables rowwise FP8 GEMMs for eligible dense SwiGLU layers. |
 | `HALO_SM90_ROWWISE_FP8_BWD` | `fp8` | Backward GEMM precision: `fp8` uses FP8 for input and weight gradients, `dgrad` uses FP8 for input gradients only, and `bf16` uses BF16 for both. |
 | `HALO_SM90_ROWWISE_FP8_FAST_ACCUM` | on | `0` disables fast accumulation in rowwise FP8 GEMMs. |
-| `HALO_SM90_ROWWISE_FP8_MIN_TOKENS` | `8192` | Minimum flattened token count for rowwise FP8 dense SwiGLU. |
+| `HALO_SM90_ROWWISE_FP8_MIN_TOKENS` | `4096` | Minimum flattened token count for rowwise FP8 dense SwiGLU. |
 | `HALO_STATIC_CUDA_GRAPHS` | on | `0` disables static CUDA graphs for eligible decoder and backbone paths. |
 | `HALO_STATIC_CUDA_GRAPHS_FULL_LAYER` | on | `0` disables full-layer graph capture, including dense causal attention. |
 | `HALO_STEP_PIPE_EXPERT_ADAMW` | on | `0` disables step-boundary pipelining of local EP expert AdamWBF16 updates. |
