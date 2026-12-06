@@ -8,8 +8,6 @@ import torch
 from halo.kernels import nemotron_sonic_moe
 from halo.kernels.lowp import sm90_fp8_moe as fp8
 
-pytestmark = pytest.mark.cpu
-
 
 def test_default_switch_and_layer_windows(monkeypatch):
     for name in (
