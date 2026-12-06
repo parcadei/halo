@@ -6054,7 +6054,7 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
         caps = _get_quack_caps(experts_in.device, compute_dtype)
         device_counts, waves = False, None
         # This launch-wide opt-in must be identical on all ranks; per-call eligibility is voted below.
-        if has_ep and env_flag("HALO_GEMMA4_DEVICE_RECV_COUNTS"):
+        if has_ep and env_flag("HALO_GEMMA4_DEVICE_RECV_COUNTS", default=True):
             device_counts, waves = _agree_device_counts(
                 dispatcher,
                 experts_in,
@@ -6752,7 +6752,7 @@ def warm_gemma4_sonic_moe_kernels(
                         need_tok_i64=caps_w.need_tok_i64,
                     )
             if (
-                env_flag("HALO_GEMMA4_DEVICE_RECV_COUNTS")
+                env_flag("HALO_GEMMA4_DEVICE_RECV_COUNTS", default=True)
                 and triton is not None
                 and 0 < top_k <= num_local_experts
                 and _supports_device_count_math(caps_w)
