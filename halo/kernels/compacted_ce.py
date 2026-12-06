@@ -126,7 +126,9 @@ if triton is not None:
                     if ROW_ALIGN > 1:
                         col_base64 = tl.multiple_of(col_base64, ROW_ALIGN)
                     cols64 = col_base64 + base_cols64
-                    tl.store(logits_ptr + row_base + cols64, zeros, mask=cols < stride_row)
+                    tl.store(
+                        logits_ptr + row_base + cols64, zeros, mask=cols < stride_row, eviction_policy="evict_first"
+                    )
         else:
             row_max = -float("inf")
             row_sum = 0.0
@@ -141,7 +143,9 @@ if triton is not None:
                     col_base64 = tl.multiple_of(col_base64, ROW_ALIGN)
                 cols64 = col_base64 + base_cols64
                 in_v = cols < vocab_size
-                u = tl.load(logits_ptr + row_base + cols64, mask=in_v, other=0.0).to(tl.float32)
+                u = tl.load(logits_ptr + row_base + cols64, mask=in_v, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
                 z2 = u * 1.4426950408889634
                 y_masked = tl.where(in_v, z2, -float("inf"))
                 if RETURN_ACCURACY:
@@ -170,7 +174,7 @@ if triton is not None:
 
             log2_sum = tl.log2(row_sum)
             lse2 = row_max + log2_sum
-            u_t = tl.load(logits_ptr + row_base + target).to(tl.float32)
+            u_t = tl.load(logits_ptr + row_base + target, eviction_policy="evict_first").to(tl.float32)
             nll = ((row_max - u_t * 1.4426950408889634) + log2_sum) * 0.6931471805599453
             vocab_f32 = (zero64 + vocab_size).to(tl.float32)
             if HAS_LABEL_SMOOTHING:
@@ -184,7 +188,7 @@ if triton is not None:
 
             if WRITE_GRAD:
                 if PRESCALE_GRAD:  # noqa: SIM108 - Triton constexpr branch pruning
-                    grad_scale = tl.load(inv_denom_ptr).to(tl.float32)
+                    grad_scale = tl.load(inv_denom_ptr, eviction_policy="evict_last").to(tl.float32)
                 else:
                     grad_scale = 1.0
                 if HAS_LABEL_SMOOTHING:
@@ -201,7 +205,9 @@ if triton is not None:
                     cols64 = col_base64 + base_cols64
                     in_row = cols < stride_row
                     in_v = cols < vocab_size
-                    u = tl.load(logits_ptr + row_base + cols64, mask=in_v, other=0.0).to(tl.float32)
+                    u = tl.load(
+                        logits_ptr + row_base + cols64, mask=in_v, other=0.0, eviction_policy="evict_first"
+                    ).to(tl.float32)
                     z2 = u * 1.4426950408889634
                     p = tl.where(in_v, tl.exp2(tl.where(in_v, z2 - lse2, -float("inf"))), 0.0)
                     grad_u = p - tl.where(cols64 == target, target_sub, 0.0)
@@ -212,6 +218,7 @@ if triton is not None:
                         logits_ptr + row_base + cols64,
                         grad_u.to(logits_ptr.dtype.element_ty),
                         mask=in_row,
+                        eviction_policy="evict_first",
                     )
 
 

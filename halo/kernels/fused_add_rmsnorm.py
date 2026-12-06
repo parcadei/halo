@@ -73,13 +73,13 @@ if triton is not None:
 
         if USE_PDL:
             tl.extra.cuda.gdc_wait()
-        res_f32 = tl.load(res_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        delta_f32 = tl.load(delta_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        res_f32 = tl.load(res_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        delta_f32 = tl.load(delta_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         h_cast = (res_f32 + delta_f32).to(h_out_ptr.dtype.element_ty)
-        tl.store(h_out_ptr + offs, h_cast, mask=mask)
+        tl.store(h_out_ptr + offs, h_cast, mask=mask, eviction_policy="evict_first")
 
         h_f32 = h_cast.to(tl.float32)
-        w_f32 = tl.load(w_ptr + cols64, mask=col_mask, other=0.0).to(tl.float32)
+        w_f32 = tl.load(w_ptr + cols64, mask=col_mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
         w_scale = (1.0 + w_f32) if ZERO_CENTERED else w_f32
 
         sum_sq = tl.sum(h_f32 * h_f32, axis=1)
@@ -88,8 +88,8 @@ if triton is not None:
         rstd = tl.rsqrt(mean_sq + eps)
         y_f32 = (h_f32 * rstd[:, None]) * w_scale[None, :]
 
-        tl.store(y_ptr + offs, y_f32.to(y_ptr.dtype.element_ty), mask=mask)
-        tl.store(rstd_ptr + rows, rstd, mask=row_mask)
+        tl.store(y_ptr + offs, y_f32.to(y_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
+        tl.store(rstd_ptr + rows, rstd, mask=row_mask, eviction_policy="evict_first")
         if USE_PDL:
             tl.extra.cuda.gdc_launch_dependents()
 
@@ -122,7 +122,7 @@ if triton is not None:
 
         if USE_PDL:
             tl.extra.cuda.gdc_wait()
-        w_f32 = tl.load(w_ptr + cols64, mask=col_mask, other=0.0).to(tl.float32)
+        w_f32 = tl.load(w_ptr + cols64, mask=col_mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
         w_scale = (1.0 + w_f32) if ZERO_CENTERED else w_f32
         dw_acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
 
@@ -132,9 +132,13 @@ if triton is not None:
             dx_f32 = tl.zeros((BLOCK_N,), dtype=tl.float32)
 
             if HAS_DY:
-                h_f32 = tl.load(h_ptr + row_off, mask=col_mask, other=0.0).to(tl.float32)
-                dy_f32 = tl.load(dy_ptr + row_off, mask=col_mask, other=0.0).to(tl.float32)
-                rstd = tl.load(rstd_ptr + row64).to(tl.float32)
+                h_f32 = tl.load(h_ptr + row_off, mask=col_mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                dy_f32 = tl.load(dy_ptr + row_off, mask=col_mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                rstd = tl.load(rstd_ptr + row64, eviction_policy="evict_first").to(tl.float32)
                 x_hat = h_f32 * rstd
                 if COMPUTE_DW:
                     dw_acc += dy_f32 * x_hat
@@ -147,12 +151,16 @@ if triton is not None:
 
             if COMPUTE_DX:
                 if HAS_DH:
-                    dx_f32 += tl.load(dh_out_ptr + row_off, mask=col_mask, other=0.0).to(tl.float32)
-                tl.store(dx_ptr + row_off, dx_f32.to(dx_ptr.dtype.element_ty), mask=col_mask)
+                    dx_f32 += tl.load(
+                        dh_out_ptr + row_off, mask=col_mask, other=0.0, eviction_policy="evict_first"
+                    ).to(tl.float32)
+                tl.store(
+                    dx_ptr + row_off, dx_f32.to(dx_ptr.dtype.element_ty), mask=col_mask, eviction_policy="evict_first"
+                )
 
         if COMPUTE_DW and HAS_DY:
             partial_off = tl.multiple_of(pid64 * D, D & -D) + cols64
-            tl.store(partial_dw_ptr + partial_off, dw_acc, mask=col_mask)
+            tl.store(partial_dw_ptr + partial_off, dw_acc, mask=col_mask, eviction_policy="evict_first")
         if USE_PDL:
             tl.extra.cuda.gdc_launch_dependents()
 
@@ -188,11 +196,11 @@ if triton is not None:
             tl.extra.cuda.gdc_wait()
         dx_f32 = tl.zeros((ROWS, BLOCK_N), dtype=tl.float32)
         if HAS_DY:
-            w_f32 = tl.load(w_ptr + cols64, mask=col_mask, other=0.0).to(tl.float32)
+            w_f32 = tl.load(w_ptr + cols64, mask=col_mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
             w_scale = (1.0 + w_f32) if ZERO_CENTERED else w_f32
-            h_f32 = tl.load(h_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-            dy_f32 = tl.load(dy_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-            rstd = tl.load(rstd_ptr + rows, mask=row_mask, other=0.0).to(tl.float32)
+            h_f32 = tl.load(h_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            dy_f32 = tl.load(dy_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            rstd = tl.load(rstd_ptr + rows, mask=row_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             x_hat = h_f32 * rstd[:, None]
             m = dy_f32 * w_scale[None, :]
             dot = tl.sum(m * x_hat, axis=1)
@@ -200,8 +208,8 @@ if triton is not None:
             c = dot * inv_d
             dx_f32 = rstd[:, None] * (m - x_hat * c[:, None])
         if HAS_DH:
-            dx_f32 += tl.load(dh_out_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        tl.store(dx_ptr + offs, dx_f32.to(dx_ptr.dtype.element_ty), mask=mask)
+            dx_f32 += tl.load(dh_out_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        tl.store(dx_ptr + offs, dx_f32.to(dx_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
         if USE_PDL:
             tl.extra.cuda.gdc_launch_dependents()
 
