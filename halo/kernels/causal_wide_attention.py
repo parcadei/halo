@@ -684,7 +684,12 @@ if triton is not None:
         for k_off in range(0, valid_keys, BLOCK_K):
             cols = k_off + tl.arange(0, BLOCK_K)
             in_valid = cols < valid_keys
-            s = tl.load(scores_ptr + row_base + cols, mask=in_valid, other=0.0).to(tl.float32) * scale_log2
+            s = (
+                tl.load(scores_ptr + row_base + cols, mask=in_valid, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                * scale_log2
+            )
             s_masked = tl.where(in_valid, s, -float("inf"))
             block_max = tl.max(s_masked, axis=0)
             new_max = tl.maximum(max_val, block_max)
@@ -700,14 +705,14 @@ if triton is not None:
             max_val = new_max
 
         lse_log2 = max_val + tl.log2(sum_exp)
-        tl.store(lse_ptr + bh_q * seq64 + q_idx, lse_log2)
+        tl.store(lse_ptr + bh_q * seq64 + q_idx, lse_log2, eviction_policy="evict_last")
 
         zeros = tl.zeros((BLOCK_K,), dtype=probs_ptr.dtype.element_ty)
         for k_off in range(0, k_end, BLOCK_K):
             cols = k_off + tl.arange(0, BLOCK_K)
             in_row = cols < k_end
             if (zero64 + k_off) >= valid_keys:
-                tl.store(probs_ptr + row_base + cols, zeros, mask=in_row)
+                tl.store(probs_ptr + row_base + cols, zeros, mask=in_row, eviction_policy="evict_first")
             else:
                 in_valid = cols < valid_keys
                 s = (
@@ -717,7 +722,12 @@ if triton is not None:
                     * scale_log2
                 )
                 p = tl.where(in_valid, tl.exp2(tl.where(in_valid, s - lse_log2, -float("inf"))), 0.0)
-                tl.store(probs_ptr + row_base + cols, p.to(probs_ptr.dtype.element_ty), mask=in_row)
+                tl.store(
+                    probs_ptr + row_base + cols,
+                    p.to(probs_ptr.dtype.element_ty),
+                    mask=in_row,
+                    eviction_policy="evict_first",
+                )
 
     @triton.jit(do_not_specialize=["q_len", "q_start", "k_end", "seq_len"])
     def _causal_softmax_bwd_kernel(
@@ -758,23 +768,30 @@ if triton is not None:
         if col_start > q_idx:
             if WRITE_PROBS:
                 zeros_p = tl.zeros((BLOCK_K,), dtype=probs_ptr.dtype.element_ty)
-                tl.store(probs_ptr + offsets, zeros_p, mask=in_row)
+                tl.store(probs_ptr + offsets, zeros_p, mask=in_row, eviction_policy="evict_first")
             if WRITE_DSCORES:
                 zeros_ds = tl.zeros((BLOCK_K,), dtype=d_scores_ptr.dtype.element_ty)
-                tl.store(d_scores_ptr + offsets, zeros_ds, mask=in_row)
+                tl.store(d_scores_ptr + offsets, zeros_ds, mask=in_row, eviction_policy="evict_first")
             return
 
         in_valid = in_row & (cols <= q_idx)
         scores = tl.load(scores_ptr + offsets, mask=in_valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        lse_log2 = tl.load(lse_ptr + bh_q * seq64 + q_idx).to(tl.float32)
+        lse_log2 = tl.load(lse_ptr + bh_q * seq64 + q_idx, eviction_policy="evict_last").to(tl.float32)
         probs = tl.where(in_valid, tl.exp2(tl.where(in_valid, scores * scale_log2 - lse_log2, -float("inf"))), 0.0)
         if WRITE_PROBS:
-            tl.store(probs_ptr + offsets, probs.to(probs_ptr.dtype.element_ty), mask=in_row)
+            tl.store(
+                probs_ptr + offsets, probs.to(probs_ptr.dtype.element_ty), mask=in_row, eviction_policy="evict_first"
+            )
         if WRITE_DSCORES:
             d_p = tl.load(d_p_ptr + offsets, mask=in_valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            delta = tl.load(delta_ptr + bh_q * seq64 + q_idx).to(tl.float32)
+            delta = tl.load(delta_ptr + bh_q * seq64 + q_idx, eviction_policy="evict_last").to(tl.float32)
             d_scores = tl.where(in_valid, probs * (d_p - delta) * scale, 0.0)
-            tl.store(d_scores_ptr + offsets, d_scores.to(d_scores_ptr.dtype.element_ty), mask=in_row)
+            tl.store(
+                d_scores_ptr + offsets,
+                d_scores.to(d_scores_ptr.dtype.element_ty),
+                mask=in_row,
+                eviction_policy="evict_first",
+            )
 
 
 class _SplitD512FlashAttention(torch.autograd.Function):

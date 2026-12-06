@@ -390,7 +390,7 @@ if triton is not None:
         valid = exists
         if valid_rows_ptr is not None:
             valid = valid & (row < tl.load(valid_rows_ptr))
-        expert = tl.load(experts_ptr + slot, mask=valid, other=-1).to(tl.int64)
+        expert = tl.load(experts_ptr + slot, mask=valid, other=-1, eviction_policy="evict_first").to(tl.int64)
         local = exists & (expert >= 0) & (expert < n_local)
         return lane, slot, exists, expert, local
 
@@ -414,7 +414,11 @@ if triton is not None:
             experts_ptr, valid_rows_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS
         )
         counts = tl.histogram(tl.where(local, expert, 0).to(tl.int32), E_PAD, mask=local)
-        tl.store(hist_ptr + tl.program_id(0).to(tl.int64) * E_PAD + tl.arange(0, E_PAD), counts)
+        tl.store(
+            hist_ptr + tl.program_id(0).to(tl.int64) * E_PAD + tl.arange(0, E_PAD),
+            counts,
+            eviction_policy="evict_last",
+        )
         if USE_PDL:
             tl.extra.cuda.gdc_launch_dependents()
 
@@ -446,7 +450,12 @@ if triton is not None:
         totals = tl.zeros((E_PAD,), dtype=tl.int32)
         for b0 in range(0, n_blocks, CHUNK):
             b = b0 + tl.arange(0, CHUNK)
-            h = tl.load(hist_ptr + b[:, None] * E_PAD + e[None, :], mask=(b < n_blocks)[:, None], other=0)
+            h = tl.load(
+                hist_ptr + b[:, None] * E_PAD + e[None, :],
+                mask=(b < n_blocks)[:, None],
+                other=0,
+                eviction_policy="evict_last",
+            )
             totals += tl.sum(h, axis=0)
         end = tl.cumsum(totals, axis=0)
         tl.store(cu_ptr, tl.zeros((), dtype=tl.int32))
@@ -470,7 +479,7 @@ if triton is not None:
             b = b0 + tl.arange(0, CHUNK)
             tile = b[:, None] * E_PAD + e[None, :]
             in_range = (b < n_blocks)[:, None]
-            h = tl.load(hist_ptr + tile, mask=in_range, other=0)
+            h = tl.load(hist_ptr + tile, mask=in_range, other=0, eviction_policy="evict_last")
             block_start = running[None, :] + tl.cumsum(h, axis=0) - h
             first_in_block = tl.cumsum(h, axis=1) - h
             tl.store(shift_ptr + tile, block_start - first_in_block, mask=in_range)
@@ -616,7 +625,7 @@ if triton is not None:
                 if USE_PDL:
                     tl.extra.cuda.gdc_launch_dependents()
                 return
-        s = tl.load(weights_ptr + row).to(tl.float32)
+        s = tl.load(weights_ptr + row, eviction_policy="evict_last").to(tl.float32)
         stride_2m = tl.zeros((), dtype=tl.int64) + 2 * M
         stride_m = tl.zeros((), dtype=tl.int64) + M
         row_2m = row * stride_2m
@@ -768,7 +777,7 @@ if triton is not None:
                         src_ptr + src_row * hidden64 + cols, mask=col_mask, other=0.0, eviction_policy="evict_first"
                     ).to(tl.float32)
                 if HAS_WEIGHT:
-                    w = tl.load(weight_ptr + src_row).to(tl.float32)
+                    w = tl.load(weight_ptr + src_row, eviction_policy="evict_last").to(tl.float32)
                     vals = vals * w
                 acc = acc + vals
         out_vals = acc.to(out_ptr.dtype.element_ty)
