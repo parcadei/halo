@@ -10,6 +10,7 @@ import copy
 import importlib
 import importlib.util
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -360,6 +361,24 @@ def test_fused_sigmoid_mul_forward_and_backward_match_reference(strided_4d, dtyp
 
 
 # --- Big-Chunk Softcap Linear Cross-Entropy --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("rows", "expected_policy"), [(64, ""), (65, "evict_first")])
+def test_softcap_ce_selects_streaming_policy_only_for_large_chunks(monkeypatch, rows, expected_policy):
+    kernel = MagicMock()
+    monkeypatch.setattr(softcap_cross_entropy, "_chunk_softcap_ce_kernel", kernel, raising=False)
+    logits = torch.empty((rows, 262144), dtype=torch.bfloat16, device="meta")
+    targets = torch.zeros(rows, dtype=torch.long)
+    losses = torch.zeros(rows)
+    correct = torch.zeros(rows, dtype=torch.int32)
+    valid = torch.zeros_like(correct)
+
+    softcap_cross_entropy._chunk_softcap_ce_triton(
+        logits, targets, losses, correct, valid, logit_scale=0.196, softcap=20.0, ignore_index=-100, write_grad=True
+    )
+
+    kernel.__getitem__.assert_called_once_with((rows,))
+    assert kernel.__getitem__.return_value.call_args.kwargs["LOGITS_EVICTION"] == expected_policy
 
 
 def test_choose_chunk_size_matches_big_chunk_policy():

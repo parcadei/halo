@@ -174,12 +174,12 @@ if triton is not None:
         k_group = tl.program_id(1)
         k = k_group * BLOCK_K + tl.arange(0, BLOCK_K)
         offsets = m[:, None].to(tl.int64) * cols + k[None, :]
-        tile = tl.load(x + offsets, m[:, None] < rows, 0).to(tl.float32)
+        tile = tl.load(x + offsets, m[:, None] < rows, 0, eviction_policy="evict_first").to(tl.float32)
         peaks = tl.max(tl.abs(tile), 1)
         if WEIGHT:
             peak = tl.max(peaks, 0)
             scale = tl.where(peak > 0, tl.maximum(peak / E4M3_MAX, SCALE_MIN), 1.0)
-            tl.store(scales + tl.program_id(0) * tl.num_programs(1) + k_group, scale)
+            tl.store(scales + tl.program_id(0) * tl.num_programs(1) + k_group, scale, eviction_policy="evict_last")
             values = tile / scale
         else:
             scale = tl.where(peaks > 0, tl.maximum(peaks / E4M3_MAX, SCALE_MIN), 1.0)
@@ -207,7 +207,7 @@ if triton is not None:
         if SINGLE_PASS:
             cols = tl.arange(0, BLOCK_K)
             mask = cols < K
-            x = tl.load(row_x + cols, mask=mask, other=0.0).to(tl.float32)
+            x = tl.load(row_x + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             amax = tl.max(tl.abs(x), axis=0)
             scale = tl.where(amax > 0.0, tl.maximum(amax / E4M3_MAX, SCALE_MIN), 1.0)
             q = tl.clamp(x * (1.0 / scale), -E4M3_MAX, E4M3_MAX).to(tl.float8e4nv)
@@ -225,7 +225,7 @@ if triton is not None:
             for off in range(0, K, BLOCK_K):
                 cols = off + tl.arange(0, BLOCK_K)
                 mask = cols < K
-                x = tl.load(row_x + cols, mask=mask, other=0.0).to(tl.float32)
+                x = tl.load(row_x + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
                 q = tl.clamp(x * inv_scale, -E4M3_MAX, E4M3_MAX).to(tl.float8e4nv)
                 tl.store(row_q + cols, q, mask=mask)
             tl.store(scale_ptr + row, scale)
@@ -253,7 +253,12 @@ if triton is not None:
             n_offs = tl.arange(0, BLOCK_N).to(tl.int64)
             n_mask = n_offs < N
             mask = n_mask[:, None] & m_mask[None, :]
-            tile = tl.load(x_ptr + n_offs[:, None] * stride_xn + m_offs[None, :], mask=mask, other=0.0).to(tl.float32)
+            tile = tl.load(
+                x_ptr + n_offs[:, None] * stride_xn + m_offs[None, :],
+                mask=mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
             amax = tl.max(tl.abs(tile), axis=0)
             scale = tl.where(amax > 0.0, tl.maximum(amax / E4M3_MAX, SCALE_MIN), 1.0)
             q = tl.clamp(tile * (1.0 / scale)[None, :], -E4M3_MAX, E4M3_MAX).to(tl.float8e4nv)
@@ -277,9 +282,12 @@ if triton is not None:
                 n_offs = (n_off + tl.arange(0, BLOCK_N)).to(tl.int64)
                 n_mask = n_offs < N
                 mask = n_mask[:, None] & m_mask[None, :]
-                tile = tl.load(x_ptr + n_offs[:, None] * stride_xn + m_offs[None, :], mask=mask, other=0.0).to(
-                    tl.float32
-                )
+                tile = tl.load(
+                    x_ptr + n_offs[:, None] * stride_xn + m_offs[None, :],
+                    mask=mask,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
                 q = tl.clamp(tile * inv_scale[None, :], -E4M3_MAX, E4M3_MAX).to(tl.float8e4nv)
                 q_mask = m_mask[:, None] & n_mask[None, :]
                 tl.store(q_ptr + m_offs[:, None] * stride_qm + n_offs[None, :], tl.trans(q), mask=q_mask)

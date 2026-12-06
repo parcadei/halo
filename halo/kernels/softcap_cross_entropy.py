@@ -38,6 +38,9 @@ _MAX_CHUNK_ROWS = 4096
 # Restrict fused head to bf16/fp32 (fp16 overflows unnormalized d_w sums and loses mantissa on V~200k probabilities).
 FUSED_CE_DTYPES = (torch.bfloat16, torch.float32)
 
+# Keep potential reuse between the two logit passes for small chunks.
+_LOGITS_STREAMING_BYTES = 32 * 1024**2
+
 
 def _round_down_pow2(value: int) -> int:
     return 1 << (value.bit_length() - 1) if value > 0 else 1
@@ -207,6 +210,7 @@ if triton is not None:
         WRITE_GRAD: tl.constexpr,
         BLOCK_V: tl.constexpr,
         DIVISIBLE_V: tl.constexpr,
+        LOGITS_EVICTION: tl.constexpr,
         USE_HW_TANH: tl.constexpr,
         USE_PDL: tl.constexpr = False,
     ):
@@ -230,7 +234,7 @@ if triton is not None:
                         cols = v_start + tl.arange(0, BLOCK_V)
                         if DIVISIBLE_V:
                             cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
-                        tl.store(row_ptr + cols, zeros, mask=cols < v_size)
+                        tl.store(row_ptr + cols, zeros, mask=cols < v_size, eviction_policy=LOGITS_EVICTION)
             else:
                 row_max = float("-inf")
                 row_sum_exp = 0.0
@@ -240,7 +244,7 @@ if triton is not None:
                     if DIVISIBLE_V:
                         cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
                     mask = cols < v_size
-                    z = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+                    z = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy=LOGITS_EVICTION).to(tl.float32)
                     if HAS_SOFTCAP:
                         y = softcap * _fast_tanh(z * mult_over_cap, USE_HW_TANH)
                     elif HAS_SCALE:
@@ -286,7 +290,9 @@ if triton is not None:
                         if DIVISIBLE_V:
                             cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
                         mask = cols < v_size
-                        z = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+                        z = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy=LOGITS_EVICTION).to(
+                            tl.float32
+                        )
                         if HAS_SOFTCAP:
                             t = _fast_tanh(z * mult_over_cap, USE_HW_TANH)
                             y = softcap * t
@@ -305,6 +311,7 @@ if triton is not None:
                             row_ptr + cols,
                             d_z.to(logits_ptr.dtype.element_ty),
                             mask=mask,
+                            eviction_policy=LOGITS_EVICTION,
                         )
         if USE_PDL:
             tl.extra.cuda.gdc_launch_dependents()
@@ -366,8 +373,11 @@ def _chunk_softcap_ce_triton(
     softcap: float | None,
     ignore_index: int,
     write_grad: bool,
+    logits_eviction: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     cur_c, vocab_size = logits_slice.shape
+    if logits_eviction is None:
+        logits_eviction = "evict_first" if logits_slice.nbytes > _LOGITS_STREAMING_BYTES else ""
     mult = 1.0 if logit_scale is None else float(logit_scale)
     cap = 1.0 if softcap is None else float(softcap)
     mult_over_cap = mult / cap if softcap is not None else mult
@@ -395,6 +405,7 @@ def _chunk_softcap_ce_triton(
         WRITE_GRAD=write_grad,
         BLOCK_V=block_v,
         DIVISIBLE_V=divisible_v,
+        LOGITS_EVICTION=logits_eviction,
         USE_HW_TANH=use_hw_tanh,
         USE_PDL=use_pdl,
         num_warps=num_warps,
@@ -736,14 +747,16 @@ def warm_softcap_cross_entropy_kernels(
     row_correct = torch.empty((2,), device=device, dtype=torch.int32)
     row_valid = torch.empty((2,), device=device, dtype=torch.int32)
     for write_grad in (True, False):
-        _chunk_softcap_ce_triton(
-            logits,
-            targets,
-            row_losses,
-            row_correct,
-            row_valid,
-            logit_scale=logit_scale,
-            softcap=softcap,
-            ignore_index=ignore_index,
-            write_grad=write_grad,
-        )
+        for logits_eviction in ("", "evict_first"):
+            _chunk_softcap_ce_triton(
+                logits,
+                targets,
+                row_losses,
+                row_correct,
+                row_valid,
+                logit_scale=logit_scale,
+                softcap=softcap,
+                ignore_index=ignore_index,
+                write_grad=write_grad,
+                logits_eviction=logits_eviction,
+            )

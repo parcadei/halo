@@ -127,17 +127,17 @@ if triton is not None:
                 cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
             mask = cols < h_dim
             row_off = row_id * h_dim
-            x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
+            x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             rstd = tl.rsqrt(tl.sum(x_f32 * x_f32, axis=0) / hidden_size + eps)
-            w_f32 = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            w_f32 = tl.load(w_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
             scale = (1.0 + w_f32).to(w_ptr.dtype.element_ty).to(tl.float32) if ADD_IN_WEIGHT_DTYPE else 1.0 + w_f32
             normed = (x_f32 * rstd * scale).to(x_ptr.dtype.element_ty)
             if HAS_RESIDUAL:
-                res = tl.load(res_ptr + row_off + cols, mask=mask, other=0.0)
+                res = tl.load(res_ptr + row_off + cols, mask=mask, other=0.0, eviction_policy="evict_first")
                 out = (res.to(tl.float32) + normed.to(tl.float32)).to(out_ptr.dtype.element_ty)
             else:
                 out = normed.to(out_ptr.dtype.element_ty)
-            tl.store(out_ptr + row_off + cols, out, mask=mask)
+            tl.store(out_ptr + row_off + cols, out, mask=mask, eviction_policy="evict_first")
             tl.store(rstd_ptr + row_id, rstd)
         if USE_PDL:
             tl.extra.cuda.gdc_launch_dependents()
@@ -166,15 +166,15 @@ if triton is not None:
                 cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
             mask = cols < h_dim
             row_off = row_id * h_dim
-            dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
-            x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
-            w_f32 = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            w_f32 = tl.load(w_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
             scale = (1.0 + w_f32).to(w_ptr.dtype.element_ty).to(tl.float32) if ADD_IN_WEIGHT_DTYPE else 1.0 + w_f32
             rstd = tl.load(rstd_ptr + row_id)
             g = dy * scale
             dot = tl.sum(g * x_f32, axis=0) / hidden_size
             dx = rstd * (g - x_f32 * (rstd * rstd * dot))
-            tl.store(dx_ptr + row_off + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+            tl.store(dx_ptr + row_off + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
         if USE_PDL:
             tl.extra.cuda.gdc_launch_dependents()
 
@@ -204,7 +204,7 @@ if triton is not None:
             if DIVISIBLE_8:
                 cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
             mask = cols < h_dim
-            w_f32 = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            w_f32 = tl.load(w_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
             scale = (1.0 + w_f32).to(w_ptr.dtype.element_ty).to(tl.float32) if ADD_IN_WEIGHT_DTYPE else 1.0 + w_f32
             rows_per_part = (n_rows + n_parts - 1) // n_parts
             start_row = part_id * rows_per_part
@@ -214,15 +214,24 @@ if triton is not None:
             for row in range(start_row, end_row):
                 row_i64 = row * one_i64
                 row_off = row_i64 * h_dim
-                dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
-                x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
+                dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
                 rstd = tl.load(rstd_ptr + row_i64)
                 dw_acc += dy * (x_f32 * rstd)
                 if COMPUTE_DX:
                     g = dy * scale
                     dot = tl.sum(g * x_f32, axis=0) / hidden_size
                     dx = rstd * (g - x_f32 * (rstd * rstd * dot))
-                    tl.store(dx_ptr + row_off + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+                    tl.store(
+                        dx_ptr + row_off + cols,
+                        dx.to(dx_ptr.dtype.element_ty),
+                        mask=mask,
+                        eviction_policy="evict_first",
+                    )
             tl.store(partial_dw_ptr + part_id.to(tl.int64) * h_dim + cols, dw_acc, mask=mask)
         if USE_PDL:
             tl.extra.cuda.gdc_launch_dependents()
@@ -257,8 +266,12 @@ if triton is not None:
             for row in range(start_row, end_row):
                 row_i64 = row * one_i64
                 row_off = row_i64 * h_dim
-                dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
-                x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
+                dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
                 rstd = tl.load(rstd_ptr + row_i64)
                 dw_acc += dy * (x_f32 * rstd)
             tl.store(partial_dw_ptr + part_id.to(tl.int64) * h_dim + cols, dw_acc, mask=mask)
@@ -283,13 +296,13 @@ if triton is not None:
             row_off = row_id * hidden_size
             x_dtype = x_ptr.dtype.element_ty
             w_dtype = w_ptr.dtype.element_ty
-            x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
-            w_f32 = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            w_f32 = tl.load(w_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
             scale = (1.0 + w_f32).to(w_dtype).to(tl.float32)
             u = (x_f32 * scale).to(x_dtype).to(tl.float32)
             rstd = tl.rsqrt(tl.sum(u * u, axis=0) / hidden_size + eps)
             y = (u * rstd).to(out_ptr.dtype.element_ty)
-            tl.store(out_ptr + row_off + cols, y, mask=mask)
+            tl.store(out_ptr + row_off + cols, y, mask=mask, eviction_policy="evict_first")
             tl.store(rstd_ptr + row_id, rstd)
 
     @triton.jit(do_not_specialize=["n_rows"])
@@ -313,23 +326,25 @@ if triton is not None:
             row_off = row_id * hidden_size
             x_dtype = x_ptr.dtype.element_ty
             w_dtype = w_ptr.dtype.element_ty
-            x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
-            w_f32 = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            w_f32 = tl.load(w_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
             scale = (1.0 + w_f32).to(w_dtype).to(tl.float32)
             u = (x_f32 * scale).to(x_dtype).to(tl.float32)
             rstd = tl.load(rstd_ptr + row_id)
             y = u * rstd
-            dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
+            dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             dot = tl.sum(dy * y, axis=0) / hidden_size
             if WRITE_DOT:
                 tl.store(dot_ptr + row_id, dot)
             if COMPUTE_DX:
                 du = rstd * (dy - y * dot)
                 # Reload 16 KiB w from L1 rather than keeping scale live across the reduction at H=8192.
-                w_reload = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+                w_reload = tl.load(w_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
                 scale_reload = (1.0 + w_reload).to(w_dtype).to(tl.float32)
                 dx = du * scale_reload
-                tl.store(dx_ptr + row_off + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+                tl.store(
+                    dx_ptr + row_off + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first"
+                )
 
     @triton.jit(do_not_specialize=["n_rows", "n_parts", "hidden_size"])
     def _input_scaled_rms_norm_bwd_dw_tiled_kernel(
@@ -350,7 +365,7 @@ if triton is not None:
             mask = cols < hidden_size
             x_dtype = x_ptr.dtype.element_ty
             w_dtype = w_ptr.dtype.element_ty
-            w_f32 = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            w_f32 = tl.load(w_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
             scale = (1.0 + w_f32).to(w_dtype).to(tl.float32)
             rows_per_part = (n_rows + n_parts - 1) // n_parts
             start_row = part_id * rows_per_part
@@ -360,8 +375,12 @@ if triton is not None:
             for row in range(start_row, end_row):
                 row_i64 = row * one_i64
                 row_off = row_i64 * hidden_size
-                dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
-                x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
+                dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
                 u = (x_f32 * scale).to(x_dtype).to(tl.float32)
                 rstd = tl.load(rstd_ptr + row_i64)
                 dot = tl.load(dot_ptr + row_i64)
@@ -390,7 +409,7 @@ if triton is not None:
             mask = cols < hidden_size
             x_dtype = x_ptr.dtype.element_ty
             w_dtype = w_ptr.dtype.element_ty
-            w_f32 = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            w_f32 = tl.load(w_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
             scale = (1.0 + w_f32).to(w_dtype).to(tl.float32)
             rows_per_part = (n_rows + n_parts - 1) // n_parts
             start_row = part_id * rows_per_part
@@ -400,8 +419,12 @@ if triton is not None:
             for row in range(start_row, end_row):
                 row_i64 = row * one_i64
                 row_off = row_i64 * hidden_size
-                dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
-                x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0).to(tl.float32)
+                dy = tl.load(dy_ptr + row_off + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                x_f32 = tl.load(x_ptr + row_off + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
                 u = (x_f32 * scale).to(x_dtype).to(tl.float32)
                 rstd = tl.load(rstd_ptr + row_i64)
                 y = u * rstd
@@ -410,7 +433,12 @@ if triton is not None:
                 dw_acc += du * x_f32
                 if COMPUTE_DX:
                     dx = du * scale
-                    tl.store(dx_ptr + row_off + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+                    tl.store(
+                        dx_ptr + row_off + cols,
+                        dx.to(dx_ptr.dtype.element_ty),
+                        mask=mask,
+                        eviction_policy="evict_first",
+                    )
             tl.store(partial_dw_ptr + part_id.to(tl.int64) * hidden_size + cols, dw_acc, mask=mask)
 
     @triton.jit(do_not_specialize=["n_rows", "hidden_size"])
