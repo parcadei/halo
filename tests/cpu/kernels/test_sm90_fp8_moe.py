@@ -310,7 +310,7 @@ def test_resolve_fp8_projections(monkeypatch: pytest.MonkeyPatch) -> None:
 )
 def test_sonic_moe_wiring_default_off_and_fp8_parity(monkeypatch: pytest.MonkeyPatch, use_fc1, use_fc2, remat) -> None:
     pytest.importorskip("triton")
-    from halo.kernels import gptoss_sonic_moe  # noqa: PLC0415
+    from halo.distributed.expert_parallel.families import gptoss_sonic_moe  # noqa: PLC0415
     from halo.kernels.moe_route_sort import sort_routing_by_expert  # noqa: PLC0415
 
     torch.manual_seed(73)

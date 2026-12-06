@@ -1,10 +1,4 @@
-"""Big-chunk fused linear cross-entropy for wide-vocabulary heads (e.g. ``V=201088, H=2880``).
-
-Small fixed-ratio chunkers choose tiny chunks (32-64 tokens) when ``V >> H``, re-reading ``lm_head.weight`` and
-read-modify-writing an fp32 ``dW`` buffer dozens of times per step, while stalling backward on a host sync checking
-``grad_output != 1.0``. Sizing chunks from a logits memory budget processes typical SFT batches in 1-2 chunks with
-in-place Triton online-softmax gradients and a zero-sync device-side backward scale.
-"""
+"""Chunked linear cross-entropy with in-place logits gradients and device-side backward scaling."""
 
 from __future__ import annotations
 

@@ -20,6 +20,7 @@ from transformers import TrainerCallback
 from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_str, parse_flag
 from halo.hardware import detect_gpu_model
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
@@ -659,7 +660,7 @@ def maybe_build_auto_tapesac_callback(
 ) -> AutoTapeSACCallback | None:
     """COLLECTIVE when eligible. Build :class:`AutoTapeSACCallback` on CUDA EP/CP runs with
     ``gradient_checkpointing=True`` and no explicit plan or ``every_n_layers`` override."""
-    if os.environ.get("HALO_ADAPTIVE_GC", "1").strip().lower() in ("0", "false", "no", "off"):
+    if parse_flag(env_str("HALO_ADAPTIVE_GC", "1")) is False:
         return None
     if not torch.cuda.is_available():
         return None
@@ -698,7 +699,7 @@ def maybe_build_auto_tapesac_callback(
     )
     # Enforce the strict 2-stream allocator law under DeepEP (where expandable_segments:True is off): extra PCIe
     # offload streams are disabled on EP runs unless explicitly forced via HALO_TAPESAC_OFFLOAD=force.
-    offload_env = os.environ.get("HALO_TAPESAC_OFFLOAD", "1").strip().lower()
+    offload_env = env_str("HALO_TAPESAC_OFFLOAD", "1").strip().lower()
     allow_offload = offload_env == "force" if parallelism_config.ep_group_size > 1 else tapesac_offload_enabled()
     return AutoTapeSACCallback(
         num_layers=len(layers),

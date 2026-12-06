@@ -3,7 +3,6 @@ multi-layer unit's hooks and :func:`complete_fsdp2_post_backward` drive FSDP2 in
 
 import functools
 import logging
-import os
 from collections.abc import Sequence
 
 import torch
@@ -25,6 +24,7 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
+from halo.env import env_str, parse_flag
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -448,7 +448,7 @@ def apply_fsdp2_per_layer(
     if (
         not reshard_after_forward
         and trunk_prefetch_targets
-        and os.environ.get("HALO_FSDP2_FORWARD_PREFETCH", "1").strip().lower() not in ("0", "false", "no", "off")
+        and parse_flag(env_str("HALO_FSDP2_FORWARD_PREFETCH", "1")) is not False
     ):
         _configure_zero2_forward_prefetch(model, embed_backbone, trunk_prefetch_targets)
 

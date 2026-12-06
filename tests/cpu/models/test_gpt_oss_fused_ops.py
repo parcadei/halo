@@ -66,7 +66,15 @@ from halo.distributed.expert_parallel import config as ep_cfg_mod
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.backends import _ElasticBackend
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
+from halo.distributed.expert_parallel.families import gptoss_sonic_moe
 from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
+from halo.distributed.expert_parallel.families.gptoss_sonic_moe import (
+    GptOssSonicExpertFFN,
+    _ref_varlen_k,
+    _ref_varlen_m,
+    build_lpt_schedule,
+    verify_quack_distinct_buffer_parity,
+)
 from halo.distributed.expert_parallel.moe_layer import grad_sync as moe_grad_sync
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.fsdp import (
@@ -79,7 +87,7 @@ from halo.distributed.fsdp import (
     layers_per_shard_group,
 )
 from halo.distributed.tensor_parallel import local_linears, parallelize_attention
-from halo.kernels import fused_grad_norm, gptoss_sonic_moe
+from halo.kernels import fused_grad_norm
 from halo.kernels import gptoss_quack_epilogue as qe
 from halo.kernels.fused_add_rmsnorm import fused_add_rmsnorm, fused_add_rmsnorm_eager
 from halo.kernels.fused_grad_norm import _build_norm_index_table, accumulate_direct_grad_norm_sq, fused_grad_norm_sq
@@ -100,13 +108,6 @@ from halo.kernels.gptoss_moe_fused import (
 )
 from halo.kernels.gptoss_rope import apply_gptoss_half_rope_qk
 from halo.kernels.gptoss_sink_rescale import sink_rescale_fwd, sink_rescale_grad_s
-from halo.kernels.gptoss_sonic_moe import (
-    GptOssSonicExpertFFN,
-    _ref_varlen_k,
-    _ref_varlen_m,
-    build_lpt_schedule,
-    verify_quack_distinct_buffer_parity,
-)
 from halo.kernels.moe_route_sort import sort_routing_by_expert_sonic, sort_routing_by_expert_with_dest
 from halo.models import cuda_graph_blocks
 from halo.models import gradient_checkpointing_plan as gc_plan

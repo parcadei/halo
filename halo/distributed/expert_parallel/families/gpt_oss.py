@@ -6,6 +6,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from halo.distributed.expert_parallel.families.gptoss_sonic_moe import (
+    EPGptOssSonicDispatchComputeCombine,
+    GptOssSonicExpertFFN,
+    resolve_quack_mode,
+    sonic_moe_enabled,
+    warm_gptoss_sonic_kernels,
+)
 from halo.distributed.expert_parallel.moe_layer.compute import _WARMUP_TOKENS
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.kernels.fused_add_rmsnorm import warm_fused_add_rmsnorm_kernels
@@ -16,13 +23,6 @@ from halo.kernels.gptoss_moe_fused import (
     GptOssGatherPermute,
     GptOssWeightedUnpermuteBias,
     warm_gptoss_moe_kernels,
-)
-from halo.kernels.gptoss_sonic_moe import (
-    EPGptOssSonicDispatchComputeCombine,
-    GptOssSonicExpertFFN,
-    resolve_quack_mode,
-    sonic_moe_enabled,
-    warm_gptoss_sonic_kernels,
 )
 from halo.kernels.moe_permute import MoEExpertBiasGather
 from halo.kernels.moe_route_sort import sort_routing_by_expert

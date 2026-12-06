@@ -1,20 +1,10 @@
-"""OOM-proof static-shape Tier-0 CUDA Graph runner for dense decoder-layer subgraphs outside variable-length
-FlashAttention and dynamic-routing MoE/DeepEP collectives.
-
-Restricted strictly to single-GPU plain non-FSDP2 models (zero ``FSDPModule`` wrappers, zero module hooks, world
-size 1) so FSDP2/DeepEP runs never spawn an extra capture stream, never trigger ``AccumulateGrad`` stream-mismatch
-capture aborts, and never allocate private CUDA Graph pools while ``expandable_segments:True`` is off for DeepEP.
-Observes exact shapes/dtypes on step 2 (after step-1 JIT warmup and lazy optimizer state allocation), validates VRAM
-headroom, captures all layers' Subgraph A (pre-attention RMSNorm + QKV + RoPE) and Subgraph B (o_proj + residual +
-post-attention RMSNorm) in a single lifetime-isomorphic 2-phase pass over one shared ``graph_pool_handle``, and
-enforces per-layer parameter identity/pointer guards on every replay with seamless eager fallback."""
+"""Static CUDA Graph capture and replay for dense decoder-layer subgraphs on one GPU."""
 
 from __future__ import annotations
 
 import contextlib
 import gc
 import logging
-import os
 import threading
 import time
 import weakref
@@ -22,11 +12,10 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
-from torch.distributed.fsdp import FSDPModule
 
-from halo.runtime.ranks import is_global_main_process
+from halo.env import env_str, parse_flag
+from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
@@ -38,11 +27,10 @@ _tls = threading.local()
 
 def static_cuda_graphs_enabled() -> bool:
     """Opt-out switch for Tier-0 static-shape decoder-layer CUDA Graphs (enabled by default)."""
-    for env_name in ("HALO_GPTOSS_CUDA_GRAPHS", "HALO_STATIC_CUDA_GRAPHS"):
-        raw = os.environ.get(env_name, "1").strip().lower()
-        if raw in {"0", "false", "off", "no"}:
-            return False
-    return True
+    return (
+        parse_flag(env_str("HALO_GPTOSS_CUDA_GRAPHS", "1")) is not False
+        and parse_flag(env_str("HALO_STATIC_CUDA_GRAPHS", "1")) is not False
+    )
 
 
 def _is_dtensor(tensor: torch.Tensor | None) -> bool:
@@ -74,7 +62,7 @@ def _unique_params(modules: Sequence[nn.Module], *, trainable_only: bool = False
 
 
 def _is_fsdp_wrapped(module: nn.Module) -> bool:
-    return isinstance(module, FSDPModule) or hasattr(module, "_get_fsdp_state")
+    return hasattr(module, "_get_fsdp_state")
 
 
 def _is_single_gpu_plain_model(layers: Sequence[nn.Module], *, allow_cpu: bool = False) -> bool:
@@ -83,7 +71,7 @@ def _is_single_gpu_plain_model(layers: Sequence[nn.Module], *, allow_cpu: bool =
     Graph pool can ever be allocated alongside DeepEP."""
     if not layers:
         return False
-    if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+    if is_multi_rank_run():
         return False
     for layer in layers:
         for sub in layer.modules():
@@ -133,14 +121,6 @@ def _validate_layer_param_guards(
         if p is not expected_p or p.data_ptr() != expected_ptr or bool(p.requires_grad) != expected_rg:
             return False
     return True
-
-
-def _world_consensus_all_true(local_ok: bool, device: torch.device) -> bool:
-    if not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1):
-        return local_ok
-    flag = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device=device)
-    dist.all_reduce(flag, op=dist.ReduceOp.MIN)
-    return int(flag.item()) == 1
 
 
 @dataclass(frozen=True)
@@ -593,8 +573,7 @@ class StaticBlockGraphRunner:
         sig: CaptureSignature,
         build_layer_fns: LayerFnBuilder,
     ) -> bool:
-        """Capture all layers' Subgraphs A and B at the end of Step 2 forward, when ZeRO-2 FSDP2 trunk units are
-        all simultaneously unsharded at their pinned addresses."""
+        """Capture the single-GPU decoder subgraphs at the end of the warm-up forward."""
         t0 = time.perf_counter()
         if not _is_single_gpu_plain_model(layers, allow_cpu=self._allow_cpu_for_test):
             self._disabled = True
@@ -604,9 +583,7 @@ class StaticBlockGraphRunner:
             _leaf_modules_graph_eligible((*mods_a, *mods_b), allow_cpu=self._allow_cpu_for_test)
             for _, mods_a, _, mods_b in built
         )
-        if local_eligible:
-            local_eligible = self._check_vram_headroom(sig)
-        if not _world_consensus_all_true(local_eligible, sig.device):
+        if not local_eligible or not self._check_vram_headroom(sig):
             self._disabled = True
             return False
         if sig.device.type != "cuda" or not torch.cuda.is_available():

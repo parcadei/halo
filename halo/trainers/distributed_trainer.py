@@ -2,7 +2,6 @@
 module."""
 
 import logging
-import os
 from typing import Any, ClassVar, Literal
 
 import torch
@@ -25,6 +24,7 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
+from halo.env import env_str, parse_flag
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -539,7 +539,7 @@ class DistributedTrainerMixin(
         # (eliminates 2*num_layers synchronous in-backward NCCL launches competing with DeepEP).
         ep_cfg = self._ep_config
         coalesce_router = (
-            os.environ.get("HALO_COALESCE_ROUTER_ALLREDUCE", "1").strip().lower() not in ("0", "false", "no", "off")
+            parse_flag(env_str("HALO_COALESCE_ROUTER_ALLREDUCE", "1")) is not False
             and ep_cfg is not None
             and ep_cfg.runs_post_backward_sweep
             and not ep_cfg.sweep_reduces_across_replicas
@@ -662,7 +662,7 @@ class DistributedTrainerMixin(
             return
         ep_cfg = self._ep_config
         enabled = (
-            os.environ.get("HALO_EXPERT_NORM_OVERLAP", "1").strip().lower() not in ("0", "false", "no", "off")
+            parse_flag(env_str("HALO_EXPERT_NORM_OVERLAP", "1")) is not False
             and not torch.are_deterministic_algorithms_enabled()
             and getattr(self.args, "gradient_accumulation_steps", 1) == 1
             and ep_cfg is not None

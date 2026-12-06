@@ -10,7 +10,7 @@ import torch
 
 pytest.importorskip("triton")
 
-from halo.kernels import gptoss_sonic_moe as sonic
+from halo.distributed.expert_parallel.families import gptoss_sonic_moe as sonic
 
 
 @pytest.mark.parametrize(("width", "aligned"), [(2880, True), (2876, False)])

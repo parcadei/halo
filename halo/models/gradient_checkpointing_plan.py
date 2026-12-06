@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import functools
 import math
-import os
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -14,6 +13,7 @@ from typing import Any
 import torch
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.env import env_str, parse_flag
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.unwrapping import base_transformers_model
 
@@ -387,7 +387,7 @@ def apply_continuous_checkpointing_policy(
 
 def tapesac_offload_enabled() -> bool:
     """Opt-out switch for PCIe async double-buffered ``TIER_OFFLOAD`` inside Auto-TapeSAC."""
-    return os.environ.get("HALO_TAPESAC_OFFLOAD", "1").strip().lower() not in ("0", "false", "no", "off")
+    return parse_flag(env_str("HALO_TAPESAC_OFFLOAD", "1")) is not False
 
 
 def available_host_offload_bytes(local_world_size: int = 1, *, meminfo_path: str = "/proc/meminfo") -> int:

@@ -33,7 +33,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
-from halo.env import env_flag
+from halo.env import env_flag, env_str, parse_flag
 from halo.kernels.gptoss_moe_fused import pad_last_dim_zero
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
@@ -408,7 +408,7 @@ class _ElasticBackend(DeepEPBackend):
         # On 2-rank intranode NVLink, 12 SMs saturate point-to-point NVLink bandwidth while freeing 10 extra
         # compute SMs (120 vs 110 on Hopper SM90, +9.1%) during overlapped backward GEMMs.
         if not self._d.spans_domains and self._d.ep_size == 2:
-            ep2_cap_raw = os.environ.get("HALO_DEEPEP_EP2_MAX_SMS", "12").strip()
+            ep2_cap_raw = env_str("HALO_DEEPEP_EP2_MAX_SMS", "12").strip()
             ep2_cap = int(ep2_cap_raw) if ep2_cap_raw.isdigit() else 12
             if ep2_cap > 0:
                 sms = min(sms, ep2_cap)
@@ -502,7 +502,7 @@ class _ElasticBackend(DeepEPBackend):
         """Launch DeepEP V2 ``combine`` on its communication stream so deferred ``dW2``/``dW1`` GEMMs on the
         compute stream overlap concurrently under ``CUDA_DEVICE_MAX_CONNECTIONS=1``."""
         if (
-            os.environ.get("HALO_EP_ASYNC_BACKWARD", "1").strip().lower() in ("0", "false", "no", "off")
+            parse_flag(env_str("HALO_EP_ASYNC_BACKWARD", "1")) is False
             or torch.are_deterministic_algorithms_enabled()
         ):
             grad_x, grad_w = self.dispatch_backward(grad_recv_x, grad_recv_topk_weights, handle)
@@ -530,7 +530,7 @@ class _ElasticBackend(DeepEPBackend):
         """Launch DeepEP V2 ``combine`` on its communication stream so Wave 0 combine overlaps Wave 1 expert
         compute on ``default_stream`` (strictly 2 streams, zero extra compute streams)."""
         if (
-            os.environ.get("HALO_EP_ASYNC_FORWARD", "1").strip().lower() in ("0", "false", "no", "off")
+            parse_flag(env_str("HALO_EP_ASYNC_FORWARD", "1")) is False
             or torch.are_deterministic_algorithms_enabled()
         ):
             return self.combine_forward(x, topk_weights, handle), None, ()
@@ -557,7 +557,7 @@ class _ElasticBackend(DeepEPBackend):
     def combine_backward_async(self, grad_combined_x, handle, *, keep_wire_width: bool = False):
         """Launch DeepEP V2 handle-reuse ``dispatch`` on its communication stream for 2-wave backward overlap."""
         if (
-            os.environ.get("HALO_EP_ASYNC_BACKWARD", "1").strip().lower() in ("0", "false", "no", "off")
+            parse_flag(env_str("HALO_EP_ASYNC_BACKWARD", "1")) is False
             or torch.are_deterministic_algorithms_enabled()
         ):
             return self.combine_backward(grad_combined_x, handle, keep_wire_width=keep_wire_width), None

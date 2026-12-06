@@ -4,7 +4,6 @@ family patches so ``LIGER_FAMILY_SPECS`` stays unchanged while avoiding the full
 from __future__ import annotations
 
 import logging
-import os
 
 import torch
 import torch.nn as nn
@@ -19,6 +18,7 @@ from transformers.modeling_outputs import MoeCausalLMOutputWithPast
 from transformers.models.gpt_oss import modeling_gpt_oss
 from transformers.models.gpt_oss.modeling_gpt_oss import load_balancing_loss_func
 
+from halo.env import env_str, parse_flag
 from halo.kernels.fused_add_rmsnorm import fused_add_rmsnorm
 from halo.kernels.gptoss_linear_ce import big_chunk_linear_cross_entropy_sum
 from halo.kernels.gptoss_rope import apply_gptoss_half_rope_qk
@@ -595,7 +595,7 @@ def _gpt_oss_model_forward(
 
 
 def _fused_add_rmsnorm_enabled() -> bool:
-    return os.environ.get("HALO_GPTOSS_FUSED_ADD_RMSNORM", "1").strip().lower() not in ("0", "false", "no", "off")
+    return parse_flag(env_str("HALO_GPTOSS_FUSED_ADD_RMSNORM", "1")) is not False
 
 
 def _can_use_fused_add_rmsnorm(norm: nn.Module, hidden_states: torch.Tensor) -> bool:

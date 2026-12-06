@@ -8,6 +8,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from halo.distributed.expert_parallel.families.gptoss_sonic_moe import _uses_dw2_strided_add, sonic_moe_enabled
 from halo.env import env_flag
 from halo.kernels import gptoss_linear_ce
 from halo.kernels.gptoss_linear_ce import _ce_align_elems, big_chunk_linear_cross_entropy_sum
@@ -16,12 +17,6 @@ from halo.kernels.gptoss_rope import (
     _rotate_split_halves_torch,
     apply_gptoss_half_rope_qk,
 )
-
-try:
-    from halo.kernels.gptoss_sonic_moe import _uses_dw2_strided_add, gptoss_sonic_moe_enabled
-except ImportError:
-    _uses_dw2_strided_add = None
-    gptoss_sonic_moe_enabled = None
 
 
 def test_ce_align_elems_gates_on_128bit_alignment_and_contiguity():
@@ -148,6 +143,5 @@ def test_default_env_flag_hygiene(monkeypatch):
     assert env_flag("HALO_ADAMW_STABLE_LAUNCH_PLAN") is False
     assert env_flag("HALO_GPTOSS_DW2_STRIDED_ADD", False) is False
     assert env_flag("HALO_GPTOSS_EP8_COMPUTE_BEFORE_COUNTS", False) is False
-    if _uses_dw2_strided_add is not None and gptoss_sonic_moe_enabled is not None:
-        assert _uses_dw2_strided_add("quack_nmajor_dw2", torch.bfloat16) is False
-        assert gptoss_sonic_moe_enabled() is True
+    assert _uses_dw2_strided_add("quack_nmajor_dw2", torch.bfloat16) is False
+    assert sonic_moe_enabled() is True

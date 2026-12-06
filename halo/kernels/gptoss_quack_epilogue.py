@@ -1,30 +1,16 @@
-"""SM90 fused CuTeDSL QuACK epilogues for GPT-OSS clamped-SwiGLU MoE forward and adjoint backward.
-
-Replaces the standalone forward ``_sonic_glu_bias_fwd`` and backward ``_sonic_dglu_ds_aprime_db1`` HBM trips by
-fusing:
-  * Forward FC1: ``preact = X @ W1 + b1`` (interleaved ``[g0, u0, ...]``) and
-    ``postact = swiglu_oai(g, u, alpha=1.702, limit=7.0)`` inside the WGMMA epilogue registers.
-  * Backward dX2: ``acc = dO @ W2^T``, unpacking saved interleaved ``preact``, evaluating exact clamped
-    ``dswiglu_oai(g, u, acc * score, limit=7.0)``, and emitting ``dh`` (interleaved ``[dg0, du0, ...]``),
-    ``a_prime = postact * score``, ``dscore = <postact, acc>``, and per-expert ``dbias_g`` / ``dbias_u`` in one
-    persistent SM90 WGMMA pass.
-
-Every compiled epilogue plan is gated by a multi-call distinct-buffer, dynamic-shape, empty-expert, and
-clamp-boundary (``|x| > 7.0``) exact-parity probe plus startup micro-benchmarking, with seamless fallback to the
-unfused QuACK + Triton adjoint path whenever QuACK epilogues are unavailable, non-standard ``(alpha, limit)`` is
-requested, or parity/speed checks fail.
-"""
+"""SM90 QuACK epilogues for GPT-OSS expert SwiGLU forward and backward."""
 
 from __future__ import annotations
 
 import logging
 import math
-import os
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 import torch.nn.functional as F
+
+from halo.env import env_str, parse_flag
 
 logger = logging.getLogger(__name__)
 
@@ -139,11 +125,11 @@ _EPILOGUE_WIN_RATIO = 0.97
 
 def quack_epilogue_enabled() -> bool:
     """Whether SM90 fused QuACK SwiGLU+bias epilogues are enabled (default on when QuACK epilogues are installed)."""
-    return os.environ.get("HALO_GPTOSS_QUACK_EPILOGUE", "1").strip().lower() not in ("0", "false", "no", "off")
+    return parse_flag(env_str("HALO_GPTOSS_QUACK_EPILOGUE", "1")) is not False
 
 
 def _quack_epilogue_forced() -> bool:
-    return os.environ.get("HALO_GPTOSS_QUACK_EPILOGUE", "1").strip().lower() == "force"
+    return env_str("HALO_GPTOSS_QUACK_EPILOGUE", "1").strip().lower() == "force"
 
 
 def _quack_epilogue_m_bucket(n_sorted: int) -> int:

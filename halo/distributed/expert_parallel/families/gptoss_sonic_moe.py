@@ -1,16 +1,8 @@
-"""SonicMoE exact adjoint backward and Hopper SM90 QuACK persistent grouped GEMM for GptOss MoE.
-
-Eliminates materializing ``sorted_tokens``, ``gated``, ``down_out``, and ``grad_expert`` across forward and backward
-via the exact adjoint identity ``ds_i = <dO_tok W_2^T, A_i> + <dO_tok, b_2>`` (100% lossless, zero token rounding),
-accelerates grouped GEMMs with ``quack.gemm_interface.gemm`` (``varlen_m`` / ``varlen_k``, TMA ``A_idx`` gather, and
-LPT ``batch_idx_permute`` skew scheduling), and overlaps async DeepEP ``dispatch_backward`` with deferred ``dW2``/``dW1``
-under ``CUDA_DEVICE_MAX_CONNECTIONS=1``.
-"""
+"""GPT-OSS expert compute with exact adjoint backward, QuACK grouped GEMMs, and DeepEP overlap."""
 
 from __future__ import annotations
 
 import logging
-import os
 import threading
 from collections.abc import Callable
 from typing import Any, NamedTuple
@@ -19,8 +11,9 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from halo.distributed.expert_parallel.deepep.backends import deep_ep
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
-from halo.env import env_flag
+from halo.env import env_flag, env_str, parse_flag
 from halo.kernels.fused_grad_norm import accumulate_direct_grad_norm_sq, fused_grad_norm_sq
 from halo.kernels.gptoss_moe_fused import (
     _BLOCK_H,
@@ -142,7 +135,7 @@ _REMAT_LOW_FREE_BYTES = 18 * (1024**3)
 
 
 def _remat_gate_up_mode() -> str:
-    return os.environ.get("HALO_GPTOSS_REMAT_GATE_UP", "auto").strip().lower()
+    return env_str("HALO_GPTOSS_REMAT_GATE_UP", "auto").strip().lower()
 
 
 def _should_remat_gate_up(
@@ -176,7 +169,7 @@ def _should_remat_gate_up(
 
 def _defer_dw1_enabled() -> bool:
     """Whether cross-layer deferred ``dW1(L+1)`` / ``combine_backward_async(L)`` overlap is enabled (default on)."""
-    return os.environ.get("HALO_GPTOSS_DEFER_DW1", "1").strip().lower() not in ("0", "false", "no", "off")
+    return parse_flag(env_str("HALO_GPTOSS_DEFER_DW1", "1")) is not False
 
 
 class _DeferredDW1Task:
@@ -377,7 +370,7 @@ def _bucket_rows(n_rows: int) -> int:
 def _scratch_arena_enabled() -> bool:
     # Off by default: pinning/growing 6 multi-hundred-MB scratch slabs across steps fragments PyTorch's caching
     # allocator when expandable_segments:True is disabled for DeepEP. Opt-in via HALO_GPTOSS_SCRATCH_ARENA=1.
-    return os.environ.get("HALO_GPTOSS_SCRATCH_ARENA", "0").strip().lower() in ("1", "true", "yes", "on")
+    return parse_flag(env_str("HALO_GPTOSS_SCRATCH_ARENA", "0")) is True
 
 
 class _MoEScratchArena:
@@ -425,7 +418,7 @@ def _get_scratch_arena(device: torch.device) -> _MoEScratchArena:
 
 
 def _two_wave_bwd_mode() -> str:
-    return os.environ.get("HALO_GPTOSS_TWO_WAVE_BWD", "1").strip().lower()
+    return env_str("HALO_GPTOSS_TWO_WAVE_BWD", "1").strip().lower()
 
 
 # Per-(dispatch_group_id, forward_generation) rank-uniform decision cache for 2-wave token-split overlap.
@@ -449,22 +442,20 @@ _deepep_topk_idx_t: torch.dtype | None = None
 def _get_deepep_topk_idx_t() -> torch.dtype:
     global _deepep_topk_idx_t
     if _deepep_topk_idx_t is None:
-        from halo.distributed.expert_parallel.deepep.backends import deep_ep  # noqa: PLC0415
-
         _deepep_topk_idx_t = deep_ep().topk_idx_t
     return _deepep_topk_idx_t
 
 
 def sonic_moe_enabled() -> bool:
-    return os.environ.get("HALO_GPTOSS_SONIC_MOE", "1").strip().lower() not in ("0", "false", "no", "off")
+    return parse_flag(env_str("HALO_GPTOSS_SONIC_MOE", "1")) is not False
 
 
 def quack_moe_enabled() -> bool:
-    return os.environ.get("HALO_GPTOSS_QUACK", "1").strip().lower() not in ("0", "false", "no", "off")
+    return parse_flag(env_str("HALO_GPTOSS_QUACK", "1")) is not False
 
 
 def _quack_config_override() -> str:
-    return os.environ.get("HALO_GPTOSS_QUACK_CONFIG", "auto").strip().lower()
+    return env_str("HALO_GPTOSS_QUACK_CONFIG", "auto").strip().lower()
 
 
 def _load_quack_gemm() -> Callable | None:
