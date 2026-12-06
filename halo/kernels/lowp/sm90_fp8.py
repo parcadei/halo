@@ -69,10 +69,13 @@ def _fp8_scratch_slots(x: torch.Tensor) -> tuple[_Fp8ScratchSlot | None, _Fp8Scr
         if torch.cuda.is_current_stream_capturing():
             return _Fp8ScratchSlot(), _Fp8ScratchSlot()
     # Each slot is written and consumed on the same stream before its next use.
-    if getattr(_fp8_scratch, "stream", None) != stream:
-        _fp8_scratch.stream = stream
-        _fp8_scratch.slots = _Fp8ScratchSlot(), _Fp8ScratchSlot()
-    return _fp8_scratch.slots
+    slots = getattr(_fp8_scratch, "slots", None)
+    stream_key = (x.device, int(stream.cuda_stream))
+    if slots is None or getattr(_fp8_scratch, "stream_key", None) != stream_key:
+        slots = (_Fp8ScratchSlot(), _Fp8ScratchSlot())
+        _fp8_scratch.stream_key = stream_key
+        _fp8_scratch.slots = slots
+    return slots
 
 
 def _fp8_quant_buffers(
