@@ -1,19 +1,4 @@
-"""Hopper SM90 2-warpgroup ping-pong QuACK persistent grouped GEMM + SonicMoE exact-adjoint SwiGLU MoE compute for Qwen3.5 MoE.
-
-Key properties (0 sensitive paths, 100% lossless BF16/FP16 math):
-- Prefers direct ``quack.gemm.gemm`` + ``quack.gemm.run_gemm_plan`` with explicit SM90 2-warpgroup tile configs
-  (ping-pong for ``varlen_m``, cooperative for ``varlen_k``), symbolic-layout ``_GemmPlan`` caching across dynamic
-  DeepEP ``N_recv``/``total_M`` sizes, LPT ``batch_idx_permute`` skew scheduling, and mandatory 3-call distinct-buffer +
-  dynamic-shape + empty-expert ``99.0`` sentinel parity probes (falling back cleanly to ``quack.gemm_interface.gemm`` or
-  ``torch.nn.functional.grouped_mm`` whenever direct QuACK is absent or fails any check).
-- Applies the SonicMoE exact-adjoint identity ``ds_j = <dO[tok[j]] @ W2^T, A_j>`` inside a single-pass roofline Triton
-  kernel (``BLOCK_W = 512, num_warps = 4``, 0 SM90 register spills), cutting MoE saved activations by >5x (dropping
-  ``sorted_x``, ``act``, and ``expert_out`` from ``ctx.saved_tensors``) and eliminating ``MoEGatherPermute`` /
-  ``index_select`` via TMA ``A_idx`` when verified on live silicon.
-- Zeroes only empty expert gradient slices on-GPU when ``zeros_empty_varlen_k=False`` (no full-tensor ``FillFunctor``),
-  and reuses a 256-row bucketed scratch arena for transient backward buffers to prevent caching-allocator fragmentation.
-- Automatically falls back to ``torch.nn.functional.grouped_mm`` (or eager on CPU) whenever QuACK is absent or fails
-  any parity check."""
+"""Grouped GEMMs and fused SwiGLU forward and backward for Qwen3.5 MoE experts."""
 
 from __future__ import annotations
 
@@ -21,7 +6,6 @@ import dataclasses
 import functools
 import inspect
 import logging
-import os
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
@@ -40,12 +24,12 @@ except ImportError:  # pragma: no cover - CPU-only hosts without Triton
     triton = None
     tl = None
 
-from halo.env import env_flag
+from halo.env import env_flag, env_str
 from halo.kernels.fp32_matmul import mm_fp32
 from halo.kernels.fused_glu import GluCombine, is_silu_activation
 from halo.kernels.moe_permute import gather_reduce_rows
 from halo.kernels.moe_route_sort import sort_routing_by_expert
-from halo.runtime.ranks import is_global_main_process
+from halo.log import is_main_logging_process
 
 logger = logging.getLogger(__name__)
 
@@ -113,19 +97,19 @@ _VARLEN_K_PRESETS: tuple[tuple[int, int, int, int, bool], ...] = (
 
 def qwen3_5_sonic_moe_enabled() -> bool:
     """Opt-out switch for Qwen3.5 SonicMoE + 2-WG QuACK expert compute (enabled by default)."""
-    raw = os.environ.get("HALO_QWEN3_5_SONIC_MOE", "1").strip().lower()
+    raw = env_str("HALO_QWEN3_5_SONIC_MOE", "1").strip().lower()
     return raw not in {"0", "false", "off", "no"}
 
 
 def qwen3_5_split_sandwich_enabled() -> bool:
     """Opt-out switch for 4/4 Split-Sandwich async DeepEP + gated shared-expert + deferred dW2/dW1 overlap."""
-    raw = os.environ.get("HALO_QWEN3_5_SPLIT_SANDWICH", "1").strip().lower()
+    raw = env_str("HALO_QWEN3_5_SPLIT_SANDWICH", "1").strip().lower()
     return raw not in {"0", "false", "off", "no"}
 
 
 def bf16_expert_weight_cache_enabled() -> bool:
     """Opt-out switch for ``_version``-keyed BF16 cast caching of FP32 expert weights across fwd/bwd/recompute."""
-    raw = os.environ.get("HALO_BF16_EXPERT_WEIGHT_CACHE", "1").strip().lower()
+    raw = env_str("HALO_BF16_EXPERT_WEIGHT_CACHE", "1").strip().lower()
     return raw not in {"0", "false", "off", "no"}
 
 
@@ -857,7 +841,7 @@ def _probe_gemm_gated_swiglu(
             except Exception as exc:
                 last_reason = f"{type(exc).__name__}:{exc}"
                 continue
-    if device.type == "cuda" and is_global_main_process():
+    if device.type == "cuda" and is_main_logging_process():
         logger.info(f"Qwen3.5 SonicMoE gemm_gated('swiglu') disabled: {last_reason}")
     return False, False, False, None
 
@@ -878,7 +862,7 @@ def _probe_gemm_dgated_swiglu(
         return False, None
     # Only enable fused dgated when the function explicitly supports router-weight scaling and row-dot ds reduction.
     if not (_fn_accepts_kwarg(gemm_dgated_fn, "colvec_scale") and _fn_accepts_kwarg(gemm_dgated_fn, "colvec_reduce")):
-        if device.type == "cuda" and is_global_main_process():
+        if device.type == "cuda" and is_main_logging_process():
             logger.info("Qwen3.5 SonicMoE gemm_dgated('swiglu') disabled: missing colvec_scale/colvec_reduce kwargs")
         return False, None
     try:
@@ -889,7 +873,7 @@ def _probe_gemm_dgated_swiglu(
     if not preact_kw_cands and any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()):
         preact_kw_cands = ["preact", "C"]
     if not preact_kw_cands:
-        if device.type == "cuda" and is_global_main_process():
+        if device.type == "cuda" and is_main_logging_process():
             logger.info("Qwen3.5 SonicMoE gemm_dgated('swiglu') disabled: missing preact/C kwarg")
         return False, None
 
@@ -999,7 +983,7 @@ def _probe_gemm_dgated_swiglu(
                 except Exception as exc:
                     last_reason = f"{type(exc).__name__}:{exc}"
                     continue
-    if device.type == "cuda" and is_global_main_process():
+    if device.type == "cuda" and is_main_logging_process():
         logger.info(f"Qwen3.5 SonicMoE gemm_dgated('swiglu') disabled: {last_reason}")
     return False, None
 
@@ -1169,7 +1153,7 @@ def _should_use_gemm_gated_fc1(
             plain_ms = ev0.elapsed_time(ev1)
             gated_ms = ev1.elapsed_time(ev2)
             win = gated_ms < plain_ms
-            if is_global_main_process():
+            if is_main_logging_process():
                 logger.info(
                     f"Qwen3.5 SonicMoE FC1 arbitration (H={hidden_dim}, M={mid_dim}): "
                     f"gemm_gated={gated_ms / 4:.3f}ms vs direct+triton={plain_ms / 4:.3f}ms -> "
@@ -1260,7 +1244,7 @@ def _should_use_gemm_dgated_fc2(
             plain_ms = ev0.elapsed_time(ev1)
             dgated_ms = ev1.elapsed_time(ev2)
             win = dgated_ms < plain_ms
-            if is_global_main_process():
+            if is_main_logging_process():
                 logger.info(
                     f"Qwen3.5 SonicMoE FC2-bwd arbitration (H={hidden_dim}, M={mid_dim}): "
                     f"gemm_dgated={dgated_ms / 4:.3f}ms vs direct+triton={plain_ms / 4:.3f}ms -> "
@@ -1289,7 +1273,7 @@ def probe_quack_capabilities(
         return _DISABLED_CAPS
     if dtype not in _FAST_DTYPES:
         return _DISABLED_CAPS
-    if os.environ.get("HALO_QWEN3_5_QUACK", "1").strip().lower() in {"0", "false", "off", "no"}:
+    if env_str("HALO_QWEN3_5_QUACK", "1").strip().lower() in {"0", "false", "off", "no"}:
         return _DISABLED_CAPS
     if not has_override:
         try:
@@ -1418,7 +1402,7 @@ def probe_quack_capabilities(
             )
             if not has_override:
                 _QUACK_CAPS_CACHE[key] = caps
-                if is_global_main_process():
+                if is_main_logging_process():
                     logger.info(
                         f"Qwen3.5 SonicMoE verified direct SM90 2-WG QuACK plan replay ({dtype}): "
                         f"varlen_m={best_m_cfg.name} (a_idx={supports_m_a_idx}, lpt={supports_m_lpt}), "
@@ -1525,7 +1509,7 @@ def probe_quack_capabilities(
     )
     if not has_override:
         _QUACK_CAPS_CACHE[key] = caps
-        if is_global_main_process():
+        if is_main_logging_process():
             logger.info(
                 f"Qwen3.5 SonicMoE verified SM90 2-WG QuACK ({dtype}): "
                 f"varlen_m_a_idx={supports_m_a_idx}, varlen_k_a_idx={supports_k_a_idx}, "
@@ -2761,29 +2745,18 @@ def _is_legacy_backend(backend: Any) -> bool:
     )
 
 
-@functools.lru_cache(maxsize=1)
-def _deepep_num_qps() -> int:
+def _deepep_num_qps(dispatcher: Any) -> int:
+    """Return the dispatcher's configured DeepEP queue-pair count."""
+    return int(getattr(dispatcher, "num_qps", 0))
+
+
+def _deepep_topk_idx_dtype(topk_idx: torch.Tensor, *, dispatcher: Any) -> torch.dtype:
+    """Return the dispatcher's DeepEP routing-index dtype, or the input dtype for test doubles."""
     try:
-        from halo.distributed.expert_parallel.deepep.settings import DEEPEP_NUM_QPS  # noqa: PLC0415
-
-        return int(DEEPEP_NUM_QPS)
+        dtype = getattr(dispatcher, "topk_idx_dtype", None)
     except Exception:
-        return 0
-
-
-@functools.lru_cache(maxsize=1)
-def _deepep_topk_idx_dtype_cached() -> torch.dtype | None:
-    try:
-        from halo.distributed.expert_parallel.deepep.backends import deep_ep  # noqa: PLC0415
-
-        return deep_ep().topk_idx_t
-    except Exception:
-        return None
-
-
-def _deepep_topk_idx_dtype(topk_idx: torch.Tensor) -> torch.dtype:
-    cached = _deepep_topk_idx_dtype_cached()
-    return cached if cached is not None else topk_idx.dtype
+        dtype = None
+    return dtype if dtype is not None else topk_idx.dtype
 
 
 def _deepep_dispatch_async(
@@ -2800,7 +2773,7 @@ def _deepep_dispatch_async(
         return x, topk_idx, topk_weights, None, None, None, ()
 
     x_c = x if x.is_contiguous() else x.contiguous()
-    idx_dtype = _deepep_topk_idx_dtype(topk_idx)
+    idx_dtype = _deepep_topk_idx_dtype(topk_idx, dispatcher=dispatcher)
     idx_c = (
         topk_idx if (topk_idx.dtype == idx_dtype and topk_idx.is_contiguous()) else topk_idx.to(idx_dtype).contiguous()
     )
@@ -2822,7 +2795,7 @@ def _deepep_dispatch_async(
                 "num_experts": backend._d.num_experts,
                 "num_max_tokens_per_rank": backend._arena.capacity,
                 "num_sms": backend._resolved_num_sms,
-                "num_qps": _deepep_num_qps(),
+                "num_qps": _deepep_num_qps(dispatcher),
                 "previous_event": buf.capture(),
                 spec.dispatch_async_kw: True,
             }
@@ -2903,7 +2876,7 @@ def _deepep_combine_async(
             kw: dict[str, Any] = {
                 "handle": handle,
                 "topk_weights": w_c,
-                "num_qps": _deepep_num_qps(),
+                "num_qps": _deepep_num_qps(dispatcher),
                 "previous_event": buf.capture(),
                 spec.combine_async_kw: True,
             }
@@ -2952,7 +2925,7 @@ def _deepep_combine_bwd_async(
             kw: dict[str, Any] = {
                 "handle": handle,
                 "num_sms": backend._resolved_num_sms,
-                "num_qps": _deepep_num_qps(),
+                "num_qps": _deepep_num_qps(dispatcher),
                 "previous_event": buf.capture(),
                 spec.dispatch_async_kw: True,
             }
@@ -3010,7 +2983,7 @@ def _deepep_dispatch_bwd_async(
             kw: dict[str, Any] = {
                 "handle": handle,
                 "topk_weights": gw_c,
-                "num_qps": _deepep_num_qps(),
+                "num_qps": _deepep_num_qps(dispatcher),
                 "previous_event": buf.capture(),
                 spec.combine_async_kw: True,
             }

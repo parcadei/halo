@@ -5,19 +5,15 @@ zero-extra-VRAM packed frozen-base LoRA linear, and full-SFT fused shared-input 
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import inspect
 import logging
 import math
-import os
-import threading
+from collections.abc import Callable
 from types import ModuleType
-from typing import Any
 
 import peft.tuners.lora.layer as peft_lora_layer
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.qwen3.modeling_qwen3 as qwen3_modeling
@@ -34,10 +30,7 @@ from transformers.integrations import flash_attention as fa_integrations
 from transformers.modeling_outputs import CausalLMOutputWithPast, MoeCausalLMOutputWithPast
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from halo.distributed.expert_parallel.moe_layer.grad_sync import should_sync_gradients
-from halo.distributed.expert_parallel.moe_layer.layer import _SHARED_OVERLAP_ENABLED
-from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPSharedExpertsMoELayerBase
-from halo.env import env_flag
+from halo.env import env_str
 from halo.hardware import is_hopper_gpu
 from halo.kernels.compacted_ce import (
     compacted_linear_cross_entropy,
@@ -56,11 +49,7 @@ from halo.kernels.fla_launch import (
 from halo.kernels.fp32_matmul import mm_fp32
 from halo.kernels.fused_add_rmsnorm import fused_add_rmsnorm, warm_fused_add_rmsnorm_kernels
 from halo.kernels.fused_glu import GluCombine, is_silu_activation
-from halo.kernels.fused_grad_norm import (
-    fused_grad_norm_enabled,
-    fused_grad_norm_sq,
-    warm_fused_grad_norm_kernels,
-)
+from halo.kernels.fused_grad_norm import warm_fused_grad_norm_kernels
 from halo.kernels.fused_qkv_qk_rope import fused_qkv_qk_norm_rope, warm_fused_qkv_qk_norm_rope_kernels
 from halo.kernels.gdn_ops import split_qkv_contiguous, warm_gdn_ops_kernels
 from halo.kernels.gdn_persistent import (
@@ -110,6 +99,7 @@ from halo.models.cuda_graph_blocks import (
     monolithic_cuda_graph_enabled,
     monolithic_cuda_graph_max_tokens,
 )
+from halo.models.expert_updates import flush_model_pipelined_optimizers, wait_pipelined_expert_module
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass, patch_layer_forward
 from halo.models.introspection.config_access import config_model_types, text_config
 from halo.models.tape_sac import (
@@ -124,7 +114,6 @@ from halo.models.tape_sac import (
     register_tape_sac_replay,
 )
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names
-from halo.optimizers.adamw_bf16 import flush_model_pipelined_optimizers, wait_pipelined_expert_module
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -148,6 +137,7 @@ _SHARED_READY_EVENTS: dict[int, torch.cuda.Event] = {}
 _FusedLoraLinearFunction = _FusedSingleLoraLinear
 
 _patched_families: set[str] = set()
+_install_gradient_patch: Callable[[], bool] | None = None
 _gdn_chunk_indices = TensorMemo(lambda cu: fla_index.prepare_chunk_indices(cu, _GDN_CHUNK_SIZE))
 
 
@@ -1066,7 +1056,7 @@ def _build_fused_gdn_forward(modeling_module: ModuleType, orig_forward):
         ):
             gdn_kwargs["chunk_indices"] = _gdn_chunk_indices(cu_seqlens)
 
-        use_persistent = os.environ.get("HALO_GDN_PERSISTENT", "1").strip().lower() not in {
+        use_persistent = env_str("HALO_GDN_PERSISTENT", "1").strip().lower() not in {
             "0",
             "false",
             "off",
@@ -2707,7 +2697,7 @@ def _run_qwen3_5_ep_moe_overlap(moe: nn.Module, hidden_states: torch.Tensor) -> 
     ``EPQwen3_5MoELayer``: overlaps ``shared_expert[:n0]`` (``n0 <= 2048`` so ``<= 64`` CTAs never starve 22-SM
     DeepEP dispatch) with ``dispatch``, runs SonicMoE 2-WG QuACK on all 132 SMs, and overlaps ``shared_expert[n0:]``
     with ``combine`` while guaranteeing strictly rank-uniform default-stream backward order."""
-    if not hidden_states.is_cuda or not isinstance(moe, EPSharedExpertsMoELayerBase) or _has_any_hooks(moe):
+    if not hidden_states.is_cuda or not getattr(moe, "has_ep_shared_expert", False) or _has_any_hooks(moe):
         wait_pipelined_expert_module(moe)
         out = moe(hidden_states)
         return out[0] if isinstance(out, tuple) else out
@@ -2721,7 +2711,7 @@ def _run_qwen3_5_ep_moe_overlap(moe: nn.Module, hidden_states: torch.Tensor) -> 
     # Preferred zero-3rd-stream path on uncheckpointed EP MoE layers: hide ALL 4/4 DeepEP collectives behind
     # token-split gated shared-expert forward/backward + deferred dW2/dW1 on default_stream + comm_stream.
     if (
-        not _SHARED_OVERLAP_ENABLED
+        not moe.shared_overlap_enabled
         and qwen3_5_split_sandwich_enabled()
         and getattr(moe, "ep_size", 1) > 1
         and resolved_w is not None
@@ -2768,8 +2758,8 @@ def _run_qwen3_5_ep_moe_overlap(moe: nn.Module, hidden_states: torch.Tensor) -> 
         return out_flat.view(*orig_shape)
 
     use_dual_stream = (
-        not _SHARED_OVERLAP_ENABLED
-        and os.environ.get("HALO_EP_SHARED_DUAL_STREAM", "1").strip().lower() not in {"0", "false", "off"}
+        not moe.shared_overlap_enabled
+        and env_str("HALO_EP_SHARED_DUAL_STREAM", "1").strip().lower() not in {"0", "false", "off"}
         and getattr(moe, "ep_size", 1) > 1
         and shared_mod is not None
     )
@@ -2804,7 +2794,7 @@ def _run_qwen3_5_ep_moe_overlap(moe: nn.Module, hidden_states: torch.Tensor) -> 
     split_sandwich_ok = (
         resolved_w is not None
         and n_rows >= 512
-        and os.environ.get("HALO_EP_SHARED_SPLIT_SANDWICH", "1").strip().lower() not in {"0", "false", "off"}
+        and env_str("HALO_EP_SHARED_SPLIT_SANDWICH", "1").strip().lower() not in {"0", "false", "off"}
     )
 
     precomputed_half0 = None
@@ -2847,7 +2837,7 @@ def _run_qwen3_5_ep_moe_overlap(moe: nn.Module, hidden_states: torch.Tensor) -> 
         and ep_cfg is not None
         and getattr(ep_cfg, "uses_backward_grad_hooks", False)
         and getattr(ep_cfg, "has_grad_sync_peers", False)
-        and should_sync_gradients()
+        and moe.should_sync_gradients()
     )
 
     if not has_sync_race:
@@ -2861,246 +2851,6 @@ def _run_qwen3_5_ep_moe_overlap(moe: nn.Module, hidden_states: torch.Tensor) -> 
 
     # Fallback when shared expert has custom hooks/biases/LoRA on a sync micro-step: safe serial order.
     return routed + moe._shared_expert_output(hidden_states)
-
-
-_DP_COMM_STREAMS: dict[int, torch.cuda.Stream] = {}
-
-
-def _coalesced_ep_allreduce_enabled() -> bool:
-    """Opt-out switch for coalescing per-param EP replicated-param AllReduce hooks into 4-layer async buckets."""
-    return env_flag("HALO_COALESCED_EP_ALLREDUCE", True)
-
-
-def _get_dp_comm_stream(device: torch.device) -> torch.cuda.Stream | None:
-    if device.type != "cuda" or not torch.cuda.is_available():
-        return None
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    stream = _DP_COMM_STREAMS.get(dev_idx)
-    if stream is None:
-        stream = torch.cuda.Stream(device=dev_idx)
-        _DP_COMM_STREAMS[dev_idx] = stream
-    return stream
-
-
-class _CoalescedEPGradAllReduceCoordinator:
-    """Coalesce per-parameter EP replicated-param (router + shared expert) post-accumulate grad hooks into
-    reverse-layer-ordered async ``AllReduce`` buckets on a dedicated ``dp_comm_stream``, preserving exact
-    ``SUM / divisor`` FP32/BF16 semantics and deterministic rank-uniform collective enqueue order."""
-
-    def __init__(
-        self,
-        buckets: list[tuple[nn.Parameter, ...]],
-        *,
-        divisor: int,
-        group: Any,
-        fp32: bool,
-        all_reduce_fn=None,
-    ) -> None:
-        self.buckets = tuple(buckets)
-        self.divisor = int(divisor)
-        self.group = group
-        self.fp32 = bool(fp32)
-        self._all_reduce_fn = dist.all_reduce if all_reduce_fn is None else all_reduce_fn
-        self._ready: list[set[int]] = [set() for _ in self.buckets]
-        self._next_bucket: int = 0
-        self._callback_queued: bool = False
-        self._inflight: list[tuple[list[torch.Tensor], torch.Tensor, torch.Tensor, Any, Any, torch.device]] = []
-        self.launch_count: int = 0
-
-    def _launch_bucket(self, b_idx: int, *, only_present: bool = False) -> None:
-        params = self.buckets[b_idx]
-        grads = [p.grad for p in params if p.grad is not None] if only_present else [p.grad for p in params]
-        grads = [g for g in grads if g is not None]
-        if not grads:
-            return
-        device = grads[0].device
-        comm_stream = _get_dp_comm_stream(device)
-        if comm_stream is not None:
-            current = torch.cuda.current_stream(device)
-            ready_evt = torch.cuda.Event()
-            ready_evt.record(current)
-            comm_stream.wait_event(ready_evt)
-            for g in grads:
-                g.record_stream(comm_stream)
-            with torch.cuda.stream(comm_stream):
-                flat = (
-                    grads[0].reshape(-1)
-                    if (len(grads) == 1 and grads[0].is_contiguous())
-                    else torch.cat([g.reshape(-1) for g in grads])
-                )
-                buf = flat.float() if (self.fp32 and flat.dtype != torch.float32) else flat
-                work = self._all_reduce_fn(buf, op=dist.ReduceOp.SUM, group=self.group, async_op=True)
-            self._inflight.append((grads, flat, buf, work, comm_stream, device))
-        else:
-            flat = (
-                grads[0].reshape(-1)
-                if (len(grads) == 1 and grads[0].is_contiguous())
-                else torch.cat([g.reshape(-1) for g in grads])
-            )
-            buf = flat.float() if (self.fp32 and flat.dtype != torch.float32) else flat
-            work = self._all_reduce_fn(buf, op=dist.ReduceOp.SUM, group=self.group, async_op=True)
-            self._inflight.append((grads, flat, buf, work, None, device))
-        self.launch_count += 1
-
-    def on_param_grad(self, b_idx: int, param: nn.Parameter) -> None:
-        if param.grad is None or not should_sync_gradients():
-            return
-        if not self._callback_queued:
-            self._callback_queued = True
-            with contextlib.suppress(Exception):
-                torch.autograd.Variable._execution_engine.queue_callback(self.flush)
-        self._ready[b_idx].add(id(param))
-        while self._next_bucket < len(self.buckets) and len(self._ready[self._next_bucket]) == len(
-            self.buckets[self._next_bucket]
-        ):
-            self._launch_bucket(self._next_bucket)
-            self._next_bucket += 1
-
-    def flush(self) -> None:
-        # Launch any partially-filled remaining buckets in strict monotonic bucket order so all ranks match.
-        while self._next_bucket < len(self.buckets):
-            if self._ready[self._next_bucket]:
-                self._launch_bucket(self._next_bucket, only_present=True)
-            self._next_bucket += 1
-
-        if self._inflight:
-            for grads, flat, buf, work, comm_stream, device in self._inflight:
-                if comm_stream is not None:
-                    with torch.cuda.stream(comm_stream):
-                        if work is not None:
-                            work.wait()
-                        if self.divisor > 1:
-                            buf.div_(self.divisor)
-                        if buf is not flat:
-                            flat.copy_(buf)
-                        if not (len(grads) == 1 and grads[0].is_contiguous()):
-                            off = 0
-                            for g in grads:
-                                n = g.numel()
-                                g.copy_(flat[off : off + n].view_as(g))
-                                off += n
-                        done_evt = torch.cuda.Event()
-                        done_evt.record(comm_stream)
-                    torch.cuda.current_stream(device).wait_event(done_evt)
-                    for g in grads:
-                        g.record_stream(torch.cuda.current_stream(device))
-                else:
-                    if work is not None:
-                        work.wait()
-                    if self.divisor > 1:
-                        buf.div_(self.divisor)
-                    if buf is not flat:
-                        flat.copy_(buf)
-                    if not (len(grads) == 1 and grads[0].is_contiguous()):
-                        off = 0
-                        for g in grads:
-                            n = g.numel()
-                            g.copy_(flat[off : off + n].view_as(g))
-                            off += n
-            self._inflight.clear()
-
-        for s in self._ready:
-            s.clear()
-        self._next_bucket = 0
-        self._callback_queued = False
-
-
-def install_coalesced_ep_allreduce(
-    backbone: nn.Module,
-    *,
-    layers_per_bucket: int = 4,
-    all_reduce_fn=None,
-) -> _CoalescedEPGradAllReduceCoordinator | None:
-    """Replace per-parameter EP replicated-param sync hooks on ``backbone`` with reverse-layer-ordered
-    ``layers_per_bucket`` async AllReduce buckets on ``dp_comm_stream``. Idempotent."""
-    existing = getattr(backbone, "_halo_coalesced_ep_ar", None)
-    if existing is not None:
-        return existing
-    if not _coalesced_ep_allreduce_enabled():
-        return None
-    layers = getattr(backbone, "layers", None)
-    if not layers:
-        return None
-
-    ep_moes: list[nn.Module] = []
-    for layer in layers:
-        mlp = getattr(layer, "mlp", None)
-        if mlp is None or not hasattr(mlp, "ep_config") or not hasattr(mlp, "_dp_averaged_named_params"):
-            continue
-        ep_cfg = mlp.ep_config
-        if not (getattr(ep_cfg, "uses_backward_grad_hooks", False) and getattr(ep_cfg, "has_grad_sync_peers", False)):
-            continue
-        if not getattr(mlp, "_grad_sync_hooks", None):
-            continue
-        ep_moes.append(mlp)
-
-    if len(ep_moes) < max(2, layers_per_bucket):
-        return None
-
-    ref_cfg = ep_moes[0].ep_config
-    ref_key = (ref_cfg.dp_scope_group, int(ref_cfg.stage_world_size), bool(ref_cfg.fp32_grad_reduce))
-    for moe in ep_moes[1:]:
-        cfg = moe.ep_config
-        if (cfg.dp_scope_group, int(cfg.stage_world_size), bool(cfg.fp32_grad_reduce)) != ref_key:
-            return None
-
-    # Build deterministic reverse-layer buckets (backward executes L-1 -> 0), sub-grouped by (dtype, device).
-    rev_moes = list(reversed(ep_moes))
-    buckets: list[tuple[nn.Parameter, ...]] = []
-    param_to_moe: dict[int, nn.Module] = {}
-    for start in range(0, len(rev_moes), layers_per_bucket):
-        chunk_moes = rev_moes[start : start + layers_per_bucket]
-        by_key: dict[tuple[torch.dtype, torch.device], list[nn.Parameter]] = {}
-        seen_ids: set[int] = set()
-        for moe in chunk_moes:
-            for _name, p in moe._dp_averaged_named_params():
-                if not p.requires_grad or id(p) in seen_ids:
-                    continue
-                seen_ids.add(id(p))
-                by_key.setdefault((p.dtype, p.device), []).append(p)
-                param_to_moe[id(p)] = moe
-        for _, grp_params in sorted(by_key.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]))):
-            if grp_params:
-                buckets.append(tuple(grp_params))
-
-    if not buckets:
-        return None
-
-    # Remove per-param synchronous hooks and replace with coalesced async bucket hooks.
-    old_count = 0
-    for moe in ep_moes:
-        old_count += len(moe._grad_sync_hooks)
-        for handle in moe._grad_sync_hooks:
-            handle.remove()
-        moe._grad_sync_hooks.clear()
-
-    coord = _CoalescedEPGradAllReduceCoordinator(
-        buckets,
-        divisor=ref_key[1],
-        group=ref_key[0],
-        fp32=ref_key[2],
-        all_reduce_fn=all_reduce_fn,
-    )
-    for b_idx, b_params in enumerate(buckets):
-        for p in b_params:
-            hook_handle = p.register_post_accumulate_grad_hook(functools.partial(coord.on_param_grad, b_idx))
-            param_to_moe[id(p)]._grad_sync_hooks.append(hook_handle)
-
-    backbone._halo_coalesced_ep_ar = coord
-    if is_global_main_process():
-        logger.info(
-            f"Coalesced {old_count} EP replicated-param sync AllReduce hooks into {len(buckets)} "
-            f"async {layers_per_bucket}-layer buckets (divisor={ref_key[1]}, fp32={ref_key[2]})"
-        )
-    return coord
-
-
-def flush_coalesced_ep_allreduce(model: nn.Module) -> None:
-    """Flush any in-flight coalesced EP replicated-param AllReduce coordinator attached under ``model``."""
-    for mod in model.modules():
-        coord = getattr(mod, "_halo_coalesced_ep_ar", None)
-        if coord is not None:
-            coord.flush()
 
 
 def _extract_backbone_hidden(outputs) -> torch.Tensor | None:
@@ -3152,7 +2902,11 @@ def _build_tape_sac_text_model_forward(orig_forward):
 
         if not getattr(self, "_halo_coalesced_ep_ar_checked", False):
             self._halo_coalesced_ep_ar_checked = True
-            install_coalesced_ep_allreduce(self)
+            for layer in getattr(self, "layers", ()):
+                install_buckets = getattr(getattr(layer, "mlp", None), "install_grad_buckets", None)
+                if install_buckets is not None:
+                    install_buckets(self)
+                    break
 
         src = inputs_embeds if inputs_embeds is not None else input_ids
         if src is None or src.ndim < 2:
@@ -3402,207 +3156,12 @@ def _build_qwen3_decoder_layer_forward(orig_forward):
     return forward
 
 
-_FUSED_GRAD_NORM_ATTR = "_halo_qwen3_5_fused_grad_norm"
-_DEFER_EXPERT_DIV_ATTR = "_halo_qwen3_5_defer_expert_div"
-_grad_norm_tls = threading.local()
-
-
-def _defer_expert_divide_enabled() -> bool:
-    """Opt-out switch for folding single-group EP expert ``grad.div_(world_size)`` into ``AdamWBF16``."""
-    return env_flag("HALO_DEFER_EXPERT_DIVIDE", True)
-
-
-def _is_qwen3_or_qwen3_5_model(model: nn.Module) -> bool:
-    model_types = set(config_model_types(getattr(model, "config", None)))
-    return "qwen3" in model_types or any(mt.startswith("qwen3_5") for mt in model_types)
-
-
-def _has_external_pre_optimizer_step_callback(trainer: Any) -> bool:
-    """True if a non-Halo TrainerCallback overrides ``on_pre_optimizer_step`` and may inspect expert ``param.grad``."""
-    handler = getattr(trainer, "callback_handler", None)
-    if handler is None:
-        return False
-    try:
-        from transformers import TrainerCallback  # noqa: PLC0415
-    except ImportError:
-        return True
-    for cb in getattr(handler, "callbacks", ()):
-        cls = type(cb)
-        if cls.on_pre_optimizer_step is not TrainerCallback.on_pre_optimizer_step and not cls.__module__.startswith(
-            "halo."
-        ):
-            return True
-    return False
-
-
-def _qwen3_5_deferrable_expert_optimizer(
-    trainer: Any, ep_cfg: Any, expert_params: list[nn.Parameter], expert_divisor: int
-) -> Any | None:
-    """Return the underlying ``AdamWBF16`` optimizer when single-group Qwen3/Qwen3.5 EP expert grad division can be
-    folded bit-exactly into the optimizer launch and fp32 global norm scaling, else ``None``."""
-    if not _defer_expert_divide_enabled():
-        return None
-    if not getattr(trainer, "_qwen3_5_defer_expert_divide_active", False):
-        return None
-    if getattr(trainer, "_materializing_optimizer_state", False):
-        return None
-    if expert_divisor <= 1 or (expert_divisor & (expert_divisor - 1)) != 0:
-        return None
-    if getattr(ep_cfg, "expert_lora", None) is not None:
-        return None
-    if not expert_params:
-        return None
-    top_model_fn = getattr(trainer, "_top_level_model", None)
-    top_model = top_model_fn() if callable(top_model_fn) else getattr(trainer, "model", None)
-    if top_model is None or not _is_qwen3_or_qwen3_5_model(top_model):
-        return None
-    optimizer = getattr(trainer, "optimizer", None)
-    optimizer = getattr(optimizer, "optimizer", optimizer)
-    if optimizer is None or not hasattr(optimizer, "defer_grad_divisor"):
-        return None
-    if _has_external_pre_optimizer_step_callback(trainer):
-        return None
-    for param in expert_params:
-        if getattr(param, "_backward_hooks", None) or getattr(param, "_post_accumulate_grad_hooks", None):
-            return None
-    owned = {id(p) for group in optimizer.param_groups for p in group["params"]}
-    if not all(id(p) in owned for p in expert_params):
-        return None
-    return optimizer
-
-
-def _patch_grad_norm_and_expert_divide() -> bool:
-    """Install idempotent 0-sensitive-path hooks for fused Triton ``local_grad_norm_sq`` (replaces hundreds of
-    ``multi_tensor_apply_kernel`` launches with ~2-3 fused launches) and single-group EP power-of-two deferred
-    expert gradient division (eliminating the full-expert-HBM ``grad.div_(divisor)`` pass)."""
-    try:
-        import halo.trainers.parallelism.grad_clipping as grad_clipping_mod  # noqa: PLC0415
-        import halo.trainers.parallelism.grad_sync as grad_sync_mod  # noqa: PLC0415
-    except ImportError:
-        return False
-
-    changed = False
-
-    if not getattr(grad_clipping_mod.local_grad_norm_sq, _FUSED_GRAD_NORM_ATTR, False):
-        orig_local_grad_norm_sq = grad_clipping_mod.local_grad_norm_sq
-
-        @functools.wraps(orig_local_grad_norm_sq)
-        def _qwen3_5_local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
-            res = (
-                fused_grad_norm_sq(shards, device=device)
-                if fused_grad_norm_enabled()
-                else orig_local_grad_norm_sq(shards, device=device)
-            )
-            pending = getattr(_grad_norm_tls, "deferred_expert", None)
-            if pending is not None and pending[0] == id(shards):
-                return res * pending[1]
-            return res
-
-        setattr(_qwen3_5_local_grad_norm_sq, _FUSED_GRAD_NORM_ATTR, True)
-        grad_clipping_mod.local_grad_norm_sq = _qwen3_5_local_grad_norm_sq
-        changed = True
-
-    clip_mixin = getattr(grad_clipping_mod, "GradientClippingMixin", None)
-    sync_mixin = getattr(grad_sync_mod, "GradientSyncMixin", None)
-    if (
-        clip_mixin is not None
-        and sync_mixin is not None
-        and not getattr(sync_mixin._run_deferred_grad_sweep, _DEFER_EXPERT_DIV_ATTR, False)
-    ):
-        orig_global_norm_clip = clip_mixin._global_norm_clip
-        orig_bucket_grad_shards = clip_mixin._bucket_grad_shards
-        orig_compute_global_grad_norm = clip_mixin._compute_global_grad_norm
-        orig_run_deferred_grad_sweep = sync_mixin._run_deferred_grad_sweep
-        require_ep_config = grad_sync_mod.require_ep_config
-        claim_optimizer_step = grad_sync_mod.claim_optimizer_step
-
-        @functools.wraps(orig_global_norm_clip)
-        def _patched_global_norm_clip(self, path: str, sync, *, defer_to_optimizer: bool):
-            def _flush_ar() -> None:
-                top_fn = getattr(self, "_top_level_model", None)
-                top = top_fn() if callable(top_fn) else getattr(self, "model", None)
-                if isinstance(top, nn.Module):
-                    flush_coalesced_ep_allreduce(top)
-
-            if not defer_to_optimizer:
-
-                def _wrapped_sync_plain(params: list) -> None:
-                    _flush_ar()
-                    sync(params)
-
-                return orig_global_norm_clip(self, path, _wrapped_sync_plain, defer_to_optimizer=False)
-
-            def _wrapped_sync(params: list) -> None:
-                _flush_ar()
-                can_defer = _defer_expert_divide_enabled() and self._grad_scale_deferring_optimizer(params) is not None
-                self._qwen3_5_defer_expert_divide_active = can_defer
-                try:
-                    sync(params)
-                finally:
-                    self._qwen3_5_defer_expert_divide_active = False
-
-            return orig_global_norm_clip(self, path, _wrapped_sync, defer_to_optimizer=True)
-
-        @functools.wraps(orig_run_deferred_grad_sweep)
-        def _patched_run_deferred_grad_sweep(self) -> None:
-            if not getattr(self, "_qwen3_5_defer_expert_divide_active", False):
-                return orig_run_deferred_grad_sweep(self)
-            ep_cfg = require_ep_config(self._ep_config)
-            if not ep_cfg.runs_post_backward_sweep or ep_cfg.sweep_reduces_across_replicas:
-                return orig_run_deferred_grad_sweep(self)
-            expert_params, _, _ = self._classify_deferred_params(ep_cfg)
-            expert_divisor = ep_cfg.stage_world_size // ep_cfg.expert_tp_size
-            present = [param for param in expert_params if param.grad is not None]
-            deferred_opt = _qwen3_5_deferrable_expert_optimizer(self, ep_cfg, present, expert_divisor)
-            if deferred_opt is None:
-                return orig_run_deferred_grad_sweep(self)
-            if not claim_optimizer_step(self, "_deferred_sweep_last_step"):
-                raise RuntimeError(
-                    f"_run_deferred_grad_sweep ran twice at global_step={self.state.global_step}: the expert "
-                    f"SUM/world_size leg is not idempotent — a second pass halves every expert gradient."
-                )
-            deferred_opt.defer_grad_divisor(present, float(expert_divisor))
-            self._qwen3_5_deferred_expert_divisor = (self.state, self.state.global_step, float(expert_divisor))
-
-        @functools.wraps(orig_bucket_grad_shards)
-        def _patched_bucket_grad_shards(self, params: list[nn.Parameter]) -> dict[str, list[torch.Tensor]]:
-            buckets = orig_bucket_grad_shards(self, params)
-            pending = getattr(_grad_norm_tls, "deferred_expert", None)
-            if pending is not None and pending[0] is None:
-                pending[0] = id(buckets["expert"])
-            return buckets
-
-        @functools.wraps(orig_compute_global_grad_norm)
-        def _patched_compute_global_grad_norm(self, params: list[nn.Parameter]) -> torch.Tensor:
-            deferred_div = getattr(self, "_qwen3_5_deferred_expert_divisor", None)
-            self._qwen3_5_deferred_expert_divisor = None
-            state = getattr(self, "state", None)
-            if (
-                deferred_div is None
-                or state is None
-                or deferred_div[0] is not state
-                or deferred_div[1] != state.global_step
-            ):
-                return orig_compute_global_grad_norm(self, params)
-            inv = 1.0 / deferred_div[2]
-            prev = getattr(_grad_norm_tls, "deferred_expert", None)
-            _grad_norm_tls.deferred_expert = [None, inv * inv]
-            try:
-                return orig_compute_global_grad_norm(self, params)
-            finally:
-                _grad_norm_tls.deferred_expert = prev
-
-        setattr(_patched_global_norm_clip, _DEFER_EXPERT_DIV_ATTR, True)
-        setattr(_patched_run_deferred_grad_sweep, _DEFER_EXPERT_DIV_ATTR, True)
-        setattr(_patched_bucket_grad_shards, _DEFER_EXPERT_DIV_ATTR, True)
-        setattr(_patched_compute_global_grad_norm, _DEFER_EXPERT_DIV_ATTR, True)
-        clip_mixin._global_norm_clip = _patched_global_norm_clip
-        clip_mixin._bucket_grad_shards = _patched_bucket_grad_shards
-        clip_mixin._compute_global_grad_norm = _patched_compute_global_grad_norm
-        sync_mixin._run_deferred_grad_sweep = _patched_run_deferred_grad_sweep
-        changed = True
-
-    return changed
+def register_qwen_gradient_patch(install: Callable[[], bool]) -> None:
+    """Install the trainer's gradient patch once a Qwen forward is patched, in either import order."""
+    global _install_gradient_patch
+    _install_gradient_patch = install
+    if _patched_families:
+        install()
 
 
 def apply_qwen3_5_patches() -> None:
@@ -3658,7 +3217,8 @@ def apply_qwen3_5_patches() -> None:
             peft_lora_layer.Linear,
             _build_fused_peft_lora_forward(peft_lora_layer.Linear.forward),
         )
-    _patch_grad_norm_and_expert_divide()
+    if _install_gradient_patch is not None:
+        _install_gradient_patch()
     _patched_families.add("qwen3_5")
     if is_global_main_process():
         logger.info(
@@ -3698,7 +3258,8 @@ def apply_qwen3_patches() -> None:
             peft_lora_layer.Linear,
             _build_fused_peft_lora_forward(peft_lora_layer.Linear.forward),
         )
-    _patch_grad_norm_and_expert_divide()
+    if _install_gradient_patch is not None:
+        _install_gradient_patch()
     _patched_families.add("qwen3")
     if is_global_main_process():
         logger.info(

@@ -1,18 +1,10 @@
-"""Zero-cast fused LoRA linear, zero-extra-VRAM packed frozen-base multi-projection LoRA, and full-SFT fused
-shared-input multi-linear projections.
-
-Routes every base and LoRA GEMM through cuBLAS WGMMA (using packed base projections, batched ``bmm``/``baddbmm``,
-and ``beta=0, alpha=s`` epilogues), uses pure-bandwidth 1-bit-packed multi-branch dropout + in-place
-``masked_scale_add`` Triton kernels (reading shared ``x`` and ``dX`` once, 8x smaller bitmasks, and zero masks on
-no-grad passes), and folds shared-input full-SFT backward ``dX`` sums into ``torch.addmm`` epilogues. Transparently
-falls back on unsupported adapters, DTensors, hooks, or mismatched layouts."""
+"""Fused LoRA linear operations and packed projections that share an input."""
 
 from __future__ import annotations
 
 import contextlib
 import logging
 import math
-import os
 import threading
 from typing import Any
 
@@ -20,7 +12,7 @@ import torch
 import torch.nn as nn
 from torch.autograd.function import once_differentiable
 
-from halo.env import env_flag
+from halo.env import env_flag, env_str
 from halo.kernels.fp32_matmul import bmm_fp32, mm_fp32
 
 logger = logging.getLogger(__name__)
@@ -78,11 +70,11 @@ _fused_dx_parity: dict[tuple[torch.device, int, int, int], bool] = {}
 def sc_lora_enabled() -> bool:
     """Whether Sparse-Complement LoRA (SC-LoRA) is enabled for low-dropout LoRA branches (opt-in via
     ``HALO_SC_LORA=1``; defaults off because vectorized 1-bit dropout achieves higher GPU throughput)."""
-    return os.environ.get("HALO_SC_LORA", "0").strip().lower() in ("1", "true", "yes", "on")
+    return env_str("HALO_SC_LORA", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _sc_lora_max_p() -> float:
-    raw = os.environ.get("HALO_SC_LORA_MAX_P")
+    raw = env_str("HALO_SC_LORA_MAX_P")
     if raw is not None:
         try:
             val = float(raw.strip())

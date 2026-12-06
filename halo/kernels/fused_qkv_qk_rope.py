@@ -1,9 +1,4 @@
-"""Single-pass Triton fused ``PackedQKV -> (Q-RMSNorm + Full-RoPE, K-RMSNorm + Full-RoPE, V)`` in contiguous
-``[B, S, H, D]`` layout for Qwen3 attention.
-
-Eliminates 3-way QKV split/cat copies, separate Q/K RMSNorm launches, separate RoPE launches, and BHSD/BSHD
-transpose round-trips, with a zero-reduction backward fast path when ``q_norm`` / ``k_norm`` weights are frozen
-(LoRA) and deterministic two-stage ``partial_dw`` reductions (zero atomics) when trainable (full SFT)."""
+"""Fused QKV splitting, Q/K RMSNorm, and rotary embeddings for Qwen3 attention."""
 
 from __future__ import annotations
 

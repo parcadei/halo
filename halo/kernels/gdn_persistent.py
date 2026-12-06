@@ -1,15 +1,9 @@
-"""Persistent Document-Parallel + Affine Intra-Card-CP + Split-d_v GatedDeltaNet kernels with optional saved BF16
-chunk states ``h`` (eliminating the redundant 3rd ``fwd_h`` recurrence inside backward), fused QKV-split/L2-norm,
-fused gate-cumsum/beta-sigmoid, parallel backward ``w/u/v_new`` recompute, and fused tail backward reductions.
-
-Every SM90 ``tl.dot`` tile obeys ``M <= 32 < 64`` with ``num_warps=4`` so Hopper WGMMA miscompiles are structurally
-impossible and register pressure stays spill-free."""
+"""Persistent Triton gated delta kernels with document and intra-document parallelism."""
 
 from __future__ import annotations
 
 import functools
 import math
-import os
 import weakref
 from dataclasses import dataclass
 
@@ -39,8 +33,14 @@ try:
 except Exception:  # pragma: no cover - hosts without fla Triton kernels
     _HAS_FLA_KERNELS = False
 
-from halo.kernels.gdn_cutedsl_sm90 import cutedsl_gdn_enabled, probe_cutedsl_gdn_capabilities
-from halo.models.attention.tensor_memo import TensorMemo
+from halo.env import env_str
+from halo.kernels.gdn_cutedsl_sm90 import (
+    GdnReferenceImplementations,
+    cutedsl_gdn_enabled,
+    probe_cutedsl_gdn_capabilities,
+    register_gdn_reference_implementations,
+)
+from halo.kernels.tensor_memo import TensorMemo
 
 _GDN_BT = 64
 _GDN_BM = 32
@@ -210,7 +210,7 @@ def choose_gdn_max_chunks_per_part(
     whenever a small head/batch grid would otherwise under-occupy SMs."""
     if max_chunks_per_part is not None:
         return max(1, int(max_chunks_per_part))
-    env_override = os.environ.get("HALO_GDN_MAX_CHUNKS_PER_PART")
+    env_override = env_str("HALO_GDN_MAX_CHUNKS_PER_PART")
     if env_override:
         try:
             parsed = int(env_override.strip())
@@ -3067,3 +3067,15 @@ def warm_persistent_gdn_kernels(
         gate_dtype=gate_dtype,
         device=resolved_device,
     )
+
+
+register_gdn_reference_implementations(
+    GdnReferenceImplementations(
+        build_partition_plan=build_partition_plan,
+        affine_fwd=_gdn_affine_fwd_h_eager,
+        affine_bwd=_gdn_affine_bwd_dhu_eager,
+        triton_fwd=_run_persistent_fwd_h_triton,
+        triton_bwd=_run_persistent_bwd_dhu_triton,
+        max_chunks=_GDN_SINGLE_PASS_MAX_CHUNKS,
+    )
+)

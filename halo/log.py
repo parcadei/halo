@@ -2,7 +2,7 @@
 
 import logging
 import sys
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 from typing import Any
 
 # How many offending keys a message lists before truncating.
@@ -10,6 +10,8 @@ KEY_PREVIEW_COUNT = 5
 
 RUN_LOG_DIR_NAME = "log"
 RUN_LOG_FILE = "run.log"
+
+_is_main_process: Callable[[], bool]
 
 _SILENCED_LOGGERS = (
     "faiss",
@@ -46,6 +48,16 @@ def configure_training_logging() -> None:
     """Every rank logs at INFO; guard a rank-0-only line at its call with
     ``runtime.ranks.is_global_main_process()``."""
     logging.getLogger().setLevel(logging.INFO)
+
+
+def configure_rank_logging(is_main_process: Callable[[], bool]) -> None:
+    """Give low-level callers the live rank query without importing distributed runtime code."""
+    global _is_main_process
+    _is_main_process = is_main_process
+
+
+def is_main_logging_process() -> bool:
+    return _is_main_process()
 
 
 def info_logger(name: str) -> logging.Logger:

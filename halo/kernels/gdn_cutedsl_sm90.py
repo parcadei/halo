@@ -1,22 +1,17 @@
-"""Hopper SM90 CuTeDSL persistent ``M=64`` WGMMA kernels for single-pass GatedDeltaNet ``fwd_h`` and ``bwd_dhu``.
-
-Uses ``cutlass.cute`` SM90 ``warpgroup.MmaF16BF16Op`` with ``K_SW128`` swizzled shared memory and persistent FP32
-register state tiles ``H[128, BV]`` across all chunks in a document. Strictly gated at startup by exact dense +
-packed-varlen numerical parity checks against the FP32 eager reference and a CUDA-event speed comparison against the
-Triton persistent recurrence, automatically falling back to Triton on any compile, parity, or speed mismatch.
-"""
+"""Hopper CuTe DSL kernels for persistent gated delta state and its backward recurrence."""
 
 from __future__ import annotations
 
 import logging
-import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 
-_LOGGER = logging.getLogger(__name__)
+from halo.env import env_str
+
+logger = logging.getLogger(__name__)
 
 _GDN_BT = 64
 _SUPPORTED_CUTEDSL_DTYPES = (torch.bfloat16, torch.float16)
@@ -26,11 +21,11 @@ _CUTEDSL_PARITY_TOL_FP16 = 1.5e-2
 
 def cutedsl_gdn_enabled() -> bool:
     """Whether the SM90 CuTeDSL persistent WGMMA GDN path is enabled (default on)."""
-    return os.environ.get("HALO_GDN_CUTEDSL", "1").strip().lower() not in ("0", "false", "no", "off")
+    return env_str("HALO_GDN_CUTEDSL", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 def _cutedsl_force_enabled() -> bool:
-    return os.environ.get("HALO_GDN_CUTEDSL_FORCE", "0").strip().lower() in ("1", "true", "yes", "on")
+    return env_str("HALO_GDN_CUTEDSL_FORCE", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 @dataclass(frozen=True)
@@ -48,6 +43,27 @@ class CuteDSLGdnCapabilities:
 
 _CAPABILITY_CACHE: dict[tuple[str, int | None, torch.dtype, int, int, int, int], CuteDSLGdnCapabilities] = {}
 _COMPILED_PAIR_CACHE: dict[tuple[int | None, torch.dtype, int, int, int, int, int], tuple[Any, Any]] = {}
+
+
+@dataclass(frozen=True)
+class GdnReferenceImplementations:
+    """Persistent GDN implementations used by CuTeDSL capability probes."""
+
+    build_partition_plan: Callable[..., Any]
+    affine_fwd: Callable[..., Any]
+    affine_bwd: Callable[..., Any]
+    triton_fwd: Callable[..., Any]
+    triton_bwd: Callable[..., Any]
+    max_chunks: int
+
+
+_reference_impl: GdnReferenceImplementations | None = None
+
+
+def register_gdn_reference_implementations(reference: GdnReferenceImplementations) -> None:
+    """Register the persistent GDN implementations used by the capability probe."""
+    global _reference_impl
+    _reference_impl = reference
 
 
 def clear_cutedsl_gdn_cache() -> None:
@@ -607,12 +623,8 @@ def _verify_cutedsl_parity(
     device: torch.device,
 ) -> tuple[bool, str]:
     """Verify dense (partial last chunk) AND packed-varlen fwd+bwd parity across 2 distinct-buffer calls each."""
-    from halo.kernels.gdn_persistent import (  # noqa: PLC0415
-        _GDN_SINGLE_PASS_MAX_CHUNKS,
-        _gdn_affine_bwd_dhu_eager,
-        _gdn_affine_fwd_h_eager,
-        build_partition_plan,
-    )
+    if _reference_impl is None:
+        raise RuntimeError("persistent GDN reference implementations are not registered")
 
     tol = _CUTEDSL_PARITY_TOL_BF16 if dtype == torch.bfloat16 else _CUTEDSL_PARITY_TOL_FP16
     scale = k_dim**-0.5
@@ -626,14 +638,14 @@ def _verify_cutedsl_parity(
     for case_name, seq_len, cu_vals in cases:
         cu_t = torch.tensor(cu_vals, device=device, dtype=torch.int64) if cu_vals is not None else None
         cu_cpu = torch.tensor(cu_vals, dtype=torch.int64) if cu_vals is not None else None
-        plan = build_partition_plan(
+        plan = _reference_impl.build_partition_plan(
             batch_size=1,
             seq_len=seq_len,
             cu_seqlens=cu_t,
             cu_seqlens_cpu=cu_cpu,
             chunk_indices=None,
             device=device,
-            max_chunks_per_part=_GDN_SINGLE_PASS_MAX_CHUNKS,
+            max_chunks_per_part=_reference_impl.max_chunks,
         )
         # Run 2 calls on distinct buffers to verify dynamic pointer rebinding.
         for call_idx in range(2):
@@ -665,8 +677,8 @@ def _verify_cutedsl_parity(
                     g[:, t0:t1, :] = torch.cumsum(g_step[:, t0:t1, :], dim=1)
             g = g.to(device=device)
 
-            h_ref, vn_ref, _, _ = _gdn_affine_fwd_h_eager(k, w, u, g, plan)
-            dh_ref, dv_ref = _gdn_affine_bwd_dhu_eager(q, k, w, g, do, dv_local, scale, plan, None, None)
+            h_ref, vn_ref, _, _ = _reference_impl.affine_fwd(k, w, u, g, plan)
+            dh_ref, dv_ref = _reference_impl.affine_bwd(q, k, w, g, do, dv_local, scale, plan, None, None)
 
             h_out = torch.empty((plan.total_chunks, num_v, k_dim, v_dim), device=device, dtype=dtype)
             vn_out = torch.empty_like(u)
@@ -704,21 +716,17 @@ def _benchmark_cutedsl_vs_triton(
     iters: int = 4,
 ) -> tuple[float, float]:
     """Compare CUDA-event median latency (ms) of CuTeDSL vs Triton single-pass ``fwd_h + bwd_dhu``."""
-    from halo.kernels.gdn_persistent import (  # noqa: PLC0415
-        _GDN_SINGLE_PASS_MAX_CHUNKS,
-        _run_persistent_bwd_dhu_triton,
-        _run_persistent_fwd_h_triton,
-        build_partition_plan,
-    )
+    if _reference_impl is None:
+        raise RuntimeError("persistent GDN benchmark implementations are not registered")
 
-    plan = build_partition_plan(
+    plan = _reference_impl.build_partition_plan(
         batch_size=1,
         seq_len=seq_len,
         cu_seqlens=None,
         cu_seqlens_cpu=None,
         chunk_indices=None,
         device=device,
-        max_chunks_per_part=_GDN_SINGLE_PASS_MAX_CHUNKS,
+        max_chunks_per_part=_reference_impl.max_chunks,
     )
     q = torch.randn((1, seq_len, num_k, k_dim), device=device, dtype=dtype) * 0.2
     k = torch.randn((1, seq_len, num_k, k_dim), device=device, dtype=dtype) * 0.2
@@ -753,8 +761,8 @@ def _benchmark_cutedsl_vs_triton(
         bwd_launcher(q, k, w, g, do, dv_local, dh_buf, dv_buf, plan.part_meta, plan.bwd_pass1_ids, scale)
 
     def _run_triton_step():
-        _run_persistent_fwd_h_triton(k, w, u, g, plan)
-        _run_persistent_bwd_dhu_triton(q, k, w, g, do, dv_local, scale, plan, None, None)
+        _reference_impl.triton_fwd(k, w, u, g, plan)
+        _reference_impl.triton_bwd(q, k, w, g, do, dv_local, scale, plan, None, None)
 
     return _measure(_run_cutedsl_step), _measure(_run_triton_step)
 
@@ -798,6 +806,9 @@ def probe_cutedsl_gdn_capabilities(
             return _store(CuteDSLGdnCapabilities(available=False, reason=f"capability_error:{exc}"))
         if major != 9:
             return _store(CuteDSLGdnCapabilities(available=False, reason=f"non_hopper_sm{major}"))
+
+    if _reference_impl is None:
+        return CuteDSLGdnCapabilities(available=False, reason="persistent_gdn_reference_not_registered")
 
     candidate_bvs = [32]
     if v_dim % 64 == 0:
@@ -878,7 +889,7 @@ def probe_cutedsl_gdn_capabilities(
             last_reason = f"slower_bv{bv}:cutedsl={cute_ms:.3f}ms>=triton={triton_ms:.3f}ms"
 
     if best is not None:
-        _LOGGER.info(
+        logger.info(
             "CuTeDSL SM90 persistent GDN enabled (H=%d HV=%d K=%d V=%d BV=%d: %.3f ms vs %.3f ms Triton)",
             num_k,
             num_v,
@@ -890,7 +901,7 @@ def probe_cutedsl_gdn_capabilities(
         )
         return _store(best)
 
-    _LOGGER.info(
+    logger.info(
         "CuTeDSL SM90 persistent GDN fallback to Triton (H=%d HV=%d K=%d V=%d): %s",
         num_k,
         num_v,

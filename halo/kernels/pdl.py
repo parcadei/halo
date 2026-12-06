@@ -1,14 +1,4 @@
-"""Fail-closed Hopper (SM90+) Triton Programmatic Dependent Launch (PDL) helper.
-
-Uses Triton 3.6's built-in ``tl.extra.cuda.gdc_wait()`` and ``tl.extra.cuda.gdc_launch_dependents()``
-primitives with ``launch_pdl=True`` on ``cuLaunchKernelEx``. Inside CUDA 13 stream capture
-(``torch.cuda.graph``), the driver records ``cudaLaunchAttributeProgrammaticStreamSerialization``
-automatically without manual graph-node patching.
-
-Controlled by ``HALO_TRITON_PDL`` (default enabled). Always fails closed to ``False`` on CPU,
-ROCm, pre-SM90 GPUs, ``TRITON_INTERPRET=1``, missing Triton intrinsics, active CUDA graph capture
-before probing, or any compile/launch probe error.
-"""
+"""Capability probing and launch options for Triton programmatic dependent launch."""
 
 from __future__ import annotations
 
@@ -17,6 +7,8 @@ import os
 from typing import Any
 
 import torch
+
+from halo.env import env_str
 
 try:
     import triton
@@ -43,7 +35,7 @@ if triton is not None:
 
 
 def _env_disabled(name: str) -> bool:
-    raw = os.environ.get(name)
+    raw = env_str(name)
     if raw is None:
         return False
     return raw.strip().lower() in ("0", "false", "no", "off")

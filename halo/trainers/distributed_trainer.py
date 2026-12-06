@@ -37,6 +37,7 @@ from halo.model_loading.parallel.peft_setup import (
     verify_adapters_trainable,
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
+from halo.models.families.qwen3_5 import register_qwen_gradient_patch
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
@@ -101,9 +102,12 @@ from halo.trainers.parallelism.grad_sync import GradientSyncMixin
 from halo.trainers.parallelism.mode_setup import ModeSetupMixin, reject_unsynced_trainable_params
 from halo.trainers.parallelism.pipeline_rules import reject_pp_named_optimizer
 from halo.trainers.parallelism.pipeline_trainer import PipelineTrainerMixin
+from halo.trainers.parallelism.qwen_gradients import install_qwen_gradients
 from halo.trainers.parallelism.tp_leader import TPLeaderBroadcastMixin
 
 logger = logging.getLogger(__name__)
+
+register_qwen_gradient_patch(install_qwen_gradients)
 
 # Peak-allocated device fraction: a rank this close to full after the first optimizer step OOMs on a later backward.
 MEMORY_MARGIN_WARN_RATIO = 0.92

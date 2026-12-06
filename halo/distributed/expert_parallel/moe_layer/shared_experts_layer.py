@@ -15,6 +15,8 @@ class EPSharedExpertsMoELayerBase(EPMoELayerBase):
     input. A subclass supplies ``route_tokens_to_experts`` over the fp32 router logits, or overrides
     :meth:`_route_hidden_states`, :meth:`_router_logits` (LFM-2) or :meth:`_shared_expert_output` (Qwen3.5)."""
 
+    has_ep_shared_expert = True
+
     SUPPORTS_BIAS_BALANCING = True
 
     def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:

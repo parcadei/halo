@@ -23,6 +23,7 @@ from transformers.models.qwen3 import modeling_qwen3 as qwen3_modeling
 
 import halo.trainers.parallelism.grad_clipping as gc_mod
 import halo.trainers.parallelism.grad_sync as gs_mod
+from halo.distributed.expert_parallel.moe_layer import grad_sync as ep_grad_sync
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPSharedExpertsMoELayerBase
 from halo.kernels.partial_rope import (
     _supports_triton_gated_attn,
@@ -58,6 +59,7 @@ from halo.models.families.qwen3_5 import (
 from halo.models.gradient_checkpointing import RecomputeScope, _stack
 from halo.models.moe.router_logits import honors_router_logits_flag
 from halo.optimizers.adamw_bf16 import AdamWBF16
+from halo.trainers.parallelism import qwen_gradients
 from tests.common.repo import probe_findings
 
 _INTERPRET_MARKER = "QWEN35_KERNELS_MISMATCHES:"
@@ -1403,9 +1405,9 @@ def test_is_plain_uniform_causal_batch_and_split_sandwich_shared_expert_parity()
 
 def test_patch_grad_norm_and_expert_divide_hooks_and_guards(monkeypatch: pytest.MonkeyPatch):
     # Ensure hooks are installed idempotently.
-    qwen3_5._patch_grad_norm_and_expert_divide()
-    assert getattr(gc_mod.local_grad_norm_sq, qwen3_5._FUSED_GRAD_NORM_ATTR, False)
-    assert getattr(gs_mod.GradientSyncMixin._run_deferred_grad_sweep, qwen3_5._DEFER_EXPERT_DIV_ATTR, False)
+    qwen_gradients.install_qwen_gradients()
+    assert getattr(gc_mod.local_grad_norm_sq, qwen_gradients._FUSED_GRAD_NORM_ATTR, False)
+    assert getattr(gs_mod.GradientSyncMixin._run_deferred_grad_sweep, qwen_gradients._DEFER_EXPERT_DIV_ATTR, False)
 
     torch.manual_seed(101)
     p_exp = nn.Parameter(torch.randn(32, dtype=torch.float32))
@@ -1461,16 +1463,16 @@ def test_patch_grad_norm_and_expert_divide_hooks_and_guards(monkeypatch: pytest.
 
     trainer = _DummyTrainer()
     # Eligible single-group EP=8 defers divisor to AdamWBF16 and scales only expert norm^2 by (1/8)^2!
-    assert qwen3_5._qwen3_5_deferrable_expert_optimizer(trainer, ep_cfg, [p_exp], 8) is opt
+    assert qwen_gradients._qwen3_5_deferrable_expert_optimizer(trainer, ep_cfg, [p_exp], 8) is opt
     # Non-power-of-two divisor (6) or external pre-optimizer callback must refuse cleanly!
-    assert qwen3_5._qwen3_5_deferrable_expert_optimizer(trainer, ep_cfg, [p_exp], 6) is None
+    assert qwen_gradients._qwen3_5_deferrable_expert_optimizer(trainer, ep_cfg, [p_exp], 6) is None
 
     class _ExtCb(TrainerCallback):
         def on_pre_optimizer_step(self, args, state, control, **kwargs):
             return control
 
     trainer.callback_handler.callbacks = [_ExtCb()]
-    assert qwen3_5._qwen3_5_deferrable_expert_optimizer(trainer, ep_cfg, [p_exp], 8) is None
+    assert qwen_gradients._qwen3_5_deferrable_expert_optimizer(trainer, ep_cfg, [p_exp], 8) is None
     trainer.callback_handler.callbacks = []
 
     monkeypatch.setattr(gc_mod, "current_device", lambda: torch.device("cpu"))
@@ -1529,7 +1531,7 @@ def test_run_qwen3_5_ep_moe_overlap_uses_split_sandwich_only_outside_recompute_s
 
     moe = _MockEPMoE()
     x = _as_fake_cuda(torch.zeros((1, 64, 32), dtype=torch.bfloat16))
-    monkeypatch.setattr(qwen3_5, "_SHARED_OVERLAP_ENABLED", False)
+    monkeypatch.setattr(_MockEPMoE, "shared_overlap_enabled", False)
     monkeypatch.setattr(qwen3_5, "supports_qwen3_5_sonic_moe", lambda m, f: True)
     monkeypatch.setattr(
         qwen3_5,
@@ -1566,7 +1568,7 @@ def test_coalesced_ep_allreduce_bucketing_monotonic_order_and_exact_parity(monke
     ``should_sync_gradients()=False``, and produces exact ``SUM / divisor`` parity across FP32 & BF16 params."""
     monkeypatch.setenv("HALO_COALESCED_EP_ALLREDUCE", "1")
     sync_flag = [True]
-    monkeypatch.setattr(qwen3_5, "should_sync_gradients", lambda: sync_flag[0])
+    monkeypatch.setattr(ep_grad_sync, "should_sync_gradients", lambda: sync_flag[0])
 
     removed_old: list[int] = []
 
@@ -1633,7 +1635,7 @@ def test_coalesced_ep_allreduce_bucketing_monotonic_order_and_exact_parity(monke
         flat_buf.mul_(4.0)  # net scale = 4/8 = 0.5x so we verify exact scaling!
         return types.SimpleNamespace(wait=lambda: None)
 
-    coord = qwen3_5.install_coalesced_ep_allreduce(backbone, layers_per_bucket=4, all_reduce_fn=_mock_all_reduce)
+    coord = ep_grad_sync.install_coalesced_ep_allreduce(backbone, layers_per_bucket=4, all_reduce_fn=_mock_all_reduce)
     assert coord is not None
     assert len(removed_old) == 32
     # 8 layers / 4 layers per bucket = 2 chunks × 2 dtypes (bf16 + fp32) = 4 coalesced buckets (down from 32 hooks!).
@@ -1643,7 +1645,7 @@ def test_coalesced_ep_allreduce_bucketing_monotonic_order_and_exact_parity(monke
     sync_flag[0] = False
     x = torch.randn(2, 8)
     backbone(x).sum().backward()
-    qwen3_5.flush_coalesced_ep_allreduce(backbone)
+    ep_grad_sync.flush_coalesced_ep_allreduce(backbone)
     assert len(ar_calls) == 0
     ref_grads = [p.grad.clone() for ly in backbone.layers for _, p in ly.mlp._dp_averaged_named_params()]
     for ly in backbone.layers:
@@ -1653,7 +1655,7 @@ def test_coalesced_ep_allreduce_bucketing_monotonic_order_and_exact_parity(monke
     # 2. Sync microstep: all 32 params coalesced into 4 FP32 AllReduce calls with exact 4/8 = 0.5x scaling!
     sync_flag[0] = True
     backbone(x).sum().backward()
-    qwen3_5.flush_coalesced_ep_allreduce(backbone)
+    ep_grad_sync.flush_coalesced_ep_allreduce(backbone)
     assert len(ar_calls) == 4
     assert all(dt == torch.float32 for _, dt in ar_calls)
     for ref_g, (_, p) in zip(

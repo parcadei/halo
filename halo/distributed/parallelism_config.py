@@ -3,7 +3,10 @@ stages and TP/CP/expert-TP reduce ``data_parallel_size`` within each."""
 
 import logging
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Optional, get_args
+
+import torch.distributed as dist
 
 from halo.distributed import group_layout
 from halo.distributed.context_parallel.config import CPConfig
@@ -23,10 +26,13 @@ from halo.distributed.parallelism_rules import (
 )
 from halo.kernels.lowp.spec import LowpPrecision, LowpSpec
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
+from halo.models.tape_sac import register_tape_sac_all_reduce_max
 from halo.runtime.consensus import refusal_text, reject_across_ranks, reject_divergent_settings
 from halo.runtime.ranks import get_global_rank, get_global_world_size, get_local_world_size, is_global_main_process
 
 logger = logging.getLogger(__name__)
+
+register_tape_sac_all_reduce_max(partial(dist.all_reduce, op=dist.ReduceOp.MAX))
 
 
 @dataclass

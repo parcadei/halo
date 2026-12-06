@@ -1,34 +1,7 @@
-"""Hopper SM90 rowwise FP8 (``torch.float8_e4m3fn``) dense SwiGLU MLP GEMMs.
-
-Uses PyTorch's native ``torch._scaled_mm(..., out_dtype=torch.bfloat16, use_fast_accum=True)``
-with FP32 row/column scales for ``gate_proj``, ``up_proj``, and ``down_proj`` in both forward
-and backward (``dX`` and ``dW``). ``use_fast_accum=True`` unlocks Hopper's full FP8 WGMMA
-Tensor Core throughput (opt-out via ``HALO_SM90_ROWWISE_FP8_FAST_ACCUM=0`` for FP32 promotion
-across K-tiles).
-
-Design invariants:
-  * Enabled by default; set ``HALO_SM90_ROWWISE_FP8=0`` to opt out.
-  * Token-count gate: defaults to ``T >= 8192`` (``HALO_SM90_ROWWISE_FP8_MIN_TOKENS=8192``) so
-    small token counts stay on cuBLAS + PDL.
-  * Strict layer protection: applies only to interior dense MLP layers
-    ``layer_idx in [keep_first_layers, num_layers - keep_last_layers - 1]`` (default ``[3, N-4]``).
-    Attention, norms, embeddings, LM head, vision towers, and the protected layers stay
-    in exact BF16/FP32.
-  * Fused forward ``SwiGLU + rowwise FP8 quantize`` (``_fused_swiglu_quant_fp8_kernel``) writes
-    ``(act_fp8, act_scale)`` directly from ``(gate, up)`` in one pass without materializing a
-    ``[T, I]`` BF16 intermediate.
-  * Zero-copy 128-bit vectorized Triton tiled transpose-quantize (``_colwise_fp8_quant_kernel``
-    and ``_fused_swiglu_colwise_quant_fp8_kernel``) for ``dX`` and ``dW`` inputs, eliminating
-    PyTorch ``.t().contiguous()`` HBM copies and eager FP32 backward intermediates. Zero host
-    syncs, CUDA-graph capture safe.
-  * Shared-input quantization: ``x`` is quantized once for ``gate_proj`` + ``up_proj`` forward,
-    and ``x.t()`` is quantized once for ``dW_gate`` + ``dW_up`` backward. ``act`` is recomputed
-    in backward rather than saved, avoiding extra ``[T, I]`` activation VRAM.
-"""
+"""Rowwise FP8 GEMMs and fused quantization for dense SwiGLU MLPs on Hopper."""
 
 from __future__ import annotations
 
-import os
 from threading import local
 from typing import Any
 
@@ -36,7 +9,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from halo.env import env_flag, env_non_negative_int
+from halo.env import env_flag, env_non_negative_int, env_str
 
 try:
     import triton
@@ -130,7 +103,7 @@ def sm90_rowwise_fp8_min_tokens() -> int:
 
 def sm90_rowwise_fp8_backward_mode() -> str:
     """Backward precision mode: ``'fp8'`` (dX + dW in FP8), ``'dgrad'`` (dX FP8, dW BF16), or ``'bf16'``."""
-    raw = os.environ.get(_BWD_ENV_VAR, "fp8").strip().lower()
+    raw = env_str(_BWD_ENV_VAR, "fp8").strip().lower()
     return raw if raw in _VALID_BWD_MODES else "fp8"
 
 

@@ -113,6 +113,8 @@ Every training script parses these. `reset_sinks`, `train_sinks` and `text_only_
 
 Read from the environment (not the YAML); set in the launch command / `.env`. Toolkit knobs plus the third-party variables a run sets or depends on. A toolkit boolean takes `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off` in any case; another value warns once and keeps the default, as a malformed number does. The image-baked CuTe DSL variables are in [Docker](../infrastructure/docker.md#baked-in-environment-variables), the Liger RoPE pin in [Liger Kernels](../optimization/liger-kernels.md#kernel-implementation), and third-party credentials (`WANDB_API_KEY`, `HF_TOKEN`, `OPENAI_API_KEY`, the web-search backend keys) in [Dev Environment](../contributing/development-environment.md).
 
+Some kernel switches keep their own parsing. Where a row lists specific disabling values, other values leave the switch on.
+
 | Variable | Default | Description |
 |---|---|---|
 | `DIST_SHARED_FILESYSTEM` | `1` | Umbrella for both sides: `1` = shared FS (only global rank 0 writes downloads/checkpoints); `0` = per-node local disk (each node's local rank 0 writes). Must be identical on every rank — the flags select the coordination scope, so `init_distributed()` broadcasts rank 0's *resolved* values for all three and warns any rank whose env disagreed. See [Filesystem Handling](../data/filesystem-handling.md). |
@@ -142,6 +144,38 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_FLA_L2NORM_FIXED_NB` | off | `1` launches FLA's q/k l2norm kernels (gated-delta-rule modules holding `head_k_dim`) with a constant `NB` and drops `NB` from their autotune key, so one compiled kernel and one tuned config serve every row count ([Qwen3.5](../models/qwen3_5.md)). Raises at load where the locked FLA's kernels no longer look like that. Read at load, by `apply_fla_launch_options`. |
 | `HALO_EP_SHARED_OVERLAP` | off | `1` runs the shared-expert FFN on a side stream concurrent with the routed dispatch all-to-all (shared-expert families only; GPT-OSS, Qwen3 MoE, LFM-2, Gemma 4 and Zaya have none). See [DeepEP](../infrastructure/deepep.md). |
 | `HALO_QWEN3_5_EP_PREQUEUE_SHARED` | on | `0` restores dispatch-first submission for the Qwen3.5 BF16 EP8 Split-Sandwich path. The first shared-expert half must contain no more than 2,048 rows. See [DeepEP](../infrastructure/deepep.md#how-the-toolkit-drives-it). |
+| `HALO_ADAMW_CUDA_GRAPH` | on | `0` disables CUDA graph capture of eligible single-GPU AdamWBF16 steps. |
+| `HALO_BACKBONE_CUDA_GRAPH` | on | `0` disables whole-backbone graph capture with cross-entropy outside the graph. Requires static full-layer graphs. |
+| `HALO_BF16_EXPERT_WEIGHT_CACHE` | on | `0` disables the version-keyed cache of BF16 casts of FP32 expert weights. |
+| `HALO_COALESCED_EP_ALLREDUCE` | on | `0` retains per-parameter reduction hooks for replicated Qwen3.5 EP parameters instead of coalescing them into asynchronous buckets. |
+| `HALO_DEFER_EXPERT_DIVIDE` | on | `0` leaves eligible Qwen EP gradient division in the backward sweep instead of deferring it to AdamWBF16. |
+| `HALO_DENSE_SWIGLU_QUACK_EVT` | on | `0` disables QuACK GEMM epilogues for dense SwiGLU. The enabled path requires QuACK and a supported GPU. |
+| `HALO_DENSE_SWIGLU_QUACK_MIN_TOKENS` | `8192` | Minimum flattened token count for dense SwiGLU QuACK epilogues. A malformed integer raises. |
+| `HALO_EP_SHARED_DUAL_STREAM` | on | `0`, `false`, or `off` disables the Qwen3.5 EP shared-expert side stream. |
+| `HALO_EP_SHARED_SPLIT_SANDWICH` | on | `0`, `false`, or `off` disables splitting the shared expert's work around routed work in the Qwen3.5 EP dual-stream path. |
+| `HALO_FUSED_GRAD_NORM` | on | `0` disables the fused local squared gradient norm for eligible CUDA shards. |
+| `HALO_GDN_CUTEDSL` | on | `0` disables the Hopper CuTe DSL gated delta recurrence. |
+| `HALO_GDN_CUTEDSL_FORCE` | off | `1` allows the CuTe DSL recurrence when it passes parity checks but loses the startup speed comparison. |
+| `HALO_GDN_MAX_CHUNKS_PER_PART` | auto | Positive integer override for the number of gated delta chunks per partition. Other values keep automatic sizing. |
+| `HALO_GDN_PERSISTENT` | on | `0`, `false`, or `off` disables the Qwen3.5 persistent gated delta path. |
+| `HALO_MONOLITHIC_CUDA_GRAPH` | on | `0` disables whole-model forward, loss, and backward graph capture. Requires static full-layer graphs. |
+| `HALO_MONOLITHIC_CUDA_GRAPH_MAX_TOKENS` | `4096` | Positive integer token limit for monolithic graph capture. Other values keep the default. |
+| `HALO_QWEN3_5_QUACK` | on | `0` disables QuACK grouped GEMMs in the Qwen3.5 SonicMoE path. |
+| `HALO_QWEN3_5_SONIC_MOE` | on | `0` disables the Qwen3.5 SonicMoE expert compute path. |
+| `HALO_QWEN3_5_SPLIT_SANDWICH` | on | `0` disables the Qwen3.5 EP path that splits shared-expert work around asynchronous dispatch and combine. |
+| `HALO_SC_LORA` | off | `1` enables sparse-complement dropout for eligible packed LoRA branches. |
+| `HALO_SC_LORA_MAX_P` | `0.15` | Dropout probability limit for sparse-complement LoRA. Values outside the open interval from 0 to 1 keep the default. |
+| `HALO_SM90_ROWWISE_FP8` | on | `0` disables rowwise FP8 GEMMs for eligible dense SwiGLU layers. |
+| `HALO_SM90_ROWWISE_FP8_BWD` | `fp8` | Backward GEMM precision: `fp8` uses FP8 for input and weight gradients, `dgrad` uses FP8 for input gradients only, and `bf16` uses BF16 for both. |
+| `HALO_SM90_ROWWISE_FP8_FAST_ACCUM` | on | `0` disables fast accumulation in rowwise FP8 GEMMs. |
+| `HALO_SM90_ROWWISE_FP8_MIN_TOKENS` | `8192` | Minimum flattened token count for rowwise FP8 dense SwiGLU. |
+| `HALO_STATIC_CUDA_GRAPHS` | on | `0` disables static CUDA graphs for eligible decoder and backbone paths. |
+| `HALO_STATIC_CUDA_GRAPHS_FULL_LAYER` | on | `0` disables full-layer graph capture, including dense causal attention. |
+| `HALO_STEP_PIPE_EXPERT_ADAMW` | on | `0` disables step-boundary pipelining of local EP expert AdamWBF16 updates. |
+| `HALO_TAPESAC_OFFLOAD` | on | `0` disables pinned host offload of gated delta states under TapeSAC. |
+| `HALO_TAPE_SAC` | on | `0` disables TapeSAC selective activation checkpointing. |
+| `HALO_TAPE_SAC_BUDGET_FRAC` | auto | Overrides the TapeSAC device-memory budget fraction. Values from `0.25` through `0.95` are accepted. |
+| `HALO_TRITON_PDL` | on | `0` disables Triton programmatic dependent launch. The enabled path still requires a successful runtime probe. |
 | `HALO_PACKED_LORA_FUSED_DX` | on | `0` keeps the separate adapter input-gradient matmul and mask/add kernels. Applies to the BF16 rank-64 Qwen3 packed LoRA path on Hopper. See [Qwen3 dense](../models/qwen3.md#qwen3-dense). |
 | `HALO_CAUSAL_BATCH_METADATA` | off | `1` prepares target metadata in the single-GPU Qwen3 SFT collator. See [Qwen3 dense](../models/qwen3.md#qwen3-dense). |
 | `HALO_ADAMW_REUSE_LAUNCH_PLAN` | off | `1` reuses the fixed geometry rows of an AdamWBF16 staging slot. See [Fused launch](../optimization/bf16-optimizer.md#fused-launch). |

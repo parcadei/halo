@@ -6,7 +6,6 @@ import ctypes
 import functools
 import logging
 import math
-import os
 import struct
 import weakref
 from collections import defaultdict
@@ -19,7 +18,16 @@ import triton.language as tl
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 
-from halo.env import env_flag
+from halo.env import env_flag, env_str
+from halo.models.expert_updates import (
+    flush_model_pipelined_optimizers as flush_model_pipelined_optimizers,
+)
+from halo.models.expert_updates import (
+    flush_pipelined_optimizer,
+)
+from halo.models.expert_updates import (
+    wait_pipelined_expert_module as wait_pipelined_expert_module,
+)
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -96,13 +104,13 @@ _pipelined_opt_streams: dict[int, torch.cuda.Stream] = {}
 
 def step_pipelined_expert_adamw_enabled() -> bool:
     """Opt-out switch for step-boundary layer-pipelined local EP expert AdamW overlap."""
-    raw = os.environ.get("HALO_STEP_PIPE_EXPERT_ADAMW", "1").strip().lower()
+    raw = env_str("HALO_STEP_PIPE_EXPERT_ADAMW", "1").strip().lower()
     return raw not in {"0", "false", "off", "no"}
 
 
 def adamw_cuda_graph_enabled() -> bool:
     """Opt-out switch for single-GPU static CUDA Graph capture of fused AdamWBF16 launches."""
-    raw = os.environ.get("HALO_ADAMW_CUDA_GRAPH", "1").strip().lower()
+    raw = env_str("HALO_ADAMW_CUDA_GRAPH", "1").strip().lower()
     return raw not in {"0", "false", "off", "no"}
 
 
@@ -1343,32 +1351,6 @@ class _CapturedAdamGraph:
         torch.autograd.graph.increment_version(self.all_params)
 
 
-def _flush_weak_opt(opt_ref: weakref.ref) -> None:
-    opt = opt_ref()
-    if opt is not None:
-        opt.flush_pipelined_steps()
-
-
-def wait_pipelined_expert_module(module: torch.nn.Module) -> None:
-    """Fence ``current_stream`` on any in-flight step-boundary pipelined expert AdamW update for ``module``."""
-    info = getattr(module, "_halo_pipelined_opt", None)
-    if info is None:
-        return
-    opt_ref, stage_idx = info
-    opt = opt_ref()
-    if opt is not None:
-        opt.wait_pipelined_layer(stage_idx)
-
-
-def flush_model_pipelined_optimizers(model: torch.nn.Module) -> None:
-    """Drain every in-flight step-boundary pipelined expert AdamW update attached to ``model``."""
-    refs = getattr(model, "_halo_pipelined_opt_refs", None)
-    if not refs:
-        return
-    for opt_ref in refs:
-        _flush_weak_opt(opt_ref)
-
-
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     """bf16 and fp32 CUDA params take fused multi-tensor Triton steps (eager with ``use_triton=False`` or off CUDA),
     packing up to 256 tensors per launch on sm_90/100/103 and one elsewhere."""
@@ -2318,7 +2300,7 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
                     refs = []
                     model._halo_pipelined_opt_refs = refs
                 refs.append(opt_ref)
-                model.register_state_dict_pre_hook(lambda *_a, _r=opt_ref, **_kw: _flush_weak_opt(_r))
+                model.register_state_dict_pre_hook(lambda *_a, _r=opt_ref, **_kw: flush_pipelined_optimizer(_r))
                 if is_global_main_process():
                     logger.info(
                         f"✓ AdamWBF16 step-boundary pipelining armed for {n_pipe}/{len(ep_layer_params)} "

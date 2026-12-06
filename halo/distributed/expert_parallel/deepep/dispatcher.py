@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
 import sys
 import weakref
@@ -19,6 +20,7 @@ from halo.distributed.expert_parallel.deepep.backends import (
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
+from halo.distributed.expert_parallel.deepep.settings import DEEPEP_NUM_QPS
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
 from halo.runtime.ranks import is_global_main_process
@@ -28,6 +30,14 @@ logger = logging.getLogger(__name__)
 # Dispatchers holding a claim, which teardown drops. Weak, so it follows each rank's garbage collector and never
 # decides which buffers are freed or in what order.
 _live_dispatchers: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+
+
+@functools.lru_cache(maxsize=1)
+def _deep_ep_topk_idx_dtype() -> torch.dtype | None:
+    try:
+        return deep_ep().topk_idx_t
+    except Exception:
+        return None
 
 
 def _deterministic_dispatch() -> bool:
@@ -152,6 +162,8 @@ class DeepEPDispatcher:
     """One MoE layer's token dispatcher. At ``ep_size <= 1`` every expert is local (and DeepEP cannot run), so dispatch
     and combine are the identity and no backend is built."""
 
+    num_qps = int(DEEPEP_NUM_QPS)
+
     def __init__(self, ep_config: EPConfig, num_experts: int, hidden_dim: int):
         self.ep_config = ep_config
         self.num_experts = num_experts
@@ -174,6 +186,11 @@ class DeepEPDispatcher:
                 "See agent-docs/infrastructure/deepep.md for installation instructions."
             )
         self.backend = build_ep_backend(self, ep_config.ep_buffer_backend)
+
+    @property
+    def topk_idx_dtype(self) -> torch.dtype | None:
+        """Return DeepEP's native routing-index dtype for kernel-side async calls."""
+        return _deep_ep_topk_idx_dtype()
 
     def dispatch(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, *, owner: nn.Module):
         """Dispatch tokens to their experts' ranks →

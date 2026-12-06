@@ -1,34 +1,8 @@
-"""SM90 fused CuTeDSL QuACK epilogues for dense 2D SwiGLU MLP forward and adjoint backward.
-
-Operates directly on standard PyTorch ``nn.Linear`` weight layouts (``gate_proj.weight [I, H]``,
-``up_proj.weight [I, H]``, ``down_proj.weight [H, I]``) with zero weight repacking and full
-FSDP2 / checkpoint / CUDA-graph compatibility:
-  * Forward split-FC1 (``dense_fc1_gate_swiglu_mod`` / ``dense_fc1_gate_swiglu_nod_mod``):
-    computes ``up = X @ W_up^T`` via cuBLAS, then runs ``gate = X @ W_gate^T`` fused with
-    ``postact = silu(gate) * up`` consuming ``C = up`` in SM90 WGMMA epilogue registers.
-    In no-grad / remat mode, ``dense_fc1_gate_swiglu_nod_mod`` writes only ``postact`` to ``D``
-    (zero HBM write of ``gate``).
-  * Activation VRAM reduction: ``postact`` (``[T, I]``) is NOT saved for backward; only
-    ``(x, gate, up, w_gate, w_up, w_down)`` are saved.
-  * Backward dX2 (``dense_dx2_dswiglu_full_mod`` / ``dense_dx2_dswiglu_noact_mod``):
-    computes ``acc = dO @ W_down`` in FP32 WGMMA accumulators, reads ``C = gate`` and
-    ``TileLoad("up") = up``, evaluates exact ``dSwiGLU(gate, up, acc)``, and emits
-    ``D = dgate``, ``TileStore("dup") = dup``, and (when ``dW_down`` is needed)
-    recomputed ``TileStore("postact") = silu(gate) * up`` in one persistent SM90 WGMMA pass
-    (eliminating the ``d_act`` HBM round-trip and standalone Triton backward launch).
-
-Controlled by ``HALO_DENSE_SWIGLU_QUACK_EVT`` (default enabled when QuACK is installed on SM90+).
-Every compiled plan is fail-closed gated by:
-  1. Multi-call distinct-buffer, 4x dynamic-M expansion, and strided-input parity checks against
-     an FP32 reference.
-  2. Live CUDA-event median-us micro-benchmarking against the cuBLAS + Triton baseline.
-  3. CUDA-graph capture + replay verification (``torch.cuda.graph``).
-"""
+"""QuACK GEMM epilogues for dense SwiGLU forward and backward on Hopper."""
 
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -36,7 +10,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from halo.runtime.ranks import is_global_main_process
+from halo.env import env_str
+from halo.log import is_main_logging_process
 
 try:
     from halo.kernels.fused_glu import GluCombine as _GluCombine
@@ -164,7 +139,7 @@ def _verify_cuda_graph_capture_ok(device: torch.device, fn: Any) -> bool:
 
 def dense_swiglu_quack_evt_enabled() -> bool:
     """Opt-out switch for SM90 dense SwiGLU QuACK epilogues (enabled by default when QuACK is installed)."""
-    raw = os.environ.get(_ENV_VAR)
+    raw = env_str(_ENV_VAR)
     if raw is None:
         return True
     return raw.strip().lower() not in ("0", "false", "no", "off")
@@ -783,7 +758,7 @@ def get_dense_swiglu_quack_bundle(
     )
     if not bundle.any_active:
         _BUNDLE_CACHE[key] = None
-        if key not in _BUNDLE_LOGGED and is_global_main_process():
+        if key not in _BUNDLE_LOGGED and is_main_logging_process():
             _BUNDLE_LOGGED.add(key)
             logger.info(
                 "Dense SwiGLU QuACK EVT inactive on %s (H=%d, I=%d): %s",
@@ -794,7 +769,7 @@ def get_dense_swiglu_quack_bundle(
             )
         return None
     _BUNDLE_CACHE[key] = bundle
-    if key not in _BUNDLE_LOGGED and is_global_main_process():
+    if key not in _BUNDLE_LOGGED and is_main_logging_process():
         _BUNDLE_LOGGED.add(key)
         logger.info(
             "Dense SwiGLU QuACK EVT active on %s (H=%d, I=%d): %s",
@@ -1044,7 +1019,7 @@ def try_fused_dense_swiglu_mlp(
         return None
     # Below 8192 tokens, cuBLAS + PDL beats 128x192 pingpong wave occupancy; at >=8192 tokens
     # QuACK EVT wins both throughput (+4.0% at 4k x 6) and activation memory (-33.5 GiB).
-    min_tokens = int(os.environ.get("HALO_DENSE_SWIGLU_QUACK_MIN_TOKENS", "8192"))
+    min_tokens = int(env_str("HALO_DENSE_SWIGLU_QUACK_MIN_TOKENS", "8192"))
     if x.numel() // int(x.shape[-1]) < min_tokens:
         return None
 

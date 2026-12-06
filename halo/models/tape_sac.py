@@ -15,13 +15,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 import torch.utils.checkpoint
 from accelerate.state import GradientState
 
+from halo.env import env_str
 from halo.models.gradient_checkpointing import _declares_non_reentrant, in_backward_pass
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
@@ -74,15 +74,28 @@ _TIER_0_EXTRA_GAIN_WITH_H = 0.75
 _TIER_0_EXTRA_GAIN_NO_H = 0.12
 
 _local = threading.local()
+_all_reduce_max: Callable[[torch.Tensor], None] | None = None
+
+
+def register_tape_sac_all_reduce_max(reduce: Callable[[torch.Tensor], None]) -> None:
+    """Supply the in-place world MAX collective used by distributed calibration."""
+    global _all_reduce_max
+    _all_reduce_max = reduce
+
+
+def _require_all_reduce_max() -> Callable[[torch.Tensor], None]:
+    if _all_reduce_max is None:
+        raise RuntimeError("TapeSAC requires register_tape_sac_all_reduce_max before multi-rank training.")
+    return _all_reduce_max
 
 
 def _env_disabled() -> bool:
-    raw = os.environ.get("HALO_TAPE_SAC", "1").strip().lower()
+    raw = env_str("HALO_TAPE_SAC", "1").strip().lower()
     return raw in {"0", "false", "off", "no"}
 
 
 def _env_offload_enabled() -> bool:
-    raw = os.environ.get("HALO_TAPESAC_OFFLOAD", "1").strip().lower()
+    raw = env_str("HALO_TAPESAC_OFFLOAD", "1").strip().lower()
     return raw not in {"0", "false", "off", "no"}
 
 
@@ -123,7 +136,7 @@ def compute_host_offload_cap_bytes(mem_available_bytes: int | None = None, local
 
 
 def _env_budget_fraction() -> float | None:
-    raw = os.environ.get("HALO_TAPE_SAC_BUDGET_FRAC", "").strip()
+    raw = env_str("HALO_TAPE_SAC_BUDGET_FRAC", "").strip()
     if not raw:
         return None
     try:
@@ -886,7 +899,7 @@ def _world_consensus_snapshot(
     device: torch.device,
 ) -> CalibrationSnapshot:
     """One world-uniform ``all_reduce(MAX)`` across all ranks so FSDP2/EP ranks pick an identical plan."""
-    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() <= 1:
+    if not is_multi_rank_run():
         return CalibrationSnapshot(
             peak=local.peak,
             head_phase_peak=local.head_phase_peak,
@@ -922,7 +935,7 @@ def _world_consensus_snapshot(
         dtype=torch.int64,
         device=device,
     )
-    dist.all_reduce(vec, op=dist.ReduceOp.MAX)
+    _require_all_reduce_max()(vec)
     vals = [int(v) for v in vec.tolist()]
     w_peak = vals[0]
     w_head = vals[1]
@@ -1183,10 +1196,10 @@ class TapeSACController:
         cur_tokens = batch_size * seq_len
         cal_tokens = max(self.snapshot.cal_tokens, 1)
 
-        if self._variable_seqlen and dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
-            t_vec = torch.tensor([cur_tokens], dtype=torch.int64, device=device)
-            dist.all_reduce(t_vec, op=dist.ReduceOp.MAX)
-            eff_tokens = int(t_vec.item())
+        if self._variable_seqlen and is_multi_rank_run():
+            token_count = torch.tensor([cur_tokens], dtype=torch.int64, device=device)
+            _require_all_reduce_max()(token_count)
+            eff_tokens = int(token_count.item())
         else:
             eff_tokens = cur_tokens
 
@@ -1290,7 +1303,7 @@ class TapeSACController:
             return hidden_states
 
         active_plan = self._resolve_active_plan(layers, batch_size, seq_len, hidden_states.device)
-        single_rank = not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() <= 1
+        single_rank = not is_multi_rank_run()
         emergency_limit = (
             int(self.snapshot.total_device_bytes * EMERGENCY_ALLOC_FRACTION)
             if (single_rank and self.snapshot is not None and self.snapshot.total_device_bytes > 0)
@@ -1436,7 +1449,7 @@ class TapeSACController:
             return call_orig()
 
         active_plan = self._resolve_active_plan(layers, batch_size, seq_len, device)
-        single_rank = not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() <= 1
+        single_rank = not is_multi_rank_run()
         emergency_limit = (
             int(self.snapshot.total_device_bytes * EMERGENCY_ALLOC_FRACTION)
             if (single_rank and self.snapshot is not None and self.snapshot.total_device_bytes > 0)

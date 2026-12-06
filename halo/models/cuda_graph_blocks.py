@@ -1,18 +1,9 @@
-"""OOM-proof static-shape Tier-0 CUDA Graph runner for decoder-layer subgraphs outside variable-length FlashAttention.
-
-In packed SFT training, only FlashAttention reads variable per-batch ``cu_seqlens``. Every surrounding projection,
-RMSNorm, RoPE, SwiGLU, LoRA adapter, and residual add operates on fixed ``[B, S, H]`` shapes. Capturing each layer's
-pre-attention (Subgraph A) and post-attention+MLP (Subgraph B) blocks in a single lifetime-isomorphic 2-phase pass
-(``fwd 0..2L-1`` keeping saved activations alive, then ``bwd 2L-1..0`` releasing them in reverse order over one shared
-``graph_pool_handle``) collapses ~2,200 Python/CUDA kernel launches per step into ``4L`` graph replays with zero extra
-peak activation VRAM, fresh GPU-seeded Philox LoRA dropout masks every step, and automatic eager fallback on shape
-changes, distributed/DTensor parameters, hooks, eval, or capture errors."""
+"""CUDA graph capture and replay for decoder blocks and model backbones."""
 
 from __future__ import annotations
 
 import contextlib
 import logging
-import os
 import threading
 import time
 import weakref
@@ -20,12 +11,12 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 
+from halo.env import env_str
 from halo.kernels.packed_lora import lora_graph_seed_context
 from halo.models.causal_batch import build_causal_device_header, causal_batch_metadata_enabled
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
@@ -35,13 +26,13 @@ _tls = threading.local()
 
 def static_cuda_graphs_enabled() -> bool:
     """Opt-out switch for Tier-0 static-shape decoder-layer CUDA Graphs (enabled by default)."""
-    raw = os.environ.get("HALO_STATIC_CUDA_GRAPHS", "1").strip().lower()
+    raw = env_str("HALO_STATIC_CUDA_GRAPHS", "1").strip().lower()
     return raw not in {"0", "false", "off", "no"}
 
 
 def static_cuda_graphs_full_layer_enabled() -> bool:
     """Opt-out switch for full-layer chained CUDA Graphs (capturing dense causal FlashAttention inside each layer)."""
-    raw = os.environ.get("HALO_STATIC_CUDA_GRAPHS_FULL_LAYER", "1").strip().lower()
+    raw = env_str("HALO_STATIC_CUDA_GRAPHS_FULL_LAYER", "1").strip().lower()
     return raw not in {"0", "false", "off", "no"}
 
 
@@ -53,7 +44,7 @@ def monolithic_cuda_graph_enabled() -> bool:
     """Opt-out switch for 2-graph monolithic Fwd+CE / Bwd execution on small/medium single-GPU LoRA regimes."""
     if not (static_cuda_graphs_enabled() and static_cuda_graphs_full_layer_enabled()):
         return False
-    raw = os.environ.get("HALO_MONOLITHIC_CUDA_GRAPH", "1").strip().lower()
+    raw = env_str("HALO_MONOLITHIC_CUDA_GRAPH", "1").strip().lower()
     return raw not in {"0", "false", "off", "no"}
 
 
@@ -61,13 +52,13 @@ def backbone_cuda_graph_enabled() -> bool:
     """Opt-out switch for 2-graph backbone (``embed -> L layers -> norm`` Fwd / Bwd) with eager compacted CE."""
     if not (static_cuda_graphs_enabled() and static_cuda_graphs_full_layer_enabled()):
         return False
-    raw = os.environ.get("HALO_BACKBONE_CUDA_GRAPH", "1").strip().lower()
+    raw = env_str("HALO_BACKBONE_CUDA_GRAPH", "1").strip().lower()
     return raw not in {"0", "false", "off", "no"}
 
 
 def monolithic_cuda_graph_max_tokens() -> int:
     """Maximum ``batch_size * seq_len`` eligible for monolithic Fwd+CE / Bwd capture (default 4096)."""
-    raw = os.environ.get("HALO_MONOLITHIC_CUDA_GRAPH_MAX_TOKENS")
+    raw = env_str("HALO_MONOLITHIC_CUDA_GRAPH_MAX_TOKENS")
     if raw is not None:
         try:
             parsed = int(raw.strip())
@@ -116,7 +107,7 @@ def _is_single_gpu_plain_model(
     allow_input_grad_hook_modules: Sequence[nn.Module] = (),
 ) -> bool:
     """Strictly restrict static CUDA Graphs to single-GPU non-FSDP2/non-EP/non-DTensor/hook-free models."""
-    if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+    if is_multi_rank_run():
         return False
     allowed_ids = {id(m) for m in allow_input_grad_hook_modules}
     for layer in layers:
