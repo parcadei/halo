@@ -516,15 +516,13 @@ def _uses_fused_softcap_ce(
         or not _has_no_hooks(head)
     ):
         return False
-    compute_dtype = head.weight.dtype
-    if compute_dtype not in FUSED_CE_DTYPES:
+    if head.weight.dtype not in FUSED_CE_DTYPES:
         return False
     dev_type = head.weight.device.type
-    if dev_type in ("cuda", "cpu") and torch.is_autocast_enabled(dev_type):
-        compute_dtype = torch.get_autocast_dtype(dev_type)
-    # The fused head softcaps in FP32, but the reference rounds each operation to the logit dtype.
-    return compute_dtype in FUSED_CE_DTYPES and (
-        compute_dtype == torch.float32 or get_config_field(config, "final_logit_softcapping") is None
+    return not (
+        dev_type in ("cuda", "cpu")
+        and torch.is_autocast_enabled(dev_type)
+        and torch.get_autocast_dtype(dev_type) not in FUSED_CE_DTYPES
     )
 
 
