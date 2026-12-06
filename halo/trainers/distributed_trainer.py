@@ -26,6 +26,7 @@ from halo.model_loading.liger.dispatch import (
     trl_reapplication_config,
     warn_if_flce_unreachable,
 )
+from halo.model_loading.parallel.family_patches import configure_parallel_family_patches
 from halo.model_loading.parallel.frozen_models import (
     PREFERENCE_REFERENCE_ALTERNATIVES,
     ReferenceAlternatives,
@@ -37,6 +38,7 @@ from halo.model_loading.parallel.peft_setup import (
     verify_adapters_trainable,
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
+from halo.models.families.gemma4 import register_gemma4_trainer_patch
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
@@ -96,6 +98,7 @@ from halo.trainers.parallelism.adapter_rules import (
     reject_unsaved_grown_vocabulary,
 )
 from halo.trainers.parallelism.ep_layers import EPLayersMixin, apply_checkpointing_args, resolve_use_reentrant
+from halo.trainers.parallelism.gemma4_gradients import patch_gemma4_gradients
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
 from halo.trainers.parallelism.grad_sync import GradientSyncMixin
 from halo.trainers.parallelism.mode_setup import ModeSetupMixin, reject_unsynced_trainable_params
@@ -104,6 +107,8 @@ from halo.trainers.parallelism.pipeline_trainer import PipelineTrainerMixin
 from halo.trainers.parallelism.tp_leader import TPLeaderBroadcastMixin
 
 logger = logging.getLogger(__name__)
+
+register_gemma4_trainer_patch(patch_gemma4_gradients)
 
 # Peak-allocated device fraction: a rank this close to full after the first optimizer step OOMs on a later backward.
 MEMORY_MARGIN_WARN_RATIO = 0.92
@@ -373,6 +378,7 @@ class DistributedTrainerMixin(
         config = self.parallelism_config
         self._restore_trl_overrides()
         model_config = getattr(self.model, "config", None)
+        configure_parallel_family_patches(model_config)
         if self.POLICY_GRADIENT_LOSS and model_config is not None:
             warn_if_flce_unreachable(model_config, type(self).__name__)
         if is_global_main_process():

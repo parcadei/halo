@@ -152,11 +152,27 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK` | `8192` | Cross-node (Gin) dispatch payload ceiling, tokens/rank. Above the measured ~8k boundary an EFA proxy-GIN dispatch wedges instead of erroring (receive counts never arrive; Xid 109→43), so `reject_unsupported_model` refuses a declared budget above it at load, before any weight is read, and the dispatcher re-checks at buffer sizing. `0` disables, and a negative warns and keeps the default; raise only after validating end-to-end on your fabric. Intra-node dispatch is unaffected. Rank-uniform, refused at startup when ranks differ. Read in `halo/distributed/expert_parallel/deepep/capacity.py`. See [DeepEP → AWS EFA](../infrastructure/deepep.md#expert-parallelism-over-aws-efa). |
 | `HALO_GEMMA4_DENSE_BEFORE_COUNTS` | on | `0` queues the dense branch after DeepEP's host receive-count poll on the Gemma 4 async ElasticBuffer path. Does not affect device counts. |
 | `HALO_GEMMA4_DEVICE_RECV_COUNTS` | off | `1` tries [device-owned receive counts](../models/gemma4.md#device-owned-receive-counts) for Gemma 4 BF16 EP. Every rank in the EP group must qualify. |
+| `HALO_GEMMA4_SONIC_MOE` | on | `0` disables the Gemma 4 SonicMoE path. |
+| `HALO_GEMMA4_SONIC_QUACK` | on | `0` disables QuACK grouped GEMMs in Gemma 4 SonicMoE. |
+| `HALO_GEMMA4_QUACK_CONFIG` | `auto` | Hopper grouped GEMM selection. Set `grouped_mm` to use PyTorch grouped GEMMs or name a supported QuACK tile to pin it. |
+| `HALO_GEMMA4_QUACK_EPILOGUE` | on | `0`, `false`, `no`, or `off` disables fused QuACK GeGLU epilogues on eligible Hopper runs. Other values, including blank, keep them enabled. |
+| `HALO_GEMMA4_SPLIT_SANDWICH` | off | Uses token-halved dense-MLP overlap instead of full-token phase splitting when at least two tokens are present. Any nonblank value other than `0`, `false`, `no`, or `off` requests it. |
 | `HALO_TRITON_PDL` | on | `0` disables programmatic dependent launch for Gemma 4 SonicMoE Triton kernels. On SM90 and newer, kernel warm-up probes support before capture. |
 | `HALO_SM90_FP8_MOE` | off | `1` tries [FP8 grouped projections](../models/gemma4.md#hopper-fp8-expert-projections) for Gemma 4 on Hopper. Read during kernel warm-up. |
+| `HALO_SM90_ROWWISE_FP8` | off | `1` tries rowwise FP8 GEMMs for eligible dense MLPs with BF16 inputs on SM90 or newer. |
+| `HALO_SM90_ROWWISE_FP8_BWD` | `fp8` | Dense MLP backward precision: `fp8` for input and weight gradients, `dgrad` for input gradients only, or `bf16` for both. An unrecognized value uses `fp8`. |
+| `HALO_SM90_ROWWISE_FP8_FAST_ACCUM` | on | `0` disables fast accumulation in rowwise FP8 GEMMs. |
+| `HALO_SM90_ROWWISE_FP8_MIN_TOKENS` | `8192` | Minimum flattened token count for the dense rowwise FP8 path. Nonnegative integer. |
 | `HALO_ADAMW_STABLE_LAUNCH_PLAN` | on | `0` repacks gradient offsets and seeds on every [fused AdamWBF16 launch](../optimization/bf16-optimizer.md#fused-launch). Does not change the program cap. |
 | `HALO_ADAMW_PIPE_MAX_PROGRAMS` | `0` (uncapped) | Caps the number of programs per pipelined expert optimizer launch when positive. |
 | `HALO_STATIC_CUDA_GRAPHS_FSDP` / `HALO_STATIC_CUDA_GRAPHS_LIVE_WEIGHTS` | off / on | Opt Gemma 4 FSDP2 into local CUDA graph replay with the first flag. The second opts out of live weights: `0` uses the graph runner's static weight copies. See [Gemma 4](../models/gemma4.md#ep-layer). |
+| `HALO_STATIC_CUDA_GRAPHS` | on | `0` disables static CUDA Graph capture and replay for Gemma 4 dense decoder sub-blocks. |
+| `HALO_STATIC_CUDA_GRAPHS_MAX_TOKENS` | `4096` | Maximum batch size times sequence length for static CUDA Graph capture. A nonpositive value removes the token cap. |
+| `HALO_TAPE_SAC` | on | `0` disables Gemma 4 selective activation checkpointing and its memory-budget planning. |
+| `HALO_TAPE_SAC_OFFLOAD` | on | `0` disables pinned-host activation offload for Gemma 4 selective checkpointing. |
+| `HALO_FUSED_GRAD_NORM` | on | `0` uses the trainer's original local squared gradient norm instead of the fused path installed by Gemma 4. |
+| `HALO_DEFER_EXPERT_DIVIDE` | on | `0` runs expert gradient division in the gradient sweep rather than deferring it to AdamWBF16 on eligible Gemma 4 EP runs. |
+| `HALO_STEP_PIPELINED_EXPERT_OPT` | on | `0` disables pipelined AdamWBF16 expert updates. |
 | `HALO_PP_FUSED_HEAD_LOSS` | `1` | Fold `lm_head` + cross-entropy into the last pipeline stage's forward in token chunks, so the `[microbatch, seq, vocab]` logits plane never exists. Applies only to the causal-LM pipeline contract; `0` restores the logits path. Read only under [pipeline parallelism](../parallelism/pipeline-parallelism.md). |
 | `EP_DISABLE_GIN` / `EP_SUPPRESS_NCCL_CHECK` | backend-set / `1` | DeepEP-owned. The elastic backend sets `EP_DISABLE_GIN` once per process before its first buffer build (`0` across NVLink domains, `1` within one) and honors an explicit value, a blank one reading as unset. `EP_SUPPRESS_NCCL_CHECK` is latched at `import deep_ep`, so it must be in the process environment (both images bake it), and suppresses DeepEP's duplicate-NCCL-runtime guard, which the NGC image's HPC-X `libnccl-net` transport plugin trips. Documented in [DeepEP](../infrastructure/deepep.md). |
 | `HALO_LOWP_WEIGHT_CACHE` | `1` | `0` disables the per-step cache of each weight's quantized round-trip, re-quantizing it on every forward. |

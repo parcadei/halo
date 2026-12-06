@@ -1,29 +1,4 @@
-"""OOM-proof 0-sensitive-path 5-tier selective activation checkpointing & PCIe Gen5 offload (TapeSAC) for Gemma 4.
-
-Supports two automatic modes with zero edits to sensitive trainer/distributed paths:
-
-1. **GC-On Mode** (all decoder layers start with ``gradient_checkpointing=True``):
-   Calibrates on Steps 1-2 at full ``TIER_F`` (``+0 B`` extra memory), synchronizes telemetry across all ranks via one
-   ``dist.all_reduce(MAX)`` collective, and solves a deterministic 5-tier Pareto knapsack under a strict VRAM budget
-   (``<= 0.72`` total device memory for EP, ``<= 0.80`` for dense, with a ``>= max(10 GiB, 14%)`` headroom floor):
-
-     - ``TIER_0``:       Full uncheckpointed layer in HBM (``0`` recompute, ``0`` PCIe traffic).
-     - ``TIER_OFFLOAD``: Uncheckpointed layer with slack-bounded async PCIe Gen5 pinned-host activation offload +
-                         1-layer backward lookahead prefetch (``0`` recompute, ``~80%`` lower layer HBM).
-     - ``TIER_1``:       Sub-block checkpoint dense ``mlp`` only (``use_reentrant=False``; ``0`` DeepEP/MoE/FA3 recompute).
-     - ``TIER_2``:       Sub-block checkpoint routed ``experts`` via scoped ``_gradient_checkpointing_func``
-                         (keeps ``RecomputeScope`` DeepEP replay intact; ``0`` attention/dense-MLP recompute).
-     - ``TIER_F``:       Full whole-layer checkpointing via ``scoped_checkpoint_func`` (``+0 B`` extra memory).
-
-2. **Defensive GC-Off Mode** (all decoder layers start with ``gradient_checkpointing=False``, e.g., ``ep2.yaml``):
-   Monitors live HBM growth across the first 2 layers on Step 1 (or when sequence tokens grow past ``max_safe_tokens``)
-   and predicts full-model peak VRAM across all ``L`` layers with one world-uniform ``dist.all_reduce(MAX)``:
-     - If predicted peak fits safely (``<= 0.85 * total_vram``, e.g., ``4096x1``), stays 100% inert (``0`` overhead,
-       ``0`` extra CUDA streams, ``0`` collectives on Steps 2+).
-     - If predicted peak would OOM (e.g., ``8k``/``16k``/``32k``/``batch=max``), dynamically engages ``TIER_OFFLOAD``
-       (slack-bounded by measured PCIe BW and ``min(25% MemAvailable / local_world_size, 32 GiB)`` host RAM) and
-       scoped ``TIER_F`` fallback on remaining layers ``2..L-1`` BEFORE Step 1 OOMs, then locks the plan for Steps 2+.
-"""
+"""Selective activation checkpointing and host offload for Gemma 4 decoder layers."""
 
 from __future__ import annotations
 
@@ -34,12 +9,12 @@ import os
 import re
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 from transformers.modeling_layers import GradientCheckpointingLayer
 
@@ -48,7 +23,7 @@ from halo.models.gradient_checkpointing import in_backward_pass, scoped_checkpoi
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.unwrapping import base_transformers_model
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +76,7 @@ _DEFENSIVE_BASE_DRIFT_BYTES = 1 * (1024**3)
 _DEFENSIVE_MAX_PRE_OPT_RECHECKS = 8
 
 _pcie_bw_cache: dict[int, float] = {}
+_tape_sac_rank_max: Callable[[list[int], torch.device], list[int]] | None = None
 _MEMAVAILABLE_RE = re.compile(r"^MemAvailable:\s+(\d+)\s+kB", re.MULTILINE)
 
 
@@ -823,12 +799,18 @@ def _resolve_token_count(input_ids: torch.Tensor | None, inputs_embeds: torch.Te
     return 0
 
 
+def set_tape_sac_rank_max(rank_max: Callable[[list[int], torch.device], list[int]]) -> None:
+    """Supply the world MAX collective used to agree on activation budget inputs."""
+    global _tape_sac_rank_max
+    _tape_sac_rank_max = rank_max
+
+
 def _world_max_int64(values: list[int], device: torch.device) -> list[int]:
-    if not (dist.is_initialized() and dist.get_world_size() > 1):
+    if not is_multi_rank_run():
         return values
-    vec = torch.tensor(values, dtype=torch.int64, device=device)
-    dist.all_reduce(vec, op=dist.ReduceOp.MAX)
-    return [int(v) for v in vec.tolist()]
+    if _tape_sac_rank_max is None:
+        raise RuntimeError("TapeSAC needs a rank MAX collective for multi-rank training. Load through Halo's parallel loader.")
+    return _tape_sac_rank_max(values, device)
 
 
 def _infer_ep_and_sonic(layers: list[GradientCheckpointingLayer]) -> tuple[int, bool]:
@@ -1501,7 +1483,6 @@ __all__ = [
     "ActivationOffloadEngine",
     "DEFENSIVE_GC_OFF_FRACTION",
     "DENSE_BUDGET_FRACTION",
-    "EP_BUDGET_FRACTION",
     "MAX_FRAG_OVERHEAD_FRACTION",
     "MIN_HEADROOM_BYTES",
     "MIN_HEADROOM_FRACTION",

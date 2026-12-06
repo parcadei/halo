@@ -3692,9 +3692,10 @@ def test_gemma4_fused_grad_norm_pool_reuse_and_deferred_expert_divide(monkeypatc
     as2 = adam_pool.acquire(16)
     assert as2 is as1 and adam_allocs[0] == 1
 
-    # 5. End-to-end 0-sensitive hook verification (_patch_grad_norm_and_expert_divide) on Gemma4 vs non-Gemma4 trainers.
+    # 5. Verify gradient patches on Gemma 4 and non-Gemma 4 trainers.
     import halo.trainers.parallelism.grad_clipping as gc_mod  # noqa: PLC0415
     import halo.trainers.parallelism.grad_sync as gs_mod  # noqa: PLC0415
+    from halo.trainers.parallelism.gemma4_gradients import patch_gemma4_gradients  # noqa: PLC0415
 
     orig_attrs = (
         gc_mod.local_grad_norm_sq,
@@ -3704,7 +3705,7 @@ def test_gemma4_fused_grad_norm_pool_reuse_and_deferred_expert_divide(monkeypatc
         gs_mod.GradientSyncMixin._run_deferred_grad_sweep,
     )
     try:
-        gemma4_family._patch_grad_norm_and_expert_divide()
+        patch_gemma4_gradients()
 
         class _MockTrainer(gc_mod.GradientClippingMixin, gs_mod.GradientSyncMixin):
             def __init__(self, model_type: str, w_exp: nn.Parameter, w_den: nn.Parameter, opt: AdamWBF16):

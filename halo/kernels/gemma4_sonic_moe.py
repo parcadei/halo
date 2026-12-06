@@ -1,27 +1,6 @@
-"""SonicMoE exact-adjoint grouped MoE kernels, QuACK SM90 2-warpgroup ping-pong grouped GEMM dispatch, 256-row
-bucketed scratch arena, and 4/4 Dense-MLP Split-Sandwich DeepEP overlap for Gemma 4.
+"""Grouped Gemma 4 MoE kernels with an exact-adjoint backward.
 
-Replaces the baseline per-op autograd chain (``MoEGatherPermute -> grouped_mm -> GeGLU -> grouped_mm ->
-MoEWeightedUnpermute``) with unified autograd functions implementing the exact SonicMoE adjoint identity
-(arXiv:2512.14080, Appendix C) with zero token-rounding approximations:
-
-  - Forward saves only ``recv_x`` and ``gate_up`` (dropping ``sorted_tokens``, ``gated``, and ``down_out``), cutting
-    MoE activation memory by ~73% and HBM traffic proportionally.
-  - Backward computes the unscaled ``dA_tilde = dO[tok] @ W2^T``, then in one fused Triton pass recomputes
-    ``A = gelu_tanh(gate) * up`` in registers to produce exact ``ds = <dA_tilde, A>``, ``A_prime = s * A``, and
-    ``dH = dGeGLU(s * dA_tilde, gate, up)`` without ever materializing ``dY = s * dO[tok]``.
-  - Under Expert Parallelism, ``_Gemma4ParallelFFNFunction`` executes a 4/4 Dense-MLP Split-Sandwich strictly on
-    ``default_stream`` + DeepEP's ``comm_stream`` (zero 3rd side stream, eliminating ~18 GiB of extra caching-allocator
-    pool fragmentation): forward overlaps ``dispatch_async || dense_mlp[:T//2]`` and ``combine_async ||
-    dense_mlp[T//2:]``; backward overlaps ``combine_bwd_async || dense_mlp_bwd[T//2:]`` and ``dispatch_bwd_async ||
-    (fc2_dW + fc1_dW + dense_mlp_bwd[:T//2])`` with in-place weight-grad accumulation.
-  - Reusable 256-row bucketed ``_MoEScratchArena`` eliminates per-layer caching-allocator segment splitting on
-    transient sorted MoE and dense-MLP buffers without enabling ``expandable_segments`` (which breaks DeepEP IPC).
-  - Dispatches grouped GEMMs through ``quack.gemm_interface.gemm(..., tuned=False, config=best_2wg_cfg)`` using a
-    pruned SM90 2-warpgroup ping-pong/cooperative ``GemmConfig`` micro-selector (and optional ``gemm_gated`` /
-    ``gemm_dgated`` fused ``geglu`` WGMMA epilogue), guarded by a mandatory 2-call distinct-buffer + empty-expert
-    runtime probe and automatic fallback to ``F.grouped_mm``.
-"""
+Includes grouped GEMM selection, scratch reuse, and dense/expert overlap."""
 
 from __future__ import annotations
 
@@ -31,17 +10,16 @@ import functools
 import importlib
 import inspect
 import logging
-import os
 from collections.abc import Callable
 from dataclasses import dataclass
+from types import ModuleType
 from typing import Any
 from weakref import WeakKeyDictionary
 
 import torch
 import torch.nn.functional as F
 
-from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
-from halo.env import env_flag
+from halo.env import env_flag, env_str, parse_flag
 from halo.kernels.gemma4_quack_epilogue import (
     Gemma4QuackEpilogueBundle,
     resolve_gemma4_quack_epilogue,
@@ -105,6 +83,23 @@ _device_count_epoch_cache: dict[tuple[Any, ...], tuple[bool, tuple[range, range]
 _moe_scratch_arenas: dict[int, _MoEScratchArena] = {}
 
 
+_deepep_capacity_generation: Callable[[], int] | None = None
+_deepep_qps = 0
+_load_deep_ep: Callable[[], ModuleType] | None = None
+
+
+def configure_sonic_deepep(
+    *, capacity_generation: Callable[[], int], num_qps: int, load_deep_ep: Callable[[], ModuleType]
+) -> None:
+    """Bind DeepEP's forward epoch, transport settings, and lazy extension loader."""
+    global _deepep_capacity_generation, _deepep_qps, _load_deep_ep
+    if _load_deep_ep is not load_deep_ep:
+        _deepep_topk_idx_dtype_cached.cache_clear()
+    _deepep_capacity_generation = capacity_generation
+    _deepep_qps = num_qps
+    _load_deep_ep = load_deep_ep
+
+
 def sonic_moe_enabled() -> bool:
     """Opt-out switch for Gemma 4 SonicMoE exact-adjoint routing (on by default)."""
     return env_flag("HALO_GEMMA4_SONIC_MOE", True)
@@ -117,7 +112,7 @@ def sonic_quack_enabled() -> bool:
 
 def _quack_config_override() -> str:
     """Optional SM90 QuACK config override via ``HALO_GEMMA4_QUACK_CONFIG`` (``auto``, ``grouped_mm``, or tile name)."""
-    return os.environ.get("HALO_GEMMA4_QUACK_CONFIG", "auto").strip()
+    return env_str("HALO_GEMMA4_QUACK_CONFIG", "auto").strip()
 
 
 def _should_split_dense_mlp(n_tok: int, dispatcher: Any, ep_size: int | None = None) -> bool:
@@ -129,9 +124,9 @@ def _should_split_dense_mlp(n_tok: int, dispatcher: Any, ep_size: int | None = N
     and zero halved cuBLAS M. Set ``HALO_GEMMA4_SPLIT_SANDWICH=1`` to force legacy token-halved splitting.
     """
     del dispatcher, ep_size
-    raw = os.environ.get("HALO_GEMMA4_SPLIT_SANDWICH")
+    raw = env_str("HALO_GEMMA4_SPLIT_SANDWICH")
     if raw is not None and raw.strip() != "":
-        return raw.strip().lower() not in ("0", "false", "no", "off") and n_tok >= 2
+        return parse_flag(raw) is not False and n_tok >= 2
     return False
 
 
@@ -4873,20 +4868,14 @@ def _is_legacy_backend(backend: Any) -> bool:
     )
 
 
-@functools.lru_cache(maxsize=1)
 def _deepep_num_qps() -> int:
-    try:
-        from halo.distributed.expert_parallel.deepep.settings import DEEPEP_NUM_QPS  # noqa: PLC0415
-
-        return int(DEEPEP_NUM_QPS)
-    except Exception:
-        return 0
+    return _deepep_qps
 
 
 def _deepep_comm_num_sms(backend: Any) -> int:
     """Resolve DeepEP comm SM count, honoring a positive ``HALO_DEEPEP_NUM_SMS`` cap when set."""
     resolved = int(backend._resolved_num_sms)
-    raw = os.environ.get("HALO_DEEPEP_NUM_SMS")
+    raw = env_str("HALO_DEEPEP_NUM_SMS")
     if raw is not None and raw.strip() != "":
         try:
             override = int(raw.strip())
@@ -4899,10 +4888,10 @@ def _deepep_comm_num_sms(backend: Any) -> int:
 
 @functools.lru_cache(maxsize=1)
 def _deepep_topk_idx_dtype_cached() -> torch.dtype | None:
+    if _load_deep_ep is None:
+        return None
     try:
-        from halo.distributed.expert_parallel.deepep.backends import deep_ep  # noqa: PLC0415
-
-        return deep_ep().topk_idx_t
+        return _load_deep_ep().topk_idx_t
     except Exception:
         return None
 
@@ -4987,7 +4976,7 @@ def _agree_device_counts(
     backend = dispatcher.backend
     hidden, intermediate = x.shape[-1], w2.shape[1]
     ep_size = dispatcher.ep_size
-    gen = int(capacity_scope.generation)
+    gen = _deepep_capacity_generation() if _deepep_capacity_generation is not None else 0
     capturing = bool(torch.cuda.is_current_stream_capturing()) if x.is_cuda else False
     epoch_key: tuple[Any, ...] | None = None
     if gen > 0:

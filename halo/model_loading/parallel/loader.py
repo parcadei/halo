@@ -26,6 +26,7 @@ from halo.model_loading.model_preparation import (
 )
 from halo.model_loading.parallel.cp import load_cp_model, load_ep_cp_model
 from halo.model_loading.parallel.ep import load_ep_model
+from halo.model_loading.parallel.family_patches import configure_parallel_family_patches
 from halo.model_loading.parallel.load_rules import (
     reject_ep_without_family,
     reject_random_init_tables,
@@ -147,6 +148,7 @@ def _resolve_run_attention(
 
     # Gemma 4 builds `sdpa_flex_sliding` for `sdpa` and Inkling 2 runs `inkling2_relative_flex`, whose FlexAttention
     # graphs warm_attention_kernels compiles on every rank before training.
+    configure_parallel_family_patches(model_config)
     return apply_family_patches(model_config, attn_implementation)
 
 

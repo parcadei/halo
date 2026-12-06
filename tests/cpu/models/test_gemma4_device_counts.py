@@ -384,6 +384,7 @@ def test_device_count_route_is_exact_with_poisoned_capacity_tail(monkeypatch, re
 def test_device_count_epoch_cache_hits_and_invalidates_on_generation_bump(monkeypatch, dispatch_candidate):
     dispatcher, x, w1, w2 = dispatch_candidate
     monkeypatch.setattr(sonic, "_device_count_epoch_cache", {})
+    monkeypatch.setattr(sonic, "_deepep_capacity_generation", lambda: capacity_scope.generation)
     monkeypatch.setattr(capacity_scope, "generation", 1)
     votes = []
     peer_veto = False

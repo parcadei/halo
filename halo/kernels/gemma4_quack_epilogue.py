@@ -1,37 +1,25 @@
-"""SM90 fused CuTeDSL QuACK epilogues for Gemma 4 tanh-GeGLU MoE forward and adjoint backward.
-
-Operates directly on Gemma 4's native concatenated ``[gate, up]`` weight and activation layout without mutating
-model parameter layouts or breaking FSDP2/checkpoint compatibility:
-  * Forward split-FC1 (``gemma4_fc1_up_mod`` + ``gemma4_fc1_gate_geglu_mod``): runs ``up = X[A_idx] @ W1_up``
-    directly into ``gate_up[:, M:]`` (zero ``index_select``) followed by ``gate = X[A_idx] @ W1_gate`` fused with
-    ``postact = gelu_tanh_approx(gate) * up`` consuming ``C = gate_up[:, M:]`` in WGMMA epilogue registers.
-  * Backward dX2 (``gemma4_dgeglu_concat_moe_mod``): computes ``acc = dO[A_idx] @ W2^T``, reads zero-copy
-    ``C = gate_up[:, :M]`` and ``TileLoad("up") = gate_up[:, M:]``, evaluates exact tanh-``dgeglu(gate, up, acc * score)``,
-    and emits ``D = dh[:, :M]``, ``TileStore("dup") = dh[:, M:]``, ``TileStore("postact") = a_prime``, and
-    ``ColVecReduce("dscore") = <out, acc>`` in one persistent SM90 WGMMA kernel (eliminating the ``da_tilde`` HBM
-    round-trip and standalone Triton ``_geglu_tanh_bwd_ds_aprime`` launch).
-
-Every compiled epilogue plan is gated by:
-  1. Multi-call distinct-buffer, 4x dynamic-shape expansion, changing ``stride(0)`` (wire-padded vs contiguous),
-     and empty-expert exact parity checks.
-  2. An exact tanh-vs-erf GeGLU discrimination test rejecting non-tanh GELU variants.
-  3. Startup CUDA-event micro-benchmarking against the unfused QuACK + Triton GeGLU baseline so each fused op
-     activates only when strictly lossless AND strictly faster.
-"""
+"""QuACK grouped GEMMs with fused Gemma 4 GeGLU epilogues on Hopper."""
 
 from __future__ import annotations
 
 import logging
-import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 import torch.nn.functional as F
 
-from halo.runtime.ranks import is_global_main_process
+from halo.env import env_str, parse_flag
 
 logger = logging.getLogger(__name__)
+_log_on_rank: Callable[[], bool] | None = None
+
+
+def set_quack_epilogue_log_filter(should_log: Callable[[], bool]) -> None:
+    """Use the caller's process policy for QuACK diagnostics."""
+    global _log_on_rank
+    _log_on_rank = should_log
 
 # Module-level availability flag and QuACK epilogue bindings (all @gemm_epilogue mods MUST stay module-level so
 # QuACK's disk-cache module_locator resolves them deterministically across processes).
@@ -98,7 +86,7 @@ _SM90_GEMMA4_EPI_TILE_SPECS: tuple[tuple[str, int, int, int, int, bool], ...] = 
 
 def gemma4_quack_epilogue_enabled() -> bool:
     """Opt-out switch for SM90 fused QuACK tanh-GeGLU epilogues (on by default when QuACK epilogues exist)."""
-    return os.environ.get("HALO_GEMMA4_QUACK_EPILOGUE", "1").strip().lower() not in ("0", "false", "no", "off")
+    return parse_flag(env_str("HALO_GEMMA4_QUACK_EPILOGUE", "1")) is not False
 
 
 def supports_gemma4_quack_epilogue(device: torch.device, dtype: torch.dtype) -> bool:
@@ -970,7 +958,7 @@ def resolve_gemma4_quack_epilogue(
     )
     if not bundle.fwd_verified and not bundle.bwd_verified:
         _EPILOGUE_BUNDLE_CACHE[key] = None
-        if key not in _EPILOGUE_LOGGED and is_global_main_process():
+        if key not in _EPILOGUE_LOGGED and (_log_on_rank is None or _log_on_rank()):
             _EPILOGUE_LOGGED.add(key)
             logger.info(
                 "Gemma4 QuACK fused SM90 tanh-GeGLU epilogue inactive on %s (E=%d, H=%d, M=%d): %s",
@@ -982,7 +970,7 @@ def resolve_gemma4_quack_epilogue(
             )
         return None
     _EPILOGUE_BUNDLE_CACHE[key] = bundle
-    if key not in _EPILOGUE_LOGGED and is_global_main_process():
+    if key not in _EPILOGUE_LOGGED and (_log_on_rank is None or _log_on_rank()):
         _EPILOGUE_LOGGED.add(key)
         logger.info(
             "Gemma4 QuACK fused SM90 tanh-GeGLU epilogue active on %s (E=%d, H=%d, M=%d): %s",

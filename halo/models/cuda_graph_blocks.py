@@ -1,33 +1,10 @@
-"""Static-shape subgraph CUDA Graph capture and replay for Gemma 4 dense non-varlen sub-blocks.
-
-Captures the three static dense subgraphs per Gemma 4 decoder layer into per-slot forward/backward CUDA Graphs
-using two isolated ``graph_pool_handle`` pools (``fwd_mempool`` for all forward graphs and ``bwd_mempool`` for all
-backward graphs) with ``retain_graph=True`` and full-step capture keepalive so saved-for-backward activations never
-alias across slots (ZERO attention, ZERO DeepEP, ZERO varlen grouped GEMM inside any graph):
-
-  - **Slot A** (pre-attention): ``input_layernorm -> QKV -> QK-norm+RoPE``
-  - **Slot B** (post-attention + router): ``o_proj -> post_attn_fork_norm -> router.proj -> router_topk_softmax_scale``
-  - **Slot D** (post-FFN merge): ``post_ffn_merge_norm_scale``
-
-Safety invariants:
-  - Opt-out via ``HALO_STATIC_CUDA_GRAPHS=0`` (on by default).
-  - World-uniform consensus via ONE ``dist.all_reduce(MIN)`` / ``MAX`` on ``(eligible, batch_size, seq_len)`` before
-    capture so distributed ranks never diverge or deadlock.
-  - Strict VRAM safety gate: ``free_vram > 2.5 * static_weight_bytes + est_pool_bytes + 12 GiB`` (automatically stays
-    eager on tight memory regimes like ``16k``/``32k`` or low headroom).
-  - FSDP2-safe weight handling: live-weight mode keeps graph arguments on post-unshard storage and disables the
-    island before replay if FSDP2 reallocates that storage; ``HALO_STATIC_CUDA_GRAPHS_LIVE_WEIGHTS=0`` retains the
-    compatibility copy mode and routes exact static-parameter gradients to FSDP2.
-  - Automatic eager fallback on shape change, eval/no_grad, active hooks, gradient checkpointing / offload, or any
-    capture error.
-"""
+"""Static CUDA Graph capture and replay for dense Gemma 4 decoder sub-blocks."""
 
 from __future__ import annotations
 
 import contextlib
 import inspect
 import logging
-import os
 import threading
 import time
 import weakref
@@ -36,11 +13,10 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 
-from halo.env import env_flag
-from halo.runtime.ranks import is_global_main_process
+from halo.env import env_flag, env_str
+from halo.runtime.ranks import get_global_world_size, is_global_main_process, is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +27,7 @@ _DEFAULT_WARMUP_ITERS = 2
 _DEFAULT_MAX_TOKENS = 4096
 
 _tls = threading.local()
+_graph_eligibility_consensus: Callable[[bool, int, int, torch.device], bool] | None = None
 
 
 def static_cuda_graphs_enabled() -> bool:
@@ -88,7 +65,7 @@ def _cuda_graph_ctx(graph: Any, *, stream: Any, pool: Any):
 
 def static_cuda_graphs_max_tokens() -> int:
     """Maximum ``batch * seq_len`` allowed for CUDA Graph capture (default 4096; ``0`` disables the cap)."""
-    raw = os.environ.get("HALO_STATIC_CUDA_GRAPHS_MAX_TOKENS")
+    raw = env_str("HALO_STATIC_CUDA_GRAPHS_MAX_TOKENS")
     if raw is None or not raw.strip():
         return _DEFAULT_MAX_TOKENS
     try:
@@ -248,15 +225,18 @@ def vram_allows_static_cuda_graphs(
     return free_vram_bytes > required
 
 
+def set_graph_eligibility_consensus(consensus: Callable[[bool, int, int, torch.device], bool]) -> None:
+    """Supply the world consensus used at the graph capture gate."""
+    global _graph_eligibility_consensus
+    _graph_eligibility_consensus = consensus
+
+
 def _world_consensus_eligible(eligible: bool, batch_size: int, seq_len: int, device: torch.device) -> bool:
-    """Require every distributed rank to agree on eligibility AND identical ``(batch_size, seq_len)``."""
-    if not (dist.is_initialized() and dist.get_world_size() > 1):
+    if not is_multi_rank_run():
         return eligible
-    lo = torch.tensor([int(eligible), batch_size, seq_len], dtype=torch.int64, device=device)
-    hi = lo.clone()
-    dist.all_reduce(lo, op=dist.ReduceOp.MIN)
-    dist.all_reduce(hi, op=dist.ReduceOp.MAX)
-    return bool(lo[0].item() == 1 and lo[1].item() == hi[1].item() and lo[2].item() == hi[2].item())
+    if _graph_eligibility_consensus is None:
+        raise RuntimeError("CUDA graph capture needs rank consensus. Load through Halo's parallel loader.")
+    return _graph_eligibility_consensus(eligible, batch_size, seq_len, device)
 
 
 def _has_no_hooks(module: nn.Module) -> bool:
@@ -494,7 +474,7 @@ class StaticBlockGraphRunner:
         """Estimate total static weight copy bytes (if FSDP2) and activation pool bytes for Slot A/B/D."""
         weight_bytes = 0
         has_fsdp = any(hasattr(layer, "unshard") for layer in layers)
-        world = dist.get_world_size() if (dist.is_initialized() and has_fsdp) else 1
+        world = get_global_world_size() if has_fsdp else 1
         for layer in layers:
             for attr_path in (
                 ("self_attn", "q_proj", "weight"),

@@ -26,6 +26,7 @@ from halo.model_loading.model_preparation import (
     resolve_auto_model_class,
     resolve_build_config,
 )
+from halo.model_loading.parallel.family_patches import configure_parallel_family_patches
 from halo.model_loading.parallel.model_source import resolve_model_source
 from halo.model_loading.parallel.peft_setup import wraps_in_peft_model
 from halo.model_loading.parallel.whole_model import warm_attention_kernels
@@ -201,6 +202,7 @@ def load_frozen_auxiliary_model(
     config = resolve_build_config(model_name_or_path, revision=revision, trust_remote_code=trust_remote_code)
     sinks_policy = SinksPolicy.from_flags(reset_sinks=reset_sinks)
     backend = resolve_attn_implementation(config, attn_implementation, dtype, sinks_policy=sinks_policy)
+    configure_parallel_family_patches(config)
     resolved_attn = apply_family_patches(config, backend)
     load_kwargs = {
         "config": config,

@@ -1,10 +1,4 @@
-"""Deterministic zero-atomic multi-tensor squared L2 gradient norm in Triton.
-
-PyTorch's ``torch._foreach_norm`` splits large sharded MoE parameter sets into hundreds of small
-``multi_tensor_apply_kernel`` launches per step. Packing up to 256 same-dtype contiguous CUDA shards into one
-binary-searched index table reduces gradient-norm calculation to ~2-3 launches per step with deterministic fp32
-per-program partial sums.
-"""
+"""Fused Triton reduction for the local squared gradient norm."""
 
 from __future__ import annotations
 

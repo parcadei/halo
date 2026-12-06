@@ -18,6 +18,10 @@ from torch import Tensor
 from torch.distributed.tensor import DTensor
 
 from halo.env import env_flag, env_non_negative_int
+from halo.models.expert_update_pipeline import EXPERT_OPT_PIPELINE_ATTR, MODEL_OPT_PIPELINE_ATTR
+from halo.models.expert_update_pipeline import flush_model_expert_pipeline as flush_model_expert_pipeline
+from halo.models.expert_update_pipeline import set_model_expert_pipeline_enabled as set_model_expert_pipeline_enabled
+from halo.models.expert_update_pipeline import wait_pipelined_expert_layer as wait_pipelined_expert_layer
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -86,8 +90,6 @@ _STAGING_POOL_SLOTS = 128
 _FP32_FUSED_GRAD_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 _PACK_F32 = struct.Struct("=f").pack
 _inv_divisor_scalars: dict[tuple[torch.device, float], Tensor] = {}
-_EXPERT_OPT_PIPELINE_ATTR = "_halo_step_pipelined_expert_opt"
-_MODEL_OPT_PIPELINE_ATTR = "_halo_model_expert_opt_pipeline"
 # Peak-VRAM headroom gates for step-boundary expert pipelining (evaluated against max(memory_allocated,
 # max_memory_allocated) so tight long-context runs such as 32K never split the CachingAllocator across
 # default_stream and opt_stream): >=30 GiB pipelines all L1..L-1; 24..30 GiB pipelines the first half;
@@ -205,39 +207,6 @@ class _PendingPipelinedLayer:
         self.cpu_run_fn = cpu_run_fn
         self.stream_waited = False
         self.host_synced = False
-
-
-def wait_pipelined_expert_layer(layer: torch.nn.Module, *, sync_host: bool = False) -> bool:
-    """Fence the current stream on Layer ``k``'s pipelined expert AdamW update before MoE reads its weights."""
-    entry = getattr(layer, _EXPERT_OPT_PIPELINE_ATTR, None)
-    if entry is None:
-        return False
-    opt_ref, layer_idx = entry
-    opt = opt_ref() if isinstance(opt_ref, weakref.ReferenceType) else opt_ref
-    if opt is None:
-        return False
-    return bool(opt.wait_pipelined_layer(layer_idx, sync_host=sync_host))
-
-
-def flush_model_expert_pipeline(model: torch.nn.Module, *, sync_host: bool = False) -> int:
-    """Synchronize all pending pipelined expert AdamW updates attached to ``model`` (0-cost no-op if idle)."""
-    opt_ref = getattr(model, _MODEL_OPT_PIPELINE_ATTR, None)
-    if opt_ref is None:
-        return 0
-    opt = opt_ref() if isinstance(opt_ref, weakref.ReferenceType) else opt_ref
-    if opt is None:
-        return 0
-    return int(opt.flush_pipelined_steps(sync_host=sync_host))
-
-
-def set_model_expert_pipeline_enabled(model: torch.nn.Module, enabled: bool) -> None:
-    """Toggle step-boundary pipelining on the optimizer attached to ``model`` (e.g. off for >8K-token runs)."""
-    opt_ref = getattr(model, _MODEL_OPT_PIPELINE_ATTR, None)
-    if opt_ref is None:
-        return
-    opt = opt_ref() if isinstance(opt_ref, weakref.ReferenceType) else opt_ref
-    if opt is not None:
-        opt._pipeline_step_allowed = bool(enabled)
 
 
 @functools.cache
@@ -1819,14 +1788,14 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 continue
             for param in eligible:
                 self._pipelined_param_to_layer[id(param)] = idx
-            setattr(layer, _EXPERT_OPT_PIPELINE_ATTR, (opt_ref, idx))
+            setattr(layer, EXPERT_OPT_PIPELINE_ATTR, (opt_ref, idx))
             self._pipelined_layer_order.append(idx)
             pipelined_layers += 1
 
         if pipelined_layers == 0:
             return 0
 
-        setattr(model, _MODEL_OPT_PIPELINE_ATTR, opt_ref)
+        setattr(model, MODEL_OPT_PIPELINE_ATTR, opt_ref)
         self._pipeline_state_hook = model.register_state_dict_pre_hook(
             lambda *_a, **_kw: self.flush_pipelined_steps(sync_host=True)
         )
