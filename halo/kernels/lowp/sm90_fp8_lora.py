@@ -1,42 +1,27 @@
-"""Hopper SM90 pre-quantized frozen-base Fast-Accum FP8 (``torch.float8_e4m3fn``) LoRA GEMMs.
+"""Hopper FP8 GEMMs for frozen LoRA linears.
 
-In LoRA fine-tuning (such as Muse-Glimmer-30B), base weights ``W`` are frozen (``requires_grad=False``),
-so ``dW_base`` is never needed and ``W`` never mutates across training steps. Pre-quantizing each
-eligible frozen base weight ONCE into rowwise ``(W_fp8_row [N, K], scale_row [N, 1])`` and colwise
-``(W_fp8_col [K, N], scale_col [K, 1])`` eliminates all per-step weight quantization and transpose
-overhead while running both forward ``X_fp8 @ W_fp8_row^T`` and backward ``dY_fp8 @ W_fp8_col^T``
-on Hopper SM90 FP8 Tensor Cores via ``torch._scaled_mm(..., out_dtype=torch.bfloat16,
-use_fast_accum=True)``. All LoRA adapter math (``lora_A``, ``lora_B``, ``dA``, ``dB``) remains in
-exact BF16/FP32.
-
-Design invariants:
-  * Opt-in via ``HALO_SM90_FP8_LORA=1`` (default ``False`` until live H200 parity + speed verified).
-  * Fast-accum enabled by default (``HALO_SM90_FP8_LORA_FAST_ACCUM=1``; set ``0`` to force FP32
-    promotion across K-tiles).
-  * Strict interior-layer protection: applies only to layers
-    ``layer_idx in [keep_first_layers, num_layers - keep_last_layers - 1]`` (default ``[2, N-3]``).
-    First/last 2 layers, routers, norms, embeddings, and LM head always stay in exact BF16/FP32.
-  * Strict frozen-weight invariant: fails closed (returns ``None``) if ``base_w.requires_grad`` is
-    ``True`` or if ``base_w`` is a DTensor.
-  * CUDA-graph capture safe: zero host syncs; cache hits during capture perform zero allocations,
-    and cache misses during capture fail closed to BF16 rather than allocating cache buffers inside
-    the capture pool.
-  * Zero-copy 128-bit vectorized Triton rowwise and tiled colwise FP8 quantization kernels on CUDA
-    with exact PyTorch fallback on CPU for deterministic unit testing.
+Rowwise mode caches both weight orientations. Blockwise mode keeps one FP8 copy
+and can pad the trainable adapter factors with a frozen quantization residual.
 """
 
 from __future__ import annotations
 
+import logging
 import math
 import os
+import threading
 from collections.abc import Sequence
+from dataclasses import dataclass
+from itertools import accumulate
 from typing import Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
+from torch.utils._pytree import tree_map_only
 
-from halo.env import env_flag, env_non_negative_int
+from halo.env import env_flag, env_non_negative_int, env_str
 from halo.kernels.fp32_matmul import mm_fp32
 
 try:
@@ -45,6 +30,8 @@ try:
 except ImportError:  # pragma: no cover - CPU-only hosts without Triton
     triton = None
     tl = None
+
+logger = logging.getLogger(__name__)
 
 _ENV_VAR = "HALO_SM90_FP8_LORA"
 _BWD_ENV_VAR = "HALO_SM90_FP8_LORA_BWD"
@@ -61,6 +48,10 @@ _SCALE_MIN = 1e-12
 _ALIGN = 16
 _HALF_DTYPES = (torch.bfloat16, torch.float16)
 _FROZEN_FP8_CACHE_ATTR = "_halo_sm90_frozen_fp8_cache"
+_FP8_BLOCK = 128
+_FP8_ROW_BUCKET = 256
+_LORA_TILE_RANK = 64
+blockwise_probe_cache: dict[torch.device, bool] = {}
 
 
 def sm90_fp8_lora_enabled() -> bool:
@@ -80,7 +71,7 @@ def sm90_fp8_lora_min_tokens() -> int:
 
 def sm90_fp8_lora_backward_mode() -> str:
     """Backward precision mode for frozen base ``dX``: ``'fp8'`` (default) or ``'bf16'``."""
-    raw = os.environ.get(_BWD_ENV_VAR, "fp8").strip().lower()
+    raw = env_str(_BWD_ENV_VAR, "fp8").strip().lower()
     return raw if raw in _VALID_BWD_MODES else "fp8"
 
 
@@ -164,6 +155,37 @@ def _is_cuda_graph_capturing(device: torch.device) -> bool:
 
 
 if triton is not None:
+
+    @triton.jit(do_not_specialize=["rows", "out_rows", "cols"])
+    def _blockwise_fp8_quant_kernel(
+        x,
+        q,
+        scales,
+        rows,
+        out_rows,
+        cols,
+        BLOCK_M: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        WEIGHT: tl.constexpr,
+        E4M3_MAX: tl.constexpr,
+        SCALE_MIN: tl.constexpr,
+    ):
+        m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+        k_group = tl.program_id(1)
+        k = k_group * BLOCK_K + tl.arange(0, BLOCK_K)
+        offsets = m[:, None].to(tl.int64) * cols + k[None, :]
+        tile = tl.load(x + offsets, m[:, None] < rows, 0).to(tl.float32)
+        peaks = tl.max(tl.abs(tile), 1)
+        if WEIGHT:
+            peak = tl.max(peaks, 0)
+            scale = tl.where(peak > 0, tl.maximum(peak / E4M3_MAX, SCALE_MIN), 1.0)
+            tl.store(scales + tl.program_id(0) * tl.num_programs(1) + k_group, scale)
+            values = tile / scale
+        else:
+            scale = tl.where(peaks > 0, tl.maximum(peaks / E4M3_MAX, SCALE_MIN), 1.0)
+            tl.store(scales + k_group * out_rows + m, scale, m < out_rows)
+            values = tile / scale[:, None]
+        tl.store(q + offsets, tl.clamp(values, -E4M3_MAX, E4M3_MAX).to(tl.float8e4nv), m[:, None] < out_rows)
 
     @triton.jit
     def _rowwise_fp8_quant_kernel(
@@ -417,7 +439,13 @@ class _FrozenFp8WeightCache:
 
 
 def _frozen_weight_key(weight: torch.Tensor) -> tuple[int, int, tuple[int, int], torch.device, torch.dtype]:
-    return (weight.data_ptr(), weight._version, (int(weight.shape[0]), int(weight.shape[1])), weight.device, weight.dtype)
+    return (
+        weight.data_ptr(),
+        weight._version,
+        (int(weight.shape[0]), int(weight.shape[1])),
+        weight.device,
+        weight.dtype,
+    )
 
 
 def get_or_quantize_frozen_weight(
@@ -431,7 +459,13 @@ def get_or_quantize_frozen_weight(
     Fail-closed: returns ``None`` if ``weight.requires_grad`` is ``True``, ``weight`` is not 2D,
     ``weight`` is a DTensor, or a cache miss occurs during CUDA graph capture.
     """
-    if weight.requires_grad or weight.ndim != 2 or hasattr(weight, "to_local") or type(weight).__name__ == "DTensor":
+    if (
+        weight.requires_grad
+        or weight.ndim != 2
+        or isinstance(weight, _OffloadedFrozenWeight)
+        or hasattr(weight, "to_local")
+        or type(weight).__name__ == "DTensor"
+    ):
         return None
 
     key = _frozen_weight_key(weight)
@@ -530,9 +564,434 @@ def warm_sm90_fp8_lora_kernels(device: torch.device, dtype: torch.dtype) -> None
         return
     if _is_cuda_graph_capturing(device):
         return
+    if _blockwise_requested():
+        _probe_blockwise_fp8(device)
     probe = torch.empty((32, 64), device=device, dtype=dtype)
     quantize_rowwise_fp8(probe)
     quantize_rowwise_fp8(probe.t())
+
+
+class _Fp8Scratch:
+    def __init__(self) -> None:
+        self.activation: list[tuple[torch.Tensor, torch.Tensor] | None] = [None, None]
+        self.transpose: torch.Tensor | None = None
+        self.lock = threading.Lock()
+
+    def rows(self, x: torch.Tensor, rows: int, slot: int) -> tuple[torch.Tensor, torch.Tensor]:
+        cols = x.size(1)
+        capacity = math.ceil(rows / _FP8_ROW_BUCKET) * _FP8_ROW_BUCKET
+        buffers = self.activation[slot]
+        if buffers is None or buffers[0].numel() < capacity * cols:
+            buffers = (
+                x.new_empty(capacity * cols, dtype=torch.float8_e4m3fn),
+                x.new_empty(capacity * (cols // _FP8_BLOCK), dtype=torch.float32),
+            )
+            self.activation[slot] = buffers
+        q, scales = buffers
+        return q[: rows * cols].view(rows, cols), scales[: rows * (cols // _FP8_BLOCK)].view(-1, rows).t()
+
+    def transpose_weight(self, weight: torch.Tensor) -> torch.Tensor:
+        if self.transpose is None or self.transpose.numel() < weight.numel():
+            self.transpose = weight.new_empty(weight.numel())
+        scratch = self.transpose[: weight.numel()].view(weight.size(1), weight.size(0))
+        scratch.view(torch.uint8).copy_(weight.view(torch.uint8).t())
+        return scratch
+
+
+fp8_scratch_by_stream: dict[tuple[torch.device, int], _Fp8Scratch] = {}
+
+
+def _fp8_scratch(device: torch.device) -> _Fp8Scratch:
+    # A captured graph must own its scratch: unrelated eager work or another graph may run before replay.
+    if device.type != "cuda" or _is_cuda_graph_capturing(device):
+        return _Fp8Scratch()
+    key = device, torch.cuda.current_stream(device).cuda_stream
+    scratch = fp8_scratch_by_stream.get(key)
+    if scratch is None:
+        scratch = fp8_scratch_by_stream[key] = _Fp8Scratch()
+    return scratch
+
+
+def _block_quantize(
+    x: torch.Tensor,
+    q: torch.Tensor,
+    scales: torch.Tensor,
+    *,
+    weight: bool,
+) -> None:
+    if x.is_cuda:
+        tile_rows = _FP8_BLOCK if weight else 16
+        _blockwise_fp8_quant_kernel[(triton.cdiv(q.size(0), tile_rows), x.size(1) // _FP8_BLOCK)](
+            x,
+            q,
+            scales,
+            x.size(0),
+            q.size(0),
+            x.size(1),
+            BLOCK_M=tile_rows,
+            BLOCK_K=_FP8_BLOCK,
+            WEIGHT=weight,
+            E4M3_MAX=_E4M3_MAX,
+            SCALE_MIN=_SCALE_MIN,
+            num_warps=8 if weight else 4,
+        )
+        return
+    tile_rows = _FP8_BLOCK if weight else 1
+    padded = F.pad(x.float(), (0, 0, 0, q.size(0) - x.size(0)))
+    tiles = padded.reshape(q.size(0) // tile_rows, tile_rows, -1, _FP8_BLOCK)
+    peak = tiles.abs().amax(dim=(1, 3))
+    scale = torch.where(peak > 0, (peak / _E4M3_MAX).clamp_min(_SCALE_MIN), 1.0)
+    scales.copy_(scale)
+    q.copy_((tiles / scale[:, None, :, None]).clamp(-_E4M3_MAX, _E4M3_MAX).reshape(q.shape))
+
+
+def _quantize_block_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    q = weight.new_empty(weight.shape, dtype=torch.float8_e4m3fn)
+    scales = weight.new_empty((weight.size(0) // _FP8_BLOCK, weight.size(1) // _FP8_BLOCK), dtype=torch.float32)
+    _block_quantize(weight, q, scales, weight=True)
+    return q, scales
+
+
+def _dequantize_blocks(q: torch.Tensor, scales: torch.Tensor, rows: int) -> torch.Tensor:
+    tiles = q.float().reshape(q.size(0) // rows, rows, -1, _FP8_BLOCK)
+    return (tiles * scales[:, None, :, None]).reshape(q.shape)
+
+
+def _blockwise_mm(
+    x: torch.Tensor, weight: torch.Tensor, scales: torch.Tensor, *, backward: bool = False
+) -> torch.Tensor:
+    scratch = _fp8_scratch(x.device)
+    rows = math.ceil(x.size(0) / _ALIGN) * _ALIGN
+    with scratch.lock:
+        if backward:
+            weight = scratch.transpose_weight(weight)
+            scales = scales.t()
+        q, x_scales = scratch.rows(x, rows, int(backward))
+        _block_quantize(x, q, x_scales, weight=False)
+        if x.is_cuda:
+            # The Hopper API pads the contraction scale axis to four and reads it at unit stride.
+            padded = F.pad(scales, (0, -scales.size(1) % 4)).contiguous().t()
+            out = F.scaled_mm(
+                q,
+                weight.t(),
+                x_scales,
+                F.ScalingType.BlockWise1x128,
+                padded,
+                F.ScalingType.BlockWise128x128,
+                output_dtype=x.dtype,
+            )
+        else:
+            out = _dequantize_blocks(q, x_scales, 1) @ _dequantize_blocks(weight, scales, _FP8_BLOCK).t()
+            out = out.to(x.dtype)
+    return out[: x.size(0)]
+
+
+def _blockwise_requested() -> bool:
+    return env_flag("HALO_SM90_FP8_LORA_SINGLE_COPY", default=False) or env_flag(
+        "HALO_SM90_FP8_LORA_PAD_SVD", default=False
+    )
+
+
+def blockwise_fp8_lora_ready(device: torch.device) -> bool:
+    """Whether the process has a successful startup probe for this device."""
+    return blockwise_probe_cache.get(device, False)
+
+
+@torch.no_grad()
+def _probe_blockwise_fp8(device: torch.device) -> None:
+    if device in blockwise_probe_cache or _is_cuda_graph_capturing(device):
+        return
+    blockwise_probe_cache[device] = False
+    if triton is None or torch.cuda.get_device_capability(device) != (9, 0):
+        return
+    try:
+        # Non-square weights and distinct block scales catch swapped scale axes in both directions.
+        w = torch.arange(1, 7, device=device, dtype=torch.bfloat16).reshape(2, 3)
+        w = w.repeat_interleave(_FP8_BLOCK, 0).repeat_interleave(_FP8_BLOCK, 1)
+        q, scales = _quantize_block_weight(w)
+        for backward in (False, True):
+            rhs = w if backward else w.t()
+            x = w.new_ones((_ALIGN + 1, rhs.size(0)))
+            actual = _blockwise_mm(x, q, scales, backward=backward)
+            torch.testing.assert_close(actual, x @ rhs, rtol=0.01, atol=0)
+    except torch.OutOfMemoryError:
+        raise
+    except (AttributeError, AssertionError, RuntimeError, ValueError) as exc:
+        logger.warning("SM90 blockwise FP8 LoRA probe failed; keeping the existing path: %s", exc)
+    else:
+        blockwise_probe_cache[device] = True
+
+
+class _OffloadedFrozenWeight(torch.Tensor):
+    """A frozen parameter with device metadata and exact CPU backing."""
+
+    @staticmethod
+    def __new__(cls, cpu: torch.Tensor, device: torch.device):
+        return torch.Tensor._make_wrapper_subclass(cls, cpu.size(), dtype=cpu.dtype, device=device)
+
+    def __init__(self, cpu: torch.Tensor, device: torch.device) -> None:
+        self.cpu_weight = cpu
+
+    def __deepcopy__(self, memo):
+        result = nn.Parameter(type(self)(self.cpu_weight.clone(), self.device), requires_grad=False)
+        memo[id(self)] = result
+        return result
+
+    @classmethod
+    def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func in (torch.ops.aten.detach.default, torch.ops.aten.alias.default):
+            return cls(args[0].cpu_weight, args[0].device)
+        if func == torch.ops.aten._to_copy.default:
+            return args[0].cpu_weight.to(**({"device": args[0].device, "copy": True} | kwargs))
+        if func in (torch.ops.aten.copy_.default, torch.ops.aten.add_.Tensor, torch.ops.aten.sub_.Tensor):
+            target, source, *rest = args
+            if isinstance(target, cls):
+                src = source.cpu_weight if isinstance(source, cls) else source.cpu()
+                func(target.cpu_weight, src, *rest, **kwargs)
+                torch.autograd.graph.increment_version(target.cpu_weight)
+                return target
+        if func._schema.is_mutable:
+            raise RuntimeError(f"{func} cannot mutate an offloaded frozen FP8 LoRA weight")
+
+        def materialize(weight):
+            if _is_cuda_graph_capturing(weight.device):
+                raise RuntimeError("Offloaded BF16 LoRA fallback needs an eager forward")
+            return weight.cpu_weight.to(weight.device)
+
+        return func(*tree_map_only(cls, materialize, args), **tree_map_only(cls, materialize, kwargs))
+
+
+def _save_offloaded_weight(module, state, prefix, local_metadata) -> None:
+    if isinstance(module.weight, _OffloadedFrozenWeight):
+        state[prefix + "weight"] = module.weight.cpu_weight
+
+
+def _offload_frozen_weight(layer: nn.Linear) -> None:
+    weight = layer.weight
+    if not isinstance(weight, _OffloadedFrozenWeight):
+        cpu = weight.detach().to(device="cpu", copy=True)
+        layer.weight = nn.Parameter(_OffloadedFrozenWeight(cpu, weight.device), requires_grad=False)
+        if _save_offloaded_weight not in layer._state_dict_hooks.values():
+            layer.register_state_dict_post_hook(_save_offloaded_weight)
+
+
+def is_offloaded_fp8_lora_weight(weight: torch.Tensor) -> bool:
+    return isinstance(weight, _OffloadedFrozenWeight)
+
+
+def _padded_rank(rank: int, scaling: float) -> int:
+    return max(0, _LORA_TILE_RANK - rank) if scaling != 0 else 0
+
+
+def _residual_factors(
+    original: torch.Tensor, q: torch.Tensor, scales: torch.Tensor, rank: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    residual = original.float().sub_(_dequantize_blocks(q, scales, _FP8_BLOCK))
+    generator = torch.Generator(device=original.device).manual_seed(0)
+    sample = torch.randn(residual.size(1), rank + 8, device=original.device, dtype=residual.dtype, generator=generator)
+    basis = torch.linalg.qr(residual @ sample).Q
+    basis = torch.linalg.qr(residual @ (residual.t() @ basis)).Q
+    u, s, vh = torch.linalg.svd(basis.t() @ residual, full_matrices=False)
+    root = s[:rank].sqrt()
+    return (vh[:rank] * root[:, None]).to(original.dtype), ((basis @ u[:, :rank]) * root).to(original.dtype)
+
+
+@dataclass(frozen=True)
+class _BlockwiseLoraWeight:
+    q: torch.Tensor
+    scales: torch.Tensor
+    residuals: tuple[tuple[torch.Tensor, torch.Tensor] | None, ...]
+
+
+class _BlockwiseLora(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, frozen, layouts, widths, *adapters):
+        ctx.set_materialize_grads(False)
+        with torch.autocast(x.device.type, enabled=False):
+            flat = x.reshape(-1, x.size(-1)).contiguous()
+            out = _blockwise_mm(flat, frozen.q, frozen.scales)
+            a_factors, b_factors = [], []
+            for (_, _, scaling), residual, a, b in zip(
+                layouts, frozen.residuals, adapters[::2], adapters[1::2], strict=True
+            ):
+                a_compute, b_compute = a.to(x.dtype), b.to(x.dtype)
+                if residual is not None:
+                    ra, rb = residual
+                    a_compute = torch.cat((a_compute, ra), dim=0)
+                    b_compute = torch.cat((b_compute, rb / scaling), dim=1)
+                a_factors.append(a_compute)
+                b_factors.append(b_compute)
+            a_cat = torch.cat(a_factors) if len(a_factors) > 1 else a_factors[0]
+            h_cat = flat @ a_cat.t()
+            activations = h_cat.split([a.size(0) for a in a_factors], dim=1)
+            saved = []
+            for (offset, width, scaling), a, b, h in zip(layouts, a_factors, b_factors, activations, strict=True):
+                out[:, offset : offset + width].addmm_(h, b.t(), alpha=scaling)
+                saved.extend((a, b, h))
+        ctx.save_for_backward(
+            flat if any(a.requires_grad for a in adapters[::2]) else None, frozen.q, frozen.scales, *saved
+        )
+        ctx.layouts = layouts
+        ctx.adapters = tuple((w.dtype, w.shape) for w in adapters)
+        ctx.input_shape = x.shape
+        ctx.widths = widths
+        shaped = out.view(*x.shape[:-1], out.size(1))
+        return shaped if widths is None else shaped.split(widths, dim=-1)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, *grad_outputs):
+        flat, q, scales, *saved = ctx.saved_tensors
+        grad = next(g for g in grad_outputs if g is not None)
+        with torch.autocast(grad.device.type, enabled=False):
+            inactive = set()
+            if ctx.widths is not None:
+                inactive = {
+                    offset
+                    for offset, g in zip(accumulate((0, *ctx.widths[:-1])), grad_outputs, strict=True)
+                    if g is None
+                }
+                grad = torch.cat(
+                    [
+                        g if g is not None else grad.new_zeros((*grad.shape[:-1], w))
+                        for g, w in zip(grad_outputs, ctx.widths, strict=True)
+                    ],
+                    dim=-1,
+                )
+            dy = grad.reshape(-1, grad.size(-1)).contiguous()
+            dx = _blockwise_mm(dy, q, scales, backward=True) if ctx.needs_input_grad[0] else None
+            grads = []
+            for index, (offset, width, scaling) in enumerate(ctx.layouts):
+                if offset in inactive:
+                    grads.extend((None, None))
+                    continue
+                a, b, h = saved[index * 3 : index * 3 + 3]
+                a_dtype, a_shape = ctx.adapters[index * 2]
+                b_dtype, _ = ctx.adapters[index * 2 + 1]
+                rank = a_shape[0]
+                needs_a, needs_b = ctx.needs_input_grad[4 + index * 2 : 6 + index * 2]
+                g = dy[:, offset : offset + width]
+                dh = g @ b if dx is not None or needs_a else None
+                if dx is not None:
+                    dx.addmm_(dh, a, alpha=scaling)
+                da = db = None
+                if needs_a:
+                    dh_train = dh[:, :rank].t()
+                    da = mm_fp32(dh_train, flat) if a_dtype == torch.float32 else dh_train @ flat
+                    da = da.mul_(scaling).to(a_dtype)
+                if needs_b:
+                    h_train = h[:, :rank]
+                    db = mm_fp32(g.t(), h_train) if b_dtype == torch.float32 else g.t() @ h_train
+                    db = db.mul_(scaling).to(b_dtype)
+                grads.extend((da, db))
+        return (dx.view(ctx.input_shape) if dx is not None else None), None, None, None, *grads
+
+
+def try_blockwise_fp8_lora(
+    owner: nn.Module,
+    cache_key: str,
+    x: torch.Tensor,
+    layers: Sequence[nn.Linear],
+    layouts: Sequence[tuple[int, int, float, float, bool]],
+    adapters: Sequence[torch.Tensor],
+    *,
+    return_packed: bool = True,
+) -> torch.Tensor | tuple[torch.Tensor, ...] | None:
+    """Run the probed blockwise path on an eligible single-device frozen LoRA group."""
+    if not blockwise_probe_cache.get(x.device) or not sm90_fp8_lora_enabled() or not _blockwise_requested():
+        return None
+    if (
+        x.dtype != torch.bfloat16
+        or not x.numel()
+        or x.size(-1) % _FP8_BLOCK
+        or sm90_fp8_lora_backward_mode() != "fp8"
+        or os.environ.get("WORLD_SIZE", "1") != "1"
+        or (torch.distributed.is_initialized() and torch.distributed.get_world_size() != 1)
+        or any(p > 0 and training for _, _, _, p, training in layouts)
+    ):
+        return None
+    parts = [layer.weight for layer in layers]
+    if x.numel() // x.size(-1) < sm90_fp8_lora_min_tokens() and not all(
+        isinstance(w, _OffloadedFrozenWeight) for w in parts
+    ):
+        return None
+    if any(
+        (type(w) is not nn.Parameter and not isinstance(w, _OffloadedFrozenWeight))
+        or w.requires_grad
+        or w.dtype != x.dtype
+        or not w.is_contiguous()
+        or w.size(0) % _FP8_BLOCK
+        for w in parts
+    ) or any(layer.bias is not None for layer in layers):
+        return None
+    idx, total = getattr(owner, "_halo_layer_idx", None), getattr(owner, "_halo_num_layers", None)
+    offload = env_flag("HALO_SM90_FP8_LORA_SINGLE_COPY", default=False)
+    pad = env_flag("HALO_SM90_FP8_LORA_PAD_SVD", default=False)
+    ranks = tuple(
+        _padded_rank(a.size(0), layout[2]) if pad else 0 for a, layout in zip(adapters[::2], layouts, strict=True)
+    )
+    if not offload and not any(ranks):
+        return None
+    if not is_eligible_lora_layer(idx, total) and not (
+        ranks and all(ranks) and is_eligible_lora_layer(idx, total, keep_first_layers=0, keep_last_layers=0)
+    ):
+        return None
+
+    attr = f"{cache_key}_blockwise_fp8"
+    key = tuple(_blockwise_weight_key(w) for w in parts), ranks, offload
+    cached = getattr(owner, attr, None)
+    if cached is None or cached[0] != key:
+        if _is_cuda_graph_capturing(x.device) or torch.is_inference_mode_enabled():
+            return None
+        with torch.no_grad():
+            weight = (
+                torch.cat([_materialize_frozen_weight(w) for w in parts])
+                if len(parts) > 1
+                else (_materialize_frozen_weight(parts[0]))
+            )
+            q, scales = _quantize_block_weight(weight)
+            try:
+                residuals = tuple(
+                    _residual_factors(
+                        weight[offset : offset + width],
+                        q[offset : offset + width],
+                        scales[offset // _FP8_BLOCK : (offset + width) // _FP8_BLOCK],
+                        rank,
+                    )
+                    if rank
+                    else None
+                    for (offset, width, _, _, _), rank in zip(layouts, ranks, strict=True)
+                )
+            except torch.OutOfMemoryError:
+                raise
+            except RuntimeError as exc:
+                logger.warning("FP8 residual factorization failed; keeping the existing LoRA path: %s", exc)
+                setattr(owner, attr, (key, None))
+                return None
+            frozen = _BlockwiseLoraWeight(q, scales, residuals)
+            if offload:
+                for layer in layers:
+                    _offload_frozen_weight(layer)
+                key = tuple(_blockwise_weight_key(layer.weight) for layer in layers), ranks, offload
+            setattr(owner, attr, (key, frozen))
+    else:
+        frozen = cached[1]
+        if frozen is None:
+            return None
+    widths = None if return_packed else tuple(w.size(0) for w in parts)
+    return _BlockwiseLora.apply(x, frozen, tuple(layout[:3] for layout in layouts), widths, *adapters)
+
+
+def _materialize_frozen_weight(weight: torch.Tensor) -> torch.Tensor:
+    if isinstance(weight, _OffloadedFrozenWeight):
+        return weight.cpu_weight.to(weight.device)
+    return weight.detach()
+
+
+def _blockwise_weight_key(weight: torch.Tensor):
+    backing = weight.cpu_weight if isinstance(weight, _OffloadedFrozenWeight) else weight
+    return _frozen_weight_key(backing)
 
 
 class _Sm90Fp8FrozenLoraLinear(torch.autograd.Function):

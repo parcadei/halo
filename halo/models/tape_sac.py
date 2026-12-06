@@ -106,6 +106,7 @@ _ENV_VAR = "HALO_TAPE_SAC"
 _OFFLOAD_ENV_VAR = "HALO_TAPE_SAC_OFFLOAD"
 _LAMINAR_DP_ENV_VAR = "HALO_TAPE_SAC_LAMINAR_DP"
 _INVERTED_TIER2_ENV_VAR = "HALO_MUSE_GLIMMER_INVERTED_TIER2"
+_SLIDING_FIRST_ENV_VAR = "HALO_TAPE_SAC_SLIDING_FIRST"
 _CONTROLLER_ATTR = "_halo_tape_sac_controller"
 _TIER_ATTR = "_halo_tape_sac_tier"
 _OFFLOAD_SLOT_ATTR = "_halo_tape_sac_offload_slot"
@@ -1939,7 +1940,7 @@ def _resolve_tape_sac_plan_laminar_dp(
     )
 
 
-def resolve_tape_sac_plan(
+def _resolve_tape_sac_plan(
     reading: CalibrationReading,
     num_layers: int,
     *,
@@ -2150,6 +2151,31 @@ def resolve_tape_sac_plan(
     return hbm_plan
 
 
+def resolve_tape_sac_plan(
+    reading: CalibrationReading,
+    num_layers: int,
+    *,
+    is_ep: bool,
+    allow_tier2: bool = True,
+    attn_work_frac: float | None = None,
+    is_sliding: Sequence[bool] | None = None,
+) -> TapeSACPlan:
+    """Plan within the calibrated memory budget, optionally preferring sliding layers for whole-layer recompute."""
+    if is_sliding is not None and len(is_sliding) != max(num_layers, 0):
+        raise ValueError("is_sliding must have one entry per decoder layer")
+    plan = _resolve_tape_sac_plan(
+        reading, num_layers, is_ep=is_ep, allow_tier2=allow_tier2, attn_work_frac=attn_work_frac
+    )
+    if is_sliding is None or not 0 < plan.counts[3] < num_layers or not any(is_sliding) or all(is_sliding):
+        return plan
+
+    order = sorted(range(num_layers), key=lambda index: not is_sliding[index])
+    tiers = list(plan.tiers)
+    for tier, index in zip(plan.tiers, order, strict=True):
+        tiers[index] = tier
+    return replace(plan, tiers=tuple(tiers))
+
+
 def rescale_reading_for_step(
     reading: CalibrationReading,
     *,
@@ -2258,6 +2284,10 @@ def _extract_decoder_layers(model: nn.Module) -> list[GradientCheckpointingLayer
         return []
     layers = list(raw)
     return layers if layers and all(isinstance(layer, GradientCheckpointingLayer) for layer in layers) else []
+
+
+def _sliding_attention_mask(layers: Sequence[nn.Module]) -> tuple[bool, ...]:
+    return tuple(getattr(getattr(layer, "self_attn", None), "sliding_window", None) is not None for layer in layers)
 
 
 def infer_batch_tokens(
@@ -2459,6 +2489,7 @@ class TapeSACController:
         self._base_plan: TapeSACPlan | None = None
         self._is_ep: bool = False
         self._num_layers: int = 0
+        self._is_sliding: tuple[bool, ...] | None = None
 
         # Active Step 2 calibration state (captured during Backward #2, finalized at start of Forward #3).
         self._cal_active: bool = False
@@ -2630,12 +2661,14 @@ class TapeSACController:
         self._cal_reading = world_reading
         self._is_ep = _detect_is_ep(layers)
         self._num_layers = len(layers)
+        self._is_sliding = _sliding_attention_mask(layers) if env_flag(_SLIDING_FIRST_ENV_VAR, default=False) else None
         self._base_plan = resolve_tape_sac_plan(
             world_reading,
             self._num_layers,
             is_ep=self._is_ep,
             allow_tier2=self._allow_tier2,
             attn_work_frac=self._attn_work_frac,
+            is_sliding=self._is_sliding,
         )
         self._calibrated = True
 
@@ -2887,6 +2920,7 @@ class TapeSACController:
                 is_ep=self._is_ep,
                 allow_tier2=self._allow_tier2,
                 attn_work_frac=self._attn_work_frac,
+                is_sliding=self._is_sliding,
             )
 
         # Fast exit when the plan keeps every layer on Tier-F (e.g. tight 816B B300 or batch=max): zero mutation!
@@ -2936,6 +2970,7 @@ class TapeSACController:
                     is_ep=self._is_ep,
                     allow_tier2=self._allow_tier2,
                     attn_work_frac=self._attn_work_frac,
+                    is_sliding=self._is_sliding,
                 )
                 eff_fallback = rescale_reading_for_step(
                     self._cal_reading,
@@ -2948,6 +2983,7 @@ class TapeSACController:
                     is_ep=self._is_ep,
                     allow_tier2=self._allow_tier2,
                     attn_work_frac=self._attn_work_frac,
+                    is_sliding=self._is_sliding,
                 )
                 if step_plan.counts[3] == len(layers):
                     self._active_layers = []

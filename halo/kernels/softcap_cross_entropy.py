@@ -14,6 +14,7 @@ from torch.autograd.function import once_differentiable
 
 from halo.kernels.fp32_matmul import GEMM_ALIGNMENT, gemm_dtype, mm_fp32
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.pdl import pdl_launch_kwargs, triton_pdl_enabled
 
 try:
     import triton
@@ -207,9 +208,12 @@ if triton is not None:
         BLOCK_V: tl.constexpr,
         DIVISIBLE_V: tl.constexpr,
         USE_HW_TANH: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ):
         log2e: tl.constexpr = 1.4426950408889634
         row_id = tl.program_id(0).to(tl.int64)
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         if row_id < n_rows:
             v_size = tl.multiple_of(vocab_size, 8) if DIVISIBLE_V else vocab_size
             s_logits = tl.multiple_of(stride_logits, 8) if DIVISIBLE_V else stride_logits
@@ -302,6 +306,8 @@ if triton is not None:
                             d_z.to(logits_ptr.dtype.element_ty),
                             mask=mask,
                         )
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
 
 def _chunk_softcap_ce_eager(
@@ -369,6 +375,8 @@ def _chunk_softcap_ce_triton(
     num_warps = 8 if block_v >= 2048 else 4
     divisible_v = vocab_size % 8 == 0 and logits_slice.stride(0) % 8 == 0 and logits_slice.data_ptr() % 16 == 0
     use_hw_tanh = _use_sm90_hw_tanh(logits_slice.device)
+    use_pdl = triton_pdl_enabled(logits_slice.device)
+    pdl = pdl_launch_kwargs(use_pdl)
     _chunk_softcap_ce_kernel[(cur_c,)](
         logits_slice,
         targets_slice,
@@ -388,7 +396,9 @@ def _chunk_softcap_ce_triton(
         BLOCK_V=block_v,
         DIVISIBLE_V=divisible_v,
         USE_HW_TANH=use_hw_tanh,
+        USE_PDL=use_pdl,
         num_warps=num_warps,
+        **pdl,
     )
     return (
         row_losses[:cur_c].sum(),

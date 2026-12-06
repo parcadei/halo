@@ -25,8 +25,11 @@ from torch.autograd.function import once_differentiable
 from halo.kernels.fp32_matmul import bmm_fp32, mm_fp32
 from halo.kernels.lowp.sm90_fp8_lora import (
     FrozenFp8Weight,
+    blockwise_fp8_lora_ready,
+    is_offloaded_fp8_lora_weight,
     resolve_sm90_fp8_frozen_weight,
     sm90_fp8_frozen_base_mm,
+    try_blockwise_fp8_lora,
     warm_sm90_fp8_lora_kernels,
 )
 from halo.models.tape_sac import active_tape_sac_region
@@ -455,7 +458,7 @@ def _resolve_frozen_plain_linear(module: nn.Module, x: torch.Tensor) -> tuple[nn
     b = module.bias
     if (
         w.requires_grad
-        or type(w) is not nn.Parameter
+        or (type(w) is not nn.Parameter and not is_offloaded_fp8_lora_weight(w))
         or hasattr(w, "to_local")
         or hasattr(x, "to_local")
         or (b is not None and (b.requires_grad or type(b) is not nn.Parameter or hasattr(b, "to_local")))
@@ -5090,6 +5093,18 @@ def fused_lora_linear(module: nn.Module, x: torch.Tensor) -> torch.Tensor:
     if resolved is None:
         return module(x)
     base_layer, lora_a, lora_b, scaling, dropout_p, drop_training, compute_dtype = resolved
+    if compute_dtype == torch.bfloat16 and blockwise_fp8_lora_ready(x.device):
+        blockwise = try_blockwise_fp8_lora(
+            module,
+            "_halo_lora",
+            x,
+            (base_layer,),
+            ((0, lora_b.out_features, scaling, dropout_p, drop_training),),
+            (lora_a.weight, lora_b.weight),
+        )
+        if blockwise is not None:
+            assert isinstance(blockwise, torch.Tensor)
+            return blockwise
     fp8_plan = (
         resolve_sm90_fp8_frozen_weight(
             module,
@@ -5179,6 +5194,14 @@ def try_fused_packed_lora_linear(
 
     if not any_lora or compute_dtype is None:
         return None
+    if compute_dtype == torch.bfloat16 and blockwise_fp8_lora_ready(x.device):
+        blockwise = try_blockwise_fp8_lora(
+            owner, cache_key, x, base_layers, lora_meta, lora_weights, return_packed=return_packed
+        )
+        if blockwise is not None:
+            if getattr(owner, cache_key, None) is not None:
+                setattr(owner, cache_key, None)
+            return blockwise
     cache = _pack_or_get_base_cache(owner, cache_key, base_layers, in_features)
     if cache is None:
         return None

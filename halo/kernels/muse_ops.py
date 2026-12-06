@@ -10,6 +10,7 @@ import os
 import torch
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.pdl import pdl_launch_kwargs, triton_pdl_enabled
 from halo.models.tape_sac import active_tape_sac_region
 
 try:
@@ -66,10 +67,7 @@ def _is_div8_aligned(size: int, *tensors: torch.Tensor | None) -> bool:
     """Whether ``size`` is 8-element aligned and every provided tensor base pointer is 16-byte aligned."""
     if size % 8 != 0:
         return False
-    for tensor in tensors:
-        if tensor is not None and (tensor.data_ptr() % 16 != 0):
-            return False
-    return True
+    return all(tensor is None or tensor.data_ptr() % 16 == 0 for tensor in tensors)
 
 
 def _supports_triton_norm(x: torch.Tensor, weight: torch.Tensor, hidden_size: int) -> bool:
@@ -117,8 +115,11 @@ if triton is not None:
         HAS_RESIDUAL: tl.constexpr,
         BLOCK_H: tl.constexpr,
         DIVISIBLE_8: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ):
         row_id = tl.program_id(0).to(tl.int64)
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         if row_id < n_rows:
             h_dim = tl.multiple_of(hidden_size, 8) if DIVISIBLE_8 else hidden_size
             cols = tl.arange(0, BLOCK_H)
@@ -138,6 +139,8 @@ if triton is not None:
                 out = normed.to(out_ptr.dtype.element_ty)
             tl.store(out_ptr + row_off + cols, out, mask=mask)
             tl.store(rstd_ptr + row_id, rstd)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(do_not_specialize=["n_rows"])
     def _centered_rms_norm_bwd_dx_kernel(
@@ -151,8 +154,11 @@ if triton is not None:
         ADD_IN_WEIGHT_DTYPE: tl.constexpr,
         BLOCK_H: tl.constexpr,
         DIVISIBLE_8: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ):
         row_id = tl.program_id(0).to(tl.int64)
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         if row_id < n_rows:
             h_dim = tl.multiple_of(hidden_size, 8) if DIVISIBLE_8 else hidden_size
             cols = tl.arange(0, BLOCK_H)
@@ -169,6 +175,8 @@ if triton is not None:
             dot = tl.sum(g * x_f32, axis=0) / hidden_size
             dx = rstd * (g - x_f32 * (rstd * rstd * dot))
             tl.store(dx_ptr + row_off + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(do_not_specialize=["n_rows", "n_parts"])
     def _centered_rms_norm_bwd_dxdw_kernel(
@@ -185,8 +193,11 @@ if triton is not None:
         COMPUTE_DX: tl.constexpr,
         BLOCK_H: tl.constexpr,
         DIVISIBLE_8: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ):
         part_id = tl.program_id(0)
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         if part_id < n_parts:
             h_dim = tl.multiple_of(hidden_size, 8) if DIVISIBLE_8 else hidden_size
             cols = tl.arange(0, BLOCK_H)
@@ -213,6 +224,8 @@ if triton is not None:
                     dx = rstd * (g - x_f32 * (rstd * rstd * dot))
                     tl.store(dx_ptr + row_off + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
             tl.store(partial_dw_ptr + part_id.to(tl.int64) * h_dim + cols, dw_acc, mask=mask)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(do_not_specialize=["n_rows", "n_parts", "hidden_size"])
     def _centered_rms_norm_bwd_dw_tiled_kernel(
@@ -225,8 +238,11 @@ if triton is not None:
         hidden_size,
         BLOCK_H: tl.constexpr,
         DIVISIBLE_8: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ):
         part_id = tl.program_id(0)
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         if part_id < n_parts:
             h_dim = tl.multiple_of(hidden_size, 8) if DIVISIBLE_8 else hidden_size
             cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
@@ -246,6 +262,8 @@ if triton is not None:
                 rstd = tl.load(rstd_ptr + row_i64)
                 dw_acc += dy * (x_f32 * rstd)
             tl.store(partial_dw_ptr + part_id.to(tl.int64) * h_dim + cols, dw_acc, mask=mask)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(do_not_specialize=["n_rows"])
     def _input_scaled_rms_norm_fwd_kernel(
@@ -802,8 +820,11 @@ if triton is not None:
         HAS_ROPE: tl.constexpr,
         BLOCK_H: tl.constexpr,
         BLOCK_HALF_D: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ):
         pid = tl.program_id(0).to(tl.int64)
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         if pid < n_tokens:
             b = pid // seq_len
             s = pid % seq_len
@@ -867,6 +888,8 @@ if triton is not None:
                 out_ptrs = k_out_ptr + (pid * num_kv_heads + h_i64[:, None]) * head_dim + d_i64[None, :]
                 tl.store(out_ptrs, y1.to(k_out_ptr.dtype.element_ty), mask=mask)
                 tl.store(out_ptrs + half_d, y2.to(k_out_ptr.dtype.element_ty), mask=mask)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(
         do_not_specialize=[
@@ -931,8 +954,11 @@ if triton is not None:
         DO_K: tl.constexpr,
         BLOCK_H: tl.constexpr,
         BLOCK_HALF_D: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ):
         pid = tl.program_id(0).to(tl.int64)
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         if pid < n_tokens:
             b = pid // seq_len
             s = pid % seq_len
@@ -1007,6 +1033,8 @@ if triton is not None:
                     out_ptrs = dk_in_ptr + (pid * num_kv_heads + h_i64[:, None]) * head_dim + d_i64[None, :]
                     tl.store(out_ptrs, dx1.to(dk_in_ptr.dtype.element_ty), mask=mask)
                     tl.store(out_ptrs + half_d, dx2.to(dk_in_ptr.dtype.element_ty), mask=mask)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit(do_not_specialize=["n_tokens", "seq_len", "num_heads", "sa0", "sa1", "sa2", "sg0"])
     def _rms_norm_sigmoid_mul_4d_fwd_kernel(
@@ -1543,6 +1571,8 @@ def _centered_rms_norm_bwd_impl(
         return dx, dw
     if _supports_triton_norm(x_2d, weight, hidden_size):
         block_h, num_warps = _norm_launch_config(hidden_size)
+        use_pdl = triton_pdl_enabled(x_2d.device)
+        pdl = pdl_launch_kwargs(use_pdl)
         dx = torch.empty_like(x_2d) if needs_dx else None
         if not needs_dw or hidden_size > _MAX_FUSED_DXDW_HIDDEN:
             if needs_dx:
@@ -1557,7 +1587,9 @@ def _centered_rms_norm_bwd_impl(
                     ADD_IN_WEIGHT_DTYPE=add_in_weight_dtype,
                     BLOCK_H=block_h,
                     DIVISIBLE_8=_is_div8_aligned(hidden_size, grad_out_2d, x_2d, weight, dx),
+                    USE_PDL=use_pdl,
                     num_warps=num_warps,
+                    **pdl,
                 )
             if not needs_dw:
                 return dx, None
@@ -1574,7 +1606,9 @@ def _centered_rms_norm_bwd_impl(
                 hidden_size,
                 BLOCK_H=_DW_TILE_H,
                 DIVISIBLE_8=_is_div8_aligned(hidden_size, grad_out_2d, x_2d, partial_dw),
+                USE_PDL=use_pdl,
                 num_warps=4,
+                **pdl,
             )
             dw = partial_dw.sum(dim=0).to(weight.dtype)
             return dx, dw
@@ -1595,7 +1629,9 @@ def _centered_rms_norm_bwd_impl(
             COMPUTE_DX=needs_dx,
             BLOCK_H=block_h,
             DIVISIBLE_8=_is_div8_aligned(hidden_size, grad_out_2d, x_2d, weight, dx_arg, partial_dw),
+            USE_PDL=use_pdl,
             num_warps=num_warps,
+            **pdl,
         )
         dw = partial_dw.sum(dim=0).to(weight.dtype)
         return dx, dw
@@ -1626,6 +1662,8 @@ class _CenteredRMSNorm(torch.autograd.Function):
             rstd = torch.empty((0,), device=x.device, dtype=torch.float32)
         elif _supports_triton_norm(x_2d, w, hidden_size):
             block_h, num_warps = _norm_launch_config(hidden_size)
+            use_pdl = triton_pdl_enabled(x_2d.device)
+            pdl = pdl_launch_kwargs(use_pdl)
             out = torch.empty_like(x_2d)
             rstd = torch.empty((n_rows,), device=x.device, dtype=torch.float32)
             _centered_rms_norm_fwd_kernel[(n_rows,)](
@@ -1641,7 +1679,9 @@ class _CenteredRMSNorm(torch.autograd.Function):
                 HAS_RESIDUAL=False,
                 BLOCK_H=block_h,
                 DIVISIBLE_8=_is_div8_aligned(hidden_size, x_2d, w, out),
+                USE_PDL=use_pdl,
                 num_warps=num_warps,
+                **pdl,
             )
         else:
             x_f32 = x_2d.float()
@@ -1698,6 +1738,8 @@ class _CenteredRMSNormResidualAdd(torch.autograd.Function):
             and res_2d.dtype in _FUSED_DTYPES
         ):
             block_h, num_warps = _norm_launch_config(hidden_size)
+            use_pdl = triton_pdl_enabled(x_2d.device)
+            pdl = pdl_launch_kwargs(use_pdl)
             out = torch.empty_like(res_2d)
             rstd = torch.empty((n_rows,), device=x.device, dtype=torch.float32)
             _centered_rms_norm_fwd_kernel[(n_rows,)](
@@ -1713,7 +1755,9 @@ class _CenteredRMSNormResidualAdd(torch.autograd.Function):
                 HAS_RESIDUAL=True,
                 BLOCK_H=block_h,
                 DIVISIBLE_8=_is_div8_aligned(hidden_size, x_2d, res_2d, w, out),
+                USE_PDL=use_pdl,
                 num_warps=num_warps,
+                **pdl,
             )
         else:
             x_f32 = x_2d.float()
@@ -2494,6 +2538,8 @@ class _FusedQKNormScaleRope(torch.autograd.Function):
             rstd_k = torch.empty((n_tokens, num_kv_heads), device=k_bshd.device, dtype=torch.float32)
             half_d = head_dim // 2
             block_h, block_half_d = _qk_norm_scale_rope_block_h(half_d)
+            use_pdl = triton_pdl_enabled(q_bshd.device)
+            pdl = pdl_launch_kwargs(use_pdl)
             _qk_norm_scale_rope_fwd_kernel[(n_tokens,)](
                 q_bshd,
                 k_bshd,
@@ -2524,6 +2570,8 @@ class _FusedQKNormScaleRope(torch.autograd.Function):
                 HAS_ROPE=has_rope,
                 BLOCK_H=block_h,
                 BLOCK_HALF_D=block_half_d,
+                USE_PDL=use_pdl,
+                **pdl,
             )
             q_out = q_out_bshd.transpose(1, 2)
             k_out = k_out_bshd.transpose(1, 2)
@@ -2603,6 +2651,8 @@ class _FusedQKNormScaleRope(torch.autograd.Function):
                 sc0 = sc1 = ss0 = ss1 = 0
             half_d = head_dim // 2
             block_h, block_half_d = _qk_norm_scale_rope_block_h(half_d)
+            use_pdl = triton_pdl_enabled(q_bshd.device)
+            pdl = pdl_launch_kwargs(use_pdl)
             _qk_norm_scale_rope_bwd_kernel[(n_tokens,)](
                 dq_out_arg,
                 dk_out_arg,
@@ -2642,6 +2692,8 @@ class _FusedQKNormScaleRope(torch.autograd.Function):
                 DO_K=do_k,
                 BLOCK_H=block_h,
                 BLOCK_HALF_D=block_half_d,
+                USE_PDL=use_pdl,
+                **pdl,
             )
             return dq_in, dk_in, None, None, None, None
 

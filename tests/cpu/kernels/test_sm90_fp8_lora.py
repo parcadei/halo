@@ -13,7 +13,9 @@ from peft import LoraConfig
 from peft.tuners.lora.layer import Linear as PeftLoraLinear
 
 from halo.kernels import fused_lora
+from halo.kernels.fp32_matmul import mm_fp32
 from halo.kernels.lowp import sm90_fp8_lora as mod
+from halo.models.tape_sac import CalibrationReading, LayerTier, resolve_tape_sac_plan
 
 
 def test_env_defaults_are_fail_closed_and_fast_accum(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -402,5 +404,159 @@ def test_stamp_muse_glimmer_layer_indices_protects_boundary_layers() -> None:
             assert target._halo_layer_idx == idx
             assert target._halo_num_layers == 8
         expected = 2 <= idx < 6
-        assert mod.is_eligible_lora_layer(layer.self_attn._halo_layer_idx, layer.self_attn._halo_num_layers) is expected
+        assert (
+            mod.is_eligible_lora_layer(layer.self_attn._halo_layer_idx, layer.self_attn._halo_num_layers) is expected
+        )
         assert mod.is_eligible_lora_layer(layer.mlp._halo_layer_idx, layer.mlp._halo_num_layers) is expected
+
+
+def test_single_copy_keeps_exact_state_dict_and_eager_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch.manual_seed(3)
+    lora = _make_peft_lora_linear(128, 256)
+    lora._halo_layer_idx, lora._halo_num_layers = 2, 6
+    weight = lora.base_layer.weight.detach().clone()
+    x = torch.randn(17, 128, dtype=torch.bfloat16)
+    monkeypatch.setenv("HALO_SM90_FP8_LORA", "1")
+    monkeypatch.setenv("HALO_SM90_FP8_LORA_SINGLE_COPY", "1")
+    monkeypatch.setenv("HALO_SM90_FP8_LORA_MIN_TOKENS", "0")
+    monkeypatch.setitem(mod.blockwise_probe_cache, x.device, False)
+    original = lora.base_layer.weight
+    fused_lora.fused_lora_linear(lora, x)
+    assert lora.base_layer.weight is original
+
+    monkeypatch.setitem(mod.blockwise_probe_cache, x.device, True)
+    fused_lora.fused_lora_linear(lora, x)
+    offloaded = lora.base_layer.weight
+    assert mod.is_offloaded_fp8_lora_weight(offloaded)
+    assert isinstance(offloaded, nn.Parameter) and not offloaded.requires_grad
+    assert (offloaded.shape, offloaded.dtype, offloaded.device) == (weight.shape, weight.dtype, weight.device)
+    assert torch.equal(lora.state_dict()["base_layer.weight"], weight)
+    assert torch.equal(lora.base_layer(x), F.linear(x, weight))
+
+    checkpoint = lora.state_dict()
+    updated = weight + 1
+    checkpoint["base_layer.weight"] = updated
+    lora.load_state_dict(checkpoint)
+    actual = fused_lora.fused_lora_linear(lora, x)
+    ref = _make_peft_lora_linear(128, 256)
+    ref._halo_layer_idx, ref._halo_num_layers = 2, 6
+    ref.load_state_dict(checkpoint)
+    torch.testing.assert_close(actual, fused_lora.fused_lora_linear(ref, x), rtol=0, atol=0)
+    assert torch.equal(lora.state_dict()["base_layer.weight"], updated)
+
+
+def test_blockwise_transpose_and_bucketed_activation_scratch() -> None:
+    w = torch.arange(256 * 384, dtype=torch.float32).view(256, 384).remainder(67).bfloat16()
+    q, scales = mod._quantize_block_weight(w)
+    assert scales.shape == (2, 3)
+    scratch = mod._Fp8Scratch()
+    wt = scratch.transpose_weight(q)
+    assert wt.shape == (384, 256) and wt.stride() == (256, 1)
+    assert wt.t().stride() == (1, 256)
+    assert torch.equal(wt.view(torch.uint8), q.view(torch.uint8).t())
+    assert scratch.transpose_weight(q).data_ptr() == wt.data_ptr()
+    a, s = scratch.rows(w, 32, 0)
+    b, _ = scratch.rows(w, 240, 0)
+    other, _ = scratch.rows(w, 32, 1)
+    assert a.data_ptr() == b.data_ptr() != other.data_ptr()
+    assert s.shape == (32, 3) and s.stride() == (1, 32)
+
+
+def test_single_copy_packed_group_reuses_plan_when_a_branch_is_plain(monkeypatch: pytest.MonkeyPatch) -> None:
+    owner = nn.Module()
+    owner._halo_layer_idx, owner._halo_num_layers = 2, 6
+    lora = _make_peft_lora_linear(128, 128)
+    plain = nn.Linear(128, 256, bias=False, dtype=torch.bfloat16).requires_grad_(False)
+    weights = tuple(layer.weight.detach().clone() for layer in (lora.base_layer, plain))
+    x = torch.ones(17, 128, dtype=torch.bfloat16, requires_grad=True)
+    monkeypatch.setenv("HALO_SM90_FP8_LORA", "1")
+    monkeypatch.setenv("HALO_SM90_FP8_LORA_SINGLE_COPY", "1")
+    monkeypatch.setenv("HALO_SM90_FP8_LORA_MIN_TOKENS", "0")
+    monkeypatch.setitem(mod.blockwise_probe_cache, x.device, True)
+
+    first = fused_lora.try_fused_packed_lora_linear(owner, "_packed", (lora, plain), x)
+    assert first is not None
+    assert [p.size(-1) for p in first] == [128, 256]
+    first[1].sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+    assert all(p.grad is None for p in lora.parameters() if p.requires_grad)
+    assert torch.equal(lora.state_dict()["base_layer.weight"], weights[0])
+    assert torch.equal(plain.state_dict()["weight"], weights[1])
+
+    def unexpected_quantization(_weight):
+        pytest.fail("a repeated packed projection must reuse its single-copy weight")
+
+    monkeypatch.setattr(mod, "_quantize_block_weight", unexpected_quantization)
+    second = fused_lora.try_fused_packed_lora_linear(owner, "_packed", (lora, plain), x)
+    assert second is not None
+    for actual, expected in zip(second, first, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_pad_svd_reduces_residual_and_slices_trainable_grads(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch.manual_seed(12)
+    rank, width = 16, 128
+    lora = _make_peft_lora_linear(width, width, rank=rank)
+    lora.lora_A["default"].float()
+    lora.lora_B["default"].float()
+    lora._halo_layer_idx, lora._halo_num_layers = 0, 6
+    layer = lora.base_layer
+    with torch.no_grad():
+        layer.weight.copy_(torch.linspace(-0.7, 0.9, width, dtype=torch.bfloat16).expand_as(layer.weight))
+    x = torch.randint(0, 2, (17, width)).mul_(2).sub_(1).bfloat16().requires_grad_()
+    a, b = lora.lora_A["default"].weight, lora.lora_B["default"].weight
+    scale = lora.scaling["default"]
+    weights = tuple((name, param.shape) for name, param in lora.named_parameters() if param.requires_grad)
+    monkeypatch.setenv("HALO_SM90_FP8_LORA", "1")
+    monkeypatch.setenv("HALO_SM90_FP8_LORA_PAD_SVD", "1")
+    monkeypatch.setenv("HALO_SM90_FP8_LORA_MIN_TOKENS", "0")
+    monkeypatch.setitem(mod.blockwise_probe_cache, x.device, True)
+
+    actual = fused_lora.fused_lora_linear(lora, x)
+    q, scales = mod._quantize_block_weight(layer.weight)
+    plain_fp8 = mod._blockwise_mm(x.detach(), q, scales)
+    target = F.linear(x, layer.weight)
+    adapter = F.linear(F.linear(x, a.bfloat16()), b.bfloat16()) * scale
+    assert (actual - adapter - target).float().norm() < (plain_fp8 - target).float().norm() * 0.5
+    dy = torch.randn_like(actual)
+    actual.backward(dy)
+    expect_da = mm_fp32((dy @ b.bfloat16()).t(), x.detach()) * scale
+    expect_db = mm_fp32(dy.t(), x.detach() @ a.bfloat16().t()) * scale
+    torch.testing.assert_close(a.grad, expect_da, rtol=0, atol=0)
+    torch.testing.assert_close(b.grad, expect_db, rtol=0, atol=0)
+    assert tuple((name, param.shape) for name, param in lora.named_parameters() if param.requires_grad) == weights
+
+
+@pytest.mark.parametrize("laminar", ["0", "1"])
+def test_tape_sac_places_whole_layer_recompute_on_sliding_layers(
+    monkeypatch: pytest.MonkeyPatch, laminar: str
+) -> None:
+    monkeypatch.setenv("HALO_TAPE_SAC_LAMINAR_DP", laminar)
+    gib = 1024**3
+    reading = CalibrationReading(
+        peak=66 * gib,
+        head_phase_peak=66 * gib,
+        backward_peak=66 * gib,
+        layer_t0_bytes=4 * gib,
+        layer_t1_bytes=2 * gib,
+        layer_t2_bytes=gib,
+        layer_input_bytes=gib // 5,
+        reserved_peak=70 * gib,
+        non_torch_bytes=3 * gib,
+        base_alloc_bytes=59 * gib,
+        cal_tokens=16384,
+        total_device_bytes=141 * gib,
+    )
+    sliding = tuple(i % 4 != 0 for i in range(52))
+    baseline = resolve_tape_sac_plan(reading, len(sliding), is_ep=False)
+    planned = resolve_tape_sac_plan(reading, len(sliding), is_ep=False, is_sliding=sliding)
+    nf = baseline.counts[-1]
+    assert 0 < nf < len(sliding)
+    expected = sorted(range(len(sliding)), key=lambda i: not sliding[i])[:nf]
+    assert {i for i, tier in enumerate(planned.tiers) if tier == LayerTier.TIER_F} == set(expected)
+    assert planned.counts == baseline.counts
+    assert planned.predicted_peak_bytes <= planned.budget_bytes
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

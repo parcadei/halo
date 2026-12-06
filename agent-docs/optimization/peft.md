@@ -12,6 +12,17 @@ Offline GRPO under CP is full fine-tuning only and rejects every adapter shape; 
 their CP adapter support. Most other configurations take it. The embedding trainer
 accepts LoRA and DoRA, not QLoRA ([Embedding — PEFT / LoRA](../training-methods/embedding.md#peft--lora)).
 
+## Blockwise frozen linear weights on Hopper
+
+The opt-in [blockwise FP8 modes](../reference/configuration-reference.md#environment-variables) apply to bias-free fused
+LoRA linears with aligned widths and no active adapter dropout. Single-copy mode keeps the original BF16 weights in
+host memory for saves and eager fallback. GPU memory holds one FP8 weight copy and one scale per 128-by-128 block.
+Backward transposes into reusable stream-local scratch; captured graphs own their scratch.
+
+Residual padding uses the part of the LoRA tile above the trainable rank to approximate the frozen weight's
+quantization error. Only the original adapter rows and columns receive gradients. A rank-64 adapter has no room for
+the correction, so it keeps the outer-layer restriction.
+
 ## Supported methods
 
 Uses the [PEFT library](https://github.com/huggingface/peft) (pinned 0.22.0). LoRA is the only method with tested
