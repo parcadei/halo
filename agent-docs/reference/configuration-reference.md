@@ -157,7 +157,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_GEMMA4_SONIC_MOE` | on | `0` disables the Gemma 4 SonicMoE path. |
 | `HALO_GEMMA4_SONIC_QUACK` | on | `0` disables QuACK grouped GEMMs in Gemma 4 SonicMoE. |
 | `HALO_GEMMA4_QUACK_CONFIG` | `auto` | Hopper grouped GEMM selection. Set `grouped_mm` to use PyTorch grouped GEMMs or name a supported QuACK tile to pin it. |
-| `HALO_GEMMA4_QUACK_EPILOGUE` | on | `0`, `false`, `no`, or `off` disables fused QuACK GeGLU epilogues on eligible Hopper runs. Other values, including blank, keep them enabled. |
+| `HALO_GEMMA4_QUACK_EPILOGUE` | off | `1`, `true`, `yes`, or `on` opts eligible Hopper runs into fused QuACK GeGLU epilogues. Unset/off preserves exact BF16 gate rounding and unlocks zero-sync device recv counts. |
 | `HALO_GEMMA4_SPLIT_SANDWICH` | off | Uses token-halved dense-MLP overlap instead of full-token phase splitting when at least two tokens are present. Any nonblank value other than `0`, `false`, `no`, or `off` requests it. |
 | `HALO_TRITON_PDL` | on | `0` disables programmatic dependent launch for Gemma 4 SonicMoE Triton kernels. On SM90 and newer, kernel warm-up probes support before capture. |
 | `HALO_SM90_FP8_MOE` | on | `0` disables [FP8 grouped projections](../models/gemma4.md#hopper-fp8-expert-projections) for Gemma 4 on Hopper. Read during kernel warm-up. |

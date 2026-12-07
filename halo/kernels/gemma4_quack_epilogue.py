@@ -85,8 +85,9 @@ _SM90_GEMMA4_EPI_TILE_SPECS: tuple[tuple[str, int, int, int, int, bool], ...] = 
 
 
 def gemma4_quack_epilogue_enabled() -> bool:
-    """Opt-out switch for SM90 fused QuACK tanh-GeGLU epilogues (on by default when QuACK epilogues exist)."""
-    return parse_flag(env_str("HALO_GEMMA4_QUACK_EPILOGUE", "1")) is not False
+    """Opt-in switch for SM90 fused QuACK tanh-GeGLU epilogues (off by default to preserve BF16 rounding parity and
+    enable zero-sync device recv counts)."""
+    return parse_flag(env_str("HALO_GEMMA4_QUACK_EPILOGUE", "0")) is True
 
 
 def supports_gemma4_quack_epilogue(device: torch.device, dtype: torch.dtype) -> bool:
