@@ -18,6 +18,7 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 try:
     import triton
     import triton.language as tl
+    from triton.language.extra import libdevice
 except ImportError:  # CPU-only environments without Triton use the eager chunked reference path.
     triton = None
     tl = None
@@ -53,6 +54,7 @@ def _block_v(vocab_size: int) -> int:
 
 
 if triton is not None:
+    _TRITON_LOG2E = tl.constexpr(_LOG2E)
 
     @triton.jit
     def _fast_tanh(x):
@@ -63,6 +65,17 @@ if triton is not None:
         t_exp = tl.where(x >= 0.0, t_abs, -t_abs)
         return tl.where(ax < 1e-3, x - x * x * x * 0.3333333432674408, t_exp)
 
+    @triton.jit
+    def _softcap_logit(u, softcap, softcap_log2, inv_softcap, BF16: tl.constexpr):
+        x = u * inv_softcap
+        if BF16:
+            x = x.to(tl.bfloat16).to(tl.float32)
+            t = libdevice.tanh(x).to(tl.bfloat16).to(tl.float32)
+            z = (t * softcap).to(tl.bfloat16).to(tl.float32)
+            return t, z * _TRITON_LOG2E
+        t = _fast_tanh(x)
+        return t, t * softcap_log2
+
     @triton.jit(do_not_specialize=["vocab_size"])
     def _softcap_ce_chunk_kernel(
         logits_ptr,
@@ -72,6 +85,7 @@ if triton is not None:
         inv_denom_ptr,
         vocab_size,
         stride_row,
+        softcap,
         softcap_log2,
         inv_softcap,
         ignore_index,
@@ -82,6 +96,7 @@ if triton is not None:
         V_EXACT: tl.constexpr,
         BLOCK_V: tl.constexpr,
     ):
+        BF16_SOFTCAP: tl.constexpr = HAS_SOFTCAP and logits_ptr.dtype.element_ty == tl.bfloat16
         zero64 = tl.full((), 0, tl.int64)
         row = zero64 + tl.program_id(0)
         target = tl.load(targets_ptr + row).to(tl.int64)
@@ -119,7 +134,7 @@ if triton is not None:
                     in_v = cols < vocab_size
                     u = tl.load(logits_ptr + row_base + cols, mask=in_v, other=0.0).to(tl.float32)
                 if HAS_SOFTCAP:  # noqa: SIM108 - Triton constexpr branch pruning
-                    z2 = _fast_tanh(u * inv_softcap) * softcap_log2
+                    _, z2 = _softcap_logit(u, softcap, softcap_log2, inv_softcap, BF16_SOFTCAP)
                 else:
                     z2 = u * softcap_log2
                 if V_EXACT:
@@ -155,7 +170,7 @@ if triton is not None:
             lse2 = row_max + tl.log2(row_sum)
             u_t = tl.load(logits_ptr + row_base + target).to(tl.float32)
             if HAS_SOFTCAP:  # noqa: SIM108 - Triton constexpr branch pruning
-                z2_t = _fast_tanh(u_t * inv_softcap) * softcap_log2
+                _, z2_t = _softcap_logit(u_t, softcap, softcap_log2, inv_softcap, BF16_SOFTCAP)
             else:
                 z2_t = u_t * softcap_log2
             tl.store(losses_ptr + row, (lse2 - z2_t) * 0.6931471805599453)
@@ -169,41 +184,42 @@ if triton is not None:
                     cols64 = cols.to(tl.int64)
                     if V_EXACT:
                         u = tl.load(logits_ptr + row_base + cols).to(tl.float32)
-                        if HAS_SOFTCAP:
-                            t = _fast_tanh(u * inv_softcap)
-                            z2 = t * softcap_log2
-                            p = tl.exp2(z2 - lse2)
-                            grad_z = p - tl.where(cols64 == target, 1.0, 0.0)
-                            grad_u = grad_z * (1.0 - t * t)
-                        else:
-                            z2 = u * softcap_log2
-                            p = tl.exp2(z2 - lse2)
-                            grad_u = p - tl.where(cols64 == target, 1.0, 0.0)
-                        if SCALE_GRAD:
-                            grad_u = grad_u * inv_denom
-                        tl.store(logits_ptr + row_base + cols, grad_u.to(logits_ptr.dtype.element_ty))
                     else:
                         in_row = cols < stride_row
                         if STRIDE_ALIGNED:
                             in_row = tl.max_constancy(in_row, 16)
                         in_v = cols < vocab_size
                         u = tl.load(logits_ptr + row_base + cols, mask=in_v, other=0.0).to(tl.float32)
-                        if HAS_SOFTCAP:
-                            t = _fast_tanh(u * inv_softcap)
-                            z2 = t * softcap_log2
-                            p = tl.where(in_v, tl.exp2(tl.where(in_v, z2 - lse2, -float("inf"))), 0.0)
-                            grad_z = p - tl.where(cols64 == target, 1.0, 0.0)
-                            grad_u = tl.where(in_v, grad_z * (1.0 - t * t), 0.0)
+                    if HAS_SOFTCAP:
+                        t, z2 = _softcap_logit(u, softcap, softcap_log2, inv_softcap, BF16_SOFTCAP)
+                    else:
+                        z2 = u * softcap_log2
+                    log_p = z2 - lse2
+                    if not V_EXACT:
+                        log_p = tl.where(in_v, log_p, -float("inf"))
+                    p = tl.exp2(log_p)
+                    target_mask = cols64 == target
+                    if BF16_SOFTCAP:
+                        # CE normalizes in fp32 before the cast back through mul, tanh and div.
+                        if SCALE_GRAD:
+                            grad_z = p * inv_denom - tl.where(target_mask, inv_denom, 0.0)
                         else:
-                            z2 = u * softcap_log2
-                            p = tl.where(in_v, tl.exp2(tl.where(in_v, z2 - lse2, -float("inf"))), 0.0)
-                            grad_z = p - tl.where(cols64 == target, 1.0, 0.0)
-                            grad_u = tl.where(in_v, grad_z, 0.0)
+                            grad_z = p - tl.where(target_mask, 1.0, 0.0)
+                        grad_t = (grad_z.to(tl.bfloat16).to(tl.float32) * softcap).to(tl.bfloat16).to(tl.float32)
+                        grad_x = (grad_t * (1.0 - t * t)).to(tl.bfloat16).to(tl.float32)
+                        grad_u = grad_x * inv_softcap
+                    else:
+                        grad_u = p - tl.where(target_mask, 1.0, 0.0)
+                        if HAS_SOFTCAP:
+                            grad_u = grad_u * (1.0 - t * t)
                         if SCALE_GRAD:
                             grad_u = grad_u * inv_denom
+                    if V_EXACT:
+                        tl.store(logits_ptr + row_base + cols, grad_u)
+                    else:
                         tl.store(
                             logits_ptr + row_base + cols,
-                            grad_u.to(logits_ptr.dtype.element_ty),
+                            tl.where(in_v, grad_u, 0.0),
                             mask=in_row,
                         )
 
@@ -215,33 +231,40 @@ def _softcap_ce_chunk_eager(
     softcap: float | None,
     ignore_index: int,
     write_grad: bool,
+    grad_scale: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Eager equivalent of ``_softcap_ce_chunk_kernel``; overwrites ``logits`` in-place when ``write_grad``."""
     wide = wide_dtype(logits.dtype)
-    raw = logits[:, :vocab_size].to(wide)
+    raw = logits[:, :vocab_size]
+    bf16_softcap = softcap is not None and raw.dtype == torch.bfloat16
+    if not bf16_softcap:
+        raw = raw.to(wide)
     if softcap is not None:
         tanh_val = torch.tanh(raw / softcap)
-        z = tanh_val * softcap
+        z = (tanh_val * softcap).to(wide)
     else:
         tanh_val = None
         z = raw
     valid = (targets != ignore_index) & (targets >= 0) & (targets < vocab_size)
     safe_targets = torch.where(valid, targets, torch.zeros_like(targets)).long()
-    lse = torch.logsumexp(z, dim=-1)
-    target_z = z.gather(1, safe_targets.unsqueeze(-1)).squeeze(-1)
-    losses = torch.where(valid, lse - target_z, torch.zeros_like(lse))
+    log_probs = F.log_softmax(z, dim=-1)
+    target_log_probs = log_probs.gather(1, safe_targets.unsqueeze(-1)).squeeze(-1)
+    losses = torch.where(valid, -target_log_probs, torch.zeros_like(target_log_probs))
     preds = z.argmax(dim=-1)
     correct = torch.where(
         valid, (preds == safe_targets).to(torch.int32), torch.zeros_like(safe_targets, dtype=torch.int32)
     )
     if write_grad:
-        probs = torch.exp(z - lse.unsqueeze(-1))
-        probs.scatter_add_(
-            1,
-            safe_targets.unsqueeze(-1),
-            torch.where(valid, -torch.ones_like(lse), torch.zeros_like(lse)).unsqueeze(-1),
-        )
-        grad_u = probs if tanh_val is None else probs * (1.0 - tanh_val * tanh_val)
+        nll_grad = -valid.to(wide)
+        if grad_scale is not None:
+            nll_grad = nll_grad * grad_scale
+        grad_log_probs = torch.zeros_like(log_probs).scatter_(1, safe_targets.unsqueeze(-1), nll_grad.unsqueeze(-1))
+        grad_z = torch.ops.aten._log_softmax_backward_data(grad_log_probs, log_probs, -1, wide)
+        if bf16_softcap:
+            grad_t = grad_z.to(raw.dtype) * softcap
+            grad_u = torch.ops.aten.tanh_backward(grad_t, tanh_val) / softcap
+        else:
+            grad_u = grad_z if tanh_val is None else grad_z * (1.0 - tanh_val * tanh_val)
         grad_u = torch.where(valid.unsqueeze(-1), grad_u, torch.zeros_like(grad_u))
         logits[:, :vocab_size].copy_(grad_u.to(logits.dtype))
         if logits.shape[1] > vocab_size:
@@ -327,10 +350,14 @@ def _run_chunked_softcap_ce(
     block_v = _block_v(vocab_size) if use_triton else 0
     stride_aligned = v_pad % 16 == 0
     v_exact = vocab_size == v_pad and block_v > 0 and vocab_size % block_v == 0
-    scale_in_kernel = use_triton and need_any_grad
+    bf16_softcap = has_softcap and compute_dtype == torch.bfloat16
+    scale_in_chunk = need_any_grad and (use_triton or bf16_softcap)
     single_chunk = n_rows <= chunk_size
     direct_bf16 = (
-        scale_in_kernel and compute_dtype == torch.bfloat16 and env_flag("HALO_LCE_DIRECT_BF16", default=True)
+        use_triton
+        and scale_in_chunk
+        and compute_dtype == torch.bfloat16
+        and env_flag("HALO_LCE_DIRECT_BF16", default=True)
     )
     direct_bf16_dh = direct_bf16 and hidden.dtype == torch.bfloat16
     direct_bf16_dw = direct_bf16 and single_chunk and vocab_size == v_pad and weight.dtype == torch.bfloat16
@@ -358,12 +385,13 @@ def _run_chunked_softcap_ce(
                 inv_denom,
                 vocab_size,
                 v_pad,
+                softcap_f,
                 softcap_log2_f,
                 inv_softcap_f,
                 ignore_index,
                 HAS_SOFTCAP=has_softcap,
                 WRITE_GRAD=need_any_grad,
-                SCALE_GRAD=scale_in_kernel,
+                SCALE_GRAD=scale_in_chunk,
                 STRIDE_ALIGNED=stride_aligned,
                 V_EXACT=v_exact,
                 BLOCK_V=block_v,
@@ -373,7 +401,13 @@ def _run_chunked_softcap_ce(
             correct_sum = correct_sum + chunk_correct[:c_len].sum(dtype=wide)
         else:
             c_losses, c_correct = _softcap_ce_chunk_eager(
-                logits_view, t_chunk, vocab_size, softcap, ignore_index, need_any_grad
+                logits_view,
+                t_chunk,
+                vocab_size,
+                softcap,
+                ignore_index,
+                need_any_grad,
+                inv_denom if scale_in_chunk else None,
             )
             loss_sum = loss_sum + c_losses.sum()
             correct_sum = correct_sum + c_correct.sum(dtype=wide)
@@ -388,7 +422,7 @@ def _run_chunked_softcap_ce(
                     else (logits_view.to(wide) @ w_padded.to(wide))
                 )
                 d_hidden[start:end] = (
-                    d_h_wide.to(hidden.dtype) if scale_in_kernel else (d_h_wide * inv_denom).to(hidden.dtype)
+                    d_h_wide.to(hidden.dtype) if scale_in_chunk else (d_h_wide * inv_denom).to(hidden.dtype)
                 )
         if need_weight_grad:
             if direct_bf16_dw:
@@ -408,7 +442,7 @@ def _run_chunked_softcap_ce(
     del logits_buf, w_padded, w_padded_t, w_compute
 
     if d_w_acc is not None:
-        if not scale_in_kernel:
+        if not scale_in_chunk:
             d_w_acc.mul_(inv_denom)
         d_weight = d_w_acc[:vocab_size].to(weight.dtype).contiguous()
         del d_w_acc
@@ -595,6 +629,7 @@ def warm_softcap_cross_entropy_kernels(
             inv_denom,
             vocab_warm,
             v_warm,
+            softcap_f,
             softcap_log2_f,
             inv_softcap_f,
             LABEL_IGNORE_INDEX,

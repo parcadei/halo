@@ -1327,10 +1327,7 @@ def test_bf16_gemma4_loss_and_grad_norm_match_reference(monkeypatch, path):
     expected = loss_and_grad_norm()
     with _patched_upstream_gemma4():
         actual = loss_and_grad_norm()
-    if path == "rotary":
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    else:
-        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_bf16_decoder_routes_by_probabilities_before_topk(monkeypatch):
