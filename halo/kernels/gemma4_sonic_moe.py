@@ -848,7 +848,8 @@ if triton is not None:
         gate = tl.load(gate_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         up = tl.load(up_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         t = _fast_tanh(0.7978845608028654 * (gate + 0.044715 * gate * gate * gate))
-        out = 0.5 * gate * (1.0 + t) * up
+        act = (0.5 * gate * (1.0 + t)).to(out_ptr.dtype.element_ty).to(tl.float32)
+        out = act * up
         tl.store(out_ptr + offs, out.to(out_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
         if USE_PDL:
             tl.extra.cuda.gdc_launch_dependents()
@@ -5562,7 +5563,7 @@ class _Gemma4SonicMoEFunction(torch.autograd.Function):
                         sorted_token_idx_i32=tok_i32,
                         fp8_projections=fp8_projections,
                     )
-                    expert_out = _sonic_gather_reduce(down_out, inv_map, sorted_weights)
+                    expert_out = _sonic_gather_reduce(down_out, inv_map, sorted_weights.to(down_out.dtype))
                     del down_out
 
         if dispatcher is not None and not dispatcher._noop:
@@ -6194,7 +6195,7 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
                         valid_rows=offs[-1:] if device_counts else None,
                         fp8_projections=fp8_projections,
                     )
-                    expert_out = _sonic_gather_reduce(down_out, inv_map, sorted_weights)
+                    expert_out = _sonic_gather_reduce(down_out, inv_map, sorted_weights.to(down_out.dtype))
                     del down_out
 
         # 3. Launch DeepEP combine; overlap with Dense MLP [t0:T] (Split-Sandwich) or [geglu, down_proj] (Phase-Split).
