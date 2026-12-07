@@ -848,8 +848,7 @@ if triton is not None:
         gate = tl.load(gate_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         up = tl.load(up_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         t = _fast_tanh(0.7978845608028654 * (gate + 0.044715 * gate * gate * gate))
-        act = (0.5 * gate * (1.0 + t)).to(out_ptr.dtype.element_ty).to(tl.float32)
-        out = act * up
+        out = 0.5 * gate * (1.0 + t) * up
         tl.store(out_ptr + offs, out.to(out_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
         if USE_PDL:
             tl.extra.cuda.gdc_launch_dependents()
