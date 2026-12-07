@@ -468,7 +468,7 @@ def flex_sliding_mask(
         and q_length == kv_length
         and q_offset == 0
         and kv_offset == 0
-        and (local_size is None or _is_plain_sliding_window(config, local_size))
+        and (local_size is None or (_is_plain_sliding_window(config, local_size) and q_length > local_size))
         and not torch.compiler.is_exporting()
         and not torch.jit.is_tracing()
     ):
