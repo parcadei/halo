@@ -8,8 +8,10 @@ import logging
 import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from math import gcd
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
 from transformers.modeling_layers import GradientCheckpointingLayer
@@ -61,9 +63,10 @@ _OFFLOAD_BYTES_RATIO: dict[str, float] = {
     "mlp": 0.45,
 }
 
-# Conservative Tier-1 activation retention factors (after evicting norm / ReLU^2 outputs) and replay compute factors.
+_MAX_DP_BUCKETS = 4096
 _BLOCK_TYPES = ("linear_attention", "full_attention", "moe", "mlp")
-_HYBRID_BLOCK_TYPES = frozenset(("linear_attention", "full_attention", "moe"))
+
+# Conservative Tier-1 activation retention factors (after evicting norm / ReLU^2 outputs) and replay compute factors.
 _TIER1_BYTES_RATIO: dict[str, float] = {
     "linear_attention": 0.90,
     "full_attention": 0.90,
@@ -428,7 +431,7 @@ class TapeSACCalibration:
     fwd_us_by_type: dict[str, int]
     pcie_bw_bytes_per_ms: int = 0
     host_pinned_budget_bytes: int = 0
-    laminar_dp: bool = False
+    laminar_dp: bool = True
 
 
 def available_activation_budget(cal: TapeSACCalibration) -> int:
@@ -445,11 +448,8 @@ def available_activation_budget(cal: TapeSACCalibration) -> int:
     return max(0, budget_alloc - baseline)
 
 
-@functools.lru_cache(maxsize=8)
-def _solve_heterogeneous_tiers(
-    prices: tuple[tuple[int, int, int, int], ...], budget: int
-) -> tuple[tuple[int, ...], int]:
-    """Maximize saved microseconds within the byte budget across nested tiers."""
+def _solve_sparse_tiers(prices: tuple[tuple[int, int, int, int], ...], budget: int) -> tuple[tuple[int, ...], int]:
+    """Keep exact byte costs for short sequences with widely spaced costs."""
     frontier: dict[int, tuple[int, tuple[int, ...]]] = {0: (0, ())}
     for bytes_t0, bytes_t1, us_t0, us_t1 in prices:
         next_states: dict[int, tuple[int, tuple[int, ...]]] = {}
@@ -457,8 +457,10 @@ def _solve_heterogeneous_tiers(
             for tier, cost, gain in ((TIER_0, bytes_t0, us_t0), (TIER_1, bytes_t1, us_t1), (TIER_F, 0, 0)):
                 extra = used + cost
                 value = saved + gain
-                if extra <= budget and value > next_states.get(extra, (-1, ()))[0]:
-                    next_states[extra] = (value, (*plan, tier))
+                if extra <= budget:
+                    state = (value, (-tier, *plan))
+                    if state > next_states.get(extra, (-1, ())):
+                        next_states[extra] = state
 
         # A cheaper prefix saving as much time can take every suffix the dearer prefix can.
         frontier = {}
@@ -468,7 +470,64 @@ def _solve_heterogeneous_tiers(
                 frontier[extra] = state
                 best_saved = state[0]
     used = next(reversed(frontier))
-    return frontier[used][1], used
+    return tuple(-tier for tier in reversed(frontier[used][1])), used
+
+
+@functools.lru_cache(maxsize=8)
+def _solve_heterogeneous_tiers(
+    prices: tuple[tuple[int, int, int, int], ...], budget: int
+) -> tuple[tuple[int, ...], int]:
+    """Maximize saved microseconds under the calibrated extra peak budget.
+
+    The all-checkpointed baseline already reserves the backward peak. Charging
+    all retained bytes against the remaining budget also covers every prefix.
+    """
+    unit = gcd(*(cost for row in prices for cost in row[:2])) or 1
+    if budget // unit >= _MAX_DP_BUCKETS:
+        if 3 ** len(prices) <= _MAX_DP_BUCKETS:
+            return _solve_sparse_tiers(prices, budget)
+        unit *= -(-(budget // unit + 1) // _MAX_DP_BUCKETS)
+
+    capacity = budget // unit
+    # Rank equal gains within a bucket by actual bytes, not rounded bytes.
+    max_rounding = sum(max(-b0 % unit, -b1 % unit) for b0, b1, _, _ in prices)
+    radix = max_rounding + 1
+    max_score = sum(max(t0, t1) for _, _, t0, t1 in prices) * radix + max_rounding
+    # Even every layer's gain added to an unreachable state leaves its score below zero.
+    scores = np.full(capacity + 1, (-max_score - 1) << 2, dtype=np.int64 if max_score < 2**61 else object)
+    scores[0] = 0
+    choices = np.empty((len(prices), capacity + 1), dtype=np.uint8)
+    for layer, (b0, b1, t0, t1) in enumerate(prices):
+        next_scores = scores.copy()
+        # The low bits prefer a fuller tier at the current (latest) layer on ties.
+        for tier, cost, gain in ((TIER_1, b1, t1), (TIER_0, b0, t0)):
+            weight = -(-cost // unit)
+            if weight <= capacity:
+                delta = ((gain * radix + (-cost % unit)) << 2) + TIER_F - tier
+                candidate = scores[: capacity + 1 - weight] + delta
+                target = next_scores[weight:]
+                np.maximum(target, candidate, out=target)
+        np.bitwise_and(next_scores, 3, out=choices[layer], casting="unsafe")
+        next_scores &= ~3
+        scores = next_scores
+
+    scores >>= 2
+    best_gain = int(scores.max()) // radix
+    endpoints = np.flatnonzero(scores >= best_gain * radix)
+    used = endpoints * unit - scores[endpoints] % radix
+    best_used = int(used.min())
+    best_plan = ()
+    for endpoint in endpoints[used == best_used]:
+        plan = []
+        for layer in range(len(prices) - 1, -1, -1):
+            tier = TIER_F - int(choices[layer, endpoint])
+            plan.append(tier)
+            if tier != TIER_F:
+                endpoint -= -(-prices[layer][tier] // unit)
+        reversed_plan = tuple(plan)
+        if not best_plan or reversed_plan < best_plan:
+            best_plan = reversed_plan
+    return best_plan[::-1], best_used
 
 
 def solve_tape_sac_policy(
@@ -517,7 +576,7 @@ def solve_tape_sac_policy(
     if total_t0 <= avail:
         return (TIER_0,) * n_layers, total_t0
 
-    if cal.laminar_dp and set(layer_types) == _HYBRID_BLOCK_TYPES:
+    if cal.laminar_dp and len(set(layer_types)) >= 2:
         plan, used = _solve_heterogeneous_tiers(tuple(zip(bytes_t0, bytes_t1, us_t0, us_t1, strict=True)), avail)
         tiers = list(plan)
     else:
@@ -867,7 +926,7 @@ class _Step2Probe:
             fwd_us_by_type=fwd_us,
             pcie_bw_bytes_per_ms=pcie_bw,
             host_pinned_budget_bytes=host_budget,
-            laminar_dp=env_flag("HALO_TAPE_SAC_LAMINAR_DP"),
+            laminar_dp=env_flag("HALO_TAPE_SAC_LAMINAR_DP", True),
         )
 
 

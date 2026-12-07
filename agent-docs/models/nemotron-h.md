@@ -101,9 +101,10 @@ The Triton state-passing scan can use eight-element vector accesses when the fla
 eight. The decay and recurrence still use fp32. ReLU squared and gated RMSNorm can opt into CUDA programmatic
 dependent launch after the device passes its startup probe.
 
-TapeSAC prices Mamba-2, grouped-query attention and MoE layers separately. The optional dynamic program chooses
-between full checkpointing, cheap-op replay and full activation retention under the existing device-memory budget.
-It maximizes estimated recompute time saved before the existing PCIe offload pass.
+TapeSAC prices Mamba-2, grouped-query attention and MoE layers separately. With two or more block types, dynamic
+programming chooses between full checkpointing, cheap-op replay and full activation retention. The budget already
+reserves the measured all-checkpointed peak. When byte costs need bucketing, the solver rounds each cost up so the
+plan stays within the budget. The PCIe offload pass uses the selected tiers' actual byte costs.
 
 **Throughput.** The scan is the bottleneck. At `ep8` on 8× B300, the tower's forward and backward alone, with no optimizer or FSDP2 reduce, stay flat with length:
 

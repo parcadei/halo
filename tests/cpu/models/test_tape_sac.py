@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import types
 from dataclasses import replace
+from random import Random
+from time import thread_time
 
 import pytest
 import torch
@@ -133,20 +135,88 @@ def test_pareto_knapsack_prefers_high_ms_per_byte_layers_deterministically():
     assert solve_tape_sac_policy(cal, layer_types) == (tiers, used)
 
 
-def test_laminar_dp_trades_one_mamba_layer_for_gqa_and_moe(monkeypatch):
-    layers = ("linear_attention", "full_attention", "moe")
+@pytest.mark.parametrize("last_block", ["moe", "full_attention"])
+def test_laminar_dp_trades_one_mamba_layer_for_two_cheaper_layers(monkeypatch, last_block):
+    layers = ("linear_attention", "full_attention", last_block)
     cal = replace(
         _nemotron_calibration(),
         layer_input_bytes=0,
-        recompute_bytes_by_type=dict(zip(layers, (10, 6, 6), strict=True)),
-        fwd_us_by_type=dict(zip(layers, (10, 6, 5), strict=True)),
+        recompute_bytes_by_type={"linear_attention": 10, "full_attention": 6, "moe": 6},
+        fwd_us_by_type={"linear_attention": 10, "full_attention": 6, "moe": 5},
     )
     monkeypatch.setattr(ts, "available_activation_budget", lambda _: 12)
-    assert solve_tape_sac_policy(cal, layers) == ((TIER_0, TIER_F, TIER_F), 10)
+    assert cal.laminar_dp is True
+    assert solve_tape_sac_policy(cal, layers) == ((TIER_F, TIER_0, TIER_0), 12)
+    assert solve_tape_sac_policy(replace(cal, laminar_dp=False), layers) == ((TIER_0, TIER_F, TIER_F), 10)
+    assert solve_tape_sac_policy(cal, layers, emergency_fallback=True) == ((TIER_F,) * 3, 0)
 
-    opt_in = replace(cal, laminar_dp=True)
-    assert solve_tape_sac_policy(opt_in, layers) == ((TIER_F, TIER_0, TIER_0), 12)
-    assert solve_tape_sac_policy(opt_in, layers, emergency_fallback=True) == ((TIER_F,) * 3, 0)
+
+@pytest.mark.parametrize(("flag", "expected"), [(None, True), ("0", False)])
+def test_step2_probe_laminar_dp_flag(monkeypatch, flag, expected):
+    if flag is None:
+        monkeypatch.delenv("HALO_TAPE_SAC_LAMINAR_DP", raising=False)
+    else:
+        monkeypatch.setenv("HALO_TAPE_SAC_LAMINAR_DP", flag)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda _: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _: GIB)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda _: GIB)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _: GIB)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _: (79 * GIB, 80 * GIB))
+    monkeypatch.setattr(ts, "_measure_pcie_bw_bytes_per_ms", lambda _: 0)
+    probe = ts._Step2Probe((), torch.device("cpu"))
+    probe.recompute_by_type["moe"] = MIB
+    cal = probe.finalize(cal_tokens=4096, is_ep=True)
+    assert cal is not None and cal.laminar_dp is expected
+
+
+@pytest.mark.parametrize("unit", [1, MIB])
+def test_laminar_dp_breaks_ties_by_actual_bytes_then_later_layer(unit):
+    prices = ((8 * unit, 6 * unit, 10, 10), (9 * unit + 1, 6 * unit, 10, 10))
+    assert ts._solve_heterogeneous_tiers(prices, 9 * unit + 1) == ((TIER_F, TIER_1), 6 * unit)
+
+
+def test_laminar_dp_rounds_large_costs_up_but_reports_actual_bytes():
+    prices = ((5_119_999, 5_119_998, 10, 9),) * 8
+    budget = 40_959_000
+    tiers, used = ts._solve_heterogeneous_tiers(prices, budget)
+    assert tiers == (TIER_F,) + (TIER_0,) * 7
+    assert used == 7 * prices[0][0] <= budget < 8 * prices[0][1]
+
+
+def test_laminar_dp_hybrid_profiles_stay_within_budget_on_uncached_solves(monkeypatch):
+    rng = Random(524)
+    layers = list(_nemotron_layer_types())
+    block_types = ("linear_attention", "moe", "full_attention")
+    mixed_plans = 0
+    for _ in range(12):
+        rng.shuffle(layers)
+        cal = replace(
+            _nemotron_calibration(),
+            recompute_bytes_by_type={bt: rng.randrange(180 * MIB, 580 * MIB) for bt in block_types},
+            fwd_us_by_type={bt: rng.randrange(100, 950) for bt in block_types},
+        )
+        budget = rng.randrange(4 * GIB, 6 * GIB)
+        monkeypatch.setattr(ts, "available_activation_budget", lambda _, budget=budget: budget)
+
+        ts._solve_heterogeneous_tiers.cache_clear()
+        started = thread_time()
+        tiers, used = solve_tape_sac_policy(cal, layers)
+        assert thread_time() - started < 0.010
+        ts._solve_heterogeneous_tiers.cache_clear()
+        assert solve_tape_sac_policy(cal, layers) == (tiers, used)
+
+        actual = 0
+        for tier, bt in zip(tiers, layers, strict=True):
+            b0 = cal.recompute_bytes_by_type[bt] - cal.layer_input_bytes
+            if tier == TIER_0:
+                actual += b0
+            elif tier == TIER_1:
+                actual += int(b0 * ts._TIER1_BYTES_RATIO[bt])
+            else:
+                assert tier == TIER_F
+        assert used == actual <= budget
+        mixed_plans += 0 < tiers.count(TIER_F) < len(layers)
+    assert mixed_plans == 12
 
 
 def test_world_max_reduction_produces_identical_policy_across_asymmetric_ranks(monkeypatch):
@@ -182,7 +252,7 @@ def test_world_max_reduction_produces_identical_policy_across_asymmetric_ranks(m
     assert reduced[0].peak_alloc == rank_cals[7].peak_alloc
 
     def _mixed_modes(vec, op=None):
-        vec[-2] = 1  # Another rank opted in; the minimum remains zero.
+        vec[-1] = 0  # Another rank opted out.
 
     monkeypatch.setattr(dist, "all_reduce", _mixed_modes)
     with pytest.raises(ValueError, match="HALO_TAPE_SAC_LAMINAR_DP"):

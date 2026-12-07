@@ -153,7 +153,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_DEFER_EXPERT_DIVIDE` | on | `0` disables folding the expert gradient divisor into AdamWBF16 on eligible single-group Nemotron-H EP runs. |
 | `HALO_FUSED_GRAD_NORM` | on | `0` leaves squared gradient norm computation to PyTorch. |
 | `HALO_STEP_PIPELINED_ADAMW` | on | `0` disables overlapping eligible expert AdamWBF16 updates with the next forward pass. |
-| `HALO_TAPE_SAC_LAMINAR_DP` | off | `1` uses dynamic programming instead of greedy tier selection when TapeSAC sees Mamba-2, attention and MoE layers together. Set identically on every rank. See [Nemotron-H](../models/nemotron-h.md#mamba-layers). |
+| `HALO_TAPE_SAC_LAMINAR_DP` | on | `0` restores greedy tier selection for mixed block types. Set identically on every rank. See [Nemotron-H](../models/nemotron-h.md#mamba-layers). |
 | `HALO_NEMOTRON_MAMBA_CUDA_GRAPHS` | on | `0` keeps the [Nemotron-H Mamba mixer](../models/nemotron-h.md#mamba-layers) eager. Capture eligibility is local to each rank. |
 | `HALO_NEMOTRON_MAMBA_CUDA_GRAPHS_MAX_TOKENS` | `16384` | Maximum batch size times sequence length for Mamba graph capture. `0` removes the token limit; the memory check still applies. |
 | `HALO_NEMOTRON_DEVICE_RECEIVE_COUNTS` | on | `0` restores the CPU count poll for eligible Nemotron-H single-node ElasticBuffer dispatches. Grouped GEMM still needs the exact counts and waits for their staged device-to-host copy. See [Nemotron-H](../models/nemotron-h.md#ep-layer). |
