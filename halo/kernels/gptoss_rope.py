@@ -83,17 +83,17 @@ if triton is not None:
         k_base = k_row_off[:, None] + d_i64[None, :]
         k1 = tl.load(k_ptr + k_base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         k2 = tl.load(k_ptr + k_base + HALF_D, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        k_dtype = out_k_ptr.dtype.element_ty
         if BACKWARD:
-            yk1 = k1 * c + k2 * s
-            yk2 = k2 * c - k1 * s
+            yk1 = (k1 * c).to(k_dtype).to(tl.float32) + (k2 * s).to(k_dtype).to(tl.float32)
+            yk2 = (k2 * c).to(k_dtype).to(tl.float32) - (k1 * s).to(k_dtype).to(tl.float32)
         else:
-            yk1 = k1 * c - k2 * s
-            yk2 = k2 * c + k1 * s
-        tl.store(out_k_ptr + k_base, yk1.to(out_k_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
-        tl.store(
-            out_k_ptr + k_base + HALF_D, yk2.to(out_k_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first"
-        )
+            yk1 = (k1 * c).to(k_dtype).to(tl.float32) - (k2 * s).to(k_dtype).to(tl.float32)
+            yk2 = (k2 * c).to(k_dtype).to(tl.float32) + (k1 * s).to(k_dtype).to(tl.float32)
+        tl.store(out_k_ptr + k_base, yk1.to(k_dtype), mask=mask, eviction_policy="evict_first")
+        tl.store(out_k_ptr + k_base + HALF_D, yk2.to(k_dtype), mask=mask, eviction_policy="evict_first")
 
+        q_dtype = out_q_ptr.dtype.element_ty
         q_row_base = row_offs * Q_ROW_STRIDE + pid_kv * (GQA_GROUP * HEAD_DIM)
         for g in tl.static_range(0, GQA_GROUP):
             q_row_off = q_row_base + g * HEAD_DIM
@@ -103,18 +103,13 @@ if triton is not None:
             q1 = tl.load(q_ptr + q_base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             q2 = tl.load(q_ptr + q_base + HALF_D, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             if BACKWARD:
-                yq1 = q1 * c + q2 * s
-                yq2 = q2 * c - q1 * s
+                yq1 = (q1 * c).to(q_dtype).to(tl.float32) + (q2 * s).to(q_dtype).to(tl.float32)
+                yq2 = (q2 * c).to(q_dtype).to(tl.float32) - (q1 * s).to(q_dtype).to(tl.float32)
             else:
-                yq1 = q1 * c - q2 * s
-                yq2 = q2 * c + q1 * s
-            tl.store(out_q_ptr + q_base, yq1.to(out_q_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
-            tl.store(
-                out_q_ptr + q_base + HALF_D,
-                yq2.to(out_q_ptr.dtype.element_ty),
-                mask=mask,
-                eviction_policy="evict_first",
-            )
+                yq1 = (q1 * c).to(q_dtype).to(tl.float32) - (q2 * s).to(q_dtype).to(tl.float32)
+                yq2 = (q2 * c).to(q_dtype).to(tl.float32) + (q1 * s).to(q_dtype).to(tl.float32)
+            tl.store(out_q_ptr + q_base, yq1.to(q_dtype), mask=mask, eviction_policy="evict_first")
+            tl.store(out_q_ptr + q_base + HALF_D, yq2.to(q_dtype), mask=mask, eviction_policy="evict_first")
 
     @triton.jit(do_not_specialize=["total_rows", "seq_len"])
     def _gptoss_half_rope_qk_kernel(
@@ -166,16 +161,15 @@ if triton is not None:
             base = row_off[:, None] + d_i64[None, :]
             x1 = tl.load(q_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             x2 = tl.load(q_ptr + base + HALF_D, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            q_dtype = out_q_ptr.dtype.element_ty
             if BACKWARD:
-                y1 = x1 * c + x2 * s
-                y2 = x2 * c - x1 * s
+                y1 = (x1 * c).to(q_dtype).to(tl.float32) + (x2 * s).to(q_dtype).to(tl.float32)
+                y2 = (x2 * c).to(q_dtype).to(tl.float32) - (x1 * s).to(q_dtype).to(tl.float32)
             else:
-                y1 = x1 * c - x2 * s
-                y2 = x2 * c + x1 * s
-            tl.store(out_q_ptr + base, y1.to(out_q_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
-            tl.store(
-                out_q_ptr + base + HALF_D, y2.to(out_q_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first"
-            )
+                y1 = (x1 * c).to(q_dtype).to(tl.float32) - (x2 * s).to(q_dtype).to(tl.float32)
+                y2 = (x2 * c).to(q_dtype).to(tl.float32) + (x1 * s).to(q_dtype).to(tl.float32)
+            tl.store(out_q_ptr + base, y1.to(q_dtype), mask=mask, eviction_policy="evict_first")
+            tl.store(out_q_ptr + base + HALF_D, y2.to(q_dtype), mask=mask, eviction_policy="evict_first")
         else:
             head_idx = (pid_h - N_Q_HEADS).to(tl.int64)
             row_off = row_offs * K_ROW_STRIDE + head_idx * HEAD_DIM
@@ -184,16 +178,15 @@ if triton is not None:
             base = row_off[:, None] + d_i64[None, :]
             x1 = tl.load(k_ptr + base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             x2 = tl.load(k_ptr + base + HALF_D, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            k_dtype = out_k_ptr.dtype.element_ty
             if BACKWARD:
-                y1 = x1 * c + x2 * s
-                y2 = x2 * c - x1 * s
+                y1 = (x1 * c).to(k_dtype).to(tl.float32) + (x2 * s).to(k_dtype).to(tl.float32)
+                y2 = (x2 * c).to(k_dtype).to(tl.float32) - (x1 * s).to(k_dtype).to(tl.float32)
             else:
-                y1 = x1 * c - x2 * s
-                y2 = x2 * c + x1 * s
-            tl.store(out_k_ptr + base, y1.to(out_k_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
-            tl.store(
-                out_k_ptr + base + HALF_D, y2.to(out_k_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first"
-            )
+                y1 = (x1 * c).to(k_dtype).to(tl.float32) - (x2 * s).to(k_dtype).to(tl.float32)
+                y2 = (x2 * c).to(k_dtype).to(tl.float32) + (x1 * s).to(k_dtype).to(tl.float32)
+            tl.store(out_k_ptr + base, y1.to(k_dtype), mask=mask, eviction_policy="evict_first")
+            tl.store(out_k_ptr + base + HALF_D, y2.to(k_dtype), mask=mask, eviction_policy="evict_first")
 
 
 def _normalize_cos_sin(
