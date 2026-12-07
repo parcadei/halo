@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
 from transformers.modeling_layers import GradientCheckpointingLayer
@@ -54,6 +55,9 @@ _TIER_1_BYTE_RATIO = 0.78  # Dense MLP checkpointed (reduces saved activations b
 _TIER_2_BYTE_RATIO = 0.50  # Routed MoE sub-block checkpointed (reduces saved activations by ~50%)
 _TIER_OFFLOAD_HBM_RATIO = 0.20  # Large activations offloaded to pinned host RAM (leaves ~20% metadata/small tensors)
 _TIER_OFFLOAD_HOST_RATIO = 0.80  # Fraction of layer activations moved to pinned host RAM
+_TAPE_SAC_HBM_BUCKETS = 2048
+_SLIDING_WINDOW_TOKENS = 1024
+_GLOBAL_TO_SLIDING_HEAD_WIDTH = 512 / 256
 
 # PCIe Gen5 offload guardrails.
 _OFFLOAD_MAX_HOST_BYTES_PER_RANK = 48 * (1024**3)
@@ -594,27 +598,69 @@ def compute_available_budget_bytes(
     return max(0, usable_alloc - peak_alloc_bytes)
 
 
-def _place_tiers_by_layer_type(
-    tiers: tuple[int, ...],
-    is_sliding: tuple[bool, ...] | None,
+def _solve_mixed_tape_sac_tiers(
+    is_sliding: tuple[bool, ...],
+    avail: int,
+    hbm_costs: tuple[int, int, int, int],
+    max_offloads: int,
+    global_attention_cost: float,
 ) -> tuple[int, ...]:
-    """Place full recompute tiers on sliding-attention layers before global-attention layers."""
-    if is_sliding is None:
-        return tiers
-    if len(is_sliding) != len(tiers):
-        raise ValueError("is_sliding must have one entry per decoder layer")
-    # Keep the PCIe schedule fixed while reassigning recompute.
-    eligible = [idx for idx, tier in enumerate(tiers) if tier != TIER_OFFLOAD]
-    if not any(is_sliding[idx] for idx in eligible) or all(is_sliding[idx] for idx in eligible):
-        return tiers
-    f_count = sum(tiers[idx] == TIER_F for idx in eligible)
-    ordered = sorted(eligible, key=lambda idx: (not is_sliding[idx], idx))
-    f_targets = set(ordered[:f_count])
-    non_f = iter(tiers[idx] for idx in eligible if tiers[idx] != TIER_F)
-    placed = list(tiers)
-    for idx in eligible:
-        placed[idx] = TIER_F if idx in f_targets else next(non_f)
-    return tuple(placed)
+    """Minimize modeled recompute under the rounded HBM and exact host caps."""
+    bucket_bytes = max(1, (avail + _TAPE_SAC_HBM_BUCKETS - 2) // (_TAPE_SAC_HBM_BUCKETS - 1))
+    budget = avail // bucket_bytes
+    impossible = budget + 1
+    t0, t1, t2, offload = (min(impossible, (cost + bucket_bytes - 1) // bucket_bytes) for cost in hbm_costs)
+    num_layers = len(is_sliding)
+    # Costs are in relative units per token: dense MLP (1), routed MoE (3), sliding attention (1).
+    dense, moe, sliding_attention = 1, 3, 1
+    sliding_full = dense + moe + sliding_attention
+
+    # Pareto DP: minimum HBM to retain n non-offloaded layers at each recompute allowance.
+    min_hbm = np.full((num_layers + 1, moe * num_layers + 1), impossible, dtype=np.int32)
+    min_hbm[0] = 0
+    for n in range(1, num_layers + 1):
+        prev = min_hbm[n - 1]
+        row = min_hbm[n]
+        np.minimum(t0 + prev, impossible, out=row)
+        np.minimum(row[dense:], t1 + prev[:-dense], out=row[dense:])
+        np.minimum(row[moe:], t2 + prev[:-moe], out=row[moe:])
+
+    # For fixed retention counts only Tier-F recomputes attention, so retain global layers first.
+    offloads = np.arange(min(num_layers, max_offloads, budget // offload) + 1)
+    resident = np.arange(num_layers + 1)
+    retained = resident[:, None] + offloads
+    remaining = budget - offload * offloads
+    # Each row is nonincreasing in its allowance, so feasible allowances form a suffix.
+    fits = np.count_nonzero(min_hbm[:, None, :] <= remaining[None, :, None], axis=2)
+    recompute = min_hbm.shape[1] - fits
+    num_global = num_layers - sum(is_sliding)
+    scores = recompute + (num_layers - retained) * sliding_full
+    scores = scores + np.maximum(0, num_global - retained) * (global_attention_cost - sliding_attention)
+    scores[(fits == 0) | (retained > num_layers)] = np.inf
+
+    ordered = sorted(range(num_layers - 1, -1, -1), key=is_sliding.__getitem__)
+    tier_order = (TIER_F, TIER_2, TIER_1, TIER_OFFLOAD, TIER_0)
+    best = ()
+    for n, o in np.argwhere(scores == scores.min()).tolist():
+        plan = [0] * num_layers
+        hbm, penalty = int(remaining[o]), int(recompute[n, o])
+        for idx in sorted(ordered[: n + o], reverse=True):
+            if n and t0 + min_hbm[n - 1, penalty] <= hbm:
+                rank, cost, loss = 4, t0, 0
+            elif o:
+                plan[idx] = 3
+                o -= 1
+                continue
+            elif penalty >= dense and t1 + min_hbm[n - 1, penalty - dense] <= hbm:
+                rank, cost, loss = 2, t1, dense
+            else:
+                rank, cost, loss = 1, t2, moe
+            plan[idx] = rank
+            n -= 1
+            hbm -= cost
+            penalty -= loss
+        best = max(best, tuple(reversed(plan)))
+    return tuple(tier_order[rank] for rank in reversed(best))
 
 
 def solve_tape_sac_tiers(
@@ -624,16 +670,11 @@ def solve_tape_sac_tiers(
     token_scale: float = 1.0,
     is_sliding: tuple[bool, ...] | None = None,
 ) -> tuple[int, ...]:
-    """Deterministic 5-tier Pareto knapsack assigning ``TIER_0 / TIER_OFFLOAD / TIER_1 / TIER_2 / TIER_F`` per layer.
-
-    Upgrades layers back-to-front (higher layer indices free activations earlier in backward):
-      1. ``TIER_F -> TIER_1`` (eliminates 100% of DeepEP + MoE + FA3 recompute).
-      2. ``TIER_1 -> TIER_0`` (eliminates dense MLP recompute as well).
-      3. ``TIER_F -> TIER_OFFLOAD`` (when PCIe BW & host RAM gates pass: 0 recompute at ~20% HBM!).
-      4. ``TIER_F -> TIER_2`` for any remaining layers that fit under Tier-2.
-    """
+    """Assign activation tiers within the calibrated budgets, breaking ties back-to-front."""
     if num_layers <= 0:
         return ()
+    if is_sliding is not None and len(is_sliding) != num_layers:
+        raise ValueError("is_sliding must have one entry per decoder layer")
     avail = compute_available_budget_bytes(
         total_device_bytes=cal.total_device_bytes,
         peak_alloc_bytes=cal.peak_alloc_bytes,
@@ -656,12 +697,27 @@ def solve_tape_sac_tiers(
     min_upgrade_cost = min(cost_t2, cost_off_hbm) if can_offload else cost_t2
     if avail < min_upgrade_cost:
         return (TIER_F,) * num_layers
+    if avail >= num_layers * cost_t0:
+        return (TIER_0,) * num_layers
+
+    if is_sliding is not None and any(is_sliding) and not all(is_sliding):
+        # Divide both by the common linear token factor: quadratic global work leaves one factor of scale.
+        global_attention_cost = (
+            _GLOBAL_TO_SLIDING_HEAD_WIDTH * scale * max(1.0, cal.cal_tokens / (2 * _SLIDING_WINDOW_TOKENS))
+        )
+        return _solve_mixed_tape_sac_tiers(
+            is_sliding,
+            avail,
+            (cost_t0, cost_t1, cost_t2, cost_off_hbm),
+            cal.offload_host_budget_bytes // cost_off_host if can_offload else 0,
+            global_attention_cost,
+        )
 
     tiers = [TIER_F] * num_layers
     rem = avail
     rem_host = cal.offload_host_budget_bytes if can_offload else 0
 
-    if can_offload and avail < num_layers * cost_t0:
+    if can_offload:
         # Pareto-optimal when HBM cannot hold all layers at TIER_0: TIER_OFFLOAD yields 0 recompute at 1/5th the HBM
         # cost (slack-bounded PCIe Gen5 hides transfer behind compute), so maximize 0-recompute layers first.
         for idx in range(num_layers - 1, -1, -1):
@@ -701,7 +757,7 @@ def solve_tape_sac_tiers(
             tiers[idx] = TIER_2
             rem -= cost_t2
 
-    return _place_tiers_by_layer_type(tuple(tiers), is_sliding)
+    return tuple(tiers)
 
 
 def solve_defensive_gc_off_tiers(

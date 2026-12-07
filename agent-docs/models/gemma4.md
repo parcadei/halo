@@ -29,8 +29,10 @@ It admits up to two layers in the first shard group, provided their weights stay
 forward through backward. A change in a captured weight address or layout before forward replay
 drops the graph and runs the region eagerly.
 
-In a calibrated TapeSAC plan, full-layer recompute goes to sliding-attention layers before
-global-attention layers. The defensive planner keeps its original tier order.
+For mixed attention, the calibrated TapeSAC planner minimizes estimated recompute under the HBM
+and pinned host memory budgets. It charges full causal attention more than sliding attention as
+the sequence grows, and breaks ties in favor of retaining later layers. The defensive planner
+keeps its original tier order.
 
 ### Precision flags
 

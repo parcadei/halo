@@ -2776,28 +2776,19 @@ def test_gemma4_tape_sac_budget_and_four_tier_knapsack():
 
 
 def test_gemma4_tape_sac_places_full_recompute_on_sliding_layers():
-    """Heterogeneous attention layers move only full recompute to sliding layers and keep other tiers ordered."""
-    tiers = (
-        tape_sac_mod.TIER_F,
-        tape_sac_mod.TIER_F,
-        tape_sac_mod.TIER_2,
-        tape_sac_mod.TIER_1,
-        tape_sac_mod.TIER_OFFLOAD,
-        tape_sac_mod.TIER_0,
-    )
+    total = 100 * 1024**3
+    peak = int(total * tape_sac_mod.EP_BUDGET_FRACTION) - 15
+    cal = tape_sac_mod.TapeSACCalibration(total, peak, peak, 0, 10, 4096, 2, False)
     is_sliding = (False, True, False, True, True, True)
-    assert tape_sac_mod._place_tiers_by_layer_type(tiers, is_sliding) == (
-        tape_sac_mod.TIER_2,
+    tiers = tape_sac_mod.solve_tape_sac_tiers(len(is_sliding), cal, is_sliding=is_sliding)
+    assert tiers == (
+        tape_sac_mod.TIER_1,
         tape_sac_mod.TIER_F,
         tape_sac_mod.TIER_1,
         tape_sac_mod.TIER_F,
-        tape_sac_mod.TIER_OFFLOAD,
-        tape_sac_mod.TIER_0,
+        tape_sac_mod.TIER_F,
+        tape_sac_mod.TIER_F,
     )
-    only_offload_slides = (False, False, False, False, True, False)
-    assert tape_sac_mod._place_tiers_by_layer_type(tiers, only_offload_slides) == tiers
-    assert tape_sac_mod._place_tiers_by_layer_type(tiers, (True,) * len(tiers)) == tiers
-    assert tape_sac_mod._place_tiers_by_layer_type(tiers, (False,) * len(tiers)) == tiers
 
 
 def test_gemma4_tape_sac_controller_lifecycle_and_world_consensus(monkeypatch):
