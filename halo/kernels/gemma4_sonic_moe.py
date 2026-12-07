@@ -38,9 +38,11 @@ from halo.kernels.pdl import pdl_launch_kwargs, triton_pdl_enabled
 try:
     import triton
     import triton.language as tl
+    from triton.language.extra.libdevice import tanh as _libdevice_tanh
 except ImportError:
     triton = None  # type: ignore[assignment]
     tl = None  # type: ignore[assignment]
+    _libdevice_tanh = None  # type: ignore[assignment]
 
 try:
     from halo.kernels.fused_glu import is_gelu_tanh_activation as _fused_glu_is_gelu_tanh
@@ -366,12 +368,8 @@ if triton is not None:
 
     @triton.jit
     def _fast_tanh(x):
-        """Hardware-SFU ``exp2`` tanh accurate to 1 ULP fp32 across ``(-inf, +inf)`` with Taylor guard near zero."""
-        ax = tl.abs(x)
-        e = tl.exp2(ax * -2.8853900817779268)
-        t_abs = (1.0 - e) / (1.0 + e)
-        t_exp = tl.where(x >= 0.0, t_abs, -t_abs)
-        return tl.where(ax < 1e-3, x - x * x * x * 0.3333333432674408, t_exp)
+        """Exact libdevice tanh matching baseline ``halo.kernels.fused_glu``."""
+        return _libdevice_tanh(x)
 
     @triton.jit
     def _gemma4_route_block_slots(

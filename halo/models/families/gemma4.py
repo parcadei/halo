@@ -15,6 +15,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.env import env_flag
 from halo.kernels.fused_grad_norm import warm_fused_grad_norm_kernels
 from halo.kernels.gemma4_ops import (
     FUSED_GEMMA4_DTYPES,
@@ -1088,7 +1089,7 @@ def _patch_decoder_layer(cls: type) -> bool:
                 moe_out = self.experts(experts_in, top_k_index, top_k_weights).reshape(res_mid.shape)
 
             if (
-                (use_sonic or res_mid.dtype == torch.float32)
+                (res_mid.dtype == torch.float32 or (use_sonic and env_flag("HALO_GEMMA4_FUSED_MERGE_BF16", default=False)))
                 and mlp_out.dtype == res_mid.dtype
                 and moe_out.dtype == res_mid.dtype
                 and _is_fused_merge_eligible(self, res_mid)

@@ -42,7 +42,7 @@ def test_fp8_is_opt_in_on_supported_geometry(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (9, 0))
     monkeypatch.delenv("HALO_SM90_FP8_MOE", raising=False)
-    assert fp8._supports_geometry(device, torch.bfloat16, 2816, 704)
+    assert not fp8._supports_geometry(device, torch.bfloat16, 2816, 704)
     monkeypatch.setenv("HALO_SM90_FP8_MOE", "0")
     assert not fp8._supports_geometry(device, torch.bfloat16, 2816, 704)
     monkeypatch.setenv("HALO_SM90_FP8_MOE", "1")

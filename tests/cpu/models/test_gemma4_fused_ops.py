@@ -197,6 +197,7 @@ def test_sdpa_flex_sliding_routes_short_sliding_to_fa2_and_long_to_flex():
     v_short = torch.randn(1, 2, window, 64, dtype=torch.bfloat16).as_subclass(CudaLike)
     assert not sdpa_flex_sliding._flex_serves(module, q_short, k_short, v_short, None, window, 1.0)
     with (
+        patch.object(sdpa_flex_sliding, "_gemma4_sliding_fa2_enabled", return_value=True),
         patch.object(sdpa_flex_sliding, "_fa3_sliding_serves", return_value=False),
         patch.object(sdpa_flex_sliding, "_flash_attn_func", fake_fa2),
         patch.object(sdpa_flex_sliding, "supports_flash_attention", return_value=True),
@@ -990,9 +991,11 @@ def test_flex_sliding_hopper_fa3_dispatch_and_blackwell_guard(monkeypatch):
     assert flex_batched_opts == [((2, 8, 1152, 256), sdpa_flex_sliding._SM100_SLIDING_KERNEL_OPTIONS)]
 
 
-@pytest.mark.parametrize(("budget_mb", "uses_matmul"), [(None, False), ("96", True), ("0", False), ("bad", False)])
+@pytest.mark.parametrize(
+    ("budget_mb", "uses_matmul"), [(None, True), ("64", False), ("96", True), ("0", True), ("bad", True)]
+)
 def test_flex_sliding_routes_1024_wide_global_by_matmul_budget(monkeypatch, budget_mb, uses_matmul):
-    """Unmasked D=512 global layers at S=1024 need a 96 MiB matmul budget."""
+    """Unmasked D=512 global layers at S=1024 need a 96 MiB matmul budget (default 2 GiB uses matmul)."""
     if budget_mb is None:
         monkeypatch.delenv("HALO_MATMUL_GLOBAL_BUDGET_MB", raising=False)
     else:

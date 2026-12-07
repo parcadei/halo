@@ -55,9 +55,9 @@ _SDPA_ONLY_KWARGS = ("s_aux", "softcap", "position_bias")
 
 # Saved for backward per score: the fp32 softmax output and the 16-bit weights.
 _SAVED_BYTES_PER_SCORE = 6
-# Past 64 MiB (e.g. 16 wide heads at >=1,024 tokens) unmasked global layers move to Split-D causal wide attention
-# instead of materializing O(S^2) score matrices in HBM.
-MATMUL_GLOBAL_BUDGET_BYTES = 64 * 2**20
+# 16 wide heads at 4,096 tokens per row; past 2 GiB (8k/16k/32k) unmasked global layers move to tiled causal wide
+# attention instead of materializing O(S^2) score matrices in HBM, preserving exact baseline parity at 1k/2k/4k.
+MATMUL_GLOBAL_BUDGET_BYTES = 2 * 2**30
 
 # Tuned on Gemma 4's head_dim-256 sliding layers on SM100+. A length-dependent choice would be a guard the compiled
 # kernel recompiles on.
@@ -634,6 +634,10 @@ def _fa3_sliding_attention(
     return out[0] if isinstance(out, tuple) else out
 
 
+def _gemma4_sliding_fa2_enabled() -> bool:
+    return env_flag("HALO_GEMMA4_SLIDING_FA2", default=False)
+
+
 def _fa2_sliding_serves(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -643,7 +647,8 @@ def _fa2_sliding_serves(
     causal: bool,
 ) -> bool:
     return (
-        _flash_attn_func is not None
+        _gemma4_sliding_fa2_enabled()
+        and _flash_attn_func is not None
         and supports_flash_attention()
         and not (torch.backends.cuda.flash_sdp_enabled() or torch.backends.cuda.cudnn_sdp_enabled())
         and attention_mask is None

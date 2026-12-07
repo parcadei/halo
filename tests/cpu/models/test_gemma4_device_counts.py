@@ -126,7 +126,7 @@ def test_blackwell_skips_hopper_quack_probes(monkeypatch, minor):
     monkeypatch.setattr(sonic, "_quack_config_override", lambda: "128x192_pp")
     monkeypatch.setattr(epilogue, "_QUACK_EPI_AVAILABLE", True)
     monkeypatch.setattr(epilogue, "gemma4_quack_epilogue_enabled", lambda: True)
-    monkeypatch.setattr(epilogue, "_EPILOGUE_BUNDLE_CACHE", {})
+    monkeypatch.setattr(epilogue, "_epilogue_bundle_cache", {})
 
     calls = []
 

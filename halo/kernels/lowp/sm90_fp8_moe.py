@@ -45,7 +45,7 @@ def meets_sm90_fp8_occupancy(recv_counts: tuple[int, ...] | None) -> bool:
 
 def _supports_geometry(device: torch.device, dtype: torch.dtype, hidden: int, intermediate: int) -> bool:
     return (
-        env_flag("HALO_SM90_FP8_MOE", default=True)
+        env_flag("HALO_SM90_FP8_MOE", default=False)
         and triton is not None
         and dtype == torch.bfloat16
         and intermediate == _INTERMEDIATE_SIZE

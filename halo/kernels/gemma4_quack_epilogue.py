@@ -133,8 +133,8 @@ class Gemma4QuackEpilogueBundle:
     summary: str = ""
 
 
-_EPILOGUE_BUNDLE_CACHE: dict[tuple, Gemma4QuackEpilogueBundle | None] = {}
-_EPILOGUE_LOGGED: set[tuple] = set()
+_epilogue_bundle_cache: dict[tuple, Gemma4QuackEpilogueBundle | None] = {}
+_epilogue_logged: set[tuple] = set()
 
 
 def _ensure_quack_2d_row_major(t: torch.Tensor) -> torch.Tensor:
@@ -885,8 +885,8 @@ def resolve_gemma4_quack_epilogue(
         return None
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     key = (dev_idx, dtype, num_experts, hidden, intermediate)
-    if key in _EPILOGUE_BUNDLE_CACHE:
-        return _EPILOGUE_BUNDLE_CACHE[key]
+    if key in _epilogue_bundle_cache:
+        return _epilogue_bundle_cache[key]
 
     fwd_reasons: list[str] = []
     fwd_fc1 = _build_and_probe_fwd_split_op(
@@ -957,9 +957,9 @@ def resolve_gemma4_quack_epilogue(
         summary=summary,
     )
     if not bundle.fwd_verified and not bundle.bwd_verified:
-        _EPILOGUE_BUNDLE_CACHE[key] = None
-        if key not in _EPILOGUE_LOGGED and (_log_on_rank is None or _log_on_rank()):
-            _EPILOGUE_LOGGED.add(key)
+        _epilogue_bundle_cache[key] = None
+        if key not in _epilogue_logged and (_log_on_rank is None or _log_on_rank()):
+            _epilogue_logged.add(key)
             logger.info(
                 "Gemma4 QuACK fused SM90 tanh-GeGLU epilogue inactive on %s (E=%d, H=%d, M=%d): %s",
                 dtype,
@@ -969,9 +969,9 @@ def resolve_gemma4_quack_epilogue(
                 summary,
             )
         return None
-    _EPILOGUE_BUNDLE_CACHE[key] = bundle
-    if key not in _EPILOGUE_LOGGED and (_log_on_rank is None or _log_on_rank()):
-        _EPILOGUE_LOGGED.add(key)
+    _epilogue_bundle_cache[key] = bundle
+    if key not in _epilogue_logged and (_log_on_rank is None or _log_on_rank()):
+        _epilogue_logged.add(key)
         logger.info(
             "Gemma4 QuACK fused SM90 tanh-GeGLU epilogue active on %s (E=%d, H=%d, M=%d): %s",
             dtype,
