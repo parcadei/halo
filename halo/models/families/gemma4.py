@@ -1208,11 +1208,14 @@ def _patch_text_attention(cls: type) -> bool:
                     self.k_proj.weight,
                     None if k_eq_v else self.v_proj.weight,
                 )
-                query_states = self.q_norm(q_proj_out.view(hidden_shape)).transpose(1, 2)
-                key_states = self.k_norm(k_proj_out.view(hidden_shape)).transpose(1, 2)
+                query_states = gemma4_modeling.apply_rotary_pos_emb(
+                    self.q_norm(q_proj_out.view(hidden_shape)), cos, sin, unsqueeze_dim=2
+                ).transpose(1, 2)
+                key_states = gemma4_modeling.apply_rotary_pos_emb(
+                    self.k_norm(k_proj_out.view(hidden_shape)), cos, sin, unsqueeze_dim=2
+                ).transpose(1, 2)
                 v_src = k_proj_out if k_eq_v else v_proj_out
                 value_states = self.v_norm(v_src.view(hidden_shape)).transpose(1, 2)
-                query_states, key_states = gemma4_modeling.apply_rotary_pos_emb(query_states, key_states, cos, sin)
                 attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
                     self.config._attn_implementation, gemma4_modeling.eager_attention_forward
                 )
