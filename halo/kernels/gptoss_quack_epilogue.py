@@ -124,12 +124,13 @@ _EPILOGUE_WIN_RATIO = 0.97
 
 
 def quack_epilogue_enabled() -> bool:
-    """Whether SM90 fused QuACK SwiGLU+bias epilogues are enabled (default on when QuACK epilogues are installed)."""
-    return parse_flag(env_str("HALO_GPTOSS_QUACK_EPILOGUE", "1")) is not False
+    """Whether SM90 fused QuACK SwiGLU+bias epilogues are enabled (opt-in to preserve exact BF16 loss parity)."""
+    raw = env_str("HALO_GPTOSS_QUACK_EPILOGUE", "0")
+    return raw.strip().lower() == "force" or parse_flag(raw) is True
 
 
 def _quack_epilogue_forced() -> bool:
-    return env_str("HALO_GPTOSS_QUACK_EPILOGUE", "1").strip().lower() == "force"
+    return env_str("HALO_GPTOSS_QUACK_EPILOGUE", "0").strip().lower() == "force"
 
 
 def _quack_epilogue_m_bucket(n_sorted: int) -> int:

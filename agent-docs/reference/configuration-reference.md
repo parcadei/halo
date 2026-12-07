@@ -154,7 +154,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_GPTOSS_SONIC_MOE` | on | `0` disables the SonicMoE expert path for GPT-OSS. |
 | `HALO_GPTOSS_QUACK` | on | `0` disables QuACK grouped GEMMs in GPT-OSS SonicMoE. |
 | `HALO_GPTOSS_QUACK_CONFIG` | `auto` | Selects the QuACK tile plan. `grouped_mm` bypasses QuACK; a recognized SM90 tile name restricts selection to that tile. |
-| `HALO_GPTOSS_QUACK_EPILOGUE` | on | `0` disables fused SM90 QuACK SwiGLU epilogues. `force` bypasses the timing comparison but still requires the epilogue to pass parity. |
+| `HALO_GPTOSS_QUACK_EPILOGUE` | off | `1` opts eligible Hopper runs into fused SM90 QuACK SwiGLU epilogues (`force` bypasses the timing comparison while still requiring parity). Unset/off preserves exact BF16 gate rounding at small batch sizes. |
 | `HALO_GPTOSS_REMAT_GATE_UP` | `auto` | Recomputes the expert gate/up projection in backward when its activation size or available memory warrants it. `0` disables recomputation; `1` or `force` selects it for nonempty inputs. |
 | `HALO_GPTOSS_DEFER_DW1` | on | `0` disables deferring the GPT-OSS expert gate/up weight gradient across layers to overlap it with DeepEP backward combine. |
 | `HALO_GPTOSS_SCRATCH_ARENA` | off | `1` reuses device scratch buffers for GPT-OSS SonicMoE. |
