@@ -43,7 +43,7 @@ _LAYER_IDX_ATTR = "_halo_tape_sac_layer_idx"
 # Hard safety limits (additive-fragmentation ceiling + absolute headroom floor to absorb dropless EP routing skew).
 EP_BUDGET_FRACTION = 0.82
 DENSE_BUDGET_FRACTION = 0.86
-DEFENSIVE_GC_OFF_FRACTION = 0.85
+DEFENSIVE_GC_OFF_FRACTION = 0.82
 MIN_HEADROOM_BYTES = 10 * (1024**3)
 MIN_HEADROOM_FRACTION = 0.10
 MAX_FRAG_OVERHEAD_FRACTION = 0.18
