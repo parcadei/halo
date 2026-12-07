@@ -892,7 +892,7 @@ def _patch_decoder_layer(cls: type) -> bool:
 
         with tape_sac_layer_context(self):
             residual = hidden_states
-            if hidden_states.dtype == torch.bfloat16 and not sonic_moe_enabled():
+            if hidden_states.dtype == torch.bfloat16:
                 attn_in = self.input_layernorm(hidden_states)
             else:
                 attn_in = _apply_plain_gemma4_rms_norm(self.input_layernorm, hidden_states)
@@ -1191,6 +1191,45 @@ def _patch_text_attention(cls: type) -> bool:
         **kwargs,
     ):
         if not _is_fused_qk_rope_eligible(self, hidden_states):
+            k_eq_v = self.v_proj is None
+            if (
+                not self.is_kv_shared_layer
+                and cache is None
+                and not self.store_full_length_kv
+                and _is_fused_qkv_eligible(self, hidden_states, k_eq_v=k_eq_v)
+                and gemma4_modeling is not None
+            ):
+                input_shape = hidden_states.shape[:-1]
+                hidden_shape = (*input_shape, -1, self.head_dim)
+                cos, sin = position_embeddings
+                q_proj_out, k_proj_out, v_proj_out = _FusedQKVLinearFunction.apply(
+                    hidden_states,
+                    self.q_proj.weight,
+                    self.k_proj.weight,
+                    None if k_eq_v else self.v_proj.weight,
+                )
+                query_states = self.q_norm(q_proj_out.view(hidden_shape)).transpose(1, 2)
+                key_states = self.k_norm(k_proj_out.view(hidden_shape)).transpose(1, 2)
+                v_src = k_proj_out if k_eq_v else v_proj_out
+                value_states = self.v_norm(v_src.view(hidden_shape)).transpose(1, 2)
+                query_states, key_states = gemma4_modeling.apply_rotary_pos_emb(query_states, key_states, cos, sin)
+                attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
+                    self.config._attn_implementation, gemma4_modeling.eager_attention_forward
+                )
+                attn_output, attn_weights = attention_interface(
+                    self,
+                    query_states,
+                    key_states,
+                    value_states,
+                    attention_mask,
+                    dropout=self.attention_dropout if self.training else 0.0,
+                    scaling=self.scaling,
+                    sliding_window=self.sliding_window,
+                    **kwargs,
+                )
+                attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+                attn_output = self.o_proj(attn_output)
+                return attn_output, attn_weights
             return original_forward(
                 self,
                 hidden_states,
