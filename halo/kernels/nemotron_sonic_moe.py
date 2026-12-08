@@ -1048,34 +1048,123 @@ def _probe_quack_gemm_dact(
     return empty_res
 
 
-def probe_quack_gemm(
-    gemm_fn: Callable[..., Any] | None = None,
-    *,
-    device: torch.device,
-    dtype: torch.dtype,
-    direct_fns: tuple[Callable[..., Any], Callable[..., Any]] | None = None,
-    config_cls: type | None = None,
-    act_fn: Callable[..., Any] | None = None,
-    dact_fn: Callable[..., Any] | None = None,
-    _allow_direct_auto: bool = True,
-) -> QuackCaps:
-    """Three-call distinct-buffer + dynamic-shape + empty-expert + wire-stride capability probe and SM90 2-warpgroup
-    config selector.
+@dataclass(frozen=True, slots=True)
+class _QuackProbeSetup:
+    gemm_fn: Callable[..., Any] | None
+    resolved_gemm_fn: Callable[..., Any] | None
+    active_direct: tuple[Callable[..., Any], Callable[..., Any]] | None
+    use_direct: bool
+    config_cls: type | None
+    act_fn: Callable[..., Any] | None
+    dact_fn: Callable[..., Any] | None
+    has_a_idx: bool
+    has_bperm: bool
+    pass_tuned_false: bool
+    pass_config: bool
+    m_candidates: list[tuple[str, Any]]
+    k_candidates: list[tuple[str, Any]]
+    atol: float
 
-    Prefers direct ``(quack.gemm.gemm, quack.gemm.run_gemm_plan)`` symbolic plan replay with explicit SM90 2-warpgroup
-    presets (``128x192_pp`` + cooperative/ping-pong tiles) so neither ``varlen_m`` nor ``varlen_k`` falls back to
-    untuned 1-warpgroup kernels; falls back seamlessly to ``quack.gemm_interface.gemm`` when direct plan replay is
-    unavailable. Benchmarks fused ``gemm_act('relu_sq')`` against direct 2-WG ``gemm + fused_relu2_fwd`` on CUDA and
-    always selects the strictly faster verified path.
-    """
-    if direct_fns is None and gemm_fn is None and _allow_direct_auto:
+
+@dataclass(frozen=True, slots=True)
+class _QuackProbeTensors:
+    num_experts: int
+    k_dim: int
+    n_dim: int
+    num_cases: int
+    lpt: torch.Tensor
+    gen: torch.Generator
+    offs_list: list[torch.Tensor]
+    cu_list: list[torch.Tensor]
+    tok_idx_list: list[torch.Tensor]
+    tok_idx_long_list: list[torch.Tensor]
+    a_seq: list[torch.Tensor]
+    a_tok: list[torch.Tensor]
+    b_std: list[torch.Tensor]
+    b_t_base: list[torch.Tensor]
+    b_k: list[torch.Tensor]
+
+
+@dataclass(frozen=True, slots=True)
+class _QuackBenchTensors:
+    offs_lg: torch.Tensor
+    cu_lg: torch.Tensor
+    lpt_lg: torch.Tensor | None
+    offs_sm: torch.Tensor
+    cu_sm: torch.Tensor
+    lpt_sm: torch.Tensor | None
+    idx_lg: torch.Tensor
+    idx_lg_long: torch.Tensor
+    idx_sm: torch.Tensor
+    idx_sm_long: torch.Tensor
+    a_lg: torch.Tensor
+    a_sm: torch.Tensor
+    am_lg: torch.Tensor
+    tok: torch.Tensor
+    w: torch.Tensor
+    w_t: torch.Tensor
+    g_lg: torch.Tensor
+    u_lg: torch.Tensor
+    sw_lg: torch.Tensor
+    out_m_lg: torch.Tensor
+    out_m_sm: torch.Tensor
+    out_m_lg2: torch.Tensor
+    out_h_lg: torch.Tensor
+    out_k: torch.Tensor
+    out_dw2: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class _VarlenMProbeResult:
+    supports_bperm_m: bool
+    perm_m: torch.Tensor | None
+    varlen_m_ok: bool
+    name_m: str
+    cfg_m: Any
+    cfg_m_small: Any
+    varlen_m_gather_a_ok: bool
+    name_m_gather: str
+    cfg_m_gather: Any
+    cfg_m_gather_small: Any
+    cfg_fc1: Any
+    cfg_fc2: Any
+    cfg_dx2: Any
+    cfg_dx1: Any
+    fc1_mode: str
+    dx2_mode: str
+
+
+@dataclass(frozen=True, slots=True)
+class _VarlenKGatherProbeResult:
+    supports_bperm_k: bool
+    varlen_k_gather_a_ok: bool
+    zeros_empty_varlen_k: bool
+    varlen_k_dw2_view_ok: bool
+    varlen_k_dw2_tbuf_ok: bool
+    name_k_gather: str
+    cfg_k_gather: Any
+    cfg_dw1: Any
+    cfg_dw2: Any
+
+
+def _resolve_quack_probe_candidates(
+    gemm_fn: Callable[..., Any] | None,
+    *,
+    dtype: torch.dtype,
+    direct_fns: tuple[Callable[..., Any], Callable[..., Any]] | None,
+    config_cls: type | None,
+    act_fn: Callable[..., Any] | None,
+    dact_fn: Callable[..., Any] | None,
+    allow_direct_auto: bool,
+) -> _QuackProbeSetup | None:
+    if direct_fns is None and gemm_fn is None and allow_direct_auto:
         d_loader = _quack_direct_loader if _quack_direct_loader is not None else _default_load_quack_direct
         direct_fns = d_loader()
     if gemm_fn is None:
         loader = _quack_gemm_loader if _quack_gemm_loader is not None else _default_load_quack_gemm
         gemm_fn = loader()
     if direct_fns is None and gemm_fn is None:
-        return _DISABLED_QUACK_CAPS
+        return None
 
     use_direct = direct_fns is not None
     if use_direct:
@@ -1090,9 +1179,9 @@ def probe_quack_gemm(
         try:
             params = set(inspect.signature(gemm_fn).parameters)
         except (TypeError, ValueError):
-            return _DISABLED_QUACK_CAPS
+            return None
         if "cu_seqlens_m" not in params or "cu_seqlens_k" not in params or "out" not in params:
-            return _DISABLED_QUACK_CAPS
+            return None
         has_a_idx = "A_idx" in params
         has_bperm = "batch_idx_permute" in params
         pass_tuned_false = "tuned" in params
@@ -1116,673 +1205,1224 @@ def probe_quack_gemm(
 
     active_direct = direct_fns if use_direct else None
     resolved_gemm_fn = gemm_fn if gemm_fn is not None else (direct_fns[0] if direct_fns is not None else None)
+    return _QuackProbeSetup(
+        gemm_fn=gemm_fn,
+        resolved_gemm_fn=resolved_gemm_fn,
+        active_direct=active_direct,
+        use_direct=use_direct,
+        config_cls=config_cls,
+        act_fn=act_fn,
+        dact_fn=dact_fn,
+        has_a_idx=has_a_idx,
+        has_bperm=has_bperm,
+        pass_tuned_false=pass_tuned_false,
+        pass_config=pass_config,
+        m_candidates=m_candidates,
+        k_candidates=k_candidates,
+        atol=atol,
+    )
 
-    with torch.inference_mode(False), torch.no_grad(), torch.amp.autocast("cuda", enabled=False):
-        # Three cases: calls 0 & 1 share shape (24 -> 48) on distinct buffers to catch stale TMA descriptors;
-        # call 2 changes dynamic shape (36 -> 72) to verify symbolic _GemmPlan replay across dynamic DeepEP sizes.
-        # Every case keeps two empty experts (0 and 2), >= 128 dims, and wire-padded outer stride.
-        num_experts = 4
-        k_dim = QUACK_MIN_GEMM_DIM
-        wire_k = k_dim + 16
-        n_dim = QUACK_MIN_GEMM_DIM
-        case_specs = ((24, [0, 16, 0, 32]), (24, [0, 16, 0, 32]), (36, [0, 24, 0, 48]))
-        lpt = torch.tensor([3, 1, 0, 2], device=device, dtype=torch.int32)
 
-        gen = torch.Generator(device=device)
-        gen.manual_seed(17)
+def _build_quack_probe_tensors(device: torch.device, dtype: torch.dtype) -> _QuackProbeTensors:
+    # Three cases: calls 0 & 1 share shape (24 -> 48) on distinct buffers to catch stale TMA descriptors;
+    # call 2 changes dynamic shape (36 -> 72) to verify symbolic _GemmPlan replay across dynamic DeepEP sizes.
+    # Every case keeps two empty experts (0 and 2), >= 128 dims, and wire-padded outer stride.
+    num_experts = 4
+    k_dim = QUACK_MIN_GEMM_DIM
+    wire_k = k_dim + 16
+    n_dim = QUACK_MIN_GEMM_DIM
+    case_specs = ((24, [0, 16, 0, 32]), (24, [0, 16, 0, 32]), (36, [0, 24, 0, 48]))
+    lpt = torch.tensor([3, 1, 0, 2], device=device, dtype=torch.int32)
 
-        offs_list: list[torch.Tensor] = []
-        cu_list: list[torch.Tensor] = []
-        tok_idx_list: list[torch.Tensor] = []
-        tok_idx_long_list: list[torch.Tensor] = []
-        a_seq: list[torch.Tensor] = []
-        a_tok: list[torch.Tensor] = []
-        b_std: list[torch.Tensor] = []
-        b_t_base: list[torch.Tensor] = []
-        b_k: list[torch.Tensor] = []
-        for n_tokens, counts in case_specs:
-            total_m = sum(counts)
-            offs_i = torch.tensor(counts, device=device, dtype=torch.int32).cumsum(0, dtype=torch.int32)
-            cu_i = F.pad(offs_i, (1, 0)).to(torch.int32)
-            tok_i = ((torch.arange(total_m, device=device, dtype=torch.int32) * 7) % n_tokens).to(torch.int32)
-            offs_list.append(offs_i)
-            cu_list.append(cu_i)
-            tok_idx_list.append(tok_i)
-            tok_idx_long_list.append(tok_i.long())
-            a_seq.append(torch.randn((total_m, k_dim), device=device, dtype=dtype, generator=gen) * 0.1)
-            a_tok.append((torch.randn((n_tokens, wire_k), device=device, dtype=dtype, generator=gen) * 0.1)[:, :k_dim])
-            b_std.append(torch.randn((num_experts, k_dim, n_dim), device=device, dtype=dtype, generator=gen) * 0.1)
-            b_t_base.append(torch.randn((num_experts, n_dim, k_dim), device=device, dtype=dtype, generator=gen) * 0.1)
-            b_k.append(torch.randn((total_m, n_dim), device=device, dtype=dtype, generator=gen) * 0.1)
+    gen = torch.Generator(device=device)
+    gen.manual_seed(17)
 
-        # Optional CUDA micro-benchmark tensors matching realistic skewed Nemotron-3.5-Lightning EP8
-        # (E=16, H=2688 wire-padded to 2816, M=1856, n_recv=16384, total_rows=24576 -> spills H200's 50 MiB L2).
-        bench_cuda = device.type == "cuda" and torch.cuda.is_available() and hasattr(F, "grouped_mm")
-        if bench_cuda:
-            b_e, b_k_dim, b_wire_k, b_n_dim = 16, 2688, 2816, 1856
-            b_n_recv = 16384
-            counts_lg = _skewed_bench_counts(b_e, 24576)
-            counts_sm = _skewed_bench_counts(b_e, b_e * 64)
-            b_m_large, b_m_small = sum(counts_lg), sum(counts_sm)
-            b_offs_lg = torch.tensor(counts_lg, device=device, dtype=torch.int32).cumsum(0, dtype=torch.int32)
-            b_cu_lg, b_lpt_lg = _build_cu_and_lpt(b_offs_lg)
-            b_offs_sm = torch.tensor(counts_sm, device=device, dtype=torch.int32).cumsum(0, dtype=torch.int32)
-            b_cu_sm, b_lpt_sm = _build_cu_and_lpt(b_offs_sm)
-            b_idx_lg = ((torch.arange(b_m_large, device=device, dtype=torch.int32) * 13) % b_n_recv).to(torch.int32)
-            b_idx_lg_long = b_idx_lg.long()
-            b_idx_sm = ((torch.arange(b_m_small, device=device, dtype=torch.int32) * 13) % 1024).to(torch.int32)
-            b_idx_sm_long = b_idx_sm.long()
-            b_a_lg = torch.empty((b_m_large, b_k_dim), device=device, dtype=dtype).zero_()
-            b_a_sm = torch.empty((b_m_small, b_k_dim), device=device, dtype=dtype).zero_()
-            b_am_lg = torch.empty((b_m_large, b_n_dim), device=device, dtype=dtype).zero_()
-            b_tok = (torch.empty((b_n_recv, b_wire_k), device=device, dtype=dtype).zero_())[:, :b_k_dim]
-            b_w = torch.empty((b_e, b_k_dim, b_n_dim), device=device, dtype=dtype).zero_()
-            b_w_t = torch.empty((b_e, b_n_dim, b_k_dim), device=device, dtype=dtype).zero_()
-            b_g_lg = b_am_lg
-            b_u_lg = torch.empty((b_m_large, b_n_dim), device=device, dtype=dtype).zero_()
-            b_sw_lg = torch.ones((b_m_large,), device=device, dtype=dtype)
-            b_out_m_lg = torch.empty((b_m_large, b_n_dim), device=device, dtype=dtype)
-            b_out_m_sm = torch.empty((b_m_small, b_n_dim), device=device, dtype=dtype)
-            b_out_m_lg2 = torch.empty((b_m_large, b_n_dim), device=device, dtype=dtype)
-            b_out_h_lg = torch.empty((b_m_large, b_k_dim), device=device, dtype=dtype)
-            b_out_k = torch.empty((b_e, b_k_dim, b_n_dim), device=device, dtype=dtype)
-            b_out_dw2 = torch.empty((b_e, b_n_dim, b_k_dim), device=device, dtype=dtype)
+    offs_list: list[torch.Tensor] = []
+    cu_list: list[torch.Tensor] = []
+    tok_idx_list: list[torch.Tensor] = []
+    tok_idx_long_list: list[torch.Tensor] = []
+    a_seq: list[torch.Tensor] = []
+    a_tok: list[torch.Tensor] = []
+    b_std: list[torch.Tensor] = []
+    b_t_base: list[torch.Tensor] = []
+    b_k: list[torch.Tensor] = []
+    for n_tokens, counts in case_specs:
+        total_m = sum(counts)
+        offs_i = torch.tensor(counts, device=device, dtype=torch.int32).cumsum(0, dtype=torch.int32)
+        cu_i = F.pad(offs_i, (1, 0)).to(torch.int32)
+        tok_i = ((torch.arange(total_m, device=device, dtype=torch.int32) * 7) % n_tokens).to(torch.int32)
+        offs_list.append(offs_i)
+        cu_list.append(cu_i)
+        tok_idx_list.append(tok_i)
+        tok_idx_long_list.append(tok_i.long())
+        a_seq.append(torch.randn((total_m, k_dim), device=device, dtype=dtype, generator=gen) * 0.1)
+        a_tok.append((torch.randn((n_tokens, wire_k), device=device, dtype=dtype, generator=gen) * 0.1)[:, :k_dim])
+        b_std.append(torch.randn((num_experts, k_dim, n_dim), device=device, dtype=dtype, generator=gen) * 0.1)
+        b_t_base.append(torch.randn((num_experts, n_dim, k_dim), device=device, dtype=dtype, generator=gen) * 0.1)
+        b_k.append(torch.randn((total_m, n_dim), device=device, dtype=dtype, generator=gen) * 0.1)
 
-        def _best_verified_time(
-            verified: list[tuple[str, Any]],
-            run_cfg_fn: Callable[[Any], Any],
-        ) -> tuple[str, Any, float]:
-            best_n, best_c, best_t = "", None, float("inf")
-            for c_name, c_obj in verified:
-                try:
-                    t_us = _time_cuda_callable_us(lambda c=c_obj: run_cfg_fn(c), device, warmup=2, iters=5)
-                except Exception:
-                    continue
-                if t_us < best_t:
-                    best_n, best_c, best_t = c_name, c_obj, t_us
-            return best_n, best_c, best_t
+    return _QuackProbeTensors(
+        num_experts=num_experts,
+        k_dim=k_dim,
+        n_dim=n_dim,
+        num_cases=len(case_specs),
+        lpt=lpt,
+        gen=gen,
+        offs_list=offs_list,
+        cu_list=cu_list,
+        tok_idx_list=tok_idx_list,
+        tok_idx_long_list=tok_idx_long_list,
+        a_seq=a_seq,
+        a_tok=a_tok,
+        b_std=b_std,
+        b_t_base=b_t_base,
+        b_k=b_k,
+    )
 
-        def _pair_check(
-            call_fn: Callable[[int], tuple[torch.Tensor, torch.Tensor]], *, check_empty: bool = False
-        ) -> bool:
-            try:
-                for call_id in range(len(case_specs)):
-                    got, ref = call_fn(call_id)
-                    if not torch.isfinite(got).all():
-                        return False
-                    if (got.float() - ref.float()).abs().max().item() > atol:
-                        return False
-                    if check_empty and (
-                        torch.count_nonzero(got[0]).item() != 0 or torch.count_nonzero(got[2]).item() != 0
-                    ):
-                        return False
-                return True
-            except Exception:
+
+def _build_quack_bench_tensors(device: torch.device, dtype: torch.dtype) -> _QuackBenchTensors:
+    # Optional CUDA micro-benchmark tensors matching realistic skewed Nemotron-3.5-Lightning EP8
+    # (E=16, H=2688 wire-padded to 2816, M=1856, n_recv=16384, total_rows=24576 -> spills H200's 50 MiB L2).
+    b_e, b_k_dim, b_wire_k, b_n_dim = 16, 2688, 2816, 1856
+    b_n_recv = 16384
+    counts_lg = _skewed_bench_counts(b_e, 24576)
+    counts_sm = _skewed_bench_counts(b_e, b_e * 64)
+    b_m_large, b_m_small = sum(counts_lg), sum(counts_sm)
+    b_offs_lg = torch.tensor(counts_lg, device=device, dtype=torch.int32).cumsum(0, dtype=torch.int32)
+    b_cu_lg, b_lpt_lg = _build_cu_and_lpt(b_offs_lg)
+    b_offs_sm = torch.tensor(counts_sm, device=device, dtype=torch.int32).cumsum(0, dtype=torch.int32)
+    b_cu_sm, b_lpt_sm = _build_cu_and_lpt(b_offs_sm)
+    b_idx_lg = ((torch.arange(b_m_large, device=device, dtype=torch.int32) * 13) % b_n_recv).to(torch.int32)
+    b_idx_sm = ((torch.arange(b_m_small, device=device, dtype=torch.int32) * 13) % 1024).to(torch.int32)
+    b_am_lg = torch.empty((b_m_large, b_n_dim), device=device, dtype=dtype).zero_()
+    return _QuackBenchTensors(
+        offs_lg=b_offs_lg,
+        cu_lg=b_cu_lg,
+        lpt_lg=b_lpt_lg,
+        offs_sm=b_offs_sm,
+        cu_sm=b_cu_sm,
+        lpt_sm=b_lpt_sm,
+        idx_lg=b_idx_lg,
+        idx_lg_long=b_idx_lg.long(),
+        idx_sm=b_idx_sm,
+        idx_sm_long=b_idx_sm.long(),
+        a_lg=torch.empty((b_m_large, b_k_dim), device=device, dtype=dtype).zero_(),
+        a_sm=torch.empty((b_m_small, b_k_dim), device=device, dtype=dtype).zero_(),
+        am_lg=b_am_lg,
+        tok=(torch.empty((b_n_recv, b_wire_k), device=device, dtype=dtype).zero_())[:, :b_k_dim],
+        w=torch.empty((b_e, b_k_dim, b_n_dim), device=device, dtype=dtype).zero_(),
+        w_t=torch.empty((b_e, b_n_dim, b_k_dim), device=device, dtype=dtype).zero_(),
+        g_lg=b_am_lg,
+        u_lg=torch.empty((b_m_large, b_n_dim), device=device, dtype=dtype).zero_(),
+        sw_lg=torch.ones((b_m_large,), device=device, dtype=dtype),
+        out_m_lg=torch.empty((b_m_large, b_n_dim), device=device, dtype=dtype),
+        out_m_sm=torch.empty((b_m_small, b_n_dim), device=device, dtype=dtype),
+        out_m_lg2=torch.empty((b_m_large, b_n_dim), device=device, dtype=dtype),
+        out_h_lg=torch.empty((b_m_large, b_k_dim), device=device, dtype=dtype),
+        out_k=torch.empty((b_e, b_k_dim, b_n_dim), device=device, dtype=dtype),
+        out_dw2=torch.empty((b_e, b_n_dim, b_k_dim), device=device, dtype=dtype),
+    )
+
+
+def _best_verified_quack_time(
+    verified: list[tuple[str, Any]],
+    run_cfg_fn: Callable[[Any], Any],
+    device: torch.device,
+) -> tuple[str, Any, float]:
+    best_n, best_c, best_t = "", None, float("inf")
+    for c_name, c_obj in verified:
+        try:
+            t_us = _time_cuda_callable_us(lambda c=c_obj: run_cfg_fn(c), device, warmup=2, iters=5)
+        except Exception:
+            continue
+        if t_us < best_t:
+            best_n, best_c, best_t = c_name, c_obj, t_us
+    return best_n, best_c, best_t
+
+
+def _quack_probe_pair_check(
+    call_fn: Callable[[int], tuple[torch.Tensor, torch.Tensor]],
+    *,
+    num_cases: int,
+    atol: float,
+    check_empty: bool = False,
+) -> bool:
+    try:
+        for call_id in range(num_cases):
+            got, ref = call_fn(call_id)
+            if not torch.isfinite(got).all():
                 return False
+            if (got.float() - ref.float()).abs().max().item() > atol:
+                return False
+            if check_empty and (torch.count_nonzero(got[0]).item() != 0 or torch.count_nonzero(got[2]).item() != 0):
+                return False
+        return True
+    except Exception:
+        return False
 
-        def _verify_m_plain(cfg: Any, perm: torch.Tensor | None) -> bool:
-            return _pair_check(
-                lambda i: (
-                    _call_quack_varlen_m(
-                        gemm_fn,
-                        a_seq[i],
-                        b_std[i],
-                        cu_list[i],
-                        a_idx=None,
-                        batch_idx_permute=perm,
-                        pass_tuned_false=pass_tuned_false,
-                        config=cfg,
-                        direct_fns=active_direct,
-                    ),
-                    _grouped_mm_varlen_m_eager(a_seq[i], b_std[i], offs_list[i]),
-                )
-            ) and _pair_check(
-                lambda i: (
-                    _call_quack_varlen_m(
-                        gemm_fn,
-                        a_seq[i],
-                        b_t_base[i].transpose(1, 2),
-                        cu_list[i],
-                        a_idx=None,
-                        batch_idx_permute=perm,
-                        pass_tuned_false=pass_tuned_false,
-                        config=cfg,
-                        direct_fns=active_direct,
-                    ),
-                    _grouped_mm_varlen_m_eager(a_seq[i], b_t_base[i].transpose(1, 2), offs_list[i]),
-                )
-            )
 
-        # 1 & 2. Verify plain and gather_A varlen_m presets once, then arbitrate per-shape on realistic EP8 CUDA shapes.
-        supports_bperm_m = False
-        if has_bperm:
-            supports_bperm_m = any(_verify_m_plain(cfg, lpt) for _, cfg in m_candidates)
-        perm_m = lpt if supports_bperm_m else None
-
-        m_plain_verified = [(name, cfg) for name, cfg in m_candidates if _verify_m_plain(cfg, perm_m)]
-        m_gather_verified: list[tuple[str, Any]] = []
-        if has_a_idx:
-
-            def _verify_m_gather(cfg: Any) -> bool:
-                return _pair_check(
-                    lambda i: (
-                        _call_quack_varlen_m(
-                            gemm_fn,
-                            a_tok[i],
-                            b_std[i],
-                            cu_list[i],
-                            a_idx=tok_idx_list[i],
-                            batch_idx_permute=perm_m,
-                            pass_tuned_false=pass_tuned_false,
-                            config=cfg,
-                            direct_fns=active_direct,
-                        ),
-                        _grouped_mm_varlen_m_eager(
-                            a_tok[i].index_select(0, tok_idx_long_list[i]), b_std[i], offs_list[i]
-                        ),
-                    )
-                ) and _pair_check(
-                    lambda i: (
-                        _call_quack_varlen_m(
-                            gemm_fn,
-                            a_tok[i],
-                            b_t_base[i].transpose(1, 2),
-                            cu_list[i],
-                            a_idx=tok_idx_list[i],
-                            batch_idx_permute=perm_m,
-                            pass_tuned_false=pass_tuned_false,
-                            config=cfg,
-                            direct_fns=active_direct,
-                        ),
-                        _grouped_mm_varlen_m_eager(
-                            a_tok[i].index_select(0, tok_idx_long_list[i]), b_t_base[i].transpose(1, 2), offs_list[i]
-                        ),
-                    )
-                )
-
-            m_gather_verified = [(name, cfg) for name, cfg in m_candidates if _verify_m_gather(cfg)]
-
-        bench_tags: list[str] = []
-        cfg_fc1: Any = None
-        cfg_fc2: Any = None
-        cfg_dx2: Any = None
-        cfg_dx1: Any = None
-        fc1_mode = ""
-        dx2_mode = ""
-        varlen_m_ok = False
-        name_m = ""
-        cfg_m: Any = None
-        cfg_m_small: Any = None
-        varlen_m_gather_a_ok = False
-        name_m_gather = ""
-        cfg_m_gather: Any = None
-        cfg_m_gather_small: Any = None
-
-        if not bench_cuda:
-            if m_plain_verified:
-                varlen_m_ok = True
-                name_m, cfg_m = m_plain_verified[0]
-                cfg_m_small = cfg_m
-                cfg_fc2 = cfg_m
-                cfg_dx1 = cfg_m
-            if m_gather_verified:
-                varlen_m_gather_a_ok = True
-                name_m_gather, cfg_m_gather = m_gather_verified[0]
-                cfg_m_gather_small = cfg_m_gather
-                cfg_fc1 = cfg_m_gather
-                cfg_dx2 = cfg_m_gather
-        else:
-            b_perm_lg = b_lpt_lg if supports_bperm_m else None
-            b_perm_sm = b_lpt_sm if supports_bperm_m else None
-
-            def _arbitrate_gathered_vm(label: str, b_mat: torch.Tensor) -> tuple[str, str, Any]:
-                gmm_us = _time_cuda_callable_us(
-                    lambda: F.grouped_mm(b_tok.index_select(0, b_idx_lg_long), b_mat, offs=b_offs_lg),
-                    device,
-                    warmup=2,
-                    iters=5,
-                )
-                g_name, g_cfg, g_us = _best_verified_time(
-                    m_gather_verified,
-                    lambda c: _call_quack_varlen_m(
-                        gemm_fn,
-                        b_tok,
-                        b_mat,
-                        b_cu_lg,
-                        a_idx=b_idx_lg,
-                        batch_idx_permute=b_perm_lg,
-                        pass_tuned_false=pass_tuned_false,
-                        config=c,
-                        out=b_out_m_lg,
-                        direct_fns=active_direct,
-                    ),
-                )
-                p_name, p_cfg, p_us = _best_verified_time(
-                    m_plain_verified,
-                    lambda c: _call_quack_varlen_m(
-                        gemm_fn,
-                        b_tok.index_select(0, b_idx_lg_long),
-                        b_mat,
-                        b_cu_lg,
-                        a_idx=None,
-                        batch_idx_permute=b_perm_lg,
-                        pass_tuned_false=pass_tuned_false,
-                        config=c,
-                        out=b_out_m_lg,
-                        direct_fns=active_direct,
-                    ),
-                )
-                # Prefer direct gather_A whenever it matches or beats both gathered competitors within noise margin
-                # (eliminates 132 MiB transient index_select allocation and HBM round-trip).
-                if g_cfg is not None and g_us <= min(p_us, gmm_us) * _QUACK_MAX_REGRESSION_RATIO:
-                    bench_tags.append(f"{label}=gather:{g_name}({g_us:.0f}us|plain:{p_us:.0f}us|gmm:{gmm_us:.0f}us)")
-                    return "gather", g_name, g_cfg
-                if p_cfg is not None and p_us <= gmm_us * _QUACK_MAX_REGRESSION_RATIO:
-                    bench_tags.append(f"{label}=plain:{p_name}({p_us:.0f}us|gather:{g_us:.0f}us|gmm:{gmm_us:.0f}us)")
-                    return "plain", p_name, p_cfg
-                bench_tags.append(f"{label}=gmm({gmm_us:.0f}us|gather:{g_us:.0f}us|plain:{p_us:.0f}us)")
-                return "grouped_mm", "", None
-
-            def _arbitrate_plain_vm(label: str, b_mat: torch.Tensor) -> tuple[str, Any]:
-                gmm_us = _time_cuda_callable_us(
-                    lambda: F.grouped_mm(b_am_lg, b_mat, offs=b_offs_lg),
-                    device,
-                    warmup=2,
-                    iters=5,
-                )
-                p_name, p_cfg, p_us = _best_verified_time(
-                    m_plain_verified,
-                    lambda c: _call_quack_varlen_m(
-                        gemm_fn,
-                        b_am_lg,
-                        b_mat,
-                        b_cu_lg,
-                        a_idx=None,
-                        batch_idx_permute=b_perm_lg,
-                        pass_tuned_false=pass_tuned_false,
-                        config=c,
-                        out=b_out_h_lg,
-                        direct_fns=active_direct,
-                    ),
-                )
-                if p_cfg is not None and p_us <= gmm_us * _QUACK_MAX_REGRESSION_RATIO:
-                    bench_tags.append(f"{label}={p_name}({p_us:.0f}us<gmm:{gmm_us:.0f}us)")
-                    return p_name, p_cfg
-                bench_tags.append(f"{label}=gmm({gmm_us:.0f}us|best:{p_name or 'none'}:{p_us:.0f}us)")
-                return "", None
-
-            fc1_mode, name_fc1, cfg_fc1 = _arbitrate_gathered_vm("fc1", b_w)
-            dx2_mode, name_dx2, cfg_dx2 = _arbitrate_gathered_vm("dx2", b_w_t.transpose(1, 2))
-            name_fc2, cfg_fc2 = _arbitrate_plain_vm("fc2", b_w_t)
-            name_dx1, cfg_dx1 = _arbitrate_plain_vm("dx1", b_w.transpose(1, 2))
-
-            if cfg_fc2 is not None:
-                varlen_m_ok, name_m, cfg_m = True, name_fc2, cfg_fc2
-            elif cfg_dx1 is not None:
-                varlen_m_ok, name_m, cfg_m = True, name_dx1, cfg_dx1
-            elif fc1_mode == "plain" and cfg_fc1 is not None:
-                varlen_m_ok, name_m, cfg_m = True, name_fc1, cfg_fc1
-            elif dx2_mode == "plain" and cfg_dx2 is not None:
-                varlen_m_ok, name_m, cfg_m = True, name_dx2, cfg_dx2
-            cfg_m_small = cfg_m
-            if varlen_m_ok:
-                ok_sm, _, cfg_sm, _ = _select_best_config(
-                    m_plain_verified,
-                    lambda _cfg: True,
-                    lambda cfg: _call_quack_varlen_m(
-                        gemm_fn,
-                        b_a_sm,
-                        b_w,
-                        b_cu_sm,
-                        a_idx=None,
-                        batch_idx_permute=b_perm_sm,
-                        pass_tuned_false=pass_tuned_false,
-                        config=cfg,
-                        out=b_out_m_sm,
-                        direct_fns=active_direct,
-                    ),
-                    lambda: F.grouped_mm(b_a_sm, b_w, offs=b_offs_sm),
-                    device,
-                )
-                if ok_sm:
-                    cfg_m_small = cfg_sm
-
-            if fc1_mode == "gather" and cfg_fc1 is not None:
-                varlen_m_gather_a_ok, name_m_gather, cfg_m_gather = True, name_fc1, cfg_fc1
-            elif dx2_mode == "gather" and cfg_dx2 is not None:
-                varlen_m_gather_a_ok, name_m_gather, cfg_m_gather = True, name_dx2, cfg_dx2
-            cfg_m_gather_small = cfg_m_gather
-            if varlen_m_gather_a_ok:
-                ok_gsm, _, cfg_gsm, _ = _select_best_config(
-                    m_gather_verified,
-                    lambda _cfg: True,
-                    lambda cfg: _call_quack_varlen_m(
-                        gemm_fn,
-                        b_tok,
-                        b_w,
-                        b_cu_sm,
-                        a_idx=b_idx_sm,
-                        batch_idx_permute=b_perm_sm,
-                        pass_tuned_false=pass_tuned_false,
-                        config=cfg,
-                        out=b_out_m_sm,
-                        direct_fns=active_direct,
-                    ),
-                    lambda: F.grouped_mm(b_tok.index_select(0, b_idx_sm_long), b_w, offs=b_offs_sm),
-                    device,
-                )
-                if ok_gsm:
-                    cfg_m_gather_small = cfg_gsm
-
-        # 3. Probe varlen_k + A_idx with 2-WG presets individually for dW1 and dW2 (with empty-expert zeroing & view).
-        supports_bperm_k = False
-        varlen_k_gather_a_ok = False
-        zeros_empty_varlen_k = False
-        varlen_k_dw2_view_ok = False
-        varlen_k_dw2_tbuf_ok = False
-        name_k_gather = ""
-        cfg_k_gather: Any = None
-        cfg_dw1: Any = None
-        cfg_dw2: Any = None
-
-        if has_a_idx:
-
-            def _test_vk_gather(
-                i: int, *, prefill_zero: bool, perm: torch.Tensor | None, cfg: Any
-            ) -> tuple[torch.Tensor, torch.Tensor]:
-                out = (
-                    torch.zeros((num_experts, k_dim, n_dim), device=device, dtype=dtype)
-                    if prefill_zero
-                    else torch.full((num_experts, k_dim, n_dim), 99.0, device=device, dtype=dtype)
-                )
-                _call_quack_varlen_k(
-                    gemm_fn,
-                    a_tok[i].T,
-                    b_k[i],
-                    out,
-                    cu_list[i],
-                    a_idx=tok_idx_list[i],
-                    batch_idx_permute=perm,
-                    pass_tuned_false=pass_tuned_false,
-                    config=cfg,
-                    direct_fns=active_direct,
-                )
-                ref = _grouped_mm_varlen_k_eager(
-                    a_tok[i].index_select(0, tok_idx_long_list[i]).T, b_k[i], offs_list[i]
-                )
-                return out, ref
-
-            if has_bperm and any(
-                _pair_check(lambda i, c=cfg: _test_vk_gather(i, prefill_zero=True, perm=lpt, cfg=c), check_empty=True)
-                for _, cfg in k_candidates
-            ):
-                supports_bperm_k = True
-            perm_k = lpt if supports_bperm_k else None
-
-            k_gather_verified = [
-                (name, cfg)
-                for name, cfg in k_candidates
-                if _pair_check(
-                    lambda i, c=cfg: _test_vk_gather(i, prefill_zero=True, perm=perm_k, cfg=c), check_empty=True
-                )
-            ]
-
-            def _check_dw2_view_for(cfg: Any) -> bool:
-                def _test_dw2_view(i: int) -> tuple[torch.Tensor, torch.Tensor]:
-                    dw2 = torch.zeros((num_experts, n_dim, k_dim), device=device, dtype=dtype)
-                    _call_quack_varlen_k(
-                        gemm_fn,
-                        a_tok[i].T,
-                        b_k[i],
-                        dw2.transpose(1, 2),
-                        cu_list[i],
-                        a_idx=tok_idx_list[i],
-                        batch_idx_permute=perm_k,
-                        pass_tuned_false=pass_tuned_false,
-                        config=cfg,
-                        direct_fns=active_direct,
-                    )
-                    ref = _grouped_mm_varlen_k_eager(
-                        b_k[i].T, a_tok[i].index_select(0, tok_idx_long_list[i]), offs_list[i]
-                    )
-                    return dw2, ref
-
-                return _pair_check(_test_dw2_view, check_empty=True)
-
-            if not bench_cuda:
-                if k_gather_verified:
-                    varlen_k_gather_a_ok = True
-                    name_k_gather, cfg_k_gather = k_gather_verified[0]
-                    cfg_dw1 = cfg_k_gather
-                    cfg_dw2 = cfg_k_gather
-            elif k_gather_verified:
-                b_perm_k = b_lpt_lg if supports_bperm_k else None
-                gmm_dw1_us = _time_cuda_callable_us(
-                    lambda: F.grouped_mm(b_tok.index_select(0, b_idx_lg_long).T, b_g_lg, offs=b_offs_lg),
-                    device,
-                    warmup=2,
-                    iters=5,
-                )
-                dw1_name, dw1_cfg, dw1_us = _best_verified_time(
-                    k_gather_verified,
-                    lambda c: _call_quack_varlen_k(
-                        gemm_fn,
-                        b_tok.T,
-                        b_g_lg,
-                        b_out_k,
-                        b_cu_lg,
-                        a_idx=b_idx_lg,
-                        batch_idx_permute=b_perm_k,
-                        pass_tuned_false=pass_tuned_false,
-                        config=c,
-                        direct_fns=active_direct,
-                    ),
-                )
-                if dw1_cfg is not None and dw1_us <= gmm_dw1_us * _QUACK_MAX_REGRESSION_RATIO:
-                    cfg_dw1 = dw1_cfg
-                    bench_tags.append(f"dw1={dw1_name}({dw1_us:.0f}us<gmm:{gmm_dw1_us:.0f}us)")
-                else:
-                    bench_tags.append(f"dw1=gmm({gmm_dw1_us:.0f}us|best:{dw1_name or 'none'}:{dw1_us:.0f}us)")
-
-                dw2_view_candidates = [(n, c) for n, c in k_gather_verified if _check_dw2_view_for(c)]
-                gmm_dw2_us = _time_cuda_callable_us(
-                    lambda: F.grouped_mm(b_g_lg.T, b_tok.index_select(0, b_idx_lg_long), offs=b_offs_lg),
-                    device,
-                    warmup=2,
-                    iters=5,
-                )
-                if dw2_view_candidates:
-                    dw2_name, dw2_cfg, dw2_us = _best_verified_time(
-                        dw2_view_candidates,
-                        lambda c: _call_quack_varlen_k(
-                            gemm_fn,
-                            b_tok.T,
-                            b_g_lg,
-                            b_out_dw2.transpose(1, 2),
-                            b_cu_lg,
-                            a_idx=b_idx_lg,
-                            batch_idx_permute=b_perm_k,
-                            pass_tuned_false=pass_tuned_false,
-                            config=c,
-                            direct_fns=active_direct,
-                        ),
-                    )
-                    if dw2_cfg is not None and dw2_us <= gmm_dw2_us * _QUACK_MAX_REGRESSION_RATIO:
-                        cfg_dw2 = dw2_cfg
-                        varlen_k_dw2_view_ok = True
-                        bench_tags.append(f"dw2={dw2_name}({dw2_us:.0f}us<gmm:{gmm_dw2_us:.0f}us)")
-                    else:
-                        bench_tags.append(f"dw2=gmm({gmm_dw2_us:.0f}us|best:{dw2_name or 'none'}:{dw2_us:.0f}us)")
-                else:
-                    dw2_name, dw2_cfg, dw2_us = _best_verified_time(
-                        k_gather_verified,
-                        lambda c: _call_quack_varlen_k(
-                            gemm_fn,
-                            b_tok.T,
-                            b_g_lg,
-                            b_out_k,
-                            b_cu_lg,
-                            a_idx=b_idx_lg,
-                            batch_idx_permute=b_perm_k,
-                            pass_tuned_false=pass_tuned_false,
-                            config=c,
-                            direct_fns=active_direct,
-                        ),
-                    )
-                    if dw2_cfg is not None and dw2_us <= gmm_dw2_us * _QUACK_MAX_REGRESSION_RATIO:
-                        cfg_dw2 = dw2_cfg
-                        bench_tags.append(f"dw2=tbuf:{dw2_name}({dw2_us:.0f}us<gmm:{gmm_dw2_us:.0f}us)")
-                    else:
-                        bench_tags.append(f"dw2=gmm({gmm_dw2_us:.0f}us|best:{dw2_name or 'none'}:{dw2_us:.0f}us)")
-
-                if cfg_dw1 is not None:
-                    varlen_k_gather_a_ok, name_k_gather, cfg_k_gather = True, dw1_name, cfg_dw1
-                elif cfg_dw2 is not None:
-                    varlen_k_gather_a_ok, name_k_gather, cfg_k_gather = True, dw2_name, cfg_dw2
-
-            if varlen_k_gather_a_ok:
-                check_cfgs = [c for c in (cfg_dw1, cfg_dw2) if c is not None] or [cfg_k_gather]
-                zeros_empty_varlen_k = all(
-                    _pair_check(
-                        lambda i, c=cfg_check: _test_vk_gather(i, prefill_zero=False, perm=perm_k, cfg=c),
-                        check_empty=True,
-                    )
-                    for cfg_check in check_cfgs
-                )
-                dw2_probe_cfg = cfg_dw2 if cfg_dw2 is not None else cfg_k_gather
-                if not varlen_k_dw2_view_ok:
-                    varlen_k_dw2_view_ok = _check_dw2_view_for(dw2_probe_cfg)
-                if not varlen_k_dw2_view_ok:
-
-                    def _test_dw2_tbuf(i: int) -> tuple[torch.Tensor, torch.Tensor]:
-                        dw2_t = torch.zeros((num_experts, k_dim, n_dim), device=device, dtype=dtype)
-                        _call_quack_varlen_k(
-                            gemm_fn,
-                            a_tok[i].T,
-                            b_k[i],
-                            dw2_t,
-                            cu_list[i],
-                            a_idx=tok_idx_list[i],
-                            batch_idx_permute=perm_k,
-                            pass_tuned_false=pass_tuned_false,
-                            config=dw2_probe_cfg,
-                            direct_fns=active_direct,
-                        )
-                        ref = _grouped_mm_varlen_k_eager(
-                            b_k[i].T, a_tok[i].index_select(0, tok_idx_long_list[i]), offs_list[i]
-                        )
-                        return dw2_t.transpose(1, 2).contiguous(), ref
-
-                    varlen_k_dw2_tbuf_ok = _pair_check(_test_dw2_tbuf, check_empty=True)
-
-        # 4. Probe plain varlen_k (used by grouped_mm.py backward dW and fallback).
-        varlen_k_plain_ok = False
-        zeros_empty_varlen_k_plain = False
-        name_k_plain = ""
-        cfg_k_plain: Any = None
-        perm_k_plain = lpt if supports_bperm_k else None
-
-        def _test_vk_plain(
-            i: int, *, prefill_zero: bool, perm: torch.Tensor | None, cfg: Any
-        ) -> tuple[torch.Tensor, torch.Tensor]:
-            out = (
-                torch.zeros((num_experts, k_dim, n_dim), device=device, dtype=dtype)
-                if prefill_zero
-                else torch.full((num_experts, k_dim, n_dim), 99.0, device=device, dtype=dtype)
-            )
-            _call_quack_varlen_k(
-                gemm_fn,
-                a_seq[i].T,
-                b_k[i],
-                out,
-                cu_list[i],
+def _verify_varlen_m_plain(
+    setup: _QuackProbeSetup,
+    tensors: _QuackProbeTensors,
+    cfg: Any,
+    perm: torch.Tensor | None,
+) -> bool:
+    return _quack_probe_pair_check(
+        lambda i: (
+            _call_quack_varlen_m(
+                setup.gemm_fn,
+                tensors.a_seq[i],
+                tensors.b_std[i],
+                tensors.cu_list[i],
                 a_idx=None,
                 batch_idx_permute=perm,
-                pass_tuned_false=pass_tuned_false,
+                pass_tuned_false=setup.pass_tuned_false,
                 config=cfg,
-                direct_fns=active_direct,
-            )
-            ref = _grouped_mm_varlen_k_eager(a_seq[i].T, b_k[i], offs_list[i])
-            return out, ref
+                direct_fns=setup.active_direct,
+            ),
+            _grouped_mm_varlen_m_eager(tensors.a_seq[i], tensors.b_std[i], tensors.offs_list[i]),
+        ),
+        num_cases=tensors.num_cases,
+        atol=setup.atol,
+    ) and _quack_probe_pair_check(
+        lambda i: (
+            _call_quack_varlen_m(
+                setup.gemm_fn,
+                tensors.a_seq[i],
+                tensors.b_t_base[i].transpose(1, 2),
+                tensors.cu_list[i],
+                a_idx=None,
+                batch_idx_permute=perm,
+                pass_tuned_false=setup.pass_tuned_false,
+                config=cfg,
+                direct_fns=setup.active_direct,
+            ),
+            _grouped_mm_varlen_m_eager(tensors.a_seq[i], tensors.b_t_base[i].transpose(1, 2), tensors.offs_list[i]),
+        ),
+        num_cases=tensors.num_cases,
+        atol=setup.atol,
+    )
 
+
+def _verify_varlen_m_gather(
+    setup: _QuackProbeSetup,
+    tensors: _QuackProbeTensors,
+    cfg: Any,
+    perm: torch.Tensor | None,
+) -> bool:
+    return _quack_probe_pair_check(
+        lambda i: (
+            _call_quack_varlen_m(
+                setup.gemm_fn,
+                tensors.a_tok[i],
+                tensors.b_std[i],
+                tensors.cu_list[i],
+                a_idx=tensors.tok_idx_list[i],
+                batch_idx_permute=perm,
+                pass_tuned_false=setup.pass_tuned_false,
+                config=cfg,
+                direct_fns=setup.active_direct,
+            ),
+            _grouped_mm_varlen_m_eager(
+                tensors.a_tok[i].index_select(0, tensors.tok_idx_long_list[i]),
+                tensors.b_std[i],
+                tensors.offs_list[i],
+            ),
+        ),
+        num_cases=tensors.num_cases,
+        atol=setup.atol,
+    ) and _quack_probe_pair_check(
+        lambda i: (
+            _call_quack_varlen_m(
+                setup.gemm_fn,
+                tensors.a_tok[i],
+                tensors.b_t_base[i].transpose(1, 2),
+                tensors.cu_list[i],
+                a_idx=tensors.tok_idx_list[i],
+                batch_idx_permute=perm,
+                pass_tuned_false=setup.pass_tuned_false,
+                config=cfg,
+                direct_fns=setup.active_direct,
+            ),
+            _grouped_mm_varlen_m_eager(
+                tensors.a_tok[i].index_select(0, tensors.tok_idx_long_list[i]),
+                tensors.b_t_base[i].transpose(1, 2),
+                tensors.offs_list[i],
+            ),
+        ),
+        num_cases=tensors.num_cases,
+        atol=setup.atol,
+    )
+
+
+def _arbitrate_gathered_varlen_m(
+    label: str,
+    b_mat: torch.Tensor,
+    setup: _QuackProbeSetup,
+    bench: _QuackBenchTensors,
+    device: torch.device,
+    b_perm_lg: torch.Tensor | None,
+    m_gather_verified: list[tuple[str, Any]],
+    m_plain_verified: list[tuple[str, Any]],
+    bench_tags: list[str],
+) -> tuple[str, str, Any]:
+    gmm_us = _time_cuda_callable_us(
+        lambda: F.grouped_mm(bench.tok.index_select(0, bench.idx_lg_long), b_mat, offs=bench.offs_lg),
+        device,
+        warmup=2,
+        iters=5,
+    )
+    g_name, g_cfg, g_us = _best_verified_quack_time(
+        m_gather_verified,
+        lambda c: _call_quack_varlen_m(
+            setup.gemm_fn,
+            bench.tok,
+            b_mat,
+            bench.cu_lg,
+            a_idx=bench.idx_lg,
+            batch_idx_permute=b_perm_lg,
+            pass_tuned_false=setup.pass_tuned_false,
+            config=c,
+            out=bench.out_m_lg,
+            direct_fns=setup.active_direct,
+        ),
+        device,
+    )
+    p_name, p_cfg, p_us = _best_verified_quack_time(
+        m_plain_verified,
+        lambda c: _call_quack_varlen_m(
+            setup.gemm_fn,
+            bench.tok.index_select(0, bench.idx_lg_long),
+            b_mat,
+            bench.cu_lg,
+            a_idx=None,
+            batch_idx_permute=b_perm_lg,
+            pass_tuned_false=setup.pass_tuned_false,
+            config=c,
+            out=bench.out_m_lg,
+            direct_fns=setup.active_direct,
+        ),
+        device,
+    )
+    # Prefer direct gather_A whenever it matches or beats both gathered competitors within noise margin
+    # (eliminates 132 MiB transient index_select allocation and HBM round-trip).
+    if g_cfg is not None and g_us <= min(p_us, gmm_us) * _QUACK_MAX_REGRESSION_RATIO:
+        bench_tags.append(f"{label}=gather:{g_name}({g_us:.0f}us|plain:{p_us:.0f}us|gmm:{gmm_us:.0f}us)")
+        return "gather", g_name, g_cfg
+    if p_cfg is not None and p_us <= gmm_us * _QUACK_MAX_REGRESSION_RATIO:
+        bench_tags.append(f"{label}=plain:{p_name}({p_us:.0f}us|gather:{g_us:.0f}us|gmm:{gmm_us:.0f}us)")
+        return "plain", p_name, p_cfg
+    bench_tags.append(f"{label}=gmm({gmm_us:.0f}us|gather:{g_us:.0f}us|plain:{p_us:.0f}us)")
+    return "grouped_mm", "", None
+
+
+def _arbitrate_plain_varlen_m(
+    label: str,
+    b_mat: torch.Tensor,
+    setup: _QuackProbeSetup,
+    bench: _QuackBenchTensors,
+    device: torch.device,
+    b_perm_lg: torch.Tensor | None,
+    m_plain_verified: list[tuple[str, Any]],
+    bench_tags: list[str],
+) -> tuple[str, Any]:
+    gmm_us = _time_cuda_callable_us(
+        lambda: F.grouped_mm(bench.am_lg, b_mat, offs=bench.offs_lg),
+        device,
+        warmup=2,
+        iters=5,
+    )
+    p_name, p_cfg, p_us = _best_verified_quack_time(
+        m_plain_verified,
+        lambda c: _call_quack_varlen_m(
+            setup.gemm_fn,
+            bench.am_lg,
+            b_mat,
+            bench.cu_lg,
+            a_idx=None,
+            batch_idx_permute=b_perm_lg,
+            pass_tuned_false=setup.pass_tuned_false,
+            config=c,
+            out=bench.out_h_lg,
+            direct_fns=setup.active_direct,
+        ),
+        device,
+    )
+    if p_cfg is not None and p_us <= gmm_us * _QUACK_MAX_REGRESSION_RATIO:
+        bench_tags.append(f"{label}={p_name}({p_us:.0f}us<gmm:{gmm_us:.0f}us)")
+        return p_name, p_cfg
+    bench_tags.append(f"{label}=gmm({gmm_us:.0f}us|best:{p_name or 'none'}:{p_us:.0f}us)")
+    return "", None
+
+
+def _probe_varlen_m_configs(
+    setup: _QuackProbeSetup,
+    tensors: _QuackProbeTensors,
+    bench: _QuackBenchTensors | None,
+    device: torch.device,
+    bench_tags: list[str],
+) -> _VarlenMProbeResult:
+    # 1 & 2. Verify plain and gather_A varlen_m presets once, then arbitrate per-shape on realistic EP8 CUDA shapes.
+    supports_bperm_m = False
+    if setup.has_bperm:
+        supports_bperm_m = any(
+            _verify_varlen_m_plain(setup, tensors, cfg, tensors.lpt) for _, cfg in setup.m_candidates
+        )
+    perm_m = tensors.lpt if supports_bperm_m else None
+
+    m_plain_verified = [
+        (name, cfg) for name, cfg in setup.m_candidates if _verify_varlen_m_plain(setup, tensors, cfg, perm_m)
+    ]
+    m_gather_verified: list[tuple[str, Any]] = []
+    if setup.has_a_idx:
+        m_gather_verified = [
+            (name, cfg) for name, cfg in setup.m_candidates if _verify_varlen_m_gather(setup, tensors, cfg, perm_m)
+        ]
+
+    cfg_fc1: Any = None
+    cfg_fc2: Any = None
+    cfg_dx2: Any = None
+    cfg_dx1: Any = None
+    fc1_mode = ""
+    dx2_mode = ""
+    varlen_m_ok = False
+    name_m = ""
+    cfg_m: Any = None
+    cfg_m_small: Any = None
+    varlen_m_gather_a_ok = False
+    name_m_gather = ""
+    cfg_m_gather: Any = None
+    cfg_m_gather_small: Any = None
+
+    if bench is None:
+        if m_plain_verified:
+            varlen_m_ok = True
+            name_m, cfg_m = m_plain_verified[0]
+            cfg_m_small = cfg_m
+            cfg_fc2 = cfg_m
+            cfg_dx1 = cfg_m
+        if m_gather_verified:
+            varlen_m_gather_a_ok = True
+            name_m_gather, cfg_m_gather = m_gather_verified[0]
+            cfg_m_gather_small = cfg_m_gather
+            cfg_fc1 = cfg_m_gather
+            cfg_dx2 = cfg_m_gather
+    else:
+        b_perm_lg = bench.lpt_lg if supports_bperm_m else None
+        b_perm_sm = bench.lpt_sm if supports_bperm_m else None
+
+        fc1_mode, name_fc1, cfg_fc1 = _arbitrate_gathered_varlen_m(
+            "fc1", bench.w, setup, bench, device, b_perm_lg, m_gather_verified, m_plain_verified, bench_tags
+        )
+        dx2_mode, name_dx2, cfg_dx2 = _arbitrate_gathered_varlen_m(
+            "dx2",
+            bench.w_t.transpose(1, 2),
+            setup,
+            bench,
+            device,
+            b_perm_lg,
+            m_gather_verified,
+            m_plain_verified,
+            bench_tags,
+        )
+        name_fc2, cfg_fc2 = _arbitrate_plain_varlen_m(
+            "fc2", bench.w_t, setup, bench, device, b_perm_lg, m_plain_verified, bench_tags
+        )
+        name_dx1, cfg_dx1 = _arbitrate_plain_varlen_m(
+            "dx1", bench.w.transpose(1, 2), setup, bench, device, b_perm_lg, m_plain_verified, bench_tags
+        )
+
+        if cfg_fc2 is not None:
+            varlen_m_ok, name_m, cfg_m = True, name_fc2, cfg_fc2
+        elif cfg_dx1 is not None:
+            varlen_m_ok, name_m, cfg_m = True, name_dx1, cfg_dx1
+        elif fc1_mode == "plain" and cfg_fc1 is not None:
+            varlen_m_ok, name_m, cfg_m = True, name_fc1, cfg_fc1
+        elif dx2_mode == "plain" and cfg_dx2 is not None:
+            varlen_m_ok, name_m, cfg_m = True, name_dx2, cfg_dx2
+        cfg_m_small = cfg_m
+        if varlen_m_ok:
+            ok_sm, _, cfg_sm, _ = _select_best_config(
+                m_plain_verified,
+                lambda _cfg: True,
+                lambda cfg: _call_quack_varlen_m(
+                    setup.gemm_fn,
+                    bench.a_sm,
+                    bench.w,
+                    bench.cu_sm,
+                    a_idx=None,
+                    batch_idx_permute=b_perm_sm,
+                    pass_tuned_false=setup.pass_tuned_false,
+                    config=cfg,
+                    out=bench.out_m_sm,
+                    direct_fns=setup.active_direct,
+                ),
+                lambda: F.grouped_mm(bench.a_sm, bench.w, offs=bench.offs_sm),
+                device,
+            )
+            if ok_sm:
+                cfg_m_small = cfg_sm
+
+        if fc1_mode == "gather" and cfg_fc1 is not None:
+            varlen_m_gather_a_ok, name_m_gather, cfg_m_gather = True, name_fc1, cfg_fc1
+        elif dx2_mode == "gather" and cfg_dx2 is not None:
+            varlen_m_gather_a_ok, name_m_gather, cfg_m_gather = True, name_dx2, cfg_dx2
+        cfg_m_gather_small = cfg_m_gather
+        if varlen_m_gather_a_ok:
+            ok_gsm, _, cfg_gsm, _ = _select_best_config(
+                m_gather_verified,
+                lambda _cfg: True,
+                lambda cfg: _call_quack_varlen_m(
+                    setup.gemm_fn,
+                    bench.tok,
+                    bench.w,
+                    bench.cu_sm,
+                    a_idx=bench.idx_sm,
+                    batch_idx_permute=b_perm_sm,
+                    pass_tuned_false=setup.pass_tuned_false,
+                    config=cfg,
+                    out=bench.out_m_sm,
+                    direct_fns=setup.active_direct,
+                ),
+                lambda: F.grouped_mm(bench.tok.index_select(0, bench.idx_sm_long), bench.w, offs=bench.offs_sm),
+                device,
+            )
+            if ok_gsm:
+                cfg_m_gather_small = cfg_gsm
+
+    return _VarlenMProbeResult(
+        supports_bperm_m=supports_bperm_m,
+        perm_m=perm_m,
+        varlen_m_ok=varlen_m_ok,
+        name_m=name_m,
+        cfg_m=cfg_m,
+        cfg_m_small=cfg_m_small,
+        varlen_m_gather_a_ok=varlen_m_gather_a_ok,
+        name_m_gather=name_m_gather,
+        cfg_m_gather=cfg_m_gather,
+        cfg_m_gather_small=cfg_m_gather_small,
+        cfg_fc1=cfg_fc1,
+        cfg_fc2=cfg_fc2,
+        cfg_dx2=cfg_dx2,
+        cfg_dx1=cfg_dx1,
+        fc1_mode=fc1_mode,
+        dx2_mode=dx2_mode,
+    )
+
+
+def _test_varlen_k_gather_case(
+    setup: _QuackProbeSetup,
+    tensors: _QuackProbeTensors,
+    device: torch.device,
+    dtype: torch.dtype,
+    i: int,
+    *,
+    prefill_zero: bool,
+    perm: torch.Tensor | None,
+    cfg: Any,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out = (
+        torch.zeros((tensors.num_experts, tensors.k_dim, tensors.n_dim), device=device, dtype=dtype)
+        if prefill_zero
+        else torch.full((tensors.num_experts, tensors.k_dim, tensors.n_dim), 99.0, device=device, dtype=dtype)
+    )
+    _call_quack_varlen_k(
+        setup.gemm_fn,
+        tensors.a_tok[i].T,
+        tensors.b_k[i],
+        out,
+        tensors.cu_list[i],
+        a_idx=tensors.tok_idx_list[i],
+        batch_idx_permute=perm,
+        pass_tuned_false=setup.pass_tuned_false,
+        config=cfg,
+        direct_fns=setup.active_direct,
+    )
+    ref = _grouped_mm_varlen_k_eager(
+        tensors.a_tok[i].index_select(0, tensors.tok_idx_long_list[i]).T, tensors.b_k[i], tensors.offs_list[i]
+    )
+    return out, ref
+
+
+def _check_varlen_k_dw2_view(
+    setup: _QuackProbeSetup,
+    tensors: _QuackProbeTensors,
+    device: torch.device,
+    dtype: torch.dtype,
+    perm_k: torch.Tensor | None,
+    cfg: Any,
+) -> bool:
+    def _test_dw2_view(i: int) -> tuple[torch.Tensor, torch.Tensor]:
+        dw2 = torch.zeros((tensors.num_experts, tensors.n_dim, tensors.k_dim), device=device, dtype=dtype)
+        _call_quack_varlen_k(
+            setup.gemm_fn,
+            tensors.a_tok[i].T,
+            tensors.b_k[i],
+            dw2.transpose(1, 2),
+            tensors.cu_list[i],
+            a_idx=tensors.tok_idx_list[i],
+            batch_idx_permute=perm_k,
+            pass_tuned_false=setup.pass_tuned_false,
+            config=cfg,
+            direct_fns=setup.active_direct,
+        )
+        ref = _grouped_mm_varlen_k_eager(
+            tensors.b_k[i].T, tensors.a_tok[i].index_select(0, tensors.tok_idx_long_list[i]), tensors.offs_list[i]
+        )
+        return dw2, ref
+
+    return _quack_probe_pair_check(_test_dw2_view, num_cases=tensors.num_cases, atol=setup.atol, check_empty=True)
+
+
+def _check_varlen_k_dw2_tbuf(
+    setup: _QuackProbeSetup,
+    tensors: _QuackProbeTensors,
+    device: torch.device,
+    dtype: torch.dtype,
+    perm_k: torch.Tensor | None,
+    cfg: Any,
+) -> bool:
+    def _test_dw2_tbuf(i: int) -> tuple[torch.Tensor, torch.Tensor]:
+        dw2_t = torch.zeros((tensors.num_experts, tensors.k_dim, tensors.n_dim), device=device, dtype=dtype)
+        _call_quack_varlen_k(
+            setup.gemm_fn,
+            tensors.a_tok[i].T,
+            tensors.b_k[i],
+            dw2_t,
+            tensors.cu_list[i],
+            a_idx=tensors.tok_idx_list[i],
+            batch_idx_permute=perm_k,
+            pass_tuned_false=setup.pass_tuned_false,
+            config=cfg,
+            direct_fns=setup.active_direct,
+        )
+        ref = _grouped_mm_varlen_k_eager(
+            tensors.b_k[i].T, tensors.a_tok[i].index_select(0, tensors.tok_idx_long_list[i]), tensors.offs_list[i]
+        )
+        return dw2_t.transpose(1, 2).contiguous(), ref
+
+    return _quack_probe_pair_check(_test_dw2_tbuf, num_cases=tensors.num_cases, atol=setup.atol, check_empty=True)
+
+
+def _benchmark_varlen_k_gather_cuda(
+    setup: _QuackProbeSetup,
+    tensors: _QuackProbeTensors,
+    bench: _QuackBenchTensors,
+    device: torch.device,
+    dtype: torch.dtype,
+    supports_bperm_k: bool,
+    perm_k: torch.Tensor | None,
+    k_gather_verified: list[tuple[str, Any]],
+    bench_tags: list[str],
+) -> tuple[bool, bool, str, Any, Any, Any]:
+    b_perm_k = bench.lpt_lg if supports_bperm_k else None
+    gmm_dw1_us = _time_cuda_callable_us(
+        lambda: F.grouped_mm(bench.tok.index_select(0, bench.idx_lg_long).T, bench.g_lg, offs=bench.offs_lg),
+        device,
+        warmup=2,
+        iters=5,
+    )
+    dw1_name, dw1_cfg, dw1_us = _best_verified_quack_time(
+        k_gather_verified,
+        lambda c: _call_quack_varlen_k(
+            setup.gemm_fn,
+            bench.tok.T,
+            bench.g_lg,
+            bench.out_k,
+            bench.cu_lg,
+            a_idx=bench.idx_lg,
+            batch_idx_permute=b_perm_k,
+            pass_tuned_false=setup.pass_tuned_false,
+            config=c,
+            direct_fns=setup.active_direct,
+        ),
+        device,
+    )
+    cfg_dw1: Any = None
+    if dw1_cfg is not None and dw1_us <= gmm_dw1_us * _QUACK_MAX_REGRESSION_RATIO:
+        cfg_dw1 = dw1_cfg
+        bench_tags.append(f"dw1={dw1_name}({dw1_us:.0f}us<gmm:{gmm_dw1_us:.0f}us)")
+    else:
+        bench_tags.append(f"dw1=gmm({gmm_dw1_us:.0f}us|best:{dw1_name or 'none'}:{dw1_us:.0f}us)")
+
+    dw2_view_candidates = [
+        (n, c) for n, c in k_gather_verified if _check_varlen_k_dw2_view(setup, tensors, device, dtype, perm_k, c)
+    ]
+    gmm_dw2_us = _time_cuda_callable_us(
+        lambda: F.grouped_mm(bench.g_lg.T, bench.tok.index_select(0, bench.idx_lg_long), offs=bench.offs_lg),
+        device,
+        warmup=2,
+        iters=5,
+    )
+    cfg_dw2: Any = None
+    varlen_k_dw2_view_ok = False
+    if dw2_view_candidates:
+        dw2_name, dw2_cfg, dw2_us = _best_verified_quack_time(
+            dw2_view_candidates,
+            lambda c: _call_quack_varlen_k(
+                setup.gemm_fn,
+                bench.tok.T,
+                bench.g_lg,
+                bench.out_dw2.transpose(1, 2),
+                bench.cu_lg,
+                a_idx=bench.idx_lg,
+                batch_idx_permute=b_perm_k,
+                pass_tuned_false=setup.pass_tuned_false,
+                config=c,
+                direct_fns=setup.active_direct,
+            ),
+            device,
+        )
+        if dw2_cfg is not None and dw2_us <= gmm_dw2_us * _QUACK_MAX_REGRESSION_RATIO:
+            cfg_dw2 = dw2_cfg
+            varlen_k_dw2_view_ok = True
+            bench_tags.append(f"dw2={dw2_name}({dw2_us:.0f}us<gmm:{gmm_dw2_us:.0f}us)")
+        else:
+            bench_tags.append(f"dw2=gmm({gmm_dw2_us:.0f}us|best:{dw2_name or 'none'}:{dw2_us:.0f}us)")
+    else:
+        dw2_name, dw2_cfg, dw2_us = _best_verified_quack_time(
+            k_gather_verified,
+            lambda c: _call_quack_varlen_k(
+                setup.gemm_fn,
+                bench.tok.T,
+                bench.g_lg,
+                bench.out_k,
+                bench.cu_lg,
+                a_idx=bench.idx_lg,
+                batch_idx_permute=b_perm_k,
+                pass_tuned_false=setup.pass_tuned_false,
+                config=c,
+                direct_fns=setup.active_direct,
+            ),
+            device,
+        )
+        if dw2_cfg is not None and dw2_us <= gmm_dw2_us * _QUACK_MAX_REGRESSION_RATIO:
+            cfg_dw2 = dw2_cfg
+            bench_tags.append(f"dw2=tbuf:{dw2_name}({dw2_us:.0f}us<gmm:{gmm_dw2_us:.0f}us)")
+        else:
+            bench_tags.append(f"dw2=gmm({gmm_dw2_us:.0f}us|best:{dw2_name or 'none'}:{dw2_us:.0f}us)")
+
+    varlen_k_gather_a_ok = False
+    name_k_gather = ""
+    cfg_k_gather: Any = None
+    if cfg_dw1 is not None:
+        varlen_k_gather_a_ok, name_k_gather, cfg_k_gather = True, dw1_name, cfg_dw1
+    elif cfg_dw2 is not None:
+        varlen_k_gather_a_ok, name_k_gather, cfg_k_gather = True, dw2_name, cfg_dw2
+    return varlen_k_gather_a_ok, varlen_k_dw2_view_ok, name_k_gather, cfg_k_gather, cfg_dw1, cfg_dw2
+
+
+def _probe_varlen_k_gather_configs(
+    setup: _QuackProbeSetup,
+    tensors: _QuackProbeTensors,
+    bench: _QuackBenchTensors | None,
+    device: torch.device,
+    dtype: torch.dtype,
+    bench_tags: list[str],
+) -> _VarlenKGatherProbeResult:
+    # 3. Probe varlen_k + A_idx with 2-WG presets individually for dW1 and dW2 (with empty-expert zeroing & view).
+    supports_bperm_k = False
+    varlen_k_gather_a_ok = False
+    zeros_empty_varlen_k = False
+    varlen_k_dw2_view_ok = False
+    varlen_k_dw2_tbuf_ok = False
+    name_k_gather = ""
+    cfg_k_gather: Any = None
+    cfg_dw1: Any = None
+    cfg_dw2: Any = None
+
+    if setup.has_a_idx:
+        if setup.has_bperm and any(
+            _quack_probe_pair_check(
+                lambda i, c=cfg: _test_varlen_k_gather_case(
+                    setup, tensors, device, dtype, i, prefill_zero=True, perm=tensors.lpt, cfg=c
+                ),
+                num_cases=tensors.num_cases,
+                atol=setup.atol,
+                check_empty=True,
+            )
+            for _, cfg in setup.k_candidates
+        ):
+            supports_bperm_k = True
+        perm_k = tensors.lpt if supports_bperm_k else None
+
+        k_gather_verified = [
+            (name, cfg)
+            for name, cfg in setup.k_candidates
+            if _quack_probe_pair_check(
+                lambda i, c=cfg: _test_varlen_k_gather_case(
+                    setup, tensors, device, dtype, i, prefill_zero=True, perm=perm_k, cfg=c
+                ),
+                num_cases=tensors.num_cases,
+                atol=setup.atol,
+                check_empty=True,
+            )
+        ]
+
+        if bench is None:
+            if k_gather_verified:
+                varlen_k_gather_a_ok = True
+                name_k_gather, cfg_k_gather = k_gather_verified[0]
+                cfg_dw1 = cfg_k_gather
+                cfg_dw2 = cfg_k_gather
+        elif k_gather_verified:
+            (
+                varlen_k_gather_a_ok,
+                varlen_k_dw2_view_ok,
+                name_k_gather,
+                cfg_k_gather,
+                cfg_dw1,
+                cfg_dw2,
+            ) = _benchmark_varlen_k_gather_cuda(
+                setup, tensors, bench, device, dtype, supports_bperm_k, perm_k, k_gather_verified, bench_tags
+            )
+
+        if varlen_k_gather_a_ok:
+            check_cfgs = [c for c in (cfg_dw1, cfg_dw2) if c is not None] or [cfg_k_gather]
+            zeros_empty_varlen_k = all(
+                _quack_probe_pair_check(
+                    lambda i, c=cfg_check: _test_varlen_k_gather_case(
+                        setup, tensors, device, dtype, i, prefill_zero=False, perm=perm_k, cfg=c
+                    ),
+                    num_cases=tensors.num_cases,
+                    atol=setup.atol,
+                    check_empty=True,
+                )
+                for cfg_check in check_cfgs
+            )
+            dw2_probe_cfg = cfg_dw2 if cfg_dw2 is not None else cfg_k_gather
+            if not varlen_k_dw2_view_ok:
+                varlen_k_dw2_view_ok = _check_varlen_k_dw2_view(setup, tensors, device, dtype, perm_k, dw2_probe_cfg)
+            if not varlen_k_dw2_view_ok:
+                varlen_k_dw2_tbuf_ok = _check_varlen_k_dw2_tbuf(setup, tensors, device, dtype, perm_k, dw2_probe_cfg)
+
+    return _VarlenKGatherProbeResult(
+        supports_bperm_k=supports_bperm_k,
+        varlen_k_gather_a_ok=varlen_k_gather_a_ok,
+        zeros_empty_varlen_k=zeros_empty_varlen_k,
+        varlen_k_dw2_view_ok=varlen_k_dw2_view_ok,
+        varlen_k_dw2_tbuf_ok=varlen_k_dw2_tbuf_ok,
+        name_k_gather=name_k_gather,
+        cfg_k_gather=cfg_k_gather,
+        cfg_dw1=cfg_dw1,
+        cfg_dw2=cfg_dw2,
+    )
+
+
+def _test_varlen_k_plain_case(
+    setup: _QuackProbeSetup,
+    tensors: _QuackProbeTensors,
+    device: torch.device,
+    dtype: torch.dtype,
+    i: int,
+    *,
+    prefill_zero: bool,
+    perm: torch.Tensor | None,
+    cfg: Any,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out = (
+        torch.zeros((tensors.num_experts, tensors.k_dim, tensors.n_dim), device=device, dtype=dtype)
+        if prefill_zero
+        else torch.full((tensors.num_experts, tensors.k_dim, tensors.n_dim), 99.0, device=device, dtype=dtype)
+    )
+    _call_quack_varlen_k(
+        setup.gemm_fn,
+        tensors.a_seq[i].T,
+        tensors.b_k[i],
+        out,
+        tensors.cu_list[i],
+        a_idx=None,
+        batch_idx_permute=perm,
+        pass_tuned_false=setup.pass_tuned_false,
+        config=cfg,
+        direct_fns=setup.active_direct,
+    )
+    ref = _grouped_mm_varlen_k_eager(tensors.a_seq[i].T, tensors.b_k[i], tensors.offs_list[i])
+    return out, ref
+
+
+def _probe_varlen_k_plain_configs(
+    setup: _QuackProbeSetup,
+    tensors: _QuackProbeTensors,
+    bench: _QuackBenchTensors | None,
+    device: torch.device,
+    dtype: torch.dtype,
+    supports_bperm_k: bool,
+) -> tuple[bool, bool, bool, str, Any]:
+    # 4. Probe plain varlen_k (used by grouped_mm.py backward dW and fallback).
+    zeros_empty_varlen_k_plain = False
+    perm_k_plain = tensors.lpt if supports_bperm_k else None
+
+    varlen_k_plain_ok, name_k_plain, cfg_k_plain, _ = _select_best_config(
+        setup.k_candidates,
+        lambda cfg: _quack_probe_pair_check(
+            lambda i: _test_varlen_k_plain_case(
+                setup, tensors, device, dtype, i, prefill_zero=True, perm=perm_k_plain, cfg=cfg
+            ),
+            num_cases=tensors.num_cases,
+            atol=setup.atol,
+            check_empty=True,
+        ),
+        (
+            lambda cfg: _call_quack_varlen_k(
+                setup.gemm_fn,
+                bench.a_lg.T,
+                bench.g_lg,
+                bench.out_k,
+                bench.cu_lg,
+                a_idx=None,
+                batch_idx_permute=bench.lpt_lg if supports_bperm_k else None,
+                pass_tuned_false=setup.pass_tuned_false,
+                config=cfg,
+                direct_fns=setup.active_direct,
+            )
+        )
+        if bench is not None
+        else None,
+        (lambda: F.grouped_mm(bench.a_lg.T, bench.g_lg, offs=bench.offs_lg)) if bench is not None else None,
+        device,
+    )
+    if not varlen_k_plain_ok and perm_k_plain is not None:
         varlen_k_plain_ok, name_k_plain, cfg_k_plain, _ = _select_best_config(
-            k_candidates,
-            lambda cfg: _pair_check(
-                lambda i: _test_vk_plain(i, prefill_zero=True, perm=perm_k_plain, cfg=cfg), check_empty=True
+            setup.k_candidates,
+            lambda cfg: _quack_probe_pair_check(
+                lambda i: _test_varlen_k_plain_case(
+                    setup, tensors, device, dtype, i, prefill_zero=True, perm=None, cfg=cfg
+                ),
+                num_cases=tensors.num_cases,
+                atol=setup.atol,
+                check_empty=True,
             ),
             (
                 lambda cfg: _call_quack_varlen_k(
-                    gemm_fn,
-                    b_a_lg.T,
-                    b_g_lg,
-                    b_out_k,
-                    b_cu_lg,
+                    setup.gemm_fn,
+                    bench.a_lg.T,
+                    bench.g_lg,
+                    bench.out_k,
+                    bench.cu_lg,
                     a_idx=None,
-                    batch_idx_permute=b_lpt_lg if supports_bperm_k else None,
-                    pass_tuned_false=pass_tuned_false,
+                    batch_idx_permute=None,
+                    pass_tuned_false=setup.pass_tuned_false,
                     config=cfg,
-                    direct_fns=active_direct,
+                    direct_fns=setup.active_direct,
                 )
             )
-            if bench_cuda
+            if bench is not None
             else None,
-            (lambda: F.grouped_mm(b_a_lg.T, b_g_lg, offs=b_offs_lg)) if bench_cuda else None,
+            (lambda: F.grouped_mm(bench.a_lg.T, bench.g_lg, offs=bench.offs_lg)) if bench is not None else None,
             device,
         )
-        if not varlen_k_plain_ok and perm_k_plain is not None:
-            varlen_k_plain_ok, name_k_plain, cfg_k_plain, _ = _select_best_config(
-                k_candidates,
-                lambda cfg: _pair_check(
-                    lambda i: _test_vk_plain(i, prefill_zero=True, perm=None, cfg=cfg), check_empty=True
-                ),
-                (
-                    lambda cfg: _call_quack_varlen_k(
-                        gemm_fn,
-                        b_a_lg.T,
-                        b_g_lg,
-                        b_out_k,
-                        b_cu_lg,
-                        a_idx=None,
-                        batch_idx_permute=None,
-                        pass_tuned_false=pass_tuned_false,
-                        config=cfg,
-                        direct_fns=active_direct,
-                    )
-                )
-                if bench_cuda
-                else None,
-                (lambda: F.grouped_mm(b_a_lg.T, b_g_lg, offs=b_offs_lg)) if bench_cuda else None,
-                device,
-            )
-            if varlen_k_plain_ok:
-                supports_bperm_k = False
-                perm_k_plain = None
-
         if varlen_k_plain_ok:
-            zeros_empty_varlen_k_plain = _pair_check(
-                lambda i: _test_vk_plain(i, prefill_zero=False, perm=perm_k_plain, cfg=cfg_k_plain), check_empty=True
+            supports_bperm_k = False
+            perm_k_plain = None
+
+    if varlen_k_plain_ok:
+        zeros_empty_varlen_k_plain = _quack_probe_pair_check(
+            lambda i: _test_varlen_k_plain_case(
+                setup, tensors, device, dtype, i, prefill_zero=False, perm=perm_k_plain, cfg=cfg_k_plain
+            ),
+            num_cases=tensors.num_cases,
+            atol=setup.atol,
+            check_empty=True,
+        )
+
+    return supports_bperm_k, varlen_k_plain_ok, zeros_empty_varlen_k_plain, name_k_plain, cfg_k_plain
+
+
+def _probe_fused_relu2_act_epilogue(
+    setup: _QuackProbeSetup,
+    tensors: _QuackProbeTensors,
+    bench: _QuackBenchTensors | None,
+    device: torch.device,
+    dtype: torch.dtype,
+    vm_res: _VarlenMProbeResult,
+) -> tuple[Callable[..., Any] | None, str, bool, bool]:
+    if setup.act_fn is None:
+        return None, "", False, False
+    probed_act_fn, probed_act_mode, probed_act_tuned, probed_act_bperm = _probe_quack_gemm_act(
+        setup.act_fn,
+        a_tok=tensors.a_tok,
+        b_std=tensors.b_std,
+        offs_list=tensors.offs_list,
+        cu_list=tensors.cu_list,
+        tok_idx_list=tensors.tok_idx_list,
+        tok_idx_long_list=tensors.tok_idx_long_list,
+        lpt_perm=vm_res.perm_m,
+        config=vm_res.cfg_m_gather,
+        atol=setup.atol,
+        device=device,
+        dtype=dtype,
+    )
+    if probed_act_fn is not None and bench is not None:
+        act_cfg = None if isinstance(vm_res.cfg_m_gather, _QuackTileConfig) else vm_res.cfg_m_gather
+        comp_fn: Callable[[], Any]
+        if vm_res.fc1_mode == "gather" and vm_res.cfg_fc1 is not None:
+            comp_fn = lambda: fused_relu2_fwd(  # noqa: E731
+                _call_quack_varlen_m(
+                    setup.gemm_fn,
+                    bench.tok,
+                    bench.w,
+                    bench.cu_lg,
+                    a_idx=bench.idx_lg,
+                    batch_idx_permute=bench.lpt_lg if vm_res.supports_bperm_m else None,
+                    pass_tuned_false=setup.pass_tuned_false,
+                    config=vm_res.cfg_fc1,
+                    out=bench.out_m_lg,
+                    direct_fns=setup.active_direct,
+                )
             )
+        elif vm_res.fc1_mode == "plain" and vm_res.cfg_fc1 is not None:
+            comp_fn = lambda: fused_relu2_fwd(  # noqa: E731
+                _call_quack_varlen_m(
+                    setup.gemm_fn,
+                    bench.tok.index_select(0, bench.idx_lg_long),
+                    bench.w,
+                    bench.cu_lg,
+                    a_idx=None,
+                    batch_idx_permute=bench.lpt_lg if vm_res.supports_bperm_m else None,
+                    pass_tuned_false=setup.pass_tuned_false,
+                    config=vm_res.cfg_fc1,
+                    out=bench.out_m_lg,
+                    direct_fns=setup.active_direct,
+                )
+            )
+        else:
+            comp_fn = lambda: fused_relu2_fwd(  # noqa: E731
+                F.grouped_mm(bench.tok.index_select(0, bench.idx_lg_long), bench.w, offs=bench.offs_lg)
+            )
+        if not _arbitrate_fused_epilogue(
+            lambda: _invoke_quack_gemm_act(
+                probed_act_fn,
+                probed_act_mode,
+                bench.tok,
+                bench.w,
+                bench.cu_lg,
+                bench.idx_lg,
+                bench.lpt_lg if (vm_res.supports_bperm_m and probed_act_bperm) else None,
+                act_cfg if (not setup.use_direct and setup.pass_config) else None,
+                pass_tuned_false=probed_act_tuned,
+                preact_out=bench.out_m_lg,
+                postact_out=bench.out_m_lg2,
+            ),
+            comp_fn,
+            device,
+            label="fc1+relu2",
+        ):
+            return None, "", False, False
+    return probed_act_fn, probed_act_mode, probed_act_tuned, probed_act_bperm
+
+
+def _probe_fused_relu2_dact_epilogue(
+    setup: _QuackProbeSetup,
+    tensors: _QuackProbeTensors,
+    bench: _QuackBenchTensors | None,
+    device: torch.device,
+    dtype: torch.dtype,
+    vm_res: _VarlenMProbeResult,
+) -> tuple[Callable[..., Any] | None, str, bool, bool, bool, bool, bool]:
+    if setup.dact_fn is None:
+        return None, "", False, False, True, False, False
+    probe_w_list = [
+        torch.rand((tensors.tok_idx_list[i].shape[0],), device=device, dtype=dtype, generator=tensors.gen) * 0.7 + 0.2
+        for i in range(tensors.num_cases)
+    ]
+    u_probe = [
+        torch.randn(
+            (tensors.tok_idx_list[i].shape[0], tensors.n_dim), device=device, dtype=dtype, generator=tensors.gen
+        )
+        * 1.2
+        + 0.5
+        for i in range(tensors.num_cases)
+    ]
+    (
+        probed_dact_fn,
+        probed_dact_mode,
+        probed_dact_tuned,
+        probed_dact_bperm,
+        probed_dact_pa_scaled,
+        probed_dact_scale_fp32,
+        probed_dact_out_bufs,
+    ) = _probe_quack_gemm_dact(
+        setup.dact_fn,
+        a_tok=[t * 3.0 for t in tensors.a_tok],
+        b_t_base=[t * 3.0 for t in tensors.b_t_base],
+        u_bufs=u_probe,
+        weights_list=probe_w_list,
+        offs_list=tensors.offs_list,
+        cu_list=tensors.cu_list,
+        tok_idx_list=tensors.tok_idx_list,
+        tok_idx_long_list=tensors.tok_idx_long_list,
+        lpt_perm=vm_res.perm_m,
+        config=vm_res.cfg_m_gather,
+        atol=setup.atol,
+    )
+    if probed_dact_fn is not None and bench is not None:
+        dact_cfg = None if isinstance(vm_res.cfg_m_gather, _QuackTileConfig) else vm_res.cfg_m_gather
+        if vm_res.dx2_mode == "gather" and vm_res.cfg_dx2 is not None:
+            dcomp_fn = lambda: _sonic_relu2_bwd_fused(  # noqa: E731
+                bench.u_lg,
+                _call_quack_varlen_m(
+                    setup.gemm_fn,
+                    bench.tok,
+                    bench.w_t.transpose(1, 2),
+                    bench.cu_lg,
+                    a_idx=bench.idx_lg,
+                    batch_idx_permute=bench.lpt_lg if vm_res.supports_bperm_m else None,
+                    pass_tuned_false=setup.pass_tuned_false,
+                    config=vm_res.cfg_dx2,
+                    out=bench.out_m_lg,
+                    direct_fns=setup.active_direct,
+                ),
+                bench.sw_lg,
+                need_du=True,
+                need_aw=True,
+                need_ds=True,
+                use_arena=False,
+            )
+        elif vm_res.dx2_mode == "plain" and vm_res.cfg_dx2 is not None:
+            dcomp_fn = lambda: _sonic_relu2_bwd_fused(  # noqa: E731
+                bench.u_lg,
+                _call_quack_varlen_m(
+                    setup.gemm_fn,
+                    bench.tok.index_select(0, bench.idx_lg_long),
+                    bench.w_t.transpose(1, 2),
+                    bench.cu_lg,
+                    a_idx=None,
+                    batch_idx_permute=bench.lpt_lg if vm_res.supports_bperm_m else None,
+                    pass_tuned_false=setup.pass_tuned_false,
+                    config=vm_res.cfg_dx2,
+                    out=bench.out_m_lg,
+                    direct_fns=setup.active_direct,
+                ),
+                bench.sw_lg,
+                need_du=True,
+                need_aw=True,
+                need_ds=True,
+                use_arena=False,
+            )
+        else:
+            dcomp_fn = lambda: _sonic_relu2_bwd_fused(  # noqa: E731
+                bench.u_lg,
+                F.grouped_mm(
+                    bench.tok.index_select(0, bench.idx_lg_long), bench.w_t.transpose(1, 2), offs=bench.offs_lg
+                ),
+                bench.sw_lg,
+                need_du=True,
+                need_aw=True,
+                need_ds=True,
+                use_arena=False,
+            )
+        if not _arbitrate_fused_epilogue(
+            lambda: _invoke_quack_gemm_dact(
+                probed_dact_fn,
+                probed_dact_mode,
+                bench.tok,
+                bench.w_t.transpose(1, 2),
+                bench.u_lg,
+                bench.sw_lg,
+                bench.cu_lg,
+                bench.idx_lg,
+                bench.lpt_lg if (vm_res.supports_bperm_m and probed_dact_bperm) else None,
+                dact_cfg if (not setup.use_direct and setup.pass_config) else None,
+                pass_tuned_false=probed_dact_tuned,
+                need_ds=True,
+                scale_fp32=probed_dact_scale_fp32,
+                postact_scaled=probed_dact_pa_scaled,
+                dx_out=bench.out_m_lg if probed_dact_out_bufs else None,
+                postact_out=bench.out_m_lg2 if probed_dact_out_bufs else None,
+                need_aw=True,
+            ),
+            dcomp_fn,
+            device,
+            label="bwd_dact",
+        ):
+            return None, "", False, False, True, False, False
+    return (
+        probed_dact_fn,
+        probed_dact_mode,
+        probed_dact_tuned,
+        probed_dact_bperm,
+        probed_dact_pa_scaled,
+        probed_dact_scale_fp32,
+        probed_dact_out_bufs,
+    )
+
+
+def probe_quack_gemm(
+    gemm_fn: Callable[..., Any] | None = None,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    direct_fns: tuple[Callable[..., Any], Callable[..., Any]] | None = None,
+    config_cls: type | None = None,
+    act_fn: Callable[..., Any] | None = None,
+    dact_fn: Callable[..., Any] | None = None,
+    _allow_direct_auto: bool = True,
+) -> QuackCaps:
+    """Three-call distinct-buffer + dynamic-shape + empty-expert + wire-stride capability probe and SM90 2-warpgroup
+    config selector.
+
+    Prefers direct ``(quack.gemm.gemm, quack.gemm.run_gemm_plan)`` symbolic plan replay with explicit SM90 2-warpgroup
+    presets (``128x192_pp`` + cooperative/ping-pong tiles) so neither ``varlen_m`` nor ``varlen_k`` falls back to
+    untuned 1-warpgroup kernels; falls back seamlessly to ``quack.gemm_interface.gemm`` when direct plan replay is
+    unavailable. Benchmarks fused ``gemm_act('relu_sq')`` against direct 2-WG ``gemm + fused_relu2_fwd`` on CUDA and
+    always selects the strictly faster verified path.
+    """
+    setup = _resolve_quack_probe_candidates(
+        gemm_fn,
+        dtype=dtype,
+        direct_fns=direct_fns,
+        config_cls=config_cls,
+        act_fn=act_fn,
+        dact_fn=dact_fn,
+        allow_direct_auto=_allow_direct_auto,
+    )
+    if setup is None:
+        return _DISABLED_QUACK_CAPS
+
+    with torch.inference_mode(False), torch.no_grad(), torch.amp.autocast("cuda", enabled=False):
+        tensors = _build_quack_probe_tensors(device, dtype)
+        bench_cuda = device.type == "cuda" and torch.cuda.is_available() and hasattr(F, "grouped_mm")
+        bench = _build_quack_bench_tensors(device, dtype) if bench_cuda else None
+        bench_tags: list[str] = []
+
+        vm_res = _probe_varlen_m_configs(setup, tensors, bench, device, bench_tags)
+        vk_gather = _probe_varlen_k_gather_configs(setup, tensors, bench, device, dtype, bench_tags)
+        (
+            supports_bperm_k,
+            varlen_k_plain_ok,
+            zeros_empty_varlen_k_plain,
+            name_k_plain,
+            cfg_k_plain,
+        ) = _probe_varlen_k_plain_configs(setup, tensors, bench, device, dtype, vk_gather.supports_bperm_k)
 
         # If direct plan replay failed every single mode while gemm_interface is available, fall back cleanly once.
         if (
-            use_direct
-            and gemm_fn is not None
-            and not (varlen_m_ok or varlen_m_gather_a_ok or varlen_k_gather_a_ok or varlen_k_plain_ok)
+            setup.use_direct
+            and setup.gemm_fn is not None
+            and not (
+                vm_res.varlen_m_ok
+                or vm_res.varlen_m_gather_a_ok
+                or vk_gather.varlen_k_gather_a_ok
+                or varlen_k_plain_ok
+            )
         ):
             return probe_quack_gemm(
-                gemm_fn,
+                setup.gemm_fn,
                 device=device,
                 dtype=dtype,
                 direct_fns=None,
-                config_cls=config_cls,
-                act_fn=act_fn,
-                dact_fn=dact_fn,
+                config_cls=setup.config_cls,
+                act_fn=setup.act_fn,
+                dact_fn=setup.dact_fn,
                 _allow_direct_auto=False,
             )
 
         # 5. Probe & empirically arbitrate optional fused WGMMA ReLU^2 forward (gemm_act) & backward (gemm_dact)
         # against direct 2-WG gemm + Triton fused_relu2 so we ALWAYS run whichever is strictly faster on live H200.
-        probed_act_fn, probed_act_mode, probed_act_tuned, probed_act_bperm = (None, "", False, False)
+        probed_act_fn, probed_act_mode, probed_act_tuned, probed_act_bperm = _probe_fused_relu2_act_epilogue(
+            setup, tensors, bench, device, dtype, vm_res
+        )
         (
             probed_dact_fn,
             probed_dact_mode,
@@ -1791,228 +2431,38 @@ def probe_quack_gemm(
             probed_dact_pa_scaled,
             probed_dact_scale_fp32,
             probed_dact_out_bufs,
-        ) = (None, "", False, False, True, False, False)
-        if act_fn is not None:
-            probed_act_fn, probed_act_mode, probed_act_tuned, probed_act_bperm = _probe_quack_gemm_act(
-                act_fn,
-                a_tok=a_tok,
-                b_std=b_std,
-                offs_list=offs_list,
-                cu_list=cu_list,
-                tok_idx_list=tok_idx_list,
-                tok_idx_long_list=tok_idx_long_list,
-                lpt_perm=perm_m,
-                config=cfg_m_gather,
-                atol=atol,
-                device=device,
-                dtype=dtype,
-            )
-            if probed_act_fn is not None and bench_cuda:
-                act_cfg = None if isinstance(cfg_m_gather, _QuackTileConfig) else cfg_m_gather
-                comp_fn: Callable[[], Any]
-                if fc1_mode == "gather" and cfg_fc1 is not None:
-                    comp_fn = lambda: fused_relu2_fwd(  # noqa: E731
-                        _call_quack_varlen_m(
-                            gemm_fn,
-                            b_tok,
-                            b_w,
-                            b_cu_lg,
-                            a_idx=b_idx_lg,
-                            batch_idx_permute=b_lpt_lg if supports_bperm_m else None,
-                            pass_tuned_false=pass_tuned_false,
-                            config=cfg_fc1,
-                            out=b_out_m_lg,
-                            direct_fns=active_direct,
-                        )
-                    )
-                elif fc1_mode == "plain" and cfg_fc1 is not None:
-                    comp_fn = lambda: fused_relu2_fwd(  # noqa: E731
-                        _call_quack_varlen_m(
-                            gemm_fn,
-                            b_tok.index_select(0, b_idx_lg_long),
-                            b_w,
-                            b_cu_lg,
-                            a_idx=None,
-                            batch_idx_permute=b_lpt_lg if supports_bperm_m else None,
-                            pass_tuned_false=pass_tuned_false,
-                            config=cfg_fc1,
-                            out=b_out_m_lg,
-                            direct_fns=active_direct,
-                        )
-                    )
-                else:
-                    comp_fn = lambda: fused_relu2_fwd(  # noqa: E731
-                        F.grouped_mm(b_tok.index_select(0, b_idx_lg_long), b_w, offs=b_offs_lg)
-                    )
-                if not _arbitrate_fused_epilogue(
-                    lambda: _invoke_quack_gemm_act(
-                        probed_act_fn,
-                        probed_act_mode,
-                        b_tok,
-                        b_w,
-                        b_cu_lg,
-                        b_idx_lg,
-                        b_lpt_lg if (supports_bperm_m and probed_act_bperm) else None,
-                        act_cfg if (not use_direct and pass_config) else None,
-                        pass_tuned_false=probed_act_tuned,
-                        preact_out=b_out_m_lg,
-                        postact_out=b_out_m_lg2,
-                    ),
-                    comp_fn,
-                    device,
-                    label="fc1+relu2",
-                ):
-                    probed_act_fn, probed_act_mode, probed_act_tuned, probed_act_bperm = None, "", False, False
-
-        if dact_fn is not None:
-            probe_w_list = [
-                torch.rand((tok_idx_list[i].shape[0],), device=device, dtype=dtype, generator=gen) * 0.7 + 0.2
-                for i in range(len(case_specs))
-            ]
-            u_probe = [
-                torch.randn((tok_idx_list[i].shape[0], n_dim), device=device, dtype=dtype, generator=gen) * 1.2 + 0.5
-                for i in range(len(case_specs))
-            ]
-            (
-                probed_dact_fn,
-                probed_dact_mode,
-                probed_dact_tuned,
-                probed_dact_bperm,
-                probed_dact_pa_scaled,
-                probed_dact_scale_fp32,
-                probed_dact_out_bufs,
-            ) = _probe_quack_gemm_dact(
-                dact_fn,
-                a_tok=[t * 3.0 for t in a_tok],
-                b_t_base=[t * 3.0 for t in b_t_base],
-                u_bufs=u_probe,
-                weights_list=probe_w_list,
-                offs_list=offs_list,
-                cu_list=cu_list,
-                tok_idx_list=tok_idx_list,
-                tok_idx_long_list=tok_idx_long_list,
-                lpt_perm=perm_m,
-                config=cfg_m_gather,
-                atol=atol,
-            )
-            if probed_dact_fn is not None and bench_cuda:
-                dact_cfg = None if isinstance(cfg_m_gather, _QuackTileConfig) else cfg_m_gather
-                if dx2_mode == "gather" and cfg_dx2 is not None:
-                    dcomp_fn = lambda: _sonic_relu2_bwd_fused(  # noqa: E731
-                        b_u_lg,
-                        _call_quack_varlen_m(
-                            gemm_fn,
-                            b_tok,
-                            b_w_t.transpose(1, 2),
-                            b_cu_lg,
-                            a_idx=b_idx_lg,
-                            batch_idx_permute=b_lpt_lg if supports_bperm_m else None,
-                            pass_tuned_false=pass_tuned_false,
-                            config=cfg_dx2,
-                            out=b_out_m_lg,
-                            direct_fns=active_direct,
-                        ),
-                        b_sw_lg,
-                        need_du=True,
-                        need_aw=True,
-                        need_ds=True,
-                        use_arena=False,
-                    )
-                elif dx2_mode == "plain" and cfg_dx2 is not None:
-                    dcomp_fn = lambda: _sonic_relu2_bwd_fused(  # noqa: E731
-                        b_u_lg,
-                        _call_quack_varlen_m(
-                            gemm_fn,
-                            b_tok.index_select(0, b_idx_lg_long),
-                            b_w_t.transpose(1, 2),
-                            b_cu_lg,
-                            a_idx=None,
-                            batch_idx_permute=b_lpt_lg if supports_bperm_m else None,
-                            pass_tuned_false=pass_tuned_false,
-                            config=cfg_dx2,
-                            out=b_out_m_lg,
-                            direct_fns=active_direct,
-                        ),
-                        b_sw_lg,
-                        need_du=True,
-                        need_aw=True,
-                        need_ds=True,
-                        use_arena=False,
-                    )
-                else:
-                    dcomp_fn = lambda: _sonic_relu2_bwd_fused(  # noqa: E731
-                        b_u_lg,
-                        F.grouped_mm(b_tok.index_select(0, b_idx_lg_long), b_w_t.transpose(1, 2), offs=b_offs_lg),
-                        b_sw_lg,
-                        need_du=True,
-                        need_aw=True,
-                        need_ds=True,
-                        use_arena=False,
-                    )
-                if not _arbitrate_fused_epilogue(
-                    lambda: _invoke_quack_gemm_dact(
-                        probed_dact_fn,
-                        probed_dact_mode,
-                        b_tok,
-                        b_w_t.transpose(1, 2),
-                        b_u_lg,
-                        b_sw_lg,
-                        b_cu_lg,
-                        b_idx_lg,
-                        b_lpt_lg if (supports_bperm_m and probed_dact_bperm) else None,
-                        dact_cfg if (not use_direct and pass_config) else None,
-                        pass_tuned_false=probed_dact_tuned,
-                        need_ds=True,
-                        scale_fp32=probed_dact_scale_fp32,
-                        postact_scaled=probed_dact_pa_scaled,
-                        dx_out=b_out_m_lg if probed_dact_out_bufs else None,
-                        postact_out=b_out_m_lg2 if probed_dact_out_bufs else None,
-                        need_aw=True,
-                    ),
-                    dcomp_fn,
-                    device,
-                    label="bwd_dact",
-                ):
-                    (
-                        probed_dact_fn,
-                        probed_dact_mode,
-                        probed_dact_tuned,
-                        probed_dact_bperm,
-                        probed_dact_pa_scaled,
-                        probed_dact_scale_fp32,
-                        probed_dact_out_bufs,
-                    ) = (None, "", False, False, True, False, False)
+        ) = _probe_fused_relu2_dact_epilogue(setup, tensors, bench, device, dtype, vm_res)
 
         if not (
-            varlen_m_ok
-            or varlen_m_gather_a_ok
-            or varlen_k_gather_a_ok
+            vm_res.varlen_m_ok
+            or vm_res.varlen_m_gather_a_ok
+            or vk_gather.varlen_k_gather_a_ok
             or varlen_k_plain_ok
             or probed_act_fn is not None
             or probed_dact_fn is not None
         ):
             return _DISABLED_QUACK_CAPS
         return QuackCaps(
-            gemm_fn=resolved_gemm_fn,
-            direct_fns=active_direct,
-            pass_tuned_false=pass_tuned_false,
-            pass_config=pass_config,
-            cfg_varlen_m=cfg_m,
-            cfg_varlen_m_small=cfg_m_small,
-            cfg_varlen_m_gather=cfg_m_gather,
-            cfg_varlen_m_gather_small=cfg_m_gather_small,
+            gemm_fn=setup.resolved_gemm_fn,
+            direct_fns=setup.active_direct,
+            pass_tuned_false=setup.pass_tuned_false,
+            pass_config=setup.pass_config,
+            cfg_varlen_m=vm_res.cfg_m,
+            cfg_varlen_m_small=vm_res.cfg_m_small,
+            cfg_varlen_m_gather=vm_res.cfg_m_gather,
+            cfg_varlen_m_gather_small=vm_res.cfg_m_gather_small,
             cfg_varlen_k=cfg_k_plain,
-            cfg_varlen_k_gather=cfg_k_gather,
-            cfg_names=(name_m, name_m_gather, name_k_plain, name_k_gather),
-            varlen_m_ok=varlen_m_ok,
-            varlen_m_gather_a_ok=varlen_m_gather_a_ok,
-            varlen_k_gather_a_ok=varlen_k_gather_a_ok,
-            varlen_k_dw2_view_ok=varlen_k_dw2_view_ok,
-            varlen_k_dw2_tbuf_ok=varlen_k_dw2_tbuf_ok,
+            cfg_varlen_k_gather=vk_gather.cfg_k_gather,
+            cfg_names=(vm_res.name_m, vm_res.name_m_gather, name_k_plain, vk_gather.name_k_gather),
+            varlen_m_ok=vm_res.varlen_m_ok,
+            varlen_m_gather_a_ok=vm_res.varlen_m_gather_a_ok,
+            varlen_k_gather_a_ok=vk_gather.varlen_k_gather_a_ok,
+            varlen_k_dw2_view_ok=vk_gather.varlen_k_dw2_view_ok,
+            varlen_k_dw2_tbuf_ok=vk_gather.varlen_k_dw2_tbuf_ok,
             varlen_k_plain_ok=varlen_k_plain_ok,
-            supports_batch_permute_m=supports_bperm_m,
+            supports_batch_permute_m=vm_res.supports_bperm_m,
             supports_batch_permute_k=supports_bperm_k,
-            zeros_empty_varlen_k=zeros_empty_varlen_k,
+            zeros_empty_varlen_k=vk_gather.zeros_empty_varlen_k,
             zeros_empty_varlen_k_plain=zeros_empty_varlen_k_plain,
             gemm_act_fn=probed_act_fn,
             gemm_act_mode=probed_act_mode,
@@ -2025,14 +2475,14 @@ def probe_quack_gemm(
             gemm_dact_postact_scaled=probed_dact_pa_scaled,
             gemm_dact_scale_fp32=probed_dact_scale_fp32,
             gemm_dact_pass_out_bufs=probed_dact_out_bufs,
-            cfg_fc1=cfg_fc1,
-            cfg_fc2=cfg_fc2,
-            cfg_dx2=cfg_dx2,
-            cfg_dx1=cfg_dx1,
-            cfg_dw1=cfg_dw1,
-            cfg_dw2=cfg_dw2,
-            fc1_mode=fc1_mode,
-            dx2_mode=dx2_mode,
+            cfg_fc1=vm_res.cfg_fc1,
+            cfg_fc2=vm_res.cfg_fc2,
+            cfg_dx2=vm_res.cfg_dx2,
+            cfg_dx1=vm_res.cfg_dx1,
+            cfg_dw1=vk_gather.cfg_dw1,
+            cfg_dw2=vk_gather.cfg_dw2,
+            fc1_mode=vm_res.fc1_mode,
+            dx2_mode=vm_res.dx2_mode,
             bench_summary=" | ".join(bench_tags),
         )
 

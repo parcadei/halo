@@ -906,8 +906,8 @@ class _Step2Probe:
             try:
                 if ev_e.query():
                     fwd_us[bt] = max(1, int(ev_s.elapsed_time(ev_e) * 1000.0))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("TapeSAC failed to read CUDA event timing for %s: %s", bt, exc)
         self._events.clear()
 
         pcie_bw = _measure_pcie_bw_bytes_per_ms(self.device)
