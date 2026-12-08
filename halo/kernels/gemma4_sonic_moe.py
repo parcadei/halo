@@ -2060,6 +2060,845 @@ def _verify_quack_direct_varlen_k(
     return False, False, False
 
 
+@dataclass(frozen=True)
+class _QuackDirectBenchCtx:
+    """Reusable synthetic Gemma 4 MoE shapes and scratch buffers for direct QuACK benchmarking."""
+
+    device: torch.device
+    dtype: torch.dtype
+    e_bench: int
+    h_bench: int
+    m_bench: int
+    n_recv: int
+    total_rows: int
+    offs: torch.Tensor
+    cu: torch.Tensor
+    lpt: torch.Tensor
+    tok_i32: torch.Tensor
+    tok_long: torch.Tensor
+    x_tok: torch.Tensor
+    a_m: torch.Tensor
+    dh_2m: torch.Tensor
+    w1: torch.Tensor
+    w2: torch.Tensor
+    x_gathered_buf: torch.Tensor
+    out_2m: torch.Tensor
+    out_m: torch.Tensor
+    out_h: torch.Tensor
+    out_dw1: torch.Tensor
+    out_dw2: torch.Tensor
+
+
+def _resolve_quack_direct_candidate_pools(
+    override: str,
+) -> tuple[tuple[_QuackTileConfig, ...], tuple[_QuackTileConfig, ...], tuple[_QuackTileConfig, ...]]:
+    """Return ``(gather_candidates, plain_candidates, vk_candidates)`` for the active config override."""
+    if override != "auto" and override in _SM90_QUACK_BY_NAME:
+        ov_cfg = _SM90_QUACK_BY_NAME[override]
+        gather_candidates: tuple[_QuackTileConfig, ...] = (ov_cfg,) if ov_cfg.cluster_n == 1 else ()
+        plain_candidates: tuple[_QuackTileConfig, ...] = (ov_cfg,)
+        vk_candidates: tuple[_QuackTileConfig, ...] = (
+            (ov_cfg,) if (ov_cfg.cluster_n == 1 and not ov_cfg.use_tma_gather) else ()
+        )
+        return gather_candidates, plain_candidates, vk_candidates
+    return (
+        _SM90_QUACK_GATHER_CANDIDATES,
+        tuple(c for c in _SM90_QUACK_CANDIDATES if not c.use_tma_gather),
+        tuple(c for c in _SM90_QUACK_GATHER_CANDIDATES if not c.use_tma_gather),
+    )
+
+
+def _select_quack_direct_caps_single(
+    cfg: _QuackTileConfig,
+    direct_fns: tuple[Callable[..., Any], Callable[..., Any]],
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    probe_num_local_experts: int,
+    probe_hidden_size: int,
+    probe_intermediate_size: int,
+    check_vm: Callable[[_QuackTileConfig, bool], tuple[bool, bool]],
+    check_vk: Callable[[_QuackTileConfig, bool], tuple[bool, bool, bool]],
+) -> _QuackCaps:
+    """Fast single-config or CPU test parity probe without CUDA timing."""
+    vm_g_ok, vm_g_bp = check_vm(cfg, True) if cfg.cluster_n == 1 else (False, True)
+    vm_p_ok, vm_p_bp = check_vm(cfg, False)
+    vk_eligible = cfg.cluster_n == 1 and not cfg.use_tma_gather
+    dw1_ok, _, dw1_ze = check_vk(cfg, False) if vk_eligible else (False, False, False)
+    dw2_ok, dw2_view, dw2_ze = check_vk(cfg, True) if vk_eligible else (False, False, False)
+    vk_lpt = False
+    if dw1_ok and dw2_ok:
+        vk_lpt_1, _, _ = _verify_quack_direct_varlen_k(
+            cfg,
+            direct_fns,
+            device=device,
+            dtype=dtype,
+            is_dw2=False,
+            varlen_k_lpt=True,
+            num_local_experts=probe_num_local_experts,
+            hidden_size=probe_hidden_size,
+            intermediate_size=probe_intermediate_size,
+        )
+        vk_lpt_2, dw2_lpt_view, _ = _verify_quack_direct_varlen_k(
+            cfg,
+            direct_fns,
+            device=device,
+            dtype=dtype,
+            is_dw2=True,
+            varlen_k_lpt=True,
+            num_local_experts=probe_num_local_experts,
+            hidden_size=probe_hidden_size,
+            intermediate_size=probe_intermediate_size,
+        )
+        vk_lpt = vk_lpt_1 and vk_lpt_2 and (dw2_lpt_view == dw2_view)
+    if not (vm_g_ok or vm_p_ok or dw1_ok or dw2_ok):
+        return _QuackCaps(probe_errors=(f"direct {cfg.name} failed parity",))
+    m_mode = "gather" if vm_g_ok else ("plain" if vm_p_ok else "gmm")
+    return _QuackCaps(
+        direct_fns=direct_fns,
+        varlen_m_ok=vm_p_ok or vm_g_ok,
+        varlen_m_gather_a_ok=vm_g_ok,
+        varlen_k_gather_a_ok=dw1_ok or dw2_ok,
+        varlen_k_dw2_view_ok=dw2_view,
+        varlen_k_dw2_tbuf_ok=dw2_ok and not dw2_view,
+        varlen_k_plain_ok=False,
+        supports_batch_permute=vm_g_bp and vm_p_bp,
+        supports_varlen_k_bperm=vk_lpt,
+        zeros_empty_varlen_k=dw1_ze and dw2_ze,
+        cfg_fc1=cfg if (vm_g_ok or vm_p_ok) else None,
+        cfg_fc2=cfg if vm_p_ok else None,
+        cfg_dx2=cfg if (vm_g_ok or vm_p_ok) else None,
+        cfg_dx1=cfg if vm_p_ok else None,
+        cfg_dw1=cfg if dw1_ok else None,
+        cfg_dw2=cfg if dw2_ok else None,
+        use_quack_fc1=vm_g_ok or vm_p_ok,
+        use_quack_fc2=vm_p_ok,
+        use_quack_dx2=vm_g_ok or vm_p_ok,
+        use_quack_dx1=vm_p_ok,
+        use_quack_dw1=dw1_ok,
+        use_quack_dw2=dw2_ok,
+        mode_fc1=m_mode,
+        mode_dx2=m_mode,
+        bench_summary=f"direct={cfg.name}",
+    )
+
+
+def _build_quack_direct_bench_ctx(
+    device: torch.device,
+    dtype: torch.dtype,
+    num_local_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+) -> _QuackDirectBenchCtx:
+    """Allocate realistic Gemma 4 4096x1 EP2/EP8 benchmark tensors and scratch outputs."""
+    e_bench = max(2, min(num_local_experts, 64))
+    h_bench = max(128, (hidden_size // 16) * 16)
+    m_bench = max(64, (intermediate_size // 16) * 16)
+    two_m_bench = 2 * m_bench
+    wire_h = ((h_bench + 255) // 256) * 256
+    n_recv = 6144 if e_bench >= 48 else 8192
+    counts = _skewed_bench_counts(e_bench, 32768)
+    total_rows = sum(counts)
+    offs = _as_i32(torch.tensor(counts, dtype=torch.int32, device=device).cumsum(0, dtype=torch.int32))
+    cu = _as_i32(F.pad(offs, (1, 0)))
+    lpt = _build_lpt_permute(cu)
+    tok_i32 = _as_i32((torch.arange(total_rows, dtype=torch.int32, device=device) * 13) % n_recv)
+    tok_long = tok_i32.long()
+
+    gen = torch.Generator(device=device).manual_seed(31)
+    x_wire = torch.randn((n_recv, wire_h), device=device, dtype=dtype, generator=gen) * 0.02
+    x_tok = x_wire[:, :h_bench]
+    a_m = torch.randn((total_rows, m_bench), device=device, dtype=dtype, generator=gen) * 0.02
+    dh_2m = torch.randn((total_rows, two_m_bench), device=device, dtype=dtype, generator=gen) * 0.02
+    w1 = torch.randn((e_bench, h_bench, two_m_bench), device=device, dtype=dtype, generator=gen) * 0.02
+    w2 = torch.randn((e_bench, m_bench, h_bench), device=device, dtype=dtype, generator=gen) * 0.02
+
+    return _QuackDirectBenchCtx(
+        device=device,
+        dtype=dtype,
+        e_bench=e_bench,
+        h_bench=h_bench,
+        m_bench=m_bench,
+        n_recv=n_recv,
+        total_rows=total_rows,
+        offs=offs,
+        cu=cu,
+        lpt=lpt,
+        tok_i32=tok_i32,
+        tok_long=tok_long,
+        x_tok=x_tok,
+        a_m=a_m,
+        dh_2m=dh_2m,
+        w1=w1,
+        w2=w2,
+        x_gathered_buf=torch.empty((total_rows, h_bench), device=device, dtype=dtype),
+        out_2m=torch.empty((total_rows, two_m_bench), device=device, dtype=dtype),
+        out_m=torch.empty((total_rows, m_bench), device=device, dtype=dtype),
+        out_h=torch.empty((total_rows, h_bench), device=device, dtype=dtype),
+        out_dw1=torch.empty((e_bench, h_bench, two_m_bench), device=device, dtype=dtype),
+        out_dw2=torch.empty((e_bench, m_bench, h_bench), device=device, dtype=dtype),
+    )
+
+
+def _bench_quack_varlen_m_gather(
+    label: str,
+    a_in: torch.Tensor,
+    b_mat: torch.Tensor,
+    out_buf: torch.Tensor,
+    ctx: _QuackDirectBenchCtx,
+    gather_candidates: tuple[_QuackTileConfig, ...],
+    plain_candidates: tuple[_QuackTileConfig, ...],
+    direct_fns: tuple[Callable[..., Any], Callable[..., Any]],
+    check_vm: Callable[[_QuackTileConfig, bool], tuple[bool, bool]],
+) -> tuple[_QuackTileConfig | None, str, bool, str]:
+    """3-way arbitration for gather-eligible ops (fc1 / dx2): gather QuACK vs plain QuACK vs grouped_mm."""
+
+    def _run_gmm_gather() -> torch.Tensor:
+        torch.index_select(a_in, 0, ctx.tok_long, out=ctx.x_gathered_buf)
+        return F.grouped_mm(ctx.x_gathered_buf, b_mat, offs=ctx.offs)
+
+    gmm_us = _time_cuda_callable_us(_run_gmm_gather, device=ctx.device)
+    scored: list[tuple[float, str, _QuackTileConfig]] = []
+    for cfg in gather_candidates:
+        try:
+            q_us = _time_cuda_callable_us(
+                lambda _c=cfg: _run_quack_direct_cached(
+                    _c,
+                    a_in,
+                    b_mat,
+                    out_buf,
+                    cu_seqlens_m=ctx.cu,
+                    a_idx=ctx.tok_i32,
+                    batch_idx_permute=ctx.lpt,
+                    direct_fns=direct_fns,
+                ),
+                device=ctx.device,
+            )
+            scored.append((q_us, "gather", cfg))
+        except Exception:
+            continue
+    for cfg in plain_candidates:
+        try:
+
+            def _run_plain(_c: _QuackTileConfig = cfg) -> None:
+                torch.index_select(a_in, 0, ctx.tok_long, out=ctx.x_gathered_buf)
+                _run_quack_direct_cached(
+                    _c,
+                    ctx.x_gathered_buf,
+                    b_mat,
+                    out_buf,
+                    cu_seqlens_m=ctx.cu,
+                    a_idx=None,
+                    batch_idx_permute=ctx.lpt,
+                    direct_fns=direct_fns,
+                )
+
+            q_us = _time_cuda_callable_us(_run_plain, device=ctx.device)
+            scored.append((q_us, "plain", cfg))
+        except Exception:
+            continue
+    scored.sort(key=lambda item: item[0])
+    chosen_cfg: _QuackTileConfig | None = None
+    chosen_mode = "gmm"
+    chosen_us = gmm_us
+    bp_ok = True
+    for q_us, mode, cfg in scored:
+        if q_us >= gmm_us:
+            break
+        ok, bp = check_vm(cfg, mode == "gather")
+        if ok:
+            chosen_cfg = cfg
+            chosen_mode = mode
+            chosen_us = q_us
+            bp_ok = bp
+            break
+    if chosen_cfg is not None:
+        prefix = "plain+" if chosen_mode == "plain" else ""
+        tag = f"{label}={prefix}{chosen_cfg.name}({chosen_us:.0f}us<gmm:{gmm_us:.0f}us)"
+    else:
+        best_q = f",best={scored[0][1]}:{scored[0][2].name}:{scored[0][0]:.0f}us" if scored else ""
+        tag = f"{label}=gmm({gmm_us:.0f}us{best_q})"
+    return chosen_cfg, chosen_mode, bp_ok, tag
+
+
+def _bench_quack_varlen_m_plain(
+    label: str,
+    a_in: torch.Tensor,
+    b_mat: torch.Tensor,
+    out_buf: torch.Tensor,
+    ctx: _QuackDirectBenchCtx,
+    plain_candidates: tuple[_QuackTileConfig, ...],
+    direct_fns: tuple[Callable[..., Any], Callable[..., Any]],
+    check_vm: Callable[[_QuackTileConfig, bool], tuple[bool, bool]],
+) -> tuple[_QuackTileConfig | None, bool, str]:
+    """2-way arbitration for plain varlen_m ops (fc2 / dx1): plain QuACK vs grouped_mm."""
+    gmm_us = _time_cuda_callable_us(lambda: F.grouped_mm(a_in, b_mat, offs=ctx.offs), device=ctx.device)
+    scored_plain: list[tuple[float, _QuackTileConfig]] = []
+    for cfg in plain_candidates:
+        try:
+            q_us = _time_cuda_callable_us(
+                lambda _c=cfg: _run_quack_direct_cached(
+                    _c,
+                    a_in,
+                    b_mat,
+                    out_buf,
+                    cu_seqlens_m=ctx.cu,
+                    a_idx=None,
+                    batch_idx_permute=ctx.lpt,
+                    direct_fns=direct_fns,
+                ),
+                device=ctx.device,
+            )
+            scored_plain.append((q_us, cfg))
+        except Exception:
+            continue
+    scored_plain.sort(key=lambda item: item[0])
+    chosen: _QuackTileConfig | None = None
+    chosen_us = gmm_us
+    bp_ok = True
+    for q_us, cfg in scored_plain:
+        if q_us >= gmm_us:
+            break
+        ok, bp = check_vm(cfg, False)
+        if ok:
+            chosen = cfg
+            chosen_us = q_us
+            bp_ok = bp
+            break
+    if chosen is not None:
+        tag = f"{label}={chosen.name}({chosen_us:.0f}us<gmm:{gmm_us:.0f}us)"
+    else:
+        best_q = f",best={scored_plain[0][1].name}:{scored_plain[0][0]:.0f}us" if scored_plain else ""
+        tag = f"{label}=gmm({gmm_us:.0f}us{best_q})"
+    return chosen, bp_ok, tag
+
+
+def _bench_quack_small_m_op(
+    label: str,
+    a_in_sm: torch.Tensor,
+    b_mat: torch.Tensor,
+    out_buf_sm: torch.Tensor,
+    gather: bool,
+    *,
+    base_cfg: _QuackTileConfig | None,
+    selected_ok: bool,
+    mode: str | None,
+    device: torch.device,
+    cu_sm: torch.Tensor,
+    lpt_sm: torch.Tensor | None,
+    tok_i32_sm: torch.Tensor,
+    tok_long_sm: torch.Tensor,
+    x_gathered_sm: torch.Tensor,
+    small_m_gather_candidates: tuple[_QuackTileConfig, ...],
+    small_m_plain_candidates: tuple[_QuackTileConfig, ...],
+    vm_bperm_ok: bool,
+    direct_fns: tuple[Callable[..., Any], Callable[..., Any]],
+    check_vm: Callable[[_QuackTileConfig, bool], tuple[bool, bool]],
+) -> tuple[_QuackTileConfig | None, str | None]:
+    """Tune 1-CTA cluster=(1,1) small-M config for one already-selected varlen_m op."""
+    if not selected_ok or base_cfg is None:
+        return None, None
+    use_gather = gather and mode == "gather"
+    pool = small_m_gather_candidates if use_gather else small_m_plain_candidates
+    cands = pool if base_cfg in pool else (base_cfg, *pool)
+    scored_sm: list[tuple[float, _QuackTileConfig]] = []
+    for cfg in cands:
+        try:
+            if use_gather:
+                q_us = _time_cuda_callable_us(
+                    lambda _c=cfg: _run_quack_direct_cached(
+                        _c,
+                        a_in_sm,
+                        b_mat,
+                        out_buf_sm,
+                        cu_seqlens_m=cu_sm,
+                        a_idx=tok_i32_sm,
+                        batch_idx_permute=lpt_sm,
+                        direct_fns=direct_fns,
+                    ),
+                    device=device,
+                )
+            elif gather:
+
+                def _run_plain_sm(_c: _QuackTileConfig = cfg) -> None:
+                    torch.index_select(a_in_sm, 0, tok_long_sm, out=x_gathered_sm)
+                    _run_quack_direct_cached(
+                        _c,
+                        x_gathered_sm,
+                        b_mat,
+                        out_buf_sm,
+                        cu_seqlens_m=cu_sm,
+                        a_idx=None,
+                        batch_idx_permute=lpt_sm,
+                        direct_fns=direct_fns,
+                    )
+
+                q_us = _time_cuda_callable_us(_run_plain_sm, device=device)
+            else:
+                q_us = _time_cuda_callable_us(
+                    lambda _c=cfg: _run_quack_direct_cached(
+                        _c,
+                        a_in_sm,
+                        b_mat,
+                        out_buf_sm,
+                        cu_seqlens_m=cu_sm,
+                        a_idx=None,
+                        batch_idx_permute=lpt_sm,
+                        direct_fns=direct_fns,
+                    ),
+                    device=device,
+                )
+            scored_sm.append((q_us, cfg))
+        except Exception:
+            continue
+    scored_sm.sort(key=lambda item: item[0])
+    for q_us, cfg in scored_sm:
+        if cfg == base_cfg:
+            return base_cfg, None
+        ok, bp = check_vm(cfg, use_gather)
+        if ok and (not vm_bperm_ok or bp):
+            return cfg, f"{label}_sm={cfg.name}({q_us:.0f}us)"
+    return None, None
+
+
+def _tune_quack_varlen_m_small_m(
+    ctx: _QuackDirectBenchCtx,
+    selected_cfg: dict[str, _QuackTileConfig | None],
+    selected_ok: dict[str, bool],
+    selected_mode: dict[str, str],
+    gather_candidates: tuple[_QuackTileConfig, ...],
+    plain_candidates: tuple[_QuackTileConfig, ...],
+    vm_bperm_ok: bool,
+    direct_fns: tuple[Callable[..., Any], Callable[..., Any]],
+    check_vm: Callable[[_QuackTileConfig, bool], tuple[bool, bool]],
+    tags: list[str],
+) -> dict[str, _QuackTileConfig | None]:
+    """Tune small-M (mean <= 64 rows/expert) 1-CTA cluster=(1,1) configs for 1K/2K batch=1 regimes."""
+    selected_cfg_small_m: dict[str, _QuackTileConfig | None] = {}
+    small_m_gather_candidates = tuple(
+        c for c in gather_candidates if c.cluster_m == 1 and c.cluster_n == 1 and c.tile_m <= 128
+    )
+    small_m_plain_candidates = tuple(
+        c for c in plain_candidates if c.cluster_m == 1 and c.cluster_n == 1 and c.tile_m <= 128
+    )
+    if not (
+        any(selected_ok[k] for k in ("fc1", "fc2", "dx2", "dx1"))
+        and (small_m_gather_candidates or small_m_plain_candidates)
+    ):
+        return selected_cfg_small_m
+    counts_sm = _skewed_bench_counts(ctx.e_bench, ctx.e_bench * 48)
+    total_rows_sm = sum(counts_sm)
+    offs_sm = _as_i32(torch.tensor(counts_sm, dtype=torch.int32, device=ctx.device).cumsum(0, dtype=torch.int32))
+    cu_sm = _as_i32(F.pad(offs_sm, (1, 0)))
+    lpt_sm = _build_lpt_permute(cu_sm) if vm_bperm_ok else None
+    tok_i32_sm = _as_i32((torch.arange(total_rows_sm, dtype=torch.int32, device=ctx.device) * 13) % ctx.n_recv)
+    tok_long_sm = tok_i32_sm.long()
+    x_gathered_sm = ctx.x_gathered_buf[:total_rows_sm]
+
+    small_m_ops = (
+        ("fc1", ctx.x_tok, ctx.w1, ctx.out_2m[:total_rows_sm], True),
+        ("fc2", ctx.a_m[:total_rows_sm], ctx.w2, ctx.out_h[:total_rows_sm], False),
+        ("dx2", ctx.x_tok, ctx.w2.transpose(1, 2), ctx.out_m[:total_rows_sm], True),
+        ("dx1", ctx.dh_2m[:total_rows_sm], ctx.w1.transpose(1, 2), ctx.out_h[:total_rows_sm], False),
+    )
+    for label, a_in_sm, b_mat, out_buf_sm, gather in small_m_ops:
+        cfg_sm, tag_sm = _bench_quack_small_m_op(
+            label,
+            a_in_sm,
+            b_mat,
+            out_buf_sm,
+            gather,
+            base_cfg=selected_cfg.get(label),
+            selected_ok=bool(selected_ok.get(label)),
+            mode=selected_mode.get(label),
+            device=ctx.device,
+            cu_sm=cu_sm,
+            lpt_sm=lpt_sm,
+            tok_i32_sm=tok_i32_sm,
+            tok_long_sm=tok_long_sm,
+            x_gathered_sm=x_gathered_sm,
+            small_m_gather_candidates=small_m_gather_candidates,
+            small_m_plain_candidates=small_m_plain_candidates,
+            vm_bperm_ok=vm_bperm_ok,
+            direct_fns=direct_fns,
+            check_vm=check_vm,
+        )
+        if cfg_sm is not None:
+            selected_cfg_small_m[label] = cfg_sm
+        if tag_sm is not None:
+            tags.append(tag_sm)
+    return selected_cfg_small_m
+
+
+def _bench_quack_varlen_k_op(
+    label: str,
+    is_dw2: bool,
+    ctx: _QuackDirectBenchCtx,
+    vk_candidates: tuple[_QuackTileConfig, ...],
+    direct_fns: tuple[Callable[..., Any], Callable[..., Any]],
+    check_vk: Callable[[_QuackTileConfig, bool], tuple[bool, bool, bool]],
+) -> tuple[_QuackTileConfig | None, bool, bool, str]:
+    """Benchmark direct QuACK varlen_k against grouped_mm for ``dw1`` or ``dw2``."""
+    if is_dw2:
+
+        def _run_gmm_dw2() -> torch.Tensor:
+            torch.index_select(ctx.x_tok, 0, ctx.tok_long, out=ctx.x_gathered_buf)
+            return F.grouped_mm(ctx.a_m.T, ctx.x_gathered_buf, offs=ctx.offs)
+
+        gmm_us = _time_cuda_callable_us(_run_gmm_dw2, device=ctx.device)
+        b_mat = ctx.a_m
+        out_mat = ctx.out_dw2.transpose(1, 2)
+    else:
+
+        def _run_gmm_dw1() -> torch.Tensor:
+            torch.index_select(ctx.x_tok, 0, ctx.tok_long, out=ctx.x_gathered_buf)
+            return F.grouped_mm(ctx.x_gathered_buf.T, ctx.dh_2m, offs=ctx.offs)
+
+        gmm_us = _time_cuda_callable_us(_run_gmm_dw1, device=ctx.device)
+        b_mat = ctx.dh_2m
+        out_mat = ctx.out_dw1
+
+    scored: list[tuple[float, _QuackTileConfig]] = []
+    for cfg in vk_candidates:
+        try:
+            q_us = _time_cuda_callable_us(
+                lambda _c=cfg: _run_quack_direct_cached(
+                    _c,
+                    ctx.x_tok.T,
+                    b_mat,
+                    out_mat,
+                    cu_seqlens_k=ctx.cu,
+                    a_idx=ctx.tok_i32,
+                    batch_idx_permute=None,
+                    direct_fns=direct_fns,
+                ),
+                device=ctx.device,
+            )
+            scored.append((q_us, cfg))
+        except Exception:
+            continue
+    scored.sort(key=lambda item: item[0])
+    chosen: _QuackTileConfig | None = None
+    chosen_us = gmm_us
+    chosen_v_ok = False
+    chosen_ze = True
+    for q_us, cfg in scored:
+        if q_us >= gmm_us:
+            break
+        ok, v_ok, ze = check_vk(cfg, is_dw2)
+        if ok:
+            chosen = cfg
+            chosen_us = q_us
+            chosen_v_ok = v_ok
+            chosen_ze = ze
+            break
+    if chosen is not None:
+        tag = f"{label}={chosen.name}({chosen_us:.0f}us<gmm:{gmm_us:.0f}us)"
+    else:
+        best_q = f",best={scored[0][1].name}:{scored[0][0]:.0f}us" if scored else ""
+        tag = f"{label}=gmm({gmm_us:.0f}us{best_q})"
+    return chosen, chosen_v_ok, chosen_ze, tag
+
+
+def _probe_quack_varlen_k_lpt(
+    selected_cfg: dict[str, _QuackTileConfig | None],
+    selected_ok: dict[str, bool],
+    dw2_view_ok: bool,
+    direct_fns: tuple[Callable[..., Any], Callable[..., Any]],
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    probe_num_local_experts: int,
+    probe_hidden_size: int,
+    probe_intermediate_size: int,
+) -> bool:
+    """Probe LPT permutation parity on varlen_k for the winning dw1/dw2 configs."""
+    vk_lpt_ok = True
+    if selected_ok["dw1"] and selected_cfg["dw1"] is not None:
+        ok_1, _, _ = _verify_quack_direct_varlen_k(
+            selected_cfg["dw1"],
+            direct_fns,
+            device=device,
+            dtype=dtype,
+            is_dw2=False,
+            varlen_k_lpt=True,
+            num_local_experts=probe_num_local_experts,
+            hidden_size=probe_hidden_size,
+            intermediate_size=probe_intermediate_size,
+        )
+        vk_lpt_ok = vk_lpt_ok and ok_1
+    if selected_ok["dw2"] and selected_cfg["dw2"] is not None:
+        ok_2, view_2, _ = _verify_quack_direct_varlen_k(
+            selected_cfg["dw2"],
+            direct_fns,
+            device=device,
+            dtype=dtype,
+            is_dw2=True,
+            varlen_k_lpt=True,
+            num_local_experts=probe_num_local_experts,
+            hidden_size=probe_hidden_size,
+            intermediate_size=probe_intermediate_size,
+        )
+        vk_lpt_ok = vk_lpt_ok and ok_2 and (view_2 == dw2_view_ok)
+    return vk_lpt_ok
+
+
+def _measure_quack_unfused_baselines(
+    ctx: _QuackDirectBenchCtx,
+    selected_cfg: dict[str, _QuackTileConfig | None],
+    selected_ok: dict[str, bool],
+    fc1_mode: str,
+    dx2_mode: str,
+    vm_bperm_ok: bool,
+    direct_fns: tuple[Callable[..., Any], Callable[..., Any]],
+) -> tuple[float | None, float | None]:
+    """Measure unfused baselines for (fc1 + _geglu_tanh_fwd) and (dx2 + _geglu_tanh_bwd_ds_aprime)."""
+    base_fc1_us: float | None = None
+    base_dx2_us: float | None = None
+    bperm = ctx.lpt if vm_bperm_ok else None
+    if selected_ok["fc1"] and selected_cfg["fc1"] is not None:
+        fc1_cfg = selected_cfg["fc1"]
+
+        def _run_fc1_unfused_base() -> None:
+            if fc1_mode == "gather":
+                _run_quack_direct_cached(
+                    fc1_cfg,
+                    ctx.x_tok,
+                    ctx.w1,
+                    ctx.out_2m,
+                    cu_seqlens_m=ctx.cu,
+                    a_idx=ctx.tok_i32,
+                    batch_idx_permute=bperm,
+                    direct_fns=direct_fns,
+                )
+            else:
+                torch.index_select(ctx.x_tok, 0, ctx.tok_long, out=ctx.x_gathered_buf)
+                _run_quack_direct_cached(
+                    fc1_cfg,
+                    ctx.x_gathered_buf,
+                    ctx.w1,
+                    ctx.out_2m,
+                    cu_seqlens_m=ctx.cu,
+                    a_idx=None,
+                    batch_idx_permute=bperm,
+                    direct_fns=direct_fns,
+                )
+            _geglu_tanh_fwd(ctx.out_2m, scratch_slot="gated")
+
+        base_fc1_us = _time_cuda_callable_us(_run_fc1_unfused_base, device=ctx.device)
+
+    if selected_ok["dx2"] and selected_cfg["dx2"] is not None:
+        dx2_cfg = selected_cfg["dx2"]
+        w2_t = ctx.w2.transpose(1, 2)
+        s_bench = torch.rand((ctx.total_rows,), device=ctx.device, dtype=torch.float32)
+
+        def _run_dx2_unfused_base() -> None:
+            if dx2_mode == "gather":
+                _run_quack_direct_cached(
+                    dx2_cfg,
+                    ctx.x_tok,
+                    w2_t,
+                    ctx.out_m,
+                    cu_seqlens_m=ctx.cu,
+                    a_idx=ctx.tok_i32,
+                    batch_idx_permute=bperm,
+                    direct_fns=direct_fns,
+                )
+            else:
+                torch.index_select(ctx.x_tok, 0, ctx.tok_long, out=ctx.x_gathered_buf)
+                _run_quack_direct_cached(
+                    dx2_cfg,
+                    ctx.x_gathered_buf,
+                    w2_t,
+                    ctx.out_m,
+                    cu_seqlens_m=ctx.cu,
+                    a_idx=None,
+                    batch_idx_permute=bperm,
+                    direct_fns=direct_fns,
+                )
+            _geglu_tanh_bwd_ds_aprime(
+                ctx.out_2m,
+                ctx.out_m,
+                s_bench,
+                compute_ds=True,
+                compute_aprime=True,
+                dh_slot="dh",
+                aprime_slot="a_prime",
+            )
+
+        base_dx2_us = _time_cuda_callable_us(_run_dx2_unfused_base, device=ctx.device)
+    return base_fc1_us, base_dx2_us
+
+
+def _benchmark_quack_gated_candidate(
+    cand_fn: Callable[..., Any],
+    cand_act: str,
+    cand_concat: tuple[str, ...] | None,
+    try_gather: bool,
+    ctx: _QuackDirectBenchCtx,
+    vm_bperm_ok: bool,
+    g_errs: list[str],
+) -> float | None:
+    """Time one verified ``gemm_gated`` candidate against the realistic Gemma 4 benchmark fixture."""
+    g_names, g_var = _inspect_fn_kwargs(cand_fn)
+    g_bperm = g_var or "batch_idx_permute" in g_names
+
+    def _run_gg() -> None:
+        kw: dict[str, Any] = {
+            "activation": cand_act,
+            "store_preact": True,
+            "cu_seqlens_m": ctx.cu,
+        }
+        if try_gather:
+            a_use = ctx.x_tok
+            kw["A_idx"] = ctx.tok_i32
+        else:
+            torch.index_select(ctx.x_tok, 0, ctx.tok_long, out=ctx.x_gathered_buf)
+            a_use = ctx.x_gathered_buf
+        if g_bperm and vm_bperm_ok:
+            kw["batch_idx_permute"] = ctx.lpt
+        if cand_concat is not None:
+            kw["concat_layout"] = cand_concat
+        cand_fn(a_use, ctx.w1, **kw)
+
+    g_mode_lbl = "gather" if try_gather else "plain"
+    try:
+        return _time_cuda_callable_us(_run_gg, device=ctx.device)
+    except Exception as exc:
+        g_errs.append(f"gemm_gated(bench,{g_mode_lbl},{cand_act}): {type(exc).__name__}: {exc}")
+        return None
+
+
+def _arbitrate_quack_gated_epilogues(
+    ctx: _QuackDirectBenchCtx,
+    epi_bundle: Gemma4QuackEpilogueBundle | None,
+    base_fc1_us: float | None,
+    fc1_mode: str,
+    dx2_mode: str,
+    vm_bperm_ok: bool,
+    tags: list[str],
+) -> tuple[
+    Callable[..., Any] | None,
+    str,
+    tuple[str, ...] | None,
+    bool,
+    bool,
+    bool,
+    Callable[..., Any] | None,
+    tuple[str, ...] | None,
+    bool,
+    list[str],
+]:
+    """Probe and empirically arbitrate QuACK ``gemm_gated`` / ``gemm_dgated`` when custom epilogue did not win both."""
+    gated_fn_ok: Callable[..., Any] | None = None
+    gated_act = "geglu"
+    gated_concat: tuple[str, ...] | None = None
+    gated_interleaved = False
+    gated_post_first = False
+    gated_use_gather = fc1_mode == "gather"
+    dgated_fn_ok: Callable[..., Any] | None = None
+    dgated_concat: tuple[str, ...] | None = None
+    dgated_use_gather = dx2_mode == "gather"
+    g_errs: list[str] = []
+    if epi_bundle is not None and epi_bundle.fwd_verified and epi_bundle.bwd_verified:
+        return (
+            gated_fn_ok,
+            gated_act,
+            gated_concat,
+            gated_interleaved,
+            gated_post_first,
+            gated_use_gather,
+            dgated_fn_ok,
+            dgated_concat,
+            dgated_use_gather,
+            g_errs,
+        )
+    try:
+        import quack.gemm_interface as _quack_gi  # noqa: PLC0415
+
+        gg_fn = getattr(_quack_gi, "gemm_gated", None) or getattr(_quack_gi, "gemm_gated_tuned", None)
+        gdg_fn = getattr(_quack_gi, "gemm_dgated", None) or getattr(_quack_gi, "gemm_dgated_tuned", None)
+        if gg_fn is None:
+            g_errs.append("quack.gemm_interface exposes no gemm_gated")
+        if gg_fn is not None or gdg_fn is not None:
+            probe_offs = _as_i32(torch.tensor([0, 16, 16, 48], device=ctx.device, dtype=torch.int32))
+            probe_cu = _as_i32(torch.tensor([0, 0, 16, 16, 48], device=ctx.device, dtype=torch.int32))
+            probe_lpt = (
+                _as_i32(torch.tensor([3, 1, 0, 2], device=ctx.device, dtype=torch.int32)) if vm_bperm_ok else None
+            )
+            probe_tok = _as_i32(torch.arange(48, device=ctx.device, dtype=torch.int32) % 24)
+            best_g_us: float | None = base_fc1_us
+            if base_fc1_us is not None:
+                for try_gather in (True, False):
+                    (
+                        cand_fn,
+                        cand_act,
+                        cand_concat,
+                        cand_inter,
+                        cand_post_first,
+                        cand_dg,
+                        cand_dg_concat,
+                    ) = _probe_quack_gated_epilogue(
+                        gg_fn,
+                        gdg_fn,
+                        device=ctx.device,
+                        dtype=ctx.dtype,
+                        cfg=None,
+                        cu=probe_cu,
+                        offs=probe_offs,
+                        tok_idx=probe_tok,
+                        lpt=probe_lpt,
+                        use_gather_a=try_gather,
+                        errors=g_errs,
+                    )
+                    if cand_fn is not None and (epi_bundle is None or not epi_bundle.fwd_verified):
+                        gg_us = _benchmark_quack_gated_candidate(
+                            cand_fn, cand_act, cand_concat, try_gather, ctx, vm_bperm_ok, g_errs
+                        )
+                        if gg_us is not None:
+                            if best_g_us is not None and gg_us < best_g_us:
+                                best_g_us = gg_us
+                                gated_fn_ok = cand_fn
+                                gated_act = cand_act
+                                gated_concat = cand_concat
+                                gated_interleaved = cand_inter
+                                gated_post_first = cand_post_first
+                                gated_use_gather = try_gather
+                            else:
+                                g_mode_lbl = "gather" if try_gather else "plain"
+                                g_errs.append(
+                                    f"gemm_gated({g_mode_lbl},{cand_act}): slower ({gg_us:.0f}us>={base_fc1_us:.0f}us)"
+                                )
+                    if (
+                        cand_dg is not None
+                        and dgated_fn_ok is None
+                        and (epi_bundle is None or not epi_bundle.bwd_verified)
+                    ):
+                        dgated_fn_ok = cand_dg
+                        dgated_concat = cand_dg_concat
+                        dgated_use_gather = try_gather
+                if gated_fn_ok is not None and best_g_us is not None:
+                    g_mode = "gather" if gated_use_gather else "plain"
+                    ilv = "ilv" if gated_interleaved else "cat"
+                    tags.append(f"fc1_gated={g_mode}_{ilv}({best_g_us:.0f}us<{base_fc1_us:.0f}us)")
+            else:
+                g_errs.append("fc1 not on quack direct")
+    except Exception as exc:
+        g_errs.append(f"gemm_gated(init): {type(exc).__name__}: {exc}")
+    return (
+        gated_fn_ok,
+        gated_act,
+        gated_concat,
+        gated_interleaved,
+        gated_post_first,
+        gated_use_gather,
+        dgated_fn_ok,
+        dgated_concat,
+        dgated_use_gather,
+        g_errs,
+    )
+
+
 def _select_quack_direct_caps(
     device: torch.device,
     dtype: torch.dtype,
@@ -2079,17 +2918,7 @@ def _select_quack_direct_caps(
     cap_major = torch.cuda.get_device_capability(device)[0] if device.type == "cuda" else 9
     if cap_major != 9:
         return _DISABLED_QUACK_CAPS
-    if override != "auto" and override in _SM90_QUACK_BY_NAME:
-        ov_cfg = _SM90_QUACK_BY_NAME[override]
-        gather_candidates: tuple[_QuackTileConfig, ...] = (ov_cfg,) if ov_cfg.cluster_n == 1 else ()
-        plain_candidates: tuple[_QuackTileConfig, ...] = (ov_cfg,)
-        vk_candidates: tuple[_QuackTileConfig, ...] = (
-            (ov_cfg,) if (ov_cfg.cluster_n == 1 and not ov_cfg.use_tma_gather) else ()
-        )
-    else:
-        gather_candidates = _SM90_QUACK_GATHER_CANDIDATES
-        plain_candidates = tuple(c for c in _SM90_QUACK_CANDIDATES if not c.use_tma_gather)
-        vk_candidates = tuple(c for c in _SM90_QUACK_GATHER_CANDIDATES if not c.use_tma_gather)
+    gather_candidates, plain_candidates, vk_candidates = _resolve_quack_direct_candidate_pools(override)
 
     # Parity cache avoids re-verifying the same (cfg, family) across shapes.
     vm_parity_cache: dict[tuple[_QuackTileConfig, bool], tuple[bool, bool]] = {}
@@ -2133,443 +2962,90 @@ def _select_quack_direct_caps(
             vk_parity_cache[k] = res
         return res
 
-    # Fast single-config or CPU test path without CUDA timing.
     if not benchmark_cuda or device.type != "cuda" or len(plain_candidates) == 1:
-        cfg = plain_candidates[0]
-        vm_g_ok, vm_g_bp = _check_vm(cfg, True) if cfg.cluster_n == 1 else (False, True)
-        vm_p_ok, vm_p_bp = _check_vm(cfg, False)
-        dw1_ok, _, dw1_ze = (
-            _check_vk(cfg, False) if (cfg.cluster_n == 1 and not cfg.use_tma_gather) else (False, False, False)
-        )
-        dw2_ok, dw2_view, dw2_ze = (
-            _check_vk(cfg, True) if (cfg.cluster_n == 1 and not cfg.use_tma_gather) else (False, False, False)
-        )
-        vk_lpt = False
-        if dw1_ok and dw2_ok:
-            vk_lpt_1, _, _ = _verify_quack_direct_varlen_k(
-                cfg,
-                direct_fns,
-                device=device,
-                dtype=dtype,
-                is_dw2=False,
-                varlen_k_lpt=True,
-                num_local_experts=probe_num_local_experts,
-                hidden_size=probe_hidden_size,
-                intermediate_size=probe_intermediate_size,
-            )
-            vk_lpt_2, dw2_lpt_view, _ = _verify_quack_direct_varlen_k(
-                cfg,
-                direct_fns,
-                device=device,
-                dtype=dtype,
-                is_dw2=True,
-                varlen_k_lpt=True,
-                num_local_experts=probe_num_local_experts,
-                hidden_size=probe_hidden_size,
-                intermediate_size=probe_intermediate_size,
-            )
-            vk_lpt = vk_lpt_1 and vk_lpt_2 and (dw2_lpt_view == dw2_view)
-        if not (vm_g_ok or vm_p_ok or dw1_ok or dw2_ok):
-            return _QuackCaps(probe_errors=(f"direct {cfg.name} failed parity",))
-        m_mode = "gather" if vm_g_ok else ("plain" if vm_p_ok else "gmm")
-        return _QuackCaps(
-            direct_fns=direct_fns,
-            varlen_m_ok=vm_p_ok or vm_g_ok,
-            varlen_m_gather_a_ok=vm_g_ok,
-            varlen_k_gather_a_ok=dw1_ok or dw2_ok,
-            varlen_k_dw2_view_ok=dw2_view,
-            varlen_k_dw2_tbuf_ok=dw2_ok and not dw2_view,
-            varlen_k_plain_ok=False,
-            supports_batch_permute=vm_g_bp and vm_p_bp,
-            supports_varlen_k_bperm=vk_lpt,
-            zeros_empty_varlen_k=dw1_ze and dw2_ze,
-            cfg_fc1=cfg if (vm_g_ok or vm_p_ok) else None,
-            cfg_fc2=cfg if vm_p_ok else None,
-            cfg_dx2=cfg if (vm_g_ok or vm_p_ok) else None,
-            cfg_dx1=cfg if vm_p_ok else None,
-            cfg_dw1=cfg if dw1_ok else None,
-            cfg_dw2=cfg if dw2_ok else None,
-            use_quack_fc1=vm_g_ok or vm_p_ok,
-            use_quack_fc2=vm_p_ok,
-            use_quack_dx2=vm_g_ok or vm_p_ok,
-            use_quack_dx1=vm_p_ok,
-            use_quack_dw1=dw1_ok,
-            use_quack_dw2=dw2_ok,
-            mode_fc1=m_mode,
-            mode_dx2=m_mode,
-            bench_summary=f"direct={cfg.name}",
+        return _select_quack_direct_caps_single(
+            plain_candidates[0],
+            direct_fns,
+            device=device,
+            dtype=dtype,
+            probe_num_local_experts=probe_num_local_experts,
+            probe_hidden_size=probe_hidden_size,
+            probe_intermediate_size=probe_intermediate_size,
+            check_vm=_check_vm,
+            check_vk=_check_vk,
         )
 
-    # Realistic Gemma 4 4096x1 EP2/EP8 benchmark: 32,768 sorted rows (4096 tokens * top_k=8),
-    # n_recv ~ 6144 (EP2) / 8192 (EP8) distinct received tokens across e_bench local experts.
-    e_bench = max(2, min(num_local_experts, 64))
-    h_bench = max(128, (hidden_size // 16) * 16)
-    m_bench = max(64, (intermediate_size // 16) * 16)
-    two_m_bench = 2 * m_bench
-    wire_h = ((h_bench + 255) // 256) * 256
-    n_recv = 6144 if e_bench >= 48 else 8192
-    counts = _skewed_bench_counts(e_bench, 32768)
-    total_rows = sum(counts)
-    offs = _as_i32(torch.tensor(counts, dtype=torch.int32, device=device).cumsum(0, dtype=torch.int32))
-    cu = _as_i32(F.pad(offs, (1, 0)))
-    lpt = _build_lpt_permute(cu)
-    tok_i32 = _as_i32((torch.arange(total_rows, dtype=torch.int32, device=device) * 13) % n_recv)
-    tok_long = tok_i32.long()
-
-    gen = torch.Generator(device=device).manual_seed(31)
-    x_wire = torch.randn((n_recv, wire_h), device=device, dtype=dtype, generator=gen) * 0.02
-    x_tok = x_wire[:, :h_bench]
-    a_m = torch.randn((total_rows, m_bench), device=device, dtype=dtype, generator=gen) * 0.02
-    dh_2m = torch.randn((total_rows, two_m_bench), device=device, dtype=dtype, generator=gen) * 0.02
-    w1 = torch.randn((e_bench, h_bench, two_m_bench), device=device, dtype=dtype, generator=gen) * 0.02
-    w2 = torch.randn((e_bench, m_bench, h_bench), device=device, dtype=dtype, generator=gen) * 0.02
-
-    x_gathered_buf = torch.empty((total_rows, h_bench), device=device, dtype=dtype)
-    out_2m = torch.empty((total_rows, two_m_bench), device=device, dtype=dtype)
-    out_m = torch.empty((total_rows, m_bench), device=device, dtype=dtype)
-    out_h = torch.empty((total_rows, h_bench), device=device, dtype=dtype)
-    out_dw1 = torch.empty((e_bench, h_bench, two_m_bench), device=device, dtype=dtype)
-    out_dw2 = torch.empty((e_bench, m_bench, h_bench), device=device, dtype=dtype)
-
+    ctx = _build_quack_direct_bench_ctx(device, dtype, num_local_experts, hidden_size, intermediate_size)
     selected_cfg: dict[str, _QuackTileConfig | None] = {}
     selected_ok: dict[str, bool] = {}
     selected_mode: dict[str, str] = {}
     tags: list[str] = []
     vm_bperm_ok = True
+
+    for label, a_in, b_mat, out_buf, gather in (
+        ("fc1", ctx.x_tok, ctx.w1, ctx.out_2m, True),
+        ("fc2", ctx.a_m, ctx.w2, ctx.out_h, False),
+        ("dx2", ctx.x_tok, ctx.w2.transpose(1, 2), ctx.out_m, True),
+        ("dx1", ctx.dh_2m, ctx.w1.transpose(1, 2), ctx.out_h, False),
+    ):
+        if gather:
+            chosen_cfg, chosen_mode, bp_ok, tag = _bench_quack_varlen_m_gather(
+                label, a_in, b_mat, out_buf, ctx, gather_candidates, plain_candidates, direct_fns, _check_vm
+            )
+            selected_mode[label] = chosen_mode
+        else:
+            chosen_cfg, bp_ok, tag = _bench_quack_varlen_m_plain(
+                label, a_in, b_mat, out_buf, ctx, plain_candidates, direct_fns, _check_vm
+            )
+        selected_cfg[label] = chosen_cfg
+        selected_ok[label] = chosen_cfg is not None
+        vm_bperm_ok = vm_bperm_ok and bp_ok
+        tags.append(tag)
+
+    selected_cfg_small_m = _tune_quack_varlen_m_small_m(
+        ctx,
+        selected_cfg,
+        selected_ok,
+        selected_mode,
+        gather_candidates,
+        plain_candidates,
+        vm_bperm_ok,
+        direct_fns,
+        _check_vm,
+        tags,
+    )
+
     dw2_view_ok = False
     dw2_tbuf_ok = False
     zeros_empty_all = True
     any_vk_ok = False
+    for label, is_dw2 in (("dw1", False), ("dw2", True)):
+        chosen_vk, v_ok, ze, tag = _bench_quack_varlen_k_op(label, is_dw2, ctx, vk_candidates, direct_fns, _check_vk)
+        selected_cfg[label] = chosen_vk
+        selected_ok[label] = chosen_vk is not None
+        tags.append(tag)
+        if chosen_vk is not None:
+            any_vk_ok = True
+            zeros_empty_all = zeros_empty_all and ze
+            if is_dw2:
+                dw2_view_ok = v_ok
+                dw2_tbuf_ok = not v_ok
 
-    def _bench_vm(label: str, a_in: torch.Tensor, b_mat: torch.Tensor, out_buf: torch.Tensor, gather: bool) -> None:
-        nonlocal vm_bperm_ok
-        if gather:
-
-            def _run_gmm_gather() -> torch.Tensor:
-                torch.index_select(a_in, 0, tok_long, out=x_gathered_buf)
-                return F.grouped_mm(x_gathered_buf, b_mat, offs=offs)
-
-            gmm_us = _time_cuda_callable_us(_run_gmm_gather, device=device)
-            # 3-way arbitration for gather-eligible ops (fc1 / dx2):
-            #   (a) QuACK varlen_m + A_idx gather (zero index_select)
-            #   (b) reusable scratch index_select + QuACK plain varlen_m (enables cluster=(1,2))
-            #   (c) reusable scratch index_select + F.grouped_mm
-            scored: list[tuple[float, str, _QuackTileConfig]] = []
-            for cfg in gather_candidates:
-                try:
-                    q_us = _time_cuda_callable_us(
-                        lambda _c=cfg: _run_quack_direct_cached(
-                            _c,
-                            a_in,
-                            b_mat,
-                            out_buf,
-                            cu_seqlens_m=cu,
-                            a_idx=tok_i32,
-                            batch_idx_permute=lpt,
-                            direct_fns=direct_fns,
-                        ),
-                        device=device,
-                    )
-                    scored.append((q_us, "gather", cfg))
-                except Exception:
-                    continue
-            for cfg in plain_candidates:
-                try:
-
-                    def _run_plain(_c: _QuackTileConfig = cfg) -> None:
-                        torch.index_select(a_in, 0, tok_long, out=x_gathered_buf)
-                        _run_quack_direct_cached(
-                            _c,
-                            x_gathered_buf,
-                            b_mat,
-                            out_buf,
-                            cu_seqlens_m=cu,
-                            a_idx=None,
-                            batch_idx_permute=lpt,
-                            direct_fns=direct_fns,
-                        )
-
-                    q_us = _time_cuda_callable_us(_run_plain, device=device)
-                    scored.append((q_us, "plain", cfg))
-                except Exception:
-                    continue
-            scored.sort(key=lambda item: item[0])
-            chosen_cfg: _QuackTileConfig | None = None
-            chosen_mode = "gmm"
-            chosen_us = gmm_us
-            for q_us, mode, cfg in scored:
-                if q_us >= gmm_us:
-                    break
-                ok, bp = _check_vm(cfg, mode == "gather")
-                if ok:
-                    chosen_cfg = cfg
-                    chosen_mode = mode
-                    chosen_us = q_us
-                    vm_bperm_ok = vm_bperm_ok and bp
-                    break
-            selected_cfg[label] = chosen_cfg
-            selected_ok[label] = chosen_cfg is not None
-            selected_mode[label] = chosen_mode
-            if chosen_cfg is not None:
-                prefix = "plain+" if chosen_mode == "plain" else ""
-                tags.append(f"{label}={prefix}{chosen_cfg.name}({chosen_us:.0f}us<gmm:{gmm_us:.0f}us)")
-            else:
-                best_q = f",best={scored[0][1]}:{scored[0][2].name}:{scored[0][0]:.0f}us" if scored else ""
-                tags.append(f"{label}=gmm({gmm_us:.0f}us{best_q})")
-            return
-
-        gmm_us = _time_cuda_callable_us(lambda: F.grouped_mm(a_in, b_mat, offs=offs), device=device)
-        scored_plain: list[tuple[float, _QuackTileConfig]] = []
-        for cfg in plain_candidates:
-            try:
-                q_us = _time_cuda_callable_us(
-                    lambda _c=cfg: _run_quack_direct_cached(
-                        _c,
-                        a_in,
-                        b_mat,
-                        out_buf,
-                        cu_seqlens_m=cu,
-                        a_idx=None,
-                        batch_idx_permute=lpt,
-                        direct_fns=direct_fns,
-                    ),
-                    device=device,
-                )
-                scored_plain.append((q_us, cfg))
-            except Exception:
-                continue
-        scored_plain.sort(key=lambda item: item[0])
-        chosen: _QuackTileConfig | None = None
-        chosen_us = gmm_us
-        for q_us, cfg in scored_plain:
-            if q_us >= gmm_us:
-                break
-            ok, bp = _check_vm(cfg, False)
-            if ok:
-                chosen = cfg
-                chosen_us = q_us
-                vm_bperm_ok = vm_bperm_ok and bp
-                break
-        selected_cfg[label] = chosen
-        selected_ok[label] = chosen is not None
-        if chosen is not None:
-            tags.append(f"{label}={chosen.name}({chosen_us:.0f}us<gmm:{gmm_us:.0f}us)")
-        else:
-            best_q = f",best={scored_plain[0][1].name}:{scored_plain[0][0]:.0f}us" if scored_plain else ""
-            tags.append(f"{label}=gmm({gmm_us:.0f}us{best_q})")
-
-    def _bench_vk(label: str, is_dw2: bool) -> None:
-        nonlocal dw2_view_ok, dw2_tbuf_ok, zeros_empty_all, any_vk_ok
-        if is_dw2:
-
-            def _run_gmm_dw2() -> torch.Tensor:
-                torch.index_select(x_tok, 0, tok_long, out=x_gathered_buf)
-                return F.grouped_mm(a_m.T, x_gathered_buf, offs=offs)
-
-            gmm_us = _time_cuda_callable_us(_run_gmm_dw2, device=device)
-        else:
-
-            def _run_gmm_dw1() -> torch.Tensor:
-                torch.index_select(x_tok, 0, tok_long, out=x_gathered_buf)
-                return F.grouped_mm(x_gathered_buf.T, dh_2m, offs=offs)
-
-            gmm_us = _time_cuda_callable_us(_run_gmm_dw1, device=device)
-
-        scored: list[tuple[float, _QuackTileConfig]] = []
-        for cfg in vk_candidates:
-            try:
-                if is_dw2:
-                    q_us = _time_cuda_callable_us(
-                        lambda _c=cfg: _run_quack_direct_cached(
-                            _c,
-                            x_tok.T,
-                            a_m,
-                            out_dw2.transpose(1, 2),
-                            cu_seqlens_k=cu,
-                            a_idx=tok_i32,
-                            batch_idx_permute=None,
-                            direct_fns=direct_fns,
-                        ),
-                        device=device,
-                    )
-                else:
-                    q_us = _time_cuda_callable_us(
-                        lambda _c=cfg: _run_quack_direct_cached(
-                            _c,
-                            x_tok.T,
-                            dh_2m,
-                            out_dw1,
-                            cu_seqlens_k=cu,
-                            a_idx=tok_i32,
-                            batch_idx_permute=None,
-                            direct_fns=direct_fns,
-                        ),
-                        device=device,
-                    )
-                scored.append((q_us, cfg))
-            except Exception:
-                continue
-        scored.sort(key=lambda item: item[0])
-        chosen: _QuackTileConfig | None = None
-        chosen_us = gmm_us
-        for q_us, cfg in scored:
-            if q_us >= gmm_us:
-                break
-            ok, v_ok, ze = _check_vk(cfg, is_dw2)
-            if ok:
-                chosen = cfg
-                chosen_us = q_us
-                any_vk_ok = True
-                zeros_empty_all = zeros_empty_all and ze
-                if is_dw2:
-                    dw2_view_ok = v_ok
-                    dw2_tbuf_ok = not v_ok
-                break
-        selected_cfg[label] = chosen
-        selected_ok[label] = chosen is not None
-        if chosen is not None:
-            tags.append(f"{label}={chosen.name}({chosen_us:.0f}us<gmm:{gmm_us:.0f}us)")
-        else:
-            best_q = f",best={scored[0][1].name}:{scored[0][0]:.0f}us" if scored else ""
-            tags.append(f"{label}=gmm({gmm_us:.0f}us{best_q})")
-
-    _bench_vm("fc1", x_tok, w1, out_2m, True)
-    _bench_vm("fc2", a_m, w2, out_h, False)
-    _bench_vm("dx2", x_tok, w2.transpose(1, 2), out_m, True)
-    _bench_vm("dx1", dh_2m, w1.transpose(1, 2), out_h, False)
-
-    # Tune small-M (mean <= 64 rows/expert) 1-CTA cluster=(1,1) configs for 1K/2K batch=1 regimes.
-    selected_cfg_small_m: dict[str, _QuackTileConfig | None] = {}
-    small_m_gather_candidates = tuple(
-        c for c in gather_candidates if c.cluster_m == 1 and c.cluster_n == 1 and c.tile_m <= 128
+    vk_lpt_ok = (
+        _probe_quack_varlen_k_lpt(
+            selected_cfg,
+            selected_ok,
+            dw2_view_ok,
+            direct_fns,
+            device=device,
+            dtype=dtype,
+            probe_num_local_experts=probe_num_local_experts,
+            probe_hidden_size=probe_hidden_size,
+            probe_intermediate_size=probe_intermediate_size,
+        )
+        if any_vk_ok
+        else False
     )
-    small_m_plain_candidates = tuple(
-        c for c in plain_candidates if c.cluster_m == 1 and c.cluster_n == 1 and c.tile_m <= 128
-    )
-    if any(selected_ok[k] for k in ("fc1", "fc2", "dx2", "dx1")) and (
-        small_m_gather_candidates or small_m_plain_candidates
-    ):
-        counts_sm = _skewed_bench_counts(e_bench, e_bench * 48)
-        total_rows_sm = sum(counts_sm)
-        offs_sm = _as_i32(torch.tensor(counts_sm, dtype=torch.int32, device=device).cumsum(0, dtype=torch.int32))
-        cu_sm = _as_i32(F.pad(offs_sm, (1, 0)))
-        lpt_sm = _build_lpt_permute(cu_sm) if vm_bperm_ok else None
-        tok_i32_sm = _as_i32((torch.arange(total_rows_sm, dtype=torch.int32, device=device) * 13) % n_recv)
-        tok_long_sm = tok_i32_sm.long()
-        x_gathered_sm = x_gathered_buf[:total_rows_sm]
-
-        def _bench_vm_small_m(
-            label: str,
-            a_in_sm: torch.Tensor,
-            b_mat: torch.Tensor,
-            out_buf_sm: torch.Tensor,
-            gather: bool,
-        ) -> None:
-            base_cfg = selected_cfg.get(label)
-            if not selected_ok.get(label) or base_cfg is None:
-                return
-            use_gather = gather and selected_mode.get(label) == "gather"
-            pool = small_m_gather_candidates if use_gather else small_m_plain_candidates
-            cands = pool if base_cfg in pool else (base_cfg, *pool)
-            scored_sm: list[tuple[float, _QuackTileConfig]] = []
-            for cfg in cands:
-                try:
-                    if use_gather:
-                        q_us = _time_cuda_callable_us(
-                            lambda _c=cfg: _run_quack_direct_cached(
-                                _c,
-                                a_in_sm,
-                                b_mat,
-                                out_buf_sm,
-                                cu_seqlens_m=cu_sm,
-                                a_idx=tok_i32_sm,
-                                batch_idx_permute=lpt_sm,
-                                direct_fns=direct_fns,
-                            ),
-                            device=device,
-                        )
-                    elif gather:
-
-                        def _run_plain_sm(_c: _QuackTileConfig = cfg) -> None:
-                            torch.index_select(a_in_sm, 0, tok_long_sm, out=x_gathered_sm)
-                            _run_quack_direct_cached(
-                                _c,
-                                x_gathered_sm,
-                                b_mat,
-                                out_buf_sm,
-                                cu_seqlens_m=cu_sm,
-                                a_idx=None,
-                                batch_idx_permute=lpt_sm,
-                                direct_fns=direct_fns,
-                            )
-
-                        q_us = _time_cuda_callable_us(_run_plain_sm, device=device)
-                    else:
-                        q_us = _time_cuda_callable_us(
-                            lambda _c=cfg: _run_quack_direct_cached(
-                                _c,
-                                a_in_sm,
-                                b_mat,
-                                out_buf_sm,
-                                cu_seqlens_m=cu_sm,
-                                a_idx=None,
-                                batch_idx_permute=lpt_sm,
-                                direct_fns=direct_fns,
-                            ),
-                            device=device,
-                        )
-                    scored_sm.append((q_us, cfg))
-                except Exception:
-                    continue
-            scored_sm.sort(key=lambda item: item[0])
-            for q_us, cfg in scored_sm:
-                if cfg == base_cfg:
-                    selected_cfg_small_m[label] = base_cfg
-                    return
-                ok, bp = _check_vm(cfg, use_gather)
-                if ok and (not vm_bperm_ok or bp):
-                    selected_cfg_small_m[label] = cfg
-                    tags.append(f"{label}_sm={cfg.name}({q_us:.0f}us)")
-                    return
-
-        _bench_vm_small_m("fc1", x_tok, w1, out_2m[:total_rows_sm], True)
-        _bench_vm_small_m("fc2", a_m[:total_rows_sm], w2, out_h[:total_rows_sm], False)
-        _bench_vm_small_m("dx2", x_tok, w2.transpose(1, 2), out_m[:total_rows_sm], True)
-        _bench_vm_small_m("dx1", dh_2m[:total_rows_sm], w1.transpose(1, 2), out_h[:total_rows_sm], False)
-
-    _bench_vk("dw1", False)
-    _bench_vk("dw2", True)
-
-    # Probe LPT permutation on varlen_k for the winning dw1/dw2 configs.
-    vk_lpt_ok = False
-    if any_vk_ok:
-        vk_lpt_ok = True
-        if selected_ok["dw1"] and selected_cfg["dw1"] is not None:
-            ok_1, _, _ = _verify_quack_direct_varlen_k(
-                selected_cfg["dw1"],
-                direct_fns,
-                device=device,
-                dtype=dtype,
-                is_dw2=False,
-                varlen_k_lpt=True,
-                num_local_experts=probe_num_local_experts,
-                hidden_size=probe_hidden_size,
-                intermediate_size=probe_intermediate_size,
-            )
-            vk_lpt_ok = vk_lpt_ok and ok_1
-        if selected_ok["dw2"] and selected_cfg["dw2"] is not None:
-            ok_2, view_2, _ = _verify_quack_direct_varlen_k(
-                selected_cfg["dw2"],
-                direct_fns,
-                device=device,
-                dtype=dtype,
-                is_dw2=True,
-                varlen_k_lpt=True,
-                num_local_experts=probe_num_local_experts,
-                hidden_size=probe_hidden_size,
-                intermediate_size=probe_intermediate_size,
-            )
-            vk_lpt_ok = vk_lpt_ok and ok_2 and (view_2 == dw2_view_ok)
 
     any_vm_ok = any(selected_ok[k] for k in ("fc1", "fc2", "dx2", "dx1"))
     if not (any_vm_ok or any_vk_ok):
@@ -2580,209 +3056,33 @@ def _select_quack_direct_caps(
 
     fc1_mode = selected_mode.get("fc1", "gmm")
     dx2_mode = selected_mode.get("dx2", "gmm")
-
-    # Measure unfused baselines for (fc1 + _geglu_tanh_fwd) and (dx2 + _geglu_tanh_bwd_ds_aprime) so custom SM90
-    # @gemm_epilogue fusion (gemma4_quack_epilogue) and optional gemm_gated activate ONLY when strictly faster.
-    base_fc1_us: float | None = None
-    base_dx2_us: float | None = None
-    if selected_ok["fc1"] and selected_cfg["fc1"] is not None:
-        _fc1_cfg_b = selected_cfg["fc1"]
-
-        def _run_fc1_unfused_base() -> None:
-            if fc1_mode == "gather":
-                _run_quack_direct_cached(
-                    _fc1_cfg_b,
-                    x_tok,
-                    w1,
-                    out_2m,
-                    cu_seqlens_m=cu,
-                    a_idx=tok_i32,
-                    batch_idx_permute=lpt if vm_bperm_ok else None,
-                    direct_fns=direct_fns,
-                )
-            else:
-                torch.index_select(x_tok, 0, tok_long, out=x_gathered_buf)
-                _run_quack_direct_cached(
-                    _fc1_cfg_b,
-                    x_gathered_buf,
-                    w1,
-                    out_2m,
-                    cu_seqlens_m=cu,
-                    a_idx=None,
-                    batch_idx_permute=lpt if vm_bperm_ok else None,
-                    direct_fns=direct_fns,
-                )
-            _geglu_tanh_fwd(out_2m, scratch_slot="gated")
-
-        base_fc1_us = _time_cuda_callable_us(_run_fc1_unfused_base, device=device)
-
-    if selected_ok["dx2"] and selected_cfg["dx2"] is not None:
-        _dx2_cfg_b = selected_cfg["dx2"]
-        _w2_t_b = w2.transpose(1, 2)
-        _s_bench = torch.rand((total_rows,), device=device, dtype=torch.float32)
-
-        def _run_dx2_unfused_base() -> None:
-            if dx2_mode == "gather":
-                _run_quack_direct_cached(
-                    _dx2_cfg_b,
-                    x_tok,
-                    _w2_t_b,
-                    out_m,
-                    cu_seqlens_m=cu,
-                    a_idx=tok_i32,
-                    batch_idx_permute=lpt if vm_bperm_ok else None,
-                    direct_fns=direct_fns,
-                )
-            else:
-                torch.index_select(x_tok, 0, tok_long, out=x_gathered_buf)
-                _run_quack_direct_cached(
-                    _dx2_cfg_b,
-                    x_gathered_buf,
-                    _w2_t_b,
-                    out_m,
-                    cu_seqlens_m=cu,
-                    a_idx=None,
-                    batch_idx_permute=lpt if vm_bperm_ok else None,
-                    direct_fns=direct_fns,
-                )
-            _geglu_tanh_bwd_ds_aprime(
-                out_2m,
-                out_m,
-                _s_bench,
-                compute_ds=True,
-                compute_aprime=True,
-                dh_slot="dh",
-                aprime_slot="a_prime",
-            )
-
-        base_dx2_us = _time_cuda_callable_us(_run_dx2_unfused_base, device=device)
-
+    base_fc1_us, base_dx2_us = _measure_quack_unfused_baselines(
+        ctx, selected_cfg, selected_ok, fc1_mode, dx2_mode, vm_bperm_ok, direct_fns
+    )
     epi_bundle = resolve_gemma4_quack_epilogue(
         device,
         dtype,
-        num_experts=e_bench,
-        hidden=h_bench,
-        intermediate=m_bench,
+        num_experts=ctx.e_bench,
+        hidden=ctx.h_bench,
+        intermediate=ctx.m_bench,
         baseline_fc1_us=base_fc1_us,
         baseline_dx2_us=base_dx2_us,
     )
     if epi_bundle is not None and epi_bundle.summary:
         tags.append(epi_bundle.summary)
 
-    # Probe & empirically arbitrate QuACK gemm_gated / gemm_dgated only if custom epilogue did not already win both.
-    gated_fn_ok: Callable[..., Any] | None = None
-    gated_act = "geglu"
-    gated_concat: tuple[str, ...] | None = None
-    gated_interleaved = False
-    gated_post_first = False
-    gated_use_gather = fc1_mode == "gather"
-    dgated_fn_ok: Callable[..., Any] | None = None
-    dgated_concat: tuple[str, ...] | None = None
-    dgated_use_gather = dx2_mode == "gather"
-    _g_errs: list[str] = []
-    if epi_bundle is None or not (epi_bundle.fwd_verified and epi_bundle.bwd_verified):
-        try:
-            import quack.gemm_interface as _quack_gi  # noqa: PLC0415
-
-            _gg_fn = getattr(_quack_gi, "gemm_gated", None) or getattr(_quack_gi, "gemm_gated_tuned", None)
-            _gdg_fn = getattr(_quack_gi, "gemm_dgated", None) or getattr(_quack_gi, "gemm_dgated_tuned", None)
-            if _gg_fn is None:
-                _g_errs.append("quack.gemm_interface exposes no gemm_gated")
-            if _gg_fn is not None or _gdg_fn is not None:
-                _probe_offs = _as_i32(torch.tensor([0, 16, 16, 48], device=device, dtype=torch.int32))
-                _probe_cu = _as_i32(torch.tensor([0, 0, 16, 16, 48], device=device, dtype=torch.int32))
-                _probe_lpt = (
-                    _as_i32(torch.tensor([3, 1, 0, 2], device=device, dtype=torch.int32)) if vm_bperm_ok else None
-                )
-                _probe_tok = _as_i32(torch.arange(48, device=device, dtype=torch.int32) % 24)
-                best_g_us: float | None = base_fc1_us
-                if base_fc1_us is not None:
-                    for try_gather in (True, False):
-                        (
-                            _cand_fn,
-                            _cand_act,
-                            _cand_concat,
-                            _cand_inter,
-                            _cand_post_first,
-                            _cand_dg,
-                            _cand_dg_concat,
-                        ) = _probe_quack_gated_epilogue(
-                            _gg_fn,
-                            _gdg_fn,
-                            device=device,
-                            dtype=dtype,
-                            cfg=None,
-                            cu=_probe_cu,
-                            offs=_probe_offs,
-                            tok_idx=_probe_tok,
-                            lpt=_probe_lpt,
-                            use_gather_a=try_gather,
-                            errors=_g_errs,
-                        )
-                        if _cand_fn is not None and (epi_bundle is None or not epi_bundle.fwd_verified):
-                            _g_names, _g_var = _inspect_fn_kwargs(_cand_fn)
-                            _g_bperm = _g_var or "batch_idx_permute" in _g_names
-
-                            def _run_gg(
-                                _fn=_cand_fn,
-                                _act=_cand_act,
-                                _cl=_cand_concat,
-                                _ug=try_gather,
-                                _bp=_g_bperm,
-                            ) -> None:
-                                _kw: dict[str, Any] = {
-                                    "activation": _act,
-                                    "store_preact": True,
-                                    "cu_seqlens_m": cu,
-                                }
-                                if _ug:
-                                    _a_use = x_tok
-                                    _kw["A_idx"] = tok_i32
-                                else:
-                                    torch.index_select(x_tok, 0, tok_long, out=x_gathered_buf)
-                                    _a_use = x_gathered_buf
-                                if _bp and vm_bperm_ok:
-                                    _kw["batch_idx_permute"] = lpt
-                                if _cl is not None:
-                                    _kw["concat_layout"] = _cl
-                                _fn(_a_use, w1, **_kw)
-
-                            g_mode_lbl = "gather" if try_gather else "plain"
-                            try:
-                                gg_us = _time_cuda_callable_us(_run_gg, device=device)
-                                if best_g_us is not None and gg_us < best_g_us:
-                                    best_g_us = gg_us
-                                    gated_fn_ok = _cand_fn
-                                    gated_act = _cand_act
-                                    gated_concat = _cand_concat
-                                    gated_interleaved = _cand_inter
-                                    gated_post_first = _cand_post_first
-                                    gated_use_gather = try_gather
-                                else:
-                                    _g_errs.append(
-                                        f"gemm_gated({g_mode_lbl},{_cand_act}): slower "
-                                        f"({gg_us:.0f}us>={base_fc1_us:.0f}us)"
-                                    )
-                            except Exception as exc:
-                                _g_errs.append(
-                                    f"gemm_gated(bench,{g_mode_lbl},{_cand_act}): {type(exc).__name__}: {exc}"
-                                )
-                        if (
-                            _cand_dg is not None
-                            and dgated_fn_ok is None
-                            and (epi_bundle is None or not epi_bundle.bwd_verified)
-                        ):
-                            dgated_fn_ok = _cand_dg
-                            dgated_concat = _cand_dg_concat
-                            dgated_use_gather = try_gather
-                    if gated_fn_ok is not None and best_g_us is not None:
-                        g_mode = "gather" if gated_use_gather else "plain"
-                        ilv = "ilv" if gated_interleaved else "cat"
-                        tags.append(f"fc1_gated={g_mode}_{ilv}({best_g_us:.0f}us<{base_fc1_us:.0f}us)")
-                else:
-                    _g_errs.append("fc1 not on quack direct")
-        except Exception as exc:
-            _g_errs.append(f"gemm_gated(init): {type(exc).__name__}: {exc}")
+    (
+        gated_fn_ok,
+        gated_act,
+        gated_concat,
+        gated_interleaved,
+        gated_post_first,
+        gated_use_gather,
+        dgated_fn_ok,
+        dgated_concat,
+        dgated_use_gather,
+        g_errs,
+    ) = _arbitrate_quack_gated_epilogues(ctx, epi_bundle, base_fc1_us, fc1_mode, dx2_mode, vm_bperm_ok, tags)
 
     return _QuackCaps(
         direct_fns=direct_fns,
@@ -2826,7 +3126,7 @@ def _select_quack_direct_caps(
         gemm_dgated_concat_layout=dgated_concat,
         gemm_dgated_use_gather=dgated_use_gather,
         epilogue_bundle=epi_bundle,
-        gated_probe_errors=tuple(dict.fromkeys(_g_errs)),
+        gated_probe_errors=tuple(dict.fromkeys(g_errs)),
         bench_summary=" | ".join(tags),
     )
 
@@ -3272,6 +3572,358 @@ def _discover_quack_geglu_activations() -> tuple[str, ...]:
     return tuple(ordered)
 
 
+def _unpack_gated_pre_post(
+    res: Any,
+    ref_pre_shape: tuple[int, ...],
+    ref_post_shape: tuple[int, ...],
+) -> tuple[torch.Tensor, torch.Tensor, bool] | None:
+    """Detect both ``(preact, postact)`` and ``(postact, preact)`` return orders by tensor shape."""
+    if not isinstance(res, tuple) or len(res) < 2:
+        return None
+    r0, r1 = res[0], res[1]
+    if not isinstance(r0, torch.Tensor) or not isinstance(r1, torch.Tensor):
+        return None
+    s0, s1 = tuple(r0.shape), tuple(r1.shape)
+    if s0 == ref_pre_shape and s1 == ref_post_shape:
+        return r0, r1, False
+    if s0 == ref_post_shape and s1 == ref_pre_shape:
+        return r1, r0, True
+    return None
+
+
+def _build_gated_probe_kwargs(
+    *,
+    act_name: str,
+    cu: torch.Tensor,
+    tok_idx: torch.Tensor,
+    lpt: torch.Tensor | None,
+    use_gather_a: bool,
+    has_bperm: bool,
+    concat_layout: tuple[str, ...] | None,
+    cfg: Any,
+    has_cfg: bool,
+    has_tuned: bool,
+) -> dict[str, Any]:
+    """Assemble keyword arguments for one ``gemm_gated`` probe call."""
+    kw: dict[str, Any] = {
+        "activation": act_name,
+        "store_preact": True,
+        "cu_seqlens_m": _as_i32(cu),
+    }
+    if use_gather_a:
+        kw["A_idx"] = _as_i32(tok_idx)
+    if has_bperm and lpt is not None:
+        kw["batch_idx_permute"] = _as_i32(lpt)
+    if concat_layout is not None:
+        kw["concat_layout"] = concat_layout
+    if cfg is not None and has_cfg:
+        kw["config"] = cfg
+        if has_tuned:
+            kw["tuned"] = False
+    return kw
+
+
+def _check_single_gated_probe_call(
+    gemm_gated_fn: Callable[..., Any],
+    a_in: torch.Tensor,
+    w1_in: torch.Tensor,
+    tok_long: torch.Tensor,
+    offs: torch.Tensor,
+    kw: dict[str, Any],
+    use_gather_a: bool,
+    tag: str,
+    errors: list[str],
+) -> tuple[torch.Tensor, bool, bool] | None:
+    """Verify one ``gemm_gated`` probe call and return ``(pre_out, cur_interleaved, cur_post_first)``."""
+    a_ref = a_in.index_select(0, tok_long) if use_gather_a else a_in
+    ref_pre = _grouped_mm_varlen_m_eager(a_ref, w1_in, offs)
+    ref_post = _geglu_tanh_fwd(ref_pre)
+    res = gemm_gated_fn(a_in, w1_in, **kw)
+    unpacked = _unpack_gated_pre_post(res, tuple(ref_pre.shape), tuple(ref_post.shape))
+    if unpacked is None:
+        got_desc = (
+            tuple(tuple(x.shape) if isinstance(x, torch.Tensor) else type(x).__name__ for x in res[:2])
+            if isinstance(res, tuple)
+            else type(res).__name__
+        )
+        errors.append(
+            f"{tag}: shape mismatch got={got_desc} vs pre={tuple(ref_pre.shape)} post={tuple(ref_post.shape)}"
+        )
+        return None
+    pre_out, post_out, cur_post_first = unpacked
+    if not torch.isfinite(post_out).all() or not torch.isfinite(pre_out).all():
+        errors.append(f"{tag}: non-finite output")
+        return None
+    post_diff = (post_out.float() - ref_post.float()).abs().max().item()
+    if post_diff > _QUACK_PROBE_ATOL:
+        errors.append(f"{tag}: post_out max_diff={post_diff:.4g} > {_QUACK_PROBE_ATOL}")
+        return None
+    # Check whether pre_out matches concatenated [gate, up] or interleaved [g0, u0, ...].
+    diff_concat = (pre_out.float() - ref_pre.float()).abs().max().item()
+    if diff_concat <= _QUACK_PROBE_ATOL:
+        return pre_out, False, cur_post_first
+    uninterleaved = torch.cat((pre_out[..., ::2], pre_out[..., 1::2]), dim=-1)
+    diff_inter = (uninterleaved.float() - ref_pre.float()).abs().max().item()
+    if diff_inter <= _QUACK_PROBE_ATOL:
+        return pre_out, True, cur_post_first
+    errors.append(f"{tag}: pre_out mismatch (cat={diff_concat:.4g}, ilv={diff_inter:.4g})")
+    return None
+
+
+def _check_gated_tanh_discrimination(
+    gemm_gated_fn: Callable[..., Any],
+    a_disc: torch.Tensor,
+    w1_disc: torch.Tensor,
+    ref_pre_disc: torch.Tensor,
+    ref_post_tanh_disc: torch.Tensor,
+    ref_post_erf_disc: torch.Tensor,
+    kw: dict[str, Any],
+    tag: str,
+    errors: list[str],
+) -> bool:
+    """Strictly verify tanh-approximate GeGLU (rejecting exact-erf GeGLU)."""
+    disc_res = gemm_gated_fn(a_disc, w1_disc, **kw)
+    disc_unpacked = _unpack_gated_pre_post(disc_res, tuple(ref_pre_disc.shape), tuple(ref_post_tanh_disc.shape))
+    if disc_unpacked is None:
+        errors.append(f"{tag}: tanh-check shape mismatch")
+        return False
+    _, post_disc, _ = disc_unpacked
+    diff_tanh = (post_disc.float() - ref_post_tanh_disc.float()).abs().max().item()
+    diff_erf = (post_disc.float() - ref_post_erf_disc.float()).abs().max().item()
+    if not torch.isfinite(post_disc).all() or diff_tanh > 1e-2 or (diff_erf < diff_tanh * 0.5 and diff_tanh > 2e-3):
+        errors.append(f"{tag}: non-tanh GeGLU mismatch (diff_tanh={diff_tanh:.4g}, diff_erf={diff_erf:.4g})")
+        return False
+    return True
+
+
+def _probe_single_gated_config(
+    gemm_gated_fn: Callable[..., Any],
+    *,
+    act_name: str,
+    concat_layout: tuple[str, ...] | None,
+    a_pair: list[torch.Tensor],
+    w1_pair: list[torch.Tensor],
+    a_disc: torch.Tensor,
+    w1_disc: torch.Tensor,
+    ref_pre_disc: torch.Tensor,
+    ref_post_tanh_disc: torch.Tensor,
+    ref_post_erf_disc: torch.Tensor,
+    cu: torch.Tensor,
+    offs: torch.Tensor,
+    tok_idx: torch.Tensor,
+    tok_long: torch.Tensor,
+    lpt: torch.Tensor | None,
+    use_gather_a: bool,
+    has_bperm: bool,
+    cfg: Any,
+    has_cfg: bool,
+    has_tuned: bool,
+    errors: list[str],
+) -> tuple[bool, bool, list[torch.Tensor]] | None:
+    """Run 2-call parity + tanh discrimination for one ``(act_name, concat_layout)`` candidate."""
+    tag = f"gemm_gated(act={act_name},concat={concat_layout},gather={use_gather_a})"
+    try:
+        interleaved_flag: bool | None = None
+        post_first_flag: bool | None = None
+        pre_pair: list[torch.Tensor] = []
+        for i in (0, 1):
+            kw = _build_gated_probe_kwargs(
+                act_name=act_name,
+                cu=cu,
+                tok_idx=tok_idx,
+                lpt=lpt,
+                use_gather_a=use_gather_a,
+                has_bperm=has_bperm,
+                concat_layout=concat_layout,
+                cfg=cfg,
+                has_cfg=has_cfg,
+                has_tuned=has_tuned,
+            )
+            checked = _check_single_gated_probe_call(
+                gemm_gated_fn, a_pair[i], w1_pair[i], tok_long, offs, kw, use_gather_a, tag, errors
+            )
+            if checked is None:
+                return None
+            pre_out, cur_interleaved, cur_post_first = checked
+            if interleaved_flag is None:
+                interleaved_flag = cur_interleaved
+            elif interleaved_flag != cur_interleaved:
+                errors.append(f"{tag}: inconsistent preact layout across calls")
+                return None
+            if post_first_flag is None:
+                post_first_flag = cur_post_first
+            elif post_first_flag != cur_post_first:
+                errors.append(f"{tag}: inconsistent return order across calls")
+                return None
+            pre_pair.append(pre_out)
+
+        if interleaved_flag is None or post_first_flag is None:
+            return None
+        disc_kw = _build_gated_probe_kwargs(
+            act_name=act_name,
+            cu=cu,
+            tok_idx=tok_idx,
+            lpt=lpt,
+            use_gather_a=use_gather_a,
+            has_bperm=has_bperm,
+            concat_layout=concat_layout,
+            cfg=cfg,
+            has_cfg=has_cfg,
+            has_tuned=has_tuned,
+        )
+        if not _check_gated_tanh_discrimination(
+            gemm_gated_fn, a_disc, w1_disc, ref_pre_disc, ref_post_tanh_disc, ref_post_erf_disc, disc_kw, tag, errors
+        ):
+            return None
+        return interleaved_flag, post_first_flag, pre_pair
+    except Exception as exc:
+        errors.append(f"{tag}: {type(exc).__name__}: {exc}")
+        return None
+
+
+def _check_single_dgated_probe_call(
+    gemm_dgated_fn: Callable[..., Any],
+    do_in: torch.Tensor,
+    w2t_in: torch.Tensor,
+    pre_in: torch.Tensor,
+    s_in: torch.Tensor,
+    *,
+    matched_act: str,
+    matched_interleaved: bool,
+    dg_layout: tuple[str, ...] | None,
+    cu: torch.Tensor,
+    offs: torch.Tensor,
+    tok_idx: torch.Tensor,
+    tok_long: torch.Tensor,
+    lpt: torch.Tensor | None,
+    use_gather_a: bool,
+    dg_has_bperm: bool,
+    dg_tag: str,
+    errors: list[str],
+) -> bool:
+    """Verify one ``gemm_dgated`` call reproduces all three SonicMoE adjoint outputs within tolerance."""
+    do_ref = do_in.index_select(0, tok_long) if use_gather_a else do_in
+    da_ref = _grouped_mm_varlen_m_eager(do_ref, w2t_in, offs)
+    dh_ref, ds_ref, ap_ref = _geglu_tanh_bwd_ds_aprime(
+        pre_in,
+        da_ref,
+        s_in,
+        compute_ds=True,
+        compute_aprime=True,
+        preact_interleaved=matched_interleaved,
+    )
+    dg_kw: dict[str, Any] = {
+        "activation": matched_act,
+        "cu_seqlens_m": _as_i32(cu),
+        "colvec_scale": s_in,
+        "colvec_reduce": True,
+    }
+    if use_gather_a:
+        dg_kw["A_idx"] = _as_i32(tok_idx)
+    if dg_has_bperm and lpt is not None:
+        dg_kw["batch_idx_permute"] = _as_i32(lpt)
+    if dg_layout is not None:
+        dg_kw["concat_layout"] = dg_layout
+    dg_res = gemm_dgated_fn(do_in, w2t_in, pre_in, **dg_kw)
+    if not isinstance(dg_res, tuple) or len(dg_res) < 3:
+        errors.append(f"{dg_tag}: unexpected return type")
+        return False
+    dh_got, ap_got, ds_got = dg_res[0], dg_res[1], dg_res[2]
+    shapes_ok = (
+        isinstance(dh_got, torch.Tensor)
+        and isinstance(ap_got, torch.Tensor)
+        and isinstance(ds_got, torch.Tensor)
+        and tuple(dh_got.shape) == tuple(dh_ref.shape)
+        and tuple(ap_got.shape) == tuple(ap_ref.shape)
+        and tuple(ds_got.reshape(-1).shape) == tuple(ds_ref.shape)
+    )
+    if not shapes_ok:
+        errors.append(f"{dg_tag}: adjoint parity/shape mismatch")
+        return False
+    values_ok = (
+        torch.isfinite(dh_got).all()
+        and torch.isfinite(ap_got).all()
+        and torch.isfinite(ds_got).all()
+        and (dh_got.float() - dh_ref.float()).abs().max().item() <= _QUACK_PROBE_ATOL
+        and (ap_got.float() - ap_ref.float()).abs().max().item() <= _QUACK_PROBE_ATOL
+        and (ds_got.reshape(-1).float() - ds_ref.float()).abs().max().item() <= _QUACK_PROBE_ATOL
+    )
+    if not values_ok:
+        errors.append(f"{dg_tag}: adjoint parity/shape mismatch")
+        return False
+    return True
+
+
+def _probe_quack_dgated_backward(
+    gemm_dgated_fn: Callable[..., Any] | None,
+    *,
+    matched_act: str,
+    matched_interleaved: bool,
+    matched_pre_pair: list[torch.Tensor],
+    device: torch.device,
+    dtype: torch.dtype,
+    gen: torch.Generator,
+    n_tok: int,
+    k_dim: int,
+    m_dim: int,
+    num_e: int,
+    cu: torch.Tensor,
+    offs: torch.Tensor,
+    tok_idx: torch.Tensor,
+    tok_long: torch.Tensor,
+    lpt: torch.Tensor | None,
+    use_gather_a: bool,
+    errors: list[str],
+) -> tuple[Callable[..., Any] | None, tuple[str, ...] | None]:
+    """Probe optional backward ``gemm_dgated`` against all three SonicMoE adjoint outputs across 2 calls."""
+    if gemm_dgated_fn is None or len(matched_pre_pair) != 2:
+        return None, None
+    dg_names, dg_var_kw = _inspect_fn_kwargs(gemm_dgated_fn)
+    has_dg_scale = dg_var_kw or ("colvec_scale" in dg_names and "colvec_reduce" in dg_names)
+    if not has_dg_scale:
+        errors.append("gemm_dgated: missing colvec_scale/colvec_reduce")
+        return None, None
+    dg_has_concat = dg_var_kw or "concat_layout" in dg_names
+    dg_has_bperm = dg_var_kw or "batch_idx_permute" in dg_names
+    dg_layouts: list[tuple[str, ...] | None] = [("D",), ("C", "D"), None] if dg_has_concat else [None]
+    do_pair = [
+        torch.randn((n_tok if use_gather_a else 48, k_dim), device=device, dtype=dtype, generator=gen) * 0.1
+        for _ in range(2)
+    ]
+    w2t_pair = [torch.randn((num_e, k_dim, m_dim), device=device, dtype=dtype, generator=gen) * 0.1 for _ in range(2)]
+    s_pair = [torch.rand((48,), device=device, dtype=torch.float32, generator=gen) * 0.5 + 0.1 for _ in range(2)]
+    for dg_layout in dg_layouts:
+        dg_tag = f"gemm_dgated(act={matched_act},concat={dg_layout})"
+        try:
+            ok_dg = all(
+                _check_single_dgated_probe_call(
+                    gemm_dgated_fn,
+                    do_pair[i],
+                    w2t_pair[i],
+                    matched_pre_pair[i],
+                    s_pair[i],
+                    matched_act=matched_act,
+                    matched_interleaved=matched_interleaved,
+                    dg_layout=dg_layout,
+                    cu=cu,
+                    offs=offs,
+                    tok_idx=tok_idx,
+                    tok_long=tok_long,
+                    lpt=lpt,
+                    use_gather_a=use_gather_a,
+                    dg_has_bperm=dg_has_bperm,
+                    dg_tag=dg_tag,
+                    errors=errors,
+                )
+                for i in (0, 1)
+            )
+            if ok_dg:
+                return gemm_dgated_fn, dg_layout
+        except Exception as exc:
+            errors.append(f"{dg_tag}: {type(exc).__name__}: {exc}")
+    return None, None
+
+
 def _probe_quack_gated_epilogue(
     gemm_gated_fn: Callable[..., Any] | None,
     gemm_dgated_fn: Callable[..., Any] | None,
@@ -3349,237 +4001,62 @@ def _probe_quack_gated_epilogue(
     matched_post_first = False
     matched_pre_pair: list[torch.Tensor] = []
 
-    def _unpack_pre_post(
-        res: Any,
-        ref_pre_shape: tuple[int, ...],
-        ref_post_shape: tuple[int, ...],
-    ) -> tuple[torch.Tensor, torch.Tensor, bool] | None:
-        if not isinstance(res, tuple) or len(res) < 2:
-            return None
-        r0, r1 = res[0], res[1]
-        if not isinstance(r0, torch.Tensor) or not isinstance(r1, torch.Tensor):
-            return None
-        s0, s1 = tuple(r0.shape), tuple(r1.shape)
-        if s0 == ref_pre_shape and s1 == ref_post_shape:
-            return r0, r1, False
-        if s0 == ref_post_shape and s1 == ref_pre_shape:
-            return r1, r0, True
-        return None
-
     for act_name in act_candidates:
         for concat_layout in layout_candidates:
-            tag = f"gemm_gated(act={act_name},concat={concat_layout},gather={use_gather_a})"
-            try:
-                interleaved_flag: bool | None = None
-                post_first_flag: bool | None = None
-                pre_pair: list[torch.Tensor] = []
-                ok = True
-                for i in (0, 1):
-                    a_in = a_pair[i]
-                    w1_in = w1_pair[i]
-                    a_ref = a_in.index_select(0, tok_long) if use_gather_a else a_in
-                    ref_pre = _grouped_mm_varlen_m_eager(a_ref, w1_in, offs)
-                    ref_post = _geglu_tanh_fwd(ref_pre)
-
-                    kw: dict[str, Any] = {
-                        "activation": act_name,
-                        "store_preact": True,
-                        "cu_seqlens_m": _as_i32(cu),
-                    }
-                    if use_gather_a:
-                        kw["A_idx"] = _as_i32(tok_idx)
-                    if has_bperm and lpt is not None:
-                        kw["batch_idx_permute"] = _as_i32(lpt)
-                    if concat_layout is not None:
-                        kw["concat_layout"] = concat_layout
-                    if cfg is not None and has_cfg:
-                        kw["config"] = cfg
-                        if has_tuned:
-                            kw["tuned"] = False
-                    res = gemm_gated_fn(a_in, w1_in, **kw)
-                    unpacked = _unpack_pre_post(res, tuple(ref_pre.shape), tuple(ref_post.shape))
-                    if unpacked is None:
-                        got_desc = (
-                            tuple(tuple(x.shape) if isinstance(x, torch.Tensor) else type(x).__name__ for x in res[:2])
-                            if isinstance(res, tuple)
-                            else type(res).__name__
-                        )
-                        errors.append(
-                            f"{tag}: shape mismatch got={got_desc} vs pre={tuple(ref_pre.shape)} "
-                            f"post={tuple(ref_post.shape)}"
-                        )
-                        ok = False
-                        break
-                    pre_out, post_out, cur_post_first = unpacked
-                    if not torch.isfinite(post_out).all() or not torch.isfinite(pre_out).all():
-                        errors.append(f"{tag}: non-finite output")
-                        ok = False
-                        break
-                    post_diff = (post_out.float() - ref_post.float()).abs().max().item()
-                    if post_diff > _QUACK_PROBE_ATOL:
-                        errors.append(f"{tag}: post_out max_diff={post_diff:.4g} > {_QUACK_PROBE_ATOL}")
-                        ok = False
-                        break
-                    # Check whether pre_out matches concatenated [gate, up] or interleaved [g0, u0, ...].
-                    diff_concat = (pre_out.float() - ref_pre.float()).abs().max().item()
-                    if diff_concat <= _QUACK_PROBE_ATOL:
-                        cur_interleaved = False
-                    else:
-                        uninterleaved = torch.cat((pre_out[..., ::2], pre_out[..., 1::2]), dim=-1)
-                        diff_inter = (uninterleaved.float() - ref_pre.float()).abs().max().item()
-                        if diff_inter <= _QUACK_PROBE_ATOL:
-                            cur_interleaved = True
-                        else:
-                            errors.append(f"{tag}: pre_out mismatch (cat={diff_concat:.4g}, ilv={diff_inter:.4g})")
-                            ok = False
-                            break
-                    if interleaved_flag is None:
-                        interleaved_flag = cur_interleaved
-                    elif interleaved_flag != cur_interleaved:
-                        errors.append(f"{tag}: inconsistent preact layout across calls")
-                        ok = False
-                        break
-                    if post_first_flag is None:
-                        post_first_flag = cur_post_first
-                    elif post_first_flag != cur_post_first:
-                        errors.append(f"{tag}: inconsistent return order across calls")
-                        ok = False
-                        break
-                    pre_pair.append(pre_out)
-
-                if ok and interleaved_flag is not None and post_first_flag is not None:
-                    # Strictly verify tanh-approximate GeGLU (reject exact-erf GeGLU!).
-                    disc_kw: dict[str, Any] = {
-                        "activation": act_name,
-                        "store_preact": True,
-                        "cu_seqlens_m": _as_i32(cu),
-                    }
-                    if use_gather_a:
-                        disc_kw["A_idx"] = _as_i32(tok_idx)
-                    if has_bperm and lpt is not None:
-                        disc_kw["batch_idx_permute"] = _as_i32(lpt)
-                    if concat_layout is not None:
-                        disc_kw["concat_layout"] = concat_layout
-                    if cfg is not None and has_cfg:
-                        disc_kw["config"] = cfg
-                        if has_tuned:
-                            disc_kw["tuned"] = False
-                    disc_res = gemm_gated_fn(a_disc, w1_disc, **disc_kw)
-                    disc_unpacked = _unpack_pre_post(
-                        disc_res, tuple(ref_pre_disc.shape), tuple(ref_post_tanh_disc.shape)
-                    )
-                    if disc_unpacked is None:
-                        errors.append(f"{tag}: tanh-check shape mismatch")
-                        continue
-                    _, post_disc, _ = disc_unpacked
-                    diff_tanh = (post_disc.float() - ref_post_tanh_disc.float()).abs().max().item()
-                    diff_erf = (post_disc.float() - ref_post_erf_disc.float()).abs().max().item()
-                    if (
-                        not torch.isfinite(post_disc).all()
-                        or diff_tanh > 1e-2
-                        or (diff_erf < diff_tanh * 0.5 and diff_tanh > 2e-3)
-                    ):
-                        errors.append(
-                            f"{tag}: non-tanh GeGLU mismatch (diff_tanh={diff_tanh:.4g}, diff_erf={diff_erf:.4g})"
-                        )
-                        continue
-                    matched_act = act_name
-                    matched_concat = concat_layout
-                    matched_interleaved = interleaved_flag
-                    matched_post_first = post_first_flag
-                    matched_pre_pair = pre_pair
-                    break
-            except Exception as exc:
-                errors.append(f"{tag}: {type(exc).__name__}: {exc}")
+            matched = _probe_single_gated_config(
+                gemm_gated_fn,
+                act_name=act_name,
+                concat_layout=concat_layout,
+                a_pair=a_pair,
+                w1_pair=w1_pair,
+                a_disc=a_disc,
+                w1_disc=w1_disc,
+                ref_pre_disc=ref_pre_disc,
+                ref_post_tanh_disc=ref_post_tanh_disc,
+                ref_post_erf_disc=ref_post_erf_disc,
+                cu=cu,
+                offs=offs,
+                tok_idx=tok_idx,
+                tok_long=tok_long,
+                lpt=lpt,
+                use_gather_a=use_gather_a,
+                has_bperm=has_bperm,
+                cfg=cfg,
+                has_cfg=has_cfg,
+                has_tuned=has_tuned,
+                errors=errors,
+            )
+            if matched is not None:
+                matched_interleaved, matched_post_first, matched_pre_pair = matched
+                matched_act = act_name
+                matched_concat = concat_layout
+                break
         if matched_act is not None:
             break
 
     if matched_act is None or matched_interleaved is None:
         return None, "geglu", None, False, False, None, None
 
-    # Optional backward gemm_dgated probe: only activates if it reproduces ALL THREE SonicMoE adjoint outputs
-    # (dH in Gemma 4 concatenated [dgate, dup], fp32 ds, and A_prime) within _QUACK_PROBE_ATOL across 2 calls.
-    dgated_ok: Callable[..., Any] | None = None
-    dgated_concat: tuple[str, ...] | None = None
-    if gemm_dgated_fn is not None and len(matched_pre_pair) == 2:
-        dg_names, dg_var_kw = _inspect_fn_kwargs(gemm_dgated_fn)
-        has_dg_scale = dg_var_kw or ("colvec_scale" in dg_names and "colvec_reduce" in dg_names)
-        if not has_dg_scale:
-            errors.append("gemm_dgated: missing colvec_scale/colvec_reduce")
-        else:
-            dg_has_concat = dg_var_kw or "concat_layout" in dg_names
-            dg_has_bperm = dg_var_kw or "batch_idx_permute" in dg_names
-            dg_layouts: list[tuple[str, ...] | None] = [("D",), ("C", "D"), None] if dg_has_concat else [None]
-            do_pair = [
-                torch.randn((n_tok if use_gather_a else 48, k_dim), device=device, dtype=dtype, generator=gen) * 0.1
-                for _ in range(2)
-            ]
-            w2t_pair = [
-                torch.randn((num_e, k_dim, m_dim), device=device, dtype=dtype, generator=gen) * 0.1 for _ in range(2)
-            ]
-            s_pair = [
-                torch.rand((48,), device=device, dtype=torch.float32, generator=gen) * 0.5 + 0.1 for _ in range(2)
-            ]
-            for dg_layout in dg_layouts:
-                dg_tag = f"gemm_dgated(act={matched_act},concat={dg_layout})"
-                try:
-                    ok_dg = True
-                    for i in (0, 1):
-                        do_in = do_pair[i]
-                        w2t_in = w2t_pair[i]
-                        pre_in = matched_pre_pair[i]
-                        s_in = s_pair[i]
-                        do_ref = do_in.index_select(0, tok_long) if use_gather_a else do_in
-                        da_ref = _grouped_mm_varlen_m_eager(do_ref, w2t_in, offs)
-                        dh_ref, ds_ref, ap_ref = _geglu_tanh_bwd_ds_aprime(
-                            pre_in,
-                            da_ref,
-                            s_in,
-                            compute_ds=True,
-                            compute_aprime=True,
-                            preact_interleaved=matched_interleaved,
-                        )
-                        dg_kw: dict[str, Any] = {
-                            "activation": matched_act,
-                            "cu_seqlens_m": _as_i32(cu),
-                            "colvec_scale": s_in,
-                            "colvec_reduce": True,
-                        }
-                        if use_gather_a:
-                            dg_kw["A_idx"] = _as_i32(tok_idx)
-                        if dg_has_bperm and lpt is not None:
-                            dg_kw["batch_idx_permute"] = _as_i32(lpt)
-                        if dg_layout is not None:
-                            dg_kw["concat_layout"] = dg_layout
-                        dg_res = gemm_dgated_fn(do_in, w2t_in, pre_in, **dg_kw)
-                        if not isinstance(dg_res, tuple) or len(dg_res) < 3:
-                            errors.append(f"{dg_tag}: unexpected return type")
-                            ok_dg = False
-                            break
-                        dh_got, ap_got, ds_got = dg_res[0], dg_res[1], dg_res[2]
-                        if (
-                            not isinstance(dh_got, torch.Tensor)
-                            or not isinstance(ap_got, torch.Tensor)
-                            or not isinstance(ds_got, torch.Tensor)
-                            or tuple(dh_got.shape) != tuple(dh_ref.shape)
-                            or tuple(ap_got.shape) != tuple(ap_ref.shape)
-                            or tuple(ds_got.reshape(-1).shape) != tuple(ds_ref.shape)
-                            or not torch.isfinite(dh_got).all()
-                            or not torch.isfinite(ap_got).all()
-                            or not torch.isfinite(ds_got).all()
-                            or (dh_got.float() - dh_ref.float()).abs().max().item() > _QUACK_PROBE_ATOL
-                            or (ap_got.float() - ap_ref.float()).abs().max().item() > _QUACK_PROBE_ATOL
-                            or (ds_got.reshape(-1).float() - ds_ref.float()).abs().max().item() > _QUACK_PROBE_ATOL
-                        ):
-                            errors.append(f"{dg_tag}: adjoint parity/shape mismatch")
-                            ok_dg = False
-                            break
-                    if ok_dg:
-                        dgated_ok = gemm_dgated_fn
-                        dgated_concat = dg_layout
-                        break
-                except Exception as exc:
-                    errors.append(f"{dg_tag}: {type(exc).__name__}: {exc}")
+    dgated_ok, dgated_concat = _probe_quack_dgated_backward(
+        gemm_dgated_fn,
+        matched_act=matched_act,
+        matched_interleaved=matched_interleaved,
+        matched_pre_pair=matched_pre_pair,
+        device=device,
+        dtype=dtype,
+        gen=gen,
+        n_tok=n_tok,
+        k_dim=k_dim,
+        m_dim=m_dim,
+        num_e=num_e,
+        cu=cu,
+        offs=offs,
+        tok_idx=tok_idx,
+        tok_long=tok_long,
+        lpt=lpt,
+        use_gather_a=use_gather_a,
+        errors=errors,
+    )
 
     return (
         gemm_gated_fn,
