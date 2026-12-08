@@ -332,3 +332,7 @@ def test_adamw_bf16_deferred_divisor_bit_exact_and_staging_pool_reuse(monkeypatc
         hp_view = packed[hp_off_i64 : hp_off_i64 + hp_i64].view(torch.float32)
         assert idx_view.data_ptr() % 16 == 0, f"k={k}: index view misaligned"
         assert hp_view.data_ptr() % 16 == 0, f"k={k}: hparams view misaligned"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -19,6 +19,11 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 import halo.models.tape_sac as ts
 from halo.distributed.expert_parallel.families.nemotron_training import get_world_max_reducer
 from halo.kernels.fused_relu2 import fused_relu2
+from halo.kernels.saved_tensor_replay import (
+    register_tape_sac_replay,
+    replay_rms_norm,
+    tape_sac_tier1_region,
+)
 from halo.models.tape_sac import (
     TIER_0,
     TIER_1,
@@ -28,10 +33,7 @@ from halo.models.tape_sac import (
     TapeSACController,
     TapeSACOffloadEngine,
     available_activation_budget,
-    register_tape_sac_replay,
-    replay_rms_norm,
     solve_tape_sac_policy,
-    tape_sac_tier1_region,
 )
 
 GIB = 1024**3

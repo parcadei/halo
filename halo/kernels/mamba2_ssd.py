@@ -1587,17 +1587,17 @@ if triton is not None and tl is not None:
             tl.store(dD_out_ptr + h, dd_acc.to(dD_out_ptr.dtype.element_ty))
 
 
-_DUMMY_I32_CACHE: dict[torch.device, torch.Tensor] = {}
+_dummy_i32_cache: dict[torch.device, torch.Tensor] = {}
 
 
 def _get_dummy_i32(device: torch.device) -> torch.Tensor:
     """Return a reusable 1-element int32 placeholder on ``device`` (avoiding per-layer dummy allocations)."""
     if device.type == "cuda" and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
         return torch.empty((1,), device=device, dtype=torch.int32)
-    buf = _DUMMY_I32_CACHE.get(device)
+    buf = _dummy_i32_cache.get(device)
     if buf is None:
         buf = torch.zeros((1,), device=device, dtype=torch.int32)
-        _DUMMY_I32_CACHE[device] = buf
+        _dummy_i32_cache[device] = buf
     return buf
 
 

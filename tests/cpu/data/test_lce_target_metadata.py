@@ -5,10 +5,12 @@ import torch
 import torch.nn.functional as F
 
 from halo.data.collators.target_metadata import (
-    LCE_VALID_INDICES_KEY,
-    LCE_VALID_TARGETS_KEY,
     LCELabelMetadataCollator,
     add_lce_target_metadata,
+)
+from halo.kernels.lce_targets import (
+    LCE_VALID_INDICES_KEY,
+    LCE_VALID_TARGETS_KEY,
 )
 
 

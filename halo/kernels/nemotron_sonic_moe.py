@@ -2090,14 +2090,14 @@ def get_quack_caps(device: torch.device, dtype: torch.dtype) -> QuackCaps:
     return caps
 
 
-_CU_LPT_STRUCT_CACHE: dict[int, Callable[..., None]] = {}
+_cu_lpt_struct_cache: dict[int, Callable[..., None]] = {}
 
 
 def _cu_lpt_pack_into(total_i32: int) -> Callable[..., None]:
-    packer = _CU_LPT_STRUCT_CACHE.get(total_i32)
+    packer = _cu_lpt_struct_cache.get(total_i32)
     if packer is None:
         packer = struct.Struct(f"={total_i32}i").pack_into
-        _CU_LPT_STRUCT_CACHE[total_i32] = packer
+        _cu_lpt_struct_cache[total_i32] = packer
     return packer
 
 
@@ -2145,7 +2145,7 @@ class _CuLptStagingPool:
         return slot
 
 
-_CU_LPT_STAGING_POOLS: dict[torch.device, _CuLptStagingPool] = {}
+_cu_lpt_staging_pools: dict[torch.device, _CuLptStagingPool] = {}
 
 
 def _build_cu_and_lpt(offs_i32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -2209,10 +2209,10 @@ def _build_cu_and_lpt_fast(
 
     packed, cu_len, lpt_off, total_i32 = _pack_cu_and_lpt_i32(counts)
 
-    pool = _CU_LPT_STAGING_POOLS.get(device)
+    pool = _cu_lpt_staging_pools.get(device)
     if pool is None:
         pool = _CuLptStagingPool(device)
-        _CU_LPT_STAGING_POOLS[device] = pool
+        _cu_lpt_staging_pools[device] = pool
     slot = pool.acquire()
     _cu_lpt_pack_into(total_i32)(slot._pinned_mv, 0, *packed)
     # Copy into an independent tiny device buffer so subsequent layers in the same forward never overwrite saved
@@ -2601,9 +2601,7 @@ def _sonic_expert_fwd(
         if fp8_fc2:
             return u, sm90_fp8_grouped_mm(u, w2, offs_i32, relu2=True)
         a = fused_relu2_fwd(u)
-    return u, _sonic_varlen_m_gemm(
-        a, w2, offs_i32, cu_offs, lpt_perm, caps, scratch_slot="y_exp", op_kind="fc2"
-    )
+    return u, _sonic_varlen_m_gemm(a, w2, offs_i32, cu_offs, lpt_perm, caps, scratch_slot="y_exp", op_kind="fc2")
 
 
 def _sonic_bwd_da_and_relu2(

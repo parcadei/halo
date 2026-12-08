@@ -50,6 +50,11 @@ from halo.kernels.nemotron_sonic_moe import (
     split_sandwich_enabled,
     warm_nemotron_sonic_moe_kernels,
 )
+from halo.kernels.saved_tensor_replay import (
+    register_tape_sac_replay,
+    replay_rms_norm,
+    tape_sac_tier1_region,
+)
 from halo.models import tape_sac
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass, patch_layer_forward
@@ -63,9 +68,6 @@ from halo.models.tape_sac import (
     TIER_F,
     TIER_OFFLOAD,
     TapeSACController,
-    register_tape_sac_replay,
-    replay_rms_norm,
-    tape_sac_tier1_region,
 )
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters

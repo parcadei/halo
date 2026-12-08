@@ -1391,3 +1391,7 @@ def test_cu_lpt_packed_alignment_and_quack_metadata_16b_guard():
     assert mode == "store_preact_return"
     assert pass_tuned is True
     assert supports_bperm is False
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
