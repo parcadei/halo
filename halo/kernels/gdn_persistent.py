@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import math
 import weakref
@@ -212,12 +213,10 @@ def choose_gdn_max_chunks_per_part(
         return max(1, int(max_chunks_per_part))
     env_override = env_str("HALO_GDN_MAX_CHUNKS_PER_PART")
     if env_override:
-        try:
+        with contextlib.suppress(ValueError):
             parsed = int(env_override.strip())
             if parsed > 0:
                 return parsed
-        except ValueError:
-            pass
     if num_v_heads is None or head_v_dim is None or device.type != "cuda":
         return _GDN_DEFAULT_MAX_CHUNKS_PER_PART
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()

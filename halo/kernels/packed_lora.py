@@ -76,12 +76,10 @@ def sc_lora_enabled() -> bool:
 def _sc_lora_max_p() -> float:
     raw = env_str("HALO_SC_LORA_MAX_P")
     if raw is not None:
-        try:
+        with contextlib.suppress(ValueError):
             val = float(raw.strip())
             if 0.0 < val < 1.0:
                 return val
-        except ValueError:
-            pass
     return _SC_LORA_DEFAULT_MAX_P
 
 
@@ -267,12 +265,14 @@ def _resolve_compute_dtype(x: torch.Tensor, base_weight: torch.Tensor) -> torch.
     return base_weight.dtype
 
 
-def _resolve_fusable_lora(
-    module: nn.Module, x: torch.Tensor
-) -> tuple[nn.Linear, nn.Linear, nn.Linear, float, float, bool, torch.dtype] | None:
+def _has_hooks_or_forward_override(module: nn.Module) -> bool:
+    return _has_module_hooks(module) or "forward" in module.__dict__
+
+
+def _resolve_single_active_adapter(module: nn.Module) -> Any | None:
     if type(module) not in _LORA_LINEAR_TYPES:
         return None
-    if _has_module_hooks(module) or "forward" in module.__dict__:
+    if _has_hooks_or_forward_override(module):
         return None
     if getattr(module, "disable_adapters", False) or getattr(module, "merged", False):
         return None
@@ -292,66 +292,103 @@ def _resolve_fusable_lora(
     lora_mag = getattr(module, "lora_magnitude_vector", None)
     if lora_mag and adapter in lora_mag:
         return None
+    return adapter
 
+
+def _lora_tensors_local_and_frozen(
+    x: torch.Tensor,
+    base_w: torch.Tensor,
+    base_b: torch.Tensor | None,
+    a_w: torch.Tensor,
+    b_w: torch.Tensor,
+) -> bool:
+    return (
+        not base_w.requires_grad
+        and (base_b is None or (not base_b.requires_grad and not _is_dtensor(base_b)))
+        and not _is_dtensor(x)
+        and not _is_dtensor(base_w)
+        and not _is_dtensor(a_w)
+        and not _is_dtensor(b_w)
+    )
+
+
+def _lora_tensors_shapes_devices_dtypes_valid(
+    x: torch.Tensor,
+    base_w: torch.Tensor,
+    base_b: torch.Tensor | None,
+    a_w: torch.Tensor,
+    b_w: torch.Tensor,
+    in_features: int,
+    out_features: int,
+    rank: int,
+) -> bool:
+    return (
+        x.ndim >= 2
+        and x.shape[-1] == in_features
+        and base_w.shape == (out_features, in_features)
+        and a_w.shape == (rank, in_features)
+        and b_w.shape == (out_features, rank)
+        and x.dtype in _FUSED_DTYPES
+        and base_w.device == x.device
+        and (base_b is None or (base_b.device == x.device and base_b.dtype in _FUSED_DTYPES))
+        and a_w.device == x.device
+        and b_w.device == x.device
+        and a_w.dtype in _FUSED_DTYPES
+        and b_w.dtype in _FUSED_DTYPES
+        and (x.is_cuda or x.dtype == base_w.dtype)
+    )
+
+
+def _try_resolve_cached_lora(
+    module: nn.Module, adapter: Any, x: torch.Tensor
+) -> tuple[bool, tuple[nn.Linear, nn.Linear, nn.Linear, float, float, bool, torch.dtype] | None]:
     cache = getattr(module, _FAST_CACHE_ATTR, None)
-    if cache is not None and cache[0] == adapter:
-        _, base_layer, lora_a, lora_b, dropout, is_dropout_mod, scaling, in_features, out_features, rank = cache
-        base_w = base_layer.weight
-        base_b = base_layer.bias
-        a_w = lora_a.weight
-        b_w = lora_b.weight
-        if (
-            getattr(module, "base_layer", None) is base_layer
-            and module.lora_A._modules.get(adapter) is lora_a
-            and module.lora_B._modules.get(adapter) is lora_b
-            and module.lora_dropout._modules.get(adapter) is dropout
-            and module.scaling.get(adapter) == scaling
-            and not (
-                _has_module_hooks(base_layer)
-                or "forward" in base_layer.__dict__
-                or _has_module_hooks(lora_a)
-                or "forward" in lora_a.__dict__
-                or _has_module_hooks(lora_b)
-                or "forward" in lora_b.__dict__
-                or _has_module_hooks(dropout)
-                or "forward" in dropout.__dict__
-            )
-            and not base_w.requires_grad
-            and (base_b is None or (not base_b.requires_grad and not _is_dtensor(base_b)))
-            and lora_a.bias is None
-            and lora_b.bias is None
-            and not _is_dtensor(x)
-            and not _is_dtensor(base_w)
-            and not _is_dtensor(a_w)
-            and not _is_dtensor(b_w)
-            and x.ndim >= 2
-            and x.shape[-1] == in_features
-            and base_w.shape == (out_features, in_features)
-            and a_w.shape == (rank, in_features)
-            and b_w.shape == (out_features, rank)
-            and x.dtype in _FUSED_DTYPES
-            and base_w.device == x.device
-            and (base_b is None or (base_b.device == x.device and base_b.dtype in _FUSED_DTYPES))
-            and a_w.device == x.device
-            and b_w.device == x.device
-            and a_w.dtype in _FUSED_DTYPES
-            and b_w.dtype in _FUSED_DTYPES
-            and (x.is_cuda or x.dtype == base_w.dtype)
-        ):
-            if is_dropout_mod:
-                dropout_p = float(dropout.p)
-                if not 0.0 <= dropout_p < 1.0:
-                    return None
-                drop_training = bool(dropout.training)
-            else:
-                dropout_p = 0.0
-                drop_training = False
-            compute_dtype = _resolve_compute_dtype(x, base_w)
-            if compute_dtype is None:
-                return None
-            return base_layer, lora_a, lora_b, scaling, dropout_p, drop_training, compute_dtype
-        setattr(module, _FAST_CACHE_ATTR, None)
+    if cache is None or cache[0] != adapter:
+        return False, None
+    _, base_layer, lora_a, lora_b, dropout, is_dropout_mod, scaling, in_features, out_features, rank = cache
+    base_w = base_layer.weight
+    base_b = base_layer.bias
+    a_w = lora_a.weight
+    b_w = lora_b.weight
+    submodules_valid = (
+        getattr(module, "base_layer", None) is base_layer
+        and module.lora_A._modules.get(adapter) is lora_a
+        and module.lora_B._modules.get(adapter) is lora_b
+        and module.lora_dropout._modules.get(adapter) is dropout
+        and module.scaling.get(adapter) == scaling
+        and not (
+            _has_hooks_or_forward_override(base_layer)
+            or _has_hooks_or_forward_override(lora_a)
+            or _has_hooks_or_forward_override(lora_b)
+            or _has_hooks_or_forward_override(dropout)
+        )
+        and lora_a.bias is None
+        and lora_b.bias is None
+    )
+    if (
+        submodules_valid
+        and _lora_tensors_local_and_frozen(x, base_w, base_b, a_w, b_w)
+        and _lora_tensors_shapes_devices_dtypes_valid(x, base_w, base_b, a_w, b_w, in_features, out_features, rank)
+    ):
+        if is_dropout_mod:
+            dropout_p = float(dropout.p)
+            if not 0.0 <= dropout_p < 1.0:
+                return True, None
+            drop_training = bool(dropout.training)
+        else:
+            dropout_p = 0.0
+            drop_training = False
+        compute_dtype = _resolve_compute_dtype(x, base_w)
+        if compute_dtype is None:
+            return True, None
+        return True, (base_layer, lora_a, lora_b, scaling, dropout_p, drop_training, compute_dtype)
+    setattr(module, _FAST_CACHE_ATTR, None)
+    return False, None
 
+
+def _extract_lora_submodules(
+    module: nn.Module, adapter: Any
+) -> tuple[nn.Linear, nn.Linear, nn.Linear, nn.Module, Any] | None:
     lora_a_map = getattr(module, "lora_A", None)
     lora_b_map = getattr(module, "lora_B", None)
     dropout_map = getattr(module, "lora_dropout", None)
@@ -369,7 +406,7 @@ def _resolve_fusable_lora(
         return None
 
     base_layer = module.get_base_layer() if hasattr(module, "get_base_layer") else getattr(module, "base_layer", None)
-    if type(base_layer) is not nn.Linear or "forward" in base_layer.__dict__ or _has_module_hooks(base_layer):
+    if type(base_layer) is not nn.Linear or _has_hooks_or_forward_override(base_layer):
         return None
     if base_layer.weight.requires_grad:
         return None
@@ -379,32 +416,35 @@ def _resolve_fusable_lora(
     lora_a = lora_a_map[adapter]
     lora_b = lora_b_map[adapter]
     dropout = dropout_map[adapter]
-    if type(lora_a) is not nn.Linear or "forward" in lora_a.__dict__ or _has_module_hooks(lora_a):
+    if type(lora_a) is not nn.Linear or _has_hooks_or_forward_override(lora_a):
         return None
-    if type(lora_b) is not nn.Linear or "forward" in lora_b.__dict__ or _has_module_hooks(lora_b):
+    if type(lora_b) is not nn.Linear or _has_hooks_or_forward_override(lora_b):
         return None
     if lora_a.bias is not None or lora_b.bias is not None:
         return None
-    if "forward" in dropout.__dict__ or _has_module_hooks(dropout):
+    if _has_hooks_or_forward_override(dropout):
         return None
+    return base_layer, lora_a, lora_b, dropout, scaling_map[adapter]
 
+
+def _resolve_lora_dropout_state(dropout: nn.Module) -> tuple[bool, float, bool] | None:
     if type(dropout) is nn.Identity:
-        is_dropout_mod = False
-        dropout_p = 0.0
-        drop_training = False
-    elif type(dropout) is nn.Dropout:
-        is_dropout_mod = True
+        return False, 0.0, False
+    if type(dropout) is nn.Dropout:
         dropout_p = float(dropout.p)
         if not 0.0 <= dropout_p < 1.0:
             return None
-        drop_training = bool(dropout.training)
-    else:
-        return None
+        return True, dropout_p, bool(dropout.training)
+    return None
 
-    base_w = base_layer.weight
-    base_b = base_layer.bias
-    a_w = lora_a.weight
-    b_w = lora_b.weight
+
+def _validate_lora_tensors_slow(
+    x: torch.Tensor,
+    base_w: torch.Tensor,
+    base_b: torch.Tensor | None,
+    a_w: torch.Tensor,
+    b_w: torch.Tensor,
+) -> tuple[int, int, int] | None:
     if _is_dtensor(x) or _is_dtensor(base_w) or _is_dtensor(base_b) or _is_dtensor(a_w) or _is_dtensor(b_w):
         return None
     if x.ndim < 2 or x.dtype not in _FUSED_DTYPES:
@@ -425,10 +465,39 @@ def _resolve_fusable_lora(
         or (not x.is_cuda and x.dtype != base_w.dtype)
     ):
         return None
-    compute_dtype = _resolve_compute_dtype(x, base_w)
+    return in_features, out_features, rank
+
+
+def _resolve_fusable_lora(
+    module: nn.Module, x: torch.Tensor
+) -> tuple[nn.Linear, nn.Linear, nn.Linear, float, float, bool, torch.dtype] | None:
+    adapter = _resolve_single_active_adapter(module)
+    if adapter is None:
+        return None
+
+    hit, cached = _try_resolve_cached_lora(module, adapter, x)
+    if hit:
+        return cached
+
+    extracted = _extract_lora_submodules(module, adapter)
+    if extracted is None:
+        return None
+    base_layer, lora_a, lora_b, dropout, scaling_raw = extracted
+
+    dropout_state = _resolve_lora_dropout_state(dropout)
+    if dropout_state is None:
+        return None
+    is_dropout_mod, dropout_p, drop_training = dropout_state
+
+    dims = _validate_lora_tensors_slow(x, base_layer.weight, base_layer.bias, lora_a.weight, lora_b.weight)
+    if dims is None:
+        return None
+    in_features, out_features, rank = dims
+
+    compute_dtype = _resolve_compute_dtype(x, base_layer.weight)
     if compute_dtype is None:
         return None
-    scaling = float(scaling_map[adapter])
+    scaling = float(scaling_raw)
     if getattr(module, "base_layer", None) is base_layer:
         setattr(
             module,

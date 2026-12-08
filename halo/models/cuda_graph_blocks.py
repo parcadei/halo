@@ -60,12 +60,10 @@ def monolithic_cuda_graph_max_tokens() -> int:
     """Maximum ``batch_size * seq_len`` eligible for monolithic Fwd+CE / Bwd capture (default 4096)."""
     raw = env_str("HALO_MONOLITHIC_CUDA_GRAPH_MAX_TOKENS")
     if raw is not None:
-        try:
+        with contextlib.suppress(ValueError):
             parsed = int(raw.strip())
             if parsed > 0:
                 return parsed
-        except ValueError:
-            pass
     return _MONOLITHIC_DEFAULT_MAX_TOKENS
 
 

@@ -1351,6 +1351,175 @@ class _CapturedAdamGraph:
         torch.autograd.graph.increment_version(self.all_params)
 
 
+def _resolve_effective_scale(
+    scale_cache: dict[tuple[torch.device, float], Tensor | None],
+    grad_scale: Tensor | None,
+    device: torch.device,
+    divisor: float,
+) -> Tensor | None:
+    if divisor == 1.0:
+        return grad_scale
+    key = (device, divisor)
+    if key not in scale_cache:
+        inv = _inv_divisor_scalar(device, divisor)
+        scale_cache[key] = inv if grad_scale is None else grad_scale * inv
+    return scale_cache[key]
+
+
+def _eager_adam_fp32_step(
+    p: Tensor,
+    grad: Tensor,
+    exp_avg_t: Tensor,
+    exp_avg_sq_t: Tensor,
+    eff_scale: Tensor | None,
+    beta1_g: float,
+    beta2_g: float,
+    wd_factor_g: float,
+    eps_g: float,
+    one_minus_beta1: float,
+    one_minus_beta2: float,
+    wd_g: float,
+    bc2_sqrt: float,
+    step_size: float,
+    skip: Tensor | None,
+    flagged_operands: dict[torch.dtype, tuple[Tensor, ...]],
+) -> None:
+    # _foreach_* cannot mix FSDP2 DTensor params with plain tensors. All four tensors share one
+    # sharding, so the pointwise update on local shards writes through.
+    p_data = to_local(p).detach()
+    exp_avg = to_local(exp_avg_t)
+    exp_avg_sq = to_local(exp_avg_sq_t)
+    grad_fp32 = _scaled_grad(to_local(grad), eff_scale).float()
+    ea_decay, easq_decay, p_decay, denom_eps = beta1_g, beta2_g, wd_factor_g, eps_g
+    if skip is not None:
+        if p_data.dtype not in flagged_operands:
+            flagged_operands[p_data.dtype] = _flagged_fp32_operands(
+                skip, p_data.dtype, beta1_g, beta2_g, wd_factor_g, eps_g
+            )
+        skipped_grad, ea_decay, easq_decay, p_decay, denom_eps = flagged_operands[p_data.dtype]
+        # A select, as a non-finite gradient survives multiplication by zero.
+        grad_fp32 = torch.where(skip, skipped_grad, grad_fp32)
+    exp_avg.mul_(ea_decay).add_(grad_fp32, alpha=one_minus_beta1)
+    exp_avg_sq.mul_(easq_decay).addcmul_(grad_fp32, grad_fp32, value=one_minus_beta2)
+    if wd_g != 0.0:
+        p_data.mul_(p_decay)
+    denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
+    p_data.addcdiv_(exp_avg, denom, value=-step_size)
+    torch.autograd.graph.increment_version(p)
+
+
+def _build_cuda_param_fast_meta(
+    p: Tensor,
+    name: str,
+    ea: Tensor,
+    easq: Tensor,
+    p_dtype: torch.dtype,
+) -> tuple:
+    lp = _fast_to_local(p)
+    lea = _fast_to_local(ea)
+    leasq = _fast_to_local(easq)
+    n = lp.numel()
+    p_ptr = lp.data_ptr()
+    ea_ptr = lea.data_ptr()
+    easq_ptr = leasq.data_ptr()
+    dev = lp.device
+    p_is_bf16 = p_dtype == torch.bfloat16
+    div_val = _DIVISIBILITY_VAL
+    fp32_static_ok = (
+        not p_is_bf16
+        and lea.dtype == torch.float32
+        and leasq.dtype == torch.float32
+        and lp.is_contiguous()
+        and lea.is_contiguous()
+        and leasq.is_contiguous()
+        and lea.numel() == n
+        and leasq.numel() == n
+        and lea.device == dev
+        and leasq.device == dev
+    )
+    return (
+        p,
+        ea,
+        easq,
+        lp,
+        lea,
+        leasq,
+        p_ptr,
+        ea_ptr,
+        easq_ptr,
+        n,
+        n % div_val == 0,
+        p_ptr % div_val == 0,
+        ea_ptr % div_val == 0,
+        easq_ptr % div_val == 0,
+        dev,
+        (dev, lp.dtype),
+        (lea.device, lea.dtype),
+        (leasq.device, leasq.dtype),
+        name,
+        type(p) is DTensor,
+        type(ea) is DTensor,
+        type(easq) is DTensor,
+        _cached_sr_param_index(name) if p_is_bf16 else 0,
+        p_is_bf16,
+        fp32_static_ok,
+    )
+
+
+class _GroupStepScalars(NamedTuple):
+    beta1: float
+    beta2: float
+    lr: float
+    eps: float
+    wd: float
+    wd_factor: float
+    one_minus_beta1: float
+    one_minus_beta2: float
+    flagged_operands: dict[torch.dtype, tuple[Tensor, ...]]
+    bf16_hp_cache: dict[int, tuple[float, float, float, float, float, float, float, float]]
+    fp32_hp_cache: dict[int, tuple[float, float, float, float, float, float, float, float]]
+    step_mix_cache: dict[int, int]
+
+
+class _StepBuffers:
+    """Per-step mutable launch queues and caches passed across AdamWBF16.step helpers."""
+
+    __slots__ = (
+        "any_pipe_cuda_uninit",
+        "can_try_graph",
+        "chunk_ordinals",
+        "deferred_graph_chunks",
+        "fused_params",
+        "grad_scale",
+        "has_eager_step",
+        "launch_caps",
+        "pending",
+        "pending_fp32",
+        "pipe_bf16",
+        "pipe_eager",
+        "pipe_fp32",
+        "scale_cache",
+        "skip",
+    )
+
+    def __init__(self, grad_scale: Tensor | None, skip: Tensor | None, can_try_graph: bool) -> None:
+        self.grad_scale = grad_scale
+        self.skip = skip
+        self.can_try_graph = can_try_graph
+        self.scale_cache: dict[tuple[torch.device, float], Tensor | None] = {}
+        self.pipe_bf16: dict[int, dict[tuple, list[_FusedUpdate]]] = defaultdict(lambda: defaultdict(list))
+        self.pipe_fp32: dict[int, dict[tuple, list[_FusedUpdate]]] = defaultdict(lambda: defaultdict(list))
+        self.pipe_eager: dict[int, list[Callable[[], None]]] = defaultdict(list)
+        self.any_pipe_cuda_uninit = False
+        self.pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+        self.pending_fp32: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+        self.deferred_graph_chunks: list[tuple[str, tuple, tuple, list[_FusedUpdate], Tensor | None]] = []
+        self.chunk_ordinals: dict[tuple, int] = defaultdict(int)
+        self.fused_params: list[Tensor] = []
+        self.has_eager_step = False
+        self.launch_caps: dict[torch.device, int] = {}
+
+
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     """bf16 and fp32 CUDA params take fused multi-tensor Triton steps (eager with ``use_triton=False`` or off CUDA),
     packing up to 256 tensors per launch on sm_90/100/103 and one elsewhere."""
@@ -1669,6 +1838,447 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 logger.warning(f"AdamWBF16 CUDA Graph capture disabled ({type(exc).__name__}: {exc}); staying eager.")
             return False
 
+    def _resolve_cuda_param_fast_meta(
+        self,
+        pid: int,
+        p: Tensor,
+        name: str,
+        ea: Tensor,
+        easq: Tensor,
+        p_dtype: torch.dtype,
+    ) -> tuple:
+        fast_meta = self._param_fast_meta
+        meta = fast_meta.get(pid)
+        if (
+            meta is not None
+            and meta[0] is p
+            and meta[1] is ea
+            and meta[2] is easq
+            and meta[18] == name
+            and meta[23] == (p_dtype == torch.bfloat16)
+        ):
+            plain_types = _PLAIN_TENSOR_TYPES
+            lp = p._local_tensor if meta[19] else (p if type(p) in plain_types else to_local(p))
+            lea = ea._local_tensor if meta[20] else (ea if type(ea) in plain_types else to_local(ea))
+            leasq = easq._local_tensor if meta[21] else (easq if type(easq) in plain_types else to_local(easq))
+            if (
+                lp is meta[3]
+                and lea is meta[4]
+                and leasq is meta[5]
+                and lp.data_ptr() == meta[6]
+                and lea.data_ptr() == meta[7]
+                and leasq.data_ptr() == meta[8]
+                and lp.numel() == meta[9]
+            ):
+                return meta
+        meta = _build_cuda_param_fast_meta(p, name, ea, easq, p_dtype)
+        fast_meta[pid] = meta
+        return meta
+
+    def _dispatch_fused_chunk(
+        self,
+        buf: _StepBuffers,
+        kind: str,
+        launch_key: tuple,
+        launch: list[_FusedUpdate],
+        dev: torch.device,
+        grad_divisor: float,
+    ) -> None:
+        ord_key = (kind, launch_key)
+        ord_idx = buf.chunk_ordinals[ord_key]
+        buf.chunk_ordinals[ord_key] = ord_idx + 1
+        eff_s = _resolve_effective_scale(buf.scale_cache, buf.grad_scale, dev, grad_divisor)
+        if buf.can_try_graph:
+            buf.deferred_graph_chunks.append((kind, launch_key, (ord_key, ord_idx), list(launch), eff_s))
+        elif kind == "bf16":
+            _fused_adam_bf16_step(
+                launch,
+                eff_s,
+                buf.skip,
+                layout_cache=self._static_chunk_layouts,
+                cache_key=(ord_key, ord_idx),
+            )
+        else:
+            _fused_adam_fp32_step(
+                launch,
+                eff_s,
+                buf.skip,
+                layout_cache=self._static_chunk_layouts,
+                cache_key=(ord_key, ord_idx),
+            )
+
+    def _enqueue_fused_update(
+        self,
+        buf: _StepBuffers,
+        kind: str,
+        upd: _FusedUpdate,
+        launch_key: tuple,
+        dev: torch.device,
+        stage_idx: int,
+        grad_divisor: float,
+    ) -> None:
+        if stage_idx > 0:
+            pipe_bucket = buf.pipe_bf16 if kind == "bf16" else buf.pipe_fp32
+            pipe_bucket[stage_idx][launch_key].append(upd)
+            return
+        pending_bucket = buf.pending if kind == "bf16" else buf.pending_fp32
+        launch = pending_bucket[launch_key]
+        launch.append(upd)
+        cap = buf.launch_caps.get(dev)
+        if cap is None:
+            cap = _tensors_per_launch(dev)
+            buf.launch_caps[dev] = cap
+        if len(launch) == cap:
+            self._dispatch_fused_chunk(buf, kind, launch_key, launch, dev, grad_divisor)
+            launch.clear()
+
+    def _try_enqueue_cuda_fused_param(
+        self,
+        buf: _StepBuffers,
+        gs: _GroupStepScalars,
+        pid: int,
+        p: Tensor,
+        name: str,
+        grad: Tensor,
+        state: dict,
+        step_num: int,
+        stage_idx: int,
+        grad_divisor: float,
+    ) -> bool:
+        p_dtype = p.dtype
+        if p_dtype != torch.bfloat16 and p_dtype != torch.float32:
+            return False
+        meta = self._resolve_cuda_param_fast_meta(pid, p, name, state["exp_avg"], state["exp_avg_sq"], p_dtype)
+        local_p, local_ea, local_easq, n, dev = meta[3], meta[4], meta[5], meta[9], meta[14]
+        local_g = _fast_to_local(grad)
+
+        if meta[23]:
+            buf.fused_params.append(p)
+            if not n:
+                return True
+            hp_bf16 = gs.bf16_hp_cache.get(step_num)
+            if hp_bf16 is None:
+                hp_bf16 = (
+                    gs.beta1,
+                    gs.beta2,
+                    gs.lr / (1.0 - gs.beta1**step_num),
+                    math.sqrt(1.0 - gs.beta2**step_num),
+                    gs.eps,
+                    gs.wd_factor,
+                    gs.one_minus_beta1,
+                    gs.one_minus_beta2,
+                )
+                gs.bf16_hp_cache[step_num] = hp_bf16
+                gs.step_mix_cache[step_num] = _splitmix64(_SR_KEY ^ step_num)
+            seed = _splitmix64(gs.step_mix_cache[step_num] ^ meta[22]) & _SR_SEED_MASK
+            div = (meta[10], meta[11], local_g.data_ptr() % _DIVISIBILITY_VAL == 0, meta[12], meta[13])
+            launch_key = ((meta[15], (local_g.device, local_g.dtype), meta[16], meta[17], div), grad_divisor)
+            upd = _FusedUpdate(p, (local_p, local_g, local_ea, local_easq), hp_bf16, seed, div)
+            self._enqueue_fused_update(buf, "bf16", upd, launch_key, dev, stage_idx, grad_divisor)
+            return True
+
+        if (
+            meta[24]
+            and local_g.dtype in _FP32_FUSED_GRAD_DTYPES
+            and not (local_g.ndim == 0 and local_g.dtype != torch.float32)
+            and local_g.is_contiguous()
+            and local_g.numel() == n
+            and local_g.device == dev
+        ):
+            buf.fused_params.append(p)
+            if not n:
+                return True
+            hp_fp32 = gs.fp32_hp_cache.get(step_num)
+            if hp_fp32 is None:
+                hp_fp32 = (
+                    gs.beta1,
+                    gs.beta2,
+                    gs.lr / (1.0 - gs.beta1**step_num),
+                    1.0 / math.sqrt(1.0 - gs.beta2**step_num),
+                    gs.eps,
+                    gs.wd_factor,
+                    gs.one_minus_beta1,
+                    gs.one_minus_beta2,
+                )
+                gs.fp32_hp_cache[step_num] = hp_fp32
+            div = (meta[10], meta[11], local_g.data_ptr() % _DIVISIBILITY_VAL == 0, meta[12], meta[13])
+            launch_key = ((meta[15], (local_g.device, local_g.dtype), meta[16], meta[17], div), grad_divisor)
+            upd = _FusedUpdate(p, (local_p, local_g, local_ea, local_easq), hp_fp32, 0, div)
+            self._enqueue_fused_update(buf, "fp32", upd, launch_key, dev, stage_idx, grad_divisor)
+            return True
+
+        return False
+
+    def _step_eager_param(
+        self,
+        buf: _StepBuffers,
+        gs: _GroupStepScalars,
+        p: Tensor,
+        name: str,
+        grad: Tensor,
+        state: dict,
+        step_num: int,
+        stage_idx: int,
+        grad_divisor: float,
+    ) -> None:
+        buf.has_eager_step = True
+        step_size = gs.lr / (1.0 - gs.beta1**step_num)
+        bc2_sqrt = math.sqrt(1.0 - gs.beta2**step_num)
+        eff_scale = _resolve_effective_scale(buf.scale_cache, buf.grad_scale, to_local(grad).device, grad_divisor)
+        ea_ref, easq_ref = state["exp_avg"], state["exp_avg_sq"]
+        if p.dtype == torch.bfloat16:
+            sr_seeds = sr_seed_pair(_SR_KEY, step_num, _cached_sr_param_index(name))
+            if stage_idx > 0:
+                buf.pipe_eager[stage_idx].append(
+                    lambda p=p,
+                    g=grad,
+                    ea=ea_ref,
+                    easq=easq_ref,
+                    ss=step_size,
+                    bc2=bc2_sqrt,
+                    eg=gs.eps,
+                    wf=gs.wd_factor,
+                    b1=gs.beta1,
+                    b2=gs.beta2,
+                    seeds=sr_seeds,
+                    es=eff_scale,
+                    sk=buf.skip: _eager_adam_bf16_step(p, g, ea, easq, ss, bc2, eg, wf, b1, b2, seeds, es, sk)
+                )
+                return
+            _eager_adam_bf16_step(
+                p,
+                grad,
+                ea_ref,
+                easq_ref,
+                step_size,
+                bc2_sqrt,
+                gs.eps,
+                gs.wd_factor,
+                gs.beta1,
+                gs.beta2,
+                sr_seeds,
+                eff_scale,
+                buf.skip,
+            )
+            return
+
+        if stage_idx > 0:
+            buf.pipe_eager[stage_idx].append(
+                lambda p=p,
+                g=grad,
+                ea=ea_ref,
+                easq=easq_ref,
+                es=eff_scale,
+                gs=gs,
+                bc2=bc2_sqrt,
+                ss=step_size,
+                sk=buf.skip: _eager_adam_fp32_step(
+                    p,
+                    g,
+                    ea,
+                    easq,
+                    es,
+                    gs.beta1,
+                    gs.beta2,
+                    gs.wd_factor,
+                    gs.eps,
+                    gs.one_minus_beta1,
+                    gs.one_minus_beta2,
+                    gs.wd,
+                    bc2,
+                    ss,
+                    sk,
+                    gs.flagged_operands,
+                )
+            )
+            return
+        _eager_adam_fp32_step(
+            p,
+            grad,
+            ea_ref,
+            easq_ref,
+            eff_scale,
+            gs.beta1,
+            gs.beta2,
+            gs.wd_factor,
+            gs.eps,
+            gs.one_minus_beta1,
+            gs.one_minus_beta2,
+            gs.wd,
+            bc2_sqrt,
+            step_size,
+            buf.skip,
+            gs.flagged_operands,
+        )
+
+    def _flush_pending_and_graph_chunks(self, buf: _StepBuffers, has_divisors: bool) -> None:
+        for launch_key, launch in buf.pending.items():
+            if launch:
+                self._dispatch_fused_chunk(buf, "bf16", launch_key, launch, launch[0].tensors[0].device, launch_key[1])
+        for launch_key, launch in buf.pending_fp32.items():
+            if launch:
+                self._dispatch_fused_chunk(buf, "fp32", launch_key, launch, launch[0].tensors[0].device, launch_key[1])
+
+        if buf.deferred_graph_chunks:
+            ran_graph = (not buf.has_eager_step) and self._try_run_captured_adam_graph(
+                buf.deferred_graph_chunks, buf.grad_scale, buf.skip, has_divisors
+            )
+            if not ran_graph:
+                layout_cache = self._static_chunk_layouts
+                for kind, _lk, cache_key, launch, eff_s in buf.deferred_graph_chunks:
+                    if kind == "bf16":
+                        _fused_adam_bf16_step(launch, eff_s, buf.skip, layout_cache=layout_cache, cache_key=cache_key)
+                    else:
+                        _fused_adam_fp32_step(launch, eff_s, buf.skip, layout_cache=layout_cache, cache_key=cache_key)
+
+    def _launch_pipelined_bucket_async(
+        self,
+        buf: _StepBuffers,
+        kind: str,
+        stage_idx: int,
+        bucket: dict[tuple, list[_FusedUpdate]],
+        dev: torch.device,
+        opt_stream: torch.cuda.Stream,
+        keep_refs: list[Tensor],
+    ) -> None:
+        prefix = "pipe_bf16" if kind == "bf16" else "pipe_fp32"
+        layout_cache = self._static_chunk_layouts
+        for lk, updates in bucket.items():
+            eff_s = _resolve_effective_scale(buf.scale_cache, buf.grad_scale, dev, lk[1])
+            if eff_s is not None:
+                eff_s.record_stream(opt_stream)
+                keep_refs.append(eff_s)
+            for u in updates:
+                for t in u.tensors:
+                    t.record_stream(opt_stream)
+                keep_refs.append(u.tensors[1])
+                if u.param.grad is not None and u.param.grad is not u.tensors[1]:
+                    u.param.grad.record_stream(opt_stream)
+                    keep_refs.append(u.param.grad)
+            cap = buf.launch_caps.get(dev) or _tensors_per_launch(dev)
+            for c_i in range(0, len(updates), cap):
+                sub = updates[c_i : c_i + cap]
+                cache_key = ((prefix, stage_idx, lk), c_i)
+                if kind == "bf16":
+                    _fused_adam_bf16_step(sub, eff_s, buf.skip, layout_cache=layout_cache, cache_key=cache_key)
+                else:
+                    _fused_adam_fp32_step(sub, eff_s, buf.skip, layout_cache=layout_cache, cache_key=cache_key)
+
+    def _launch_pipelined_bucket_sync(
+        self,
+        buf: _StepBuffers,
+        kind: str,
+        stage_idx: int,
+        bucket: dict[tuple, list[_FusedUpdate]],
+        dev: torch.device,
+    ) -> None:
+        prefix = "pipe_bf16" if kind == "bf16" else "pipe_fp32"
+        layout_cache = self._static_chunk_layouts
+        for lk, updates in bucket.items():
+            eff_s = _resolve_effective_scale(buf.scale_cache, buf.grad_scale, dev, lk[1])
+            cap = buf.launch_caps.get(dev) or _tensors_per_launch(dev)
+            for c_i in range(0, len(updates), cap):
+                sub = updates[c_i : c_i + cap]
+                cache_key = ((prefix, stage_idx, lk), c_i)
+                if kind == "bf16":
+                    _fused_adam_bf16_step(sub, eff_s, buf.skip, layout_cache=layout_cache, cache_key=cache_key)
+                else:
+                    _fused_adam_fp32_step(sub, eff_s, buf.skip, layout_cache=layout_cache, cache_key=cache_key)
+
+    def _launch_pipelined_stage_async(
+        self,
+        buf: _StepBuffers,
+        stage_idx: int,
+        dev: torch.device,
+        dev_idx: int,
+        s_bf16: dict[tuple, list[_FusedUpdate]] | None,
+        s_fp32: dict[tuple, list[_FusedUpdate]] | None,
+        ready_recorded: set[int],
+    ) -> None:
+        opt_stream = _get_pipelined_opt_stream(dev)
+        if dev_idx not in ready_recorded:
+            ready_evt = self._pipe_ready_events.get(dev_idx)
+            if ready_evt is None:
+                ready_evt = torch.cuda.Event()
+                self._pipe_ready_events[dev_idx] = ready_evt
+            ready_evt.record(torch.cuda.current_stream(dev))
+            opt_stream.wait_event(ready_evt)
+            ready_recorded.add(dev_idx)
+
+        keep_refs: list[Tensor] = []
+        if buf.skip is not None:
+            buf.skip.record_stream(opt_stream)
+            keep_refs.append(buf.skip)
+
+        with torch.cuda.stream(opt_stream):
+            if s_bf16:
+                self._launch_pipelined_bucket_async(buf, "bf16", stage_idx, s_bf16, dev, opt_stream, keep_refs)
+            if s_fp32:
+                self._launch_pipelined_bucket_async(buf, "fp32", stage_idx, s_fp32, dev, opt_stream, keep_refs)
+            done_key = (dev_idx, stage_idx)
+            done_evt = self._pipe_stage_events.get(done_key)
+            if done_evt is None:
+                done_evt = torch.cuda.Event()
+                self._pipe_stage_events[done_key] = done_evt
+            done_evt.record(opt_stream)
+        self._pipe_inflight[stage_idx] = (done_evt, dev, tuple(keep_refs))
+
+    def _launch_pipelined_stages(self, buf: _StepBuffers) -> None:
+        all_stages = sorted(set(buf.pipe_bf16.keys()) | set(buf.pipe_fp32.keys()) | set(buf.pipe_eager.keys()))
+        # Pre-resolve every stage scale on default_stream BEFORE recording ready_evt so opt_stream allocates zero
+        # scalar tensors and reads fully-completed scales.
+        if not buf.any_pipe_cuda_uninit:
+            for stage_idx in all_stages:
+                for bucket in (buf.pipe_bf16.get(stage_idx), buf.pipe_fp32.get(stage_idx)):
+                    if not bucket:
+                        continue
+                    for lk, updates in bucket.items():
+                        if updates:
+                            _resolve_effective_scale(
+                                buf.scale_cache, buf.grad_scale, updates[0].tensors[0].device, lk[1]
+                            )
+        ready_recorded: set[int] = set()
+        budget_left_by_dev: dict[int, int] = {}
+        for stage_idx in all_stages:
+            s_bf16 = buf.pipe_bf16.get(stage_idx)
+            s_fp32 = buf.pipe_fp32.get(stage_idx)
+            s_eager = buf.pipe_eager.get(stage_idx)
+
+            cuda_updates: list[_FusedUpdate] = []
+            if s_bf16:
+                for lst in s_bf16.values():
+                    cuda_updates.extend(lst)
+            if s_fp32:
+                for lst in s_fp32.values():
+                    cuda_updates.extend(lst)
+
+            if cuda_updates and not s_eager:
+                dev = cuda_updates[0].tensors[0].device
+                dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+                if dev_idx not in budget_left_by_dev:
+                    free_est = _cached_total_cuda_memory(dev) - int(torch.cuda.memory_allocated(dev))
+                    budget_left_by_dev[dev_idx] = max(0, free_est - _PIPE_MIN_FREE_VRAM_BYTES)
+                stage_grad_bytes = sum(u.tensors[1].numel() * u.tensors[1].element_size() for u in cuda_updates)
+
+                if not buf.any_pipe_cuda_uninit and stage_grad_bytes <= budget_left_by_dev[dev_idx]:
+                    budget_left_by_dev[dev_idx] -= stage_grad_bytes
+                    self._launch_pipelined_stage_async(buf, stage_idx, dev, dev_idx, s_bf16, s_fp32, ready_recorded)
+                else:
+                    # Tight VRAM headroom (e.g. 16K/32K): step synchronously so gradients free immediately.
+                    if s_bf16:
+                        self._launch_pipelined_bucket_sync(buf, "bf16", stage_idx, s_bf16, dev)
+                    if s_fp32:
+                        self._launch_pipelined_bucket_sync(buf, "fp32", stage_idx, s_fp32, dev)
+            elif s_eager:
+                # Deferred CPU/eager stage runner preserving exact step-boundary semantics for host parity tests.
+                fns = tuple(s_eager)
+
+                def _run_stage(fns=fns) -> None:
+                    for fn in fns:
+                        fn()
+
+                self._pipe_inflight[stage_idx] = (None, None, _run_stage)
+
     @torch.no_grad()
     def step(self, closure=None):
         self.flush_pipelined_steps()
@@ -1693,17 +2303,6 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 return loss
             self._invalidate_adam_graph()
 
-        scale_cache: dict[tuple[torch.device, float], Tensor | None] = {}
-
-        def resolve_scale(device: torch.device, divisor: float) -> Tensor | None:
-            if divisor == 1.0:
-                return grad_scale
-            key = (device, divisor)
-            if key not in scale_cache:
-                inv = _inv_divisor_scalar(device, divisor)
-                scale_cache[key] = inv if grad_scale is None else grad_scale * inv
-            return scale_cache[key]
-
         # Step-boundary pipelined local EP expert stages (1..L-1) vs synchronous prologue (embed + non-EP + Layer 0).
         pipe_map = self._pipe_param_to_stage
         use_pipeline = bool(
@@ -1719,50 +2318,37 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             and torch.cuda.is_available()
             and not torch.cuda.is_current_stream_capturing()
         )
-        pipe_bf16: dict[int, dict[tuple, list[_FusedUpdate]]] = defaultdict(lambda: defaultdict(list))
-        pipe_fp32: dict[int, dict[tuple, list[_FusedUpdate]]] = defaultdict(lambda: defaultdict(list))
-        pipe_eager: dict[int, list[Callable[[], None]]] = defaultdict(list)
-        any_pipe_cuda_uninit = False
-
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
-        pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
-        pending_fp32: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
-        deferred_graph_chunks: list[tuple[str, tuple, tuple, list[_FusedUpdate], Tensor | None]] = []
-        chunk_ordinals: dict[tuple, int] = defaultdict(int)
-        layout_cache = self._static_chunk_layouts
-        fast_meta = self._param_fast_meta
-        fused_params = []
-        has_eager_step = False
-        plain_types = _PLAIN_TENSOR_TYPES
-        dtensor_type = DTensor
-        fp32_grad_dtypes = _FP32_FUSED_GRAD_DTYPES
-        div_val = _DIVISIBILITY_VAL
-        launch_caps: dict[torch.device, int] = {}
-        param_index_fn = _cached_sr_param_index
-        splitmix_fn = _splitmix64
-        seed_mask = _SR_SEED_MASK
+        buf = _StepBuffers(grad_scale, skip, can_try_graph)
         use_triton = self._use_triton
         state_map = self.state
         has_divisors = bool(grad_divisors)
+
         for group in self.param_groups:
             # Hoist group scalars and cache per-step hyperparameters + SplitMix64 step keys across sibling params.
-            flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
-            bf16_hp_cache: dict[int, tuple[float, float, float, float, float, float, float, float]] = {}
-            fp32_hp_cache: dict[int, tuple[float, float, float, float, float, float, float, float]] = {}
-            step_mix_cache: dict[int, int] = {}
             beta1_g, beta2_g = group["betas"]
             lr_g = float(group["lr"])
-            eps_g = group["eps"]
             wd_g = group["weight_decay"]
-            wd_factor_g = 1.0 - lr_g * wd_g
-            one_minus_beta1 = 1.0 - beta1_g
-            one_minus_beta2 = 1.0 - beta2_g
+            gs = _GroupStepScalars(
+                beta1=beta1_g,
+                beta2=beta2_g,
+                lr=lr_g,
+                eps=group["eps"],
+                wd=wd_g,
+                wd_factor=1.0 - lr_g * wd_g,
+                one_minus_beta1=1.0 - beta1_g,
+                one_minus_beta2=1.0 - beta2_g,
+                flagged_operands={},
+                bf16_hp_cache={},
+                fp32_hp_cache={},
+                step_mix_cache={},
+            )
             for p, name in zip(group["params"], group["param_names"], strict=True):
                 # A param with no grad counts too, so replicas whose grad presence differs agree on its seed's step.
                 state = state_map[p]
                 if not state:
                     if use_pipeline and p.is_cuda and pipe_map.get(id(p), 0) > 0:
-                        any_pipe_cuda_uninit = True
+                        buf.any_pipe_cuda_uninit = True
                     state["step"] = 0
                     state["exp_avg"] = torch.zeros_like(p)
                     state["exp_avg_sq"] = torch.zeros_like(p)
@@ -1776,480 +2362,25 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 stage_idx = pipe_map.get(pid, 0) if use_pipeline else 0
                 grad_divisor = grad_divisors.get(pid, 1.0) if has_divisors else 1.0
 
-                if use_triton and p.is_cuda:
-                    p_dtype = p.dtype
-                    if p_dtype == torch.bfloat16 or p_dtype == torch.float32:
-                        ea = state["exp_avg"]
-                        easq = state["exp_avg_sq"]
-                        meta = fast_meta.get(pid)
-                        if (
-                            meta is not None
-                            and meta[0] is p
-                            and meta[1] is ea
-                            and meta[2] is easq
-                            and meta[18] == name
-                            and meta[23] == (p_dtype == torch.bfloat16)
-                        ):
-                            lp = p._local_tensor if meta[19] else (p if type(p) in plain_types else to_local(p))
-                            lea = ea._local_tensor if meta[20] else (ea if type(ea) in plain_types else to_local(ea))
-                            leasq = (
-                                easq._local_tensor
-                                if meta[21]
-                                else (easq if type(easq) in plain_types else to_local(easq))
-                            )
-                            if (
-                                lp is not meta[3]
-                                or lea is not meta[4]
-                                or leasq is not meta[5]
-                                or lp.data_ptr() != meta[6]
-                                or lea.data_ptr() != meta[7]
-                                or leasq.data_ptr() != meta[8]
-                                or lp.numel() != meta[9]
-                            ):
-                                meta = None
-                        else:
-                            meta = None
-
-                        if meta is None:
-                            lp = _fast_to_local(p)
-                            lea = _fast_to_local(ea)
-                            leasq = _fast_to_local(easq)
-                            n = lp.numel()
-                            p_ptr = lp.data_ptr()
-                            ea_ptr = lea.data_ptr()
-                            easq_ptr = leasq.data_ptr()
-                            dev = lp.device
-                            p_is_bf16 = p_dtype == torch.bfloat16
-                            fp32_static_ok = (
-                                not p_is_bf16
-                                and lea.dtype == torch.float32
-                                and leasq.dtype == torch.float32
-                                and lp.is_contiguous()
-                                and lea.is_contiguous()
-                                and leasq.is_contiguous()
-                                and lea.numel() == n
-                                and leasq.numel() == n
-                                and lea.device == dev
-                                and leasq.device == dev
-                            )
-                            meta = (
-                                p,
-                                ea,
-                                easq,
-                                lp,
-                                lea,
-                                leasq,
-                                p_ptr,
-                                ea_ptr,
-                                easq_ptr,
-                                n,
-                                n % div_val == 0,
-                                p_ptr % div_val == 0,
-                                ea_ptr % div_val == 0,
-                                easq_ptr % div_val == 0,
-                                dev,
-                                (dev, lp.dtype),
-                                (lea.device, lea.dtype),
-                                (leasq.device, leasq.dtype),
-                                name,
-                                type(p) is dtensor_type,
-                                type(ea) is dtensor_type,
-                                type(easq) is dtensor_type,
-                                param_index_fn(name) if p_is_bf16 else 0,
-                                p_is_bf16,
-                                fp32_static_ok,
-                            )
-                            fast_meta[pid] = meta
-
-                        local_p = meta[3]
-                        local_ea = meta[4]
-                        local_easq = meta[5]
-                        n = meta[9]
-                        dev = meta[14]
-                        tp_g = type(grad)
-                        if tp_g in plain_types:
-                            local_g = grad
-                        elif tp_g is dtensor_type:
-                            local_g = grad._local_tensor
-                        else:
-                            local_g = to_local(grad)
-
-                        if meta[23]:
-                            fused_params.append(p)
-                            if not n:
-                                continue
-                            hp_bf16 = bf16_hp_cache.get(step_num)
-                            if hp_bf16 is None:
-                                hp_bf16 = (
-                                    beta1_g,
-                                    beta2_g,
-                                    lr_g / (1.0 - beta1_g**step_num),
-                                    math.sqrt(1.0 - beta2_g**step_num),
-                                    eps_g,
-                                    wd_factor_g,
-                                    one_minus_beta1,
-                                    one_minus_beta2,
-                                )
-                                bf16_hp_cache[step_num] = hp_bf16
-                                step_mix_cache[step_num] = splitmix_fn(_SR_KEY ^ step_num)
-                            seed = splitmix_fn(step_mix_cache[step_num] ^ meta[22]) & seed_mask
-                            div = (meta[10], meta[11], local_g.data_ptr() % div_val == 0, meta[12], meta[13])
-                            key = (meta[15], (local_g.device, local_g.dtype), meta[16], meta[17], div)
-                            launch_key = (key, grad_divisor)
-                            upd = _FusedUpdate(p, (local_p, local_g, local_ea, local_easq), hp_bf16, seed, div)
-                            if stage_idx > 0:
-                                pipe_bf16[stage_idx][launch_key].append(upd)
-                                continue
-                            launch = pending[launch_key]
-                            launch.append(upd)
-                            cap = launch_caps.get(dev)
-                            if cap is None:
-                                cap = _tensors_per_launch(dev)
-                                launch_caps[dev] = cap
-                            if len(launch) == cap:
-                                ord_key = ("bf16", launch_key)
-                                ord_idx = chunk_ordinals[ord_key]
-                                chunk_ordinals[ord_key] = ord_idx + 1
-                                eff_s = resolve_scale(dev, grad_divisor)
-                                if can_try_graph:
-                                    deferred_graph_chunks.append(
-                                        ("bf16", launch_key, (ord_key, ord_idx), list(launch), eff_s)
-                                    )
-                                else:
-                                    _fused_adam_bf16_step(
-                                        launch,
-                                        eff_s,
-                                        skip,
-                                        layout_cache=layout_cache,
-                                        cache_key=(ord_key, ord_idx),
-                                    )
-                                launch.clear()
-                            continue
-
-                        if (
-                            meta[24]
-                            and local_g.dtype in fp32_grad_dtypes
-                            and not (local_g.ndim == 0 and local_g.dtype != torch.float32)
-                            and local_g.is_contiguous()
-                            and local_g.numel() == n
-                            and local_g.device == dev
-                        ):
-                            fused_params.append(p)
-                            if not n:
-                                continue
-                            hp_fp32 = fp32_hp_cache.get(step_num)
-                            if hp_fp32 is None:
-                                hp_fp32 = (
-                                    beta1_g,
-                                    beta2_g,
-                                    lr_g / (1.0 - beta1_g**step_num),
-                                    1.0 / math.sqrt(1.0 - beta2_g**step_num),
-                                    eps_g,
-                                    wd_factor_g,
-                                    one_minus_beta1,
-                                    one_minus_beta2,
-                                )
-                                fp32_hp_cache[step_num] = hp_fp32
-                            div = (meta[10], meta[11], local_g.data_ptr() % div_val == 0, meta[12], meta[13])
-                            key = (meta[15], (local_g.device, local_g.dtype), meta[16], meta[17], div)
-                            launch_key = (key, grad_divisor)
-                            upd = _FusedUpdate(p, (local_p, local_g, local_ea, local_easq), hp_fp32, 0, div)
-                            if stage_idx > 0:
-                                pipe_fp32[stage_idx][launch_key].append(upd)
-                                continue
-                            launch = pending_fp32[launch_key]
-                            launch.append(upd)
-                            cap = launch_caps.get(dev)
-                            if cap is None:
-                                cap = _tensors_per_launch(dev)
-                                launch_caps[dev] = cap
-                            if len(launch) == cap:
-                                ord_key = ("fp32", launch_key)
-                                ord_idx = chunk_ordinals[ord_key]
-                                chunk_ordinals[ord_key] = ord_idx + 1
-                                eff_s = resolve_scale(dev, grad_divisor)
-                                if can_try_graph:
-                                    deferred_graph_chunks.append(
-                                        ("fp32", launch_key, (ord_key, ord_idx), list(launch), eff_s)
-                                    )
-                                else:
-                                    _fused_adam_fp32_step(
-                                        launch,
-                                        eff_s,
-                                        skip,
-                                        layout_cache=layout_cache,
-                                        cache_key=(ord_key, ord_idx),
-                                    )
-                                launch.clear()
-                            continue
-
-                has_eager_step = True
-                step_size = lr_g / (1.0 - beta1_g**step_num)
-                bc2_sqrt = math.sqrt(1.0 - beta2_g**step_num)
-                eff_scale = resolve_scale(to_local(grad).device, grad_divisor)
-                if p.dtype == torch.bfloat16:
-                    sr_seeds = sr_seed_pair(_SR_KEY, step_num, param_index_fn(name))
-                    if stage_idx > 0:
-                        ea_ref, easq_ref = state["exp_avg"], state["exp_avg_sq"]
-                        pipe_eager[stage_idx].append(
-                            lambda p=p,
-                            g=grad,
-                            ea=ea_ref,
-                            easq=easq_ref,
-                            ss=step_size,
-                            bc2=bc2_sqrt,
-                            eg=eps_g,
-                            wf=wd_factor_g,
-                            b1=beta1_g,
-                            b2=beta2_g,
-                            seeds=sr_seeds,
-                            es=eff_scale,
-                            sk=skip: _eager_adam_bf16_step(p, g, ea, easq, ss, bc2, eg, wf, b1, b2, seeds, es, sk)
-                        )
-                        continue
-                    _eager_adam_bf16_step(
-                        p,
-                        grad,
-                        state["exp_avg"],
-                        state["exp_avg_sq"],
-                        step_size,
-                        bc2_sqrt,
-                        eps_g,
-                        wd_factor_g,
-                        beta1_g,
-                        beta2_g,
-                        sr_seeds,
-                        eff_scale,
-                        skip,
+                if (
+                    use_triton
+                    and p.is_cuda
+                    and self._try_enqueue_cuda_fused_param(
+                        buf, gs, pid, p, name, grad, state, step_num, stage_idx, grad_divisor
                     )
+                ):
                     continue
+                self._step_eager_param(buf, gs, p, name, grad, state, step_num, stage_idx, grad_divisor)
 
-                def _run_eager_fp32(
-                    p=p,
-                    grad=grad,
-                    exp_avg_t=state["exp_avg"],
-                    exp_avg_sq_t=state["exp_avg_sq"],
-                    eff_scale=eff_scale,
-                    beta1_g=beta1_g,
-                    beta2_g=beta2_g,
-                    wd_factor_g=wd_factor_g,
-                    eps_g=eps_g,
-                    one_minus_beta1=one_minus_beta1,
-                    one_minus_beta2=one_minus_beta2,
-                    wd_g=wd_g,
-                    bc2_sqrt=bc2_sqrt,
-                    step_size=step_size,
-                    skip=skip,
-                    flagged_operands=flagged_operands,
-                ) -> None:
-                    # _foreach_* cannot mix FSDP2 DTensor params with plain tensors. All four tensors share one
-                    # sharding, so the pointwise update on local shards writes through.
-                    p_data = to_local(p).detach()
-                    exp_avg = to_local(exp_avg_t)
-                    exp_avg_sq = to_local(exp_avg_sq_t)
-                    grad_fp32 = _scaled_grad(to_local(grad), eff_scale).float()
-                    ea_decay, easq_decay, p_decay, denom_eps = beta1_g, beta2_g, wd_factor_g, eps_g
-                    if skip is not None:
-                        if p_data.dtype not in flagged_operands:
-                            flagged_operands[p_data.dtype] = _flagged_fp32_operands(
-                                skip, p_data.dtype, beta1_g, beta2_g, wd_factor_g, eps_g
-                            )
-                        skipped_grad, ea_decay, easq_decay, p_decay, denom_eps = flagged_operands[p_data.dtype]
-                        # A select, as a non-finite gradient survives multiplication by zero.
-                        grad_fp32 = torch.where(skip, skipped_grad, grad_fp32)
-                    exp_avg.mul_(ea_decay).add_(grad_fp32, alpha=one_minus_beta1)
-                    exp_avg_sq.mul_(easq_decay).addcmul_(grad_fp32, grad_fp32, value=one_minus_beta2)
-                    if wd_g != 0.0:
-                        p_data.mul_(p_decay)
-                    denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
-                    p_data.addcdiv_(exp_avg, denom, value=-step_size)
-                    torch.autograd.graph.increment_version(p)
-
-                if stage_idx > 0:
-                    pipe_eager[stage_idx].append(_run_eager_fp32)
-                else:
-                    _run_eager_fp32()
-
-        for launch_key, launch in pending.items():
-            if launch:
-                dev = launch[0].tensors[0].device
-                ord_key = ("bf16", launch_key)
-                ord_idx = chunk_ordinals[ord_key]
-                chunk_ordinals[ord_key] = ord_idx + 1
-                eff_s = resolve_scale(dev, launch_key[1])
-                if can_try_graph:
-                    deferred_graph_chunks.append(("bf16", launch_key, (ord_key, ord_idx), list(launch), eff_s))
-                else:
-                    _fused_adam_bf16_step(launch, eff_s, skip, layout_cache=layout_cache, cache_key=(ord_key, ord_idx))
-        for launch_key, launch in pending_fp32.items():
-            if launch:
-                dev = launch[0].tensors[0].device
-                ord_key = ("fp32", launch_key)
-                ord_idx = chunk_ordinals[ord_key]
-                chunk_ordinals[ord_key] = ord_idx + 1
-                eff_s = resolve_scale(dev, launch_key[1])
-                if can_try_graph:
-                    deferred_graph_chunks.append(("fp32", launch_key, (ord_key, ord_idx), list(launch), eff_s))
-                else:
-                    _fused_adam_fp32_step(launch, eff_s, skip, layout_cache=layout_cache, cache_key=(ord_key, ord_idx))
-
-        if deferred_graph_chunks:
-            ran_graph = (not has_eager_step) and self._try_run_captured_adam_graph(
-                deferred_graph_chunks, grad_scale, skip, has_divisors
-            )
-            if not ran_graph:
-                for kind, _lk, cache_key, launch, eff_s in deferred_graph_chunks:
-                    if kind == "bf16":
-                        _fused_adam_bf16_step(launch, eff_s, skip, layout_cache=layout_cache, cache_key=cache_key)
-                    else:
-                        _fused_adam_fp32_step(launch, eff_s, skip, layout_cache=layout_cache, cache_key=cache_key)
+        self._flush_pending_and_graph_chunks(buf, has_divisors)
 
         # Launch pipelined expert stages (L1..L-1) asynchronously on low-priority opt_stream overlapped with
         # Step t+1 Forward (or synchronously on Step 1 when moments just initialized, or when free VRAM is tight).
-        if use_pipeline and (pipe_bf16 or pipe_fp32 or pipe_eager):
-            all_stages = sorted(set(pipe_bf16.keys()) | set(pipe_fp32.keys()) | set(pipe_eager.keys()))
-            # Pre-resolve every stage scale on default_stream BEFORE recording ready_evt so opt_stream allocates zero
-            # scalar tensors and reads fully-completed scales.
-            if not any_pipe_cuda_uninit:
-                for stage_idx in all_stages:
-                    for bucket in (pipe_bf16.get(stage_idx), pipe_fp32.get(stage_idx)):
-                        if not bucket:
-                            continue
-                        for lk, updates in bucket.items():
-                            if updates:
-                                resolve_scale(updates[0].tensors[0].device, lk[1])
-            ready_recorded: set[int] = set()
-            budget_left_by_dev: dict[int, int] = {}
-            for stage_idx in all_stages:
-                s_bf16 = pipe_bf16.get(stage_idx)
-                s_fp32 = pipe_fp32.get(stage_idx)
-                s_eager = pipe_eager.get(stage_idx)
+        if use_pipeline and (buf.pipe_bf16 or buf.pipe_fp32 or buf.pipe_eager):
+            self._launch_pipelined_stages(buf)
 
-                cuda_updates: list[_FusedUpdate] = []
-                if s_bf16:
-                    for lst in s_bf16.values():
-                        cuda_updates.extend(lst)
-                if s_fp32:
-                    for lst in s_fp32.values():
-                        cuda_updates.extend(lst)
-
-                if cuda_updates and not s_eager:
-                    dev = cuda_updates[0].tensors[0].device
-                    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
-                    if dev_idx not in budget_left_by_dev:
-                        free_est = _cached_total_cuda_memory(dev) - int(torch.cuda.memory_allocated(dev))
-                        budget_left_by_dev[dev_idx] = max(0, free_est - _PIPE_MIN_FREE_VRAM_BYTES)
-                    stage_grad_bytes = sum(u.tensors[1].numel() * u.tensors[1].element_size() for u in cuda_updates)
-
-                    if not any_pipe_cuda_uninit and stage_grad_bytes <= budget_left_by_dev[dev_idx]:
-                        budget_left_by_dev[dev_idx] -= stage_grad_bytes
-                        opt_stream = _get_pipelined_opt_stream(dev)
-                        if dev_idx not in ready_recorded:
-                            ready_evt = self._pipe_ready_events.get(dev_idx)
-                            if ready_evt is None:
-                                ready_evt = torch.cuda.Event()
-                                self._pipe_ready_events[dev_idx] = ready_evt
-                            ready_evt.record(torch.cuda.current_stream(dev))
-                            opt_stream.wait_event(ready_evt)
-                            ready_recorded.add(dev_idx)
-
-                        keep_refs: list[Tensor] = []
-                        if skip is not None:
-                            skip.record_stream(opt_stream)
-                            keep_refs.append(skip)
-
-                        with torch.cuda.stream(opt_stream):
-                            if s_bf16:
-                                for lk, updates in s_bf16.items():
-                                    eff_s = resolve_scale(dev, lk[1])
-                                    if eff_s is not None:
-                                        eff_s.record_stream(opt_stream)
-                                        keep_refs.append(eff_s)
-                                    for u in updates:
-                                        for t in u.tensors:
-                                            t.record_stream(opt_stream)
-                                        keep_refs.append(u.tensors[1])
-                                        if u.param.grad is not None and u.param.grad is not u.tensors[1]:
-                                            u.param.grad.record_stream(opt_stream)
-                                            keep_refs.append(u.param.grad)
-                                    cap = launch_caps.get(dev) or _tensors_per_launch(dev)
-                                    for c_i in range(0, len(updates), cap):
-                                        sub = updates[c_i : c_i + cap]
-                                        _fused_adam_bf16_step(
-                                            sub,
-                                            eff_s,
-                                            skip,
-                                            layout_cache=layout_cache,
-                                            cache_key=(("pipe_bf16", stage_idx, lk), c_i),
-                                        )
-                            if s_fp32:
-                                for lk, updates in s_fp32.items():
-                                    eff_s = resolve_scale(dev, lk[1])
-                                    if eff_s is not None:
-                                        eff_s.record_stream(opt_stream)
-                                        keep_refs.append(eff_s)
-                                    for u in updates:
-                                        for t in u.tensors:
-                                            t.record_stream(opt_stream)
-                                        keep_refs.append(u.tensors[1])
-                                        if u.param.grad is not None and u.param.grad is not u.tensors[1]:
-                                            u.param.grad.record_stream(opt_stream)
-                                            keep_refs.append(u.param.grad)
-                                    cap = launch_caps.get(dev) or _tensors_per_launch(dev)
-                                    for c_i in range(0, len(updates), cap):
-                                        sub = updates[c_i : c_i + cap]
-                                        _fused_adam_fp32_step(
-                                            sub,
-                                            eff_s,
-                                            skip,
-                                            layout_cache=layout_cache,
-                                            cache_key=(("pipe_fp32", stage_idx, lk), c_i),
-                                        )
-                            done_key = (dev_idx, stage_idx)
-                            done_evt = self._pipe_stage_events.get(done_key)
-                            if done_evt is None:
-                                done_evt = torch.cuda.Event()
-                                self._pipe_stage_events[done_key] = done_evt
-                            done_evt.record(opt_stream)
-                        self._pipe_inflight[stage_idx] = (done_evt, dev, tuple(keep_refs))
-                    else:
-                        # Tight VRAM headroom (e.g. 16K/32K): step synchronously so gradients free immediately.
-                        if s_bf16:
-                            for lk, updates in s_bf16.items():
-                                eff_s = resolve_scale(dev, lk[1])
-                                cap = launch_caps.get(dev) or _tensors_per_launch(dev)
-                                for c_i in range(0, len(updates), cap):
-                                    _fused_adam_bf16_step(
-                                        updates[c_i : c_i + cap],
-                                        eff_s,
-                                        skip,
-                                        layout_cache=layout_cache,
-                                        cache_key=(("pipe_bf16", stage_idx, lk), c_i),
-                                    )
-                        if s_fp32:
-                            for lk, updates in s_fp32.items():
-                                eff_s = resolve_scale(dev, lk[1])
-                                cap = launch_caps.get(dev) or _tensors_per_launch(dev)
-                                for c_i in range(0, len(updates), cap):
-                                    _fused_adam_fp32_step(
-                                        updates[c_i : c_i + cap],
-                                        eff_s,
-                                        skip,
-                                        layout_cache=layout_cache,
-                                        cache_key=(("pipe_fp32", stage_idx, lk), c_i),
-                                    )
-                elif s_eager:
-                    # Deferred CPU/eager stage runner preserving exact step-boundary semantics for host parity tests.
-                    fns = tuple(s_eager)
-
-                    def _run_stage(fns=fns) -> None:
-                        for fn in fns:
-                            fn()
-
-                    self._pipe_inflight[stage_idx] = (None, None, _run_stage)
-
-        if fused_params:
-            torch.autograd.graph.increment_version(fused_params)
+        if buf.fused_params:
+            torch.autograd.graph.increment_version(buf.fused_params)
         return loss
 
 
