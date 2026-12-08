@@ -39,3 +39,7 @@ def test_pdl_probe_runs_only_outside_capture(monkeypatch: pytest.MonkeyPatch, pr
         assert not pdl.triton_pdl_enabled(device)
     finally:
         pdl.clear_pdl_cache()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

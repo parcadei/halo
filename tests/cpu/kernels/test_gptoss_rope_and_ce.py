@@ -145,3 +145,7 @@ def test_default_env_flag_hygiene(monkeypatch):
     assert env_flag("HALO_GPTOSS_EP8_COMPUTE_BEFORE_COUNTS", False) is False
     assert _uses_dw2_strided_add("quack_nmajor_dw2", torch.bfloat16) is False
     assert sonic_moe_enabled() is True
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

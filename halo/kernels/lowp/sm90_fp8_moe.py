@@ -42,6 +42,7 @@ except ImportError:  # pragma: no cover - CPU-only hosts without Triton
         def __len__(self) -> int:
             return len(self._entries)
 
+
 try:
     import triton
     import triton.language as tl
@@ -738,9 +739,7 @@ def probe_sm90_fp8_grouped_mm(
             b = torch.randn((num_experts, k_dim, n_dim), device=device, dtype=dtype, generator=gen) * 0.5
             a_fp8, sa = fused_gather_quantize_rowwise_fp8(a)
             b_col_fp8, sb = quantize_experts_colwise_fp8(b, use_cache=False)
-            got = sm90_fp8_grouped_mm(
-                a_fp8, sa, b_col_fp8, sb, offs, out_dtype=dtype, use_fast_accum=fast_accum
-            )
+            got = sm90_fp8_grouped_mm(a_fp8, sa, b_col_fp8, sb, offs, out_dtype=dtype, use_fast_accum=fast_accum)
             if not bool(torch.isfinite(got).all().item()):
                 _probe_cache[key] = False
                 return False
@@ -834,7 +833,9 @@ def sm90_fp8_grouped_mm_dx2(
     """Backward dX2: fused gather+quantize ``grad_out[a_idx]`` times cached rowwise-FP8 ``w2[E, I, H]^T``."""
     go_fp8, sgo = fused_gather_quantize_rowwise_fp8(grad_out, a_idx)
     w2_t_col_fp8, sw2 = quantize_experts_rowwise_fp8(w2, use_cache=use_weight_cache)
-    return sm90_fp8_grouped_mm(go_fp8, sgo, w2_t_col_fp8, sw2, offs, out_dtype=out_dtype, use_fast_accum=use_fast_accum)
+    return sm90_fp8_grouped_mm(
+        go_fp8, sgo, w2_t_col_fp8, sw2, offs, out_dtype=out_dtype, use_fast_accum=use_fast_accum
+    )
 
 
 def sm90_fp8_grouped_mm_dx1(
@@ -849,7 +850,9 @@ def sm90_fp8_grouped_mm_dx1(
     """Backward dX1: rowwise-FP8 ``dh[M, 2I]`` times cached rowwise-FP8 ``w1[E, H, 2I]^T``."""
     dh_fp8, sdh = fused_gather_quantize_rowwise_fp8(dh, None)
     w1_t_col_fp8, sw1 = quantize_experts_rowwise_fp8(w1, use_cache=use_weight_cache)
-    return sm90_fp8_grouped_mm(dh_fp8, sdh, w1_t_col_fp8, sw1, offs, out_dtype=out_dtype, use_fast_accum=use_fast_accum)
+    return sm90_fp8_grouped_mm(
+        dh_fp8, sdh, w1_t_col_fp8, sw1, offs, out_dtype=out_dtype, use_fast_accum=use_fast_accum
+    )
 
 
 class _Sm90Fp8MoEFFN(torch.autograd.Function):
@@ -872,9 +875,7 @@ class _Sm90Fp8MoEFFN(torch.autograd.Function):
         use_fast_accum: bool,
     ) -> torch.Tensor:
         out_dtype = x_sorted.dtype
-        gate_up = sm90_fp8_grouped_mm_fc1(
-            x_sorted, w1, offs, out_dtype=out_dtype, use_fast_accum=use_fast_accum
-        )
+        gate_up = sm90_fp8_grouped_mm_fc1(x_sorted, w1, offs, out_dtype=out_dtype, use_fast_accum=use_fast_accum)
         act_fp8, act_scale = fused_gptoss_glu_bias_quantize_rowwise_fp8(
             gate_up, b1, sorted_expert_ids, alpha, limit, interleaved=interleaved
         )
@@ -986,7 +987,9 @@ def sm90_fp8_moe_ffn(
     use_fast_accum: bool | None = None,
 ) -> torch.Tensor:
     """Direct entrypoint for fast-accum rowwise FP8 grouped MoE FFN (SM90 CUDA or CPU eager simulation)."""
-    mode = sm90_fp8_moe_backward_mode() if bwd_mode is None else (bwd_mode if bwd_mode in _VALID_BWD_MODES else "dgrad")
+    mode = (
+        sm90_fp8_moe_backward_mode() if bwd_mode is None else (bwd_mode if bwd_mode in _VALID_BWD_MODES else "dgrad")
+    )
     fast_accum = sm90_fp8_moe_fast_accum() if use_fast_accum is None else bool(use_fast_accum)
     return _Sm90Fp8MoEFFN.apply(
         x_sorted, w1, w2, b1, offs, sorted_expert_ids, alpha, limit, interleaved, mode, fast_accum

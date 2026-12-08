@@ -501,10 +501,7 @@ class _ElasticBackend(DeepEPBackend):
     def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
         """Launch DeepEP V2 ``combine`` on its communication stream so deferred ``dW2``/``dW1`` GEMMs on the
         compute stream overlap concurrently under ``CUDA_DEVICE_MAX_CONNECTIONS=1``."""
-        if (
-            parse_flag(env_str("HALO_EP_ASYNC_BACKWARD", "1")) is False
-            or torch.are_deterministic_algorithms_enabled()
-        ):
+        if parse_flag(env_str("HALO_EP_ASYNC_BACKWARD", "1")) is False or torch.are_deterministic_algorithms_enabled():
             grad_x, grad_w = self.dispatch_backward(grad_recv_x, grad_recv_topk_weights, handle)
             return grad_x, grad_w, None
         padded_grad = self._pad(grad_recv_x)
@@ -529,10 +526,7 @@ class _ElasticBackend(DeepEPBackend):
     def combine_forward_async(self, x, topk_weights, handle):
         """Launch DeepEP V2 ``combine`` on its communication stream so Wave 0 combine overlaps Wave 1 expert
         compute on ``default_stream`` (strictly 2 streams, zero extra compute streams)."""
-        if (
-            parse_flag(env_str("HALO_EP_ASYNC_FORWARD", "1")) is False
-            or torch.are_deterministic_algorithms_enabled()
-        ):
+        if parse_flag(env_str("HALO_EP_ASYNC_FORWARD", "1")) is False or torch.are_deterministic_algorithms_enabled():
             return self.combine_forward(x, topk_weights, handle), None, ()
         padded_x = self._pad(x)
         prev_evt = self.buffer.capture()
@@ -556,10 +550,7 @@ class _ElasticBackend(DeepEPBackend):
 
     def combine_backward_async(self, grad_combined_x, handle, *, keep_wire_width: bool = False):
         """Launch DeepEP V2 handle-reuse ``dispatch`` on its communication stream for 2-wave backward overlap."""
-        if (
-            parse_flag(env_str("HALO_EP_ASYNC_BACKWARD", "1")) is False
-            or torch.are_deterministic_algorithms_enabled()
-        ):
+        if parse_flag(env_str("HALO_EP_ASYNC_BACKWARD", "1")) is False or torch.are_deterministic_algorithms_enabled():
             return self.combine_backward(grad_combined_x, handle, keep_wire_width=keep_wire_width), None
         # Pad BEFORE buffer.capture() so comm_stream waits for padding completion before reading.
         padded_grad = self._pad(grad_combined_x)

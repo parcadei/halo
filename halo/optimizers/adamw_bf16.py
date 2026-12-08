@@ -87,8 +87,8 @@ _PACK_F32 = struct.Struct("=f").pack
 _inv_divisor_scalars: dict[tuple[torch.device, float], Tensor] = {}
 _sm_count_cache: dict[int, int] = {}
 # Active optimizers carrying in-flight step-boundary pipelined expert updates, plus O(1) lookup by layer key id.
-_ACTIVE_PIPELINED_OPTIMIZERS: weakref.WeakSet["AdamWBF16"] = weakref.WeakSet()
-_LAYER_KEY_TO_OPTIMIZER: dict[int, weakref.ReferenceType["AdamWBF16"]] = {}
+_active_pipelined_optimizers: weakref.WeakSet["AdamWBF16"] = weakref.WeakSet()
+_layer_key_to_optimizer: dict[int, weakref.ReferenceType["AdamWBF16"]] = {}
 
 # VRAM headroom margins (bytes) for deciding how many EP expert layers to pipeline across the step boundary:
 # full pipelining holds layers 1..L-1 grads alive into Step t+1 forward (~8.9 GiB on 20B EP2, ~2.2 GiB on EP8).
@@ -222,12 +222,12 @@ def wait_for_pipelined_layer(layer_key: Any) -> bool:
     """Wait on the current stream for any in-flight pipelined optimizer update belonging to ``layer_key``.
 
     Returns ``True`` if the layer had a readiness dependency, ``False`` otherwise."""
-    opt_ref = _LAYER_KEY_TO_OPTIMIZER.get(id(layer_key))
+    opt_ref = _layer_key_to_optimizer.get(id(layer_key))
     if opt_ref is None:
         return False
     opt = opt_ref()
     if opt is None:
-        _LAYER_KEY_TO_OPTIMIZER.pop(id(layer_key), None)
+        _layer_key_to_optimizer.pop(id(layer_key), None)
         return False
     return opt.wait_for_layer(layer_key)
 
@@ -235,7 +235,7 @@ def wait_for_pipelined_layer(layer_key: Any) -> bool:
 def flush_all_pipelined_optimizers() -> int:
     """Synchronize all in-flight step-boundary pipelined expert updates across every live :class:`AdamWBF16`."""
     flushed = 0
-    for opt in list(_ACTIVE_PIPELINED_OPTIMIZERS):
+    for opt in list(_active_pipelined_optimizers):
         flushed += opt.flush_pipelined_steps()
     return flushed
 
@@ -1786,7 +1786,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         :func:`wait_for_pipelined_layer` immediately before reading its weights in Step ``t+1``."""
         self.flush_pipelined_steps()
         for prev_key, _ in self._pipelined_layers:
-            _LAYER_KEY_TO_OPTIMIZER.pop(id(prev_key), None)
+            _layer_key_to_optimizer.pop(id(prev_key), None)
         self._pipelined_layers.clear()
         self._param_to_pipe_layer_idx.clear()
         self._pipe_layer_finalizers.clear()
@@ -1814,13 +1814,13 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             self._pipelined_layers.clear()
             self._param_to_pipe_layer_idx.clear()
             return 0
-        _ACTIVE_PIPELINED_OPTIMIZERS.add(self)
+        _active_pipelined_optimizers.add(self)
         for layer_key, _ in self._pipelined_layers:
             key_id = id(layer_key)
-            _LAYER_KEY_TO_OPTIMIZER[key_id] = opt_ref
+            _layer_key_to_optimizer[key_id] = opt_ref
             with contextlib.suppress(TypeError):
                 self._pipe_layer_finalizers.append(
-                    weakref.finalize(layer_key, _LAYER_KEY_TO_OPTIMIZER.pop, key_id, None)
+                    weakref.finalize(layer_key, _layer_key_to_optimizer.pop, key_id, None)
                 )
         return n_layers
 

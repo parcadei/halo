@@ -147,16 +147,16 @@ def _quack_epilogue_m_bucket(n_sorted: int) -> int:
     return 32768
 
 
-_DEVICE_CAP_MAJOR_CACHE: dict[int, int] = {}
+_device_cap_major_cache: dict[int, int] = {}
 
 
 def _device_cap_major(device: torch.device) -> int:
     """Return cached SM major capability for ``device`` (hardware capability never changes mid-process)."""
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    cap = _DEVICE_CAP_MAJOR_CACHE.get(dev_idx)
+    cap = _device_cap_major_cache.get(dev_idx)
     if cap is None:
         cap = int(torch.cuda.get_device_capability(dev_idx)[0])
-        _DEVICE_CAP_MAJOR_CACHE[dev_idx] = cap
+        _device_cap_major_cache[dev_idx] = cap
     return cap
 
 
@@ -224,10 +224,10 @@ class GptOssQuackEpilogueBundle:
     m_bucket: int = 2048
 
 
-_VERIFIED_FWD_CACHE: dict[tuple, tuple[_VerifiedEpiCandidate, ...]] = {}
-_VERIFIED_BWD_CACHE: dict[tuple, tuple[_VerifiedEpiCandidate, ...]] = {}
-_EPILOGUE_BUNDLE_CACHE: dict[tuple, GptOssQuackEpilogueBundle | None] = {}
-_EPILOGUE_LOGGED: set[tuple] = set()
+_verified_fwd_cache: dict[tuple, tuple[_VerifiedEpiCandidate, ...]] = {}
+_verified_bwd_cache: dict[tuple, tuple[_VerifiedEpiCandidate, ...]] = {}
+_epilogue_bundle_cache: dict[tuple, GptOssQuackEpilogueBundle | None] = {}
+_epilogue_logged: set[tuple] = set()
 
 
 def _time_cuda_median_us(device: torch.device, fn, *, warmup: int = 2, iters: int = 5) -> float:
@@ -945,7 +945,7 @@ def _get_verified_fwd_candidates(
     skip_reasons: list[str] | None = None,
 ) -> tuple[_VerifiedEpiCandidate, ...]:
     ckey = (geom_key, store_d, use_gather_a)
-    cached = _VERIFIED_FWD_CACHE.get(ckey)
+    cached = _verified_fwd_cache.get(ckey)
     if cached is not None:
         return cached
     verified = _verify_fwd_candidates(
@@ -957,7 +957,7 @@ def _get_verified_fwd_candidates(
         bias_dtype=bias_dtype,
         skip_reasons=skip_reasons,
     )
-    _VERIFIED_FWD_CACHE[ckey] = verified
+    _verified_fwd_cache[ckey] = verified
     return verified
 
 
@@ -971,7 +971,7 @@ def _get_verified_bwd_candidates(
     skip_reasons: list[str] | None = None,
 ) -> tuple[_VerifiedEpiCandidate, ...]:
     ckey = (geom_key, use_gather_a)
-    cached = _VERIFIED_BWD_CACHE.get(ckey)
+    cached = _verified_bwd_cache.get(ckey)
     if cached is not None:
         return cached
     verified = _verify_bwd_candidates(
@@ -981,7 +981,7 @@ def _get_verified_bwd_candidates(
         dtype=dtype,
         skip_reasons=skip_reasons,
     )
-    _VERIFIED_BWD_CACHE[ckey] = verified
+    _verified_bwd_cache[ckey] = verified
     return verified
 
 
@@ -1012,8 +1012,8 @@ def peek_cached_gptoss_quack_epilogue(
         return True, None
     m_bucket = _quack_epilogue_m_bucket(n_sorted)
     key = ((device, dtype, has_bias, bias_dtype if has_bias else None, num_experts, hidden, intermediate), m_bucket)
-    if key in _EPILOGUE_BUNDLE_CACHE:
-        return True, _EPILOGUE_BUNDLE_CACHE[key]
+    if key in _epilogue_bundle_cache:
+        return True, _epilogue_bundle_cache[key]
     return False, None
 
 
@@ -1039,8 +1039,8 @@ def resolve_gptoss_quack_epilogue(
     m_bucket = _quack_epilogue_m_bucket(n_sorted)
     geom_key = (device, dtype, has_bias, bias_dtype if has_bias else None, num_experts, hidden, intermediate)
     key = (geom_key, m_bucket)
-    if key in _EPILOGUE_BUNDLE_CACHE:
-        return _EPILOGUE_BUNDLE_CACHE[key]
+    if key in _epilogue_bundle_cache:
+        return _epilogue_bundle_cache[key]
 
     fwd_reasons: list[str] = []
     fwd_cands = _get_verified_fwd_candidates(
@@ -1138,8 +1138,8 @@ def resolve_gptoss_quack_epilogue(
         bwd_verified=bwd_dx2 is not None,
         m_bucket=m_bucket,
     )
-    if key not in _EPILOGUE_LOGGED:
-        _EPILOGUE_LOGGED.add(key)
+    if key not in _epilogue_logged:
+        _epilogue_logged.add(key)
         fwd_cmp = f" vs unfused {fwd_base_us:.0f}us" if fwd_base_us is not None else ""
         bwd_cmp = f" vs unfused {bwd_base_us:.0f}us" if bwd_base_us is not None else ""
         fwd_desc = (
@@ -1166,9 +1166,9 @@ def resolve_gptoss_quack_epilogue(
             bwd_desc,
         )
     if not bundle.fwd_verified and not bundle.bwd_verified:
-        _EPILOGUE_BUNDLE_CACHE[key] = None
+        _epilogue_bundle_cache[key] = None
         return None
-    _EPILOGUE_BUNDLE_CACHE[key] = bundle
+    _epilogue_bundle_cache[key] = bundle
     return bundle
 
 

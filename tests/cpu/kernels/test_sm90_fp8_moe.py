@@ -468,3 +468,7 @@ def test_sonic_moe_wiring_default_off_and_fp8_parity(monkeypatch: pytest.MonkeyP
     assert dx_fp8 is not None and dx_bf16 is not None
     cos_dx = float(F.cosine_similarity(dx_fp8.float().reshape(1, -1), dx_bf16.float().reshape(1, -1)).item())
     assert cos_dx > 0.99
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

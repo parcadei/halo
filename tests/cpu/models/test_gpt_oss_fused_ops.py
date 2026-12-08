@@ -1014,7 +1014,7 @@ def test_fused_grad_norm_table_and_invariants():
     "rel_path",
     [
         "halo/kernels/gptoss_moe_fused.py",
-        "halo/kernels/gptoss_sonic_moe.py",
+        "halo/distributed/expert_parallel/families/gptoss_sonic_moe.py",
         "halo/kernels/gptoss_sink_rescale.py",
         "halo/kernels/gptoss_rope.py",
         "halo/kernels/gptoss_linear_ce.py",
@@ -4720,10 +4720,10 @@ def test_quack_epilogue_m_bucket_selection_fail_closed_and_plan_reuse(monkeypatc
     for _name, _tm, tn, _cm, cn, _pp in qe._SM90_EPI_TILE_SPECS:
         assert tn % 32 == 0 and cn == 1
 
-    monkeypatch.setattr(qe, "_VERIFIED_FWD_CACHE", {})
-    monkeypatch.setattr(qe, "_VERIFIED_BWD_CACHE", {})
-    monkeypatch.setattr(qe, "_EPILOGUE_BUNDLE_CACHE", {})
-    monkeypatch.setattr(qe, "_EPILOGUE_LOGGED", set())
+    monkeypatch.setattr(qe, "_verified_fwd_cache", {})
+    monkeypatch.setattr(qe, "_verified_bwd_cache", {})
+    monkeypatch.setattr(qe, "_epilogue_bundle_cache", {})
+    monkeypatch.setattr(qe, "_epilogue_logged", set())
     monkeypatch.setattr(qe, "supports_gptoss_quack_epilogue", lambda *_a, **_k: True)
     monkeypatch.setenv("HALO_GPTOSS_QUACK_EPILOGUE", "1")
 
@@ -4861,7 +4861,7 @@ def test_quack_epilogue_m_bucket_selection_fail_closed_and_plan_reuse(monkeypatc
     assert verify_calls == {"fwd_d": 1, "fwd_nod": 1, "bwd": 1}
 
     # Explicit force override bypasses the speed gate and picks the fastest tile (256x192_coop) at M=16384.
-    qe._EPILOGUE_BUNDLE_CACHE.clear()
+    qe._epilogue_bundle_cache.clear()
     monkeypatch.setenv("HALO_GPTOSS_QUACK_EPILOGUE", "force")
     b_forced = qe.resolve_gptoss_quack_epilogue(torch.device("cpu"), torch.bfloat16, n_sorted=16384, **common_kw)
     assert b_forced is not None and b_forced.m_bucket == 16384
