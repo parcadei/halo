@@ -22,6 +22,8 @@ from halo.kernels.gemma4_ops import (
     gemma4_post_attn_fork_norm,
     gemma4_post_ffn_merge_norm_scale,
     gemma4_qk_norm_rope,
+    gemma4_res_add_scale,
+    gemma4_rope_only,
     gemma4_router_topk_softmax_scale,
     warm_gemma4_op_kernels,
 )
@@ -1155,16 +1157,18 @@ def _patch_decoder_layer(cls: type) -> bool:
             hidden_states_1 = self.post_feedforward_layernorm_1(mlp_out)
             hidden_states_2 = self.post_feedforward_layernorm_2(moe_out)
             hidden_states = self.post_feedforward_layernorm(hidden_states_1 + hidden_states_2)
-            hidden_states = res_mid + hidden_states
 
-            if self.hidden_size_per_layer_input:
-                ple_residual = hidden_states
-                hidden_states = self.per_layer_input_gate(hidden_states)
-                hidden_states = self.act_fn(hidden_states)
-                hidden_states = hidden_states * per_layer_input
-                hidden_states = self.per_layer_projection(hidden_states)
-                hidden_states = self.post_per_layer_input_norm(hidden_states)
-                hidden_states = ple_residual + hidden_states
+            if not self.hidden_size_per_layer_input:
+                return gemma4_res_add_scale(res_mid, hidden_states, self.layer_scalar)
+
+            hidden_states = res_mid + hidden_states
+            ple_residual = hidden_states
+            hidden_states = self.per_layer_input_gate(hidden_states)
+            hidden_states = self.act_fn(hidden_states)
+            hidden_states = hidden_states * per_layer_input
+            hidden_states = self.per_layer_projection(hidden_states)
+            hidden_states = self.post_per_layer_input_norm(hidden_states)
+            hidden_states = ple_residual + hidden_states
 
             return (hidden_states * self.layer_scalar).to(hidden_states.dtype)
 
@@ -1208,12 +1212,21 @@ def _patch_text_attention(cls: type) -> bool:
                     self.k_proj.weight,
                     None if k_eq_v else self.v_proj.weight,
                 )
-                query_states = gemma4_modeling.apply_rotary_pos_emb(
-                    self.q_norm(q_proj_out.view(hidden_shape)), cos, sin, unsqueeze_dim=2
-                ).transpose(1, 2)
-                key_states = gemma4_modeling.apply_rotary_pos_emb(
-                    self.k_norm(k_proj_out.view(hidden_shape)), cos, sin, unsqueeze_dim=2
-                ).transpose(1, 2)
+                use_bshd = (
+                    getattr(self.config, "_attn_implementation", None) == SDPA_FLEX_SLIDING
+                    and prefers_fa3_bshd_sliding(
+                        attention_mask,
+                        self.sliding_window,
+                        self.head_dim,
+                        hidden_states.dtype,
+                        hidden_states.device,
+                    )
+                )
+                q_normed = self.q_norm(q_proj_out.view(hidden_shape))
+                k_normed = self.k_norm(k_proj_out.view(hidden_shape))
+                query_states, key_states = gemma4_rope_only(
+                    q_normed, k_normed, cos, sin, bshd_output=use_bshd
+                )
                 v_src = k_proj_out if k_eq_v else v_proj_out
                 value_states = self.v_norm(v_src.view(hidden_shape)).transpose(1, 2)
                 attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(

@@ -446,6 +446,12 @@ def _is_all_ones_2d_mask(attention_mask: torch.Tensor) -> bool:
     return result
 
 
+@functools.lru_cache(maxsize=16)
+def _cached_causal_bool_mask(seq_len: int, device: torch.device) -> torch.Tensor:
+    """Cached ``[1, 1, S, S]`` lower-triangular bool mask for unpadded ``q_length <= sliding_window`` rows."""
+    return torch.tril(torch.ones((1, 1, seq_len, seq_len), dtype=torch.bool, device=device))
+
+
 def flex_sliding_mask(
     batch_size: int,
     q_length: int,
@@ -468,19 +474,27 @@ def flex_sliding_mask(
         and q_length == kv_length
         and q_offset == 0
         and kv_offset == 0
-        and (local_size is None or (_is_plain_sliding_window(config, local_size) and q_length > local_size))
+        and (local_size is None or _is_plain_sliding_window(config, local_size))
         and not torch.compiler.is_exporting()
         and not torch.jit.is_tracing()
     ):
-        if attention_mask is None:
-            return None
-        if (
+        unpadded = attention_mask is None or (
             attention_mask.ndim == 2
             and attention_mask.shape[-1] == kv_length
             and not torch.compiler.is_compiling()
             and _is_all_ones_2d_mask(attention_mask)
-        ):
-            return None
+        )
+        if unpadded:
+            if local_size is None or q_length > local_size:
+                return None
+            device = (
+                attention_mask.device
+                if attention_mask is not None
+                else kwargs.get("cache_position").device
+                if kwargs.get("cache_position") is not None
+                else torch.device("cpu")
+            )
+            return _cached_causal_bool_mask(q_length, device).expand(batch_size, 1, q_length, q_length)
     return sdpa_mask(batch_size=batch_size, q_length=q_length, kv_length=kv_length, **kwargs)
 
 

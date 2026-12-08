@@ -1843,6 +1843,212 @@ if triton is not None:
                 acc = acc + tl.sum(tile, axis=0)
             tl.store(dwk_ptr + cols, acc.to(dwk_ptr.dtype.element_ty), mask=c_mask)
 
+    @triton.jit(
+        do_not_specialize=[
+            "n_tokens",
+            "seq_len",
+            "h_q",
+            "h_kv",
+            "cos_b_stride",
+            "cos_s_stride",
+            "sin_b_stride",
+            "sin_s_stride",
+        ]
+    )
+    def _qk_rope_only_fwd_kernel(
+        q_in_ptr,
+        k_in_ptr,
+        cos_ptr,
+        sin_ptr,
+        q_out_ptr,
+        k_out_ptr,
+        n_tokens,
+        seq_len,
+        h_q,
+        h_kv,
+        head_dim,
+        cos_b_stride,
+        cos_s_stride,
+        sin_b_stride,
+        sin_s_stride,
+        BSHD_OUTPUT: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+        BLOCK_HALF_D: tl.constexpr,
+    ):
+        """Pure elementwise 0-ULP Q+K RoPE + layout kernel (no RMSNorm reduction)."""
+        zero64 = tl.full((), 0, tl.int64)
+        pid_t = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        t_idx = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+        t_mask = t_idx < n_tokens
+        t64 = zero64 + t_idx
+        seq64 = zero64 + seq_len
+        b = t64 // seq64
+        s = t64 - b * seq64
+        half_d = head_dim // 2
+        half_d64 = zero64 + half_d
+        d64 = zero64 + head_dim
+        offs = tl.max_contiguous(tl.arange(0, BLOCK_HALF_D), BLOCK_HALF_D)
+        d_mask = offs < half_d
+        mask_2d = t_mask[:, None] & d_mask[None, :]
+
+        cos_b_s = zero64 + cos_b_stride
+        cos_s_s = zero64 + cos_s_stride
+        sin_b_s = zero64 + sin_b_stride
+        sin_s_s = zero64 + sin_s_stride
+        cos_base = b * cos_b_s + s * cos_s_s
+        sin_base = b * sin_b_s + s * sin_s_s
+        c1 = tl.load(cos_ptr + cos_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+        c2 = tl.load(cos_ptr + cos_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+        s1 = tl.load(sin_ptr + sin_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+        s2 = tl.load(sin_ptr + sin_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+
+        hq64 = zero64 + h_q
+        if pid_h < hq64:
+            h = zero64 + pid_h
+            in_base = (t64 * hq64 + h) * d64
+            out_base = in_base if BSHD_OUTPUT else ((b * hq64 + h) * seq64 + s) * d64
+            x1 = tl.load(q_in_ptr + in_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+            x2 = tl.load(q_in_ptr + in_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+            out_ty = q_out_ptr.dtype.element_ty
+            y1 = (x1 * c1).to(out_ty).to(tl.float32) + ((-x2) * s1).to(out_ty).to(tl.float32)
+            y2 = (x2 * c2).to(out_ty).to(tl.float32) + (x1 * s2).to(out_ty).to(tl.float32)
+            tl.store(q_out_ptr + out_base[:, None] + offs[None, :], y1.to(out_ty), mask=mask_2d)
+            tl.store(q_out_ptr + out_base[:, None] + half_d64 + offs[None, :], y2.to(out_ty), mask=mask_2d)
+        else:
+            hkv64 = zero64 + h_kv
+            h = (zero64 + pid_h) - hq64
+            in_base = (t64 * hkv64 + h) * d64
+            out_base = in_base if BSHD_OUTPUT else ((b * hkv64 + h) * seq64 + s) * d64
+            x1 = tl.load(k_in_ptr + in_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+            x2 = tl.load(k_in_ptr + in_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+            out_ty = k_out_ptr.dtype.element_ty
+            y1 = (x1 * c1).to(out_ty).to(tl.float32) + ((-x2) * s1).to(out_ty).to(tl.float32)
+            y2 = (x2 * c2).to(out_ty).to(tl.float32) + (x1 * s2).to(out_ty).to(tl.float32)
+            tl.store(k_out_ptr + out_base[:, None] + offs[None, :], y1.to(out_ty), mask=mask_2d)
+            tl.store(k_out_ptr + out_base[:, None] + half_d64 + offs[None, :], y2.to(out_ty), mask=mask_2d)
+
+    @triton.jit(
+        do_not_specialize=[
+            "n_tokens",
+            "seq_len",
+            "h_q",
+            "h_kv",
+            "cos_b_stride",
+            "cos_s_stride",
+            "sin_b_stride",
+            "sin_s_stride",
+            "dq_b_stride",
+            "dq_h_stride",
+            "dq_s_stride",
+            "dk_b_stride",
+            "dk_h_stride",
+            "dk_s_stride",
+        ]
+    )
+    def _qk_rope_only_bwd_kernel(
+        dq_out_ptr,
+        dk_out_ptr,
+        cos_ptr,
+        sin_ptr,
+        dq_in_ptr,
+        dk_in_ptr,
+        n_tokens,
+        seq_len,
+        h_q,
+        h_kv,
+        head_dim,
+        cos_b_stride,
+        cos_s_stride,
+        sin_b_stride,
+        sin_s_stride,
+        dq_b_stride,
+        dq_h_stride,
+        dq_s_stride,
+        dk_b_stride,
+        dk_h_stride,
+        dk_s_stride,
+        BLOCK_T: tl.constexpr,
+        BLOCK_HALF_D: tl.constexpr,
+    ):
+        """Pure elementwise 0-ULP Q+K RoPE backward handling arbitrary BHSD/BSHD grad strides."""
+        zero64 = tl.full((), 0, tl.int64)
+        pid_t = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        t_idx = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+        t_mask = t_idx < n_tokens
+        t64 = zero64 + t_idx
+        seq64 = zero64 + seq_len
+        b = t64 // seq64
+        s = t64 - b * seq64
+        half_d = head_dim // 2
+        half_d64 = zero64 + half_d
+        d64 = zero64 + head_dim
+        offs = tl.max_contiguous(tl.arange(0, BLOCK_HALF_D), BLOCK_HALF_D)
+        d_mask = offs < half_d
+        mask_2d = t_mask[:, None] & d_mask[None, :]
+
+        cos_base = b * (zero64 + cos_b_stride) + s * (zero64 + cos_s_stride)
+        sin_base = b * (zero64 + sin_b_stride) + s * (zero64 + sin_s_stride)
+        c1 = tl.load(cos_ptr + cos_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+        c2 = tl.load(cos_ptr + cos_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+        s1 = tl.load(sin_ptr + sin_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+        s2 = tl.load(sin_ptr + sin_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+
+        hq64 = zero64 + h_q
+        if pid_h < hq64:
+            h = zero64 + pid_h
+            g_base = b * (zero64 + dq_b_stride) + h * (zero64 + dq_h_stride) + s * (zero64 + dq_s_stride)
+            in_base = (t64 * hq64 + h) * d64
+            dy1 = tl.load(dq_out_ptr + g_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+            dy2 = tl.load(dq_out_ptr + g_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0).to(
+                tl.float32
+            )
+            out_ty = dq_in_ptr.dtype.element_ty
+            dx1 = (dy1 * c1).to(out_ty).to(tl.float32) + (dy2 * s2).to(out_ty).to(tl.float32)
+            dx2 = (dy2 * c2).to(out_ty).to(tl.float32) + ((-dy1) * s1).to(out_ty).to(tl.float32)
+            tl.store(dq_in_ptr + in_base[:, None] + offs[None, :], dx1.to(out_ty), mask=mask_2d)
+            tl.store(dq_in_ptr + in_base[:, None] + half_d64 + offs[None, :], dx2.to(out_ty), mask=mask_2d)
+        else:
+            hkv64 = zero64 + h_kv
+            h = (zero64 + pid_h) - hq64
+            g_base = b * (zero64 + dk_b_stride) + h * (zero64 + dk_h_stride) + s * (zero64 + dk_s_stride)
+            in_base = (t64 * hkv64 + h) * d64
+            dy1 = tl.load(dk_out_ptr + g_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+            dy2 = tl.load(dk_out_ptr + g_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0).to(
+                tl.float32
+            )
+            out_ty = dk_in_ptr.dtype.element_ty
+            dx1 = (dy1 * c1).to(out_ty).to(tl.float32) + (dy2 * s2).to(out_ty).to(tl.float32)
+            dx2 = (dy2 * c2).to(out_ty).to(tl.float32) + ((-dy1) * s1).to(out_ty).to(tl.float32)
+            tl.store(dk_in_ptr + in_base[:, None] + offs[None, :], dx1.to(out_ty), mask=mask_2d)
+            tl.store(dk_in_ptr + in_base[:, None] + half_d64 + offs[None, :], dx2.to(out_ty), mask=mask_2d)
+
+    @triton.jit(do_not_specialize=["n_elements"])
+    def _res_add_scale_fwd_kernel(res_ptr, h_ptr, scalar_ptr, out_ptr, n_elements, BLOCK_N: tl.constexpr):
+        """Pure elementwise 0-ULP residual add + layer_scalar multiply."""
+        zero64 = tl.full((), 0, tl.int64)
+        offs = (zero64 + tl.program_id(0)) * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask = offs < (zero64 + n_elements)
+        out_ty = out_ptr.dtype.element_ty
+        res = tl.load(res_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        h = tl.load(h_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        scalar = tl.load(scalar_ptr).to(tl.float32)
+        pre = (res + h).to(out_ty)
+        out = (pre.to(tl.float32) * scalar).to(out_ty)
+        tl.store(out_ptr + offs, out, mask=mask, eviction_policy="evict_first")
+
+    @triton.jit(do_not_specialize=["n_elements"])
+    def _res_add_scale_bwd_kernel(g_out_ptr, scalar_ptr, d_out_ptr, n_elements, BLOCK_N: tl.constexpr):
+        """Pure elementwise 0-ULP backward for residual add + non-trainable layer_scalar."""
+        zero64 = tl.full((), 0, tl.int64)
+        offs = (zero64 + tl.program_id(0)) * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask = offs < (zero64 + n_elements)
+        out_ty = d_out_ptr.dtype.element_ty
+        g = tl.load(g_out_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        scalar = tl.load(scalar_ptr).to(tl.float32)
+        tl.store(d_out_ptr + offs, (g * scalar).to(out_ty), mask=mask, eviction_policy="evict_first")
+
 
 def _reduce_grouped_partials(
     pdw_all: torch.Tensor,
@@ -2999,6 +3205,183 @@ def gemma4_router_topk_softmax_scale(
     top_k_weights = top_k_weights / top_k_weights.sum(dim=-1, keepdim=True)
     top_k_weights = top_k_weights * per_expert_scale[top_k_index]
     return top_k_weights, top_k_index
+
+
+class _QKRopeOnlyFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        bshd_output: bool,
+    ):
+        q_c = q if q.is_contiguous() else q.contiguous()
+        k_c = k if k.is_contiguous() else k.contiguous()
+        cos_c = cos if cos.is_contiguous() else cos.contiguous()
+        sin_c = sin if sin.is_contiguous() else sin.contiguous()
+        bsz, seq_len, h_q, head_dim = q_c.shape
+        h_kv = k_c.shape[2]
+        n_tokens = bsz * seq_len
+        if bshd_output:
+            q_buf = torch.empty((bsz, seq_len, h_q, head_dim), dtype=q_c.dtype, device=q_c.device)
+            k_buf = torch.empty((bsz, seq_len, h_kv, head_dim), dtype=k_c.dtype, device=k_c.device)
+        else:
+            q_buf = torch.empty((bsz, h_q, seq_len, head_dim), dtype=q_c.dtype, device=q_c.device)
+            k_buf = torch.empty((bsz, h_kv, seq_len, head_dim), dtype=k_c.dtype, device=k_c.device)
+        if n_tokens > 0:
+            block_half_d = _next_pow2(head_dim // 2)
+            block_t, num_warps = _rope_tile_config(block_half_d)
+            cos_b_stride = 0 if cos_c.shape[0] == 1 else cos_c.stride(0)
+            sin_b_stride = 0 if sin_c.shape[0] == 1 else sin_c.stride(0)
+            _qk_rope_only_fwd_kernel[(triton.cdiv(n_tokens, block_t), h_q + h_kv)](
+                q_c,
+                k_c,
+                cos_c,
+                sin_c,
+                q_buf,
+                k_buf,
+                n_tokens,
+                seq_len,
+                h_q,
+                h_kv,
+                head_dim,
+                cos_b_stride,
+                cos_c.stride(1),
+                sin_b_stride,
+                sin_c.stride(1),
+                BSHD_OUTPUT=bshd_output,
+                BLOCK_T=block_t,
+                BLOCK_HALF_D=block_half_d,
+                num_warps=num_warps,
+            )
+        if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
+            ctx.save_for_backward(cos_c, sin_c)
+            ctx.meta = (bsz, seq_len, h_q, h_kv, head_dim, q_c.dtype, k_c.dtype)
+        q_out = q_buf.transpose(1, 2) if bshd_output else q_buf
+        k_out = k_buf.transpose(1, 2) if bshd_output else k_buf
+        return q_out, k_out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_q: torch.Tensor, grad_k: torch.Tensor):
+        cos_c, sin_c = ctx.saved_tensors
+        bsz, seq_len, h_q, h_kv, head_dim, q_dtype, k_dtype = ctx.meta
+        n_tokens = bsz * seq_len
+        dq_in = torch.empty((bsz, seq_len, h_q, head_dim), dtype=q_dtype, device=cos_c.device)
+        dk_in = torch.empty((bsz, seq_len, h_kv, head_dim), dtype=k_dtype, device=cos_c.device)
+        if n_tokens > 0:
+            gq = grad_q if grad_q.stride(-1) == 1 else grad_q.contiguous()
+            gk = grad_k if grad_k.stride(-1) == 1 else grad_k.contiguous()
+            block_half_d = _next_pow2(head_dim // 2)
+            block_t, num_warps = _rope_tile_config(block_half_d)
+            cos_b_stride = 0 if cos_c.shape[0] == 1 else cos_c.stride(0)
+            sin_b_stride = 0 if sin_c.shape[0] == 1 else sin_c.stride(0)
+            _qk_rope_only_bwd_kernel[(triton.cdiv(n_tokens, block_t), h_q + h_kv)](
+                gq,
+                gk,
+                cos_c,
+                sin_c,
+                dq_in,
+                dk_in,
+                n_tokens,
+                seq_len,
+                h_q,
+                h_kv,
+                head_dim,
+                cos_b_stride,
+                cos_c.stride(1),
+                sin_b_stride,
+                sin_c.stride(1),
+                gq.stride(0),
+                gq.stride(1),
+                gq.stride(2),
+                gk.stride(0),
+                gk.stride(1),
+                gk.stride(2),
+                BLOCK_T=block_t,
+                BLOCK_HALF_D=block_half_d,
+                num_warps=num_warps,
+            )
+        return dq_in if ctx.needs_input_grad[0] else None, dk_in if ctx.needs_input_grad[1] else None, None, None, None
+
+
+def gemma4_rope_only(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    bshd_output: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pure elementwise 0-ULP fused Q+K RoPE emitting ``[B, H, S, D]`` (or zero-copy BSHD view)."""
+    head_dim = q.shape[-1]
+    if (
+        _uses_triton_qk_rope(q, head_dim)
+        and k.is_cuda
+        and k.dtype == q.dtype
+        and cos.is_cuda
+        and sin.is_cuda
+        and cos.dtype == q.dtype
+        and sin.dtype == q.dtype
+        and not cos.requires_grad
+        and not sin.requires_grad
+    ):
+        return _QKRopeOnlyFunction.apply(q, k, cos, sin, bshd_output)
+    q_out = _apply_rope_eager(q, cos, sin).transpose(1, 2)
+    k_out = _apply_rope_eager(k, cos, sin).transpose(1, 2)
+    return q_out, k_out
+
+
+class _ResAddScaleFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, res: torch.Tensor, h: torch.Tensor, scalar: torch.Tensor):
+        res_c = res if res.is_contiguous() else res.contiguous()
+        h_c = h if h.is_contiguous() else h.contiguous()
+        out = torch.empty_like(res_c)
+        n_elements = res_c.numel()
+        if n_elements > 0:
+            _res_add_scale_fwd_kernel[(triton.cdiv(n_elements, 1024),)](
+                res_c, h_c, scalar, out, n_elements, BLOCK_N=1024, num_warps=4
+            )
+        if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
+            ctx.save_for_backward(scalar)
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        (scalar,) = ctx.saved_tensors
+        g_c = grad_out if grad_out.is_contiguous() else grad_out.contiguous()
+        d_in = torch.empty_like(g_c)
+        n_elements = g_c.numel()
+        if n_elements > 0:
+            _res_add_scale_bwd_kernel[(triton.cdiv(n_elements, 1024),)](
+                g_c, scalar, d_in, n_elements, BLOCK_N=1024, num_warps=4
+            )
+        return (
+            d_in if ctx.needs_input_grad[0] else None,
+            d_in if ctx.needs_input_grad[1] else None,
+            None,
+        )
+
+
+def gemma4_res_add_scale(res: torch.Tensor, h: torch.Tensor, scalar: torch.Tensor) -> torch.Tensor:
+    """Pure elementwise 0-ULP fused residual add + non-trainable ``layer_scalar`` multiply."""
+    if (
+        triton is not None
+        and res.is_cuda
+        and h.is_cuda
+        and scalar.is_cuda
+        and res.dtype in FUSED_GEMMA4_DTYPES
+        and h.dtype == res.dtype
+        and scalar.numel() == 1
+        and not scalar.requires_grad
+        and not torch.is_autocast_enabled("cuda")
+    ):
+        return _ResAddScaleFunction.apply(res, h, scalar)
+    return ((res + h) * scalar).to(res.dtype)
 
 
 def warm_gemma4_op_kernels(
