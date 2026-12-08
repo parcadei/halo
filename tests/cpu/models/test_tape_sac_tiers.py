@@ -110,3 +110,7 @@ def test_mixed_tiers_are_deterministic_and_fast():
 def test_uniform_layer_types_keep_the_legacy_plan(sliding):
     cal = _calibration(14 * 1024**3, 513 * 1024**2 + 17, 4 * 1024**3)
     assert solve_tape_sac_tiers(30, cal, is_sliding=(sliding,) * 30) == solve_tape_sac_tiers(30, cal)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

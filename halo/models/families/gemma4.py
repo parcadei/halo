@@ -1091,7 +1091,10 @@ def _patch_decoder_layer(cls: type) -> bool:
                 moe_out = self.experts(experts_in, top_k_index, top_k_weights).reshape(res_mid.shape)
 
             if (
-                (res_mid.dtype == torch.float32 or (use_sonic and env_flag("HALO_GEMMA4_FUSED_MERGE_BF16", default=False)))
+                (
+                    res_mid.dtype == torch.float32
+                    or (use_sonic and env_flag("HALO_GEMMA4_FUSED_MERGE_BF16", default=False))
+                )
                 and mlp_out.dtype == res_mid.dtype
                 and moe_out.dtype == res_mid.dtype
                 and _is_fused_merge_eligible(self, res_mid)
@@ -1212,21 +1215,18 @@ def _patch_text_attention(cls: type) -> bool:
                     self.k_proj.weight,
                     None if k_eq_v else self.v_proj.weight,
                 )
-                use_bshd = (
-                    getattr(self.config, "_attn_implementation", None) == SDPA_FLEX_SLIDING
-                    and prefers_fa3_bshd_sliding(
-                        attention_mask,
-                        self.sliding_window,
-                        self.head_dim,
-                        hidden_states.dtype,
-                        hidden_states.device,
-                    )
+                use_bshd = getattr(
+                    self.config, "_attn_implementation", None
+                ) == SDPA_FLEX_SLIDING and prefers_fa3_bshd_sliding(
+                    attention_mask,
+                    self.sliding_window,
+                    self.head_dim,
+                    hidden_states.dtype,
+                    hidden_states.device,
                 )
                 q_normed = self.q_norm(q_proj_out.view(hidden_shape))
                 k_normed = self.k_norm(k_proj_out.view(hidden_shape))
-                query_states, key_states = gemma4_rope_only(
-                    q_normed, k_normed, cos, sin, bshd_output=use_bshd
-                )
+                query_states, key_states = gemma4_rope_only(q_normed, k_normed, cos, sin, bshd_output=use_bshd)
                 v_src = k_proj_out if k_eq_v else v_proj_out
                 value_states = self.v_norm(v_src.view(hidden_shape)).transpose(1, 2)
                 attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(

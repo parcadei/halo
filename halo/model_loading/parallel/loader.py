@@ -26,7 +26,7 @@ from halo.model_loading.model_preparation import (
 )
 from halo.model_loading.parallel.cp import load_cp_model, load_ep_cp_model
 from halo.model_loading.parallel.ep import load_ep_model
-from halo.model_loading.parallel.family_patches import configure_parallel_family_patches
+from halo.model_loading.parallel.family_hooks import configure_parallel_family_patches
 from halo.model_loading.parallel.load_rules import (
     reject_ep_without_family,
     reject_random_init_tables,

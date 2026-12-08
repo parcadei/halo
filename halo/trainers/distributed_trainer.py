@@ -26,7 +26,7 @@ from halo.model_loading.liger.dispatch import (
     trl_reapplication_config,
     warn_if_flce_unreachable,
 )
-from halo.model_loading.parallel.family_patches import configure_parallel_family_patches
+from halo.model_loading.parallel.family_hooks import configure_parallel_family_patches
 from halo.model_loading.parallel.frozen_models import (
     PREFERENCE_REFERENCE_ALTERNATIVES,
     ReferenceAlternatives,

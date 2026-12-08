@@ -26,7 +26,7 @@ from halo.model_loading.model_preparation import (
     resolve_auto_model_class,
     resolve_build_config,
 )
-from halo.model_loading.parallel.family_patches import configure_parallel_family_patches
+from halo.model_loading.parallel.family_hooks import configure_parallel_family_patches
 from halo.model_loading.parallel.model_source import resolve_model_source
 from halo.model_loading.parallel.peft_setup import wraps_in_peft_model
 from halo.model_loading.parallel.whole_model import warm_attention_kernels

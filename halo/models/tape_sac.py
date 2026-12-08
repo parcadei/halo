@@ -865,7 +865,9 @@ def _world_max_int64(values: list[int], device: torch.device) -> list[int]:
     if not is_multi_rank_run():
         return values
     if _tape_sac_rank_max is None:
-        raise RuntimeError("TapeSAC needs a rank MAX collective for multi-rank training. Load through Halo's parallel loader.")
+        raise RuntimeError(
+            "TapeSAC needs a rank MAX collective for multi-rank training. Load through Halo's parallel loader."
+        )
     return _tape_sac_rank_max(values, device)
 
 

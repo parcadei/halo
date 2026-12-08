@@ -968,9 +968,7 @@ def _sort_routing_gemma4(
 
         block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
         pdl = pdl_launch_kwargs(triton_pdl_enabled(device))
-        _gemma4_route_hist_kernel[(n_blocks,)](
-            experts_c, hist, valid_rows, n_rows, num_local_experts, **block, **pdl
-        )
+        _gemma4_route_hist_kernel[(n_blocks,)](experts_c, hist, valid_rows, n_rows, num_local_experts, **block, **pdl)
         _gemma4_route_scan_lpt_kernel[(1,)](
             hist,
             cu_seqlens,
@@ -4217,11 +4215,7 @@ def _select_varlen_m_cfg(
         "dx1": (caps.use_quack_dx1, caps.cfg_dx1, caps.cfg_dx1_small_m),
     }
     op_quack_ok, op_cfg, op_cfg_small_m = cfg_map.get(op_kind, (True, caps.cfg_fc1, caps.cfg_fc1_small_m))
-    if (
-        op_cfg_small_m is not None
-        and num_experts > 0
-        and total_m <= _QUACK_SMALL_M_ROWS_PER_EXPERT * num_experts
-    ):
+    if op_cfg_small_m is not None and num_experts > 0 and total_m <= _QUACK_SMALL_M_ROWS_PER_EXPERT * num_experts:
         return op_quack_ok, op_cfg_small_m
     return op_quack_ok, op_cfg
 
@@ -5506,9 +5500,7 @@ class _Gemma4SonicMoEFunction(torch.autograd.Function):
 
         with perf("ep.expert_compute"):
             n_recv = recv_x.shape[0]
-            fp8_projections = resolve_gemma4_fp8_projections(
-                recv_x, w2_c.shape[1], recv_counts, fp8_window
-            )
+            fp8_projections = resolve_gemma4_fp8_projections(recv_x, w2_c.shape[1], recv_counts, fp8_window)
             gate_up_interleaved = False
             if n_recv == 0:
                 n_sorted = 0
@@ -6136,9 +6128,7 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
         # 2. SonicMoE expert compute on default_stream.
         with perf("ep.expert_compute"):
             n_recv = recv_x.shape[0]
-            fp8_projections = resolve_gemma4_fp8_projections(
-                recv_x, w2_c.shape[1], recv_counts, fp8_window
-            )
+            fp8_projections = resolve_gemma4_fp8_projections(recv_x, w2_c.shape[1], recv_counts, fp8_window)
             gate_up_interleaved = False
             if n_recv == 0:
                 n_sorted = 0

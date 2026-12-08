@@ -49,9 +49,7 @@ def _has_pdl_intrinsics() -> bool:
     extra = getattr(tl, "extra", None)
     cuda_extra = getattr(extra, "cuda", None)
     return bool(
-        cuda_extra is not None
-        and hasattr(cuda_extra, "gdc_wait")
-        and hasattr(cuda_extra, "gdc_launch_dependents")
+        cuda_extra is not None and hasattr(cuda_extra, "gdc_wait") and hasattr(cuda_extra, "gdc_launch_dependents")
     )
 
 

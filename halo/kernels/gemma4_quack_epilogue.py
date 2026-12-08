@@ -21,6 +21,7 @@ def set_quack_epilogue_log_filter(should_log: Callable[[], bool]) -> None:
     global _log_on_rank
     _log_on_rank = should_log
 
+
 # Module-level availability flag and QuACK epilogue bindings (all @gemm_epilogue mods MUST stay module-level so
 # QuACK's disk-cache module_locator resolves them deterministically across processes).
 _QUACK_EPI_AVAILABLE = False

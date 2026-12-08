@@ -20,7 +20,7 @@ from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.dtype import cast_parameters_to_run_dtype, normalize_model_init_dtype
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.model_preparation import apply_family_patches, auto_load_model, resolve_build_config
-from halo.model_loading.parallel.family_patches import configure_parallel_family_patches
+from halo.model_loading.parallel.family_hooks import configure_parallel_family_patches
 from halo.model_loading.parallel.fp32_masters import restore_fp32_master_parameters
 from halo.model_loading.parallel.keyed_init import build_keyed_model
 from halo.model_loading.parallel.model_source import ModelSource, resolve_model_source

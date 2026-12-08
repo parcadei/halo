@@ -1908,7 +1908,7 @@ if triton is not None:
         if pid_h < hq64:
             h = zero64 + pid_h
             in_base = (t64 * hq64 + h) * d64
-            if BSHD_OUTPUT:
+            if BSHD_OUTPUT:  # noqa: SIM108 - Triton constexpr branch pruning
                 out_base = in_base
             else:
                 out_base = ((b * hq64 + h) * seq64 + s) * d64
@@ -1945,7 +1945,7 @@ if triton is not None:
             hkv64 = zero64 + h_kv
             h = (zero64 + pid_h) - hq64
             in_base = (t64 * hkv64 + h) * d64
-            if BSHD_OUTPUT:
+            if BSHD_OUTPUT:  # noqa: SIM108 - Triton constexpr branch pruning
                 out_base = in_base
             else:
                 out_base = ((b * hkv64 + h) * seq64 + s) * d64

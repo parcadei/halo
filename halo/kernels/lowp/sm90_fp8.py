@@ -22,6 +22,7 @@ try:
 
     _SILU_COMBINE: Any = _GluCombine.silu()
 except Exception:  # pragma: no cover - CPU-only hosts without Triton
+
     def _silu_mul_eager(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         return F.silu(gate) * up
 
@@ -318,7 +319,9 @@ if triton is not None:
                 g = tl.load(gate_ptr + n_offs[:, None] * stride_gn + m_offs[None, :], mask=mask, other=0.0).to(
                     tl.float32
                 )
-                u = tl.load(up_ptr + n_offs[:, None] * stride_un + m_offs[None, :], mask=mask, other=0.0).to(tl.float32)
+                u = tl.load(up_ptr + n_offs[:, None] * stride_un + m_offs[None, :], mask=mask, other=0.0).to(
+                    tl.float32
+                )
                 if IS_GEGLU:
                     t = _fast_tanh(0.7978845608028654 * (g + 0.044715 * g * g * g))
                     act = 0.5 * g * (1.0 + t) * u
@@ -335,7 +338,9 @@ if triton is not None:
                 g = tl.load(gate_ptr + n_offs[:, None] * stride_gn + m_offs[None, :], mask=mask, other=0.0).to(
                     tl.float32
                 )
-                u = tl.load(up_ptr + n_offs[:, None] * stride_un + m_offs[None, :], mask=mask, other=0.0).to(tl.float32)
+                u = tl.load(up_ptr + n_offs[:, None] * stride_un + m_offs[None, :], mask=mask, other=0.0).to(
+                    tl.float32
+                )
                 if IS_GEGLU:
                     t = _fast_tanh(0.7978845608028654 * (g + 0.044715 * g * g * g))
                     act = 0.5 * g * (1.0 + t) * u
