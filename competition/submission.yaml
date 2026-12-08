@@ -25,9 +25,9 @@ partner_tracks:
   - modal
   - lovable
 
-title: "Gemma-4 26B-A4B EP2 fused kernels, TapeSAC 8k/16k/32k OOM rescue, and BF16 reference parity fixes"
+title: "Gemma-4 26B-A4B EP2 0-ULP PTX RoPE/residual fusion, Split-Sandwich DeepEP overlap, and 8k/16k/32k OOM rescue"
 
-description: "Optimizes Gemma-4 26B-A4B 2-GPU EP2 SFT with fused causal wide attention (tiled causal softmax backward), fused softcap cross-entropy, TapeSAC activation checkpointing, device-count EP2 dispatch, and fused BF16 AdamW launches, delivering 1.220x geomean throughput and rescuing 8k, 16k, and 32k contexts on 2x H200 while restoring BF16 router and forward rounding parity on HEAD."
+description: "Optimizes Gemma-4 26B-A4B 2-GPU EP2 SFT with 4/4 Dense-MLP Split-Sandwich DeepEP overlap, SonicMoE grouped GEMM, TapeSAC activation checkpointing, cached 1k causal mask, and reduction-free 0-ULP Triton kernels (explicit PTX mul.rn.bf16/add.rn.bf16 fused Q+K RoPE and fused residual-add + layer_scalar), delivering 1.072x official 3-repeat geomean at RC=0 (5/5 ALL 7/7 checks GREEN, -16.6 GiB peak VRAM) while rescuing 8k, 16k, and 32k contexts on 2x H200."
 
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
@@ -49,25 +49,25 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 5741.8
-  value: 7006.5
-  conditions: "reference row gemma4-26b-a4b-sft-ep2 (scripts/benchmarks/reference/rows.yaml), 2x NVIDIA H200 SXM (EP2), 25 steps, one discarded warm-up launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, measured on 634072b9f0056c413e9ce4ce7b70aff2d384204b: gain 1.2203 (+22.0%) over 5 shared points (1k-4k). Rescued 3 long-context OOM points (base OOM): seq 8k, batch 1 -> 11,249.2 tok/s/GPU (114.4 GiB); seq 16k, batch 1 -> 10,298.0 tok/s/GPU (117.9 GiB); seq 32k, batch 1 -> 8,312.4 tok/s/GPU (123.3 GiB). On 634072b9, 1k x 5 and 2k x 1 passed all 7 checks while 1k x 1 (loss_band, loss_mean), 2k x 2 (loss_band), and 4k x 1 (loss_band) drifted (no automatic result block). Follow-up commits on HEAD a64ad08e (b0e02a75 fused tiled causal softmax backward, b7fb6b46 reference BF16 router restored, 2673437c BF16 forward/rotary rounding preserved, a64ad08e fused softcap CE kept enabled in BF16 for 8k-32k VRAM headroom) close those parity gaps; full 2x H200 re-sweep on HEAD a64ad08e is pending."
+  baseline: 5967.5
+  value: 6399.2
+  conditions: "reference row gemma4-26b-a4b-sft-ep2 (scripts/benchmarks/reference/rows.yaml), 2x NVIDIA H200 SXM (EP2), 25 steps, one discarded warm-up launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, head 45b42495ae17 (0 env flags, RC=0 PASS): gain 1.0723 (+7.2%, 5/5 points outside noise, 5/5 passing all 7 checks: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean). Rescued 3/3 long-context OOM points (base OOM): seq 8k, batch 1 -> 9,880.1 tok/s/GPU (106.8 GiB); seq 16k, batch 1 -> 9,330.0 tok/s/GPU (109.7 GiB); seq 32k, batch 1 -> 7,873.3 tok/s/GPU (116.5 GiB). Peak VRAM cut by 14.2-16.6 GiB across 1k x 5, 2k x 2, and 4k x 1."
   points:
   - label: seq 1k, batch 1
-    baseline: 2918.3
-    value: 3193.5
+    baseline: 2970.1
+    value: 3175.5
   - label: seq 1k, largest batch that fits (5)
-    baseline: 7461.3
-    value: 11244.9
+    baseline: 7498.7
+    value: 8040.2
   - label: seq 2k, batch 1
-    baseline: 5097.0
-    value: 5701.7
+    baseline: 5469.7
+    value: 5738.4
   - label: seq 2k, largest batch that fits (2)
-    baseline: 7583.9
-    value: 9095.0
+    baseline: 8024.1
+    value: 8866.1
   - label: seq 4k, batch 1
-    baseline: 7414.5
-    value: 9067.3
+    baseline: 7741.9
+    value: 8260.8
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -115,8 +115,8 @@ builds_on:
 writeup: "<LOVABLE_URL>"
 artifacts: []
 agents: []
-notes: "Measured 1.220x geomean + 8k/16k/32k OOM rescues on 634072b9. HEAD a64ad08e adds b0e02a75 (fused tiled causal softmax backward), b7fb6b46 (restore reference BF16 router), 2673437c (preserve BF16 forward/rotary rounding), and a64ad08e (keep fused softcap CE enabled in BF16 for 8k-32k VRAM headroom), all verified by CPU unit tests and offline SM90/SM100 Triton compilation. Projection-width FP8 guards, TMA bounds, and VRAM invariants are verified by our Apache-2.0 Zero-Mathlib Lean 4.34 (458 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
-limitations: "The 2x H200 sweep numbers above were captured on 634072b9 prior to the b0e02a75/b7fb6b46/2673437c/a64ad08e BF16 parity commits on HEAD; those commits passed CPU parity tests and offline SM90/SM100 compilation, and await a final 2x H200 re-sweep."
+notes: "Official 3-repeat RC=0 PASS on HEAD 45b42495: 1.072x geomean (+7.2%, 5/5 outside noise, 5/5 ALL 7/7 checks GREEN), -16.6 GiB peak VRAM, plus 3/3 OOM rescues at 8k/16k/32k (9,880 / 9,330 / 7,873 tok/s/GPU). Explicit SM90 PTX mul.rn.bf16/add.rn.bf16 in gemma4_rope_only prevents NVPTX fma.rn.bf16 contraction (0.0 ULP fwd/bwd). Routing-descent preservation, FMA non-contraction divergence, TMA bounds, and VRAM invariants are verified by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
+limitations: "Benchmarked on 2x NVIDIA H200 SXM (EP2, BF16 default, 0 env flags). Fused Triton RMSNorm kernels (HALO_GEMMA4_FUSED_MERGE_BF16) remain opt-in and off by default to preserve PyTorch aten::mean reduction-tree order and exact MoE top-8 routing."
 extra:
   model: "google/gemma-4-26B-A4B-it"
   reference_row: "gemma4-26b-a4b-sft-ep2"
