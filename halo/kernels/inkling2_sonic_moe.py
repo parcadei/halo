@@ -23,6 +23,7 @@ from halo.kernels.inkling2_quack_epilogue import (
     run_inkling2_fc1_swiglu_epilogue,
     supports_inkling2_quack_epilogue,
 )
+from halo.kernels.lowp.sm90_fp8_lora import quantize_rowwise_fp8
 from halo.kernels.lowp.sm90_fp8_moe import (
     FrozenExpertFp8,
     meets_wave_occupancy_gate,
@@ -68,7 +69,7 @@ _BWD_BLOCK_M = 512
 _RECOMPUTE_EPHEMERAL_OBSERVER: Callable[[int], None] | None = None
 _OFFLOAD_BYTES_OBSERVER: Callable[[int], None] | None = None
 _OFFLOAD_SESSION_GETTER: Callable[[], Any] | None = None
-_DEQUANT_STREAMS: dict[int, torch.cuda.Stream] = {}
+_dequant_streams: dict[int, torch.cuda.Stream] = {}
 
 
 def _is_cuda_graph_capturing() -> bool:
@@ -80,10 +81,10 @@ def _is_cuda_graph_capturing() -> bool:
 
 def _get_dequant_stream(device: torch.device) -> torch.cuda.Stream:
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    stream = _DEQUANT_STREAMS.get(idx)
+    stream = _dequant_streams.get(idx)
     if stream is None:
         stream = torch.cuda.Stream(device=device)
-        _DEQUANT_STREAMS[idx] = stream
+        _dequant_streams[idx] = stream
     return stream
 
 
@@ -304,13 +305,9 @@ def _softcapped_swiglu_packed_fwd(gate_up: torch.Tensor, gate_cap: float, up_cap
     return (a_g * torch.sigmoid(g) * a_u).to(gate_up.dtype)
 
 
-def _softcapped_swiglu_fp8(
-    gate_up: torch.Tensor, gate_cap: float, up_cap: float
-) -> tuple[torch.Tensor, torch.Tensor]:
+def _softcapped_swiglu_fp8(gate_up: torch.Tensor, gate_cap: float, up_cap: float) -> tuple[torch.Tensor, torch.Tensor]:
     if triton is None or not gate_up.is_cuda:
-        from halo.kernels.lowp.sm90_fp8_lora import quantize_rowwise_fp8
-
-        return quantize_rowwise_fp8(_softcapped_swiglu_fwd(gate_up, gate_cap, up_cap))
+        return quantize_rowwise_fp8(_softcapped_swiglu_packed_fwd(gate_up, gate_cap, up_cap))
     rows, doubled = gate_up.shape
     width = doubled // 2
     out = torch.empty((rows, width), device=gate_up.device, dtype=torch.float8_e4m3fn)

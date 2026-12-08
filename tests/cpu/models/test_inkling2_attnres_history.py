@@ -48,3 +48,7 @@ def test_residual_history_is_scoped_and_can_be_disabled(monkeypatch):
     with inkling2_attention_residual_history_scope():
         assert _history_rstd_entry(blocks, profile, stats) == (stats, 0, False)
         assert _history_rstd_entry(blocks, profile, other) == (other, 0, False)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

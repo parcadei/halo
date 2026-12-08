@@ -156,3 +156,7 @@ def test_launch_staging_keeps_static_rows_only_in_the_owning_slot(monkeypatch):
     assert chosen is spare
     assert copy_sizes == [packed.numel(), packed.numel()]
     assert torch.equal(dev_index, index)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

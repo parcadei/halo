@@ -622,7 +622,9 @@ if triton is not None:
                 dot_du_u = w * dw + d_scores_scaled * dot_uq
                 # Fuse du directly into dx to avoid keeping a live (M_PAD, BLOCK_H) intermediate in registers.
                 dx = rstd[:, None] * (
-                    w[:, None] * dy[None, :] + d_scores_scaled[:, None] * q_row[None, :] - (dot_du_u * inv_h)[:, None] * u
+                    w[:, None] * dy[None, :]
+                    + d_scores_scaled[:, None] * q_row[None, :]
+                    - (dot_du_u * inv_h)[:, None] * u
                 )
                 if write_dbs != 0:
                     tl.store(
@@ -853,7 +855,9 @@ if triton is not None:
                     x = tl.where(is_p[:, None], x_p[None, :], x_bs)
                     y = tl.sum(x * wr[:, None], axis=0)
                     nw = tl.load(norm_w_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
-                    tl.store(out_ptr + n * h_i64 + h_offs, (y * rstd_out * nw).to(out_ptr.dtype.element_ty), mask=h_mask)
+                    tl.store(
+                        out_ptr + n * h_i64 + h_offs, (y * rstd_out * nw).to(out_ptr.dtype.element_ty), mask=h_mask
+                    )
             else:
                 for h0 in range(0, H, BLOCK_H):
                     h_offs = tl.max_contiguous(tl.multiple_of(h0 + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
@@ -932,7 +936,9 @@ if triton is not None:
                         wr_qi = tl.sum(tl.where(q_idx[None, :] == qi, wr, 0.0), axis=1)
                         y_qi = tl.sum(x * wr_qi[:, None], axis=0)
                         rstd_o = tl.sum(tl.where(q_idx == qi, rstd_out_vec, 0.0), axis=0)
-                        nw = tl.load(norm_w_ptr + qi * h_i64 + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(tl.float32)
+                        nw = tl.load(norm_w_ptr + qi * h_i64 + h_offs, mask=(qi < Q) & h_mask, other=0.0).to(
+                            tl.float32
+                        )
                         tl.store(
                             out_ptr + n * out_sn_i64 + qi * out_sq_i64 + h_offs,
                             (y_qi * rstd_o * nw).to(out_ptr.dtype.element_ty),
@@ -1753,7 +1759,9 @@ if triton is not None:
     ):
         """Stage-1 deterministic ``d_query`` reduction: each tile sums its slice of token rows with no atomics."""
         tid = tl.program_id(0).to(tl.int64)
-        h_offs = tl.max_contiguous(tl.multiple_of(tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
+        h_offs = tl.max_contiguous(
+            tl.multiple_of(tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H
+        )
         h_i64 = tl.cast(H, tl.int64)
         bs_b_i64 = tl.cast(stride_bs_b, tl.int64)
         bs_s_i64 = tl.cast(stride_bs_s, tl.int64)
@@ -1808,7 +1816,11 @@ if triton is not None:
                 acc += tl.where((q_idx == qi)[:, None], contrib[None, :], 0.0)
 
         out_mask = (q_idx[:, None] < Q) & h_mask[None, :]
-        tl.store(dq_partial_ptr + tid * Q * h_i64 + q_idx[:, None].to(tl.int64) * h_i64 + h_offs[None, :], acc, mask=out_mask)
+        tl.store(
+            dq_partial_ptr + tid * Q * h_i64 + q_idx[:, None].to(tl.int64) * h_i64 + h_offs[None, :],
+            acc,
+            mask=out_mask,
+        )
 
 
 def _run_dq_reduction(

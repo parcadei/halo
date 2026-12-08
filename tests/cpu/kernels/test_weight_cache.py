@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from halo.kernels.lowp import quantization
-from halo.kernels.lowp.quantization import WeightVersionCache
+from halo.kernels.lowp.weight_cache import WeightVersionCache
 
 
 def test_hit_and_fingerprint_invalidation():

@@ -428,7 +428,9 @@ if triton is not None:
         """Fused causal depthwise conv + residual + ``inv_scale`` directly on ``[B, S, H]``."""
         b = tl.program_id(0).to(tl.int64)
         s0 = tl.program_id(1) * BLOCK_S
-        h_offs = tl.max_contiguous(tl.multiple_of(tl.program_id(2) * BLOCK_H + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
+        h_offs = tl.max_contiguous(
+            tl.multiple_of(tl.program_id(2) * BLOCK_H + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H
+        )
         s_offs = s0 + tl.arange(0, BLOCK_S)
         s_mask = s_offs < S
         h_mask = h_offs < H
@@ -515,7 +517,9 @@ if triton is not None:
         """Input gradient of ``ShortConvolution``; never loads ``x``."""
         b = tl.program_id(0).to(tl.int64)
         s0 = tl.program_id(1) * BLOCK_S
-        h_offs = tl.max_contiguous(tl.multiple_of(tl.program_id(2) * BLOCK_H + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
+        h_offs = tl.max_contiguous(
+            tl.multiple_of(tl.program_id(2) * BLOCK_H + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H
+        )
         s_offs = s0 + tl.arange(0, BLOCK_S)
         s_mask = s_offs < S
         h_mask = h_offs < H
@@ -611,7 +615,9 @@ if triton is not None:
         shape ``[T, H, K]`` with reversed tap order) and ``DynamicShortConvolution`` (``STATIC_LAYOUT=True``, shape
         ``[T, K, H]`` with direct lag order)."""
         tid = tl.program_id(0).to(tl.int64)
-        h_offs = tl.max_contiguous(tl.multiple_of(tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H)
+        h_offs = tl.max_contiguous(
+            tl.multiple_of(tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H), BLOCK_H), BLOCK_H
+        )
         h_mask = h_offs < H
 
         h_i64 = tl.cast(H, tl.int64)

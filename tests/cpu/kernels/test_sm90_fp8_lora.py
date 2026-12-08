@@ -276,4 +276,10 @@ def test_stamp_inkling2_layer_indices_protects_boundary_layers() -> None:
             assert target._halo_layer_idx == idx
             assert target._halo_num_layers == 8
         expected = 2 <= idx < 6
-        assert mod.is_eligible_lora_layer(layer.self_attn._halo_layer_idx, layer.self_attn._halo_num_layers) is expected
+        assert (
+            mod.is_eligible_lora_layer(layer.self_attn._halo_layer_idx, layer.self_attn._halo_num_layers) is expected
+        )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

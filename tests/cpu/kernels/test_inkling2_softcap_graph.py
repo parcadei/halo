@@ -94,3 +94,7 @@ def test_retained_backward_survives_a_second_forward_on_the_same_slab():
     torch.testing.assert_close(first.grad, first_grad, rtol=0, atol=0)
     expected, _ = softcap_linear_cross_entropy(second, weight, labels, 2.0)
     torch.testing.assert_close(second.grad, torch.autograd.grad(expected, second)[0], rtol=0, atol=0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -55,15 +55,15 @@ _REL_ATTN_SPLIT_Q_ENV = "HALO_INKLING2_REL_ATTN_SPLIT_Q"
 _REL_ATTN_TMA_ENV = "HALO_INKLING2_REL_ATTN_TMA"
 _TOEPLITZ_ONCHIP_ENV = "HALO_INKLING2_TOEPLITZ_ONCHIP"
 _FA_DETERMINISTIC_ENV = "FLASH_ATTENTION_DETERMINISTIC"
-_SM_CAP_BY_DEVICE: dict[int, tuple[int, int]] = {}
-_TOTAL_MEM_BY_DEVICE: dict[int, int] = {}
-_DISTANT_FLASH_BACKEND_CACHE: dict[tuple[int, torch.dtype], _DistantFlashBackend | None] = {}
-_DISTANT_FLASH_LOGGED: set[tuple[int, torch.dtype]] = set()
-_CUTE_LOCAL_BACKEND_CACHE: dict[tuple[int, torch.dtype, int], _CuteLocalRelAttnBackend | None] = {}
-_CUTE_LOCAL_BACKEND_LOGGED: set[tuple[int, torch.dtype, int]] = set()
+_sm_cap_by_device: dict[int, tuple[int, int]] = {}
+_total_mem_by_device: dict[int, int] = {}
+_distant_flash_backend_cache: dict[tuple[int, torch.dtype], _DistantFlashBackend | None] = {}
+_distant_flash_logged: set[tuple[int, torch.dtype]] = set()
+_cute_local_backend_cache: dict[tuple[int, torch.dtype, int], _CuteLocalRelAttnBackend | None] = {}
+_cute_local_backend_logged: set[tuple[int, torch.dtype, int]] = set()
 _CUTE_REL_ATTN_PARITY_ATOL = 2e-2
-_REL_ATTN_PROFILE_CACHE: dict[tuple[int, torch.dtype, int], _RelAttnProfile] = {}
-_REL_ATTN_PROFILE_LOGGED: set[tuple[int, torch.dtype, int]] = set()
+_rel_attn_profile_cache: dict[tuple[int, torch.dtype, int], _RelAttnProfile] = {}
+_rel_attn_profile_logged: set[tuple[int, torch.dtype, int]] = set()
 # Optional callback registered by TapeSAC to subtract ephemeral recompute bias cache bytes during calibration.
 _RECOMPUTE_EPHEMERAL_OBSERVER: Callable[[int], None] | None = None
 
@@ -729,8 +729,8 @@ def _resolve_distant_flash_backend(device: torch.device, dtype: torch.dtype) -> 
         return None
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     key = (dev_idx, dtype)
-    if key in _DISTANT_FLASH_BACKEND_CACHE:
-        return _DISTANT_FLASH_BACKEND_CACHE[key]
+    if key in _distant_flash_backend_cache:
+        return _distant_flash_backend_cache[key]
 
     major, _ = _device_capability(device)
     if major >= 10:
@@ -749,9 +749,9 @@ def _resolve_distant_flash_backend(device: torch.device, dtype: torch.dtype) -> 
             chosen = cand
             break
 
-    _DISTANT_FLASH_BACKEND_CACHE[key] = chosen
-    if key not in _DISTANT_FLASH_LOGGED:
-        _DISTANT_FLASH_LOGGED.add(key)
+    _distant_flash_backend_cache[key] = chosen
+    if key not in _distant_flash_logged:
+        _distant_flash_logged.add(key)
         if chosen is not None:
             logger.info(
                 f"Inkling 2 full-attention distant-prefix factorization enabled via {chosen.name} "
@@ -830,19 +830,19 @@ def is_supported_relative_attn_call(
 
 def _device_capability(device: torch.device) -> tuple[int, int]:
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    cap = _SM_CAP_BY_DEVICE.get(idx)
+    cap = _sm_cap_by_device.get(idx)
     if cap is None:
         cap = torch.cuda.get_device_capability(idx)
-        _SM_CAP_BY_DEVICE[idx] = cap
+        _sm_cap_by_device[idx] = cap
     return cap
 
 
 def _device_total_memory(device: torch.device) -> int:
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    total = _TOTAL_MEM_BY_DEVICE.get(idx)
+    total = _total_mem_by_device.get(idx)
     if total is None:
         total = int(torch.cuda.get_device_properties(idx).total_memory)
-        _TOTAL_MEM_BY_DEVICE[idx] = total
+        _total_mem_by_device[idx] = total
     return total
 
 
@@ -4537,14 +4537,14 @@ def _select_rel_attn_profile(dtype: torch.dtype, device: torch.device, head_dim:
     bench_enabled = _rel_attn_bench_enabled()
     auto_enabled = _rel_attn_auto_enabled()
     key = (dev_idx, dtype, head_dim)
-    cached = _REL_ATTN_PROFILE_CACHE.get(key)
+    cached = _rel_attn_profile_cache.get(key)
     if cached is not None:
         return cached
     if (not bench_enabled and not auto_enabled) or _is_cuda_graph_capturing():
         if not bench_enabled and not auto_enabled:
-            _REL_ATTN_PROFILE_CACHE[key] = default
-            if key not in _REL_ATTN_PROFILE_LOGGED:
-                _REL_ATTN_PROFILE_LOGGED.add(key)
+            _rel_attn_profile_cache[key] = default
+            if key not in _rel_attn_profile_logged:
+                _rel_attn_profile_logged.add(key)
                 logger.info(
                     f"Inkling 2 relative-attn SM90 zero-search default on (cuda:{dev_idx}, {dtype}, D={head_dim}): "
                     f"fwd={default.fwd_cfg}, bwd_dq={default.dq_cfg}, bwd_dkdv={default.dk_cfg}, "
@@ -5866,9 +5866,9 @@ def _select_rel_attn_profile(dtype: torch.dtype, device: torch.device, head_dim:
         profile = default
         detail_msg = f"fallback({type(exc).__name__}: {exc})"
 
-    _REL_ATTN_PROFILE_CACHE[key] = profile
-    if key not in _REL_ATTN_PROFILE_LOGGED:
-        _REL_ATTN_PROFILE_LOGGED.add(key)
+    _rel_attn_profile_cache[key] = profile
+    if key not in _rel_attn_profile_logged:
+        _rel_attn_profile_logged.add(key)
         logger.info(
             f"Inkling 2 relative-attn SM90 profile on (cuda:{dev_idx}, {dtype}, D={head_dim}): "
             f"fwd={profile.fwd_cfg}(tma={profile.use_tma_fwd},ws={profile.use_warp_spec_fwd}), "
@@ -6146,8 +6146,8 @@ def _resolve_cute_local_backend(
         return None
     idx = device.index if device.index is not None else torch.cuda.current_device()
     key = (idx, dtype, head_dim)
-    if key in _CUTE_LOCAL_BACKEND_CACHE:
-        return _CUTE_LOCAL_BACKEND_CACHE[key]
+    if key in _cute_local_backend_cache:
+        return _cute_local_backend_cache[key]
     if _is_cuda_graph_capturing():
         return None
     sm_major, _ = _device_capability(device)
@@ -6159,9 +6159,9 @@ def _resolve_cute_local_backend(
             ok, reason = _probe_cute_local_backend_with_reason(cand, device, dtype, head_dim)
             if ok:
                 chosen = cand
-    _CUTE_LOCAL_BACKEND_CACHE[key] = chosen
-    if key not in _CUTE_LOCAL_BACKEND_LOGGED:
-        _CUTE_LOCAL_BACKEND_LOGGED.add(key)
+    _cute_local_backend_cache[key] = chosen
+    if key not in _cute_local_backend_logged:
+        _cute_local_backend_logged.add(key)
         if chosen is not None:
             logger.info(
                 f"Inkling 2 local relative-attention CuTeDSL SM90+ enabled via {chosen.name} on "

@@ -4584,7 +4584,7 @@ for mode, param in ((sc.SHORT_CONV_NORM_L2_CLIP, 1.5), (sc.SHORT_CONV_NORM_RMSNO
 if use_cuda:
     for aligned in (False, True):
         os.environ["HALO_INKLING2_REL_ATTN_ALIGNED_BIAS"] = "1" if aligned else "0"
-        ra._REL_ATTN_PROFILE_CACHE.clear()
+        ra._rel_attn_profile_cache.clear()
         for case_name, pos_ra, sw in (
             ("sliding_single", torch.arange(128, device=dev).unsqueeze(0), 64),
             ("sliding_packed", torch.cat([torch.arange(48), torch.arange(80)]).to(dev).unsqueeze(0), 64),

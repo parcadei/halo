@@ -1875,16 +1875,15 @@ def _try_run_inkling2_sonic_moe(
 def _run_inkling2_fp8_mlp(layer: nn.Module, x: torch.Tensor) -> torch.Tensor | None:
     mlp = layer.mlp
     if not (
-        x.is_cuda and x.dtype == torch.bfloat16
+        x.is_cuda
+        and x.dtype == torch.bfloat16
         and getattr(mlp, "_use_grouped_mm", False)
         and getattr(mlp, "expert_tp_size", 0) == 1
         and getattr(mlp, "_lowp", None) is None
         and (mlp.ep_size > 1 or meets_wave_occupancy_gate(x.numel() // x.shape[-1] * mlp.top_k))
     ):
         return None
-    fc1, fc2 = eligible_projections(
-        getattr(layer, "_halo_layer_idx", None), getattr(layer, "_halo_num_layers", None)
-    )
+    fc1, fc2 = eligible_projections(getattr(layer, "_halo_layer_idx", None), getattr(layer, "_halo_num_layers", None))
     if not (fc1 or fc2):
         return None
     banked = mlp.has_frozen_banks

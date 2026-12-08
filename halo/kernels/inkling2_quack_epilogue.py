@@ -220,8 +220,8 @@ class Inkling2QuackEpilogueBundle:
         return self.bwd_dx2_no_aprime is not None or self.bwd_dx2_full is not None
 
 
-_EPILOGUE_BUNDLE_CACHE: dict[tuple[Any, ...], Inkling2QuackEpilogueBundle | None] = {}
-_EPILOGUE_LOGGED: set[tuple[Any, ...]] = set()
+_epilogue_bundle_cache: dict[tuple[Any, ...], Inkling2QuackEpilogueBundle | None] = {}
+_epilogue_logged: set[tuple[Any, ...]] = set()
 
 
 def _ensure_quack_2d_row_major(t: torch.Tensor) -> torch.Tensor:
@@ -931,8 +931,8 @@ def resolve_inkling2_quack_epilogue(
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     m_bkt = _m_size_bucket(n_sorted, num_experts)
     key = (dev_idx, dtype, num_experts, hidden, intermediate, w1_b_kn, w2_b_kn, m_bkt, bool(needs_w2_grad))
-    if key in _EPILOGUE_BUNDLE_CACHE:
-        return _EPILOGUE_BUNDLE_CACHE[key]
+    if key in _epilogue_bundle_cache:
+        return _epilogue_bundle_cache[key]
     if _is_cuda_graph_capturing():
         return None
 
@@ -1062,9 +1062,9 @@ def resolve_inkling2_quack_epilogue(
         summary=summary,
     )
     if not bundle.fwd_verified and not bundle.bwd_verified:
-        _EPILOGUE_BUNDLE_CACHE[key] = None
-        if key not in _EPILOGUE_LOGGED and is_main_log_rank():
-            _EPILOGUE_LOGGED.add(key)
+        _epilogue_bundle_cache[key] = None
+        if key not in _epilogue_logged and is_main_log_rank():
+            _epilogue_logged.add(key)
             logger.info(
                 "Inkling2 QuACK fused SM90 softcapped-SwiGLU epilogue inactive on %s "
                 "(E=%d, H=%d, M=%d, m_bkt=%d, needs_w2=%s): %s",
@@ -1077,9 +1077,9 @@ def resolve_inkling2_quack_epilogue(
                 summary,
             )
         return None
-    _EPILOGUE_BUNDLE_CACHE[key] = bundle
-    if key not in _EPILOGUE_LOGGED and is_main_log_rank():
-        _EPILOGUE_LOGGED.add(key)
+    _epilogue_bundle_cache[key] = bundle
+    if key not in _epilogue_logged and is_main_log_rank():
+        _epilogue_logged.add(key)
         logger.info(
             "Inkling2 QuACK fused SM90 softcapped-SwiGLU epilogue active on %s "
             "(E=%d, H=%d, M=%d, m_bkt=%d, needs_w2=%s): %s",

@@ -330,7 +330,13 @@ class _FrozenFp8WeightCache:
 
 
 def _frozen_weight_key(weight: torch.Tensor) -> tuple[int, int, tuple[int, int], torch.device, torch.dtype]:
-    return (weight.data_ptr(), weight._version, (int(weight.shape[0]), int(weight.shape[1])), weight.device, weight.dtype)
+    return (
+        weight.data_ptr(),
+        weight._version,
+        (int(weight.shape[0]), int(weight.shape[1])),
+        weight.device,
+        weight.dtype,
+    )
 
 
 def get_or_quantize_frozen_weight(

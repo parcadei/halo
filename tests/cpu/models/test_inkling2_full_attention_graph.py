@@ -144,8 +144,8 @@ def test_blackwell_profile_uses_generic_tiles_without_tma(monkeypatch, dtype, he
     monkeypatch.setenv("HALO_INKLING2_REL_ATTN_BENCH", search)
     monkeypatch.setenv("HALO_INKLING2_REL_ATTN_TMA", "1")
     monkeypatch.setenv("HALO_INKLING2_REL_ATTN_ALIGNED_BIAS", "1")
-    monkeypatch.setattr(relative, "_REL_ATTN_PROFILE_CACHE", {})
-    monkeypatch.setattr(relative, "_REL_ATTN_PROFILE_LOGGED", set())
+    monkeypatch.setattr(relative, "_rel_attn_profile_cache", {})
+    monkeypatch.setattr(relative, "_rel_attn_profile_logged", set())
     monkeypatch.setattr(relative, "_is_cuda_graph_capturing", lambda: False)
 
     def reject_tma():
@@ -156,3 +156,7 @@ def test_blackwell_profile_uses_generic_tiles_without_tma(monkeypatch, dtype, he
     assert relative._select_rel_attn_profile(dtype, torch.device("cuda:0"), head_dim) == relative._RelAttnProfile(
         tile, tile, tile
     )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

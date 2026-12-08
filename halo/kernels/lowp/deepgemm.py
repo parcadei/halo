@@ -23,8 +23,8 @@ from halo.kernels.lowp.deepgemm_cast_triton import (
     cast_weight_blocks_to_fp8,
     cast_weight_rows_to_mxfp4,
 )
-from halo.kernels.lowp.quantization import WeightVersionCache
 from halo.kernels.lowp.spec import LOWP_RECIPES, LowpSpec, QuantFormat
+from halo.kernels.lowp.weight_cache import WeightVersionCache
 
 DEEPGEMM_FORMATS: tuple[QuantFormat, ...] = tuple(r.quant_format for r in LOWP_RECIPES.values() if r.native)
 

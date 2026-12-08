@@ -281,9 +281,9 @@ if triton is not None:
 
         tok = rows // H
         h_idx = rows % H
-        x = tl.load(x_ptr + tok[:, None] * st_x_i64 + h_idx[:, None] * d_i64 + d_offs[None, :], mask=mask, other=0.0).to(
-            tl.float32
-        )
+        x = tl.load(
+            x_ptr + tok[:, None] * st_x_i64 + h_idx[:, None] * d_i64 + d_offs[None, :], mask=mask, other=0.0
+        ).to(tl.float32)
         if HAS_SCALE:
             s_vec = tl.load(scale_ptr + h_idx[:, None] * d_i64 + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
             z = x * s_vec
@@ -351,9 +351,9 @@ if triton is not None:
 
         tok = rows // H
         h_idx = rows % H
-        x = tl.load(x_ptr + tok[:, None] * st_x_i64 + h_idx[:, None] * d_i64 + d_offs[None, :], mask=mask, other=0.0).to(
-            tl.float32
-        )
+        x = tl.load(
+            x_ptr + tok[:, None] * st_x_i64 + h_idx[:, None] * d_i64 + d_offs[None, :], mask=mask, other=0.0
+        ).to(tl.float32)
         dy = tl.load(dy_ptr + rows[:, None] * d_i64 + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
 
         if HAS_SCALE:
@@ -1299,7 +1299,9 @@ if triton is not None:
         BLOCK: tl.constexpr,
     ):
         """Vectorized ``(a.float() + b.float()).to(out_ptr.dtype)``."""
-        offs = tl.max_contiguous(tl.multiple_of(tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK), BLOCK), BLOCK)
+        offs = tl.max_contiguous(
+            tl.multiple_of(tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK), BLOCK), BLOCK
+        )
         mask = offs < n_elements
         a = tl.load(a_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         b = tl.load(b_ptr + offs, mask=mask, other=0.0).to(tl.float32)
@@ -1318,7 +1320,9 @@ if triton is not None:
         BLOCK: tl.constexpr,
     ):
         """Single-read backward casting ``dy`` to ``da`` and ``db`` in one pass."""
-        offs = tl.max_contiguous(tl.multiple_of(tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK), BLOCK), BLOCK)
+        offs = tl.max_contiguous(
+            tl.multiple_of(tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK), BLOCK), BLOCK
+        )
         mask = offs < n_elements
         dy = tl.load(dy_ptr + offs, mask=mask, other=0.0)
         if write_da != 0:

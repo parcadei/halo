@@ -53,7 +53,7 @@ OFFLOAD_SLACK_FRACTION = 0.85
 # on 16k/32k runs without ever stalling PCIe overlap.
 OFFLOAD_MAX_IN_FLIGHT_D2H = 2
 _OFFLOAD_ALIGN = 4096
-_PCIE_BW_CACHE: dict[int, float] = {}
+_pcie_bw_cache: dict[int, float] = {}
 
 # Relative recompute-cost weights when timing is unavailable: full-attention layers carry heavier attention recompute.
 _FULL_LAYER_TIER0_GAIN = 1.65
@@ -156,7 +156,7 @@ def _measure_pcie_bandwidth_bps(device: torch.device) -> float:
     if device.type != "cuda" or not torch.cuda.is_available():
         return 0.0
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    cached = _PCIE_BW_CACHE.get(dev_idx)
+    cached = _pcie_bw_cache.get(dev_idx)
     if cached is not None:
         return cached
     probe_bytes = 32 << 20
@@ -189,7 +189,7 @@ def _measure_pcie_bandwidth_bps(device: torch.device) -> float:
         del host_buf, gpu_buf
     except Exception:
         bps = 0.0
-    _PCIE_BW_CACHE[dev_idx] = bps
+    _pcie_bw_cache[dev_idx] = bps
     return bps
 
 

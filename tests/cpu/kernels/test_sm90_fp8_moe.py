@@ -9,8 +9,6 @@ from halo.kernels import inkling2_sonic_moe as sonic
 from halo.kernels.lowp import sm90_fp8_moe as fp8
 from halo.kernels.lowp.weight_cache import WeightVersionCache
 
-pytestmark = pytest.mark.cpu
-
 
 def test_layer_windows_and_wave_gate(monkeypatch):
     monkeypatch.delenv("HALO_SM90_FP8_MOE", raising=False)
@@ -186,3 +184,7 @@ def test_sonic_uses_the_same_selected_projections_in_backward(monkeypatch, use_f
     calls.clear()
     run(packed)
     assert not calls
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
