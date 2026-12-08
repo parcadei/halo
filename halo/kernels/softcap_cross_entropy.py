@@ -50,7 +50,7 @@ def _round_down_pow2(value: int) -> int:
 # a ~10-30 ms CUDA driver ``cudaMemGetInfo`` stall on every training step (both when headroom is ample and during
 # steady-state tight-VRAM steps), while still refreshing on genuine allocation shifts (>128 MiB) and staying 100%
 # capture-safe (never querying the driver while a CUDA stream is capturing).
-_CUDA_MEM_BASELINE: dict[int, tuple[int, int, int]] = {}
+_cuda_mem_baseline: dict[int, tuple[int, int, int]] = {}
 _TIGHT_AVAIL_REFRESH_BYTES = _LARGE_CHUNK_BUDGET_BYTES + _LARGE_CHUNK_HEADROOM_BYTES
 _TIGHT_REFRESH_ALLOC_DELTA_BYTES = 128 * 1024 * 1024
 
@@ -60,7 +60,7 @@ def _available_cuda_bytes(device: torch.device) -> int | None:
         return None
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     allocated = torch.cuda.memory_allocated(device)
-    cached = _CUDA_MEM_BASELINE.get(dev_idx)
+    cached = _cuda_mem_baseline.get(dev_idx)
     if cached is not None:
         total_bytes, non_torch, last_tight_alloc = cached
         est_avail = max(0, total_bytes - non_torch - allocated)
@@ -77,7 +77,7 @@ def _available_cuda_bytes(device: torch.device) -> int | None:
     non_torch = max(0, (total_bytes - free_bytes) - reserved)
     avail = free_bytes + max(0, reserved - allocated)
     tight_alloc = allocated if avail < _TIGHT_AVAIL_REFRESH_BYTES else -1
-    _CUDA_MEM_BASELINE[dev_idx] = (total_bytes, non_torch, tight_alloc)
+    _cuda_mem_baseline[dev_idx] = (total_bytes, non_torch, tight_alloc)
     return avail
 
 
@@ -119,7 +119,7 @@ def _block_v(vocab_size: int) -> int:
     return max(128, min(4096, triton.next_power_of_2(max(vocab_size, 1))))
 
 
-_SM90_TANH_CACHE: dict[int, bool] = {}
+_sm90_tanh_cache: dict[int, bool] = {}
 
 
 def _use_sm90_hw_tanh(device: torch.device) -> bool:
@@ -131,11 +131,11 @@ def _use_sm90_hw_tanh(device: torch.device) -> bool:
     if not torch.cuda.is_available():
         return False
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    cached = _SM90_TANH_CACHE.get(dev_idx)
+    cached = _sm90_tanh_cache.get(dev_idx)
     if cached is None:
         major, _ = torch.cuda.get_device_capability(dev_idx)
         cached = major >= 9
-        _SM90_TANH_CACHE[dev_idx] = cached
+        _sm90_tanh_cache[dev_idx] = cached
     return cached
 
 

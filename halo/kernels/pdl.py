@@ -23,7 +23,7 @@ except ImportError:  # pragma: no cover - CPU-only hosts without Triton
 logger = logging.getLogger(__name__)
 
 _PDL_ENV_VAR = "HALO_TRITON_PDL"
-_PDL_PROBE_CACHE: dict[int, bool] = {}
+_pdl_probe_cache: dict[int, bool] = {}
 
 if triton is not None:
 
@@ -54,9 +54,7 @@ def _has_pdl_intrinsics() -> bool:
     extra = getattr(tl, "extra", None)
     cuda_extra = getattr(extra, "cuda", None)
     return bool(
-        cuda_extra is not None
-        and hasattr(cuda_extra, "gdc_wait")
-        and hasattr(cuda_extra, "gdc_launch_dependents")
+        cuda_extra is not None and hasattr(cuda_extra, "gdc_wait") and hasattr(cuda_extra, "gdc_launch_dependents")
     )
 
 
@@ -99,28 +97,28 @@ def triton_pdl_enabled(device: torch.device | str | int | None = None) -> bool:
         return False
 
     dev_idx = int(dev.index) if dev.index is not None else int(torch.cuda.current_device())
-    cached = _PDL_PROBE_CACHE.get(dev_idx)
+    cached = _pdl_probe_cache.get(dev_idx)
     if cached is not None:
         return cached
 
     if not _has_pdl_intrinsics():
-        _PDL_PROBE_CACHE[dev_idx] = False
+        _pdl_probe_cache[dev_idx] = False
         return False
 
     try:
         sm_major, _ = torch.cuda.get_device_capability(dev)
     except Exception:
-        _PDL_PROBE_CACHE[dev_idx] = False
+        _pdl_probe_cache[dev_idx] = False
         return False
 
     if sm_major < 9:
-        _PDL_PROBE_CACHE[dev_idx] = False
+        _pdl_probe_cache[dev_idx] = False
         return False
     if _is_cuda_graph_capturing():
         return False
 
     ok = _probe_pdl_launch(dev)
-    _PDL_PROBE_CACHE[dev_idx] = ok
+    _pdl_probe_cache[dev_idx] = ok
     return ok
 
 
@@ -131,7 +129,7 @@ def pdl_launch_kwargs(use_pdl: bool) -> dict[str, Any]:
 
 def clear_pdl_cache() -> None:
     """Clear the device probe cache for tests and process setup."""
-    _PDL_PROBE_CACHE.clear()
+    _pdl_probe_cache.clear()
 
 
 __all__ = ["clear_pdl_cache", "pdl_launch_kwargs", "triton_pdl_enabled"]

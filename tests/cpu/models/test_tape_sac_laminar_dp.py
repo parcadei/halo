@@ -268,4 +268,4 @@ def test_laminar_dp_env_flag_default_off_preserves_greedy_behavior(monkeypatch):
 
 
 if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__]))
+    raise SystemExit(pytest.main([__file__, "-v"]))

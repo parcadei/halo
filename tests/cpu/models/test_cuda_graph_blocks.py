@@ -1169,3 +1169,7 @@ def test_static_graph_runner_monolithic_cascade_token_cap_nope0_and_opt_out(
         torch.testing.assert_close(y, ref.forward_eager(xin.detach(), cos, sin), atol=1e-5, rtol=1e-5)
         y.sum().backward()
     assert r_fb2.is_captured and r_fb2._failed is False and len(r_fb2._slots_a) == 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

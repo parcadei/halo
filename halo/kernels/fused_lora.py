@@ -84,9 +84,9 @@ _SC_MAX_RANK = 128
 
 _graph_seed_tls = threading.local()
 # Cached per-(dev_idx, dtype, K, R, B) strategy tuple: (use_zero_drop_fwd_da, use_fused_dx).
-_LORA_STRATEGY_CACHE: dict[tuple[int, torch.dtype, int, int, int], tuple[bool, bool]] = {}
+_lora_strategy_cache: dict[tuple[int, torch.dtype, int, int, int], tuple[bool, bool]] = {}
 # Cached per-(dev_idx, dtype, R, B) empirical winner from live head-to-head TC-RegMask vs 1-bit+cuBLAS parity+timing gate.
-_TC_REGMASK_DECISION_CACHE: dict[tuple[int, torch.dtype, int, int], bool] = {}
+_tc_regmask_decision_cache: dict[tuple[int, torch.dtype, int, int], bool] = {}
 
 
 @contextlib.contextmanager
@@ -2685,7 +2685,7 @@ def _select_tc_regmask_lora(
         return False
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     key = (dev_idx, dtype, int(rank), int(n_branches))
-    cached = _TC_REGMASK_DECISION_CACHE.get(key)
+    cached = _tc_regmask_decision_cache.get(key)
     if cached is not None:
         return cached
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
@@ -2734,7 +2734,7 @@ def _select_tc_regmask_lora(
                     n_branches,
                     dtype,
                 )
-                _TC_REGMASK_DECISION_CACHE[key] = False
+                _tc_regmask_decision_cache[key] = False
                 return False
 
             # Step B: Head-to-head CUDA-event micro-benchmark on representative Muse shape.
@@ -2787,7 +2787,7 @@ def _select_tc_regmask_lora(
     except Exception as exc:
         logger.debug("LoRA TC-RegMask probe skipped (%s: %s); using 1bit+cuBLAS.", type(exc).__name__, exc)
         decision = False
-    _TC_REGMASK_DECISION_CACHE[key] = decision
+    _tc_regmask_decision_cache[key] = decision
     return decision
 
 
@@ -3563,7 +3563,7 @@ def _select_lora_dropout_strategy(
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     in_features = int(x_2d.shape[1])
     key = (dev_idx, x_2d.dtype, in_features, int(rank), int(n_branches))
-    cached = _LORA_STRATEGY_CACHE.get(key)
+    cached = _lora_strategy_cache.get(key)
     if cached is not None:
         return cached
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
@@ -3627,7 +3627,7 @@ def _select_lora_dropout_strategy(
             )
     except Exception:
         decision = (False, False)
-    _LORA_STRATEGY_CACHE[key] = decision
+    _lora_strategy_cache[key] = decision
     return decision
 
 

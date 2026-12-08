@@ -16,6 +16,7 @@ import torch.utils.checkpoint
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.kernels import fused_lora
+from halo.kernels.checkpoint_regions import active_tape_sac_region
 from halo.kernels.fused_lora import (
     _apply_dropout_group_fwd,
     _replay_masked_dropout_group,
@@ -45,7 +46,6 @@ from halo.models.tape_sac import (
     TapeSACRegion,
     active_calibration_probe,
     active_tape_sac_controller,
-    active_tape_sac_region,
     can_checkpoint_subblock,
     configure_tape_sac_rank_max,
     layer_tape_sac_tier,
@@ -1722,3 +1722,7 @@ def test_host_offload_budget_respects_cgroup_v2_and_v1_container_limits(tmp_path
         tape_sac._default_host_offload_budget_bytes(cgroup_root=str(cg_v1), meminfo_path=str(meminfo))
         == tape_sac.MAX_HOST_OFFLOAD_BYTES_PER_RANK
     )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

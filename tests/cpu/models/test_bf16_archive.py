@@ -53,3 +53,7 @@ def test_archive_checks_buffer_size_and_compressed_tile_integrity():
     corrupted = replace(archive, tiles=(bytes(tile),))
     with pytest.raises(ValueError, match="checksum"):
         corrupted.unpack_into(restored)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

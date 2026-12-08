@@ -12,6 +12,7 @@ import torch
 import torch.nn as nn
 from transformers.models.muse_spark import modeling_muse_spark
 
+from halo.kernels.checkpoint_regions import active_tape_sac_region
 from halo.kernels.fused_lora import (
     fused_lora_linear,
     is_fusable_lora_linear,
@@ -52,7 +53,6 @@ from halo.models.tape_sac import (
     TapeSACRegion,
     active_calibration_probe,
     active_tape_sac_controller,
-    active_tape_sac_region,
     can_checkpoint_subblock,
     get_tape_sac_controller,
     infer_batch_tokens,

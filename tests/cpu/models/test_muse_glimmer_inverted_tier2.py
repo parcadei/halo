@@ -282,4 +282,4 @@ def test_inverted_tier2_flag_default_off_and_laminar_dp_cost_bytes(monkeypatch):
 
 
 if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__]))
+    raise SystemExit(pytest.main([__file__, "-v"]))

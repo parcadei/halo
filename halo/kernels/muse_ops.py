@@ -43,7 +43,7 @@ def _norm_launch_config(hidden_size: int) -> tuple[int, int]:
     return block_h, num_warps
 
 
-_SM90_TANH_CACHE: dict[int, bool] = {}
+_sm90_tanh_cache: dict[int, bool] = {}
 
 
 def _use_sm90_hw_tanh(device: torch.device) -> bool:
@@ -55,11 +55,11 @@ def _use_sm90_hw_tanh(device: torch.device) -> bool:
     if not torch.cuda.is_available():
         return False
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    cached = _SM90_TANH_CACHE.get(dev_idx)
+    cached = _sm90_tanh_cache.get(dev_idx)
     if cached is None:
         major, _ = torch.cuda.get_device_capability(dev_idx)
         cached = major >= 9
-        _SM90_TANH_CACHE[dev_idx] = cached
+        _sm90_tanh_cache[dev_idx] = cached
     return cached
 
 
@@ -3035,9 +3035,7 @@ class _CenteredRMSNormResidualAddAndNorm(torch.autograd.Function):
                     WRITE_DRES=write_dres,
                     COMPUTE_DX=needs_dx,
                     BLOCK_H=block_h,
-                    DIVISIBLE_8=_is_div8_aligned(
-                        hidden_size, dmid_2d, dffn_2d, x_2d, mid_2d, w1, w2, dres_buf, dx_2d
-                    ),
+                    DIVISIBLE_8=_is_div8_aligned(hidden_size, dmid_2d, dffn_2d, x_2d, mid_2d, w1, w2, dres_buf, dx_2d),
                     num_warps=num_warps,
                 )
             dw1 = None
@@ -3524,9 +3522,7 @@ class _InputScaledRMSNormResidualGate(torch.autograd.Function):
                     COMPUTE_DW=needs_dw,
                     COMPUTE_DG=needs_dg,
                     BLOCK_H=_DW_TILE_H,
-                    DIVISIBLE_8=_is_div8_aligned(
-                        hidden_size, dy_2d, res_2d, x_2d, w, g, partial_dw, partial_dg
-                    ),
+                    DIVISIBLE_8=_is_div8_aligned(hidden_size, dy_2d, res_2d, x_2d, w, g, partial_dw, partial_dg),
                     USE_HW_TANH=_use_sm90_hw_tanh(x_2d.device),
                     num_warps=4,
                 )

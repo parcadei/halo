@@ -16,6 +16,7 @@ from transformers.integrations import flash_attention as fa_integrations
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.env import env_flag
+from halo.kernels.checkpoint_regions import active_tape_sac_region
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, is_silu_activation
 from halo.kernels.fused_lora import (
     fused_lora_linear,
@@ -44,7 +45,7 @@ from halo.kernels.softcap_cross_entropy import (
     shift_causal_labels,
     warm_softcap_cross_entropy_kernels,
 )
-from halo.models.attention.tree import TREE_ATTENTION_KEY
+from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.cuda_graph_blocks import (
     active_static_graph_runner,
     get_or_create_static_graph_runner,
@@ -56,7 +57,6 @@ from halo.models.tape_sac import (
     TapeSACRegion,
     active_calibration_probe,
     active_tape_sac_controller,
-    active_tape_sac_region,
     get_tape_sac_controller,
     infer_batch_tokens,
     layer_tape_sac_tier,
