@@ -60,10 +60,8 @@ def _max_monolithic_capture_tokens() -> int:
     0 disables the token cap; still bounded by live pre-capture VRAM headroom + in-graph pool compression)."""
     raw = env_str("HALO_MONOLITHIC_CUDA_GRAPHS_MAX_TOKENS", "").strip()
     if raw:
-        try:
+        with contextlib.suppress(ValueError):
             return max(0, int(raw))
-        except ValueError:
-            pass
     return _DEFAULT_MONOLITHIC_MAX_TOKENS
 
 
@@ -122,10 +120,8 @@ def _solve_monolithic_compression(
 def _min_free_capture_bytes() -> int:
     raw = env_str("HALO_STATIC_CUDA_GRAPHS_MIN_FREE_GB", "").strip()
     if raw:
-        try:
+        with contextlib.suppress(ValueError):
             return max(0, int(float(raw) * (1 << 30)))
-        except ValueError:
-            pass
     return int(_DEFAULT_MIN_FREE_GB * (1 << 30))
 
 
@@ -134,10 +130,8 @@ def _max_capture_tokens() -> int:
     0 disables the token cap)."""
     raw = env_str("HALO_STATIC_CUDA_GRAPHS_MAX_TOKENS", "").strip()
     if raw:
-        try:
+        with contextlib.suppress(ValueError):
             return max(0, int(raw))
-        except ValueError:
-            pass
     return _DEFAULT_MAX_TOKENS
 
 
@@ -146,10 +140,8 @@ def _max_capture_seq_len() -> int:
     ``HALO_STATIC_CUDA_GRAPHS_MAX_TOKENS``)."""
     raw = env_str("HALO_STATIC_CUDA_GRAPHS_MAX_SEQ", "").strip()
     if raw:
-        try:
+        with contextlib.suppress(ValueError):
             return max(0, int(raw))
-        except ValueError:
-            pass
     return 0
 
 
@@ -1386,8 +1378,8 @@ def _check_monolithic_backbone_plain(backbone: nn.Module, *, allow_cpu: bool = F
 
         if _expert_load_weights.get() is not None:
             return False, "dynamic expert_load_token_weights active"
-    except Exception:
-        pass
+    except (ImportError, AttributeError, LookupError) as exc:
+        logger.debug("Skipping _expert_load_weights check during monolithic capture probe: %s", exc)
     roots: list[tuple[str, nn.Module]] = []
     layers = getattr(backbone, "layers", None)
     if not layers:

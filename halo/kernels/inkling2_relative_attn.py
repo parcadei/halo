@@ -6374,6 +6374,1050 @@ def _launch_local_fwd(
                 _RECOMPUTE_EPHEMERAL_OBSERVER(bias_t.nbytes)
 
 
+def _resolve_dk_dv_dst_args(
+    dk_accum: torch.Tensor | None,
+    dv_accum: torch.Tensor | None,
+    key: torch.Tensor,
+    value: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, int, int, int, int, int, int]:
+    dk_arg = dk_accum if dk_accum is not None else key
+    dv_arg = dv_accum if dv_accum is not None else value
+    dk_s0, dk_s1, dk_s2 = (
+        (dk_accum.stride(0), dk_accum.stride(1), dk_accum.stride(2))
+        if dk_accum is not None
+        else (key.stride(0), key.stride(2), key.stride(1))
+    )
+    dv_s0, dv_s1, dv_s2 = (
+        (dv_accum.stride(0), dv_accum.stride(1), dv_accum.stride(2))
+        if dv_accum is not None
+        else (value.stride(0), value.stride(2), value.stride(1))
+    )
+    return dk_arg, dv_arg, dk_s0, dk_s1, dk_s2, dv_s0, dv_s1, dv_s2
+
+
+def _launch_reduce_gqa_dk_dv(
+    dk_hq_arg: torch.Tensor,
+    dv_hq_arg: torch.Tensor,
+    dk_accum: torch.Tensor | None,
+    dv_accum: torch.Tensor | None,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    b_size: int,
+    h_kv: int,
+    groups: int,
+    seq_len: int,
+    head_dim: int,
+    scaling: float,
+    needs_k: bool,
+    needs_v: bool,
+    add_into_dk_dv: bool,
+) -> None:
+    dk_arg, dv_arg, dk_s0, dk_s1, dk_s2, dv_s0, dv_s1, dv_s2 = _resolve_dk_dv_dst_args(dk_accum, dv_accum, key, value)
+    _reduce_gqa_dk_dv_kernel[(triton.cdiv(seq_len, 64), b_size * h_kv)](
+        dk_hq_arg,
+        dv_hq_arg,
+        dk_arg,
+        dv_arg,
+        seq_len,
+        scaling,
+        dk_hq_arg.stride(0),
+        dk_hq_arg.stride(1),
+        dk_hq_arg.stride(2),
+        dv_hq_arg.stride(0),
+        dv_hq_arg.stride(1),
+        dv_hq_arg.stride(2),
+        dk_s0,
+        dk_s1,
+        dk_s2,
+        dv_s0,
+        dv_s1,
+        dv_s2,
+        H_KV=h_kv,
+        G=groups,
+        HEAD_DIM=head_dim,
+        BN=64,
+        WRITE_DK=needs_k,
+        WRITE_DV=needs_v,
+        ADD_INTO_DST=add_into_dk_dv,
+        num_warps=4,
+    )
+
+
+def _alloc_dbias_chunk(
+    device: torch.device,
+    dtype: torch.dtype,
+    b_size: int,
+    h_q: int,
+    s_chunk: int,
+    extent: int,
+    q_lo: int,
+    *,
+    use_aligned: bool,
+    is_single_doc: bool,
+    has_pad_mask: bool,
+) -> torch.Tensor:
+    if use_aligned:
+        m_chunk = s_chunk // 8
+        e_pad = extent + 8
+        if is_single_doc and not has_pad_mask:
+            dbias_t = torch.empty((8, b_size, h_q, m_chunk, e_pad), device=device, dtype=dtype)
+            dbias_t[..., :7].zero_()
+            dbias_t[..., extent:].zero_()
+            zero_m = max(0, min(m_chunk, (extent - 1 - q_lo + 7) // 8))
+            if zero_m > 0:
+                dbias_t[:, :, :, :zero_m, :].zero_()
+            return dbias_t
+        return torch.zeros((8, b_size, h_q, m_chunk, e_pad), device=device, dtype=dtype)
+    if is_single_doc and not has_pad_mask:
+        dbias_t = torch.empty((b_size, h_q, s_chunk, extent), device=device, dtype=dtype)
+        zero_rows = max(0, min(s_chunk, extent - 1 - q_lo))
+        if zero_rows > 0:
+            dbias_t[:, :, :zero_rows, :].zero_()
+        return dbias_t
+    return torch.zeros((b_size, h_q, s_chunk, extent), device=device, dtype=dtype)
+
+
+def _launch_local_bwd_onchip_dq(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    relative_states: torch.Tensor,
+    p_rev_c: torch.Tensor,
+    grad_out: torch.Tensor,
+    lse: torch.Tensor,
+    delta: torch.Tensor,
+    first_key: torch.Tensor,
+    vk_arg: torch.Tensor,
+    dq_buf: torch.Tensor | None,
+    dr: torch.Tensor | None,
+    dp_rev_fp32: torch.Tensor | None,
+    *,
+    b_size: int,
+    h_q: int,
+    groups: int,
+    seq_len: int,
+    head_dim: int,
+    extent: int,
+    device: torch.device,
+    scaling: float,
+    dq_cfg: tuple[int, int, int, int],
+    has_pad_mask: bool,
+    input_precision: str,
+    has_distant: bool,
+    add_into_dq: bool,
+    is_single_doc: bool,
+    needs_q: bool,
+    needs_r: bool,
+    needs_p: bool,
+    run_tma_dq: bool,
+) -> None:
+    dq_bm, dq_bn, dq_warps, dq_stages = dq_cfg
+    dq_chunk = _q_chunk_size(b_size, seq_len, h_q, extent, p_rev_c.element_size(), dq_bm) if needs_p else seq_len
+    dq_multi = dq_chunk < seq_len
+    dq_arg = dq_buf if dq_buf is not None else grad_out
+    dr_arg = dr if dr is not None else relative_states
+    for q_lo in range(0, seq_len, dq_chunk):
+        q_hi = min(q_lo + dq_chunk, seq_len)
+        s_chunk = q_hi - q_lo
+        dbias_t = (
+            _alloc_dbias_chunk(
+                device,
+                p_rev_c.dtype,
+                b_size,
+                h_q,
+                s_chunk,
+                extent,
+                q_lo,
+                use_aligned=False,
+                is_single_doc=is_single_doc,
+                has_pad_mask=has_pad_mask,
+            )
+            if needs_p
+            else None
+        )
+        dbias_arg = dbias_t if dbias_t is not None else p_rev_c
+        sb_b, sb_h, sb_s = (
+            (dbias_t.stride(0), dbias_t.stride(1), dbias_t.stride(2)) if dbias_t is not None else (0, 0, 0)
+        )
+        _rel_attn_bwd_dq_onchip_kernel[(triton.cdiv(s_chunk, dq_bm), b_size * h_q)](
+            query,
+            key,
+            value,
+            relative_states,
+            p_rev_c,
+            grad_out,
+            lse,
+            delta,
+            first_key,
+            vk_arg,
+            dq_arg,
+            dr_arg,
+            dbias_arg,
+            seq_len,
+            s_chunk,
+            q_lo,
+            extent,
+            scaling,
+            query.stride(0),
+            query.stride(1),
+            query.stride(2),
+            key.stride(0),
+            key.stride(1),
+            key.stride(2),
+            value.stride(0),
+            value.stride(1),
+            value.stride(2),
+            relative_states.stride(0),
+            relative_states.stride(1),
+            relative_states.stride(2),
+            grad_out.stride(0),
+            grad_out.stride(1),
+            grad_out.stride(2),
+            dq_arg.stride(0),
+            dq_arg.stride(1),
+            dq_arg.stride(2),
+            dr_arg.stride(0),
+            dr_arg.stride(1),
+            dr_arg.stride(2),
+            sb_b,
+            sb_s,
+            sb_h,
+            H_Q=h_q,
+            G=groups,
+            HEAD_DIM=head_dim,
+            BM=dq_bm,
+            BN=dq_bn,
+            HAS_PAD_MASK=has_pad_mask,
+            INPUT_PRECISION=input_precision,
+            HAS_DISTANT=has_distant,
+            ADD_INTO_DQ=add_into_dq,
+            WRITE_DQ=needs_q,
+            WRITE_DR=needs_r,
+            WRITE_DBIAS=needs_p,
+            USE_TMA=run_tma_dq,
+            num_warps=dq_warps,
+            num_stages=dq_stages,
+        )
+        if dbias_t is not None:
+            assert dp_rev_fp32 is not None
+            r_bhs = relative_states[:, q_lo:q_hi, :, :].transpose(1, 2)
+            if r_bhs.dtype != p_rev_c.dtype:
+                r_bhs = r_bhs.to(p_rev_c.dtype)
+            if not r_bhs.is_contiguous():
+                r_bhs = r_bhs.contiguous()
+            r_t = r_bhs.reshape(-1, REL_BIAS_DIM).t()
+            dbias_2d = dbias_t.view(-1, extent)
+            if dq_multi:
+                dp_rev_fp32.add_(mm_fp32(r_t, dbias_2d))
+            else:
+                mm_fp32(r_t, dbias_2d, out=dp_rev_fp32)
+            del dbias_2d, dbias_t
+
+
+def _launch_local_bwd_onchip_dkdv(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    relative_states: torch.Tensor,
+    p_rev_c: torch.Tensor,
+    grad_out: torch.Tensor,
+    lse: torch.Tensor,
+    delta: torch.Tensor,
+    first_key: torch.Tensor,
+    last_query: torch.Tensor,
+    vk_arg: torch.Tensor,
+    dk_accum: torch.Tensor | None,
+    dv_accum: torch.Tensor | None,
+    *,
+    b_size: int,
+    h_q: int,
+    h_kv: int,
+    groups: int,
+    seq_len: int,
+    head_dim: int,
+    extent: int,
+    device: torch.device,
+    scaling: float,
+    dk_cfg: tuple[int, int, int, int],
+    has_pad_mask: bool,
+    input_precision: str,
+    has_distant: bool,
+    add_into_dk_dv: bool,
+    needs_k: bool,
+    needs_v: bool,
+    use_split_q: bool,
+    run_tma_dk: bool,
+) -> None:
+    dk_bm, dk_bn, dk_warps, dk_stages = dk_cfg
+    if use_split_q:
+        reorder_dkv = env_flag("HALO_INKLING2_DKV_REORDER_GRID")
+        k_blocks = triton.cdiv(seq_len, dk_bn)
+        dkv_grid = (k_blocks * h_q, b_size) if reorder_dkv else (k_blocks, b_size * h_q)
+        dk_hq = torch.empty((b_size, seq_len, h_q, head_dim), device=device, dtype=key.dtype) if needs_k else None
+        dv_hq = torch.empty((b_size, seq_len, h_q, head_dim), device=device, dtype=value.dtype) if needs_v else None
+        dk_hq_arg = dk_hq if dk_hq is not None else grad_out
+        dv_hq_arg = dv_hq if dv_hq is not None else grad_out
+        _rel_attn_bwd_dk_dv_split_q_onchip_kernel[dkv_grid](
+            query,
+            key,
+            value,
+            relative_states,
+            p_rev_c,
+            grad_out,
+            lse,
+            delta,
+            first_key,
+            last_query,
+            vk_arg,
+            dk_hq_arg,
+            dv_hq_arg,
+            seq_len,
+            extent,
+            scaling,
+            query.stride(0),
+            query.stride(1),
+            query.stride(2),
+            key.stride(0),
+            key.stride(1),
+            key.stride(2),
+            value.stride(0),
+            value.stride(1),
+            value.stride(2),
+            relative_states.stride(0),
+            relative_states.stride(1),
+            relative_states.stride(2),
+            grad_out.stride(0),
+            grad_out.stride(1),
+            grad_out.stride(2),
+            dk_hq_arg.stride(0),
+            dk_hq_arg.stride(1),
+            dk_hq_arg.stride(2),
+            dv_hq_arg.stride(0),
+            dv_hq_arg.stride(1),
+            dv_hq_arg.stride(2),
+            H_Q=h_q,
+            G=groups,
+            HEAD_DIM=head_dim,
+            BM=dk_bm,
+            BN=dk_bn,
+            HAS_PAD_MASK=has_pad_mask,
+            INPUT_PRECISION=input_precision,
+            HAS_DISTANT=has_distant,
+            WRITE_DK=needs_k,
+            WRITE_DV=needs_v,
+            USE_TMA=run_tma_dk,
+            REORDER=reorder_dkv,
+            num_warps=dk_warps,
+            num_stages=dk_stages,
+        )
+        _launch_reduce_gqa_dk_dv(
+            dk_hq_arg,
+            dv_hq_arg,
+            dk_accum,
+            dv_accum,
+            key,
+            value,
+            b_size=b_size,
+            h_kv=h_kv,
+            groups=groups,
+            seq_len=seq_len,
+            head_dim=head_dim,
+            scaling=scaling,
+            needs_k=needs_k,
+            needs_v=needs_v,
+            add_into_dk_dv=add_into_dk_dv,
+        )
+        del dk_hq, dv_hq
+        return
+
+    dk_arg, dv_arg, dk_s0, dk_s1, dk_s2, dv_s0, dv_s1, dv_s2 = _resolve_dk_dv_dst_args(dk_accum, dv_accum, key, value)
+    _rel_attn_bwd_dk_dv_onchip_kernel[(triton.cdiv(seq_len, dk_bn), b_size * h_kv)](
+        query,
+        key,
+        value,
+        relative_states,
+        p_rev_c,
+        grad_out,
+        lse,
+        delta,
+        first_key,
+        last_query,
+        vk_arg,
+        dk_arg,
+        dv_arg,
+        seq_len,
+        extent,
+        scaling,
+        query.stride(0),
+        query.stride(1),
+        query.stride(2),
+        key.stride(0),
+        key.stride(1),
+        key.stride(2),
+        value.stride(0),
+        value.stride(1),
+        value.stride(2),
+        relative_states.stride(0),
+        relative_states.stride(1),
+        relative_states.stride(2),
+        grad_out.stride(0),
+        grad_out.stride(1),
+        grad_out.stride(2),
+        dk_s0,
+        dk_s1,
+        dk_s2,
+        dv_s0,
+        dv_s1,
+        dv_s2,
+        H_Q=h_q,
+        H_KV=h_kv,
+        G=groups,
+        HEAD_DIM=head_dim,
+        BM=dk_bm,
+        BN=dk_bn,
+        HAS_PAD_MASK=has_pad_mask,
+        INPUT_PRECISION=input_precision,
+        HAS_DISTANT=has_distant,
+        ADD_INTO_DK_DV=add_into_dk_dv,
+        WRITE_DK=needs_k,
+        WRITE_DV=needs_v,
+        num_warps=dk_warps,
+        num_stages=dk_stages,
+    )
+
+
+def _resolve_bwd_bias_chunk(
+    relative_states: torch.Tensor,
+    p_rev: torch.Tensor,
+    p_shifted: torch.Tensor | None,
+    cached_bias_entry: tuple[torch.Tensor, bool] | torch.Tensor | None,
+    q_lo: int,
+    q_hi: int,
+    *,
+    multi_chunk: bool,
+    use_aligned_base: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    bool,
+    torch.Tensor | None,
+    tuple[int, int, int, int],
+    bool,
+]:
+    s_chunk = q_hi - q_lo
+    r_bhs: torch.Tensor | None = None
+    r8: torch.Tensor | None = None
+    use_aligned = use_aligned_base and (q_lo % 8 == 0) and (s_chunk % 8 == 0)
+    consumed_cache = False
+    if not multi_chunk and cached_bias_entry is not None:
+        if isinstance(cached_bias_entry, tuple):
+            bias_t, use_aligned = cached_bias_entry
+        else:
+            bias_t, use_aligned = cached_bias_entry, False
+        consumed_cache = True
+        if use_aligned and p_shifted is None:
+            p_shifted = _cached_p_shifted(p_rev)
+    elif use_aligned:
+        assert p_shifted is not None
+        bias_t, r8 = _materialize_bias_aligned_chunk(relative_states, p_shifted, q_lo, q_hi)
+    else:
+        bias_t, r_bhs = _materialize_bias_rev_chunk(relative_states, p_rev, q_lo, q_hi)
+
+    if use_aligned:
+        sb = (bias_t.stride(0), bias_t.stride(1), bias_t.stride(2), bias_t.stride(3))
+    else:
+        sb = (0, bias_t.stride(0), bias_t.stride(1), bias_t.stride(2))
+    return bias_t, r_bhs, r8, use_aligned, p_shifted, sb, consumed_cache
+
+
+def _accumulate_dbias_grads(
+    dbias_t: torch.Tensor,
+    relative_states: torch.Tensor,
+    p_rev: torch.Tensor,
+    p_rev_t: torch.Tensor | None,
+    p_shifted: torch.Tensor | None,
+    r_bhs: torch.Tensor | None,
+    r8: torch.Tensor | None,
+    dr: torch.Tensor | None,
+    dp_rev_fp32: torch.Tensor | None,
+    *,
+    b_size: int,
+    h_q: int,
+    q_lo: int,
+    q_hi: int,
+    s_chunk: int,
+    extent: int,
+    use_aligned: bool,
+    multi_chunk: bool,
+    needs_r: bool,
+    needs_p: bool,
+) -> None:
+    if use_aligned:
+        assert p_shifted is not None
+        m_chunk = s_chunk // 8
+        e_pad = extent + 8
+        dbias_3d = dbias_t.view(8, b_size * h_q * m_chunk, e_pad)
+        if needs_r:
+            assert dr is not None
+            dr8 = torch.bmm(dbias_3d, p_shifted.transpose(1, 2))
+            dr_chunk = (
+                dr8.view(8, b_size, h_q, m_chunk, REL_BIAS_DIM)
+                .permute(1, 3, 0, 2, 4)
+                .reshape(b_size, s_chunk, h_q, REL_BIAS_DIM)
+            )
+            dr[:, q_lo:q_hi] = dr_chunk.to(dr.dtype) if dr_chunk.dtype != dr.dtype else dr_chunk
+        if needs_p:
+            assert dp_rev_fp32 is not None
+            if r8 is None:
+                r_chunk = relative_states[:, q_lo:q_hi, :, :]
+                if r_chunk.dtype != p_shifted.dtype:
+                    r_chunk = r_chunk.to(p_shifted.dtype)
+                r8 = (
+                    r_chunk.view(b_size, m_chunk, 8, h_q, REL_BIAS_DIM)
+                    .permute(2, 0, 3, 1, 4)
+                    .reshape(8, b_size * h_q * m_chunk, REL_BIAS_DIM)
+                    .contiguous()
+                )
+            for r_idx in range(8):
+                shift = (r_idx + 1) & 7
+                dp_rev_fp32.add_(mm_fp32(r8[r_idx].t(), dbias_3d[r_idx, :, shift : shift + extent]))
+        del dbias_3d
+        return
+
+    dbias_2d = dbias_t.view(-1, extent)
+    if needs_r:
+        assert dr is not None and p_rev_t is not None
+        dr_chunk = torch.mm(dbias_2d, p_rev_t).view(b_size, h_q, s_chunk, REL_BIAS_DIM).transpose(1, 2)
+        dr[:, q_lo:q_hi] = dr_chunk.to(dr.dtype) if dr_chunk.dtype != dr.dtype else dr_chunk
+    if needs_p:
+        assert dp_rev_fp32 is not None
+        if r_bhs is None:
+            r_bhs = relative_states[:, q_lo:q_hi, :, :].transpose(1, 2)
+            if r_bhs.dtype != p_rev.dtype:
+                r_bhs = r_bhs.to(p_rev.dtype)
+            if not r_bhs.is_contiguous():
+                r_bhs = r_bhs.contiguous()
+        r_t = r_bhs.reshape(-1, REL_BIAS_DIM).t()
+        if multi_chunk:
+            dp_rev_fp32.add_(mm_fp32(r_t, dbias_2d))
+        else:
+            mm_fp32(r_t, dbias_2d, out=dp_rev_fp32)
+    del dbias_2d
+
+
+def _launch_local_bwd_dq(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    relative_states: torch.Tensor,
+    p_rev: torch.Tensor,
+    p_rev_t: torch.Tensor | None,
+    p_shifted: torch.Tensor | None,
+    grad_out: torch.Tensor,
+    lse: torch.Tensor,
+    delta: torch.Tensor,
+    bias_t: torch.Tensor,
+    r_bhs: torch.Tensor | None,
+    r8: torch.Tensor | None,
+    first_key: torch.Tensor,
+    vk_arg: torch.Tensor,
+    dq_buf: torch.Tensor | None,
+    dr: torch.Tensor | None,
+    dp_rev_fp32: torch.Tensor | None,
+    *,
+    b_size: int,
+    h_q: int,
+    groups: int,
+    seq_len: int,
+    head_dim: int,
+    q_lo: int,
+    q_hi: int,
+    s_chunk: int,
+    extent: int,
+    device: torch.device,
+    scaling: float,
+    sb: tuple[int, int, int, int],
+    dq_cfg: tuple[int, int, int, int],
+    has_pad_mask: bool,
+    input_precision: str,
+    has_distant: bool,
+    add_into_dq: bool,
+    is_single_doc: bool,
+    use_aligned: bool,
+    multi_chunk: bool,
+    needs_q: bool,
+    needs_r: bool,
+    needs_p: bool,
+    needs_dbias: bool,
+    run_tma_dq: bool,
+) -> None:
+    dq_bm, dq_bn, dq_warps, dq_stages = dq_cfg
+    sb_r, sb_b, sb_h, sb_s = sb
+    dbias_t = (
+        _alloc_dbias_chunk(
+            device,
+            p_rev.dtype,
+            b_size,
+            h_q,
+            s_chunk,
+            extent,
+            q_lo,
+            use_aligned=use_aligned,
+            is_single_doc=is_single_doc,
+            has_pad_mask=has_pad_mask,
+        )
+        if needs_dbias
+        else None
+    )
+    dq_arg = dq_buf if dq_buf is not None else grad_out
+    dbias_arg = dbias_t if dbias_t is not None else bias_t
+    _rel_attn_bwd_dq_kernel[(triton.cdiv(s_chunk, dq_bm), b_size * h_q)](
+        query,
+        key,
+        value,
+        grad_out,
+        lse,
+        delta,
+        bias_t,
+        first_key,
+        vk_arg,
+        dq_arg,
+        dbias_arg,
+        seq_len,
+        s_chunk,
+        q_lo,
+        extent,
+        scaling,
+        query.stride(0),
+        query.stride(1),
+        query.stride(2),
+        key.stride(0),
+        key.stride(1),
+        key.stride(2),
+        value.stride(0),
+        value.stride(1),
+        value.stride(2),
+        grad_out.stride(0),
+        grad_out.stride(1),
+        grad_out.stride(2),
+        sb_r,
+        sb_b,
+        sb_s,
+        sb_h,
+        dq_arg.stride(0),
+        dq_arg.stride(1),
+        dq_arg.stride(2),
+        H_Q=h_q,
+        G=groups,
+        HEAD_DIM=head_dim,
+        BM=dq_bm,
+        BN=dq_bn,
+        HAS_PAD_MASK=has_pad_mask,
+        INPUT_PRECISION=input_precision,
+        HAS_DISTANT=has_distant,
+        ADD_INTO_DQ=add_into_dq,
+        WRITE_DQ=needs_q,
+        WRITE_DBIAS=needs_dbias,
+        ALIGNED_BIAS=use_aligned,
+        USE_TMA=run_tma_dq,
+        num_warps=dq_warps,
+        num_stages=dq_stages,
+    )
+    if dbias_t is not None:
+        _accumulate_dbias_grads(
+            dbias_t,
+            relative_states,
+            p_rev,
+            p_rev_t,
+            p_shifted,
+            r_bhs,
+            r8,
+            dr,
+            dp_rev_fp32,
+            b_size=b_size,
+            h_q=h_q,
+            q_lo=q_lo,
+            q_hi=q_hi,
+            s_chunk=s_chunk,
+            extent=extent,
+            use_aligned=use_aligned,
+            multi_chunk=multi_chunk,
+            needs_r=needs_r,
+            needs_p=needs_p,
+        )
+        del dbias_t
+
+
+def _launch_local_bwd_dkdv(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    grad_out: torch.Tensor,
+    lse: torch.Tensor,
+    delta: torch.Tensor,
+    bias_t: torch.Tensor,
+    first_key: torch.Tensor,
+    last_query: torch.Tensor,
+    vk_arg: torch.Tensor,
+    dk_accum: torch.Tensor | None,
+    dv_accum: torch.Tensor | None,
+    dk_hq: torch.Tensor | None,
+    dv_hq: torch.Tensor | None,
+    *,
+    b_size: int,
+    h_q: int,
+    h_kv: int,
+    groups: int,
+    seq_len: int,
+    head_dim: int,
+    q_lo: int,
+    q_hi: int,
+    extent: int,
+    scaling: float,
+    sb: tuple[int, int, int, int],
+    dk_cfg: tuple[int, int, int, int],
+    dkv_grid: tuple[int, int] | None,
+    reorder_dkv: bool,
+    has_pad_mask: bool,
+    input_precision: str,
+    has_distant: bool,
+    add_into_dk_dv: bool,
+    use_aligned: bool,
+    use_split_q: bool,
+    run_tma_dk: bool,
+    needs_k: bool,
+    needs_v: bool,
+    is_first: bool,
+    is_last: bool,
+) -> None:
+    dk_bm, dk_bn, dk_warps, dk_stages = dk_cfg
+    sb_r, sb_b, sb_h, sb_s = sb
+    if use_split_q:
+        assert dkv_grid is not None
+        dk_hq_arg = dk_hq if dk_hq is not None else grad_out
+        dv_hq_arg = dv_hq if dv_hq is not None else grad_out
+        _rel_attn_bwd_dk_dv_split_q_kernel[dkv_grid](
+            query,
+            key,
+            value,
+            grad_out,
+            lse,
+            delta,
+            bias_t,
+            first_key,
+            last_query,
+            vk_arg,
+            dk_hq_arg,
+            dv_hq_arg,
+            seq_len,
+            q_lo,
+            q_hi,
+            extent,
+            scaling,
+            query.stride(0),
+            query.stride(1),
+            query.stride(2),
+            key.stride(0),
+            key.stride(1),
+            key.stride(2),
+            value.stride(0),
+            value.stride(1),
+            value.stride(2),
+            grad_out.stride(0),
+            grad_out.stride(1),
+            grad_out.stride(2),
+            sb_r,
+            sb_b,
+            sb_s,
+            sb_h,
+            dk_hq_arg.stride(0),
+            dk_hq_arg.stride(1),
+            dk_hq_arg.stride(2),
+            dv_hq_arg.stride(0),
+            dv_hq_arg.stride(1),
+            dv_hq_arg.stride(2),
+            int(not is_first),
+            H_Q=h_q,
+            G=groups,
+            HEAD_DIM=head_dim,
+            BM=dk_bm,
+            BN=dk_bn,
+            HAS_PAD_MASK=has_pad_mask,
+            INPUT_PRECISION=input_precision,
+            HAS_DISTANT=has_distant,
+            WRITE_DK=needs_k,
+            WRITE_DV=needs_v,
+            ALIGNED_BIAS=use_aligned,
+            USE_TMA=run_tma_dk,
+            REORDER=reorder_dkv,
+            num_warps=dk_warps,
+            num_stages=dk_stages,
+        )
+        return
+
+    dk_arg, dv_arg, dk_s0, dk_s1, dk_s2, dv_s0, dv_s1, dv_s2 = _resolve_dk_dv_dst_args(dk_accum, dv_accum, key, value)
+    _rel_attn_bwd_dk_dv_kernel[(triton.cdiv(seq_len, dk_bn), b_size * h_kv)](
+        query,
+        key,
+        value,
+        grad_out,
+        lse,
+        delta,
+        bias_t,
+        first_key,
+        last_query,
+        vk_arg,
+        dk_arg,
+        dv_arg,
+        seq_len,
+        q_lo,
+        q_hi,
+        extent,
+        scaling,
+        query.stride(0),
+        query.stride(1),
+        query.stride(2),
+        key.stride(0),
+        key.stride(1),
+        key.stride(2),
+        value.stride(0),
+        value.stride(1),
+        value.stride(2),
+        grad_out.stride(0),
+        grad_out.stride(1),
+        grad_out.stride(2),
+        sb_r,
+        sb_b,
+        sb_s,
+        sb_h,
+        dk_s0,
+        dk_s1,
+        dk_s2,
+        dv_s0,
+        dv_s1,
+        dv_s2,
+        int(not is_first),
+        int(is_last),
+        H_Q=h_q,
+        H_KV=h_kv,
+        G=groups,
+        HEAD_DIM=head_dim,
+        BM=dk_bm,
+        BN=dk_bn,
+        HAS_PAD_MASK=has_pad_mask,
+        INPUT_PRECISION=input_precision,
+        HAS_DISTANT=has_distant,
+        ADD_INTO_DK_DV=add_into_dk_dv,
+        WRITE_DK=needs_k,
+        WRITE_DV=needs_v,
+        ALIGNED_BIAS=use_aligned,
+        num_warps=dk_warps,
+        num_stages=dk_stages,
+    )
+
+
+def _launch_local_bwd_materialized(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    relative_states: torch.Tensor,
+    p_rev: torch.Tensor,
+    grad_out: torch.Tensor,
+    lse: torch.Tensor,
+    delta: torch.Tensor,
+    first_key: torch.Tensor,
+    last_query: torch.Tensor,
+    vk_arg: torch.Tensor,
+    cached_bias_entry: tuple[torch.Tensor, bool] | torch.Tensor | None,
+    dq_buf: torch.Tensor | None,
+    dk_accum: torch.Tensor | None,
+    dv_accum: torch.Tensor | None,
+    dr: torch.Tensor | None,
+    dp_rev_fp32: torch.Tensor | None,
+    *,
+    b_size: int,
+    h_q: int,
+    h_kv: int,
+    groups: int,
+    seq_len: int,
+    head_dim: int,
+    extent: int,
+    device: torch.device,
+    scaling: float,
+    q_chunk: int,
+    multi_chunk: bool,
+    dq_cfg: tuple[int, int, int, int],
+    dk_eff_cfg: tuple[int, int, int, int],
+    has_pad_mask: bool,
+    input_precision: str,
+    has_distant: bool,
+    add_into_dq: bool,
+    add_into_dk_dv: bool,
+    use_aligned_bias: bool,
+    is_single_doc: bool,
+    use_split_q: bool,
+    run_tma_dq: bool,
+    run_tma_dk: bool,
+    needs_q: bool,
+    needs_k: bool,
+    needs_v: bool,
+    needs_r: bool,
+    needs_p: bool,
+    needs_dbias: bool,
+) -> None:
+    p_rev_t = p_rev.t() if needs_r else None
+    use_aligned_base = use_aligned_bias and (extent % 8 == 0) and (q_chunk % 8 == 0)
+    p_shifted = _cached_p_shifted(p_rev) if use_aligned_base else None
+    dk_hq: torch.Tensor | None = None
+    dv_hq: torch.Tensor | None = None
+    dkv_grid: tuple[int, int] | None = None
+    reorder_dkv = False
+    if use_split_q and (needs_k or needs_v):
+        reorder_dkv = env_flag("HALO_INKLING2_DKV_REORDER_GRID")
+        k_blocks = triton.cdiv(seq_len, dk_eff_cfg[1])
+        dkv_grid = (k_blocks * h_q, b_size) if reorder_dkv else (k_blocks, b_size * h_q)
+        hq_k_dtype = torch.float32 if (multi_chunk or key.dtype == torch.float32) else key.dtype
+        hq_v_dtype = torch.float32 if (multi_chunk or value.dtype == torch.float32) else value.dtype
+        if needs_k:
+            dk_hq = torch.empty((b_size, seq_len, h_q, head_dim), device=device, dtype=hq_k_dtype)
+        if needs_v:
+            dv_hq = torch.empty((b_size, seq_len, h_q, head_dim), device=device, dtype=hq_v_dtype)
+
+    for q_lo in range(0, seq_len, q_chunk):
+        q_hi = min(q_lo + q_chunk, seq_len)
+        s_chunk = q_hi - q_lo
+        is_first = q_lo == 0
+        is_last = q_hi == seq_len
+
+        bias_t, r_bhs, r8, use_aligned, p_shifted, sb, consumed_cache = _resolve_bwd_bias_chunk(
+            relative_states,
+            p_rev,
+            p_shifted,
+            cached_bias_entry,
+            q_lo,
+            q_hi,
+            multi_chunk=multi_chunk,
+            use_aligned_base=use_aligned_base,
+        )
+        if consumed_cache:
+            cached_bias_entry = None
+
+        if needs_q or needs_dbias:
+            _launch_local_bwd_dq(
+                query,
+                key,
+                value,
+                relative_states,
+                p_rev,
+                p_rev_t,
+                p_shifted,
+                grad_out,
+                lse,
+                delta,
+                bias_t,
+                r_bhs,
+                r8,
+                first_key,
+                vk_arg,
+                dq_buf,
+                dr,
+                dp_rev_fp32,
+                b_size=b_size,
+                h_q=h_q,
+                groups=groups,
+                seq_len=seq_len,
+                head_dim=head_dim,
+                q_lo=q_lo,
+                q_hi=q_hi,
+                s_chunk=s_chunk,
+                extent=extent,
+                device=device,
+                scaling=scaling,
+                sb=sb,
+                dq_cfg=dq_cfg,
+                has_pad_mask=has_pad_mask,
+                input_precision=input_precision,
+                has_distant=has_distant,
+                add_into_dq=add_into_dq,
+                is_single_doc=is_single_doc,
+                use_aligned=use_aligned,
+                multi_chunk=multi_chunk,
+                needs_q=needs_q,
+                needs_r=needs_r,
+                needs_p=needs_p,
+                needs_dbias=needs_dbias,
+                run_tma_dq=run_tma_dq,
+            )
+
+        if needs_k or needs_v:
+            _launch_local_bwd_dkdv(
+                query,
+                key,
+                value,
+                grad_out,
+                lse,
+                delta,
+                bias_t,
+                first_key,
+                last_query,
+                vk_arg,
+                dk_accum,
+                dv_accum,
+                dk_hq,
+                dv_hq,
+                b_size=b_size,
+                h_q=h_q,
+                h_kv=h_kv,
+                groups=groups,
+                seq_len=seq_len,
+                head_dim=head_dim,
+                q_lo=q_lo,
+                q_hi=q_hi,
+                extent=extent,
+                scaling=scaling,
+                sb=sb,
+                dk_cfg=dk_eff_cfg,
+                dkv_grid=dkv_grid,
+                reorder_dkv=reorder_dkv,
+                has_pad_mask=has_pad_mask,
+                input_precision=input_precision,
+                has_distant=has_distant,
+                add_into_dk_dv=add_into_dk_dv,
+                use_aligned=use_aligned,
+                use_split_q=use_split_q,
+                run_tma_dk=run_tma_dk,
+                needs_k=needs_k,
+                needs_v=needs_v,
+                is_first=is_first,
+                is_last=is_last,
+            )
+        del bias_t
+
+    if use_split_q and (needs_k or needs_v):
+        dk_hq_arg = dk_hq if dk_hq is not None else grad_out
+        dv_hq_arg = dv_hq if dv_hq is not None else grad_out
+        _launch_reduce_gqa_dk_dv(
+            dk_hq_arg,
+            dv_hq_arg,
+            dk_accum,
+            dv_accum,
+            key,
+            value,
+            b_size=b_size,
+            h_kv=h_kv,
+            groups=groups,
+            seq_len=seq_len,
+            head_dim=head_dim,
+            scaling=scaling,
+            needs_k=needs_k,
+            needs_v=needs_v,
+            add_into_dk_dv=add_into_dk_dv,
+        )
+        del dk_hq, dv_hq
+
+
 def _launch_local_bwd(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -6413,9 +7457,8 @@ def _launch_local_bwd(
     groups = h_q // h_kv
     extent = p_rev.shape[1]
     device = query.device
-    dq_bm, dq_bn, dq_warps, dq_stages = dq_cfg
     use_split_q = bool(use_split_q_dkdv and groups > 1)
-    dk_bm, dk_bn, dk_warps, dk_stages = dk_split_cfg if use_split_q else dk_cfg
+    dk_eff_cfg = dk_split_cfg if use_split_q else dk_cfg
     has_pad_mask = valid_k is not None
     vk_arg = valid_k if valid_k is not None else first_key
     input_precision = "ieee" if query.dtype == torch.float32 else "tf32"
@@ -6444,629 +7487,123 @@ def _launch_local_bwd(
     if use_toeplitz_onchip:
         p_rev_c = p_rev if p_rev.is_contiguous() else p_rev.contiguous()
         if needs_q or needs_r or needs_p:
-            dq_chunk = (
-                _q_chunk_size(b_size, seq_len, h_q, extent, p_rev_c.element_size(), dq_bm) if needs_p else seq_len
-            )
-            dq_multi = dq_chunk < seq_len
-            dq_arg = dq_buf if dq_buf is not None else grad_out
-            dr_arg = dr if dr is not None else relative_states
-            for q_lo in range(0, seq_len, dq_chunk):
-                q_hi = min(q_lo + dq_chunk, seq_len)
-                s_chunk = q_hi - q_lo
-                dbias_t: torch.Tensor | None = None
-                if needs_p:
-                    if is_single_doc and not has_pad_mask:
-                        dbias_t = torch.empty((b_size, h_q, s_chunk, extent), device=device, dtype=p_rev_c.dtype)
-                        zero_rows = max(0, min(s_chunk, extent - 1 - q_lo))
-                        if zero_rows > 0:
-                            dbias_t[:, :, :zero_rows, :].zero_()
-                    else:
-                        dbias_t = torch.zeros((b_size, h_q, s_chunk, extent), device=device, dtype=p_rev_c.dtype)
-                dbias_arg = dbias_t if dbias_t is not None else p_rev_c
-                sb_b, sb_h, sb_s = (
-                    (dbias_t.stride(0), dbias_t.stride(1), dbias_t.stride(2)) if dbias_t is not None else (0, 0, 0)
-                )
-                _rel_attn_bwd_dq_onchip_kernel[(triton.cdiv(s_chunk, dq_bm), b_size * h_q)](
-                    query,
-                    key,
-                    value,
-                    relative_states,
-                    p_rev_c,
-                    grad_out,
-                    lse,
-                    delta,
-                    first_key,
-                    vk_arg,
-                    dq_arg,
-                    dr_arg,
-                    dbias_arg,
-                    seq_len,
-                    s_chunk,
-                    q_lo,
-                    extent,
-                    scaling,
-                    query.stride(0),
-                    query.stride(1),
-                    query.stride(2),
-                    key.stride(0),
-                    key.stride(1),
-                    key.stride(2),
-                    value.stride(0),
-                    value.stride(1),
-                    value.stride(2),
-                    relative_states.stride(0),
-                    relative_states.stride(1),
-                    relative_states.stride(2),
-                    grad_out.stride(0),
-                    grad_out.stride(1),
-                    grad_out.stride(2),
-                    dq_arg.stride(0),
-                    dq_arg.stride(1),
-                    dq_arg.stride(2),
-                    dr_arg.stride(0),
-                    dr_arg.stride(1),
-                    dr_arg.stride(2),
-                    sb_b,
-                    sb_s,
-                    sb_h,
-                    H_Q=h_q,
-                    G=groups,
-                    HEAD_DIM=head_dim,
-                    BM=dq_bm,
-                    BN=dq_bn,
-                    HAS_PAD_MASK=has_pad_mask,
-                    INPUT_PRECISION=input_precision,
-                    HAS_DISTANT=has_distant,
-                    ADD_INTO_DQ=add_into_dq,
-                    WRITE_DQ=needs_q,
-                    WRITE_DR=needs_r,
-                    WRITE_DBIAS=needs_p,
-                    USE_TMA=run_tma_dq,
-                    num_warps=dq_warps,
-                    num_stages=dq_stages,
-                )
-                if dbias_t is not None:
-                    assert dp_rev_fp32 is not None
-                    r_bhs = relative_states[:, q_lo:q_hi, :, :].transpose(1, 2)
-                    if r_bhs.dtype != p_rev_c.dtype:
-                        r_bhs = r_bhs.to(p_rev_c.dtype)
-                    if not r_bhs.is_contiguous():
-                        r_bhs = r_bhs.contiguous()
-                    r_t = r_bhs.reshape(-1, REL_BIAS_DIM).t()
-                    dbias_2d = dbias_t.view(-1, extent)
-                    if dq_multi:
-                        dp_rev_fp32.add_(mm_fp32(r_t, dbias_2d))
-                    else:
-                        mm_fp32(r_t, dbias_2d, out=dp_rev_fp32)
-                    del dbias_2d, dbias_t
-
-        if needs_k or needs_v:
-            if use_split_q:
-                reorder_dkv = env_flag("HALO_INKLING2_DKV_REORDER_GRID")
-                k_blocks = triton.cdiv(seq_len, dk_bn)
-                dkv_grid = (k_blocks * h_q, b_size) if reorder_dkv else (k_blocks, b_size * h_q)
-                dk_hq = (
-                    torch.empty((b_size, seq_len, h_q, head_dim), device=device, dtype=key.dtype) if needs_k else None
-                )
-                dv_hq = (
-                    torch.empty((b_size, seq_len, h_q, head_dim), device=device, dtype=value.dtype)
-                    if needs_v
-                    else None
-                )
-                dk_hq_arg = dk_hq if dk_hq is not None else grad_out
-                dv_hq_arg = dv_hq if dv_hq is not None else grad_out
-                _rel_attn_bwd_dk_dv_split_q_onchip_kernel[dkv_grid](
-                    query,
-                    key,
-                    value,
-                    relative_states,
-                    p_rev_c,
-                    grad_out,
-                    lse,
-                    delta,
-                    first_key,
-                    last_query,
-                    vk_arg,
-                    dk_hq_arg,
-                    dv_hq_arg,
-                    seq_len,
-                    extent,
-                    scaling,
-                    query.stride(0),
-                    query.stride(1),
-                    query.stride(2),
-                    key.stride(0),
-                    key.stride(1),
-                    key.stride(2),
-                    value.stride(0),
-                    value.stride(1),
-                    value.stride(2),
-                    relative_states.stride(0),
-                    relative_states.stride(1),
-                    relative_states.stride(2),
-                    grad_out.stride(0),
-                    grad_out.stride(1),
-                    grad_out.stride(2),
-                    dk_hq_arg.stride(0),
-                    dk_hq_arg.stride(1),
-                    dk_hq_arg.stride(2),
-                    dv_hq_arg.stride(0),
-                    dv_hq_arg.stride(1),
-                    dv_hq_arg.stride(2),
-                    H_Q=h_q,
-                    G=groups,
-                    HEAD_DIM=head_dim,
-                    BM=dk_bm,
-                    BN=dk_bn,
-                    HAS_PAD_MASK=has_pad_mask,
-                    INPUT_PRECISION=input_precision,
-                    HAS_DISTANT=has_distant,
-                    WRITE_DK=needs_k,
-                    WRITE_DV=needs_v,
-                    USE_TMA=run_tma_dk,
-                    REORDER=reorder_dkv,
-                    num_warps=dk_warps,
-                    num_stages=dk_stages,
-                )
-                dk_arg = dk_accum if dk_accum is not None else key
-                dv_arg = dv_accum if dv_accum is not None else value
-                dk_s0, dk_s1, dk_s2 = (
-                    (dk_accum.stride(0), dk_accum.stride(1), dk_accum.stride(2))
-                    if dk_accum is not None
-                    else (key.stride(0), key.stride(2), key.stride(1))
-                )
-                dv_s0, dv_s1, dv_s2 = (
-                    (dv_accum.stride(0), dv_accum.stride(1), dv_accum.stride(2))
-                    if dv_accum is not None
-                    else (value.stride(0), value.stride(2), value.stride(1))
-                )
-                _reduce_gqa_dk_dv_kernel[(triton.cdiv(seq_len, 64), b_size * h_kv)](
-                    dk_hq_arg,
-                    dv_hq_arg,
-                    dk_arg,
-                    dv_arg,
-                    seq_len,
-                    scaling,
-                    dk_hq_arg.stride(0),
-                    dk_hq_arg.stride(1),
-                    dk_hq_arg.stride(2),
-                    dv_hq_arg.stride(0),
-                    dv_hq_arg.stride(1),
-                    dv_hq_arg.stride(2),
-                    dk_s0,
-                    dk_s1,
-                    dk_s2,
-                    dv_s0,
-                    dv_s1,
-                    dv_s2,
-                    H_KV=h_kv,
-                    G=groups,
-                    HEAD_DIM=head_dim,
-                    BN=64,
-                    WRITE_DK=needs_k,
-                    WRITE_DV=needs_v,
-                    ADD_INTO_DST=add_into_dk_dv,
-                    num_warps=4,
-                )
-                del dk_hq, dv_hq
-            else:
-                dk_arg = dk_accum if dk_accum is not None else key
-                dv_arg = dv_accum if dv_accum is not None else value
-                dk_s0, dk_s1, dk_s2 = (
-                    (dk_accum.stride(0), dk_accum.stride(1), dk_accum.stride(2))
-                    if dk_accum is not None
-                    else (key.stride(0), key.stride(2), key.stride(1))
-                )
-                dv_s0, dv_s1, dv_s2 = (
-                    (dv_accum.stride(0), dv_accum.stride(1), dv_accum.stride(2))
-                    if dv_accum is not None
-                    else (value.stride(0), value.stride(2), value.stride(1))
-                )
-                _rel_attn_bwd_dk_dv_onchip_kernel[(triton.cdiv(seq_len, dk_bn), b_size * h_kv)](
-                    query,
-                    key,
-                    value,
-                    relative_states,
-                    p_rev_c,
-                    grad_out,
-                    lse,
-                    delta,
-                    first_key,
-                    last_query,
-                    vk_arg,
-                    dk_arg,
-                    dv_arg,
-                    seq_len,
-                    extent,
-                    scaling,
-                    query.stride(0),
-                    query.stride(1),
-                    query.stride(2),
-                    key.stride(0),
-                    key.stride(1),
-                    key.stride(2),
-                    value.stride(0),
-                    value.stride(1),
-                    value.stride(2),
-                    relative_states.stride(0),
-                    relative_states.stride(1),
-                    relative_states.stride(2),
-                    grad_out.stride(0),
-                    grad_out.stride(1),
-                    grad_out.stride(2),
-                    dk_s0,
-                    dk_s1,
-                    dk_s2,
-                    dv_s0,
-                    dv_s1,
-                    dv_s2,
-                    H_Q=h_q,
-                    H_KV=h_kv,
-                    G=groups,
-                    HEAD_DIM=head_dim,
-                    BM=dk_bm,
-                    BN=dk_bn,
-                    HAS_PAD_MASK=has_pad_mask,
-                    INPUT_PRECISION=input_precision,
-                    HAS_DISTANT=has_distant,
-                    ADD_INTO_DK_DV=add_into_dk_dv,
-                    WRITE_DK=needs_k,
-                    WRITE_DV=needs_v,
-                    num_warps=dk_warps,
-                    num_stages=dk_stages,
-                )
-        return
-
-    p_rev_t = p_rev.t() if needs_r else None
-    use_aligned_base = use_aligned_bias and (extent % 8 == 0) and (q_chunk % 8 == 0)
-    p_shifted = _cached_p_shifted(p_rev) if use_aligned_base else None
-    dk_hq: torch.Tensor | None = None
-    dv_hq: torch.Tensor | None = None
-    if use_split_q and (needs_k or needs_v):
-        reorder_dkv = env_flag("HALO_INKLING2_DKV_REORDER_GRID")
-        k_blocks = triton.cdiv(seq_len, dk_bn)
-        dkv_grid = (k_blocks * h_q, b_size) if reorder_dkv else (k_blocks, b_size * h_q)
-        hq_k_dtype = torch.float32 if (multi_chunk or key.dtype == torch.float32) else key.dtype
-        hq_v_dtype = torch.float32 if (multi_chunk or value.dtype == torch.float32) else value.dtype
-        if needs_k:
-            dk_hq = torch.empty((b_size, seq_len, h_q, head_dim), device=device, dtype=hq_k_dtype)
-        if needs_v:
-            dv_hq = torch.empty((b_size, seq_len, h_q, head_dim), device=device, dtype=hq_v_dtype)
-
-    for q_lo in range(0, seq_len, q_chunk):
-        q_hi = min(q_lo + q_chunk, seq_len)
-        s_chunk = q_hi - q_lo
-        is_first = q_lo == 0
-        is_last = q_hi == seq_len
-
-        r_bhs: torch.Tensor | None = None
-        r8: torch.Tensor | None = None
-        use_aligned = use_aligned_base and (q_lo % 8 == 0) and (s_chunk % 8 == 0)
-        if not multi_chunk and cached_bias_entry is not None:
-            if isinstance(cached_bias_entry, tuple):
-                bias_t, use_aligned = cached_bias_entry
-            else:
-                bias_t, use_aligned = cached_bias_entry, False
-            cached_bias_entry = None
-            if use_aligned and p_shifted is None:
-                p_shifted = _cached_p_shifted(p_rev)
-        elif use_aligned:
-            assert p_shifted is not None
-            bias_t, r8 = _materialize_bias_aligned_chunk(relative_states, p_shifted, q_lo, q_hi)
-        else:
-            bias_t, r_bhs = _materialize_bias_rev_chunk(relative_states, p_rev, q_lo, q_hi)
-
-        if use_aligned:
-            sb_r, sb_b, sb_h, sb_s = bias_t.stride(0), bias_t.stride(1), bias_t.stride(2), bias_t.stride(3)
-        else:
-            sb_r, sb_b, sb_h, sb_s = 0, bias_t.stride(0), bias_t.stride(1), bias_t.stride(2)
-
-        if needs_q or needs_dbias:
-            dbias_t: torch.Tensor | None = None
-            if needs_dbias:
-                if use_aligned:
-                    m_chunk = s_chunk // 8
-                    e_pad = extent + 8
-                    if is_single_doc and not has_pad_mask:
-                        dbias_t = torch.empty((8, b_size, h_q, m_chunk, e_pad), device=device, dtype=p_rev.dtype)
-                        dbias_t[..., :7].zero_()
-                        dbias_t[..., extent:].zero_()
-                        zero_m = max(0, min(m_chunk, (extent - 1 - q_lo + 7) // 8))
-                        if zero_m > 0:
-                            dbias_t[:, :, :, :zero_m, :].zero_()
-                    else:
-                        dbias_t = torch.zeros((8, b_size, h_q, m_chunk, e_pad), device=device, dtype=p_rev.dtype)
-                elif is_single_doc and not has_pad_mask:
-                    dbias_t = torch.empty((b_size, h_q, s_chunk, extent), device=device, dtype=p_rev.dtype)
-                    zero_rows = max(0, min(s_chunk, extent - 1 - q_lo))
-                    if zero_rows > 0:
-                        dbias_t[:, :, :zero_rows, :].zero_()
-                else:
-                    dbias_t = torch.zeros((b_size, h_q, s_chunk, extent), device=device, dtype=p_rev.dtype)
-            dq_arg = dq_buf if dq_buf is not None else grad_out
-            dbias_arg = dbias_t if dbias_t is not None else bias_t
-            _rel_attn_bwd_dq_kernel[(triton.cdiv(s_chunk, dq_bm), b_size * h_q)](
+            _launch_local_bwd_onchip_dq(
                 query,
                 key,
                 value,
+                relative_states,
+                p_rev_c,
                 grad_out,
                 lse,
                 delta,
-                bias_t,
                 first_key,
                 vk_arg,
-                dq_arg,
-                dbias_arg,
-                seq_len,
-                s_chunk,
-                q_lo,
-                extent,
-                scaling,
-                query.stride(0),
-                query.stride(1),
-                query.stride(2),
-                key.stride(0),
-                key.stride(1),
-                key.stride(2),
-                value.stride(0),
-                value.stride(1),
-                value.stride(2),
-                grad_out.stride(0),
-                grad_out.stride(1),
-                grad_out.stride(2),
-                sb_r,
-                sb_b,
-                sb_s,
-                sb_h,
-                dq_arg.stride(0),
-                dq_arg.stride(1),
-                dq_arg.stride(2),
-                H_Q=h_q,
-                G=groups,
-                HEAD_DIM=head_dim,
-                BM=dq_bm,
-                BN=dq_bn,
-                HAS_PAD_MASK=has_pad_mask,
-                INPUT_PRECISION=input_precision,
-                HAS_DISTANT=has_distant,
-                ADD_INTO_DQ=add_into_dq,
-                WRITE_DQ=needs_q,
-                WRITE_DBIAS=needs_dbias,
-                ALIGNED_BIAS=use_aligned,
-                USE_TMA=run_tma_dq,
-                num_warps=dq_warps,
-                num_stages=dq_stages,
+                dq_buf,
+                dr,
+                dp_rev_fp32,
+                b_size=b_size,
+                h_q=h_q,
+                groups=groups,
+                seq_len=seq_len,
+                head_dim=head_dim,
+                extent=extent,
+                device=device,
+                scaling=scaling,
+                dq_cfg=dq_cfg,
+                has_pad_mask=has_pad_mask,
+                input_precision=input_precision,
+                has_distant=has_distant,
+                add_into_dq=add_into_dq,
+                is_single_doc=is_single_doc,
+                needs_q=needs_q,
+                needs_r=needs_r,
+                needs_p=needs_p,
+                run_tma_dq=run_tma_dq,
             )
-            if dbias_t is not None:
-                if use_aligned:
-                    assert p_shifted is not None
-                    m_chunk = s_chunk // 8
-                    e_pad = extent + 8
-                    dbias_3d = dbias_t.view(8, b_size * h_q * m_chunk, e_pad)
-                    if needs_r:
-                        assert dr is not None
-                        dr8 = torch.bmm(dbias_3d, p_shifted.transpose(1, 2))
-                        dr_chunk = (
-                            dr8.view(8, b_size, h_q, m_chunk, REL_BIAS_DIM)
-                            .permute(1, 3, 0, 2, 4)
-                            .reshape(b_size, s_chunk, h_q, REL_BIAS_DIM)
-                        )
-                        dr[:, q_lo:q_hi] = dr_chunk.to(dr.dtype) if dr_chunk.dtype != dr.dtype else dr_chunk
-                    if needs_p:
-                        assert dp_rev_fp32 is not None
-                        if r8 is None:
-                            r_chunk = relative_states[:, q_lo:q_hi, :, :]
-                            if r_chunk.dtype != p_shifted.dtype:
-                                r_chunk = r_chunk.to(p_shifted.dtype)
-                            r8 = (
-                                r_chunk.view(b_size, m_chunk, 8, h_q, REL_BIAS_DIM)
-                                .permute(2, 0, 3, 1, 4)
-                                .reshape(8, b_size * h_q * m_chunk, REL_BIAS_DIM)
-                                .contiguous()
-                            )
-                        for r_idx in range(8):
-                            shift = (r_idx + 1) & 7
-                            dp_rev_fp32.add_(mm_fp32(r8[r_idx].t(), dbias_3d[r_idx, :, shift : shift + extent]))
-                    del dbias_3d, dbias_t
-                else:
-                    dbias_2d = dbias_t.view(-1, extent)
-                    if needs_r:
-                        assert dr is not None and p_rev_t is not None
-                        dr_chunk = torch.mm(dbias_2d, p_rev_t).view(b_size, h_q, s_chunk, REL_BIAS_DIM).transpose(1, 2)
-                        dr[:, q_lo:q_hi] = dr_chunk.to(dr.dtype) if dr_chunk.dtype != dr.dtype else dr_chunk
-                    if needs_p:
-                        assert dp_rev_fp32 is not None
-                        if r_bhs is None:
-                            r_bhs = relative_states[:, q_lo:q_hi, :, :].transpose(1, 2)
-                            if r_bhs.dtype != p_rev.dtype:
-                                r_bhs = r_bhs.to(p_rev.dtype)
-                            if not r_bhs.is_contiguous():
-                                r_bhs = r_bhs.contiguous()
-                        r_t = r_bhs.reshape(-1, REL_BIAS_DIM).t()
-                        if multi_chunk:
-                            dp_rev_fp32.add_(mm_fp32(r_t, dbias_2d))
-                        else:
-                            mm_fp32(r_t, dbias_2d, out=dp_rev_fp32)
-                    del dbias_2d, dbias_t
-
         if needs_k or needs_v:
-            if use_split_q:
-                dk_hq_arg = dk_hq if dk_hq is not None else grad_out
-                dv_hq_arg = dv_hq if dv_hq is not None else grad_out
-                _rel_attn_bwd_dk_dv_split_q_kernel[dkv_grid](
-                    query,
-                    key,
-                    value,
-                    grad_out,
-                    lse,
-                    delta,
-                    bias_t,
-                    first_key,
-                    last_query,
-                    vk_arg,
-                    dk_hq_arg,
-                    dv_hq_arg,
-                    seq_len,
-                    q_lo,
-                    q_hi,
-                    extent,
-                    scaling,
-                    query.stride(0),
-                    query.stride(1),
-                    query.stride(2),
-                    key.stride(0),
-                    key.stride(1),
-                    key.stride(2),
-                    value.stride(0),
-                    value.stride(1),
-                    value.stride(2),
-                    grad_out.stride(0),
-                    grad_out.stride(1),
-                    grad_out.stride(2),
-                    sb_r,
-                    sb_b,
-                    sb_s,
-                    sb_h,
-                    dk_hq_arg.stride(0),
-                    dk_hq_arg.stride(1),
-                    dk_hq_arg.stride(2),
-                    dv_hq_arg.stride(0),
-                    dv_hq_arg.stride(1),
-                    dv_hq_arg.stride(2),
-                    int(not is_first),
-                    H_Q=h_q,
-                    G=groups,
-                    HEAD_DIM=head_dim,
-                    BM=dk_bm,
-                    BN=dk_bn,
-                    HAS_PAD_MASK=has_pad_mask,
-                    INPUT_PRECISION=input_precision,
-                    HAS_DISTANT=has_distant,
-                    WRITE_DK=needs_k,
-                    WRITE_DV=needs_v,
-                    ALIGNED_BIAS=use_aligned,
-                    USE_TMA=run_tma_dk,
-                    REORDER=reorder_dkv,
-                    num_warps=dk_warps,
-                    num_stages=dk_stages,
-                )
-            else:
-                dk_arg = dk_accum if dk_accum is not None else key
-                dv_arg = dv_accum if dv_accum is not None else value
-                dk_s0, dk_s1, dk_s2 = (
-                    (dk_accum.stride(0), dk_accum.stride(1), dk_accum.stride(2))
-                    if dk_accum is not None
-                    else (key.stride(0), key.stride(2), key.stride(1))
-                )
-                dv_s0, dv_s1, dv_s2 = (
-                    (dv_accum.stride(0), dv_accum.stride(1), dv_accum.stride(2))
-                    if dv_accum is not None
-                    else (value.stride(0), value.stride(2), value.stride(1))
-                )
-                _rel_attn_bwd_dk_dv_kernel[(triton.cdiv(seq_len, dk_bn), b_size * h_kv)](
-                    query,
-                    key,
-                    value,
-                    grad_out,
-                    lse,
-                    delta,
-                    bias_t,
-                    first_key,
-                    last_query,
-                    vk_arg,
-                    dk_arg,
-                    dv_arg,
-                    seq_len,
-                    q_lo,
-                    q_hi,
-                    extent,
-                    scaling,
-                    query.stride(0),
-                    query.stride(1),
-                    query.stride(2),
-                    key.stride(0),
-                    key.stride(1),
-                    key.stride(2),
-                    value.stride(0),
-                    value.stride(1),
-                    value.stride(2),
-                    grad_out.stride(0),
-                    grad_out.stride(1),
-                    grad_out.stride(2),
-                    sb_r,
-                    sb_b,
-                    sb_s,
-                    sb_h,
-                    dk_s0,
-                    dk_s1,
-                    dk_s2,
-                    dv_s0,
-                    dv_s1,
-                    dv_s2,
-                    int(not is_first),
-                    int(is_last),
-                    H_Q=h_q,
-                    H_KV=h_kv,
-                    G=groups,
-                    HEAD_DIM=head_dim,
-                    BM=dk_bm,
-                    BN=dk_bn,
-                    HAS_PAD_MASK=has_pad_mask,
-                    INPUT_PRECISION=input_precision,
-                    HAS_DISTANT=has_distant,
-                    ADD_INTO_DK_DV=add_into_dk_dv,
-                    WRITE_DK=needs_k,
-                    WRITE_DV=needs_v,
-                    ALIGNED_BIAS=use_aligned,
-                    num_warps=dk_warps,
-                    num_stages=dk_stages,
-                )
-        del bias_t
+            _launch_local_bwd_onchip_dkdv(
+                query,
+                key,
+                value,
+                relative_states,
+                p_rev_c,
+                grad_out,
+                lse,
+                delta,
+                first_key,
+                last_query,
+                vk_arg,
+                dk_accum,
+                dv_accum,
+                b_size=b_size,
+                h_q=h_q,
+                h_kv=h_kv,
+                groups=groups,
+                seq_len=seq_len,
+                head_dim=head_dim,
+                extent=extent,
+                device=device,
+                scaling=scaling,
+                dk_cfg=dk_eff_cfg,
+                has_pad_mask=has_pad_mask,
+                input_precision=input_precision,
+                has_distant=has_distant,
+                add_into_dk_dv=add_into_dk_dv,
+                needs_k=needs_k,
+                needs_v=needs_v,
+                use_split_q=use_split_q,
+                run_tma_dk=run_tma_dk,
+            )
+        return
 
-    if use_split_q and (needs_k or needs_v):
-        dk_hq_arg = dk_hq if dk_hq is not None else grad_out
-        dv_hq_arg = dv_hq if dv_hq is not None else grad_out
-        dk_arg = dk_accum if dk_accum is not None else key
-        dv_arg = dv_accum if dv_accum is not None else value
-        dk_s0, dk_s1, dk_s2 = (
-            (dk_accum.stride(0), dk_accum.stride(1), dk_accum.stride(2))
-            if dk_accum is not None
-            else (key.stride(0), key.stride(2), key.stride(1))
-        )
-        dv_s0, dv_s1, dv_s2 = (
-            (dv_accum.stride(0), dv_accum.stride(1), dv_accum.stride(2))
-            if dv_accum is not None
-            else (value.stride(0), value.stride(2), value.stride(1))
-        )
-        _reduce_gqa_dk_dv_kernel[(triton.cdiv(seq_len, 64), b_size * h_kv)](
-            dk_hq_arg,
-            dv_hq_arg,
-            dk_arg,
-            dv_arg,
-            seq_len,
-            scaling,
-            dk_hq_arg.stride(0),
-            dk_hq_arg.stride(1),
-            dk_hq_arg.stride(2),
-            dv_hq_arg.stride(0),
-            dv_hq_arg.stride(1),
-            dv_hq_arg.stride(2),
-            dk_s0,
-            dk_s1,
-            dk_s2,
-            dv_s0,
-            dv_s1,
-            dv_s2,
-            H_KV=h_kv,
-            G=groups,
-            HEAD_DIM=head_dim,
-            BN=64,
-            WRITE_DK=needs_k,
-            WRITE_DV=needs_v,
-            ADD_INTO_DST=add_into_dk_dv,
-            num_warps=4,
-        )
-        del dk_hq, dv_hq
+    _launch_local_bwd_materialized(
+        query,
+        key,
+        value,
+        relative_states,
+        p_rev,
+        grad_out,
+        lse,
+        delta,
+        first_key,
+        last_query,
+        vk_arg,
+        cached_bias_entry,
+        dq_buf,
+        dk_accum,
+        dv_accum,
+        dr,
+        dp_rev_fp32,
+        b_size=b_size,
+        h_q=h_q,
+        h_kv=h_kv,
+        groups=groups,
+        seq_len=seq_len,
+        head_dim=head_dim,
+        extent=extent,
+        device=device,
+        scaling=scaling,
+        q_chunk=q_chunk,
+        multi_chunk=multi_chunk,
+        dq_cfg=dq_cfg,
+        dk_eff_cfg=dk_eff_cfg,
+        has_pad_mask=has_pad_mask,
+        input_precision=input_precision,
+        has_distant=has_distant,
+        add_into_dq=add_into_dq,
+        add_into_dk_dv=add_into_dk_dv,
+        use_aligned_bias=use_aligned_bias,
+        is_single_doc=is_single_doc,
+        use_split_q=use_split_q,
+        run_tma_dq=run_tma_dq,
+        run_tma_dk=run_tma_dk,
+        needs_q=needs_q,
+        needs_k=needs_k,
+        needs_v=needs_v,
+        needs_r=needs_r,
+        needs_p=needs_p,
+        needs_dbias=needs_dbias,
+    )
 
 
 def _launch_scatter_add_unique(dst: torch.Tensor, src: torch.Tensor, idx: torch.Tensor) -> None:

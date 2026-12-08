@@ -139,15 +139,12 @@ def _detect_host_offload_budget_bytes(*, allow_cpu_for_testing: bool = False) ->
         local_world = max(1, int(os.environ.get("LOCAL_WORLD_SIZE", "1")))
     except ValueError:
         local_world = 1
-    try:
-        with open("/proc/meminfo", encoding="utf-8") as fh:
-            for line in fh:
-                if line.startswith("MemAvailable:"):
-                    avail_kib = int(line.split()[1])
-                    avail_bytes = avail_kib * 1024
-                    return int(min(avail_bytes * OFFLOAD_HOST_FRACTION / local_world, max_cap))
-    except OSError:
-        pass
+    with contextlib.suppress(OSError), open("/proc/meminfo", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("MemAvailable:"):
+                avail_kib = int(line.split()[1])
+                avail_bytes = avail_kib * 1024
+                return int(min(avail_bytes * OFFLOAD_HOST_FRACTION / local_world, max_cap))
     return min(1 << 30, max_cap) if allow_cpu_for_testing else 0
 
 

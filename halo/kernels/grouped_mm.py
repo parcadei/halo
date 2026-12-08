@@ -682,8 +682,8 @@ def _probe_sm90_plain_varlen_m(
                 gmm_ms = t0.elapsed_time(t1) / 3.0
                 best_ms = gmm_ms
                 timings.append(f"gmm={gmm_ms * 1000.0:.1f}us")
-            except Exception:
-                pass
+            except (RuntimeError, ValueError, TypeError, NotImplementedError) as exc:
+                logger.debug("SM90 plain F.grouped_mm probe failed: %s", exc)
 
         for cfg in _SM90_QUACK_FAST_PROBE_PLAIN:
             if cfg.cluster_n > 1 and n_dim < cfg.cluster_n * cfg.tile_n:
@@ -887,8 +887,8 @@ def _select_quack_direct_tile(
                                 gmm_ms_g = t0.elapsed_time(t1) / 3.0
                                 best_ms_g = gmm_ms_g
                                 g_timings.append(f"gather+gmm={gmm_ms_g * 1000.0:.1f}us")
-                            except Exception:
-                                pass
+                            except (RuntimeError, ValueError, TypeError, NotImplementedError) as exc:
+                                logger.debug("SM90 gather+F.grouped_mm probe failed: %s", exc)
                         if plain_dec.cfg is not None:
                             torch.cuda.synchronize(a.device)
                             t0.record()
@@ -1138,8 +1138,8 @@ def _select_quack_direct_tile(
                         best_ms = gd_ms
                         best_decision = _QuackDirectDecision("gather_then_direct", gather_cfg)
                         best_name = f"gather+quack_direct/{gather_cfg.name}"
-            except Exception:
-                pass
+            except (RuntimeError, ValueError, TypeError, NotImplementedError, AssertionError, OSError) as exc:
+                logger.debug("QuACK gather_then_direct probe failed for %s: %s", gather_cfg.name, exc)
 
     _quack_direct_choice_cache[key] = best_decision
     if key not in _quack_direct_choice_logged:
