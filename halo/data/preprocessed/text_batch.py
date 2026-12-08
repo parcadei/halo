@@ -666,7 +666,7 @@ def start_hf_parity_session(
     ):
         try:
             return _ForkedHfParitySession(tok_json_path, request_payload=request_payload)
-        except (OSError, RuntimeError, ValueError) as exc:
+        except Exception as exc:
             logger.debug("Forked HF parity session unavailable, falling back to subprocess: %s", exc)
     try:
         return _SubprocessHfParitySession(tok_json_path, request_payload=request_payload)
