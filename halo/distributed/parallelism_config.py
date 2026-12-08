@@ -84,7 +84,7 @@ class ParallelismConfig:
     # At ep_group_size == 1, FSDP-shard the replicated experts so their reduce-scatter is the grad sync.
     fsdp_shard_ep1_experts: bool = True
     use_hsdp: bool = False  # shard within an NVLink domain, replicate across domains
-    expert_lora: Optional[ExpertLoraSpec] = None
+    expert_lora: ExpertLoraSpec | None = None
     merge_expert_lora_on_save: bool = False
 
     num_nodes: int = field(default=0, init=False)

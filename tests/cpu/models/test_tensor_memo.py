@@ -5,7 +5,7 @@ same shape and version, so a memo keyed on the address alone would hand it the e
 import pytest
 import torch
 
-from halo.models.attention.tensor_memo import TensorMemo
+from halo.kernels.tensor_memo import TensorMemo
 from halo.models.segment_markers import packed_row_varlen_kwargs
 
 # The CPU allocator reuses a freed row's block in nearly every trial, so a memo keeping no reference would go stale.

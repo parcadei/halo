@@ -223,7 +223,9 @@ def test_pdl_wired_in_four_hot_triton_kernels():
 
 
 def test_pdl_intrinsics_check_handles_mock_tl(monkeypatch):
-    fake_tl = SimpleNamespace(extra=SimpleNamespace(cuda=SimpleNamespace(gdc_wait=object(), gdc_launch_dependents=object())))
+    fake_tl = SimpleNamespace(
+        extra=SimpleNamespace(cuda=SimpleNamespace(gdc_wait=object(), gdc_launch_dependents=object()))
+    )
     monkeypatch.setattr(pdl, "triton", object())
     monkeypatch.setattr(pdl, "tl", fake_tl)
     assert pdl._has_pdl_intrinsics() is True
@@ -231,3 +233,7 @@ def test_pdl_intrinsics_check_handles_mock_tl(monkeypatch):
     fake_tl_missing = SimpleNamespace(extra=SimpleNamespace(cuda=SimpleNamespace()))
     monkeypatch.setattr(pdl, "tl", fake_tl_missing)
     assert pdl._has_pdl_intrinsics() is False
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

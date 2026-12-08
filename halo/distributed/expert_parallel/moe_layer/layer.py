@@ -23,7 +23,7 @@ from halo.distributed.expert_parallel.moe_layer.grad_sync import (
     install_coalesced_ep_allreduce,
 )
 from halo.distributed.expert_parallel.moe_layer.grad_sync import (
-    flush_coalesced_ep_allreduce as flush_coalesced_ep_allreduce,
+    flush_coalesced_ep_allreduce as _flush_coalesced_ep_allreduce,
 )
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
@@ -374,3 +374,8 @@ def named_ep_layers(model: nn.Module) -> list[tuple[str, EPMoELayerBase]]:
     """This model's EP layers as ``(module path, layer)``. By ``isinstance``, since a PEFT ``modules_to_save`` wrapper
     forwards ``__getattr__`` to the layer it holds and a probe would match it too."""
     return [(name, module) for name, module in model.named_modules() if isinstance(module, EPMoELayerBase)]
+
+
+def flush_coalesced_ep_allreduce(model: nn.Module) -> None:
+    """Flush any in-flight coalesced EP replicated-param AllReduce coordinator attached under ``model``."""
+    _flush_coalesced_ep_allreduce(model)

@@ -23,6 +23,7 @@ try:
 
     _SILU_COMBINE: Any = _GluCombine.silu()
 except Exception:  # pragma: no cover - CPU-only hosts without Triton
+
     def _silu_mul_eager(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         return F.silu(gate) * up
 
@@ -334,7 +335,9 @@ if triton is not None:
                 g = tl.load(gate_ptr + n_offs[:, None] * stride_gn + m_offs[None, :], mask=mask, other=0.0).to(
                     tl.float32
                 )
-                u = tl.load(up_ptr + n_offs[:, None] * stride_un + m_offs[None, :], mask=mask, other=0.0).to(tl.float32)
+                u = tl.load(up_ptr + n_offs[:, None] * stride_un + m_offs[None, :], mask=mask, other=0.0).to(
+                    tl.float32
+                )
                 act = (g * tl.sigmoid(g)) * u
                 amax = tl.maximum(amax, tl.max(tl.abs(act), axis=0))
             scale = tl.where(amax > 0.0, tl.maximum(amax / E4M3_MAX, SCALE_MIN), 1.0)
@@ -347,7 +350,9 @@ if triton is not None:
                 g = tl.load(gate_ptr + n_offs[:, None] * stride_gn + m_offs[None, :], mask=mask, other=0.0).to(
                     tl.float32
                 )
-                u = tl.load(up_ptr + n_offs[:, None] * stride_un + m_offs[None, :], mask=mask, other=0.0).to(tl.float32)
+                u = tl.load(up_ptr + n_offs[:, None] * stride_un + m_offs[None, :], mask=mask, other=0.0).to(
+                    tl.float32
+                )
                 act = (g * tl.sigmoid(g)) * u
                 q = tl.clamp(act * inv_scale[None, :], -E4M3_MAX, E4M3_MAX).to(tl.float8e4nv)
                 q_mask = m_mask[:, None] & n_mask[None, :]

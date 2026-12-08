@@ -152,3 +152,7 @@ def test_sm90_fused_grad_norm_kernel_ptx_zero_spills() -> None:
             m = re.search(r"(\d+) bytes spill stores, (\d+) bytes spill loads", info)
             if m is not None:
                 assert int(m.group(1)) == 0 and int(m.group(2)) == 0, info
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

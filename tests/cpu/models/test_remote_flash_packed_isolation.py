@@ -12,11 +12,11 @@ from transformers import PreTrainedModel
 from transformers import modeling_flash_attention_utils as flash_utils
 
 from halo.data.collators.factory import select_data_collator
+from halo.kernels.tensor_memo import TensorMemo
 from halo.models.attention import remote_flash_attention
 from halo.models.attention.packed_position_ids import is_position_ids_stash_installed
 from halo.models.attention.remote_flash_attention import patch_remote_llama_flash_template
 from halo.models.attention.selection import VARLEN_ATTN_IMPLEMENTATIONS
-from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.segment_markers import packed_row_varlen_kwargs
 from tests.common.models import BAILING_MOE_RING_MINI
 from tests.common.packed_flash_varlen import MULTI_DOCUMENT_ROWS, VARLEN_KEYS, padding_tokenizer

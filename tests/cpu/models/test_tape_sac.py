@@ -831,3 +831,7 @@ def test_tape_sac_prefers_gpu_resident_gdn_h_when_hbm_fits_and_offloads_only_whe
     assert plan_16k_yes.predicted_peak <= plan_16k_yes.budget_alloc
     assert sum(plan_16k_yes.offload_gdn_h) > 0
     assert sum(plan_16k_yes.save_gdn_h) > sum(plan_16k_no.save_gdn_h)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

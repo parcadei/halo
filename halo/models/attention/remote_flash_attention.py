@@ -10,13 +10,13 @@ import logging
 from transformers import PreTrainedModel
 from transformers import modeling_flash_attention_utils as flash_utils
 
+from halo.kernels.tensor_memo import TensorMemo
 from halo.models.attention.packed_position_ids import (
     forward_names_position_ids,
     get_stashed_position_ids,
     install_position_ids_stash,
 )
 from halo.models.attention.selection import VARLEN_ATTN_IMPLEMENTATIONS, is_flash_attn_implementation
-from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.segment_markers import packed_row_varlen_kwargs
 from halo.runtime.ranks import is_global_main_process
 

@@ -18,6 +18,7 @@ try:
 
     _SILU_COMBINE: Any = _GluCombine.silu()
 except Exception:  # pragma: no cover - CPU-only hosts without Triton
+
     def _silu_mul_eager(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         return F.silu(gate) * up
 
@@ -189,14 +190,14 @@ class DenseSwiGLUQuackBundle:
         )
 
 
-_BUNDLE_CACHE: dict[tuple[Any, ...], DenseSwiGLUQuackBundle | None] = {}
-_BUNDLE_LOGGED: set[tuple[Any, ...]] = set()
+_bundle_cache: dict[tuple[Any, ...], DenseSwiGLUQuackBundle | None] = {}
+_bundle_logged: set[tuple[Any, ...]] = set()
 
 
 def clear_dense_swiglu_quack_cache() -> None:
     """Clear cached QuACK epilogue bundles (intended for unit tests)."""
-    _BUNDLE_CACHE.clear()
-    _BUNDLE_LOGGED.clear()
+    _bundle_cache.clear()
+    _bundle_logged.clear()
 
 
 def _ensure_quack_2d_row_major(t: torch.Tensor) -> torch.Tensor:
@@ -691,8 +692,8 @@ def get_dense_swiglu_quack_bundle(
         return None
     dev_idx = int(device.index) if device.index is not None else int(torch.cuda.current_device())
     key = (dev_idx, dtype, int(hidden), int(intermediate))
-    if key in _BUNDLE_CACHE:
-        return _BUNDLE_CACHE[key]
+    if key in _bundle_cache:
+        return _bundle_cache[key]
     if _is_cuda_graph_capturing():
         return None
 
@@ -757,9 +758,9 @@ def get_dense_swiglu_quack_bundle(
         summary=summary,
     )
     if not bundle.any_active:
-        _BUNDLE_CACHE[key] = None
-        if key not in _BUNDLE_LOGGED and is_main_logging_process():
-            _BUNDLE_LOGGED.add(key)
+        _bundle_cache[key] = None
+        if key not in _bundle_logged and is_main_logging_process():
+            _bundle_logged.add(key)
             logger.info(
                 "Dense SwiGLU QuACK EVT inactive on %s (H=%d, I=%d): %s",
                 dtype,
@@ -768,9 +769,9 @@ def get_dense_swiglu_quack_bundle(
                 summary,
             )
         return None
-    _BUNDLE_CACHE[key] = bundle
-    if key not in _BUNDLE_LOGGED and is_main_logging_process():
-        _BUNDLE_LOGGED.add(key)
+    _bundle_cache[key] = bundle
+    if key not in _bundle_logged and is_main_logging_process():
+        _bundle_logged.add(key)
         logger.info(
             "Dense SwiGLU QuACK EVT active on %s (H=%d, I=%d): %s",
             dtype,
@@ -888,14 +889,24 @@ class _FusedDenseSwiGLUMLPFunction(torch.autograd.Function):
             x_2d = x_2d.contiguous()
         compute_dtype = x_2d.dtype
 
-        wg_c = w_gate if (w_gate.dtype == compute_dtype and w_gate.is_contiguous()) else w_gate.to(compute_dtype).contiguous()
+        wg_c = (
+            w_gate
+            if (w_gate.dtype == compute_dtype and w_gate.is_contiguous())
+            else w_gate.to(compute_dtype).contiguous()
+        )
         wu_c = w_up if (w_up.dtype == compute_dtype and w_up.is_contiguous()) else w_up.to(compute_dtype).contiguous()
-        wd_c = w_down if (w_down.dtype == compute_dtype and w_down.is_contiguous()) else w_down.to(compute_dtype).contiguous()
+        wd_c = (
+            w_down
+            if (w_down.dtype == compute_dtype and w_down.is_contiguous())
+            else w_down.to(compute_dtype).contiguous()
+        )
 
         n_rows = x_2d.shape[0]
         if n_rows == 0:
             out_2d = torch.empty((0, wd_c.shape[0]), device=x_2d.device, dtype=x_dtype)
-            ctx.save_for_backward(x_2d, x_2d.new_empty((0, wg_c.shape[0])), x_2d.new_empty((0, wu_c.shape[0])), wg_c, wu_c, wd_c)
+            ctx.save_for_backward(
+                x_2d, x_2d.new_empty((0, wg_c.shape[0])), x_2d.new_empty((0, wu_c.shape[0])), wg_c, wu_c, wd_c
+            )
             ctx.orig_shape = orig_shape
             ctx.dtypes = (x_dtype, wg_dtype, wu_dtype, wd_dtype)
             ctx.bundle = bundle
@@ -1007,13 +1018,7 @@ def try_fused_dense_swiglu_mlp(
     or DTensor weights, is off SM90+ CUDA, uses an unsupported dtype/alignment, or when no verified
     QuACK epilogue plan is active for the shape.
     """
-    if (
-        not x.is_cuda
-        or x.device.type != "cuda"
-        or x.ndim < 2
-        or _is_dtensor(x)
-        or x.dtype not in _SUPPORTED_DTYPES
-    ):
+    if not x.is_cuda or x.device.type != "cuda" or x.ndim < 2 or _is_dtensor(x) or x.dtype not in _SUPPORTED_DTYPES:
         return None
     if not supports_dense_swiglu_quack_evt(x.device, x.dtype):
         return None
@@ -1055,7 +1060,11 @@ def try_fused_dense_swiglu_mlp(
     ):
         return None
 
-    if w_gate.dtype not in (x.dtype, torch.float32) or w_up.dtype not in (x.dtype, torch.float32) or w_down.dtype not in (x.dtype, torch.float32):
+    if (
+        w_gate.dtype not in (x.dtype, torch.float32)
+        or w_up.dtype not in (x.dtype, torch.float32)
+        or w_down.dtype not in (x.dtype, torch.float32)
+    ):
         return None
     if (hidden * x.element_size()) % 16 != 0 or (intermediate * x.element_size()) % 16 != 0:
         return None

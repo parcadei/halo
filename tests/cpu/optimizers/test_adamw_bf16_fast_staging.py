@@ -746,3 +746,7 @@ def test_adamw_bf16_optimizer_from_args_ep_pipelining_and_state_dict_hook(monkey
     assert not opt.has_pending_pipelined_steps()
     assert not torch.equal(sd["layers.1.gate_up_proj"], l1_before)
     assert not torch.equal(sd["layers.2.down_proj"], l2_before)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

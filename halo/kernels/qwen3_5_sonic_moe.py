@@ -116,7 +116,7 @@ def bf16_expert_weight_cache_enabled() -> bool:
 _BF16_WEIGHT_CACHE_4K_MAX_BYTES = int(8.5 * (1 << 30))
 _BF16_WEIGHT_CACHE_RING_BYTES = 512 * (1 << 20)
 _BF16_WEIGHT_CACHE_FREE_MARGIN_BYTES = 18 * (1 << 30)
-_BF16_WEIGHT_CACHE_TOTAL_MEM: dict[int, int] = {}
+_bf16_weight_cache_total_mem: dict[int, int] = {}
 
 
 class _ExpertBF16WeightCache:
@@ -158,10 +158,10 @@ class _ExpertBF16WeightCache:
             return max(0, int(cap_override))
         if device.type == "cuda" and torch.cuda.is_available():
             dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-            total_mem = _BF16_WEIGHT_CACHE_TOTAL_MEM.get(dev_idx)
+            total_mem = _bf16_weight_cache_total_mem.get(dev_idx)
             if total_mem is None:
                 total_mem = int(torch.cuda.get_device_properties(dev_idx).total_memory)
-                _BF16_WEIGHT_CACHE_TOTAL_MEM[dev_idx] = total_mem
+                _bf16_weight_cache_total_mem[dev_idx] = total_mem
             free_est = total_mem - int(torch.cuda.memory_allocated(dev_idx))
             if n_tokens <= 4096 and free_est > _BF16_WEIGHT_CACHE_FREE_MARGIN_BYTES + 4 * (1 << 30):
                 return min(
@@ -317,22 +317,22 @@ class QuackCapabilities:
 
 
 _DISABLED_CAPS = QuackCapabilities()
-_QUACK_CAPS_CACHE: dict[tuple[int, torch.dtype], QuackCapabilities] = {}
-_QUACK_BEST_CFG_CACHE: dict[tuple[int, torch.dtype, str, int, int, bool, torch.dtype], object] = {}
-_QUACK_FC1_GATED_WIN_CACHE: dict[tuple[int, torch.dtype, int, int], bool] = {}
-_QUACK_FC2_DGATED_WIN_CACHE: dict[tuple[int, torch.dtype, int, int], bool] = {}
+_quack_caps_cache: dict[tuple[int, torch.dtype], QuackCapabilities] = {}
+_quack_best_cfg_cache: dict[tuple[int, torch.dtype, str, int, int, bool, torch.dtype], object] = {}
+_quack_fc1_gated_win_cache: dict[tuple[int, torch.dtype, int, int], bool] = {}
+_quack_fc2_dgated_win_cache: dict[tuple[int, torch.dtype, int, int], bool] = {}
 # Symbolic-layout plan cache bypassing QuACK's shape-keyed _gemm_plan_cache (which misses on dynamic DeepEP N_recv).
 # Keyed strictly on layout metadata + _QuackTileConfig, never dynamic row counts.
-_QUACK_DIRECT_PLAN_CACHE: dict[tuple, object] = {}
+_quack_direct_plan_cache: dict[tuple, object] = {}
 
 
 def _reset_quack_caches() -> None:
     """Test helper clearing probed capabilities, preset cache, symbolic direct plans, weight cache, and arena."""
-    _QUACK_CAPS_CACHE.clear()
-    _QUACK_BEST_CFG_CACHE.clear()
-    _QUACK_FC1_GATED_WIN_CACHE.clear()
-    _QUACK_FC2_DGATED_WIN_CACHE.clear()
-    _QUACK_DIRECT_PLAN_CACHE.clear()
+    _quack_caps_cache.clear()
+    _quack_best_cfg_cache.clear()
+    _quack_fc1_gated_win_cache.clear()
+    _quack_fc2_dgated_win_cache.clear()
+    _quack_direct_plan_cache.clear()
     _MOE_SCRATCH_ARENA.clear()
     _EXPERT_BF16_WEIGHT_CACHE.clear()
     _EXPERT_BF16_WEIGHT_CACHE.reset_stats()
@@ -413,7 +413,7 @@ def _run_quack_direct_cached(
         batch_idx_permute is not None,
         cfg,
     )
-    plan = _QUACK_DIRECT_PLAN_CACHE.get(sym_key)
+    plan = _quack_direct_plan_cache.get(sym_key)
     if plan is None:
         plan = raw_gemm(
             a,
@@ -436,7 +436,7 @@ def _run_quack_direct_cached(
             batch_idx_permute=batch_idx_permute,
             use_tma_gather=cfg.use_tma_gather,
         )
-        _QUACK_DIRECT_PLAN_CACHE[sym_key] = plan
+        _quack_direct_plan_cache[sym_key] = plan
         return out
     run_plan(
         plan,
@@ -1096,11 +1096,11 @@ def _should_use_gemm_gated_fc1(
         return True
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     key = (int(dev_idx), dtype, int(hidden_dim), int(mid_dim))
-    cached = _QUACK_FC1_GATED_WIN_CACHE.get(key)
+    cached = _quack_fc1_gated_win_cache.get(key)
     if cached is not None:
         return cached
     if caps.direct_fns is None:
-        _QUACK_FC1_GATED_WIN_CACHE[key] = True
+        _quack_fc1_gated_win_cache[key] = True
         return True
     e_bench = max(1, min(int(num_experts), 32))
     rows_per_e = 256
@@ -1161,7 +1161,7 @@ def _should_use_gemm_gated_fc1(
                 )
     except Exception:
         win = False
-    _QUACK_FC1_GATED_WIN_CACHE[key] = win
+    _quack_fc1_gated_win_cache[key] = win
     return win
 
 
@@ -1182,7 +1182,7 @@ def _should_use_gemm_dgated_fc2(
         return True
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     key = (int(dev_idx), dtype, int(hidden_dim), int(mid_dim))
-    cached = _QUACK_FC2_DGATED_WIN_CACHE.get(key)
+    cached = _quack_fc2_dgated_win_cache.get(key)
     if cached is not None:
         return cached
     e_bench = max(1, min(int(num_experts), 32))
@@ -1252,7 +1252,7 @@ def _should_use_gemm_dgated_fc2(
                 )
     except Exception:
         win = False
-    _QUACK_FC2_DGATED_WIN_CACHE[key] = win
+    _quack_fc2_dgated_win_cache[key] = win
     return win
 
 
@@ -1287,8 +1287,8 @@ def probe_quack_capabilities(
         device.index if device.index is not None else (torch.cuda.current_device() if device.type == "cuda" else -1)
     )
     key = (int(dev_idx), dtype)
-    if not has_override and key in _QUACK_CAPS_CACHE:
-        return _QUACK_CAPS_CACHE[key]
+    if not has_override and key in _quack_caps_cache:
+        return _quack_caps_cache[key]
 
     # 1. Preferred path: direct quack.gemm.gemm + run_gemm_plan with explicit 2-WG SM90 _QuackTileConfig presets.
     direct_fns = direct_override if has_override else _load_quack_direct()
@@ -1401,7 +1401,7 @@ def probe_quack_capabilities(
                 default_varlen_k_cfg=best_k_cfg,
             )
             if not has_override:
-                _QUACK_CAPS_CACHE[key] = caps
+                _quack_caps_cache[key] = caps
                 if is_main_logging_process():
                     logger.info(
                         f"Qwen3.5 SonicMoE verified direct SM90 2-WG QuACK plan replay ({dtype}): "
@@ -1419,7 +1419,7 @@ def probe_quack_capabilities(
     loaded = api_override if has_override else _load_quack_api()
     if loaded is None:
         if not has_override:
-            _QUACK_CAPS_CACHE[key] = _DISABLED_CAPS
+            _quack_caps_cache[key] = _DISABLED_CAPS
         return _DISABLED_CAPS
 
     if len(loaded) == 4:
@@ -1473,7 +1473,7 @@ def probe_quack_capabilities(
 
     if best_m_cfg_fb is None or best_k_cfg_fb is None:
         if not has_override:
-            _QUACK_CAPS_CACHE[key] = _DISABLED_CAPS
+            _quack_caps_cache[key] = _DISABLED_CAPS
         return _DISABLED_CAPS
 
     supports_gated, concat_b, inter_g, cfg_g, supports_dgated, dg_spec = _probe_gated_epilogues(
@@ -1508,7 +1508,7 @@ def probe_quack_capabilities(
         default_varlen_k_cfg=best_k_cfg_fb,
     )
     if not has_override:
-        _QUACK_CAPS_CACHE[key] = caps
+        _quack_caps_cache[key] = caps
         if is_main_logging_process():
             logger.info(
                 f"Qwen3.5 SonicMoE verified SM90 2-WG QuACK ({dtype}): "
@@ -1545,7 +1545,7 @@ def _select_best_preset(
     use_mmajor = bool(mmajor_out and is_varlen_k)
     eff_out_dtype = dtype if (out_dtype is None or not is_varlen_k) else out_dtype
     key = (int(dev_idx), dtype, op_kind, int(dim_1), int(dim_2), use_mmajor, eff_out_dtype)
-    cached = _QUACK_BEST_CFG_CACHE.get(key)
+    cached = _quack_best_cfg_cache.get(key)
     if cached is not None:
         return cached
 
@@ -1555,7 +1555,7 @@ def _select_best_preset(
         or (caps.direct_fns is None and (caps.cfg_cls is None or caps.gemm_fn is None))
         or device.type != "cuda"
     ):
-        _QUACK_BEST_CFG_CACHE[key] = fallback_cfg
+        _quack_best_cfg_cache[key] = fallback_cfg
         return fallback_cfg
 
     req_zeros_empty = caps.zeros_empty_varlen_k_fp32 if eff_out_dtype == torch.float32 else caps.zeros_empty_varlen_k
@@ -1611,7 +1611,7 @@ def _select_best_preset(
 
     if len(valid_cfgs) <= 1:
         chosen = valid_cfgs[0] if valid_cfgs else fallback_cfg
-        _QUACK_BEST_CFG_CACHE[key] = chosen
+        _quack_best_cfg_cache[key] = chosen
         return chosen
 
     # Representative EP8 token load (~256 tokens/expert) for fast preset timing (~10 ms total).
@@ -1709,7 +1709,7 @@ def _select_best_preset(
     except Exception:
         best_cfg = fallback_cfg
 
-    _QUACK_BEST_CFG_CACHE[key] = best_cfg
+    _quack_best_cfg_cache[key] = best_cfg
     return best_cfg
 
 

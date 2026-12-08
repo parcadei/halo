@@ -272,9 +272,9 @@ def test_layout_seal_falls_back_on_mutation_replacement_or_pre_transfer_edit():
     assert is_uniform_causal_layout(moved, 2, 17) is False
 
     # Replacing or adding a layout field falls back to live evaluation.
-    fresh = CausalBatchCollator(lambda _: {"input_ids": ids, "labels": labels, "attention_mask": torch.ones_like(ids)})(
-        []
-    )
+    fresh = CausalBatchCollator(
+        lambda _: {"input_ids": ids, "labels": labels, "attention_mask": torch.ones_like(ids)}
+    )([])
     replaced = dict(fresh, attention_mask=torch.zeros_like(ids))
     assert is_uniform_causal_layout(replaced, 2, 17) is False
 
@@ -287,3 +287,7 @@ def test_layout_seal_falls_back_on_mutation_replacement_or_pre_transfer_edit():
     forged = dict(fresh)
     forged[CAUSAL_BATCH_KEY] = dict(fresh[CAUSAL_BATCH_KEY], _layout_seal=object())
     assert is_uniform_causal_layout(forged, 2, 17) is True
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

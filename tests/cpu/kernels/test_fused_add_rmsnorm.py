@@ -200,3 +200,7 @@ def test_fused_add_rmsnorm_triton_ast_guardrails() -> None:
 def test_fused_add_rmsnorm_triton_interpreted_parity() -> None:
     pytest.importorskip("triton")
     assert probe_findings(_INTERPRET_PROBE, _INTERPRET_MARKER) == []
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

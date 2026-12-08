@@ -91,11 +91,7 @@ class _CausalBatch(dict):
         on_cpu = isinstance(lbl, torch.Tensor) and lbl.device.type == "cpu"
         ok = on_cpu and self.get("shift_labels") is None and resolve_causal_targets(meta, lbl, ids, LABEL_IGNORE_INDEX)
         layout_ok = (
-            on_cpu
-            and isinstance(meta, dict)
-            and lbl.ndim == 2
-            and all(lbl.shape)
-            and _all_layout_fields_on_cpu(self)
+            on_cpu and isinstance(meta, dict) and lbl.ndim == 2 and all(lbl.shape) and _all_layout_fields_on_cpu(self)
         )
         uniform_layout = is_uniform_causal_layout(self, int(lbl.shape[0]), int(lbl.shape[1])) if layout_ok else None
         moved = _CausalBatch({k: _to_device(v, device, non_blocking) for k, v in self.items()})

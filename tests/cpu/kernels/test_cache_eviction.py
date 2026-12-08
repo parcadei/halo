@@ -56,3 +56,7 @@ def test_ce_and_rmsnorm_lower_cache_policies(arch):
         assert "ld.global.L1::evict_first.L2::cache_hint" in ptx, kernel.__name__
         assert "ld.global.L1::evict_last.L2::cache_hint" in ptx, kernel.__name__
         assert "st.global.L1::evict_first.L2::cache_hint" in ptx, kernel.__name__
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -1052,8 +1052,8 @@ def test_quack_direct_fns_unlocks_gemm_gated_and_dgated_split_and_interleaved(mo
     QuACK kernels exist, supports both split-half & interleaved preact and both ``(preact, postact)`` &
     ``(postact, preact)`` tuple return orders, and preserves exact adjoint parity."""
     for interleaved, swap_tuple in ((False, False), (True, True)):
-        sonic._QUACK_CAPS_CACHE.clear()
-        sonic._QUACK_DIRECT_PLAN_CACHE.clear()
+        sonic._quack_caps_cache.clear()
+        sonic._quack_direct_plan_cache.clear()
         gated_calls = {"fwd": 0, "bwd": 0}
 
         def _exec_direct(a, b_nk, d_out, cu_seqlens_m=None, cu_seqlens_k=None, A_idx=None, **_kw):
@@ -1316,3 +1316,7 @@ def test_expert_bf16_weight_cache_version_reuse_ring_downgrade_and_fence(monkeyp
     for result in results[1:]:
         for actual, expected in zip(result, results[0], strict=True):
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

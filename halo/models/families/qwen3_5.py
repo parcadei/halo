@@ -74,6 +74,7 @@ from halo.kernels.qwen3_5_sonic_moe import (
     supports_qwen3_5_sonic_moe,
     warm_qwen3_5_sonic_moe_kernels,
 )
+from halo.kernels.tensor_memo import TensorMemo
 from halo.kernels.zero_centered_rmsnorm import zero_centered_rmsnorm
 from halo.models.attention.packed_position_ids import get_stashed_position_ids
 from halo.models.attention.selection import (
@@ -81,7 +82,6 @@ from halo.models.attention.selection import (
     flash_attention_deterministic,
     flash_kernel,
 )
-from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.causal_batch import (
     CAUSAL_BATCH_KEY,
@@ -130,9 +130,9 @@ _TRITON_WARM_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _SILU_COMBINE = GluCombine.silu()
 _USE_TOP_LEFT_MASK = flash_utils.flash_attn_supports_top_left_mask()
 _HOPPER_FA3_MAX_ERR = 2.5e-2
-_HOPPER_FA3_VERIFIED: dict[tuple[int, torch.dtype, int], bool] = {}
-_SHARED_OVERLAP_STREAMS: dict[int, torch.cuda.Stream] = {}
-_SHARED_READY_EVENTS: dict[int, torch.cuda.Event] = {}
+_hopper_fa3_verified: dict[tuple[int, torch.dtype, int], bool] = {}
+_shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
+_shared_ready_events: dict[int, torch.cuda.Event] = {}
 
 _FusedLoraLinearFunction = _FusedSingleLoraLinear
 
@@ -1164,11 +1164,11 @@ def _probe_hopper_fa3(head_dim: int, dtype: torch.dtype, device: torch.device) -
         return False
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     key = (int(head_dim), dtype, int(dev_idx))
-    cached = _HOPPER_FA3_VERIFIED.get(key)
+    cached = _hopper_fa3_verified.get(key)
     if cached is not None:
         return cached
     if not is_hopper_gpu() or not _flash_build_imports("flash_attention_3"):
-        _HOPPER_FA3_VERIFIED[key] = False
+        _hopper_fa3_verified[key] = False
         return False
 
     lengths = (10, 6)
@@ -1238,7 +1238,7 @@ def _probe_hopper_fa3(head_dim: int, dtype: torch.dtype, device: torch.device) -
             )
         ok = False
 
-    _HOPPER_FA3_VERIFIED[key] = ok
+    _hopper_fa3_verified[key] = ok
     if ok and is_global_main_process():
         logger.info(
             f"Verified Hopper flash_attention_3 for head_dim={head_dim} ({dtype}) varlen fwd+bwd; "
@@ -2779,14 +2779,14 @@ def _run_qwen3_5_ep_moe_overlap(moe: nn.Module, hidden_states: torch.Tensor) -> 
 
     device = hidden_states.device
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    side = _SHARED_OVERLAP_STREAMS.get(dev_idx)
+    side = _shared_overlap_streams.get(dev_idx)
     if side is None:
         side = torch.cuda.Stream(device=dev_idx)
-        _SHARED_OVERLAP_STREAMS[dev_idx] = side
-    ready_event = _SHARED_READY_EVENTS.get(dev_idx)
+        _shared_overlap_streams[dev_idx] = side
+    ready_event = _shared_ready_events.get(dev_idx)
     if ready_event is None:
         ready_event = torch.cuda.Event()
-        _SHARED_READY_EVENTS[dev_idx] = ready_event
+        _shared_ready_events[dev_idx] = ready_event
 
     current = torch.cuda.current_stream(device)
     ready_event.record(current)

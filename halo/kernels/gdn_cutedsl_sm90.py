@@ -41,8 +41,8 @@ class CuteDSLGdnCapabilities:
     reason: str = ""
 
 
-_CAPABILITY_CACHE: dict[tuple[str, int | None, torch.dtype, int, int, int, int], CuteDSLGdnCapabilities] = {}
-_COMPILED_PAIR_CACHE: dict[tuple[int | None, torch.dtype, int, int, int, int, int], tuple[Any, Any]] = {}
+_capability_cache: dict[tuple[str, int | None, torch.dtype, int, int, int, int], CuteDSLGdnCapabilities] = {}
+_compiled_pair_cache: dict[tuple[int | None, torch.dtype, int, int, int, int, int], tuple[Any, Any]] = {}
 
 
 @dataclass(frozen=True)
@@ -68,8 +68,8 @@ def register_gdn_reference_implementations(reference: GdnReferenceImplementation
 
 def clear_cutedsl_gdn_cache() -> None:
     """Clear cached capability probes and compiled CuTeDSL kernels (intended for tests)."""
-    _CAPABILITY_CACHE.clear()
-    _COMPILED_PAIR_CACHE.clear()
+    _capability_cache.clear()
+    _compiled_pair_cache.clear()
 
 
 def _import_cutedsl():
@@ -113,7 +113,7 @@ def _build_sm90_cutedsl_kernels(
 ) -> tuple[Callable[..., None], Callable[..., None]]:
     """Compile SM90 persistent ``M=64`` WGMMA ``fwd_h`` and ``bwd_dhu`` kernels for fixed head dims and ``bv``."""
     cache_key = (device.index, dtype, num_k, num_v, k_dim, v_dim, bv)
-    cached = _COMPILED_PAIR_CACHE.get(cache_key)
+    cached = _compiled_pair_cache.get(cache_key)
     if cached is not None:
         return cached
 
@@ -607,7 +607,7 @@ def _build_sm90_cutedsl_kernels(
         )
 
     pair = (_run_fwd, _run_bwd)
-    _COMPILED_PAIR_CACHE[cache_key] = pair
+    _compiled_pair_cache[cache_key] = pair
     return pair
 
 
@@ -782,13 +782,13 @@ def probe_cutedsl_gdn_capabilities(
     """Probe SM90 CuTeDSL persistent GDN availability with strict dense+varlen parity and speed arbitration."""
     cache_key = (device.type, device.index, dtype, num_k, num_v, k_dim, v_dim)
     if backend_override is None and bench_override is None:
-        cached = _CAPABILITY_CACHE.get(cache_key)
+        cached = _capability_cache.get(cache_key)
         if cached is not None:
             return cached
 
     def _store(caps: CuteDSLGdnCapabilities) -> CuteDSLGdnCapabilities:
         if backend_override is None and bench_override is None:
-            _CAPABILITY_CACHE[cache_key] = caps
+            _capability_cache[cache_key] = caps
         return caps
 
     if not cutedsl_gdn_enabled():

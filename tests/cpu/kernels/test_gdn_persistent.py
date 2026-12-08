@@ -844,3 +844,7 @@ def test_cutedsl_sm90_probe_dense_varlen_parity_speed_and_fallback(monkeypatch: 
     )
     assert caps_off.available is False
     assert caps_off.reason == "disabled_by_env"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

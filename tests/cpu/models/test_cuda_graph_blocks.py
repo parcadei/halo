@@ -1086,3 +1086,7 @@ def test_backbone_graph_runner_full_sft_parity_grad_accum_and_guards(
     for (ng, pg), (ne, pe) in zip(m_graph.named_parameters(), m_eager.named_parameters(), strict=True):
         assert ng == ne and pg.grad is not None and pe.grad is not None
         torch.testing.assert_close(pg.grad, pe.grad, atol=1e-5, rtol=1e-5)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
