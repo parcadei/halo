@@ -108,7 +108,7 @@ builds_on:
 writeup: "<LOVABLE_URL>"
 artifacts: []
 agents: []
-notes: "Primary row mistral-small-4-data-processing-cpu16 achieved 72.2554x (127,713.9 vs 1,767.5 rows/s, all 4 checks GREEN). The same branch also achieved 64.5934x on mistral-small-4-tokenization-cpu16 (125,513,738.4 vs 1,943,134.3 text-tokens/s, all 4 checks GREEN, 73.9s -> 19.7s launch-to-exit). Chunk-equivalence and invariant proofs are checked by our Apache-2.0 Zero-Mathlib Lean 4.34 (458 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
+notes: "Primary row mistral-small-4-data-processing-cpu16 achieved 72.2554x (127,713.9 vs 1,767.5 rows/s, all 4 checks GREEN). The same branch also achieved 64.5934x on mistral-small-4-tokenization-cpu16 (125,513,738.4 vs 1,943,134.3 text-tokens/s, all 4 checks GREEN, 73.9s -> 19.7s launch-to-exit). Chunk-equivalence and invariant proofs are checked by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
 limitations: "CPU-only data preprocessing and tokenization track (run.hardware left empty per schema). Measured on 16 pinned x86_64 CPUs; SIMD fast paths target AVX2/AVX-512 with scalar C fallback."
 extra:
   model: "mistralai/Mistral-Small-4-119B-2603"
