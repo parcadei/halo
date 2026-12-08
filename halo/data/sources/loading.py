@@ -14,7 +14,7 @@ import warnings
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pyarrow as pa
@@ -117,7 +117,7 @@ _FORK_PQ_COORD_STRUCT = struct.Struct("<iq32s")
 # Preserves test monkeypatching of ``pq.read_table`` while skipping ``pyarrow.dataset`` lazy import in production.
 _DEFAULT_PQ_READ_TABLE = pq.read_table
 
-__getattr__ = defer_data_exports(
+_resolve_deferred = defer_data_exports(
     globals(),
     {
         "load_dataset_from_s3_uri": "halo.data.sources.s3_dataset_store",
@@ -125,6 +125,34 @@ __getattr__ = defer_data_exports(
         "ShardedDatasetLoader": "halo.data.sources.sharded_dataset",
     },
 )
+
+load_dataset_from_s3_uri: Any
+share_control_files: Any
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve_deferred(name)
+
+
+def _load_dataset_from_s3_uri() -> Any:
+    try:
+        return load_dataset_from_s3_uri
+    except NameError:
+        return __getattr__("load_dataset_from_s3_uri")
+
+
+def _share_control_files() -> Any:
+    try:
+        return share_control_files
+    except NameError:
+        return __getattr__("share_control_files")
+
+
+def _sharded_dataset_loader() -> Any:
+    try:
+        return ShardedDatasetLoader
+    except NameError:
+        return __getattr__("ShardedDatasetLoader")
 
 
 def _read_parquet_table_fast(path: str, *, columns: list[str] | None = None) -> pa.Table:
@@ -2005,7 +2033,7 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
     if source_type == "s3":
         if is_global_main_process():
             logger.info(f"Loading dataset from S3: {path}")
-        return sys.modules[__name__].load_dataset_from_s3_uri(path, keep_in_memory=False)
+        return _load_dataset_from_s3_uri()(path, keep_in_memory=False)
 
     elif source_type == "hf_hub":
         reject_ambiguous_hub_source(path)
@@ -2181,9 +2209,7 @@ def _load_sharded(
     if is_global_main_process():
         logger.info(f"Loading sharded dataset from {path}")
         logger.info(f"  Data parallel rank: {data_parallel_rank}/{data_parallel_size}")
-    loader = sys.modules[__name__].ShardedDatasetLoader(
-        dataset_path=path, dp_rank=data_parallel_rank, dp_size=data_parallel_size
-    )
+    loader = _sharded_dataset_loader()(dataset_path=path, dp_rank=data_parallel_rank, dp_size=data_parallel_size)
     result, failure = None, None
     try:
         result = loader.load()
@@ -2204,7 +2230,7 @@ def _load_sharded(
 
 def is_sharded_dataset_across_ranks(path) -> bool:
     """COLLECTIVE: the per-rank S3 probe only errs toward False (a creds flake), so the agreed MAX recovers it."""
-    local = isinstance(path, str) and sys.modules[__name__].ShardedDatasetLoader.is_sharded_dataset(path)
+    local = isinstance(path, str) and _sharded_dataset_loader().is_sharded_dataset(path)
     return agree_probe_across_ranks(local, path, "is_sharded_dataset")
 
 
@@ -2351,7 +2377,7 @@ def share_s3_control_files(path: str | list) -> None:
                 s3_object_key(key, METADATA_FILE),
                 *(s3_object_key(key, split, SHARD_INDEX_FILE) for split in TRAIN_TEST_SPLITS),
             ]
-            sys.modules[__name__].share_control_files(bucket, control_keys)
+            _share_control_files()(bucket, control_keys)
 
 
 def is_presharded_dataset_load_across_ranks(path, data_parallel_size: int) -> bool:

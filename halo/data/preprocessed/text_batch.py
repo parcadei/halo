@@ -63,21 +63,41 @@ _awkward: Any = None
 _awkward_checked = False
 
 
+gigatoken: Any
+gigatoken_parallel: Any
+
+
 def _load_gigatoken() -> Any:
-    if "gigatoken" not in globals():
+    try:
+        return gigatoken
+    except NameError:
         try:
             backend = importlib.import_module("gigatoken")
             parallel = importlib.import_module("gigatoken._parallel")
         except ImportError:
             backend = parallel = None
-        globals().update(gigatoken=backend, gigatoken_parallel=parallel)
-    return globals()["gigatoken"]
+        globals().setdefault("gigatoken", backend)
+        globals().setdefault("gigatoken_parallel", parallel)
+        return backend
+
+
+def _load_gigatoken_parallel() -> Any:
+    try:
+        return gigatoken_parallel
+    except NameError:
+        try:
+            parallel = importlib.import_module("gigatoken._parallel")
+        except ImportError:
+            parallel = None
+        globals()["gigatoken_parallel"] = parallel
+        return parallel
 
 
 def __getattr__(name: str) -> Any:
-    if name in ("gigatoken", "gigatoken_parallel"):
-        _load_gigatoken()
-        return globals()[name]
+    if name == "gigatoken":
+        return _load_gigatoken()
+    if name == "gigatoken_parallel":
+        return _load_gigatoken_parallel()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -1520,8 +1540,8 @@ def _try_resolve_deferred_gigatoken(
             return None
         if session is None and original_len < _MIN_ROWS_FOR_GIGATOKEN and raw_col.nbytes < _MIN_BYTES_FOR_GIGATOKEN:
             return None
-        gigatoken = _load_gigatoken()
-        if gigatoken is None:
+        gt_backend = _load_gigatoken()
+        if gt_backend is None:
             return None
 
         specials, probes = _build_gigatoken_probes(tokenizer, raw_col, indices)
@@ -1536,7 +1556,7 @@ def _try_resolve_deferred_gigatoken(
 
         if gt_tok is None:
             try:
-                gt_tok = gigatoken.Tokenizer(tok_json_path)
+                gt_tok = gt_backend.Tokenizer(tok_json_path)
             except Exception:
                 return None
         if _get_awkward() is None:
@@ -1591,8 +1611,8 @@ def _try_resolve_verified_gigatoken(
         gt_tok = getattr(tokenizer, "_halo_gigatoken", None)
     if gt_tok is None and original_len < _MIN_ROWS_FOR_GIGATOKEN and raw_col.nbytes < _MIN_BYTES_FOR_GIGATOKEN:
         return None
-    gigatoken = _load_gigatoken()
-    if gigatoken is None or _get_awkward() is None:
+    gt_backend = _load_gigatoken()
+    if gt_backend is None or _get_awkward() is None:
         return None
     if gt_tok is None:
         try:
@@ -1602,9 +1622,9 @@ def _try_resolve_verified_gigatoken(
                 else None
             )
             if isinstance(tok_json_path, str) and os.path.isfile(tok_json_path):
-                gt_tok = gigatoken.Tokenizer(tok_json_path)
+                gt_tok = gt_backend.Tokenizer(tok_json_path)
             else:
-                gt_tok = gigatoken.Tokenizer(shared_tok)
+                gt_tok = gt_backend.Tokenizer(shared_tok)
         except Exception:
             return None
     if not _verify_gigatoken_parity(gt_tok, shared_tok, tokenizer, raw_col, indices):

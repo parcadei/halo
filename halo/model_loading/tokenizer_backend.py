@@ -28,14 +28,19 @@ _MAX_SPECIAL_TOKEN_PROBES = 8
 _TRUNCATION_PROBE_LENGTH = 4
 
 
+gigatoken: Any
+
+
 def _get_gigatoken() -> Any:
-    if "gigatoken" not in globals():
+    try:
+        return gigatoken
+    except NameError:
         try:
             backend = importlib.import_module("gigatoken")
         except ImportError:
             backend = None
         globals()["gigatoken"] = backend
-    return globals()["gigatoken"]
+        return backend
 
 
 def __getattr__(name: str) -> Any:

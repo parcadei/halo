@@ -2,7 +2,6 @@
 
 import functools
 import logging
-import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -43,7 +42,7 @@ logger = logging.getLogger(__name__)
 
 _LABEL_PROBE_ROWS = 64
 
-__getattr__ = defer_data_exports(
+_resolve_deferred = defer_data_exports(
     globals(),
     {
         "TemplateError": "jinja2",
@@ -58,20 +57,96 @@ __getattr__ = defer_data_exports(
     },
 )
 
+TemplateError: Any
+UnidentifiedImageError: Any
+DecompressionBombError: Any
+build_vlm_history: Any
+VLM_GRID_COLUMNS: Any
+VLM_OUTPUT_FEATURES: Any
+render_vlm_training_text: Any
+resolve_image_token_ids: Any
+run_vlm_processor: Any
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve_deferred(name)
+
+
+def _template_error() -> Any:
+    try:
+        return TemplateError
+    except NameError:
+        return __getattr__("TemplateError")
+
+
+def _unidentified_image_error() -> Any:
+    try:
+        return UnidentifiedImageError
+    except NameError:
+        return __getattr__("UnidentifiedImageError")
+
+
+def _decompression_bomb_error() -> Any:
+    try:
+        return DecompressionBombError
+    except NameError:
+        return __getattr__("DecompressionBombError")
+
+
+def _build_vlm_history() -> Any:
+    try:
+        return build_vlm_history
+    except NameError:
+        return __getattr__("build_vlm_history")
+
+
+def _vlm_grid_columns() -> Any:
+    try:
+        return VLM_GRID_COLUMNS
+    except NameError:
+        return __getattr__("VLM_GRID_COLUMNS")
+
+
+def _vlm_output_features() -> Any:
+    try:
+        return VLM_OUTPUT_FEATURES
+    except NameError:
+        return __getattr__("VLM_OUTPUT_FEATURES")
+
+
+def _render_vlm_training_text() -> Any:
+    try:
+        return render_vlm_training_text
+    except NameError:
+        return __getattr__("render_vlm_training_text")
+
+
+def _resolve_image_token_ids() -> Any:
+    try:
+        return resolve_image_token_ids
+    except NameError:
+        return __getattr__("resolve_image_token_ids")
+
+
+def _run_vlm_processor() -> Any:
+    try:
+        return run_vlm_processor
+    except NameError:
+        return __getattr__("run_vlm_processor")
+
 
 @functools.cache
 def _vlm_row_data_errors() -> tuple[type[Exception], ...]:
     # Catch named image failures, not OSError, so a write failure still aborts.
-    dependencies = sys.modules[__name__]
     return (
         ValueError,
         TypeError,
         KeyError,
         IndexError,
         FileNotFoundError,
-        dependencies.UnidentifiedImageError,
-        dependencies.DecompressionBombError,
-        dependencies.TemplateError,
+        _unidentified_image_error(),
+        _decompression_bomb_error(),
+        _template_error(),
     )
 
 
@@ -285,7 +360,7 @@ def _vision_columns(result: Any) -> dict[str, Any]:
             pixel_values = pixel_values.numpy()
         columns["pixel_values"] = pixel_values.astype("float16").tobytes()
         columns["pixel_values_shape"] = list(pixel_values.shape)
-    for column in sys.modules[__name__].VLM_GRID_COLUMNS:
+    for column in _vlm_grid_columns():
         if column in result:
             grid = result[column]
             if hasattr(grid, "numpy"):
@@ -341,22 +416,21 @@ def tokenize_vlm_row(
     last assistant turn closed against ``eos_token_ids`` alike. An empty, over-length or bad-data row becomes the
     all-None row, Arrow-safe because the map pins ``VLM_OUTPUT_FEATURES``. A media part no collator feeds raises
     instead: dropping it would leave an artifact looking whole with those rows gone."""
-    dependencies = sys.modules[__name__]
-    features = dependencies.VLM_OUTPUT_FEATURES
+    features = _vlm_output_features()
     reject_unsupported_media_parts(example.get(config.conversation_field), "A row of this VLM bake")
     try:
         raw_conversation = resolve_json_value(example.get(config.conversation_field))
         if not raw_conversation:
             return dict.fromkeys(features)
-        history, images = dependencies.build_vlm_history(
+        history, images = _build_vlm_history()(
             raw_conversation,
             example.get(config.images_field) if config.images_field else None,
             system_prompt=config.system_prompt,
             model_supports_system_role=config.model_supports_system_role,
         )
         # No truncation: cutting expanded image placeholders desyncs text from vision.
-        text = dependencies.render_vlm_training_text(processor, tokenizer, history, eos_token_ids)
-        result = dependencies.run_vlm_processor(processor, [text], [images], padding=False, truncation=False)
+        text = _render_vlm_training_text()(processor, tokenizer, history, eos_token_ids)
+        result = _run_vlm_processor()(processor, [text], [images], padding=False, truncation=False)
         # Text-only rows may drop such extras, being derivable from input_ids alone.
         unsupported = set(result) - set(features)
         if unsupported and images:
@@ -411,8 +485,7 @@ def tokenize_vlm_dataset(
 
     processor = install_processor_backend(processor, config.tokenizer_backend)
     tokenizer = resolve_tokenizer(processor)
-    dependencies = sys.modules[__name__]
-    features = dependencies.VLM_OUTPUT_FEATURES
+    features = _vlm_output_features()
     if eos_token_ids is None:
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
     tokenize_row = functools.partial(
@@ -426,7 +499,7 @@ def tokenize_vlm_dataset(
             else None
         ),
         # Read once from the full vocab; sorted so the key does not depend on set order.
-        image_token_ids=tuple(sorted(dependencies.resolve_image_token_ids(tokenizer, processor))),
+        image_token_ids=tuple(sorted(_resolve_image_token_ids()(tokenizer, processor))),
         eos_token_ids=eos_token_ids,
         span_bounds=(
             resolve_span_bounds(tokenizer, config.assistant_message_template, eos_token_ids, template_owner=processor)

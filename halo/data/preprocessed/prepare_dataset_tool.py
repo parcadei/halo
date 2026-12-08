@@ -10,6 +10,7 @@ import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
+from typing import Any
 
 import transformers
 from accelerate import PartialState
@@ -58,7 +59,7 @@ from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, re
 
 logger = logging.getLogger(__name__)
 
-__getattr__ = defer_data_exports(
+_resolve_deferred = defer_data_exports(
     globals(),
     {
         "HfApi": "huggingface_hub",
@@ -69,6 +70,60 @@ __getattr__ = defer_data_exports(
         "gigatoken": None,
     },
 )
+
+HfApi: Any
+upload_folder: Any
+AutoProcessor: Any
+apply_image_pixel_bounds: Any
+S3Client: Any
+gigatoken: Any
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve_deferred(name)
+
+
+def _hf_api() -> Any:
+    try:
+        return HfApi
+    except NameError:
+        return __getattr__("HfApi")
+
+
+def _upload_folder() -> Any:
+    try:
+        return upload_folder
+    except NameError:
+        return __getattr__("upload_folder")
+
+
+def _auto_processor() -> Any:
+    try:
+        return AutoProcessor
+    except NameError:
+        return __getattr__("AutoProcessor")
+
+
+def _apply_image_pixel_bounds() -> Any:
+    try:
+        return apply_image_pixel_bounds
+    except NameError:
+        return __getattr__("apply_image_pixel_bounds")
+
+
+def _s3_client() -> Any:
+    try:
+        return S3Client
+    except NameError:
+        return __getattr__("S3Client")
+
+
+def _gigatoken() -> Any:
+    try:
+        return gigatoken
+    except NameError:
+        return __getattr__("gigatoken")
+
 
 # CPUs the bake's default worker count leaves to the tool's own process and the host.
 _BAKE_RESERVED_CPUS = 2
@@ -285,7 +340,7 @@ def _can_defer_local_tokenizer(config: PreprocessingConfig, init_kwargs: dict) -
         or getattr(config, "mode", None) != "text"
         or getattr(config, "train_on_completions_only", False)
         or getattr(config, "tokenizer_backend", "hf") != "hf"
-        or (not is_compiler_available() and sys.modules[__name__].gigatoken is None)
+        or (not is_compiler_available() and _gigatoken() is None)
     ):
         return False
     if (
@@ -387,13 +442,13 @@ def _gigatoken_prefetch_path(config: PreprocessingConfig) -> str | None:
     ):
         return None
     tok_json_path = os.path.join(model_dir, "tokenizer.json")
-    return tok_json_path if os.path.isfile(tok_json_path) and sys.modules[__name__].gigatoken is not None else None
+    return tok_json_path if os.path.isfile(tok_json_path) and _gigatoken() is not None else None
 
 
 def _try_load_gigatoken_from_json(tok_json_path: str) -> object | None:
     """Best-effort ``gigatoken.Tokenizer`` construction (plus awkward import warm) from a local ``tokenizer.json``."""
     try:
-        gt_tok = sys.modules[__name__].gigatoken.Tokenizer(tok_json_path)
+        gt_tok = _gigatoken().Tokenizer(tok_json_path)
         _get_awkward()
         return gt_tok
     except Exception:
@@ -449,9 +504,8 @@ _DEFAULT_LOAD_TOKENIZER = load_tokenizer
 
 def load_vlm_processor(config: PreprocessingConfig):
     logger.info(f"Loading VLM processor from {config.model_name_or_path}")
-    dependencies = sys.modules[__name__]
-    processor = dependencies.AutoProcessor.from_pretrained(config.model_name_or_path, **_pretrained_kwargs(config))
-    dependencies.apply_image_pixel_bounds(processor, config.min_pixels, config.max_pixels)
+    processor = _auto_processor().from_pretrained(config.model_name_or_path, **_pretrained_kwargs(config))
+    _apply_image_pixel_bounds()(processor, config.min_pixels, config.max_pixels)
     tokenizer = resolve_tokenizer(processor)
     apply_tokenizer_overrides(tokenizer, config)
     adopt_tokenizer_chat_template(processor)
@@ -516,9 +570,7 @@ def require_declared_columns(dataset: DatasetDict, config: PreprocessingConfig, 
 def save_to_s3(output_dir: str, s3_uri: str, overwrite: bool = False):
     logger.info(f"Uploading to S3: {s3_uri}")
     bucket, key = parse_s3_uri(s3_uri)
-    sys.modules[__name__].S3Client(bucket=bucket).push_folder(
-        output_dir, key, subfolder=None, overwrite=overwrite, show_progress=True
-    )
+    _s3_client()(bucket=bucket).push_folder(output_dir, key, subfolder=None, overwrite=overwrite, show_progress=True)
     logger.info(f"Uploaded to {s3_uri}")
 
 
@@ -536,9 +588,9 @@ def stage_remote_output(output_type: str, output_key: str, scratch: str, args: P
     credentials that may read but not write fail at the upload."""
     if output_type == "s3":
         bucket, key = parse_s3_uri(args.output)
-        exists = sys.modules[__name__].S3Client(bucket=bucket).exists(key)
+        exists = _s3_client()(bucket=bucket).exists(key)
     else:
-        exists = sys.modules[__name__].HfApi().repo_exists(output_key, repo_type="dataset")
+        exists = _hf_api()().repo_exists(output_key, repo_type="dataset")
     if exists and not args.overwrite:
         raise FileExistsError(f"Dataset already exists at {args.output}. Use --overwrite to replace.")
     return clear_staging_path(scratch)
@@ -568,14 +620,13 @@ def save_to_hf_hub(output_dir: str, repo_id: str, private: bool = False):
     the new one lacks go with the upload."""
     logger.info(f"Uploading to HuggingFace Hub: {repo_id}")
 
-    dependencies = sys.modules[__name__]
-    api = dependencies.HfApi()
+    api = _hf_api()()
     api.create_repo(repo_id, repo_type="dataset", private=private, exist_ok=True)
 
     with contextlib.suppress(EntryNotFoundError, RepositoryNotFoundError):
         api.delete_file(METADATA_FILE, repo_id=repo_id, repo_type="dataset")
 
-    dependencies.upload_folder(
+    _upload_folder()(
         folder_path=output_dir,
         repo_id=repo_id,
         repo_type="dataset",

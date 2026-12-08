@@ -51,3 +51,7 @@ assert S3Client is transport
         check=True,
         timeout=90,
     )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

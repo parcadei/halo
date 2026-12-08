@@ -8,7 +8,7 @@ from halo.checkpoint.format import DEFAULT_MAX_SHARD_SIZE
 from halo.checkpoint.tools.offline_export import TASK_MODEL_CLASSES
 from halo.inference.endpoints import DEFAULT_LOCAL_BASE_URL, resolve_local_api_key
 from halo.model_loading.dtype import DTYPE_BY_NAME
-from scripts.checkpoint_source_args import add_trust_remote_code_arg as add_trust_remote_code_arg
+from scripts.checkpoint_source_args import add_trust_remote_code_arg as _add_trust_remote_code_arg
 
 # What ``--model_id`` accepts; kept in step with ``resolve_checkpoint_source``.
 HUB_SOURCE_HELP = "Hub repo id or a local checkpoint directory"
@@ -60,6 +60,16 @@ def add_base_revision_arg(parser: argparse.ArgumentParser) -> argparse.ArgumentP
         "base.",
     )
     return parser
+
+
+def add_trust_remote_code_arg(
+    parser: argparse.ArgumentParser, *, default: bool | None = True
+) -> argparse.ArgumentParser:
+    """The default follows the source: a local checkpoint defaults on, since remote-code families (Bailing/Ling,
+    Laguna) ship their modeling files inside it; a possible Hub repo (``--model_id``) defaults off, so a downloaded
+    third-party repo does not run its code. ``None`` is a tool loading the base an adapter names, which resolves the
+    unset flag off that base."""
+    return _add_trust_remote_code_arg(parser, default=default)
 
 
 def add_dtype_arg(

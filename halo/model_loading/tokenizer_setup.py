@@ -5,9 +5,8 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
-import sys
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import transformers
 from jinja2 import TemplateError
@@ -44,10 +43,22 @@ _GROWN_VOCABULARY_ATTR = "_halo_grown_vocabulary"
 _TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "vocab.json", "tokenizer.model")
 
 
-def __getattr__(name: str):
+AutoProcessor: Any
+
+
+def __getattr__(name: str) -> Any:
     if name == "AutoProcessor":
-        return transformers.AutoProcessor
+        value = transformers.AutoProcessor
+        globals()["AutoProcessor"] = value
+        return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _auto_processor() -> Any:
+    try:
+        return AutoProcessor
+    except NameError:
+        return __getattr__("AutoProcessor")
 
 
 if not env_flag("HALO_TEXT_LAZY_IMPORTS", default=True):
@@ -71,7 +82,7 @@ def load_processing_class(path: str, *, trust_remote_code: bool = False, revisio
     rather than ship a resized model beside the checkpoint's stale tokenizer."""
     try:
         try:
-            processing_class = sys.modules[__name__].AutoProcessor.from_pretrained(
+            processing_class = _auto_processor().from_pretrained(
                 path, trust_remote_code=trust_remote_code, revision=revision
             )
         except (OSError, ValueError) as e:

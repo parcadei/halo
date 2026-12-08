@@ -7,6 +7,7 @@ from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
     AutoModelForImageTextToText,
+    GenerationConfig,
     PretrainedConfig,
     PreTrainedModel,
 )
@@ -18,7 +19,7 @@ from transformers.models.auto.modeling_auto import (
 import halo.models.upstream.seq_cls_heads  # noqa: F401  registers the heads before any Auto* class resolves
 from halo.checkpoint.model_card import HUB_TAGS
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified, reject_adapter_directory
-from halo.model_loading.generation_config import find_generation_config as find_generation_config
+from halo.model_loading.generation_config import find_generation_config as _find_generation_config
 from halo.model_loading.remote_code import apply_remote_code_compat_shims
 from halo.models.attention.backend_setup import (
     ensure_cudnn_sdpa_off_on_affected_hopper,
@@ -129,6 +130,12 @@ def resolve_build_config(
     config = AutoConfig.from_pretrained(model_name_or_path, revision=revision, trust_remote_code=trust_remote_code)
     drop_toolkit_stamps(config)
     return config
+
+
+def find_generation_config(model_name_or_path: str, *, revision: str | None = None) -> GenerationConfig | None:
+    """The checkpoint's ``generation_config.json``, ``None`` where it ships none. A local file that does not parse
+    raises: the stops it lists would be lost in silence."""
+    return _find_generation_config(model_name_or_path, revision=revision)
 
 
 def declared_load_ignores(config) -> tuple[str, ...]:
