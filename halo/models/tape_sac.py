@@ -134,16 +134,13 @@ def _read_cgroup_available_bytes(
     """Return remaining container memory headroom from Linux cgroup v2 (walking ancestor slices) or v1, or ``None``."""
     # cgroup v2: /sys/fs/cgroup/memory.max - memory.current plus every ancestor slice in /proc/self/cgroup.
     v2_dirs = [cgroup_root]
-    try:
-        with open(self_cgroup_path, encoding="utf-8") as fh:
-            for line in fh:
-                parts = line.strip().split(":", 2)
-                if len(parts) == 3 and parts[0] == "0" and parts[1] == "" and parts[2].startswith("/"):
-                    segs = [seg for seg in parts[2].split("/") if seg]
-                    for depth in range(1, len(segs) + 1):
-                        v2_dirs.append(os.path.join(cgroup_root, *segs[:depth]))
-    except OSError:
-        pass
+    with contextlib.suppress(OSError), open(self_cgroup_path, encoding="utf-8") as fh:
+        for line in fh:
+            parts = line.strip().split(":", 2)
+            if len(parts) == 3 and parts[0] == "0" and parts[1] == "" and parts[2].startswith("/"):
+                segs = [seg for seg in parts[2].split("/") if seg]
+                for depth in range(1, len(segs) + 1):
+                    v2_dirs.append(os.path.join(cgroup_root, *segs[:depth]))
 
     best_avail: int | None = None
     for cg_dir in v2_dirs:
@@ -166,22 +163,17 @@ def _read_cgroup_available_bytes(
 
 def _read_proc_mem_available_bytes(meminfo_path: str = "/proc/meminfo") -> int:
     """Read Linux ``/proc/meminfo`` ``MemAvailable`` in bytes, falling back to ``os.sysconf`` when available."""
-    try:
-        with open(meminfo_path, encoding="utf-8") as fh:
-            for line in fh:
-                if line.startswith("MemAvailable:"):
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        return int(parts[1]) * 1024
-    except (OSError, ValueError):
-        pass
-    try:
+    with contextlib.suppress(OSError, ValueError), open(meminfo_path, encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return int(parts[1]) * 1024
+    with contextlib.suppress(AttributeError, OSError, ValueError):
         page_size = int(os.sysconf("SC_PAGE_SIZE"))
         avphys = int(os.sysconf("SC_AVPHYS_PAGES"))
         if page_size > 0 and avphys > 0:
             return page_size * avphys
-    except (AttributeError, OSError, ValueError):
-        pass
     return 0
 
 
