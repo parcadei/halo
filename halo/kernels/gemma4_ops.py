@@ -1872,10 +1872,11 @@ if triton is not None:
         sin_b_stride,
         sin_s_stride,
         BSHD_OUTPUT: tl.constexpr,
+        IS_BF16: tl.constexpr,
         BLOCK_T: tl.constexpr,
         BLOCK_HALF_D: tl.constexpr,
     ):
-        """Pure elementwise 0-ULP Q+K RoPE + layout kernel (no RMSNorm reduction)."""
+        """Pure elementwise 0-ULP Q+K RoPE + layout kernel (no RMSNorm reduction, no FMA contraction in BF16)."""
         zero64 = tl.full((), 0, tl.int64)
         pid_t = tl.program_id(0)
         pid_h = tl.program_id(1)
@@ -1898,35 +1899,85 @@ if triton is not None:
         sin_s_s = zero64 + sin_s_stride
         cos_base = b * cos_b_s + s * cos_s_s
         sin_base = b * sin_b_s + s * sin_s_s
-        c1 = tl.load(cos_ptr + cos_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
-        c2 = tl.load(cos_ptr + cos_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
-        s1 = tl.load(sin_ptr + sin_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
-        s2 = tl.load(sin_ptr + sin_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+        c1 = tl.load(cos_ptr + cos_base[:, None] + offs[None, :], mask=mask_2d, other=0.0)
+        c2 = tl.load(cos_ptr + cos_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0)
+        s1 = tl.load(sin_ptr + sin_base[:, None] + offs[None, :], mask=mask_2d, other=0.0)
+        s2 = tl.load(sin_ptr + sin_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0)
 
         hq64 = zero64 + h_q
         if pid_h < hq64:
             h = zero64 + pid_h
             in_base = (t64 * hq64 + h) * d64
-            out_base = in_base if BSHD_OUTPUT else ((b * hq64 + h) * seq64 + s) * d64
-            x1 = tl.load(q_in_ptr + in_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
-            x2 = tl.load(q_in_ptr + in_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
-            out_ty = q_out_ptr.dtype.element_ty
-            y1 = (x1 * c1).to(out_ty).to(tl.float32) + ((-x2) * s1).to(out_ty).to(tl.float32)
-            y2 = (x2 * c2).to(out_ty).to(tl.float32) + (x1 * s2).to(out_ty).to(tl.float32)
-            tl.store(q_out_ptr + out_base[:, None] + offs[None, :], y1.to(out_ty), mask=mask_2d)
-            tl.store(q_out_ptr + out_base[:, None] + half_d64 + offs[None, :], y2.to(out_ty), mask=mask_2d)
+            if BSHD_OUTPUT:
+                out_base = in_base
+            else:
+                out_base = ((b * hq64 + h) * seq64 + s) * d64
+            x1 = tl.load(q_in_ptr + in_base[:, None] + offs[None, :], mask=mask_2d, other=0.0)
+            x2 = tl.load(q_in_ptr + in_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0)
+            if IS_BF16:
+                p1a = tl.inline_asm_elementwise(
+                    "mul.rn.bf16 $0, $1, $2;", "=h,h,h", [x1, c1], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                p1b = tl.inline_asm_elementwise(
+                    "mul.rn.bf16 $0, $1, $2;", "=h,h,h", [-x2, s1], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                y1 = tl.inline_asm_elementwise(
+                    "add.rn.bf16 $0, $1, $2;", "=h,h,h", [p1a, p1b], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                p2a = tl.inline_asm_elementwise(
+                    "mul.rn.bf16 $0, $1, $2;", "=h,h,h", [x2, c2], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                p2b = tl.inline_asm_elementwise(
+                    "mul.rn.bf16 $0, $1, $2;", "=h,h,h", [x1, s2], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                y2 = tl.inline_asm_elementwise(
+                    "add.rn.bf16 $0, $1, $2;", "=h,h,h", [p2a, p2b], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                tl.store(q_out_ptr + out_base[:, None] + offs[None, :], y1, mask=mask_2d)
+                tl.store(q_out_ptr + out_base[:, None] + half_d64 + offs[None, :], y2, mask=mask_2d)
+            else:
+                q_out_ty = q_out_ptr.dtype.element_ty
+                y1 = x1.to(tl.float32) * c1.to(tl.float32) + (-x2.to(tl.float32)) * s1.to(tl.float32)
+                y2 = x2.to(tl.float32) * c2.to(tl.float32) + x1.to(tl.float32) * s2.to(tl.float32)
+                tl.store(q_out_ptr + out_base[:, None] + offs[None, :], y1.to(q_out_ty), mask=mask_2d)
+                tl.store(q_out_ptr + out_base[:, None] + half_d64 + offs[None, :], y2.to(q_out_ty), mask=mask_2d)
         else:
             hkv64 = zero64 + h_kv
             h = (zero64 + pid_h) - hq64
             in_base = (t64 * hkv64 + h) * d64
-            out_base = in_base if BSHD_OUTPUT else ((b * hkv64 + h) * seq64 + s) * d64
-            x1 = tl.load(k_in_ptr + in_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
-            x2 = tl.load(k_in_ptr + in_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
-            out_ty = k_out_ptr.dtype.element_ty
-            y1 = (x1 * c1).to(out_ty).to(tl.float32) + ((-x2) * s1).to(out_ty).to(tl.float32)
-            y2 = (x2 * c2).to(out_ty).to(tl.float32) + (x1 * s2).to(out_ty).to(tl.float32)
-            tl.store(k_out_ptr + out_base[:, None] + offs[None, :], y1.to(out_ty), mask=mask_2d)
-            tl.store(k_out_ptr + out_base[:, None] + half_d64 + offs[None, :], y2.to(out_ty), mask=mask_2d)
+            if BSHD_OUTPUT:
+                out_base = in_base
+            else:
+                out_base = ((b * hkv64 + h) * seq64 + s) * d64
+            x1 = tl.load(k_in_ptr + in_base[:, None] + offs[None, :], mask=mask_2d, other=0.0)
+            x2 = tl.load(k_in_ptr + in_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0)
+            if IS_BF16:
+                p1a = tl.inline_asm_elementwise(
+                    "mul.rn.bf16 $0, $1, $2;", "=h,h,h", [x1, c1], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                p1b = tl.inline_asm_elementwise(
+                    "mul.rn.bf16 $0, $1, $2;", "=h,h,h", [-x2, s1], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                y1 = tl.inline_asm_elementwise(
+                    "add.rn.bf16 $0, $1, $2;", "=h,h,h", [p1a, p1b], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                p2a = tl.inline_asm_elementwise(
+                    "mul.rn.bf16 $0, $1, $2;", "=h,h,h", [x2, c2], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                p2b = tl.inline_asm_elementwise(
+                    "mul.rn.bf16 $0, $1, $2;", "=h,h,h", [x1, s2], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                y2 = tl.inline_asm_elementwise(
+                    "add.rn.bf16 $0, $1, $2;", "=h,h,h", [p2a, p2b], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                tl.store(k_out_ptr + out_base[:, None] + offs[None, :], y1, mask=mask_2d)
+                tl.store(k_out_ptr + out_base[:, None] + half_d64 + offs[None, :], y2, mask=mask_2d)
+            else:
+                k_out_ty = k_out_ptr.dtype.element_ty
+                y1 = x1.to(tl.float32) * c1.to(tl.float32) + (-x2.to(tl.float32)) * s1.to(tl.float32)
+                y2 = x2.to(tl.float32) * c2.to(tl.float32) + x1.to(tl.float32) * s2.to(tl.float32)
+                tl.store(k_out_ptr + out_base[:, None] + offs[None, :], y1.to(k_out_ty), mask=mask_2d)
+                tl.store(k_out_ptr + out_base[:, None] + half_d64 + offs[None, :], y2.to(k_out_ty), mask=mask_2d)
 
     @triton.jit(
         do_not_specialize=[
@@ -1968,6 +2019,7 @@ if triton is not None:
         dk_b_stride,
         dk_h_stride,
         dk_s_stride,
+        IS_BF16: tl.constexpr,
         BLOCK_T: tl.constexpr,
         BLOCK_HALF_D: tl.constexpr,
     ):
@@ -1990,39 +2042,79 @@ if triton is not None:
 
         cos_base = b * (zero64 + cos_b_stride) + s * (zero64 + cos_s_stride)
         sin_base = b * (zero64 + sin_b_stride) + s * (zero64 + sin_s_stride)
-        c1 = tl.load(cos_ptr + cos_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
-        c2 = tl.load(cos_ptr + cos_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
-        s1 = tl.load(sin_ptr + sin_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
-        s2 = tl.load(sin_ptr + sin_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+        c1 = tl.load(cos_ptr + cos_base[:, None] + offs[None, :], mask=mask_2d, other=0.0)
+        c2 = tl.load(cos_ptr + cos_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0)
+        s1 = tl.load(sin_ptr + sin_base[:, None] + offs[None, :], mask=mask_2d, other=0.0)
+        s2 = tl.load(sin_ptr + sin_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0)
 
         hq64 = zero64 + h_q
         if pid_h < hq64:
             h = zero64 + pid_h
             g_base = b * (zero64 + dq_b_stride) + h * (zero64 + dq_h_stride) + s * (zero64 + dq_s_stride)
             in_base = (t64 * hq64 + h) * d64
-            dy1 = tl.load(dq_out_ptr + g_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
-            dy2 = tl.load(dq_out_ptr + g_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0).to(
-                tl.float32
-            )
-            out_ty = dq_in_ptr.dtype.element_ty
-            dx1 = (dy1 * c1).to(out_ty).to(tl.float32) + (dy2 * s2).to(out_ty).to(tl.float32)
-            dx2 = (dy2 * c2).to(out_ty).to(tl.float32) + ((-dy1) * s1).to(out_ty).to(tl.float32)
-            tl.store(dq_in_ptr + in_base[:, None] + offs[None, :], dx1.to(out_ty), mask=mask_2d)
-            tl.store(dq_in_ptr + in_base[:, None] + half_d64 + offs[None, :], dx2.to(out_ty), mask=mask_2d)
+            dy1 = tl.load(dq_out_ptr + g_base[:, None] + offs[None, :], mask=mask_2d, other=0.0)
+            dy2 = tl.load(dq_out_ptr + g_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0)
+            if IS_BF16:
+                p1a = tl.inline_asm_elementwise(
+                    "mul.rn.bf16 $0, $1, $2;", "=h,h,h", [dy1, c1], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                p1b = tl.inline_asm_elementwise(
+                    "mul.rn.bf16 $0, $1, $2;", "=h,h,h", [dy2, s2], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                dx1 = tl.inline_asm_elementwise(
+                    "add.rn.bf16 $0, $1, $2;", "=h,h,h", [p1a, p1b], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                p2a = tl.inline_asm_elementwise(
+                    "mul.rn.bf16 $0, $1, $2;", "=h,h,h", [dy2, c2], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                p2b = tl.inline_asm_elementwise(
+                    "mul.rn.bf16 $0, $1, $2;", "=h,h,h", [-dy1, s1], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                dx2 = tl.inline_asm_elementwise(
+                    "add.rn.bf16 $0, $1, $2;", "=h,h,h", [p2a, p2b], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                tl.store(dq_in_ptr + in_base[:, None] + offs[None, :], dx1, mask=mask_2d)
+                tl.store(dq_in_ptr + in_base[:, None] + half_d64 + offs[None, :], dx2, mask=mask_2d)
+            else:
+                dq_out_ty = dq_in_ptr.dtype.element_ty
+                dx1 = dy1.to(tl.float32) * c1.to(tl.float32) + dy2.to(tl.float32) * s2.to(tl.float32)
+                dx2 = dy2.to(tl.float32) * c2.to(tl.float32) + (-dy1.to(tl.float32)) * s1.to(tl.float32)
+                tl.store(dq_in_ptr + in_base[:, None] + offs[None, :], dx1.to(dq_out_ty), mask=mask_2d)
+                tl.store(dq_in_ptr + in_base[:, None] + half_d64 + offs[None, :], dx2.to(dq_out_ty), mask=mask_2d)
         else:
             hkv64 = zero64 + h_kv
             h = (zero64 + pid_h) - hq64
             g_base = b * (zero64 + dk_b_stride) + h * (zero64 + dk_h_stride) + s * (zero64 + dk_s_stride)
             in_base = (t64 * hkv64 + h) * d64
-            dy1 = tl.load(dk_out_ptr + g_base[:, None] + offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
-            dy2 = tl.load(dk_out_ptr + g_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0).to(
-                tl.float32
-            )
-            out_ty = dk_in_ptr.dtype.element_ty
-            dx1 = (dy1 * c1).to(out_ty).to(tl.float32) + (dy2 * s2).to(out_ty).to(tl.float32)
-            dx2 = (dy2 * c2).to(out_ty).to(tl.float32) + ((-dy1) * s1).to(out_ty).to(tl.float32)
-            tl.store(dk_in_ptr + in_base[:, None] + offs[None, :], dx1.to(out_ty), mask=mask_2d)
-            tl.store(dk_in_ptr + in_base[:, None] + half_d64 + offs[None, :], dx2.to(out_ty), mask=mask_2d)
+            dy1 = tl.load(dk_out_ptr + g_base[:, None] + offs[None, :], mask=mask_2d, other=0.0)
+            dy2 = tl.load(dk_out_ptr + g_base[:, None] + half_d64 + offs[None, :], mask=mask_2d, other=0.0)
+            if IS_BF16:
+                p1a = tl.inline_asm_elementwise(
+                    "mul.rn.bf16 $0, $1, $2;", "=h,h,h", [dy1, c1], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                p1b = tl.inline_asm_elementwise(
+                    "mul.rn.bf16 $0, $1, $2;", "=h,h,h", [dy2, s2], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                dx1 = tl.inline_asm_elementwise(
+                    "add.rn.bf16 $0, $1, $2;", "=h,h,h", [p1a, p1b], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                p2a = tl.inline_asm_elementwise(
+                    "mul.rn.bf16 $0, $1, $2;", "=h,h,h", [dy2, c2], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                p2b = tl.inline_asm_elementwise(
+                    "mul.rn.bf16 $0, $1, $2;", "=h,h,h", [-dy1, s1], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                dx2 = tl.inline_asm_elementwise(
+                    "add.rn.bf16 $0, $1, $2;", "=h,h,h", [p2a, p2b], dtype=tl.bfloat16, is_pure=True, pack=1
+                )
+                tl.store(dk_in_ptr + in_base[:, None] + offs[None, :], dx1, mask=mask_2d)
+                tl.store(dk_in_ptr + in_base[:, None] + half_d64 + offs[None, :], dx2, mask=mask_2d)
+            else:
+                dk_out_ty = dk_in_ptr.dtype.element_ty
+                dx1 = dy1.to(tl.float32) * c1.to(tl.float32) + dy2.to(tl.float32) * s2.to(tl.float32)
+                dx2 = dy2.to(tl.float32) * c2.to(tl.float32) + (-dy1.to(tl.float32)) * s1.to(tl.float32)
+                tl.store(dk_in_ptr + in_base[:, None] + offs[None, :], dx1.to(dk_out_ty), mask=mask_2d)
+                tl.store(dk_in_ptr + in_base[:, None] + half_d64 + offs[None, :], dx2.to(dk_out_ty), mask=mask_2d)
 
     @triton.jit(do_not_specialize=["n_elements"])
     def _res_add_scale_fwd_kernel(res_ptr, h_ptr, scalar_ptr, out_ptr, n_elements, BLOCK_N: tl.constexpr):
@@ -3252,6 +3344,7 @@ class _QKRopeOnlyFunction(torch.autograd.Function):
                 sin_b_stride,
                 sin_c.stride(1),
                 BSHD_OUTPUT=bshd_output,
+                IS_BF16=(q_c.dtype == torch.bfloat16),
                 BLOCK_T=block_t,
                 BLOCK_HALF_D=block_half_d,
                 num_warps=num_warps,
@@ -3300,6 +3393,7 @@ class _QKRopeOnlyFunction(torch.autograd.Function):
                 gk.stride(0),
                 gk.stride(1),
                 gk.stride(2),
+                IS_BF16=(q_dtype == torch.bfloat16),
                 BLOCK_T=block_t,
                 BLOCK_HALF_D=block_half_d,
                 num_warps=num_warps,
