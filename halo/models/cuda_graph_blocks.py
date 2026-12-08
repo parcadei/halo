@@ -1378,7 +1378,7 @@ def _check_monolithic_backbone_plain(backbone: nn.Module, *, allow_cpu: bool = F
 
         if _expert_load_weights.get() is not None:
             return False, "dynamic expert_load_token_weights active"
-    except (ImportError, AttributeError, LookupError) as exc:
+    except Exception as exc:
         logger.debug("Skipping _expert_load_weights check during monolithic capture probe: %s", exc)
     roots: list[tuple[str, nn.Module]] = []
     layers = getattr(backbone, "layers", None)
