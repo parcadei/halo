@@ -246,13 +246,11 @@ def _parquet_content_fingerprint_from_mm(mm: mmap.mmap) -> str:
 def _parquet_content_fingerprint(path: str) -> str:
     """Path- and mtime-independent 128-bit full-file content fingerprint over the bounded Parquet file."""
     if xxhash is not None:
-        try:
+        with contextlib.suppress(OSError, ValueError):
             if os.path.getsize(path) == 0:
                 return xxhash.xxh3_128(b"").hexdigest()
             with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
                 return xxhash.xxh3_128(mm).hexdigest()
-        except (OSError, ValueError):
-            pass
     with open(path, "rb") as fh:
         if xxhash is not None:
             return hashlib.file_digest(fh, xxhash.xxh3_128).hexdigest()
@@ -1010,6 +1008,200 @@ def open_projected_parquet_page_leases(
         yield ProjectedParquetPageLeases(sizes, n_vals, has_def, dict_arr, num_rows, fingerprint, schema_names, leased)
 
 
+def _collect_parallel_parquet_string_specs(
+    rg: Any,
+    arrow_schema: pa.Schema,
+    pq_schema: Any,
+    mv: memoryview,
+    num_rows: int,
+) -> tuple[
+    list[tuple[int, str, str | None, bool, bool, list[tuple[tuple[object, ...], int, int]]]],
+    list[str],
+]:
+    """Partition single-row-group columns into parallel-decodable string specs and fallback column names."""
+    parallel_specs: list[tuple[int, str, str | None, bool, bool, list[tuple[tuple[object, ...], int, int]]]] = []
+    other_col_names: list[str] = []
+    for idx in range(rg.num_columns):
+        field = arrow_schema.field(idx)
+        col_meta = rg.column(idx)
+        pq_col = pq_schema.column(idx)
+        is_str = pa.types.is_string(field.type)
+        is_large_str = pa.types.is_large_string(field.type)
+        codec_key = col_meta.compression
+        if (
+            (is_str or is_large_str)
+            and col_meta.total_compressed_size >= _MIN_PARALLEL_PARQUET_COL_BYTES
+            and codec_key in _PARQUET_CODEC_MAP
+            and pq_col.max_repetition_level == 0
+            and pq_col.max_definition_level in (0, 1)
+            and (
+                pq_col.max_definition_level == 0
+                or (
+                    col_meta.statistics is not None
+                    and col_meta.statistics.has_null_count
+                    and col_meta.statistics.null_count == 0
+                )
+            )
+        ):
+            codec_name = _PARQUET_CODEC_MAP[codec_key]
+            if codec_name is None or pa.Codec.is_available(codec_name):
+                start = col_meta.dictionary_page_offset if col_meta.has_dictionary_page else col_meta.data_page_offset
+                end = start + col_meta.total_compressed_size
+                pages = _scan_parquet_column_pages(mv, start, end, num_rows)
+                if pages is not None:
+                    parallel_specs.append(
+                        (idx, field.name, codec_name, is_large_str, pq_col.max_definition_level == 1, pages)
+                    )
+                    continue
+        other_col_names.append(field.name)
+    return parallel_specs, other_col_names
+
+
+def _plan_parallel_parquet_page_tasks(
+    parallel_specs: list[tuple[int, str, str | None, bool, bool, list[tuple[tuple[object, ...], int, int]]]],
+    *,
+    use_native: bool,
+) -> tuple[list[int], list[bool], list[tuple[int, int, str | None, int, int, int, int, bool, bool]]]:
+    """Identify eligible PLAIN tails per column and build flat page decompression tasks."""
+    spec_plain_start: list[int] = []
+    spec_inline_ok: list[bool] = []
+    flat_tasks: list[tuple[int, int, str | None, int, int, int, int, bool, bool]] = []
+    for spec_idx, (_, _, codec_name, is_large, has_def, pages) in enumerate(parallel_specs):
+        has_dict = bool(pages) and pages[0][0][0] == 2
+        plain_start = 1 if has_dict else 0
+        while plain_start < len(pages) and pages[plain_start][0][0] == 0 and pages[plain_start][0][3][1] != 0:
+            plain_start += 1
+        plain_pages = pages[plain_start:]
+        total_plain_uncomp = sum(int(h[1]) for h, _, _ in plain_pages)
+        inline_ok = (
+            use_native
+            and total_plain_uncomp >= _INLINE_UNPACK_MIN_COL_BYTES
+            and len(plain_pages) >= _MIN_PARALLEL_PARQUET_PAGES
+            and all(h[0] == 0 and h[3][1] == 0 for h, _, _ in plain_pages)
+        )
+        spec_plain_start.append(plain_start)
+        spec_inline_ok.append(inline_ok)
+        for page_idx, (hdr, s, e) in enumerate(pages):
+            inline_nv = int(hdr[3][0]) if (inline_ok and page_idx >= plain_start) else 0
+            flat_tasks.append((spec_idx, page_idx, codec_name, s, e, int(hdr[1]), inline_nv, is_large, has_def))
+    return spec_plain_start, spec_inline_ok, flat_tasks
+
+
+def _decompress_parquet_pages_worker(
+    mv: memoryview,
+    task_iter: Iterator[tuple[int, int, str | None, int, int, int, int, bool, bool]],
+) -> list[tuple[int, int, pa.Buffer | pa.Array | None, bool]]:
+    """Decompress assigned Parquet pages and opportunistically unpack eligible PLAIN pages inline."""
+    codecs: dict[str, pa.Codec] = {}
+    out: list[tuple[int, int, pa.Buffer | pa.Array | None, bool]] = []
+    for spec_idx, page_idx, cname, s, e, uncomp, inline_nv, is_large, has_def in task_iter:
+        slice_mv = mv[s:e]
+        try:
+            if cname is None:
+                raw_buf = pa.py_buffer(slice_mv.tobytes())
+            else:
+                codec = codecs.get(cname)
+                if codec is None:
+                    codec = pa.Codec(cname)
+                    codecs[cname] = codec
+                raw_buf = codec.decompress(pa.py_buffer(slice_mv), uncomp)
+        finally:
+            slice_mv.release()
+        if inline_nv > 0:
+            pq_lib = peek_pq_unpack_lib()
+            if pq_lib is not None:
+                if len(raw_buf) != uncomp:
+                    out.append((spec_idx, page_idx, None, True))
+                else:
+                    arr = unpack_single_parquet_plain_page_native(
+                        raw_buf,
+                        inline_nv,
+                        has_def_levels=has_def,
+                        is_large=is_large,
+                        lib=pq_lib,
+                    )
+                    del raw_buf
+                    out.append((spec_idx, page_idx, arr, True))
+                continue
+        out.append((spec_idx, page_idx, raw_buf, False))
+    return out
+
+
+def _assemble_inline_parallel_string_column(
+    pages: list[tuple[tuple[object, ...], int, int]],
+    items: list[pa.Buffer | pa.Array | None],
+    flags: list[bool],
+    *,
+    plain_start: int,
+    is_large: bool,
+    has_def: bool,
+    num_rows: int,
+    cpus: int,
+) -> pa.ChunkedArray | None:
+    """Combine dictionary prefix, inline-unpacked PLAIN pages, and remaining raw PLAIN pages into one column."""
+    arrow_type = pa.large_string() if is_large else pa.string()
+    out_chunks: list[pa.Array] = []
+    if plain_start > 0:
+        dict_chunked = _unpack_string_column_pages(
+            pages[:plain_start],
+            items[:plain_start],  # type: ignore[arg-type]
+            is_large=is_large,
+            has_def_levels=has_def,
+        )
+        if dict_chunked is None:
+            return None
+        out_chunks.extend(dict_chunked.chunks)
+
+    pending_idx = [pi for pi in range(plain_start, len(pages)) if not flags[pi]]
+    if pending_idx:
+        pending_raw = [items[pi] for pi in pending_idx]
+        pending_nv = [int(pages[pi][0][3][0]) for pi in pending_idx]
+        if any(
+            buf is None or len(buf) != int(pages[pi][0][1]) for pi, buf in zip(pending_idx, pending_raw, strict=True)
+        ):
+            return None
+        off_dtype = np.int64 if is_large else np.int32
+        pending_rows = sum(pending_nv)
+        pending_cap = sum(int(pages[pi][0][1]) for pi in pending_idx)
+        if not is_large and pending_cap > _PARQUET_INT32_MAX:
+            return None
+        p_data = np.empty(max(1, pending_cap), dtype=np.uint8)
+        p_offs = np.empty(pending_rows + 1, dtype=off_dtype)
+        p_offs[0] = 0
+        written = unpack_parquet_plain_pages_native(
+            pending_raw,  # type: ignore[arg-type]
+            pending_nv,
+            has_def_levels=has_def,
+            is_large=is_large,
+            init_row=0,
+            init_byte=0,
+            out_data=p_data,
+            out_offs=p_offs,
+            num_threads=min(cpus, len(pending_idx)),
+        )
+        if written is None:
+            return None
+        pending_arr = pa.Array.from_buffers(
+            arrow_type,
+            pending_rows,
+            [None, pa.py_buffer(p_offs), pa.py_buffer(p_data[:written])],
+        )
+        # Slice contiguous batch back into each pending page's exact position.
+        r_cur = 0
+        for pi, nv in zip(pending_idx, pending_nv, strict=True):
+            items[pi] = pending_arr.slice(r_cur, nv)
+            flags[pi] = True
+            r_cur += nv
+
+    for pi in range(plain_start, len(pages)):
+        arr = items[pi]
+        if arr is None:
+            return None
+        out_chunks.append(arr)  # type: ignore[arg-type]
+    chunked = pa.chunked_array(out_chunks, type=arrow_type)
+    return chunked if chunked.length() == num_rows else None
+
+
 def _try_read_parquet_parallel_pages(path: str, file_mm: mmap.mmap) -> tuple[pa.Table, str] | None:
     """Decode single-row-group large non-null string columns across CPU cores via PyArrow's GIL-free codecs."""
     cpus = max(1, available_cpu_count())
@@ -1032,118 +1224,29 @@ def _try_read_parquet_parallel_pages(path: str, file_mm: mmap.mmap) -> tuple[pa.
         return None
 
     mv = memoryview(file_mm)
-    decomp_buckets: list[list[tuple[int, int, pa.Buffer]]] = []
-    raw_by_spec: list[list[pa.Buffer | None]] = []
+    decomp_buckets: list[list[tuple[int, int, pa.Buffer | pa.Array | None, bool]]] = []
+    raw_by_spec: list[list[pa.Buffer | pa.Array | None]] = []
     try:
-        parallel_specs: list[tuple[int, str, str | None, bool, bool, list[tuple[tuple[object, ...], int, int]]]] = []
-        other_col_names: list[str] = []
-        for idx in range(rg.num_columns):
-            field = arrow_schema.field(idx)
-            col_meta = rg.column(idx)
-            pq_col = pq_schema.column(idx)
-            is_str = pa.types.is_string(field.type)
-            is_large_str = pa.types.is_large_string(field.type)
-            codec_key = col_meta.compression
-            if (
-                (is_str or is_large_str)
-                and col_meta.total_compressed_size >= _MIN_PARALLEL_PARQUET_COL_BYTES
-                and codec_key in _PARQUET_CODEC_MAP
-                and pq_col.max_repetition_level == 0
-                and pq_col.max_definition_level in (0, 1)
-                and (
-                    pq_col.max_definition_level == 0
-                    or (
-                        col_meta.statistics is not None
-                        and col_meta.statistics.has_null_count
-                        and col_meta.statistics.null_count == 0
-                    )
-                )
-            ):
-                codec_name = _PARQUET_CODEC_MAP[codec_key]
-                if codec_name is None or pa.Codec.is_available(codec_name):
-                    start = (
-                        col_meta.dictionary_page_offset if col_meta.has_dictionary_page else col_meta.data_page_offset
-                    )
-                    end = start + col_meta.total_compressed_size
-                    pages = _scan_parquet_column_pages(mv, start, end, meta.num_rows)
-                    if pages is not None:
-                        parallel_specs.append(
-                            (idx, field.name, codec_name, is_large_str, pq_col.max_definition_level == 1, pages)
-                        )
-                        continue
-            other_col_names.append(field.name)
-
+        parallel_specs, other_col_names = _collect_parallel_parquet_string_specs(
+            rg, arrow_schema, pq_schema, mv, meta.num_rows
+        )
         if not parallel_specs:
             return None
 
         # Identify eligible PLAIN tails per column so workers can unpack L2/L3-hot pages inline once pq_unpack.so loads.
-        spec_plain_start: list[int] = []
-        spec_inline_ok: list[bool] = []
-        flat_tasks: list[tuple[int, int, str | None, int, int, int, int, bool, bool]] = []
-        for spec_idx, (_, _, codec_name, is_large, has_def, pages) in enumerate(parallel_specs):
-            has_dict = bool(pages) and pages[0][0][0] == 2
-            plain_start = 1 if has_dict else 0
-            while plain_start < len(pages) and pages[plain_start][0][0] == 0 and pages[plain_start][0][3][1] != 0:
-                plain_start += 1
-            plain_pages = pages[plain_start:]
-            total_plain_uncomp = sum(int(h[1]) for h, _, _ in plain_pages)
-            inline_ok = (
-                use_native
-                and total_plain_uncomp >= _INLINE_UNPACK_MIN_COL_BYTES
-                and len(plain_pages) >= _MIN_PARALLEL_PARQUET_PAGES
-                and all(h[0] == 0 and h[3][1] == 0 for h, _, _ in plain_pages)
-            )
-            spec_plain_start.append(plain_start)
-            spec_inline_ok.append(inline_ok)
-            for page_idx, (hdr, s, e) in enumerate(pages):
-                inline_nv = int(hdr[3][0]) if (inline_ok and page_idx >= plain_start) else 0
-                flat_tasks.append((spec_idx, page_idx, codec_name, s, e, int(hdr[1]), inline_nv, is_large, has_def))
+        spec_plain_start, spec_inline_ok, flat_tasks = _plan_parallel_parquet_page_tasks(
+            parallel_specs, use_native=use_native
+        )
 
         # Dynamic work-stealing lets fp/other threads join Snappy immediately once finished and avoids stragglers.
         task_iter = iter(flat_tasks)
         n_workers = min(cpus, len(flat_tasks))
-
-        def _decompress_dynamic() -> list[tuple[int, int, pa.Buffer | pa.Array | None, bool]]:
-            codecs: dict[str, pa.Codec] = {}
-            out: list[tuple[int, int, pa.Buffer | pa.Array | None, bool]] = []
-            for spec_idx, page_idx, cname, s, e, uncomp, inline_nv, is_large, has_def in task_iter:
-                slice_mv = mv[s:e]
-                try:
-                    if cname is None:
-                        raw_buf = pa.py_buffer(slice_mv.tobytes())
-                    else:
-                        codec = codecs.get(cname)
-                        if codec is None:
-                            codec = pa.Codec(cname)
-                            codecs[cname] = codec
-                        raw_buf = codec.decompress(pa.py_buffer(slice_mv), uncomp)
-                finally:
-                    slice_mv.release()
-                if inline_nv > 0:
-                    pq_lib = peek_pq_unpack_lib()
-                    if pq_lib is not None:
-                        if len(raw_buf) != uncomp:
-                            out.append((spec_idx, page_idx, None, True))
-                        else:
-                            arr = unpack_single_parquet_plain_page_native(
-                                raw_buf,
-                                inline_nv,
-                                has_def_levels=has_def,
-                                is_large=is_large,
-                                lib=pq_lib,
-                            )
-                            del raw_buf
-                            out.append((spec_idx, page_idx, arr, True))
-                        continue
-                out.append((spec_idx, page_idx, raw_buf, False))
-            return out
-
         with ThreadPoolExecutor(max_workers=cpus) as pool:
             fp_future = pool.submit(_parquet_content_fingerprint_from_mm, file_mm)
             other_future = (
                 pool.submit(_read_parquet_table_fast, path, columns=other_col_names) if other_col_names else None
             )
-            decomp_futures = [pool.submit(_decompress_dynamic) for _ in range(n_workers)]
+            decomp_futures = [pool.submit(_decompress_parquet_pages_worker, mv, task_iter) for _ in range(n_workers)]
             decomp_buckets = [fut.result() for fut in decomp_futures]
             other_table = other_future.result() if other_future is not None else None
             fingerprint = fp_future.result()
@@ -1162,69 +1265,16 @@ def _try_read_parquet_parallel_pages(path: str, file_mm: mmap.mmap) -> tuple[pa.
             flags = inline_by_spec[spec_idx]
             chunked: pa.ChunkedArray | None = None
             if spec_inline_ok[spec_idx] and any(flags[plain_start:]):
-                arrow_type = pa.large_string() if is_large else pa.string()
-                out_chunks: list[pa.Array] = []
-                if plain_start > 0:
-                    dict_chunked = _unpack_string_column_pages(
-                        pages[:plain_start],
-                        items[:plain_start],  # type: ignore[arg-type]
-                        is_large=is_large,
-                        has_def_levels=has_def,
-                    )
-                    if dict_chunked is None:
-                        return None
-                    out_chunks.extend(dict_chunked.chunks)
-
-                pending_idx = [pi for pi in range(plain_start, len(pages)) if not flags[pi]]
-                if pending_idx:
-                    pending_raw = [items[pi] for pi in pending_idx]
-                    pending_nv = [int(pages[pi][0][3][0]) for pi in pending_idx]
-                    if any(
-                        buf is None or len(buf) != int(pages[pi][0][1])
-                        for pi, buf in zip(pending_idx, pending_raw, strict=True)
-                    ):
-                        return None
-                    off_dtype = np.int64 if is_large else np.int32
-                    pending_rows = sum(pending_nv)
-                    pending_cap = sum(int(pages[pi][0][1]) for pi in pending_idx)
-                    if not is_large and pending_cap > _PARQUET_INT32_MAX:
-                        return None
-                    p_data = np.empty(max(1, pending_cap), dtype=np.uint8)
-                    p_offs = np.empty(pending_rows + 1, dtype=off_dtype)
-                    p_offs[0] = 0
-                    written = unpack_parquet_plain_pages_native(
-                        pending_raw,  # type: ignore[arg-type]
-                        pending_nv,
-                        has_def_levels=has_def,
-                        is_large=is_large,
-                        init_row=0,
-                        init_byte=0,
-                        out_data=p_data,
-                        out_offs=p_offs,
-                        num_threads=min(cpus, len(pending_idx)),
-                    )
-                    if written is None:
-                        return None
-                    pending_arr = pa.Array.from_buffers(
-                        arrow_type,
-                        pending_rows,
-                        [None, pa.py_buffer(p_offs), pa.py_buffer(p_data[:written])],
-                    )
-                    # Slice contiguous batch back into each pending page's exact position.
-                    r_cur = 0
-                    for pi, nv in zip(pending_idx, pending_nv, strict=True):
-                        items[pi] = pending_arr.slice(r_cur, nv)
-                        flags[pi] = True
-                        r_cur += nv
-
-                for pi in range(plain_start, len(pages)):
-                    arr = items[pi]
-                    if arr is None:
-                        return None
-                    out_chunks.append(arr)  # type: ignore[arg-type]
-                chunked = pa.chunked_array(out_chunks, type=arrow_type)
-                if chunked.length() != meta.num_rows:
-                    return None
+                chunked = _assemble_inline_parallel_string_column(
+                    pages,
+                    items,
+                    flags,
+                    plain_start=plain_start,
+                    is_large=is_large,
+                    has_def=has_def,
+                    num_rows=meta.num_rows,
+                    cpus=cpus,
+                )
             else:
                 if use_native:
                     chunked = _unpack_string_column_pages_native(
@@ -1303,6 +1353,314 @@ class _ForkedParquetAbort(BaseException):
     """Internal control-flow signal raised inside a forked Parquet coordinator on parent ``SIGTERM``."""
 
 
+def _spawn_parquet_fingerprint_child(file_mm: mmap.mmap, res_w: int) -> tuple[int, int]:
+    """Fork a helper process that streams the 32-byte ASCII content fingerprint over a pipe."""
+    fp_r, fp_w = os.pipe()
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            fp_pid = os.fork()
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fp_r)
+        with contextlib.suppress(OSError):
+            os.close(fp_w)
+        raise
+    if fp_pid == 0:
+        try:
+            with contextlib.suppress(ValueError):
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+            if hasattr(signal, "pthread_sigmask"):
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+            os.close(fp_r)
+            os.close(res_w)
+            fp_hex = _parquet_content_fingerprint_from_mm(file_mm).encode("ascii")
+            _pipe_write_all(fp_w, fp_hex)
+            os.close(fp_w)
+            os._exit(0)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(fp_w)
+            os._exit(1)
+    os.close(fp_w)
+    return fp_r, fp_pid
+
+
+def _parquet_worker_pass1(
+    file_mm: mmap.mmap,
+    plain_pages: list[tuple[tuple[object, ...], int, int]],
+    ps: int,
+    pe: int,
+    codec_name: str | None,
+    has_def: bool,
+) -> tuple[list[tuple[pa.Buffer | bytes, int, int, int]], int, int]:
+    """Decompress a worker's PLAIN page slice, verify def levels, and compute exact output sizes."""
+    codec = pa.Codec(codec_name) if codec_name is not None else None
+    fmv = memoryview(file_mm)
+    decomp: list[tuple[pa.Buffer | bytes, int, int, int]] = []
+    n_rows = 0
+    exact_bytes = 0
+    try:
+        for j in range(ps, pe):
+            hdr, s_, e_ = plain_pages[j]
+            _, uncomp, _, dph, _ = hdr
+            slice_mv = fmv[s_:e_]
+            try:
+                if codec is None:
+                    raw: pa.Buffer | bytes = slice_mv.tobytes()
+                else:
+                    raw = codec.decompress(pa.py_buffer(slice_mv), int(uncomp))
+            finally:
+                slice_mv.release()
+            if len(raw) != uncomp:
+                raise ValueError("decompressed page size mismatch")
+            n_vals = int(dph[0])
+            if has_def:
+                if uncomp < 4:
+                    raise ValueError("truncated def levels")
+                def_len = _UNPACK_U32(raw, 0)[0]
+                pos = 4 + def_len
+                if pos > uncomp:
+                    raise ValueError("def levels out of bounds")
+                rmv_def = memoryview(raw).cast("B")
+                try:
+                    if not _verify_all_def_levels_present(rmv_def, 4, pos, n_vals):
+                        raise ValueError("unexpected null def level")
+                finally:
+                    rmv_def.release()
+            else:
+                pos = 0
+            rem = int(uncomp) - pos - 4 * n_vals
+            if rem < 0:
+                raise ValueError("corrupt plain page byte count")
+            exact_bytes += rem
+            n_rows += n_vals
+            decomp.append((raw, pos, n_vals, int(uncomp)))
+    finally:
+        fmv.release()
+    return decomp, n_rows, exact_bytes
+
+
+def _parquet_worker_pass2(
+    decomp: list[tuple[pa.Buffer | bytes, int, int, int]],
+    shared_data_mm: mmap.mmap,
+    shared_offs_mm: mmap.mmap,
+    *,
+    row_start: int,
+    byte_start: int,
+    n_rows: int,
+    exact_bytes: int,
+    off_typecode: str,
+    off_dtype: Any,
+) -> None:
+    """Write a worker's unpacked string bytes and offsets into its assigned shared mmap slot."""
+    smv = memoryview(shared_data_mm)
+    offs_out = np.frombuffer(shared_offs_mm, dtype=off_dtype)
+    local_offs = array.array(off_typecode)
+    lo_append = local_offs.append
+    out_pos = byte_start
+    try:
+        for raw, pos, n_vals, uncomp in decomp:
+            rmv = memoryview(raw).cast("B")
+            try:
+                for _ in range(n_vals):
+                    if pos + 4 > uncomp:
+                        raise ValueError("truncated string length")
+                    length = _UNPACK_U32(rmv, pos)[0]
+                    pos += 4
+                    if pos + length > uncomp:
+                        raise ValueError("truncated string payload")
+                    if length:
+                        smv[out_pos : out_pos + length] = rmv[pos : pos + length]
+                        out_pos += length
+                    pos += length
+                    lo_append(out_pos)
+                if pos != uncomp:
+                    raise ValueError("trailing bytes in plain page")
+            finally:
+                rmv.release()
+    finally:
+        smv.release()
+    if out_pos != byte_start + exact_bytes:
+        raise ValueError("plain page byte count mismatch")
+    offs_out[row_start + 1 : row_start + 1 + n_rows] = np.frombuffer(local_offs, dtype=off_dtype)
+
+
+def _spawn_parquet_plain_worker(
+    *,
+    file_mm: mmap.mmap,
+    shared_data_mm: mmap.mmap,
+    shared_offs_mm: mmap.mmap,
+    plain_pages: list[tuple[tuple[object, ...], int, int]],
+    ps: int,
+    pe: int,
+    codec_name: str | None,
+    has_def: bool,
+    off_typecode: str,
+    off_dtype: Any,
+    fp_r: int,
+    res_w: int,
+    w_pipes: list[tuple[int, int]],
+) -> tuple[int, int, int]:
+    """Fork one 2-pass PLAIN page worker and return its coordinator-side ``(read_fd, write_fd, pid)``."""
+    r_from_w, w_to_p = os.pipe()
+    try:
+        r_from_p, w_to_w = os.pipe()
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(r_from_w)
+        with contextlib.suppress(OSError):
+            os.close(w_to_p)
+        raise
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            pid = os.fork()
+    except BaseException:
+        for fd in (r_from_w, w_to_p, r_from_p, w_to_w):
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        raise
+    if pid == 0:
+        in_pass2 = False
+        try:
+            with contextlib.suppress(ValueError):
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+            if hasattr(signal, "pthread_sigmask"):
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+            os.close(r_from_w)
+            os.close(w_to_w)
+            os.close(fp_r)
+            os.close(res_w)
+            for pr, pw in w_pipes:
+                os.close(pr)
+                os.close(pw)
+
+            decomp, n_rows, exact_bytes = _parquet_worker_pass1(file_mm, plain_pages, ps, pe, codec_name, has_def)
+            _pipe_write_all(w_to_p, _FORK_PQ_P1_STRUCT.pack(n_rows, exact_bytes))
+            in_pass2 = True
+            row_start, byte_start = _FORK_PQ_P2_STRUCT.unpack(_pipe_read_exact(r_from_p, _FORK_PQ_P2_STRUCT.size))
+            if row_start < 0:
+                os.close(w_to_p)
+                os.close(r_from_p)
+                os._exit(0)
+
+            _parquet_worker_pass2(
+                decomp,
+                shared_data_mm,
+                shared_offs_mm,
+                row_start=row_start,
+                byte_start=byte_start,
+                n_rows=n_rows,
+                exact_bytes=exact_bytes,
+                off_typecode=off_typecode,
+                off_dtype=off_dtype,
+            )
+            _pipe_write_all(w_to_p, _FORK_PQ_DONE_STRUCT.pack(0))
+            os.close(w_to_p)
+            os.close(r_from_p)
+            os._exit(0)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                if in_pass2:
+                    _pipe_write_all(w_to_p, _FORK_PQ_DONE_STRUCT.pack(-1))
+                else:
+                    _pipe_write_all(w_to_p, _FORK_PQ_P1_STRUCT.pack(-1, 0))
+            with contextlib.suppress(OSError):
+                os.close(w_to_p)
+            with contextlib.suppress(OSError):
+                os.close(r_from_p)
+            os._exit(1)
+    os.close(w_to_p)
+    os.close(r_from_p)
+    return r_from_w, w_to_w, pid
+
+
+def _decode_parquet_dict_prefix_to_shared(
+    *,
+    file_mm: mmap.mmap,
+    shared_data_mm: mmap.mmap,
+    shared_offs_mm: mmap.mmap,
+    alloc_bytes: int,
+    codec_name: str | None,
+    is_large: bool,
+    has_def: bool,
+    off_dtype: Any,
+    dict_page: tuple[tuple[object, ...], int, int] | None,
+    dict_data_pages: list[tuple[tuple[object, ...], int, int]],
+) -> tuple[int, int]:
+    """Decode leading dictionary-encoded pages into the shared mmap prefix and return ``(rows, bytes)``."""
+    if not (dict_data_pages and dict_page is not None):
+        np.frombuffer(shared_offs_mm, dtype=off_dtype)[0] = 0
+        return 0, 0
+    dict_pages = [dict_page, *dict_data_pages]
+    fmv_p = memoryview(file_mm)
+    try:
+        codec_p = pa.Codec(codec_name) if codec_name is not None else None
+        raw_dict: list[pa.Buffer] = []
+        for hdr, s_, e_ in dict_pages:
+            slice_mv = fmv_p[s_:e_]
+            try:
+                if codec_p is None:
+                    raw_dict.append(pa.py_buffer(slice_mv.tobytes()))
+                else:
+                    raw_dict.append(codec_p.decompress(pa.py_buffer(slice_mv), int(hdr[1])))
+            finally:
+                slice_mv.release()
+    finally:
+        fmv_p.release()
+    d_chunked = _unpack_string_column_pages(dict_pages, raw_dict, is_large=is_large, has_def_levels=has_def)
+    if d_chunked is None:
+        raise ValueError("dictionary prefix decode failed")
+    d_arr = d_chunked.combine_chunks()
+    d_rows = len(d_arr)
+    d_offs = np.frombuffer(d_arr.buffers()[1], dtype=off_dtype)
+    d_bytes = int(d_offs[d_rows])
+    if d_bytes > alloc_bytes:
+        raise ValueError("dictionary prefix exceeded reserved shared mmap")
+    if d_bytes > 0:
+        smv_p = memoryview(shared_data_mm)
+        d_data = memoryview(d_arr.buffers()[2]).cast("B")
+        try:
+            smv_p[0:d_bytes] = d_data[:d_bytes]
+        finally:
+            d_data.release()
+            smv_p.release()
+    offs_p = np.frombuffer(shared_offs_mm, dtype=off_dtype)
+    offs_p[0 : d_rows + 1] = d_offs[: d_rows + 1]
+    return d_rows, d_bytes
+
+
+def _cleanup_parquet_coordinator(
+    w_pipes: list[tuple[int, int]],
+    fp_r: int,
+    pids: list[int],
+    res_w: int,
+    *,
+    aborted: bool,
+) -> None:
+    """Close coordinator pipes, signal/reap any remaining forked workers, and close the result pipe."""
+    for r_fd, w_fd in w_pipes:
+        if w_fd >= 0:
+            if aborted:
+                with contextlib.suppress(OSError):
+                    _pipe_write_all(w_fd, _FORK_PQ_P2_STRUCT.pack(-1, 0))
+            with contextlib.suppress(OSError):
+                os.close(w_fd)
+        if r_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(r_fd)
+    if fp_r >= 0:
+        with contextlib.suppress(OSError):
+            os.close(fp_r)
+    if pids:
+        _reap_forked_pids(pids, terminate=True)
+    with contextlib.suppress(OSError):
+        os.close(res_w)
+
+
 def _run_parquet_coordinator(
     *,
     file_mm: mmap.mmap,
@@ -1332,174 +1690,24 @@ def _run_parquet_coordinator(
             signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM}) if hasattr(signal, "pthread_sigmask") else None
         )
         try:
-            fp_r, fp_w = os.pipe()
-            try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", DeprecationWarning)
-                    fp_pid = os.fork()
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    os.close(fp_r)
-                with contextlib.suppress(OSError):
-                    os.close(fp_w)
-                fp_r = -1
-                raise
-            if fp_pid == 0:
-                try:
-                    with contextlib.suppress(ValueError):
-                        signal.signal(signal.SIGTERM, signal.SIG_DFL)
-                        signal.signal(signal.SIGINT, signal.SIG_DFL)
-                    if hasattr(signal, "pthread_sigmask"):
-                        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
-                    os.close(fp_r)
-                    os.close(res_w)
-                    fp_hex = _parquet_content_fingerprint_from_mm(file_mm).encode("ascii")
-                    _pipe_write_all(fp_w, fp_hex)
-                    os.close(fp_w)
-                    os._exit(0)
-                except BaseException:
-                    with contextlib.suppress(OSError):
-                        os.close(fp_w)
-                    os._exit(1)
-            os.close(fp_w)
+            fp_r, fp_pid = _spawn_parquet_fingerprint_child(file_mm, res_w)
             pids.append(fp_pid)
-
             for ps, pe in worker_ranges:
-                r_from_w, w_to_p = os.pipe()
-                try:
-                    r_from_p, w_to_w = os.pipe()
-                except BaseException:
-                    with contextlib.suppress(OSError):
-                        os.close(r_from_w)
-                    with contextlib.suppress(OSError):
-                        os.close(w_to_p)
-                    raise
-                try:
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("ignore", DeprecationWarning)
-                        pid = os.fork()
-                except BaseException:
-                    for fd in (r_from_w, w_to_p, r_from_p, w_to_w):
-                        with contextlib.suppress(OSError):
-                            os.close(fd)
-                    raise
-                if pid == 0:
-                    in_pass2 = False
-                    try:
-                        with contextlib.suppress(ValueError):
-                            signal.signal(signal.SIGTERM, signal.SIG_DFL)
-                            signal.signal(signal.SIGINT, signal.SIG_DFL)
-                        if hasattr(signal, "pthread_sigmask"):
-                            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
-                        os.close(r_from_w)
-                        os.close(w_to_w)
-                        os.close(fp_r)
-                        os.close(res_w)
-                        for pr, pw in w_pipes:
-                            os.close(pr)
-                            os.close(pw)
-
-                        codec = pa.Codec(codec_name) if codec_name is not None else None
-                        fmv = memoryview(file_mm)
-                        decomp: list[tuple[pa.Buffer | bytes, int, int, int]] = []
-                        n_rows = 0
-                        exact_bytes = 0
-                        try:
-                            for j in range(ps, pe):
-                                hdr, s_, e_ = plain_pages[j]
-                                _, uncomp, _, dph, _ = hdr
-                                slice_mv = fmv[s_:e_]
-                                try:
-                                    if codec is None:
-                                        raw: pa.Buffer | bytes = slice_mv.tobytes()
-                                    else:
-                                        raw = codec.decompress(pa.py_buffer(slice_mv), int(uncomp))
-                                finally:
-                                    slice_mv.release()
-                                if len(raw) != uncomp:
-                                    raise ValueError("decompressed page size mismatch")
-                                n_vals = int(dph[0])
-                                if has_def:
-                                    if uncomp < 4:
-                                        raise ValueError("truncated def levels")
-                                    def_len = _UNPACK_U32(raw, 0)[0]
-                                    pos = 4 + def_len
-                                    if pos > uncomp:
-                                        raise ValueError("def levels out of bounds")
-                                    rmv_def = memoryview(raw).cast("B")
-                                    try:
-                                        if not _verify_all_def_levels_present(rmv_def, 4, pos, n_vals):
-                                            raise ValueError("unexpected null def level")
-                                    finally:
-                                        rmv_def.release()
-                                else:
-                                    pos = 0
-                                rem = int(uncomp) - pos - 4 * n_vals
-                                if rem < 0:
-                                    raise ValueError("corrupt plain page byte count")
-                                exact_bytes += rem
-                                n_rows += n_vals
-                                decomp.append((raw, pos, n_vals, int(uncomp)))
-                        finally:
-                            fmv.release()
-
-                        _pipe_write_all(w_to_p, _FORK_PQ_P1_STRUCT.pack(n_rows, exact_bytes))
-                        in_pass2 = True
-                        row_start, byte_start = _FORK_PQ_P2_STRUCT.unpack(
-                            _pipe_read_exact(r_from_p, _FORK_PQ_P2_STRUCT.size)
-                        )
-                        if row_start < 0:
-                            os.close(w_to_p)
-                            os.close(r_from_p)
-                            os._exit(0)
-
-                        smv = memoryview(shared_data_mm)
-                        offs_out = np.frombuffer(shared_offs_mm, dtype=off_dtype)
-                        local_offs = array.array(off_typecode)
-                        lo_append = local_offs.append
-                        out_pos = byte_start
-                        try:
-                            for raw, pos, n_vals, uncomp in decomp:
-                                rmv = memoryview(raw).cast("B")
-                                try:
-                                    for _ in range(n_vals):
-                                        if pos + 4 > uncomp:
-                                            raise ValueError("truncated string length")
-                                        length = _UNPACK_U32(rmv, pos)[0]
-                                        pos += 4
-                                        if pos + length > uncomp:
-                                            raise ValueError("truncated string payload")
-                                        if length:
-                                            smv[out_pos : out_pos + length] = rmv[pos : pos + length]
-                                            out_pos += length
-                                        pos += length
-                                        lo_append(out_pos)
-                                    if pos != uncomp:
-                                        raise ValueError("trailing bytes in plain page")
-                                finally:
-                                    rmv.release()
-                        finally:
-                            smv.release()
-                        if out_pos != byte_start + exact_bytes:
-                            raise ValueError("plain page byte count mismatch")
-                        offs_out[row_start + 1 : row_start + 1 + n_rows] = np.frombuffer(local_offs, dtype=off_dtype)
-                        _pipe_write_all(w_to_p, _FORK_PQ_DONE_STRUCT.pack(0))
-                        os.close(w_to_p)
-                        os.close(r_from_p)
-                        os._exit(0)
-                    except BaseException:
-                        with contextlib.suppress(OSError):
-                            if in_pass2:
-                                _pipe_write_all(w_to_p, _FORK_PQ_DONE_STRUCT.pack(-1))
-                            else:
-                                _pipe_write_all(w_to_p, _FORK_PQ_P1_STRUCT.pack(-1, 0))
-                        with contextlib.suppress(OSError):
-                            os.close(w_to_p)
-                        with contextlib.suppress(OSError):
-                            os.close(r_from_p)
-                        os._exit(1)
-                os.close(w_to_p)
-                os.close(r_from_p)
+                r_from_w, w_to_w, pid = _spawn_parquet_plain_worker(
+                    file_mm=file_mm,
+                    shared_data_mm=shared_data_mm,
+                    shared_offs_mm=shared_offs_mm,
+                    plain_pages=plain_pages,
+                    ps=ps,
+                    pe=pe,
+                    codec_name=codec_name,
+                    has_def=has_def,
+                    off_typecode=off_typecode,
+                    off_dtype=off_dtype,
+                    fp_r=fp_r,
+                    res_w=res_w,
+                    w_pipes=w_pipes,
+                )
                 w_pipes.append((r_from_w, w_to_w))
                 pids.append(pid)
         finally:
@@ -1507,48 +1715,18 @@ def _run_parquet_coordinator(
                 signal.pthread_sigmask(signal.SIG_SETMASK, prev_sigmask)
 
         # Decode any leading dictionary pages directly into the shared mmap prefix while workers run Pass 1.
-        row_cursor = 0
-        byte_cursor = 0
-        if dict_data_pages and dict_page is not None:
-            dict_pages = [dict_page, *dict_data_pages]
-            fmv_p = memoryview(file_mm)
-            try:
-                codec_p = pa.Codec(codec_name) if codec_name is not None else None
-                raw_dict: list[pa.Buffer] = []
-                for hdr, s_, e_ in dict_pages:
-                    slice_mv = fmv_p[s_:e_]
-                    try:
-                        if codec_p is None:
-                            raw_dict.append(pa.py_buffer(slice_mv.tobytes()))
-                        else:
-                            raw_dict.append(codec_p.decompress(pa.py_buffer(slice_mv), int(hdr[1])))
-                    finally:
-                        slice_mv.release()
-            finally:
-                fmv_p.release()
-            d_chunked = _unpack_string_column_pages(dict_pages, raw_dict, is_large=is_large, has_def_levels=has_def)
-            if d_chunked is None:
-                raise ValueError("dictionary prefix decode failed")
-            d_arr = d_chunked.combine_chunks()
-            d_rows = len(d_arr)
-            d_offs = np.frombuffer(d_arr.buffers()[1], dtype=off_dtype)
-            d_bytes = int(d_offs[d_rows])
-            if d_bytes > alloc_bytes:
-                raise ValueError("dictionary prefix exceeded reserved shared mmap")
-            if d_bytes > 0:
-                smv_p = memoryview(shared_data_mm)
-                d_data = memoryview(d_arr.buffers()[2]).cast("B")
-                try:
-                    smv_p[0:d_bytes] = d_data[:d_bytes]
-                finally:
-                    d_data.release()
-                    smv_p.release()
-            offs_p = np.frombuffer(shared_offs_mm, dtype=off_dtype)
-            offs_p[0 : d_rows + 1] = d_offs[: d_rows + 1]
-            row_cursor = d_rows
-            byte_cursor = d_bytes
-        else:
-            np.frombuffer(shared_offs_mm, dtype=off_dtype)[0] = 0
+        row_cursor, byte_cursor = _decode_parquet_dict_prefix_to_shared(
+            file_mm=file_mm,
+            shared_data_mm=shared_data_mm,
+            shared_offs_mm=shared_offs_mm,
+            alloc_bytes=alloc_bytes,
+            codec_name=codec_name,
+            is_large=is_large,
+            has_def=has_def,
+            off_dtype=off_dtype,
+            dict_page=dict_page,
+            dict_data_pages=dict_data_pages,
+        )
 
         # Pass 1 barrier: collect exact (n_rows, exact_bytes) from each worker.
         p1_counts: list[tuple[int, int]] = []
@@ -1596,23 +1774,7 @@ def _run_parquet_coordinator(
         with contextlib.suppress(OSError):
             _pipe_write_all(res_w, _FORK_PQ_COORD_STRUCT.pack(-1, 0, b"0" * 32))
     finally:
-        for r_fd, w_fd in w_pipes:
-            if w_fd >= 0:
-                if aborted:
-                    with contextlib.suppress(OSError):
-                        _pipe_write_all(w_fd, _FORK_PQ_P2_STRUCT.pack(-1, 0))
-                with contextlib.suppress(OSError):
-                    os.close(w_fd)
-            if r_fd >= 0:
-                with contextlib.suppress(OSError):
-                    os.close(r_fd)
-        if fp_r >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fp_r)
-        if pids:
-            _reap_forked_pids(pids, terminate=True)
-        with contextlib.suppress(OSError):
-            os.close(res_w)
+        _cleanup_parquet_coordinator(w_pipes, fp_r, pids, res_w, aborted=aborted)
     os._exit(1 if aborted else 0)
 
 
@@ -1976,26 +2138,31 @@ def _supports_direct_parquet_load(path: str) -> tuple[bool, int]:
     return True, estimated_bytes
 
 
+def _try_load_local_parquet_parallel_dataset(path: str) -> DatasetDict | None:
+    """Attempt mmap-backed parallel page decode of ``path`` into a single-split ``DatasetDict``."""
+    with (
+        contextlib.suppress(OSError, ValueError),
+        open(path, "rb") as fh,
+        mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm,
+    ):
+        parallel_result = _try_read_parquet_parallel_pages(path, mm)
+        if parallel_result is not None:
+            table, fingerprint = parallel_result
+            return DatasetDict(
+                {"train": Dataset(InMemoryTable(table), split=NamedSplit("train"), fingerprint=fingerprint)}
+            )
+    return None
+
+
 def _load_local_parquet(path: str) -> DatasetDict:
     """Read a local Parquet file via native C99 / forked MAP_SHARED / parallel page decode or PyArrow + fingerprint."""
     _clamp_pyarrow_threads()
     file_size = os.path.getsize(path)
     if file_size >= _MIN_PARALLEL_PARQUET_COL_BYTES:
         if is_compiler_available() and pq.read_table is _DEFAULT_PQ_READ_TABLE:
-            try:
-                with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-                    parallel_result = _try_read_parquet_parallel_pages(path, mm)
-                    if parallel_result is not None:
-                        table, fingerprint = parallel_result
-                        return DatasetDict(
-                            {
-                                "train": Dataset(
-                                    InMemoryTable(table), split=NamedSplit("train"), fingerprint=fingerprint
-                                )
-                            }
-                        )
-            except (OSError, ValueError):
-                pass
+            parallel_ds = _try_load_local_parquet_parallel_dataset(path)
+            if parallel_ds is not None:
+                return parallel_ds
         forked_session = _try_start_forked_parquet_session(path)
         if forked_session is not None:
             try:
@@ -2005,20 +2172,9 @@ def _load_local_parquet(path: str) -> DatasetDict:
             finally:
                 forked_session.close()
         if not is_compiler_available() or pq.read_table is not _DEFAULT_PQ_READ_TABLE:
-            try:
-                with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-                    parallel_result = _try_read_parquet_parallel_pages(path, mm)
-                    if parallel_result is not None:
-                        table, fingerprint = parallel_result
-                        return DatasetDict(
-                            {
-                                "train": Dataset(
-                                    InMemoryTable(table), split=NamedSplit("train"), fingerprint=fingerprint
-                                )
-                            }
-                        )
-            except (OSError, ValueError):
-                pass
+            parallel_ds = _try_load_local_parquet_parallel_dataset(path)
+            if parallel_ds is not None:
+                return parallel_ds
     with ThreadPoolExecutor(max_workers=1) as pool:
         fp_future = pool.submit(_parquet_content_fingerprint, path)
         table = _read_parquet_table_fast(path)

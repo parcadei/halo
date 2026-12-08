@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import contextlib
 import ctypes
 import hashlib
 import json
@@ -4127,29 +4128,28 @@ def is_native_bpe_eligible_json(tok_json_path: str) -> bool:
 class _NativeBufferOwner:
     """Ref-counted owner passed to ``pa.foreign_buffer(..., base=owner)`` so C memory frees only after Arrow drops it."""
 
-    __slots__ = ("_lib", "_free_fn", "_c_void_p", "_handle")
+    __slots__ = ("_lib", "_free_fn", "_c_void_p", "_free_guard", "_handle")
 
     def __init__(self, lib: ctypes.CDLL, free_fn: Any, handle: int) -> None:
         self._lib = lib
         self._free_fn = free_fn
         self._c_void_p = ctypes.c_void_p
+        self._free_guard = contextlib.suppress(Exception)
         self._handle = handle
 
     def __del__(self) -> None:
         handle = self._handle
         if handle:
             self._handle = 0
-            # Avoid module globals (e.g. contextlib) which may be None during interpreter shutdown.
-            try:  # noqa: SIM105
+            # Cached contextlib.suppress avoids module globals which may be None during interpreter shutdown.
+            with self._free_guard:
                 self._free_fn(self._c_void_p(handle))
-            except Exception:
-                pass
 
 
 class NativeBpeModel:
     """Owned handle to a loaded native C99 byte-level BPE model with exact vocab metadata."""
 
-    __slots__ = ("_lib", "_free_fn", "_c_void_p", "_handle", "vocab_size", "eos_id", "backend_hash")
+    __slots__ = ("_lib", "_free_fn", "_c_void_p", "_free_guard", "_handle", "vocab_size", "eos_id", "backend_hash")
 
     def __init__(
         self,
@@ -4163,6 +4163,7 @@ class NativeBpeModel:
         self._lib = lib
         self._free_fn = lib.bpe_free
         self._c_void_p = ctypes.c_void_p
+        self._free_guard = contextlib.suppress(Exception)
         self._handle = handle
         self.vocab_size = vocab_size
         self.eos_id = eos_id
@@ -4180,11 +4181,9 @@ class NativeBpeModel:
         handle = self._handle
         if handle:
             self._handle = 0
-            # Avoid module globals (e.g. contextlib) which may be None during interpreter shutdown.
-            try:  # noqa: SIM105
+            # Cached contextlib.suppress avoids module globals which may be None during interpreter shutdown.
+            with self._free_guard:
                 self._free_fn(self._c_void_p(handle))
-            except Exception:
-                pass
 
     def __del__(self) -> None:
         self.close()

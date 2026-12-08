@@ -887,6 +887,240 @@ def _try_stream_bake_local_parquet_native(
     return True
 
 
+@dataclass(frozen=True)
+class _PreparationAccelPlan:
+    """Resolved acceleration mode and background-session flags for one preparation run."""
+
+    load_model: Any
+    local_tok_json: str | None
+    use_native_bpe: bool
+    prefetch_gt_path: str | None
+    launch_hf_parity: bool
+    launch_bfd_pool: bool
+    launch_overlapped_parquet: bool
+
+
+def _maybe_start_native_lib_build(
+    args: PrepareDatasetArguments, config: PreprocessingConfig, output_type: str
+) -> None:
+    """Kick off async compilation of the native C99 library needed for an eligible local text bake."""
+    if not (
+        not getattr(config, "is_vlm", False)
+        and getattr(config, "mode", None) == "text"
+        and is_compiler_available()
+        and isinstance(getattr(config, "model_name_or_path", None), str)
+        and os.path.isdir(config.model_name_or_path)
+        and is_native_bpe_eligible_json(os.path.join(config.model_name_or_path, "tokenizer.json"))
+    ):
+        return
+    if (
+        output_type == "local"
+        and config.num_shards == 1
+        and config.pack_sequences
+        and config.packing_strategy == "bfd"
+        and args.test_size is None
+        and isinstance(args.input, str)
+        and args.input.lower().endswith(".parquet")
+    ):
+        ensure_bpe_lib_async()
+    else:
+        ensure_native_lib_async()
+
+
+def _log_preparation_banner(args: PrepareDatasetArguments, config: PreprocessingConfig, output_type: str) -> None:
+    """Log the standard preprocessing run summary banner."""
+    logger.info("=" * 60)
+    logger.info(f"Dataset Preprocessing ({'VLM' if config.is_vlm else 'Text SFT'})")
+    logger.info("=" * 60)
+    logger.info(f"Input: {args.input}")
+    logger.info(f"Output: {args.output} (type: {output_type})")
+    logger.info(f"Model: {config.model_name_or_path}")
+    logger.info(f"Max length: {config.max_length}")
+    if not config.is_vlm:
+        logger.info(f"Pack sequences: {config.pack_sequences}")
+    logger.info(f"Num shards: {config.num_shards}")
+    logger.info("=" * 60)
+
+
+def _resolve_bake_destination(output_type: str, output_bucket: str | None, output_key: str, raw_output: str) -> str:
+    """Canonical destination string shared by scratch hashing, locking, and local staging."""
+    if output_type == "local":
+        return os.path.abspath(output_key)
+    if output_type == "s3":
+        return f"s3://{output_bucket}/{output_key}"
+    return raw_output
+
+
+def _find_local_text_tokenizer_json(config: PreprocessingConfig) -> str | None:
+    """Return the local ``tokenizer.json`` path for an eligible raw-text run, else ``None``."""
+    if (
+        getattr(config, "is_vlm", False)
+        or getattr(config, "mode", None) != "text"
+        or getattr(config, "train_on_completions_only", False)
+        or not isinstance(config.model_name_or_path, str)
+        or not os.path.isdir(config.model_name_or_path)
+    ):
+        return None
+    path = os.path.join(config.model_name_or_path, "tokenizer.json")
+    return path if os.path.isfile(path) else None
+
+
+def _has_clean_deferred_hf_tokenizer_config(config: PreprocessingConfig, load_model: Any) -> bool:
+    """Whether ``config`` uses the unpatched default HF tokenizer loader with no override knobs."""
+    return (
+        load_model is _DEFAULT_LOAD_TOKENIZER
+        and AutoTokenizer is _DEFAULT_AUTO_TOKENIZER
+        and _DEFERRED_LOCAL_TOKENIZER_CLS is not None
+        and getattr(config, "tokenizer_backend", "hf") == "hf"
+        and not config.trust_remote_code
+        and not config.pad_token
+        and not config.eos_token
+        and not config.bos_token
+        and not config.chat_template
+    )
+
+
+def _plan_preparation_acceleration(
+    args: PrepareDatasetArguments, config: PreprocessingConfig
+) -> _PreparationAccelPlan:
+    """Classify whether this run uses native C99 BPE, overlapped fork sessions, or standard loading."""
+    load_model = load_vlm_processor if config.is_vlm else load_tokenizer
+    local_tok_json = _find_local_text_tokenizer_json(config)
+    use_native_bpe = (
+        local_tok_json is not None
+        and load_input_dataset is _DEFAULT_LOAD_INPUT_DATASET
+        and start_hf_parity_session is _DEFAULT_START_HF_PARITY_SESSION
+        and _has_clean_deferred_hf_tokenizer_config(config, load_model)
+        and is_compiler_available()
+        and is_native_bpe_eligible_json(local_tok_json)
+    )
+    prefetch_gt_path = None if use_native_bpe else _gigatoken_prefetch_path(config)
+    launch_hf_parity = prefetch_gt_path is not None and _has_clean_deferred_hf_tokenizer_config(config, load_model)
+    launch_bfd_pool = (
+        not use_native_bpe
+        and not getattr(config, "is_vlm", False)
+        and getattr(config, "mode", None) == "text"
+        and getattr(config, "pack_sequences", False)
+        and getattr(config, "packing_strategy", None) == "bfd"
+        and not getattr(config, "train_on_completions_only", False)
+        and getattr(config, "tokenizer_backend", "hf") == "hf"
+    )
+    launch_overlapped_parquet = (
+        prefetch_gt_path is not None
+        and load_model is _DEFAULT_LOAD_TOKENIZER
+        and load_input_dataset is _DEFAULT_LOAD_INPUT_DATASET
+        and AutoTokenizer is _DEFAULT_AUTO_TOKENIZER
+        and args.test_size is None
+    )
+    return _PreparationAccelPlan(
+        load_model=load_model,
+        local_tok_json=local_tok_json,
+        use_native_bpe=use_native_bpe,
+        prefetch_gt_path=prefetch_gt_path,
+        launch_hf_parity=launch_hf_parity,
+        launch_bfd_pool=launch_bfd_pool,
+        launch_overlapped_parquet=launch_overlapped_parquet,
+    )
+
+
+def _try_native_stream_bake_and_publish(
+    args: PrepareDatasetArguments,
+    config: PreprocessingConfig,
+    staged: str,
+    destination: str,
+    local_tok_json: str,
+) -> bool:
+    """Attempt direct local Parquet -> native BPE -> BFD -> Arrow IPC bake and atomic local publish."""
+    if bake is not _DEFAULT_BAKE:
+        return False
+    streamed = (
+        env_flag("HALO_PARQUET_PAGE_OVERLAP", default=False)
+        and _try_stream_bake_local_parquet_native(args, config, staged, local_tok_json, overlap=True)
+    ) or _try_stream_bake_local_parquet_native(args, config, staged, local_tok_json)
+    if not streamed:
+        return False
+    try:
+        publish_local_output(staged, destination)
+    except BaseException:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
+    return True
+
+
+def _load_overlapped_parquet_inputs(
+    args: PrepareDatasetArguments,
+    config: PreprocessingConfig,
+    plan: _PreparationAccelPlan,
+    parquet_session: Any,
+) -> tuple[Any, DatasetDict]:
+    """Load tokenizer and prefetched gigatoken while the forked Parquet coordinator finishes."""
+    tokenizer_or_processor = plan.load_model(config)
+    gt_tok = _try_load_gigatoken_from_json(plan.prefetch_gt_path)
+    _attach_prefetched_gigatoken(tokenizer_or_processor, gt_tok, plan.prefetch_gt_path)
+    dataset = parquet_session.finish_dataset_dict()
+    parquet_session.close()
+    if dataset is None:
+        return tokenizer_or_processor, load_input_dataset(args)
+    logger.info(f"Loading dataset from {args.input}")
+    logger.info("No test split, using entire dataset as train")
+    for split, ds in dataset.items():
+        logger.info(f"  {split}: {len(ds)} examples")
+        if ds.column_names:
+            logger.info(f"    columns: {ds.column_names}")
+    return tokenizer_or_processor, dataset
+
+
+def _load_threaded_inputs(
+    args: PrepareDatasetArguments,
+    config: PreprocessingConfig,
+    plan: _PreparationAccelPlan,
+) -> tuple[Any, DatasetDict]:
+    """Load dataset, model/tokenizer, and optional gigatoken prefetch concurrently."""
+    with ThreadPoolExecutor(max_workers=3 if plan.prefetch_gt_path else 2) as pool:
+        # Submit dataset load first so its GIL-free Parquet decompression starts immediately beside gigatoken.
+        dataset_future = pool.submit(load_input_dataset, args)
+        model_future = pool.submit(plan.load_model, config)
+        gt_future = (
+            pool.submit(_try_load_gigatoken_from_json, plan.prefetch_gt_path) if plan.prefetch_gt_path else None
+        )
+        tokenizer_or_processor = model_future.result()
+        dataset = dataset_future.result()
+        if gt_future is not None:
+            _attach_prefetched_gigatoken(tokenizer_or_processor, gt_future.result(), plan.prefetch_gt_path)
+    return tokenizer_or_processor, dataset
+
+
+def _attach_hf_parity_session(
+    tokenizer_or_processor: Any, hf_parity_session: Any, prefetch_gt_path: str | None
+) -> Any:
+    """Attach a forked HF parity session to its matching deferred tokenizer, or close it immediately."""
+    if hf_parity_session is None:
+        return None
+    if (
+        is_deferred_local_tokenizer(tokenizer_or_processor)
+        and tokenizer_or_processor.__dict__.get("_halo_deferred_tok_json_path") == prefetch_gt_path
+    ):
+        tokenizer_or_processor._halo_hf_parity_session = hf_parity_session
+        return hf_parity_session
+    hf_parity_session.close()
+    return None
+
+
+def _cleanup_preparation_sessions(
+    parquet_session: Any, hf_parity_session: Any, bfd_pool: Any, tokenizer_or_processor: Any
+) -> None:
+    """Idempotently close any background fork sessions and detach transient pool handles."""
+    if parquet_session is not None:
+        parquet_session.close()
+    if hf_parity_session is not None:
+        hf_parity_session.close()
+    if bfd_pool is not None:
+        if tokenizer_or_processor is not None:
+            with contextlib.suppress(AttributeError, TypeError):
+                tokenizer_or_processor.__dict__.pop("_halo_bfd_planner_pool", None)
+        bfd_pool.close()
+
+
 def run_dataset_preparation(args: PrepareDatasetArguments, config: PreprocessingConfig) -> None:
     """Refused under a multi-process launch and while another run bakes the same output; a dry run stops after the
     summary. The destination is checked before the input loads; a local output is baked beside it and swapped in."""
@@ -903,26 +1137,7 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
 
     if args.allow_cross_document_linear_attention and not config.pack_sequences:
         raise ValueError("--allow_cross_document_linear_attention needs --pack_sequences: only packed rows cross.")
-    if (
-        not getattr(config, "is_vlm", False)
-        and getattr(config, "mode", None) == "text"
-        and is_compiler_available()
-        and isinstance(getattr(config, "model_name_or_path", None), str)
-        and os.path.isdir(config.model_name_or_path)
-        and is_native_bpe_eligible_json(os.path.join(config.model_name_or_path, "tokenizer.json"))
-    ):
-        if (
-            output_type == "local"
-            and config.num_shards == 1
-            and config.pack_sequences
-            and config.packing_strategy == "bfd"
-            and args.test_size is None
-            and isinstance(args.input, str)
-            and args.input.lower().endswith(".parquet")
-        ):
-            ensure_bpe_lib_async()
-        else:
-            ensure_native_lib_async()
+    _maybe_start_native_lib_build(args, config, output_type)
     if config.pack_sequences:
         hf_config = AutoConfig.from_pretrained(config.model_name_or_path, **_pretrained_kwargs(config))
         reject_unpackable_family(
@@ -931,30 +1146,14 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             flag="--pack_sequences",
         )
 
-    logger.info("=" * 60)
-    logger.info(f"Dataset Preprocessing ({'VLM' if config.is_vlm else 'Text SFT'})")
-    logger.info("=" * 60)
-    logger.info(f"Input: {args.input}")
-    logger.info(f"Output: {args.output} (type: {output_type})")
-    logger.info(f"Model: {config.model_name_or_path}")
-    logger.info(f"Max length: {config.max_length}")
-    if not config.is_vlm:
-        logger.info(f"Pack sequences: {config.pack_sequences}")
-    logger.info(f"Num shards: {config.num_shards}")
-    logger.info("=" * 60)
-
+    _log_preparation_banner(args, config, output_type)
     if args.dry_run:
         logger.info("DRY RUN - no changes will be made")
         return
 
     # The parsed key, not args.output: the parser strips a file:// prefix and an S3 key's trailing slashes, so every
     # spelling of one output takes one lock.
-    if output_type == "local":
-        destination = os.path.abspath(output_key)
-    elif output_type == "s3":
-        destination = f"s3://{output_bucket}/{output_key}"
-    else:
-        destination = args.output
+    destination = _resolve_bake_destination(output_type, output_bucket, output_key, args.output)
     scratch = bake_scratch_path(destination)
     try:
         held = FileLock(f"{scratch}.lock").acquire(timeout=0)
@@ -968,142 +1167,46 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        load_model = load_vlm_processor if config.is_vlm else load_tokenizer
-        local_tok_json = (
-            os.path.join(config.model_name_or_path, "tokenizer.json")
-            if (
-                not getattr(config, "is_vlm", False)
-                and getattr(config, "mode", None) == "text"
-                and not getattr(config, "train_on_completions_only", False)
-                and isinstance(config.model_name_or_path, str)
-                and os.path.isdir(config.model_name_or_path)
-            )
-            else None
-        )
-        if local_tok_json is not None and not os.path.isfile(local_tok_json):
-            local_tok_json = None
-        use_native_bpe = (
-            local_tok_json is not None
-            and load_model is _DEFAULT_LOAD_TOKENIZER
-            and load_input_dataset is _DEFAULT_LOAD_INPUT_DATASET
-            and AutoTokenizer is _DEFAULT_AUTO_TOKENIZER
-            and start_hf_parity_session is _DEFAULT_START_HF_PARITY_SESSION
-            and _DEFERRED_LOCAL_TOKENIZER_CLS is not None
-            and getattr(config, "tokenizer_backend", "hf") == "hf"
-            and not config.trust_remote_code
-            and not config.pad_token
-            and not config.eos_token
-            and not config.bos_token
-            and not config.chat_template
-            and is_compiler_available()
-            and is_native_bpe_eligible_json(local_tok_json)
-        )
-        prefetch_gt_path = None if use_native_bpe else _gigatoken_prefetch_path(config)
-        launch_hf_parity = (
-            prefetch_gt_path is not None
-            and load_model is _DEFAULT_LOAD_TOKENIZER
-            and AutoTokenizer is _DEFAULT_AUTO_TOKENIZER
-            and _DEFERRED_LOCAL_TOKENIZER_CLS is not None
-            and getattr(config, "tokenizer_backend", "hf") == "hf"
-            and not config.trust_remote_code
-            and not config.pad_token
-            and not config.eos_token
-            and not config.bos_token
-            and not config.chat_template
-        )
-        launch_bfd_pool = (
-            not use_native_bpe
-            and not getattr(config, "is_vlm", False)
-            and getattr(config, "mode", None) == "text"
-            and getattr(config, "pack_sequences", False)
-            and getattr(config, "packing_strategy", None) == "bfd"
-            and not getattr(config, "train_on_completions_only", False)
-            and getattr(config, "tokenizer_backend", "hf") == "hf"
-        )
-        launch_overlapped_parquet = (
-            prefetch_gt_path is not None
-            and load_model is _DEFAULT_LOAD_TOKENIZER
-            and load_input_dataset is _DEFAULT_LOAD_INPUT_DATASET
-            and AutoTokenizer is _DEFAULT_AUTO_TOKENIZER
-            and args.test_size is None
-        )
+        plan = _plan_preparation_acceleration(args, config)
         bfd_pool = None
         hf_parity_session = None
         parquet_session = None
         tokenizer_or_processor = None
         try:
             if (
-                use_native_bpe
+                plan.use_native_bpe
                 and output_type == "local"
-                and bake is _DEFAULT_BAKE
-                and (
-                    (
-                        env_flag("HALO_PARQUET_PAGE_OVERLAP", default=False)
-                        and _try_stream_bake_local_parquet_native(args, config, staged, local_tok_json, overlap=True)
-                    )
-                    or _try_stream_bake_local_parquet_native(args, config, staged, local_tok_json)
-                )
+                and plan.local_tok_json is not None
+                and _try_native_stream_bake_and_publish(args, config, staged, destination, plan.local_tok_json)
             ):
-                try:
-                    publish_local_output(staged, destination)
-                except BaseException:
-                    shutil.rmtree(staged, ignore_errors=True)
-                    raise
                 logger.info("Done!")
                 return
-            if use_native_bpe:
+            if plan.use_native_bpe:
                 # Native C99 Parquet unpack + Tekken BPE + fused BFD run in-process without forks, gigatoken, or awkward.
-                tokenizer_or_processor = load_model(config)
+                tokenizer_or_processor = plan.load_model(config)
                 dataset = load_input_dataset(args)
             else:
                 # Fork on the single-threaded main thread before any worker threads or Rayon pools exist:
                 # BFD planner first (minimal mmap footprint), then HF parity, then Parquet coordinator.
-                if launch_bfd_pool:
+                if plan.launch_bfd_pool:
                     bfd_pool = start_bfd_planner_pool(resolve_map_num_proc(config.num_proc))
-                if launch_hf_parity:
-                    hf_parity_session = start_hf_parity_session(prefetch_gt_path)
-                if launch_overlapped_parquet:
+                if plan.launch_hf_parity:
+                    hf_parity_session = start_hf_parity_session(plan.prefetch_gt_path)
+                if plan.launch_overlapped_parquet:
                     parquet_session = start_overlapped_local_parquet_load(args.input)
 
                 if parquet_session is not None:
                     # Parquet coordinator + HF parity child run with independent GILs while parent builds gigatoken.
-                    tokenizer_or_processor = load_model(config)
-                    gt_tok = _try_load_gigatoken_from_json(prefetch_gt_path)
-                    _attach_prefetched_gigatoken(tokenizer_or_processor, gt_tok, prefetch_gt_path)
-                    dataset = parquet_session.finish_dataset_dict()
-                    parquet_session.close()
+                    tokenizer_or_processor, dataset = _load_overlapped_parquet_inputs(
+                        args, config, plan, parquet_session
+                    )
                     parquet_session = None
-                    if dataset is None:
-                        dataset = load_input_dataset(args)
-                    else:
-                        logger.info(f"Loading dataset from {args.input}")
-                        logger.info("No test split, using entire dataset as train")
-                        for split, ds in dataset.items():
-                            logger.info(f"  {split}: {len(ds)} examples")
-                            if ds.column_names:
-                                logger.info(f"    columns: {ds.column_names}")
                 else:
-                    with ThreadPoolExecutor(max_workers=3 if prefetch_gt_path else 2) as pool:
-                        # Submit dataset load first so its GIL-free Parquet decompression starts immediately beside gigatoken.
-                        dataset_future = pool.submit(load_input_dataset, args)
-                        model_future = pool.submit(load_model, config)
-                        gt_future = (
-                            pool.submit(_try_load_gigatoken_from_json, prefetch_gt_path) if prefetch_gt_path else None
-                        )
-                        tokenizer_or_processor = model_future.result()
-                        dataset = dataset_future.result()
-                        if gt_future is not None:
-                            _attach_prefetched_gigatoken(tokenizer_or_processor, gt_future.result(), prefetch_gt_path)
+                    tokenizer_or_processor, dataset = _load_threaded_inputs(args, config, plan)
 
-            if hf_parity_session is not None:
-                if (
-                    is_deferred_local_tokenizer(tokenizer_or_processor)
-                    and tokenizer_or_processor.__dict__.get("_halo_deferred_tok_json_path") == prefetch_gt_path
-                ):
-                    tokenizer_or_processor._halo_hf_parity_session = hf_parity_session
-                else:
-                    hf_parity_session.close()
-                    hf_parity_session = None
+            hf_parity_session = _attach_hf_parity_session(
+                tokenizer_or_processor, hf_parity_session, plan.prefetch_gt_path
+            )
             if bfd_pool is not None:
                 with contextlib.suppress(AttributeError, TypeError):
                     tokenizer_or_processor._halo_bfd_planner_pool = bfd_pool
@@ -1116,15 +1219,7 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
                 shutil.rmtree(staged, ignore_errors=True)
                 raise
         finally:
-            if parquet_session is not None:
-                parquet_session.close()
-            if hf_parity_session is not None:
-                hf_parity_session.close()
-            if bfd_pool is not None:
-                if tokenizer_or_processor is not None:
-                    with contextlib.suppress(AttributeError, TypeError):
-                        tokenizer_or_processor.__dict__.pop("_halo_bfd_planner_pool", None)
-                bfd_pool.close()
+            _cleanup_preparation_sessions(parquet_session, hf_parity_session, bfd_pool, tokenizer_or_processor)
         if output_type != "local":
             publish_remote_output(staged, output_type, output_key, args)
 

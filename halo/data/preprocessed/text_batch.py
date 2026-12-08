@@ -316,11 +316,10 @@ class _ForkedHfParitySession:
             return
         self._sent_request = True
         try:
-            _write_all(self._req_w, _HF_PARITY_LEN_STRUCT.pack(len(data)))
-            if data:
-                _write_all(self._req_w, data)
-        except OSError:
-            pass
+            with contextlib.suppress(OSError):
+                _write_all(self._req_w, _HF_PARITY_LEN_STRUCT.pack(len(data)))
+                if data:
+                    _write_all(self._req_w, data)
         finally:
             with contextlib.suppress(OSError):
                 os.close(self._req_w)
@@ -667,8 +666,8 @@ def start_hf_parity_session(
     ):
         try:
             return _ForkedHfParitySession(tok_json_path, request_payload=request_payload)
-        except Exception:
-            pass
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.debug("Forked HF parity session unavailable, falling back to subprocess: %s", exc)
     try:
         return _SubprocessHfParitySession(tok_json_path, request_payload=request_payload)
     except Exception:
