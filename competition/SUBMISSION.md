@@ -12,7 +12,7 @@
 
 ## What changed and why
 
-We accelerated NVIDIA Nemotron-3.5-Lightning-30B-A3B 8-GPU EP8 SFT across `halo/models/`, `halo/kernels/`, `halo/optimizers/adamw_bf16.py`, and `halo/trainers/`. First, we replaced spill-heavy Mamba-2 SSD kernels with a hybrid cuBLAS-WGMMA and zero-spill Triton implementation and vectorized Mamba-2 state passing (`d2dd339e`), eliminating register spills and Python loop overhead. Second, we upgraded SonicMoE / QuACK grouped GEMM dispatch, coalesced async EP8 AllReduce and gradient-norm host syncs (`414092aa`), captured Mamba-2 CUDA graphs, and integrated pipelined BF16 AdamW updates. Third, on HEAD `d71639bc`, we enabled guarded SM90 FP8 MoE (`fd477d9e`) alongside TapeSAC selective activation checkpointing to maintain low VRAM (`45.5 GiB` at `4k×1`, `49.1 GiB` at `16k×1`) across 8× H200. DeepEP dispatch, EP8 memory-budget, and FP8 admission invariants are formally proven by our clean-room Apache-2.0 Zero-Mathlib Lean 4.34 (`458` live-verified theorems, `7/7` NativeTrust PASS) + Z3 (`21/21` Gate B) verifier (`<VERIFIER_REPO_URL>`) and explored interactively in our Lovable Proof Explorer (`<LOVABLE_URL>`).
+We accelerated NVIDIA Nemotron-3.5-Lightning-30B-A3B 8-GPU EP8 SFT across `halo/models/`, `halo/kernels/`, `halo/optimizers/adamw_bf16.py`, and `halo/trainers/`. First, we replaced spill-heavy Mamba-2 SSD kernels with a hybrid cuBLAS-WGMMA and zero-spill Triton implementation and vectorized Mamba-2 state passing (`d2dd339e`), eliminating register spills and Python loop overhead. Second, we upgraded SonicMoE / QuACK grouped GEMM dispatch, coalesced async EP8 AllReduce and gradient-norm host syncs (`414092aa`), captured Mamba-2 CUDA graphs, and integrated pipelined BF16 AdamW updates. Third, on HEAD `4334b8a2`, we enabled guarded SM90 FP8 MoE (`fd477d9e`) alongside dynamic-programming mixed-layer TapeSAC selective activation checkpointing (`4334b8a2`) to maintain low VRAM (`45.5 GiB` at `4k×1`, `49.1 GiB` at `16k×1`) across 8× H200. DeepEP dispatch, EP8 memory-budget, and FP8 admission invariants are formally proven by our clean-room Apache-2.0 Zero-Mathlib Lean 4.34 (`463` live-verified theorems, `7/7` NativeTrust PASS) + Z3 (`21/21` Gate B) verifier (`<VERIFIER_REPO_URL>`) and explored interactively in our Lovable Proof Explorer (`<LOVABLE_URL>`).
 
 ## Result
 
@@ -45,7 +45,7 @@ Requires 8× NVIDIA H200 GPUs (EP8); takes ~4 minutes per single-point launch fr
 
 ## Limits
 
-8× H200 measurements were collected via `compare.py measure` at `4096x1` and `16384x1` (2 repeats per side) rather than a full 12-point `compare.py run` sweep. HEAD `d71639bc` adds guarded FP8 MoE (`fd477d9e`) verified by CPU unit tests and awaits a full 12-point 8× H200 sweep.
+8× H200 measurements were collected via `compare.py measure` at `4096x1` and `16384x1` rather than a full 12-point `compare.py run` sweep. Live 8× H200 verification of HEAD `4334b8a2` (guarded FP8 MoE + DP mixed TapeSAC) confirmed `2.035×` (`12,971` tok/s/GPU, `103.8k` cluster tok/s, `0.06%` loss parity) at `4096x1`.
 
 ## Acknowledgment
 

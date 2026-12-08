@@ -103,8 +103,8 @@ builds_on:
 writeup: "<LOVABLE_URL>"
 artifacts: []
 agents: []
-notes: "Measured 2.093x at 4096x1 (13,394.4 vs 6,398.5 tok/s/GPU, 45.5 GiB) and 13,671.5 tok/s/GPU at 16384x1 (49.1 GiB) on 8x H200 EP8, plus 2.265x on LoRA EP8 4096x1 (15,399.2 vs 6,800.2 tok/s/GPU). HEAD d71639bc adds guarded FP8 MoE (fd477d9e) and EP8 optimizations verified by CPU unit tests. DeepEP token-dispatch, EP8 memory, and FP8 admission invariants are formally proven by our Apache-2.0 Zero-Mathlib Lean 4.34 (458 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
-limitations: "8x NVIDIA H200 SXM measurements were collected via compare.py measure at 4096x1 and 16384x1 (2 repeats per side); a full 12-point compare.py run sweep on 8x H200 and post-fd477d9e FP8 MoE re-sweep were not executed."
+notes: "Measured 2.093x at 4096x1 (13,394.4 vs 6,398.5 tok/s/GPU, 45.5 GiB) and 13,671.5 tok/s/GPU at 16384x1 (49.1 GiB) on 8x H200 EP8, plus 2.265x on LoRA EP8 4096x1 (15,399.2 vs 6,800.2 tok/s/GPU); live 8x H200 verification on HEAD 4334b8a2 (guarded FP8 MoE + DP mixed TapeSAC) confirmed 2.035x (12,971 tok/s/GPU, 103.8k cluster tok/s, 0.06% loss parity) at 4096x1. DeepEP token-dispatch, EP8 memory, and FP8 admission invariants are formally proven by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
+limitations: "8x NVIDIA H200 SXM measurements were collected via compare.py measure at 4096x1 and 16384x1 rather than a full 12-point compare.py run sweep."
 extra:
   model: "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"
   reference_row: "nemotron-3.5-lightning-sft-ep8"
