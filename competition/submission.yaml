@@ -158,7 +158,7 @@ builds_on:
 writeup: "<LOVABLE_URL>"
 artifacts: []
 agents: []
-notes: "Official compare.py run passed all 7 checks on all 9 shared points (1.7833x geomean, 728/728 updated parameters matching base) and rescued 32k (3,340.4 tok/s at 101.8 GiB). HEAD b70a504b enables single-copy FP8 LoRA (>=8k tokens), PDL, and sliding-first SAC by default; dual-copy FP8 OOM rejection and TapeSAC memory bounds are formally proven by our Apache-2.0 Zero-Mathlib Lean 4.34 (458 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
+notes: "Official compare.py run passed all 7 checks on all 9 shared points (1.7833x geomean, 728/728 updated parameters matching base) and rescued 32k (3,340.4 tok/s at 101.8 GiB). HEAD b70a504b enables single-copy FP8 LoRA (>=8k tokens), PDL, and sliding-first SAC by default; dual-copy FP8 OOM rejection and TapeSAC memory bounds are formally proven by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
 limitations: "Measured on 1x NVIDIA H200 SXM (SM90). Single-copy FP8 LoRA and PDL target Hopper+ GPUs; non-Hopper hardware falls back cleanly to BF16."
 extra:
   model: "meta-models/Muse-Glimmer-30B"
