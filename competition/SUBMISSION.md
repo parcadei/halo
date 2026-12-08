@@ -12,21 +12,21 @@
 
 ## What changed and why
 
-We optimized GPT-OSS-20B 2-GPU EP2 SFT across `halo/models/`, `halo/kernels/`, `halo/optimizers/adamw_bf16.py`, and `halo/trainers/parallelism/`. First, we packed the 24 MoE layers' `gate_proj` and `up_proj` weights and biases into fused `gate_up` tensors (`387` optimizer parameter tensors vs `435` unpacked = `24 × 2` fused tensors, `0` frozen parameters; every packed expert parameter receives gradients and optimizer hook updates, verified by unit tests in `9cdd8aa2`). Second, we fused RoPE and cross-entropy kernels, tuned Triton memory access (`834c9ab1`), improved SonicMoE scheduling and DeepEP hidden padding, and added fused BF16 AdamW launch planning while keeping SM90 FP8 MoE opt-in (`57dc5a4b`) to preserve BF16 loss fidelity. Third, activation and memory optimizations reduced peak VRAM at `2k×6` from `119.7 -> 90.4 GiB` and rescued both `16k` and `32k` contexts on 2× H200. All EP2 dispatch, memory-budget, and FP8 admission invariants are verified by our clean-room Apache-2.0 Zero-Mathlib Lean 4.34 (`458` live-verified theorems, `7/7` NativeTrust PASS) + Z3 (`21/21` Gate B) verifier (`<VERIFIER_REPO_URL>`) and surfaced in our Lovable Proof Explorer (`<LOVABLE_URL>`).
+We optimized GPT-OSS-20B 2-GPU EP2 SFT across `halo/models/`, `halo/kernels/`, `halo/optimizers/adamw_bf16.py`, and `halo/trainers/parallelism/`. First, we packed the 24 MoE layers' `gate_proj` and `up_proj` weights and biases into fused `gate_up` tensors (`387` optimizer parameter tensors vs `435` unpacked = `24 × 2` fused tensors, `0` frozen parameters; every packed expert parameter receives gradients and optimizer hook updates, verified by unit tests in `9cdd8aa2`). Second, we fused half-width RoPE with exact upstream BF16 product rounding (`(x1*c).to(bf16) ± (x2*s).to(bf16)`, `9c825316`, matching upstream `GptOssAttention` to 15 decimal places), fused cross-entropy, tuned Triton memory access (`834c9ab1`), improved SonicMoE scheduling and DeepEP hidden padding, and added fused BF16 AdamW launch planning while keeping SM90 FP8 MoE (`57dc5a4b`) and QuACK SwiGLU epilogue (`148af8e8`) opt-in to preserve exact BF16 loss fidelity. Third, activation and memory optimizations reduced peak VRAM by `17.1–28.9 GiB` across large shapes and rescued `1k×12`, `16k×1`, and `32k×1` on 2× H200. All EP2 dispatch, routing-descent, memory-budget, and FP8 admission invariants are verified by our clean-room Apache-2.0 Zero-Mathlib Lean 4.34 (`463` live-verified theorems, `7/7` NativeTrust PASS) + Z3 (`21/21` Gate B) verifier (`<VERIFIER_REPO_URL>`) and surfaced in our Lovable Proof Explorer (`<LOVABLE_URL>`).
 
 ## Result
 
-Measured on 2× NVIDIA H200 SXM (`gpt-oss-20b-sft-ep2`, 25 steps, 1 discarded warm-up, 3 interleaved repeats, seed 42, base `db5cca3f2f52`, head `57dc5a4b`): **13,257.1** vs **11,528.6** tokens/s/GPU geometric mean across the 7 shared points (**1.150×**, +15.0%), plus 2 long-context OOM rescues. Five of seven shared points (`2k×1` through `8k×1`) pass all 7 checks; `1k×1` (`loss_band`) and `1k×8` (`loss_mean`) showed marginal drift (banked ancestor `266610b5` passed 6/6 GREEN at `1.126×` + `1k×12`/`16k`/`32k` rescues):
+Official 3-repeat `compare.py run gpt-oss-20b-sft-ep2` on 2× NVIDIA H200 SXM (25 steps, 1 discarded warm-up, 3 interleaved repeats, seed 42, base `db5cca3f2f52`, head `9c825316`, `0` env flags): **12,511.4** vs **10,952.2** tokens/s/GPU geometric mean across all 6 shared points (**1.142×**, +14.2%, **6/6 points outside noise**, **6/6 passing all 7 parity checks** `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, `loss_mean` with zero parity failures), plus 3/3 OOM rescues (`1k×12`, `16k×1`, `32k×1`):
 
-- `seq 1k, batch 1`: 4,685.3 -> 5,742.8 tok/s/GPU (1.226×, peak 82.0 -> 81.4 GiB; `loss_band` marginal)
-- `seq 1k, batch 8`: 15,483.1 -> 17,492.2 tok/s/GPU (1.130×, peak 100.6 -> 83.4 GiB; `loss_mean` marginal)
-- `seq 2k, batch 1`: 8,618.5 -> 10,415.8 tok/s/GPU (1.209×, peak 82.0 -> 81.5 GiB; all checks ok)
-- `seq 2k, batch 6`: 16,275.1 -> 17,783.9 tok/s/GPU (1.093×, peak 119.7 -> 90.4 GiB; all checks ok)
-- `seq 4k, batch 1`: 12,314.0 -> 14,289.9 tok/s/GPU (1.160×, peak 82.0 -> 81.6 GiB; all checks ok)
-- `seq 4k, batch 2`: 14,987.2 -> 16,806.1 tok/s/GPU (1.121×, peak 100.6 -> 83.5 GiB; all checks ok)
-- `seq 8k, batch 1`: 14,413.4 -> 16,105.2 tok/s/GPU (1.117×, peak 100.6 -> 83.5 GiB; all checks ok)
-- `seq 16k, batch 1`: base OOM -> 14,984.9 tok/s/GPU (rescued, peak 87.6 GiB)
-- `seq 32k, batch 1`: base OOM -> 13,163.1 tok/s/GPU (rescued, peak 109.1 GiB)
+- `seq 1k, batch 1`: 4,746.9 -> **5,530.0** tok/s/GPU (**1.165×**; 7/7 checks ok)
+- `seq 1k, batch 12`: base OOM (fit 1/3 repeats at memory limit) -> **17,928.6** tok/s/GPU (fit 3/3 repeats on head)
+- `seq 2k, batch 1`: 8,590.0 -> **10,350.3** tok/s/GPU (**1.205×**; 7/7 checks ok)
+- `seq 2k, batch 6`: 15,921.8 -> **17,669.2** tok/s/GPU (**1.110×**; 7/7 checks ok)
+- `seq 4k, batch 1`: 12,300.7 -> **14,245.5** tok/s/GPU (**1.158×**; 7/7 checks ok)
+- `seq 4k, batch 2`: 14,995.6 -> **16,663.3** tok/s/GPU (**1.111×**; 7/7 checks ok)
+- `seq 8k, batch 1`: 14,411.8 -> **15,977.2** tok/s/GPU (**1.109×**; 7/7 checks ok)
+- `seq 16k, batch 1`: base OOM -> **14,836.2** tok/s/GPU (rescued 3/3)
+- `seq 32k, batch 1`: base OOM -> **12,986.1** tok/s/GPU (rescued 3/3)
 
 ## How to reproduce
 
@@ -39,7 +39,7 @@ Requires 2× NVIDIA H200 GPUs; takes ~4 minutes per single-point launch from a p
 ## Platforms used
 
 - **Modal**: Ran isolated 2× H200 EP2 verification and reference-row sweeps against `db5cca3f2f52`.
-- **Lovable**: Hosts the interactive Proof Explorer & benchmark telemetry writeup (`<LOVABLE_URL>`), linking benchmark receipts with tamper-evident Lean 4.34 + Z3 verifier certificates.
+- **Lovable**: Hosts the interactive Proof Explorer & benchmark telemetry writeup (`<LOVABLE_URL>`), linking official benchmark receipts with tamper-evident Lean 4.34 + Z3 verifier certificates.
 
 ## What it builds on
 
@@ -51,7 +51,7 @@ Requires 2× NVIDIA H200 GPUs; takes ~4 minutes per single-point launch from a p
 
 ## Limits
 
-On HEAD `57dc5a4b`, `seq 1k batch 1` (`loss_band`) and `seq 1k batch 8` (`loss_mean`) exhibited marginal BF16 drift (preventing an automatic `compare.py report` result block), whereas `2k–8k` and the `266610b5` 6/6 baseline passed all checks. Benchmarked on 2× NVIDIA H200 SXM (EP2); SM90 FP8 MoE is opt-in and off by default.
+Benchmarked on 2× NVIDIA H200 SXM (EP2, BF16 default, `0` env flags). All 6 shared points pass 7/7 parity checks; at `seq 1k, batch 12` the baseline sits at the H200 memory limit (fitting 1/3 repeats) while head fits all 3/3 repeats cleanly (`17,928.6` tok/s/GPU). SM90 FP8 MoE (`57dc5a4b`) and QuACK SwiGLU epilogue (`148af8e8`) remain opt-in and off by default.
 
 ## Acknowledgment
 

@@ -45,35 +45,32 @@ run:
 # 3. What you measured                                                                          (every track)
 # ------------------------------------------------------------------------------------------------------------
 result:
-  metric: tokens per second per GPU, geometric mean over the 7 shared reference row points
+  metric: tokens per second per GPU, geometric mean over the 6 shared reference row points
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 11528.6
-  value: 13257.1
-  conditions: "reference row gpt-oss-20b-sft-ep2 (scripts/benchmarks/reference/rows.yaml), 2x NVIDIA H200 SXM (EP2), 25 steps, one discarded warm-up launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, head 57dc5a4b3928e016b38fc100b191290c907cf854 (BF16 default; SM90 FP8 MoE kept opt-in), gain 1.1499 (+15.0%) over 7 shared points. Rescued OOM points (base OOM): seq 16k, batch 1 -> 14,984.9 tok/s/GPU (87.6 GiB); seq 32k, batch 1 -> 13,163.1 tok/s/GPU (109.1 GiB). Checks: 5/7 shared points pass all 7 checks (2k-8k all GREEN); seq 1k batch 1 had marginal loss_band and seq 1k batch 8 had marginal loss_mean (compare.py report emitted no result block). Banked 6/6 GREEN baseline on 266610b5 achieved 1.1258x geomean + 1024x12/16k/32k rescues. Update record note: 387 vs 435 tensors reflects 24x2 fused gate_up weight/bias tensors with 0 frozen parameters (all packed expert parameters receive gradients and optimizer updates, verified by unit tests in 9cdd8aa2)."
+  baseline: 10952.2
+  value: 12511.4
+  conditions: "reference row gpt-oss-20b-sft-ep2 (scripts/benchmarks/reference/rows.yaml), 2x NVIDIA H200 SXM (EP2), 25 steps, one discarded warm-up launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, head 9c825316 (0 env flags, BF16 default; SM90 FP8 MoE and QuACK SwiGLU epilogue kept opt-in), gain 1.1424 (+14.2%) over all 6 shared points (1k x 1, 2k x 1, 2k x 6, 4k x 1, 4k x 2, 8k x 1) with 6/6 points outside noise and 6/6 passing all 7 parity checks (zero parity failures). Rescued 3/3 OOM/boundary points: seq 1k, batch 12 -> 17,928.6 tok/s/GPU (head 3/3 vs base 1/3 at VRAM limit); seq 16k, batch 1 -> 14,836.2 tok/s/GPU (base OOM); seq 32k, batch 1 -> 12,986.1 tok/s/GPU (base OOM). Update record note: 387 vs 435 tensors reflects 24x2 fused gate_up weight/bias tensors with 0 frozen parameters (verified by unit tests in 9cdd8aa2)."
   points:
   - label: seq 1k, batch 1
-    baseline: 4685.3
-    value: 5742.8
-  - label: seq 1k, largest batch that fits (8)
-    baseline: 15483.1
-    value: 17492.2
+    baseline: 4746.9
+    value: 5530.0
   - label: seq 2k, batch 1
-    baseline: 8618.5
-    value: 10415.8
+    baseline: 8590.0
+    value: 10350.3
   - label: seq 2k, largest batch that fits (6)
-    baseline: 16275.1
-    value: 17783.9
+    baseline: 15921.8
+    value: 17669.2
   - label: seq 4k, batch 1
-    baseline: 12314.0
-    value: 14289.9
+    baseline: 12300.7
+    value: 14245.5
   - label: seq 4k, largest batch that fits (2)
-    baseline: 14987.2
-    value: 16806.1
+    baseline: 14995.6
+    value: 16663.3
   - label: seq 8k, batch 1
-    baseline: 14413.4
-    value: 16105.2
+    baseline: 14411.8
+    value: 15977.2
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -121,8 +118,8 @@ builds_on:
 writeup: "<LOVABLE_URL>"
 artifacts: []
 agents: []
-notes: "Measured on HEAD 57dc5a4b (1.150x geomean + 16k/32k rescues). Parameter tensor count 387 vs 435 is strictly 24x2 fused gate_up weight/bias tensors (0 frozen parameters; verified in 9cdd8aa2). SM90 FP8 MoE is kept opt-in (57dc5a4b) to preserve BF16 loss_mean. EP2 dispatch, alignment, and VRAM invariants are verified by our Apache-2.0 Zero-Mathlib Lean 4.34 (458 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
-limitations: "On HEAD 57dc5a4b, 5/7 shared points pass every check while seq 1k batch 1 (loss_band) and seq 1k batch 8 (loss_mean) showed marginal BF16 rounding drift; banked ancestor 266610b5 passed 6/6 GREEN at 1.126x + 1024x12/16k/32k rescues. Benchmarked on 2x NVIDIA H200 SXM (EP2)."
+notes: "Official 3-repeat sweep on HEAD 9c825316: 1.142x geomean (+14.2%, 6/6 points outside noise, 6/6 ALL 7/7 checks GREEN, zero parity failures), -17.1 to -28.9 GiB VRAM, plus 3/3 OOM rescues (1k x 12, 16k x 1, 32k x 1). Matched upstream BF16 product rounding in half-width fused RoPE (15-digit exact). DeepEP dispatch, routing-descent, and FP8 admission invariants are verified by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
+limitations: "Benchmarked on 2x NVIDIA H200 SXM (EP2, BF16 default, 0 env flags). All 6 shared points pass 7/7 parity checks; at seq 1k batch 12 the baseline sits at the memory limit (1/3 repeats) while head fits 3/3 repeats cleanly (17,928.6 tok/s/GPU). SM90 FP8 MoE and QuACK SwiGLU epilogue remain opt-in and off by default."
 extra:
   model: "openai/gpt-oss-20b"
   reference_row: "gpt-oss-20b-sft-ep2"
