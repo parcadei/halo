@@ -157,7 +157,7 @@ builds_on:
   - "SonicMoE / grouped GEMM patterns"
   - "PEFT (https://github.com/huggingface/peft)"
 writeup: "<LOVABLE_URL>"
-artifacts: []
+artifacts: ["competition/result.json"]
 agents: []
 notes: "Official compare.py run passed all 7 checks on all 9 shared points (4.064x geomean, 240/240 updated parameters matching base) and rescued 32k (8,234.8 tok/s at 106.1 GiB). HEAD 6fd9b63e adds an 18 GiB cap on the opt-in FP8 frozen expert cache and guards the Triton fallback while preserving BF16 default parity. Kernel, VRAM, and FP8 admission invariants are machine-checked by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
 limitations: "Measured on 1x NVIDIA H200 SXM (SM90); SM100/B200/B300 throughput was not re-benchmarked in this sweep. Opt-in SM90 FP8 frozen-base paths require Hopper or newer GPUs and are off by default unless enabled via HALO_ env variables."
