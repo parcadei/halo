@@ -45,13 +45,42 @@ run:
 # 3. What you measured                                                                          (every track)
 # ------------------------------------------------------------------------------------------------------------
 result:
-  metric: tokens per second per GPU, geometric mean over the 5 shared reference row points
+  metric: tokens per second per GPU, geometric mean over the reference row's points
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
   baseline: 5967.5
   value: 6399.2
-  conditions: "reference row gemma4-26b-a4b-sft-ep2 (scripts/benchmarks/reference/rows.yaml), 2x NVIDIA H200 SXM (EP2), 25 steps, one discarded warm-up launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, head 45b42495ae17 (0 env flags, RC=0 PASS): gain 1.0723 (+7.2%, 5/5 points outside noise, 5/5 passing all 7 checks: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean). Rescued 3/3 long-context OOM points (base OOM): seq 8k, batch 1 -> 9,880.1 tok/s/GPU (106.8 GiB); seq 16k, batch 1 -> 9,330.0 tok/s/GPU (109.7 GiB); seq 32k, batch 1 -> 7,873.3 tok/s/GPU (116.5 GiB). Peak VRAM cut by 14.2-16.6 GiB across 1k x 5, 2k x 2, and 4k x 1."
+  conditions: 'reference row gemma4-26b-a4b-sft-ep2 (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded warm-up
+    launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 1.0723 (+7.23%):
+    the geometric mean of the speedups of the 5 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    seq 8k, batch 1 does not fit on the base; seq 8k, largest batch that fits (1) does not fit on the base; seq 16k, batch
+    1 does not fit on the base; seq 16k, largest batch that fits (1) does not fit on the base; seq 32k, batch 1 does not fit
+    on the base; seq 32k, largest batch that fits (1) does not fit on the base. Checks passed on every repeat: finite_loss,
+    batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head: seq 1k, batch 1 101.9/100.9;
+    seq 1k, largest batch that fits (5) 126.0/109.4; seq 2k, batch 1 101.9/101.0; seq 2k, largest batch that fits (2) 118.1/103.1;
+    seq 4k, batch 1 122.0/107.8; seq 4k, largest batch that fits (1) 122.0/107.8; seq 8k, batch 1 -/106.8; seq 8k, largest
+    batch that fits (1) -/106.8; seq 16k, batch 1 -/109.7; seq 16k, largest batch that fits (1) -/109.7; seq 32k, batch 1
+    -/116.5; seq 32k, largest batch that fits (1) -/116.5. Median seconds from launch to the end of step 1, base/head: seq
+    1k, batch 1 39.1/44.2; seq 1k, largest batch that fits (5) 40.1/44.5; seq 2k, batch 1 39.0/45.4; seq 2k, largest batch
+    that fits (2) 39.0/42.2; seq 4k, batch 1 38.8/44.1; seq 4k, largest batch that fits (1) 38.8/44.1; seq 8k, batch 1 -/42.7;
+    seq 8k, largest batch that fits (1) -/42.7; seq 16k, batch 1 -/44.6; seq 16k, largest batch that fits (1) -/44.6; seq
+    32k, batch 1 -/47.5; seq 32k, largest batch that fits (1) -/47.5. Median seconds from launch to the start of the measured
+    window, base/head: seq 1k, batch 1 40.5/45.5; seq 1k, largest batch that fits (5) 42.9/47.1; seq 2k, batch 1 40.5/46.8;
+    seq 2k, largest batch that fits (2) 41.1/44.1; seq 4k, batch 1 41.0/46.1; seq 4k, largest batch that fits (1) 41.0/46.1;
+    seq 8k, batch 1 -/46.2; seq 8k, largest batch that fits (1) -/46.2; seq 16k, batch 1 -/51.8; seq 16k, largest batch that
+    fits (1) -/51.8; seq 32k, batch 1 -/64.2; seq 32k, largest batch that fits (1) -/64.2. Step-1 gradient norm, the base''s
+    median and range and the head''s median, printed and not judged: seq 1k, batch 1 859.3 (859.2 to 864.5)/850.1; seq 1k,
+    largest batch that fits (5) 884.7 (883.9 to 889.3)/889.0; seq 2k, batch 1 355.8 (355.8 to 355.8)/360.5; seq 2k, largest
+    batch that fits (2) 316.8 (316.8 to 316.8)/314.8; seq 4k, batch 1 2,888.5 (2,888.5 to 2,888.5)/2,924.2; seq 4k, largest
+    batch that fits (1) 2,888.5 (2,888.5 to 2,888.5)/2,924.2; seq 8k, batch 1 - (- to -)/365.0; seq 8k, largest batch that
+    fits (1) - (- to -)/365.0; seq 16k, batch 1 - (- to -)/722.2; seq 16k, largest batch that fits (1) - (- to -)/722.2; seq
+    32k, batch 1 - (- to -)/353.4; seq 32k, largest batch that fits (1) - (- to -)/353.4. The update record, printed and not
+    judged: the fewest parameters an optimizer step ran over while they held a gradient, base/head, and whether every repeat''s
+    optimizer steps matched the first base repeat''s: seq 1k, batch 1 627/627, as the first base repeat; seq 1k, largest batch
+    that fits (5) 627/627, as the first base repeat; seq 2k, batch 1 627/627, as the first base repeat; seq 2k, largest batch
+    that fits (2) 627/627, as the first base repeat; seq 4k, batch 1 627/627, as the first base repeat; seq 4k, largest batch
+    that fits (1) 627/627, as the first base repeat.'
   points:
   - label: seq 1k, batch 1
     baseline: 2970.1
@@ -66,6 +95,9 @@ result:
     baseline: 8024.1
     value: 8866.1
   - label: seq 4k, batch 1
+    baseline: 7741.9
+    value: 8260.8
+  - label: seq 4k, largest batch that fits (1)
     baseline: 7741.9
     value: 8260.8
 
@@ -113,7 +145,7 @@ builds_on:
   - "DeepEP (https://github.com/deepseek-ai/DeepEP)"
   - "QuACK / SonicMoE grouped GEMM patterns"
 writeup: "<LOVABLE_URL>"
-artifacts: []
+artifacts: ["competition/result.json"]
 agents: []
 notes: "Official 3-repeat RC=0 PASS on HEAD 45b42495: 1.072x geomean (+7.2%, 5/5 outside noise, 5/5 ALL 7/7 checks GREEN), -16.6 GiB peak VRAM, plus 3/3 OOM rescues at 8k/16k/32k (9,880 / 9,330 / 7,873 tok/s/GPU). Explicit SM90 PTX mul.rn.bf16/add.rn.bf16 in gemma4_rope_only prevents NVPTX fma.rn.bf16 contraction (0.0 ULP fwd/bwd). Routing-descent preservation, FMA non-contraction divergence, TMA bounds, and VRAM invariants are verified by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
 limitations: "Benchmarked on 2x NVIDIA H200 SXM (EP2, BF16 default, 0 env flags). Fused Triton RMSNorm kernels (HALO_GEMMA4_FUSED_MERGE_BF16) remain opt-in and off by default to preserve PyTorch aten::mean reduction-tree order and exact MoE top-8 routing."
