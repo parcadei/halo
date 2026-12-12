@@ -76,11 +76,11 @@ result:
     4.3 (4.2 to 4.3)/1.0; seq 32k, batch 1 - (- to -)/1.0; seq 32k, largest batch that fits (1) - (- to -)/1.0. The update
     record, printed and not judged: the fewest parameters an optimizer step ran over while they held a gradient, base/head,
     and whether every repeat''s optimizer steps matched the first base repeat''s: seq 1k, batch 1 728/728, as the first base
-    repeat; seq 1k, largest batch that fits (16) 728/728, as the first base repeat; seq 2k, batch 1 728/728, as the first base
-    repeat; seq 2k, largest batch that fits (8) 728/728, as the first base repeat; seq 4k, batch 1 728/728, as the first base
-    repeat; seq 4k, largest batch that fits (5) 728/728, as the first base repeat; seq 8k, batch 1 728/728, as the first base
-    repeat; seq 8k, largest batch that fits (2) 728/728, as the first base repeat; seq 16k, batch 1 728/728, as the first base
-    repeat; seq 16k, largest batch that fits (1) 728/728, as the first base repeat.'
+    repeat; seq 1k, largest batch that fits (16) 728/728, as the first base repeat; seq 2k, batch 1 728/728, as the first
+    base repeat; seq 2k, largest batch that fits (8) 728/728, as the first base repeat; seq 4k, batch 1 728/728, as the first
+    base repeat; seq 4k, largest batch that fits (5) 728/728, as the first base repeat; seq 8k, batch 1 728/728, as the first
+    base repeat; seq 8k, largest batch that fits (2) 728/728, as the first base repeat; seq 16k, batch 1 728/728, as the first
+    base repeat; seq 16k, largest batch that fits (1) 728/728, as the first base repeat.'
   points:
   - label: seq 1k, batch 1
     baseline: 1610.1
@@ -156,7 +156,7 @@ builds_on:
   - "FlashAttention (https://github.com/Dao-AILab/flash-attention)"
   - "PEFT (https://github.com/huggingface/peft)"
 writeup: "<LOVABLE_URL>"
-artifacts: []
+artifacts: ["competition/result.json"]
 agents: []
 notes: "Official compare.py run passed all 7 checks on all 9 shared points (1.7833x geomean, 728/728 updated parameters matching base) and rescued 32k (3,340.4 tok/s at 101.8 GiB). HEAD b70a504b enables single-copy FP8 LoRA (>=8k tokens), PDL, and sliding-first SAC by default; dual-copy FP8 OOM rejection and TapeSAC memory bounds are formally proven by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
 limitations: "Measured on 1x NVIDIA H200 SXM (SM90). Single-copy FP8 LoRA and PDL target Hopper+ GPUs; non-Hopper hardware falls back cleanly to BF16."
