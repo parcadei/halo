@@ -7,20 +7,19 @@
 - Category (optimization tracks): sft-step-time
 - Reference row (optimization tracks): nemotron-3.5-lightning-sft-ep8
 - Best-use tracks: modal, lovable
+- Coding agents: Antigravity, Codex CLI
 - Team lead: @parcadei
 - Branch of the public fork that holds the final code: opt-nemotron
 
 ## What changed and why
 
-We accelerated NVIDIA Nemotron-3.5-Lightning-30B-A3B 8-GPU EP8 SFT across `halo/models/`, `halo/kernels/`, `halo/optimizers/adamw_bf16.py`, and `halo/trainers/`. First, we replaced spill-heavy Mamba-2 SSD kernels with a hybrid cuBLAS-WGMMA and zero-spill Triton implementation and vectorized Mamba-2 state passing (`d2dd339e`), eliminating register spills and Python loop overhead. Second, we upgraded SonicMoE / QuACK grouped GEMM dispatch, coalesced async EP8 AllReduce and gradient-norm host syncs (`414092aa`), captured Mamba-2 CUDA graphs, and integrated pipelined BF16 AdamW updates. Third, on HEAD `4334b8a2`, we enabled guarded SM90 FP8 MoE (`fd477d9e`) alongside dynamic-programming mixed-layer TapeSAC selective activation checkpointing (`4334b8a2`) to maintain low VRAM (`45.5 GiB` at `4k×1`, `49.1 GiB` at `16k×1`) across 8× H200. DeepEP dispatch, EP8 memory-budget, and FP8 admission invariants are formally proven by our clean-room Apache-2.0 Zero-Mathlib Lean 4.34 (`463` live-verified theorems, `7/7` NativeTrust PASS) + Z3 (`21/21` Gate B) verifier (`<VERIFIER_REPO_URL>`) and explored interactively in our Lovable Proof Explorer (`<LOVABLE_URL>`).
+We accelerated NVIDIA Nemotron-3.5-Lightning-30B-A3B 8-GPU EP8 SFT across `halo/models/`, `halo/kernels/`, `halo/optimizers/adamw_bf16.py`, and `halo/trainers/`. First, we replaced spill-heavy Mamba-2 SSD kernels with a hybrid cuBLAS-WGMMA and zero-spill Triton implementation and vectorized Mamba-2 state passing (`d2dd339e`), eliminating register spills and Python loop overhead. Second, we upgraded SonicMoE / QuACK grouped GEMM dispatch, coalesced async EP8 AllReduce and gradient-norm host syncs (`414092aa`), captured Mamba-2 CUDA graphs, and integrated pipelined BF16 AdamW updates. At `4334b8a2`, we combined guarded SM90 FP8 MoE with mixed-layer TapeSAC selective activation checkpointing. The subsequent fixes keep replicated gradient buckets and TapeSAC calibration in sync when ranks have different local data. DeepEP dispatch, EP8 memory-budget, and FP8 admission invariants are formally proven by our clean-room Apache-2.0 Zero-Mathlib Lean 4.34 (`463` live-verified theorems, `7/7` NativeTrust PASS) + Z3 (`21/21` Gate B) verifier (`<VERIFIER_REPO_URL>`) and explored interactively in our Lovable Proof Explorer (`<LOVABLE_URL>`).
 
 ## Result
 
-Measured on 8× NVIDIA H200 SXM (EP8, 25 steps, seed 42, base `db5cca3f2f52`) via `compare.py measure`:
+**Single live receipt, not a sweep score:** at `4096x1` on 8× H200 SXM (EP8, 25 steps, seed 42), throughput rose from **6,374.6** tokens/s/GPU on `db5cca3f2f52` to **12,971.2** on `4334b8a2` (**≈2.035×**). Mean loss was 0.93796 vs 0.93854. Peak allocation on `4334b8a2` was 44.63 GiB.
 
-- **`nemotron-3.5-lightning-sft-ep8`, `seq 4k, batch 1`**: **13,394.4** (head repeat 2: `13,381.9`) vs **6,398.5** tokens/s/GPU (**2.093×** peak / **2.092×** median, peak `45.5 GiB`, `step1_loss` `1.2307` vs `1.2317`, `last_loss` `0.9202` vs `0.9202`).
-- **`nemotron-3.5-lightning-sft-ep8`, `seq 16k, batch 1`**: **13,671.5** tokens/s/GPU at **49.1 GiB** peak allocated (`step1_loss` `1.2136`, `last_loss` `0.9081`).
-- **Companion (`nemotron-3.5-lightning-sft-lora-ep8`, `seq 4k, batch 1`)**: **15,399.2** vs **6,800.2** tokens/s/GPU (**2.265×**, peak `40.4 GiB`, `step1_loss` `1.2302` vs `1.2317`).
+Earlier measurements were separate: pre-FP8 SFT at `4096x1` reached 13,394.4 and 13,381.9 tokens/s/GPU (45.5 GiB), SFT at `16384x1` reached 13,671.5 (49.1 GiB), and LoRA at `4096x1` reached 15,399.2 vs 6,800.2 (40.4 GiB).
 
 ## How to reproduce
 
@@ -28,7 +27,7 @@ Measured on 8× NVIDIA H200 SXM (EP8, 25 steps, seed 42, base `db5cca3f2f52`) vi
 python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-sft-ep8 --point 4096x1
 ```
 
-Requires 8× NVIDIA H200 GPUs (EP8); takes ~4 minutes per single-point launch from a populated HF cache.
+Run once per checkout on 8× H200 GPUs (EP8) with Halo 1.3.0. A populated Hugging Face cache took about 4 minutes per launch. Cold-cache time was not measured, so `run.minutes` is unset.
 
 ## Platforms used
 
@@ -45,7 +44,7 @@ Requires 8× NVIDIA H200 GPUs (EP8); takes ~4 minutes per single-point launch fr
 
 ## Limits
 
-8× H200 measurements were collected via `compare.py measure` at `4096x1` and `16384x1` rather than a full 12-point `compare.py run` sweep. Live 8× H200 verification of HEAD `4334b8a2` (guarded FP8 MoE + DP mixed TapeSAC) confirmed `2.035×` (`12,971` tok/s/GPU, `103.8k` cluster tok/s, `0.06%` loss parity) at `4096x1`.
+Following the Discord FAQ, we report the live point separately from a judged sweep. We did not run the full 12-point `compare.py run` sweep or establish three repeats per side. The receipt predates the collective fixes.
 
 ## Acknowledgment
 

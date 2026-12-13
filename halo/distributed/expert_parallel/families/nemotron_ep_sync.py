@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import weakref
 from dataclasses import dataclass, field
@@ -13,8 +12,8 @@ import torch.distributed as dist
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.grad_sync import should_sync_gradients
-from halo.distributed.grad_reduce import agree_grad_presence
 from halo.env import env_flag, env_str
+from halo.models.gradient_checkpointing import in_backward_pass
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -42,13 +41,6 @@ def _layers_per_bucket() -> int:
         return _DEFAULT_LAYERS_PER_BUCKET
 
 
-def _should_sync_gradients() -> bool:
-    try:
-        return bool(should_sync_gradients())
-    except Exception:
-        return True
-
-
 def _get_dp_comm_stream(device: torch.device) -> torch.cuda.Stream:
     idx = device.index if device.index is not None else torch.cuda.current_device()
     stream = _dp_comm_streams.get(idx)
@@ -65,6 +57,7 @@ def _is_dtensor(tensor: torch.Tensor | None) -> bool:
 @dataclass
 class _ReduceBucket:
     params: tuple[nn.Parameter, ...]
+    all_present: torch.Tensor
     ready_ids: set[int] = field(default_factory=set)
     ready_to_launch: bool = False
     launched: bool = False
@@ -77,7 +70,7 @@ class _InflightBucket:
     work: Any
     comm_stream: torch.cuda.Stream | None
     device: torch.device
-    scatter: bool
+    partial_params: tuple[nn.Parameter, ...] | None
 
 
 class CoalescedDPAllReduceCoordinator:
@@ -94,12 +87,18 @@ class CoalescedDPAllReduceCoordinator:
         sync_check_fn=None,
         all_reduce_fn=None,
     ) -> None:
-        self._buckets: list[_ReduceBucket] = [_ReduceBucket(tuple(b)) for b in buckets if b]
+        self._buckets = [
+            _ReduceBucket(
+                tuple(b), torch.ones(len(b), device=b[0].device, dtype=torch.float32 if fp32 else b[0].dtype)
+            )
+            for b in buckets
+            if b
+        ]
         self._divisor = int(divisor)
         self._group = group
         self._fp32 = bool(fp32)
         self._max_inflight = max(1, int(max_inflight))
-        self._sync_check_fn = sync_check_fn if sync_check_fn is not None else _should_sync_gradients
+        self._sync_check_fn = sync_check_fn if sync_check_fn is not None else should_sync_gradients
         self._all_reduce_fn = all_reduce_fn if all_reduce_fn is not None else dist.all_reduce
         self._next_bucket_idx = 0
         self._inflight: list[_InflightBucket] = []
@@ -115,7 +114,7 @@ class CoalescedDPAllReduceCoordinator:
     def num_params(self) -> int:
         return sum(len(b.params) for b in self._buckets)
 
-    def attach(self, layer_hook_lists: dict[int, list[Any]] | None = None) -> None:
+    def attach(self, layer_hook_lists: dict[int, list[Any]] | None = None, *, anchor: nn.Module | None = None) -> None:
         """Register lightweight post-accumulate grad hooks on every bucket parameter."""
         for b_idx, bucket in enumerate(self._buckets):
             for param in bucket.params:
@@ -123,6 +122,8 @@ class CoalescedDPAllReduceCoordinator:
                 self._handles.append(handle)
                 if layer_hook_lists is not None and id(param) in layer_hook_lists:
                     layer_hook_lists[id(param)].append(handle)
+        if anchor is not None:
+            self._handles.append(anchor.register_forward_hook(self._anchor_backward))
         _active_coordinators.add(self)
 
     def remove(self) -> None:
@@ -130,6 +131,17 @@ class CoalescedDPAllReduceCoordinator:
         for handle in self._handles:
             handle.remove()
         self._handles.clear()
+
+    def _anchor_backward(self, module, _args, output) -> None:
+        # Queue on the outer backward even when this rank reaches no replicated parameter.
+        if module.training and output.requires_grad and not in_backward_pass():
+            output.register_hook(self._queue_flush)
+
+    def _queue_flush(self, _grad: torch.Tensor) -> None:
+        if not self._callback_queued and self._sync_check_fn():
+            self._callback_queued = True
+            if in_backward_pass():
+                torch.autograd.Variable._execution_engine.queue_callback(self.flush)
 
     def _make_hook(self, bucket_idx: int):
         def _hook(param: nn.Parameter) -> None:
@@ -140,10 +152,7 @@ class CoalescedDPAllReduceCoordinator:
                 return
             bucket.ready_ids.add(id(param))
             if not self._callback_queued:
-                self._callback_queued = True
-                # Pre-clip/pre-step flush still guarantees completion when called outside an autograd engine.
-                with contextlib.suppress(Exception):
-                    torch.autograd.Variable._execution_engine.queue_callback(self.flush)
+                self._queue_flush(param.grad)
             if len(bucket.ready_ids) == len(bucket.params):
                 bucket.ready_to_launch = True
                 self._drain_watermark()
@@ -158,9 +167,15 @@ class CoalescedDPAllReduceCoordinator:
             self._launch_bucket(bucket)
             self._next_bucket_idx += 1
 
-    def _launch_grads(self, grads: list[torch.Tensor]) -> None:
-        if not grads:
-            return
+    def _launch_bucket(self, bucket: _ReduceBucket) -> None:
+        # Fold presence into the existing SUM. Only ranks missing gradients need to read it back.
+        grads = [p.grad for p in bucket.params if p.grad is not None]
+        presence = bucket.all_present
+        partial_params = None
+        if len(grads) != len(bucket.params):
+            partial_params = bucket.params
+            presence = presence.new_tensor([p.grad is not None for p in bucket.params])
+            grads = [p.grad if p.grad is not None else torch.zeros_like(p) for p in bucket.params]
         while len(self._inflight) >= self._max_inflight:
             self._finish_one(self._inflight.pop(0))
 
@@ -169,20 +184,14 @@ class CoalescedDPAllReduceCoordinator:
             dev.type == "cuda" and torch.cuda.is_available() and not torch.cuda.is_current_stream_capturing()
         )
 
-        def _pack_and_launch() -> tuple[torch.Tensor, Any, bool]:
-            if len(grads) == 1 and grads[0].is_contiguous():
-                g0 = grads[0]
-                buf = g0.float() if (self._fp32 and g0.dtype != torch.float32) else g0
-                scatter = False
-            else:
-                if self._fp32:
-                    parts = [g.reshape(-1) if g.dtype == torch.float32 else g.reshape(-1).float() for g in grads]
-                    buf = torch.cat(parts)
-                else:
-                    buf = torch.cat([g.reshape(-1) for g in grads])
-                scatter = True
+        def _pack_and_launch() -> tuple[torch.Tensor, Any]:
+            parts = [
+                g.reshape(-1).float() if self._fp32 and g.dtype != torch.float32 else g.reshape(-1) for g in grads
+            ]
+            parts.append(presence)
+            buf = torch.cat(parts)
             work = self._all_reduce_fn(buf, op=dist.ReduceOp.SUM, group=self._group, async_op=True)
-            return buf, work, scatter
+            return buf, work
 
         if use_cuda_stream:
             cur_stream = torch.cuda.current_stream(dev)
@@ -190,22 +199,16 @@ class CoalescedDPAllReduceCoordinator:
             ev_ready = torch.cuda.Event()
             ev_ready.record(cur_stream)
             comm_stream.wait_event(ev_ready)
+            presence.record_stream(comm_stream)
             for g in grads:
                 g.record_stream(comm_stream)
             with torch.cuda.stream(comm_stream):
-                buf, work, scatter = _pack_and_launch()
-            self._inflight.append(_InflightBucket(grads, buf, work, comm_stream, dev, scatter))
+                buf, work = _pack_and_launch()
         else:
-            buf, work, scatter = _pack_and_launch()
-            self._inflight.append(_InflightBucket(grads, buf, work, None, dev, scatter))
-
-    def _launch_bucket(self, bucket: _ReduceBucket) -> None:
+            comm_stream = None
+            buf, work = _pack_and_launch()
+        self._inflight.append(_InflightBucket(grads, buf, work, comm_stream, dev, partial_params))
         bucket.launched = True
-        bucket.ready_to_launch = False
-        bucket.ready_ids.clear()
-        grads = [p.grad for p in bucket.params if p.grad is not None]
-        if grads:
-            self._launch_grads(grads)
 
     def _finish_one(self, item: _InflightBucket) -> None:
         def _complete() -> None:
@@ -213,16 +216,16 @@ class CoalescedDPAllReduceCoordinator:
                 item.work.wait()
             if self._divisor > 1:
                 item.buf.div_(self._divisor)
-            if not item.scatter:
-                g0 = item.grads[0]
-                if item.buf is not g0:
-                    g0.copy_(item.buf)
-            else:
-                offset = 0
-                for g in item.grads:
-                    n = g.numel()
-                    g.copy_(item.buf[offset : offset + n].view_as(g))
-                    offset += n
+            if item.partial_params is not None:
+                present = item.buf[-len(item.grads) :].tolist()
+                for p, g, used in zip(item.partial_params, item.grads, present, strict=True):
+                    if used and p.grad is None:
+                        p.grad = g
+            offset = 0
+            for g in item.grads:
+                n = g.numel()
+                g.copy_(item.buf[offset : offset + n].view_as(g))
+                offset += n
 
         if item.comm_stream is not None:
             with torch.cuda.stream(item.comm_stream):
@@ -237,30 +240,12 @@ class CoalescedDPAllReduceCoordinator:
 
     def flush(self) -> None:
         """Complete every launched and partial bucket in deterministic canonical order, then reset for next step."""
+        if not self._callback_queued:
+            return
         self._callback_queued = False
-        # Drain any buckets that became ready out of order or only partially populated before backward ended.
         while self._next_bucket_idx < len(self._buckets):
-            bucket = self._buckets[self._next_bucket_idx]
+            self._launch_bucket(self._buckets[self._next_bucket_idx])
             self._next_bucket_idx += 1
-            if bucket.launched:
-                continue
-            if bucket.ready_to_launch or len(bucket.ready_ids) == len(bucket.params):
-                self._launch_bucket(bucket)
-            elif bucket.ready_ids:
-                # Partial backward (rare): agree presence across peers if distributed is live so ranks never hang.
-                if dist.is_available() and dist.is_initialized():
-                    try:
-                        present_params = agree_grad_presence(list(bucket.params), self._group)
-                    except Exception:
-                        present_params = [p for p in bucket.params if id(p) in bucket.ready_ids and p.grad is not None]
-                else:
-                    present_params = [p for p in bucket.params if id(p) in bucket.ready_ids and p.grad is not None]
-                bucket.launched = True
-                bucket.ready_to_launch = False
-                bucket.ready_ids.clear()
-                grads = [p.grad for p in present_params if p.grad is not None]
-                if grads:
-                    self._launch_grads(grads)
 
         while self._inflight:
             self._finish_one(self._inflight.pop(0))
@@ -378,7 +363,8 @@ def install_coalesced_dp_allreduce(
         moe._grad_sync_hooks.clear()
 
     coord = CoalescedDPAllReduceCoordinator(buckets, divisor=divisor, group=group, fp32=fp32)
-    coord.attach(layer_hook_lists)
+    # The final norm runs outside the decoder layers' reentrant checkpoints.
+    coord.attach(layer_hook_lists, anchor=getattr(model, "norm_f", model))
     setattr(model, _COORDINATOR_ATTR, coord)
     if is_global_main_process():
         logger.info(

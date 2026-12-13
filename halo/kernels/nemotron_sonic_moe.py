@@ -5058,7 +5058,7 @@ def nemotron_split_sandwich_moe_forward(
     defer_dw1: bool = False,
     fp8_window: tuple[bool, bool] = (False, False),
 ) -> torch.Tensor:
-    """4/4 Shared-Expert Split-Sandwich DeepEP + SonicMoE forward/backward (0 sensitive paths, zero 3rd stream)."""
+    """4/4 shared-expert split-sandwich DeepEP + SonicMoE forward/backward without a third stream."""
     return _NemotronSplitSandwichMoEFunction.apply(
         normed_flat,
         topk_indices,

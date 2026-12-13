@@ -87,7 +87,7 @@ def _nemotron_deferrable_expert_optimizer(
 
 
 def _maybe_configure_step_pipelined_adamw(trainer: Any) -> None:
-    """Idempotently wire Step-Boundary Layer-Pipelined Expert AdamW on ``NemotronH`` EP trainers (0 sensitive paths)."""
+    """Idempotently wire step-boundary pipelined expert AdamW on Nemotron-H EP trainers."""
     if getattr(trainer, "_materializing_optimizer_state", False):
         return
     optimizer = getattr(trainer, "optimizer", None)
@@ -151,15 +151,10 @@ def install_nemotron_gradient_hooks() -> bool:
 
     if not getattr(grad_clipping_mod.local_grad_norm_sq, _FUSED_GRAD_NORM_ATTR, False):
         orig_local_grad_norm_sq = grad_clipping_mod.local_grad_norm_sq
-        already_fused = getattr(orig_local_grad_norm_sq, "_halo_gemma4_fused_grad_norm", False)
 
         @functools.wraps(orig_local_grad_norm_sq)
         def _nemotron_local_grad_norm_sq(shards: list[torch.Tensor], *, device, fused: bool = True) -> torch.Tensor:
-            res = (
-                orig_local_grad_norm_sq(shards, device=device)
-                if already_fused
-                else orig_local_grad_norm_sq(shards, device=device, fused=fused)
-            )
+            res = orig_local_grad_norm_sq(shards, device=device, fused=fused)
             pending = getattr(_grad_norm_tls, "deferred_expert", None)
             if pending is not None and pending[0] == id(shards):
                 return res * pending[1]

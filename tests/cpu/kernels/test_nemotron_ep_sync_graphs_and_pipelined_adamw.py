@@ -3,6 +3,7 @@ QuACK gemm_dact multi-contract probing, cross-layer deferred dW1 overlap, and st
 
 from __future__ import annotations
 
+import datetime
 import gc
 import types
 
@@ -39,6 +40,7 @@ from halo.models.nemotron_cuda_graphs import (
     mamba_cuda_graphs_max_tokens,
     vram_allows_mamba_cuda_graphs,
 )
+from tests.common.gloo import run_gloo_ranks
 
 # ---------------------------------------------------------------------------
 # 1. Coalesced Async FP32 Bucketed EP AllReduce (N1)
@@ -155,9 +157,9 @@ def test_coalesced_dp_allreduce_exact_fp32_parity_and_monotonic_order(monkeypatc
 
     # Trigger bucket 1 BEFORE bucket 0 (simulating out-of-order C++ autograd AccumulateGrad jitter!).
     # Monotonic watermark MUST hold bucket 1 until bucket 0 finishes, then launch [B0, B1] in canonical order!
-    b0_size = sum(p.numel() for p in coord._buckets[0].params)
-    b1_size = sum(p.numel() for p in coord._buckets[1].params)
-    b2_size = sum(p.numel() for p in coord._buckets[2].params)
+    b0_size = sum(p.numel() + 1 for p in coord._buckets[0].params)
+    b1_size = sum(p.numel() + 1 for p in coord._buckets[1].params)
+    b2_size = sum(p.numel() + 1 for p in coord._buckets[2].params)
 
     for p in coord._buckets[1].params:
         for hook in p._post_accumulate_grad_hooks.values():
@@ -197,6 +199,7 @@ def test_coalesced_dp_allreduce_lora_stale_handles_and_grad_accum_skip() -> None
     model = nn.Sequential(
         *[_make_mock_ep_moe_layer(16, 24, 6, ep_cfg, with_lora_stale_handles=True) for _ in range(5)]
     )
+    model.norm_f = nn.Identity()
     coord = install_coalesced_dp_allreduce(model, layers_per_bucket=4)
     assert isinstance(coord, CoalescedDPAllReduceCoordinator)
     assert coord.num_buckets == 2
@@ -222,15 +225,65 @@ def test_coalesced_dp_allreduce_lora_stale_handles_and_grad_accum_skip() -> None
     coord.flush()
     assert calls == 0
 
-    # Final microbatch with partial bucket: flush must reduce only ready params and cleanly reset state.
+    # The final microbatch must also reduce gradients accumulated only on earlier microbatches.
     sync_flag[0] = True
     p0 = coord._buckets[0].params[0]
     p0.grad = torch.full_like(p0, 2.0)
     for hook in p0._post_accumulate_grad_hooks.values():
         hook(p0)
     coord.flush()
-    assert calls == 1
+    assert calls == coord.num_buckets
     assert torch.allclose(p0.grad.float(), torch.full_like(p0, 2.0).float())
+
+    model.zero_grad(set_to_none=True)
+    model.norm_f(torch.ones(1, requires_grad=True)).sum().backward()
+    coord.flush()
+    assert calls == 2 * coord.num_buckets
+    assert all(p.grad is None for p in model.parameters())
+    coord.remove()
+
+
+def _asymmetric_bucket_worker(rank):
+    anchor = nn.Identity()
+    a, b, c, unused = [nn.Parameter(torch.zeros(2, dtype=torch.bfloat16)) for _ in range(4)]
+    for fp32 in (False, True):
+        coord = CoalescedDPAllReduceCoordinator(
+            [[a, b], [c, unused]], divisor=2, group=None, fp32=fp32, sync_check_fn=lambda: True
+        )
+        coord.attach(anchor=anchor)
+        for empty_peer in (False, True):
+            for p in (a, b, c, unused):
+                p.grad = None
+            x = torch.ones(2, requires_grad=True)
+            if rank == 0:
+                x = x + 2 * a + 4 * b + 6 * c
+            elif not empty_peer:
+                x = x - 2 * a
+            anchor(x).sum().backward()
+            coord.flush()
+            assert a.grad.tolist() == ([1, 1] if empty_peer else [0, 0])
+            assert b.grad.tolist() == [2, 2]
+            assert c.grad.tolist() == [3, 3]
+            assert unused.grad is None
+        assert coord.launches_completed == 4
+        coord.remove()
+
+
+def test_coalesced_dp_allreduce_asymmetric_buckets():
+    run_gloo_ranks(_asymmetric_bucket_worker, 2, pg_timeout=datetime.timedelta(seconds=30))
+
+
+def test_coalesced_dp_allreduce_propagates_partial_bucket_failure():
+    def fail(*args, **kwargs):
+        raise RuntimeError("collective failed")
+
+    a, b = nn.Parameter(torch.ones(1)), nn.Parameter(torch.ones(1))
+    coord = CoalescedDPAllReduceCoordinator(
+        [[a, b]], divisor=2, group=None, fp32=True, sync_check_fn=lambda: True, all_reduce_fn=fail
+    )
+    coord.attach()
+    with pytest.raises(RuntimeError, match="collective failed"):
+        a.sum().backward()
     coord.remove()
 
 

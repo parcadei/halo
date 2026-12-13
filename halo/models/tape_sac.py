@@ -885,16 +885,13 @@ class _Step2Probe:
             self.recompute_by_type[block_type] = delta
         return out
 
-    def finalize(self, cal_tokens: int, is_ep: bool) -> TapeSACCalibration | None:
+    def finalize(self, cal_tokens: int, is_ep: bool) -> TapeSACCalibration:
         for layer, orig_fn in self._orig_funcs.items():
             layer._gradient_checkpointing_func = orig_fn
         self._orig_funcs.clear()
         if self._early_stop is not None:
             self._early_stop.__exit__(None, None, None)
             self._early_stop = None
-
-        if not any(self.recompute_by_type.values()):
-            return None
 
         peak_alloc = int(torch.cuda.max_memory_allocated(self.device))
         reserved_peak = int(torch.cuda.max_memory_reserved(self.device))
@@ -992,10 +989,11 @@ class TapeSACController:
         if probe is None:
             return
         local_cal = probe.finalize(self._probe_tokens, self.is_ep)
-        if local_cal is None:
+        # A rank without recompute samples still contributes its memory limits.
+        world_cal = reduce_calibration_across_ranks(local_cal, device)
+        if not any(world_cal.recompute_bytes_by_type.values()):
             self._disabled = True
             return
-        world_cal = reduce_calibration_across_ranks(local_cal, device)
         self._calibration = world_cal
         policy, extra = solve_tape_sac_policy(world_cal, self.layer_types)
         self._base_policy = policy

@@ -261,6 +261,38 @@ def test_world_max_reduction_produces_identical_policy_across_asymmetric_ranks(m
         ts.reduce_calibration_across_ranks(rank_cals[0], torch.device("cpu"))
 
 
+def test_empty_probe_participates_before_deciding_whether_to_disable(monkeypatch):
+    device = torch.device("cpu")
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda _: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _: 40 * GIB)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda _: 45 * GIB)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _: 45 * GIB)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _: (95 * GIB, 140 * GIB))
+    vectors = []
+    monkeypatch.setattr(ts, "get_world_max_reducer", lambda: lambda vec: vectors.append(vec.clone()))
+    ts.reduce_calibration_across_ranks(_nemotron_calibration(), device)
+    peer = vectors.pop()
+
+    def reduce_max(vec):
+        vectors.append(vec.clone())
+        torch.maximum(vec, peer, out=vec)
+
+    monkeypatch.setattr(ts, "get_world_max_reducer", lambda: reduce_max)
+    ctrl = TapeSACController([nn.Identity(), nn.Identity()], None)
+    ctrl._probe = ts._Step2Probe(ctrl.layers, device)
+    ctrl._finish_probe(device)
+    assert len(vectors) == 1
+    assert ctrl._calibration.peak_alloc == 40 * GIB
+    assert ctrl._calibration.recompute_bytes_by_type == _nemotron_calibration().recompute_bytes_by_type
+
+    peer = vectors[0]
+    ctrl = TapeSACController([nn.Identity(), nn.Identity()], None)
+    ctrl._probe = ts._Step2Probe(ctrl.layers, device)
+    ctrl._finish_probe(device)
+    assert len(vectors) == 2
+    assert ctrl._disabled and ctrl._calibration is None
+
+
 def test_tier1_saved_tensors_replay_matches_exact_gradients_for_relu2_and_rms_norm():
     """Evicting ReLU^2 and RMSNorm outputs inside tape_sac_tier1_region produces bit-identical outputs and gradients."""
     torch.manual_seed(42)

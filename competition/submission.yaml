@@ -7,7 +7,7 @@
 # are. Section 7 also says which submission is judged.
 #
 # You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 10, 11:59 PM CET. Pull requests are not submissions, and nothing replies when you push. The judges
+# Dec 13, 11:59 PM PT (Dec 14, 07:59 UTC). Pull requests are not submissions, and nothing replies when you push. The judges
 # rerun and measure your submission after the cutoff.
 #
 # Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
@@ -39,7 +39,7 @@ run:
   config: "scripts/benchmarks/reference/configs/nemotron-3.5-lightning-sft-ep8.yaml"
   gpus: 8
   hardware: "H200"
-  minutes: 4
+  minutes: null  # Cold-cache time not measured; about 4 minutes with a populated Hugging Face cache.
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -47,15 +47,15 @@ run:
 result:
   metric: tokens per second per GPU at reference point 4096x1 (8x H200 EP8)
   unit: tokens/s/GPU
-  repeats: 2
+  repeats: null  # Single live point; no verified repeat count per side for this pair.
   seed: 42
-  baseline: 6398.5
-  value: 13394.4
-  conditions: "reference row nemotron-3.5-lightning-sft-ep8 (scripts/benchmarks/reference/rows.yaml), 8x NVIDIA H200 SXM (EP8), 25 steps, measured via compare.py measure at 4096x1 (base 6,398.5 -> head 13,394.4 / 13,381.9 tok/s/GPU, 2.093x peak / 2.092x median, 45.5 GiB peak allocated, step1_loss 1.2307 vs 1.2317, last_loss 0.9202 vs 0.9202). Additional 8x H200 measurements on the same branch: nemotron-3.5-lightning-sft-ep8 at 16384x1 reached 13,671.5 tok/s/GPU at 49.1 GiB (step1_loss 1.2136); nemotron-3.5-lightning-sft-lora-ep8 at 4096x1 reached 15,399.2 vs 6,800.2 tok/s/GPU (2.265x, 40.4 GiB). HEAD d71639bc adds guarded FP8 MoE (fd477d9e), vectorized state passing (d2dd339e), and tuned cache hints/gradient clipping (414092aa); full 12-point compare.py run sweep on 8x H200 was not executed."
+  baseline: 6374.6
+  value: 12971.2
+  conditions: "Single live receipt: nemotron-3.5-lightning-sft-ep8, 4096x1, 8x H200 SXM, EP8, 25 steps. Base db5cca3f2f52 vs 4334b8a2: 6,374.6 vs 12,971.2 tokens/s/GPU (~2.035x). Mean loss 0.93796 vs 0.93854; peak allocation on 4334b8a2 was 44.63 GiB."
   points:
   - label: seq 4k, batch 1
-    baseline: 6398.5
-    value: 13394.4
+    baseline: 6374.6
+    value: 12971.2
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -102,9 +102,9 @@ builds_on:
   - "Mamba-2 SSD (https://github.com/state-spaces/mamba)"
 writeup: "<LOVABLE_URL>"
 artifacts: []
-agents: []
-notes: "Measured 2.093x at 4096x1 (13,394.4 vs 6,398.5 tok/s/GPU, 45.5 GiB) and 13,671.5 tok/s/GPU at 16384x1 (49.1 GiB) on 8x H200 EP8, plus 2.265x on LoRA EP8 4096x1 (15,399.2 vs 6,800.2 tok/s/GPU); live 8x H200 verification on HEAD 4334b8a2 (guarded FP8 MoE + DP mixed TapeSAC) confirmed 2.035x (12,971 tok/s/GPU, 103.8k cluster tok/s, 0.06% loss parity) at 4096x1. DeepEP token-dispatch, EP8 memory, and FP8 admission invariants are formally proven by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
-limitations: "8x NVIDIA H200 SXM measurements were collected via compare.py measure at 4096x1 and 16384x1 rather than a full 12-point compare.py run sweep."
+agents: ["Antigravity", "Codex CLI"]
+notes: "Earlier measurements, separate from the live comparison: pre-FP8 SFT at 4096x1 reached 13,394.4 and 13,381.9 tokens/s/GPU (45.5 GiB); SFT at 16384x1 reached 13,671.5 (49.1 GiB); LoRA at 4096x1 reached 15,399.2 vs 6,800.2 (40.4 GiB). DeepEP token-dispatch, EP8 memory, and FP8 admission invariants are formally proven by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
+limitations: "Following the Discord FAQ, we report a single live point, not a sweep score. No full 12-point compare.py run or three-repeat-per-side report was collected. The receipt predates the collective fixes."
 extra:
   model: "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"
   reference_row: "nemotron-3.5-lightning-sft-ep8"
