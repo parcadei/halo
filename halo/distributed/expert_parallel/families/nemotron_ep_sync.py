@@ -176,8 +176,9 @@ class CoalescedDPAllReduceCoordinator:
             partial_params = bucket.params
             presence = presence.new_tensor([p.grad is not None for p in bucket.params])
             grads = [p.grad if p.grad is not None else torch.zeros_like(p) for p in bucket.params]
-        while len(self._inflight) >= self._max_inflight:
-            self._finish_one(self._inflight.pop(0))
+        # Defer all bucket completion waits to post-backward flush() so an asymmetric
+        # missing gradient on another rank cannot create a circular dependency with
+        # subsequent DeepEP backward collectives.
 
         dev = grads[0].device
         use_cuda_stream = (
