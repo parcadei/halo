@@ -27,7 +27,7 @@ partner_tracks:
 
 title: "Native SIMD BPE, 64B bitmask pretokenizer, L1/L2 token caches, and streaming Parquet-to-IPC BFD packing"
 
-description: "Replaces Python/HuggingFace CPU dataset preprocessing overhead for Mistral Small 4 with a native C/Cython text engine featuring 64-byte SIMD bitmask pretokenization, L1/L2 piece caches, pruned cold-start imports, and column-projected streaming Parquet-to-IPC Best-Fit-Decreasing (BFD) packing with bit-exact batch digests."
+description: "Replaces Python/HuggingFace CPU dataset preprocessing overhead for Mistral Small 4 with a text engine written in embedded C99 and loaded via ctypes, with 64-byte SIMD bitmask pretokenization (AVX2 where available), L1/L2 piece caches, pruned cold-start imports, and column-projected streaming Parquet-to-IPC Best-Fit-Decreasing (BFD) packing with bit-exact batch digests."
 
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
@@ -38,7 +38,7 @@ run:
   command: "python scripts/benchmarks/reference/compare.py measure mistral-small-4-data-processing-cpu16"
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
   gpus: 1
-  hardware: ""
+  hardware: "CPU-only (16 pinned x86_64 vCPUs)"
   minutes: 2
 
 # ------------------------------------------------------------------------------------------------------------
@@ -107,9 +107,9 @@ builds_on:
   - "HuggingFace Datasets & Tokenizers (https://github.com/huggingface/tokenizers)"
 writeup: "<LOVABLE_URL>"
 artifacts: ["competition/result.json", "competition/result_tokenization.json"]
-agents: []
-notes: "Primary row mistral-small-4-data-processing-cpu16 achieved 72.2554x (127,713.9 vs 1,767.5 rows/s, all 4 checks GREEN). The same branch also achieved 64.5934x on mistral-small-4-tokenization-cpu16 (125,513,738.4 vs 1,943,134.3 text-tokens/s, all 4 checks GREEN, 73.9s -> 19.7s launch-to-exit). Chunk-equivalence and invariant proofs are checked by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
-limitations: "CPU-only data preprocessing and tokenization track (run.hardware left empty per schema). Measured on 16 pinned x86_64 CPUs; SIMD fast paths target AVX2/AVX-512 with scalar C fallback."
+agents: ["Antigravity", "Codex CLI"]
+notes: "Both receipts measure commit 00fffa52. Primary row mistral-small-4-data-processing-cpu16 achieved 72.2554x (127,713.9 vs 1,767.5 rows/s, all 4 checks GREEN). The same branch also achieved 64.5934x on mistral-small-4-tokenization-cpu16 (125,513,738.4 vs 1,943,134.3 text-tokens/s, all 4 checks GREEN, 73.9s -> 19.7s launch-to-exit). Chunk-equivalence and invariant proofs are checked by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
+limitations: "CPU-only data preprocessing and tokenization on 16 pinned x86_64 vCPUs. The pretokenizer supports AVX2, SSE2, NEON and scalar C. No GPU performance was measured."
 extra:
   model: "mistralai/Mistral-Small-4-119B-2603"
   reference_row: "mistral-small-4-data-processing-cpu16"

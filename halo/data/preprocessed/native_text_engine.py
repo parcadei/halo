@@ -88,13 +88,38 @@ _MAX_NATIVE_THREADS = 32
 _INT32_MAX = (1 << 31) - 1
 _UINT32_MAX = (1 << 32) - 1
 
+_C_WORKERS = r"""
+#include <pthread.h>
+#include <stddef.h>
+
+/* A zero stride shares one queue, so a single inline worker can drain it. */
+static inline void run_workers(int count, void *(*worker)(void *), void *jobs, size_t stride) {
+    if (count == 1) {
+        worker(jobs);
+        return;
+    }
+    pthread_t threads[32];
+    int started = 0;
+    for (; started < count; started++) {
+        void *arg = (char *)jobs + started * stride;
+        if (pthread_create(&threads[started], NULL, worker, arg) != 0) break;
+    }
+    for (int t = started; t < count; t++) {
+        worker((char *)jobs + t * stride);
+        if (!stride) break;
+    }
+    for (int t = 0; t < started; t++) pthread_join(threads[t], NULL);
+}
+"""
+
 # -------------------- Standalone Tiny Parquet PLAIN Unpacker TU (-O1, ~190 lines) --------------------
 
-_C_PQ_UNPACK_SOURCE = r"""
+_C_PQ_UNPACK_SOURCE = (
+    _C_WORKERS
+    + r"""
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <pthread.h>
 
 #if defined(__GNUC__) || defined(__clang__)
 #define HALO_EXPORT __attribute__((visibility("default")))
@@ -310,18 +335,13 @@ HALO_EXPORT int64_t unpack_plain_pages_mt(
         ptrs, lens, n_vals, data_pos, byte_counts, byte_starts, row_starts,
         out_data, out_offs, is_large, has_def, n_pages, 0, 0
     };
-    pthread_t ths[32];
-    if (n_threads == 1) {
-        pq_pass2_worker(&pool);
-    } else {
-        for (int t = 0; t < n_threads; t++) pthread_create(&ths[t], NULL, pq_pass2_worker, &pool);
-        for (int t = 0; t < n_threads; t++) pthread_join(ths[t], NULL);
-    }
+    run_workers(n_threads, pq_pass2_worker, &pool, 0);
     int err = pool.err;
     free(data_pos); free(byte_counts); free(byte_starts); free(row_starts);
     return err ? -1 : bc;
 }
 """
+)
 
 # -------------------- Shared Header for 4 Parallel BPE/BFD Translation Units --------------------
 
@@ -628,7 +648,9 @@ static inline void bpe_encode_piece_fast(
 
 # -------------------- TU 1: Parallel tokenizer.json Loader (-O1) --------------------
 
-_C_BPE_LOAD_SOURCE = r"""
+_C_BPE_LOAD_SOURCE = (
+    _C_WORKERS
+    + r"""
 #include "bpe_common.h"
 
 static void init_gpt2_u2b(int16_t tbl[512]) {
@@ -765,13 +787,15 @@ static void *vocab_parse_worker(void *arg) {
         if (blen <= 0 || blen > 255) { j->err = 1; return NULL; }
         if (j->arena_len + (size_t)blen > j->arena_cap) {
             j->arena_cap = (j->arena_cap + (size_t)blen) * 2;
-            j->arena = (uint8_t *)realloc(j->arena, j->arena_cap);
-            if (!j->arena) { j->err = 1; return NULL; }
+            uint8_t *grown = (uint8_t *)realloc(j->arena, j->arena_cap);
+            if (!grown) { j->err = 1; return NULL; }
+            j->arena = grown;
         }
         if (j->n_items >= j->items_cap) {
             j->items_cap *= 2;
-            j->items = (RawVocabItem *)realloc(j->items, j->items_cap * sizeof(RawVocabItem));
-            if (!j->items) { j->err = 1; return NULL; }
+            RawVocabItem *grown = (RawVocabItem *)realloc(j->items, j->items_cap * sizeof(RawVocabItem));
+            if (!grown) { j->err = 1; return NULL; }
+            j->items = grown;
         }
         uint32_t off = (uint32_t)j->arena_len;
         memcpy(j->arena + off, tmp, (size_t)blen);
@@ -1130,7 +1154,6 @@ HALO_EXPORT void *bpe_load_json(
     size_t vbytes = vocab_end - vocab_start;
     int vt = (vbytes < 65536) ? 1 : n_threads;
     VocabParseJob vjobs[16];
-    pthread_t ths[16];
     size_t vcuts[17];
     vcuts[0] = vocab_start;
     vcuts[vt] = vocab_end;
@@ -1148,12 +1171,7 @@ HALO_EXPORT void *bpe_load_json(
         vjobs[t].max_added_id = max_added_id;
         vjobs[t].u2b = m->gpt2_u2b;
     }
-    if (vt == 1) {
-        vocab_parse_worker(&vjobs[0]);
-    } else {
-        for (int t = 0; t < vt; t++) pthread_create(&ths[t], NULL, vocab_parse_worker, &vjobs[t]);
-        for (int t = 0; t < vt; t++) pthread_join(ths[t], NULL);
-    }
+    run_workers(vt, vocab_parse_worker, vjobs, sizeof(vjobs[0]));
     free(added_bm);
 
     int verr = 0;
@@ -1200,12 +1218,7 @@ HALO_EXPORT void *bpe_load_json(
         vijobs[t].vj = &vjobs[t];
         vijobs[t].arena_base = a_bases[t];
     }
-    if (vt == 1) {
-        vocab_insert_worker(&vijobs[0]);
-    } else {
-        for (int t = 0; t < vt; t++) pthread_create(&ths[t], NULL, vocab_insert_worker, &vijobs[t]);
-        for (int t = 0; t < vt; t++) pthread_join(ths[t], NULL);
-    }
+    run_workers(vt, vocab_insert_worker, vijobs, sizeof(vijobs[0]));
     for (int t = 0; t < vt; t++) {
         free(vjobs[t].arena);
         free(vjobs[t].items);
@@ -1234,23 +1247,13 @@ HALO_EXPORT void *bpe_load_json(
         mjobs[t].end = mcuts[t + 1];
         mjobs[t].is_array_format = merges_is_array;
     }
-    if (mt == 1) {
-        merge_count_worker(&mjobs[0]);
-    } else {
-        for (int t = 0; t < mt; t++) pthread_create(&ths[t], NULL, merge_count_worker, &mjobs[t]);
-        for (int t = 0; t < mt; t++) pthread_join(ths[t], NULL);
-    }
+    run_workers(mt, merge_count_worker, mjobs, sizeof(mjobs[0]));
     uint32_t total_merges = 0;
     for (int t = 0; t < mt; t++) {
         mjobs[t].rank_start = total_merges;
         total_merges += mjobs[t].count;
     }
-    if (mt == 1) {
-        merge_parse_worker(&mjobs[0]);
-    } else {
-        for (int t = 0; t < mt; t++) pthread_create(&ths[t], NULL, merge_parse_worker, &mjobs[t]);
-        for (int t = 0; t < mt; t++) pthread_join(ths[t], NULL);
-    }
+    run_workers(mt, merge_parse_worker, mjobs, sizeof(mjobs[0]));
     int merr = 0;
     for (int t = 0; t < mt; t++) merr |= mjobs[t].err;
     if (merr) {
@@ -1278,18 +1281,16 @@ HALO_EXPORT void *bpe_load_json(
             init_jobs[t].m = m;
             init_jobs[t].init_start = (uint32_t)(((uint64_t)mht_sz * (uint64_t)t) / (uint64_t)mt);
             init_jobs[t].init_end = (uint32_t)(((uint64_t)mht_sz * (uint64_t)(t + 1)) / (uint64_t)mt);
-            pthread_create(&ths[t], NULL, merge_init_worker, &init_jobs[t]);
         }
-        for (int t = 0; t < mt; t++) pthread_join(ths[t], NULL);
+        run_workers(mt, merge_init_worker, init_jobs, sizeof(init_jobs[0]));
 
         MergeInsertJob mijobs[16];
         for (int t = 0; t < mt; t++) {
             mijobs[t].m = m;
             mijobs[t].items = mjobs[t].out;
             mijobs[t].count = mjobs[t].count;
-            pthread_create(&ths[t], NULL, merge_insert_worker, &mijobs[t]);
         }
-        for (int t = 0; t < mt; t++) pthread_join(ths[t], NULL);
+        run_workers(mt, merge_insert_worker, mijobs, sizeof(mijobs[0]));
     }
     for (int t = 0; t < mt; t++) free(mjobs[t].out);
     return (void *)m;
@@ -1303,6 +1304,7 @@ HALO_EXPORT uint32_t bpe_lookup_vocab(const void *handle, const uint8_t *bytes, 
     return vocab_lookup_any((const BpeModel *)handle, bytes, len);
 }
 """
+)
 
 # -------------------- TU 2A: Single-Pass 64-Byte SIMD Bitmask Pretokenizer + L1 Fast Hit (-O2, ~230 lines) --------------------
 
@@ -2046,7 +2048,9 @@ void bpe_encode_span_no_added(
 
 # -------------------- TU 3: Cold Unicode Fallback + Heap BPE + Chunked Pool (-O1) --------------------
 
-_C_BPE_TOK_COLD_SOURCE = r"""
+_C_BPE_TOK_COLD_SOURCE = (
+    _C_WORKERS
+    + r"""
 #include "bpe_common.h"
 
 static inline uint8_t next_cp_cls(const BpeModel *m, const uint8_t *s, size_t len, size_t pos, size_t *step) {
@@ -2313,13 +2317,16 @@ typedef struct {
     int add_eos, truncate;
     uint32_t eos_id, cap;
     TokChunkTask *tasks;
-    int n_tasks, next_task;
+    int n_tasks, next_task, cache_err;
 } TokChunkPool;
 
 static void *tok_chunk_worker(void *arg) {
     TokChunkPool *pool = (TokChunkPool *)arg;
     BpeCache *bc = bpe_bc_alloc();
-    if (!bc) return NULL;
+    if (!bc) {
+        __atomic_store_n(&pool->cache_err, 1, __ATOMIC_RELAXED);
+        return NULL;
+    }
     for (;;) {
         int ti = __sync_fetch_and_add(&pool->next_task, 1);
         if (ti >= pool->n_tasks) break;
@@ -2478,15 +2485,13 @@ HALO_EXPORT void *bpe_encode_multi_chunk_mt(
     res->n_chunks = actual;
     TokChunkPool pool = {
         m, chunk_data, chunk_data_lens, chunk_offs, chunk_is_large,
-        add_eos, truncate, eos_id, cap, res->tasks, actual, 0
+        add_eos, truncate, eos_id, cap, res->tasks, actual, 0, 0
     };
-    pthread_t ths[32];
-    if (n_threads == 1 || actual == 1) {
-        tok_chunk_worker(&pool);
-    } else {
-        int nt = (n_threads < actual) ? n_threads : actual;
-        for (int t = 0; t < nt; t++) pthread_create(&ths[t], NULL, tok_chunk_worker, &pool);
-        for (int t = 0; t < nt; t++) pthread_join(ths[t], NULL);
+    int nt = (n_threads < actual) ? n_threads : actual;
+    run_workers(nt, tok_chunk_worker, &pool, 0);
+    if (pool.cache_err) {
+        chunked_tok_free(res);
+        return NULL;
     }
     for (int i = 0; i < actual; i++) {
         if (res->tasks[i].err || res->tasks[i].out.err) {
@@ -2504,10 +2509,13 @@ HALO_EXPORT void *bpe_encode_multi_chunk_mt(
     return (void *)res;
 }
 """
+)
 
 # -------------------- TU 4: Fused Early-Stop Encode + Exact TRL FIFO BFD Pack (-O1) --------------------
 
-_C_BPE_BFD_SOURCE = r"""
+_C_BPE_BFD_SOURCE = (
+    _C_WORKERS
+    + r"""
 #include "bpe_common.h"
 
 typedef struct {
@@ -2787,13 +2795,7 @@ HALO_EXPORT void *bpe_encode_and_pack_bfd_mt(
         n_batches,
         0
     };
-    pthread_t ths[32];
-    if (n_threads == 1) {
-        fused_bfd_worker(&pool);
-    } else {
-        for (int t = 0; t < n_threads; t++) pthread_create(&ths[t], NULL, fused_bfd_worker, &pool);
-        for (int t = 0; t < n_threads; t++) pthread_join(ths[t], NULL);
-    }
+    run_workers(n_threads, fused_bfd_worker, &pool, 0);
     for (int i = 0; i < n_batches; i++) {
         if (res->batches[i].err) {
             fused_bfd_free(res);
@@ -2813,6 +2815,7 @@ HALO_EXPORT void *bpe_encode_and_pack_bfd_mt(
     return (void *)res;
 }
 """
+)
 
 # -------------------- TU 5: Dynamic Work-Stealing Decompressed-Pages -> BPE -> BFD -> Incremental writev Arrow IPC (-O1) --------------------
 

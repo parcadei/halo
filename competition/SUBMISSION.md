@@ -12,14 +12,20 @@
 
 ## What changed and why
 
-We accelerated Halo's CPU dataset preparation and tokenization pipeline for Mistral Small 4 across `halo/data/preprocessed/text_batch.py`, `halo/data/preprocessed/prepare_dataset_tool.py`, `halo/data/preprocessed/tokenization.py`, and `halo/data/sources/loading.py`. First, we built a native SIMD BPE engine with a 64-byte SIMD bitmask pretokenizer and L1/L2 token piece caches (`00fffa52`), preserving exact byte-level BPE merge semantics and `batch_digests` parity. Second, we replaced multi-pass Python/Arrow materializations with column-projected streaming Parquet-to-IPC Best-Fit-Decreasing (BFD) packing and lock-free worker scheduling (`cc13dd30`). Third, we pruned heavy cold-start imports in text-only preparation (`24535920`) and defaulted `HALO_PARQUET_PAGE_OVERLAP=0` (`a23ca0d6`) for deterministic memory and cold-launch speed. Chunk-equivalence and pipeline invariants are formally verified by our clean-room Apache-2.0 Zero-Mathlib Lean 4.34 (`463` live-verified theorems, `7/7` NativeTrust PASS) + Z3 (`21/21` Gate B) verifier (`<VERIFIER_REPO_URL>`) and surfaced in our Lovable Proof Explorer (`<LOVABLE_URL>`).
+Halo compiles the embedded C99 in `halo/data/preprocessed/native_text_engine.py` and loads it through Python's `ctypes`. The pretokenizer classifies 64 bytes at a time using AVX2 where available. Two cache levels reuse BPE results for repeated pieces. For eligible local Parquet files, Halo reads only the text column, packs tokenized rows with best-fit decreasing and streams batches to Arrow IPC.
+
+After the measured commit, we deferred imports for text-only preparation and added optional page overlap. By default, Halo decompresses the projected pages before tokenization. Set `HALO_PARQUET_PAGE_OVERLAP=1` to try bounded decoding alongside tokenization and packing.
+
+Chunk-equivalence and pipeline invariants are formally verified by our clean-room Apache-2.0 Zero-Mathlib Lean 4.34 (`463` live-verified theorems, `7/7` NativeTrust PASS) + Z3 (`21/21` Gate B) verifier (`<VERIFIER_REPO_URL>`) and surfaced in our Lovable Proof Explorer (`<LOVABLE_URL>`).
 
 ## Result
 
-Measured on 16 pinned CPUs (`CPUs 0-15`, cold run of the whole 100,000-row `HuggingFaceFW/fineweb-edu` `sample-10BT` sample per launch, 1 discarded warm-up, 3 interleaved repeats, base `db5cca3f2f52`), passing every check (`inputs`, `batch_digests`, `cold_launches`, `whole_launch`):
+Both receipts compare `00fffa52` with base `db5cca3f2f52` on 16 pinned x86_64 vCPUs, CPUs 0–15. Each cold launch processed the full 100,000-row sample from `HuggingFaceFW/fineweb-edu`, subset `sample-10BT`. After one discarded warm-up per side, all three interleaved repeats passed `inputs`, `batch_digests`, `cold_launches` and `whole_launch`.
 
-- **Primary (`mistral-small-4-data-processing-cpu16`)**: **127,713.9** vs **1,767.5** rows/s (**72.255×**, +7,125.54%); median launch-to-exit reduced from **83.7 s -> 27.1 s** (saving 56.6 s end-to-end).
-- **Companion (`mistral-small-4-tokenization-cpu16`)**: **125,513,738.4** vs **1,943,134.3** text-tokens/s (**64.593×**, +6,359.34%); median launch-to-exit reduced from **73.9 s -> 19.7 s** (all 4 checks GREEN).
+| Reference row | Base | `00fffa52` | Speedup | Median launch to exit, base to head |
+|---|---:|---:|---:|---:|
+| `mistral-small-4-data-processing-cpu16` | 1,767.5 rows/s | 127,713.9 rows/s | 72.255× | 83.7 s to 27.1 s |
+| `mistral-small-4-tokenization-cpu16` | 1,943,134.3 text-tokens/s | 125,513,738.4 text-tokens/s | 64.593× | 73.9 s to 19.7 s |
 
 ## How to reproduce
 
@@ -41,7 +47,7 @@ CPU-only (16 pinned CPUs, no GPU required); takes ~2 minutes per single launch f
 
 ## Limits
 
-CPU-only data preprocessing and tokenization track (`run.hardware` left empty per manifest specification). Benchmarked on 16 pinned x86_64 CPUs; SIMD fast paths target AVX2/AVX-512 with a scalar C fallback for other architectures.
+CPU-only preprocessing and tokenization. No GPU performance was measured. The pretokenizer also supports SSE2, NEON and scalar C.
 
 ## Acknowledgment
 
