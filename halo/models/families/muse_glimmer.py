@@ -16,7 +16,6 @@ from transformers.integrations import flash_attention as fa_integrations
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.env import env_flag
-from halo.kernels.checkpoint_regions import active_tape_sac_region
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, is_silu_activation
 from halo.kernels.fused_lora import (
     fused_lora_linear,
@@ -25,7 +24,6 @@ from halo.kernels.fused_lora import (
     warm_fused_lora_kernels,
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.kernels.lowp.sm90_fp8_lora import stamp_decoder_layer_indices
 from halo.kernels.muse_ops import (
     centered_rms_norm,
     centered_rms_norm_residual_add,
@@ -45,7 +43,7 @@ from halo.kernels.softcap_cross_entropy import (
     shift_causal_labels,
     warm_softcap_cross_entropy_kernels,
 )
-from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
+from halo.models.attention.tree import TREE_ATTENTION_KEY
 from halo.models.cuda_graph_blocks import (
     active_static_graph_runner,
     get_or_create_static_graph_runner,
@@ -57,6 +55,7 @@ from halo.models.tape_sac import (
     TapeSACRegion,
     active_calibration_probe,
     active_tape_sac_controller,
+    active_tape_sac_region,
     get_tape_sac_controller,
     infer_batch_tokens,
     layer_tape_sac_tier,
@@ -1141,16 +1140,6 @@ def _build_decoder_layer_forward(upstream):
     return forward
 
 
-def _stamp_muse_glimmer_layer_indices(model: nn.Module) -> None:
-    """Stamp ``(_halo_layer_idx, _halo_num_layers)`` once onto each decoder layer and its dense projection owners
-    so interior-layer FP8 LoRA protection ``[2, N-3]`` works without mutating upstream module signatures."""
-    lm = getattr(model, "language_model", None)
-    layers = getattr(lm, "layers", None) if lm is not None else getattr(model, "layers", None)
-    if not layers:
-        layers = [m for m in model.modules() if isinstance(m, modeling_muse_glimmer.MuseGlimmerTextDecoderLayer)]
-    stamp_decoder_layer_indices(model, layers=layers)
-
-
 def _build_conditional_generation_forward(upstream):
     @takes_legacy_cache_names
     @functools.wraps(upstream)
@@ -1172,7 +1161,6 @@ def _build_conditional_generation_forward(upstream):
         **kwargs,
     ):
         valid_label_indices = kwargs.pop("valid_label_indices", None)
-        _stamp_muse_glimmer_layer_indices(self.model)
         tokens = infer_batch_tokens(input_ids, inputs_embeds)
         is_multimodal = pixel_values is not None or pixel_values_videos is not None or mm_encoder_outputs is not None
         tape_sac = get_tape_sac_controller(self)
@@ -1416,7 +1404,6 @@ def _proj_weight(module: nn.Module) -> torch.Tensor:
 
 def warm_muse_glimmer_kernels(model: nn.Module) -> None:
     """Compile all Muse Glimmer Triton kernels at load time from actual module layouts. Rank-local."""
-    _stamp_muse_glimmer_layer_indices(model)
     if not torch.cuda.is_available():
         return
     layers = [m for m in model.modules() if isinstance(m, modeling_muse_glimmer.MuseGlimmerTextDecoderLayer)]

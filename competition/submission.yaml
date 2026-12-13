@@ -7,7 +7,7 @@
 # are. Section 7 also says which submission is judged.
 #
 # You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 10, 11:59 PM CET. Pull requests are not submissions, and nothing replies when you push. The judges
+# Dec 13, 11:59 PM PT (Dec 14, 7:59 AM UTC). Pull requests are not submissions, and nothing replies when you push. The judges
 # rerun and measure your submission after the cutoff.
 #
 # Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
@@ -25,9 +25,9 @@ partner_tracks:
   - modal
   - lovable
 
-title: "Muse-Glimmer-30B single-copy FP8 LoRA (>=8k), PDL, sliding-first TapeSAC, and fused kernels"
+title: "Dense Muse-Glimmer-30B LoRA SFT on one H200 with fused kernels and selective checkpointing"
 
-description: "Speeds up Muse-Glimmer-30B 1-GPU LoRA SFT by fusing Muse norms/activations with cache eviction hints, enabling single-copy pre-quantized FP8 frozen-base LoRA from 8k tokens, adding Programmatic Dependent Launch (PDL), optimizing BF16 AdamW fused launches, and applying sliding-first TapeSAC to rescue 32k context on a single H200."
+description: "Fused normalization and LoRA kernels reduce intermediate writes. The softcapped loss skips ignored tokens before projecting to the vocabulary. TapeSAC selects which activations to recompute within the GPU memory budget."
 
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
@@ -39,7 +39,7 @@ run:
   config: "scripts/benchmarks/reference/configs/muse-glimmer-30b-sft-lora-1gpu.yaml"
   gpus: 1
   hardware: "H200"
-  minutes: 4
+  minutes: null  # No timing from an empty scratch root and HF cache, including model download and data build.
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -157,9 +157,16 @@ builds_on:
   - "PEFT (https://github.com/huggingface/peft)"
 writeup: "<LOVABLE_URL>"
 artifacts: ["competition/result.json"]
-agents: []
-notes: "Official compare.py run passed all 7 checks on all 9 shared points (1.7833x geomean, 728/728 updated parameters matching base) and rescued 32k (3,340.4 tok/s at 101.8 GiB). HEAD b70a504b enables single-copy FP8 LoRA (>=8k tokens), PDL, and sliding-first SAC by default; dual-copy FP8 OOM rejection and TapeSAC memory bounds are formally proven by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
-limitations: "Measured on 1x NVIDIA H200 SXM (SM90). Single-copy FP8 LoRA and PDL target Hopper+ GPUs; non-Hopper hardware falls back cleanly to BF16."
+agents: ["Antigravity", "Codex CLI"]
+notes: >-
+  The reference run at 30e54fd6 passed all 7 checks across 9 shared points (1.7833x geometric mean speedup).
+  The 728/728 count records the minimum number of parameter tensors with gradients per optimizer step
+  (base/head). It does not establish identical gradients or parameter updates.
+  At 32k, batch 1, the base ran out of memory and the measured implementation reached 3,340.4 tokens/s/GPU
+  at 101.8 GiB. This point is outside the geometric mean. Verifier: <VERIFIER_REPO_URL>.
+limitations: >-
+  Measured only for dense Muse-Glimmer-30B LoRA SFT on one NVIDIA H200 SXM.
+  The roughly 4-minute estimate for 4096x1 assumes a populated HF cache. Cold-cache runtime was not measured.
 extra:
   model: "meta-models/Muse-Glimmer-30B"
   reference_row: "muse-glimmer-30b-sft-lora-1gpu"

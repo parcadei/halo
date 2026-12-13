@@ -33,7 +33,7 @@ _GELU_TANH_COEFF = tl.constexpr(0.044715)
 # Both saturating tails, both signs, zero and near-zero; it separates every registered ``ACT2FN`` activation.
 _ACTIVATION_PROBE_INPUT = (-64.0, -8.0, -1.0, -0.5, -1e-3, 0.0, 1e-3, 0.5, 1.0, 8.0, 64.0)
 
-_sm90_tanh_cache: dict[int, bool] = {}
+_SM90_TANH_CACHE: dict[int, bool] = {}
 
 
 def _use_sm90_hw_tanh(device: torch.device) -> bool:
@@ -45,11 +45,11 @@ def _use_sm90_hw_tanh(device: torch.device) -> bool:
     if not torch.cuda.is_available():
         return False
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    cached = _sm90_tanh_cache.get(dev_idx)
+    cached = _SM90_TANH_CACHE.get(dev_idx)
     if cached is None:
         major, _ = torch.cuda.get_device_capability(dev_idx)
         cached = major >= 9
-        _sm90_tanh_cache[dev_idx] = cached
+        _SM90_TANH_CACHE[dev_idx] = cached
     return cached
 
 

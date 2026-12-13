@@ -4,7 +4,6 @@ import asyncio
 import functools
 import inspect
 import logging
-import os
 from collections.abc import Callable, Sequence
 from datetime import timedelta
 from typing import Any, NamedTuple
@@ -40,7 +39,7 @@ from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import run_on_rank0_raising_everywhere
 from halo.runtime.filesystem import verify_input_filesystem_sharing, verify_output_filesystem_sharing
 from halo.runtime.process_group import init_distributed
-from halo.runtime.ranks import get_local_rank, has_process_group, is_global_main_process, launcher_global_world_size
+from halo.runtime.ranks import get_local_rank, has_process_group, is_global_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -86,21 +85,11 @@ def _enable_flash_determinism_from_args(parsed: Sequence[Any]) -> None:
         enable_flash_attention_deterministic()
 
 
-def _enable_single_gpu_expandable_segments() -> None:
-    """Set PyTorch's fragmentation guard only for an unconfigured one-process launch."""
-    if launcher_global_world_size() != 1:
-        return
-    if "PYTORCH_ALLOC_CONF" in os.environ or "PYTORCH_CUDA_ALLOC_CONF" in os.environ:
-        return
-    os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
-
-
 def parse_script_args(*dataclass_types: type) -> Any:
     """COLLECTIVE: parse into ``dataclass_types``, returned in order (the instance alone for one type), and tee the
     console into ``output_dir``. The process group comes up before any dataclass is built: constructing a
     TrainingArguments touches ``self.device``, which makes accelerate initialize the default group without
     ``device_id``, costing a ``new_group`` per mesh dim and leaving every barrier to infer its device."""
-    _enable_single_gpu_expandable_segments()
     configure_training_logging()
     init_distributed()
     # Before the first Hub read: a follower reads only the cache its scope's main rank fills.

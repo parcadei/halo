@@ -14,7 +14,6 @@ from torch.autograd.function import once_differentiable
 
 from halo.kernels.fp32_matmul import GEMM_ALIGNMENT, gemm_dtype, mm_fp32
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.kernels.pdl import pdl_launch_kwargs, triton_pdl_enabled
 
 try:
     import triton
@@ -38,9 +37,6 @@ _MAX_CHUNK_ROWS = 4096
 # Restrict fused head to bf16/fp32 (fp16 overflows unnormalized d_w sums and loses mantissa on V~200k probabilities).
 FUSED_CE_DTYPES = (torch.bfloat16, torch.float32)
 
-# Keep potential reuse between the two logit passes for small chunks.
-_LOGITS_STREAMING_BYTES = 32 * 1024**2
-
 
 def _round_down_pow2(value: int) -> int:
     return 1 << (value.bit_length() - 1) if value > 0 else 1
@@ -50,7 +46,7 @@ def _round_down_pow2(value: int) -> int:
 # a ~10-30 ms CUDA driver ``cudaMemGetInfo`` stall on every training step (both when headroom is ample and during
 # steady-state tight-VRAM steps), while still refreshing on genuine allocation shifts (>128 MiB) and staying 100%
 # capture-safe (never querying the driver while a CUDA stream is capturing).
-_cuda_mem_baseline: dict[int, tuple[int, int, int]] = {}
+_CUDA_MEM_BASELINE: dict[int, tuple[int, int, int]] = {}
 _TIGHT_AVAIL_REFRESH_BYTES = _LARGE_CHUNK_BUDGET_BYTES + _LARGE_CHUNK_HEADROOM_BYTES
 _TIGHT_REFRESH_ALLOC_DELTA_BYTES = 128 * 1024 * 1024
 
@@ -60,7 +56,7 @@ def _available_cuda_bytes(device: torch.device) -> int | None:
         return None
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     allocated = torch.cuda.memory_allocated(device)
-    cached = _cuda_mem_baseline.get(dev_idx)
+    cached = _CUDA_MEM_BASELINE.get(dev_idx)
     if cached is not None:
         total_bytes, non_torch, last_tight_alloc = cached
         est_avail = max(0, total_bytes - non_torch - allocated)
@@ -77,7 +73,7 @@ def _available_cuda_bytes(device: torch.device) -> int | None:
     non_torch = max(0, (total_bytes - free_bytes) - reserved)
     avail = free_bytes + max(0, reserved - allocated)
     tight_alloc = allocated if avail < _TIGHT_AVAIL_REFRESH_BYTES else -1
-    _cuda_mem_baseline[dev_idx] = (total_bytes, non_torch, tight_alloc)
+    _CUDA_MEM_BASELINE[dev_idx] = (total_bytes, non_torch, tight_alloc)
     return avail
 
 
@@ -119,7 +115,7 @@ def _block_v(vocab_size: int) -> int:
     return max(128, min(4096, triton.next_power_of_2(max(vocab_size, 1))))
 
 
-_sm90_tanh_cache: dict[int, bool] = {}
+_SM90_TANH_CACHE: dict[int, bool] = {}
 
 
 def _use_sm90_hw_tanh(device: torch.device) -> bool:
@@ -131,11 +127,11 @@ def _use_sm90_hw_tanh(device: torch.device) -> bool:
     if not torch.cuda.is_available():
         return False
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    cached = _sm90_tanh_cache.get(dev_idx)
+    cached = _SM90_TANH_CACHE.get(dev_idx)
     if cached is None:
         major, _ = torch.cuda.get_device_capability(dev_idx)
         cached = major >= 9
-        _sm90_tanh_cache[dev_idx] = cached
+        _SM90_TANH_CACHE[dev_idx] = cached
     return cached
 
 
@@ -210,14 +206,10 @@ if triton is not None:
         WRITE_GRAD: tl.constexpr,
         BLOCK_V: tl.constexpr,
         DIVISIBLE_V: tl.constexpr,
-        LOGITS_EVICTION: tl.constexpr,
         USE_HW_TANH: tl.constexpr,
-        USE_PDL: tl.constexpr = False,
     ):
         log2e: tl.constexpr = 1.4426950408889634
         row_id = tl.program_id(0).to(tl.int64)
-        if USE_PDL:
-            tl.extra.cuda.gdc_wait()
         if row_id < n_rows:
             v_size = tl.multiple_of(vocab_size, 8) if DIVISIBLE_V else vocab_size
             s_logits = tl.multiple_of(stride_logits, 8) if DIVISIBLE_V else stride_logits
@@ -234,7 +226,7 @@ if triton is not None:
                         cols = v_start + tl.arange(0, BLOCK_V)
                         if DIVISIBLE_V:
                             cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
-                        tl.store(row_ptr + cols, zeros, mask=cols < v_size, eviction_policy=LOGITS_EVICTION)
+                        tl.store(row_ptr + cols, zeros, mask=cols < v_size)
             else:
                 row_max = float("-inf")
                 row_sum_exp = 0.0
@@ -244,7 +236,7 @@ if triton is not None:
                     if DIVISIBLE_V:
                         cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
                     mask = cols < v_size
-                    z = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy=LOGITS_EVICTION).to(tl.float32)
+                    z = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
                     if HAS_SOFTCAP:
                         y = softcap * _fast_tanh(z * mult_over_cap, USE_HW_TANH)
                     elif HAS_SCALE:
@@ -290,9 +282,7 @@ if triton is not None:
                         if DIVISIBLE_V:
                             cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
                         mask = cols < v_size
-                        z = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy=LOGITS_EVICTION).to(
-                            tl.float32
-                        )
+                        z = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
                         if HAS_SOFTCAP:
                             t = _fast_tanh(z * mult_over_cap, USE_HW_TANH)
                             y = softcap * t
@@ -311,10 +301,7 @@ if triton is not None:
                             row_ptr + cols,
                             d_z.to(logits_ptr.dtype.element_ty),
                             mask=mask,
-                            eviction_policy=LOGITS_EVICTION,
                         )
-        if USE_PDL:
-            tl.extra.cuda.gdc_launch_dependents()
 
 
 def _chunk_softcap_ce_eager(
@@ -373,11 +360,8 @@ def _chunk_softcap_ce_triton(
     softcap: float | None,
     ignore_index: int,
     write_grad: bool,
-    logits_eviction: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     cur_c, vocab_size = logits_slice.shape
-    if logits_eviction is None:
-        logits_eviction = "evict_first" if logits_slice.nbytes > _LOGITS_STREAMING_BYTES else ""
     mult = 1.0 if logit_scale is None else float(logit_scale)
     cap = 1.0 if softcap is None else float(softcap)
     mult_over_cap = mult / cap if softcap is not None else mult
@@ -385,8 +369,6 @@ def _chunk_softcap_ce_triton(
     num_warps = 8 if block_v >= 2048 else 4
     divisible_v = vocab_size % 8 == 0 and logits_slice.stride(0) % 8 == 0 and logits_slice.data_ptr() % 16 == 0
     use_hw_tanh = _use_sm90_hw_tanh(logits_slice.device)
-    use_pdl = triton_pdl_enabled(logits_slice.device)
-    pdl = pdl_launch_kwargs(use_pdl)
     _chunk_softcap_ce_kernel[(cur_c,)](
         logits_slice,
         targets_slice,
@@ -405,11 +387,8 @@ def _chunk_softcap_ce_triton(
         WRITE_GRAD=write_grad,
         BLOCK_V=block_v,
         DIVISIBLE_V=divisible_v,
-        LOGITS_EVICTION=logits_eviction,
         USE_HW_TANH=use_hw_tanh,
-        USE_PDL=use_pdl,
         num_warps=num_warps,
-        **pdl,
     )
     return (
         row_losses[:cur_c].sum(),
@@ -747,16 +726,14 @@ def warm_softcap_cross_entropy_kernels(
     row_correct = torch.empty((2,), device=device, dtype=torch.int32)
     row_valid = torch.empty((2,), device=device, dtype=torch.int32)
     for write_grad in (True, False):
-        for logits_eviction in ("", "evict_first"):
-            _chunk_softcap_ce_triton(
-                logits,
-                targets,
-                row_losses,
-                row_correct,
-                row_valid,
-                logit_scale=logit_scale,
-                softcap=softcap,
-                ignore_index=ignore_index,
-                write_grad=write_grad,
-                logits_eviction=logits_eviction,
-            )
+        _chunk_softcap_ce_triton(
+            logits,
+            targets,
+            row_losses,
+            row_correct,
+            row_valid,
+            logit_scale=logit_scale,
+            softcap=softcap,
+            ignore_index=ignore_index,
+            write_grad=write_grad,
+        )

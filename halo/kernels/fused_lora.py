@@ -1,13 +1,20 @@
-"""Fused LoRA linears and packed multi-projection LoRA for PEFT modules."""
+"""Zero-cast fused LoRA linear and packed multi-projection LoRA for PEFT ``LoraLinear`` modules.
+
+Keeps activations and dropout in the base compute dtype, caches low-rank adapter casts across forward and backward,
+packs sibling frozen base weights into contiguous storage with zero extra VRAM (preserving exact ``state_dict`` views),
+routes all base and LoRA GEMMs through Hopper cuBLAS WGMMA (using batched ``bmm``/``baddbmm`` and ``beta=0, alpha=s``
+epilogues to eliminate separate scaling launches), and uses pure-bandwidth 1-bit-packed multi-branch dropout + in-place
+``masked_scale_add`` Triton kernels (reading shared ``x`` and ``dX`` once, 8x smaller bitmasks, and zero masks on
+no-grad passes). Transparently falls back on unsupported adapters, DTensors, unfrozen weights, or hooks."""
 
 from __future__ import annotations
 
 import contextlib
 import logging
 import math
+import os
 import sys
 import threading
-from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -15,18 +22,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
-from halo.env import env_str
-from halo.kernels.checkpoint_regions import active_tape_sac_region
 from halo.kernels.fp32_matmul import bmm_fp32, mm_fp32
-from halo.kernels.lowp.sm90_fp8_lora import (
-    FrozenFp8Weight,
-    blockwise_fp8_lora_ready,
-    is_offloaded_fp8_lora_weight,
-    resolve_sm90_fp8_frozen_weight,
-    sm90_fp8_frozen_base_mm,
-    try_blockwise_fp8_lora,
-    warm_sm90_fp8_lora_kernels,
-)
+from halo.models.tape_sac import active_tape_sac_region
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +44,6 @@ _TENSOR_CORE_DTYPES = (torch.bfloat16, torch.float16)
 _LORA_LINEAR_TYPES: tuple[type, ...] = (_PeftLoraLinear,) if _PeftLoraLinear is not None else ()
 _NULL_CTX = contextlib.nullcontext()
 _FAST_CACHE_ATTR = "_halo_lora_fast_cache"
-_INVALID_ADAPTER = object()
 
 # Pure-bandwidth 1D dropout & masked_scale_add launch geometry: 256 threads (8 warps), 2 lanes = 16 contiguous elements
 # per thread (2x 128-bit LDG.E.128/STG.E.128 on bf16/fp16 for HBM/ALU overlap, 7-round Philox4x32-7 per 8 elements via
@@ -86,9 +82,9 @@ _SC_MAX_RANK = 128
 
 _graph_seed_tls = threading.local()
 # Cached per-(dev_idx, dtype, K, R, B) strategy tuple: (use_zero_drop_fwd_da, use_fused_dx).
-_lora_strategy_cache: dict[tuple[int, torch.dtype, int, int, int], tuple[bool, bool]] = {}
+_LORA_STRATEGY_CACHE: dict[tuple[int, torch.dtype, int, int, int], tuple[bool, bool]] = {}
 # Cached per-(dev_idx, dtype, R, B) empirical winner from live head-to-head TC-RegMask vs 1-bit+cuBLAS parity+timing gate.
-_tc_regmask_decision_cache: dict[tuple[int, torch.dtype, int, int], bool] = {}
+_TC_REGMASK_DECISION_CACHE: dict[tuple[int, torch.dtype, int, int], bool] = {}
 
 
 @contextlib.contextmanager
@@ -121,12 +117,12 @@ def _lora_zero_drop_env_mode() -> str:
     # Default off: live H200 SM90 A/B benchmarks measured cuBLAS batched GEMM + 1-bit pure-bandwidth dropout/add
     # at 1.5x-6.2x faster than fused Philox-LoRA across all 3 Glimmer projections (qkv_3b 0.337 vs 2.092ms,
     # gate_up_2b 0.251 vs 0.672ms, down_1b 0.447 vs 1.248ms). Opt in via HALO_LORA_ZERO_DROP=1|dx_only|auto.
-    return env_str("HALO_LORA_ZERO_DROP", "0").strip().lower()
+    return os.environ.get("HALO_LORA_ZERO_DROP", "0").strip().lower()
 
 
 def _tc_regmask_lora_env_mode() -> str:
     """Mode for Coalesced Tensor-Core Register-Mask Fused LoRA (``HALO_LORA_TC_REGMASK``, default ``"1"`` = auto-gated)."""
-    return env_str("HALO_LORA_TC_REGMASK", "1").strip().lower()
+    return os.environ.get("HALO_LORA_TC_REGMASK", "1").strip().lower()
 
 
 def tc_regmask_lora_enabled() -> bool:
@@ -160,7 +156,7 @@ def _can_use_tc_regmask_lora(
 
 def sparse_complement_lora_enabled() -> bool:
     """Opt-in switch for Sparse-Complement LoRA dropout (``HALO_LORA_SPARSE_COMPLEMENT``, disabled by default)."""
-    raw = env_str("HALO_LORA_SPARSE_COMPLEMENT", "0").strip().lower()
+    raw = os.environ.get("HALO_LORA_SPARSE_COMPLEMENT", "0").strip().lower()
     return raw in ("1", "true", "on", "yes")
 
 
@@ -243,131 +239,111 @@ def _resolve_compute_dtype(x: torch.Tensor, base_weight: torch.Tensor) -> torch.
     return base_weight.dtype
 
 
-def _has_hooks_or_forward_override(module: nn.Module) -> bool:
-    return _has_module_hooks(module) or "forward" in module.__dict__
-
-
-def _resolve_active_lora_adapter(module: nn.Module) -> Any:
+def _resolve_fusable_lora(
+    module: nn.Module, x: torch.Tensor
+) -> tuple[nn.Linear, nn.Linear, nn.Linear, float, float, bool, torch.dtype] | None:
     if type(module) not in _LORA_LINEAR_TYPES:
-        return _INVALID_ADAPTER
-    if _has_hooks_or_forward_override(module):
-        return _INVALID_ADAPTER
+        return None
+    if (
+        module._forward_pre_hooks
+        or module._forward_hooks
+        or module._backward_pre_hooks
+        or module._backward_hooks
+        or "forward" in module.__dict__
+    ):
+        return None
     if getattr(module, "disable_adapters", False) or getattr(module, "merged", False):
-        return _INVALID_ADAPTER
+        return None
     if getattr(module, "fan_in_fan_out", False):
-        return _INVALID_ADAPTER
+        return None
 
     active_adapters = getattr(module, "active_adapters", ())
     if len(active_adapters) != 1:
-        return _INVALID_ADAPTER
+        return None
     adapter = active_adapters[0]
     merged_adapters = getattr(module, "merged_adapters", ())
     if merged_adapters and adapter in merged_adapters:
-        return _INVALID_ADAPTER
+        return None
     lora_variant = getattr(module, "lora_variant", None)
     if lora_variant and adapter in lora_variant:
-        return _INVALID_ADAPTER
+        return None
     lora_mag = getattr(module, "lora_magnitude_vector", None)
     if lora_mag and adapter in lora_mag:
-        return _INVALID_ADAPTER
-    return adapter
+        return None
 
-
-def _fast_cache_modules_valid(
-    module: nn.Module,
-    adapter: Any,
-    base_layer: nn.Linear,
-    lora_a: nn.Linear,
-    lora_b: nn.Linear,
-    dropout: nn.Module,
-    scaling: float,
-) -> bool:
-    return (
-        getattr(module, "base_layer", None) is base_layer
-        and module.lora_A._modules.get(adapter) is lora_a
-        and module.lora_B._modules.get(adapter) is lora_b
-        and module.lora_dropout._modules.get(adapter) is dropout
-        and module.scaling.get(adapter) == scaling
-        and not _has_hooks_or_forward_override(base_layer)
-        and not _has_hooks_or_forward_override(lora_a)
-        and not _has_hooks_or_forward_override(lora_b)
-        and not _has_hooks_or_forward_override(dropout)
-    )
-
-
-def _validate_lora_tensors(
-    x: torch.Tensor,
-    base_layer: nn.Linear,
-    lora_a: nn.Linear,
-    lora_b: nn.Linear,
-    expected_shapes: tuple[int, int, int] | None = None,
-) -> tuple[int, int, int] | None:
-    base_w = base_layer.weight
-    base_b = base_layer.bias
-    a_w = lora_a.weight
-    b_w = lora_b.weight
-    if base_w.requires_grad or lora_a.bias is not None or lora_b.bias is not None:
-        return None
-    if base_b is not None and (base_b.requires_grad or hasattr(base_b, "to_local")):
-        return None
-    if hasattr(x, "to_local") or hasattr(base_w, "to_local") or hasattr(a_w, "to_local") or hasattr(b_w, "to_local"):
-        return None
-    if x.ndim < 2 or x.dtype not in _FUSED_DTYPES or a_w.dtype not in _FUSED_DTYPES or b_w.dtype not in _FUSED_DTYPES:
-        return None
-    if base_w.device != x.device or a_w.device != x.device or b_w.device != x.device:
-        return None
-    if base_b is not None and (base_b.device != x.device or base_b.dtype not in _FUSED_DTYPES):
-        return None
-    if not x.is_cuda and x.dtype != base_w.dtype:
-        return None
-    if expected_shapes is not None:
-        in_features, out_features, rank = expected_shapes
+    # Fast-path structural cache: skips repeated ModuleDict/type/shape lookups once validated, while still verifying
+    # all dynamic flags, parameter identities, hooks, and input tensor invariants on every call.
+    cache = getattr(module, _FAST_CACHE_ATTR, None)
+    if cache is not None and cache[0] == adapter:
+        _, base_layer, lora_a, lora_b, dropout, is_dropout_mod, scaling, in_features, out_features, rank = cache
+        base_w = base_layer.weight
+        base_b = base_layer.bias
+        a_w = lora_a.weight
+        b_w = lora_b.weight
         if (
-            x.shape[-1] != in_features
-            or base_w.shape != (out_features, in_features)
-            or a_w.shape != (rank, in_features)
-            or b_w.shape != (out_features, rank)
+            getattr(module, "base_layer", None) is base_layer
+            and module.lora_A._modules.get(adapter) is lora_a
+            and module.lora_B._modules.get(adapter) is lora_b
+            and module.lora_dropout._modules.get(adapter) is dropout
+            and module.scaling.get(adapter) == scaling
+            and not (
+                base_layer._forward_pre_hooks
+                or base_layer._forward_hooks
+                or base_layer._backward_pre_hooks
+                or base_layer._backward_hooks
+                or "forward" in base_layer.__dict__
+                or lora_a._forward_pre_hooks
+                or lora_a._forward_hooks
+                or lora_a._backward_pre_hooks
+                or lora_a._backward_hooks
+                or "forward" in lora_a.__dict__
+                or lora_b._forward_pre_hooks
+                or lora_b._forward_hooks
+                or lora_b._backward_pre_hooks
+                or lora_b._backward_hooks
+                or "forward" in lora_b.__dict__
+                or dropout._forward_pre_hooks
+                or dropout._forward_hooks
+                or dropout._backward_pre_hooks
+                or dropout._backward_hooks
+                or "forward" in dropout.__dict__
+            )
+            and not base_w.requires_grad
+            and (base_b is None or (not base_b.requires_grad and not hasattr(base_b, "to_local")))
+            and lora_a.bias is None
+            and lora_b.bias is None
+            and not hasattr(x, "to_local")
+            and not hasattr(base_w, "to_local")
+            and not hasattr(a_w, "to_local")
+            and not hasattr(b_w, "to_local")
+            and x.ndim >= 2
+            and x.shape[-1] == in_features
+            and base_w.shape == (out_features, in_features)
+            and a_w.shape == (rank, in_features)
+            and b_w.shape == (out_features, rank)
+            and x.dtype in _FUSED_DTYPES
+            and base_w.device == x.device
+            and (base_b is None or (base_b.device == x.device and base_b.dtype in _FUSED_DTYPES))
+            and a_w.device == x.device
+            and b_w.device == x.device
+            and a_w.dtype in _FUSED_DTYPES
+            and b_w.dtype in _FUSED_DTYPES
+            and (x.is_cuda or x.dtype == base_w.dtype)
         ):
-            return None
-        return expected_shapes
-    out_features, in_features = base_w.shape
-    rank = a_w.shape[0]
-    if x.shape[-1] != in_features or a_w.shape[1] != in_features or b_w.shape != (out_features, rank):
-        return None
-    return in_features, out_features, rank
+            if is_dropout_mod:
+                dropout_p = float(dropout.p)
+                if not 0.0 <= dropout_p < 1.0:
+                    return None
+                drop_training = bool(dropout.training)
+            else:
+                dropout_p = 0.0
+                drop_training = False
+            compute_dtype = _resolve_compute_dtype(x, base_w)
+            if compute_dtype is None:
+                return None
+            return base_layer, lora_a, lora_b, scaling, dropout_p, drop_training, compute_dtype
+        setattr(module, _FAST_CACHE_ATTR, None)
 
-
-def _try_resolve_cached_lora(
-    module: nn.Module,
-    adapter: Any,
-    cache: tuple[Any, ...],
-    x: torch.Tensor,
-) -> tuple[bool, tuple[nn.Linear, nn.Linear, nn.Linear, float, float, bool, torch.dtype] | None]:
-    _, base_layer, lora_a, lora_b, dropout, is_dropout_mod, scaling, in_features, out_features, rank = cache
-    if (
-        _fast_cache_modules_valid(module, adapter, base_layer, lora_a, lora_b, dropout, scaling)
-        and _validate_lora_tensors(x, base_layer, lora_a, lora_b, expected_shapes=(in_features, out_features, rank))
-        is not None
-    ):
-        if is_dropout_mod:
-            dropout_p = float(dropout.p)
-            if not 0.0 <= dropout_p < 1.0:
-                return True, None
-            drop_training = bool(dropout.training)
-        else:
-            dropout_p = 0.0
-            drop_training = False
-        compute_dtype = _resolve_compute_dtype(x, base_layer.weight)
-        if compute_dtype is None:
-            return True, None
-        return True, (base_layer, lora_a, lora_b, scaling, dropout_p, drop_training, compute_dtype)
-    setattr(module, _FAST_CACHE_ATTR, None)
-    return False, None
-
-
-def _resolve_lora_submodules(
-    module: nn.Module, adapter: Any
-) -> tuple[nn.Linear, nn.Linear, nn.Linear, nn.Module, bool, float, bool, Any, Any] | None:
     lora_a_map = getattr(module, "lora_A", None)
     lora_b_map = getattr(module, "lora_B", None)
     dropout_map = getattr(module, "lora_dropout", None)
@@ -385,7 +361,7 @@ def _resolve_lora_submodules(
         return None
 
     base_layer = module.get_base_layer() if hasattr(module, "get_base_layer") else getattr(module, "base_layer", None)
-    if type(base_layer) is not nn.Linear or _has_hooks_or_forward_override(base_layer):
+    if type(base_layer) is not nn.Linear or "forward" in base_layer.__dict__ or _has_module_hooks(base_layer):
         return None
     if base_layer.weight.requires_grad:
         return None
@@ -395,13 +371,13 @@ def _resolve_lora_submodules(
     lora_a = lora_a_map[adapter]
     lora_b = lora_b_map[adapter]
     dropout = dropout_map[adapter]
-    if type(lora_a) is not nn.Linear or _has_hooks_or_forward_override(lora_a):
+    if type(lora_a) is not nn.Linear or "forward" in lora_a.__dict__ or _has_module_hooks(lora_a):
         return None
-    if type(lora_b) is not nn.Linear or _has_hooks_or_forward_override(lora_b):
+    if type(lora_b) is not nn.Linear or "forward" in lora_b.__dict__ or _has_module_hooks(lora_b):
         return None
     if lora_a.bias is not None or lora_b.bias is not None:
         return None
-    if _has_hooks_or_forward_override(dropout):
+    if "forward" in dropout.__dict__ or _has_module_hooks(dropout):
         return None
 
     if type(dropout) is nn.Identity:
@@ -417,33 +393,40 @@ def _resolve_lora_submodules(
     else:
         return None
 
-    return base_layer, lora_a, lora_b, dropout, is_dropout_mod, dropout_p, drop_training, lora_a_map, scaling_map
-
-
-def _resolve_fusable_lora(
-    module: nn.Module, x: torch.Tensor
-) -> tuple[nn.Linear, nn.Linear, nn.Linear, float, float, bool, torch.dtype] | None:
-    adapter = _resolve_active_lora_adapter(module)
-    if adapter is _INVALID_ADAPTER:
+    if (
+        hasattr(x, "to_local")
+        or hasattr(base_layer.weight, "to_local")
+        or (base_layer.bias is not None and hasattr(base_layer.bias, "to_local"))
+        or hasattr(lora_a.weight, "to_local")
+        or hasattr(lora_b.weight, "to_local")
+    ):
         return None
 
-    # Fast-path structural cache: skips repeated ModuleDict/type/shape lookups once validated, while still verifying
-    # all dynamic flags, parameter identities, hooks, and input tensor invariants on every call.
-    cache = getattr(module, _FAST_CACHE_ATTR, None)
-    if cache is not None and cache[0] == adapter:
-        hit, result = _try_resolve_cached_lora(module, adapter, cache, x)
-        if hit:
-            return result
-
-    submodules = _resolve_lora_submodules(module, adapter)
-    if submodules is None:
+    if x.ndim < 2 or x.dtype not in _FUSED_DTYPES:
         return None
-    base_layer, lora_a, lora_b, dropout, is_dropout_mod, dropout_p, drop_training, lora_a_map, scaling_map = submodules
-
-    shapes = _validate_lora_tensors(x, base_layer, lora_a, lora_b)
-    if shapes is None:
+    if (
+        base_layer.weight.device != x.device
+        or (
+            base_layer.bias is not None
+            and (base_layer.bias.device != x.device or base_layer.bias.dtype not in _FUSED_DTYPES)
+        )
+        or lora_a.weight.device != x.device
+        or lora_b.weight.device != x.device
+        or lora_a.weight.dtype not in _FUSED_DTYPES
+        or lora_b.weight.dtype not in _FUSED_DTYPES
+    ):
         return None
-    in_features, out_features, rank = shapes
+    if not x.is_cuda and x.dtype != base_layer.weight.dtype:
+        return None
+
+    out_features, in_features = base_layer.weight.shape
+    rank = lora_a.weight.shape[0]
+    if (
+        x.shape[-1] != in_features
+        or lora_a.weight.shape[1] != in_features
+        or lora_b.weight.shape != (out_features, rank)
+    ):
+        return None
 
     compute_dtype = _resolve_compute_dtype(x, base_layer.weight)
     if compute_dtype is None:
@@ -466,7 +449,7 @@ def _resolve_frozen_plain_linear(module: nn.Module, x: torch.Tensor) -> tuple[nn
     b = module.bias
     if (
         w.requires_grad
-        or (type(w) is not nn.Parameter and not is_offloaded_fp8_lora_weight(w))
+        or type(w) is not nn.Parameter
         or hasattr(w, "to_local")
         or hasattr(x, "to_local")
         or (b is not None and (b.requires_grad or type(b) is not nn.Parameter or hasattr(b, "to_local")))
@@ -2700,7 +2683,7 @@ def _select_tc_regmask_lora(
         return False
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     key = (dev_idx, dtype, int(rank), int(n_branches))
-    cached = _tc_regmask_decision_cache.get(key)
+    cached = _TC_REGMASK_DECISION_CACHE.get(key)
     if cached is not None:
         return cached
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
@@ -2749,7 +2732,7 @@ def _select_tc_regmask_lora(
                     n_branches,
                     dtype,
                 )
-                _tc_regmask_decision_cache[key] = False
+                _TC_REGMASK_DECISION_CACHE[key] = False
                 return False
 
             # Step B: Head-to-head CUDA-event micro-benchmark on representative Muse shape.
@@ -2802,7 +2785,7 @@ def _select_tc_regmask_lora(
     except Exception as exc:
         logger.debug("LoRA TC-RegMask probe skipped (%s: %s); using 1bit+cuBLAS.", type(exc).__name__, exc)
         decision = False
-    _tc_regmask_decision_cache[key] = decision
+    _TC_REGMASK_DECISION_CACHE[key] = decision
     return decision
 
 
@@ -3578,7 +3561,7 @@ def _select_lora_dropout_strategy(
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     in_features = int(x_2d.shape[1])
     key = (dev_idx, x_2d.dtype, in_features, int(rank), int(n_branches))
-    cached = _lora_strategy_cache.get(key)
+    cached = _LORA_STRATEGY_CACHE.get(key)
     if cached is not None:
         return cached
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
@@ -3642,7 +3625,7 @@ def _select_lora_dropout_strategy(
             )
     except Exception:
         decision = (False, False)
-    _lora_strategy_cache[key] = decision
+    _LORA_STRATEGY_CACHE[key] = decision
     return decision
 
 
@@ -3772,7 +3755,6 @@ def _fused_lora_linear_no_grad(
     dropout_p: float,
     training: bool,
     compute_dtype: torch.dtype,
-    fp8_plan: tuple[FrozenFp8Weight, bool, bool] | None = None,
 ) -> torch.Tensor:
     """Direct no-grad forward (skips autograd node creation and allocates zero dropout masks, including during Pass 1
     of ``use_reentrant=True`` activation checkpointing while consuming identical RNG draws to Pass 2)."""
@@ -3785,24 +3767,12 @@ def _fused_lora_linear_no_grad(
 
     with _no_autocast(x.device.type):
         x_2d = _as_contiguous_2d(x, n_rows, in_features, compute_dtype)
+        base_w_c = base_w if base_w.dtype == compute_dtype else base_w.to(compute_dtype)
+        base_b_c = None if base_b is None else (base_b if base_b.dtype == compute_dtype else base_b.to(compute_dtype))
         a_c = lora_a_w if lora_a_w.dtype == compute_dtype else lora_a_w.to(compute_dtype)
         b_c = lora_b_w if lora_b_w.dtype == compute_dtype else lora_b_w.to(compute_dtype)
 
-        if fp8_plan is not None and base_b is None:
-            frozen, _, use_fast_accum = fp8_plan
-            out_2d = sm90_fp8_frozen_base_mm(
-                x_2d,
-                frozen.w_fp8_row,
-                frozen.scale_row,
-                out_dtype=compute_dtype,
-                use_fast_accum=use_fast_accum,
-            )
-        else:
-            base_w_c = base_w if base_w.dtype == compute_dtype else base_w.to(compute_dtype)
-            base_b_c = (
-                None if base_b is None else (base_b if base_b.dtype == compute_dtype else base_b.to(compute_dtype))
-            )
-            out_2d = F.linear(x_2d, base_w_c, base_b_c)
+        out_2d = F.linear(x_2d, base_w_c, base_b_c)
         if training and dropout_p > 0.0:
             if _can_use_tc_regmask_lora(x_2d, [dropout_p], a_c.shape[0], 1) and _select_tc_regmask_lora(
                 x_2d.device, x_2d.dtype, a_c.shape[0], 1
@@ -3842,7 +3812,6 @@ class _FusedLoraLinear(torch.autograd.Function):
         dropout_p: float,
         training: bool,
         compute_dtype: torch.dtype,
-        fp8_plan: tuple[FrozenFp8Weight, bool, bool] | None = None,
     ) -> torch.Tensor:
         if ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
             raise RuntimeError("_FusedLoraLinear requires frozen base_layer parameters.")
@@ -3868,42 +3837,25 @@ class _FusedLoraLinear(torch.autograd.Function):
         ctx.sc_mode = False
         ctx.sc_seeds = ()
         ctx.use_fused_dx = False
-        ctx.fp8_fast_accum = True
 
         if n_rows == 0:
-            ctx.save_for_backward(None, None, None, base_w, lora_a_w, lora_b_w, None, None)
+            ctx.save_for_backward(None, None, None, base_w, lora_a_w, lora_b_w)
             return torch.empty((*orig_shape[:-1], out_features), device=device, dtype=compute_dtype)
 
         needs_x = ctx.needs_input_grad[0]
         needs_a = ctx.needs_input_grad[3]
         needs_b = ctx.needs_input_grad[4]
 
-        fp8_w_col: torch.Tensor | None = None
-        fp8_scale_col: torch.Tensor | None = None
         with _no_autocast(device.type):
             x_2d = _as_contiguous_2d(x, n_rows, in_features, compute_dtype)
             base_w_c = base_w if base_w.dtype == compute_dtype else base_w.to(compute_dtype)
+            base_b_c = (
+                None if base_b is None else (base_b if base_b.dtype == compute_dtype else base_b.to(compute_dtype))
+            )
             a_c = lora_a_w if lora_a_w.dtype == compute_dtype else lora_a_w.to(compute_dtype)
             b_c = lora_b_w if lora_b_w.dtype == compute_dtype else lora_b_w.to(compute_dtype)
 
-            if fp8_plan is not None and base_b is None:
-                frozen, use_fp8_bwd, use_fast_accum = fp8_plan
-                out_2d = sm90_fp8_frozen_base_mm(
-                    x_2d,
-                    frozen.w_fp8_row,
-                    frozen.scale_row,
-                    out_dtype=compute_dtype,
-                    use_fast_accum=use_fast_accum,
-                )
-                ctx.fp8_fast_accum = use_fast_accum
-                if use_fp8_bwd and frozen.w_fp8_col is not None and frozen.scale_col is not None:
-                    fp8_w_col = frozen.w_fp8_col
-                    fp8_scale_col = frozen.scale_col
-            else:
-                base_b_c = (
-                    None if base_b is None else (base_b if base_b.dtype == compute_dtype else base_b.to(compute_dtype))
-                )
-                out_2d = F.linear(x_2d, base_w_c, base_b_c)
+            out_2d = F.linear(x_2d, base_w_c, base_b_c)
 
             use_dropout = training and dropout_p > 0.0
             mask_batched: torch.Tensor | None = None
@@ -4002,20 +3954,20 @@ class _FusedLoraLinear(torch.autograd.Function):
             )
             else None
         )
-        ctx.save_for_backward(save_x, save_h, save_mask, base_w_c, a_saved, b_c, fp8_w_col, fp8_scale_col)
+        ctx.save_for_backward(save_x, save_h, save_mask, base_w_c, a_saved, b_c)
         return out_2d.view(*orig_shape[:-1], out_features)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        x_saved, h, mask_batched, base_w_c, a_c, b_c, fp8_w_col, fp8_scale_col = ctx.saved_tensors
+        x_saved, h, mask_batched, base_w_c, a_c, b_c = ctx.saved_tensors
         needs_x, _, _, needs_a, needs_b = ctx.needs_input_grad[:5]
 
         if ctx.empty:
             d_x = torch.zeros(ctx.orig_shape, device=base_w_c.device, dtype=ctx.x_dtype) if needs_x else None
             d_a = torch.zeros(a_c.shape, device=a_c.device, dtype=ctx.a_dtype) if needs_a else None
             d_b = torch.zeros(b_c.shape, device=b_c.device, dtype=ctx.b_dtype) if needs_b else None
-            return d_x, None, None, d_a, d_b, None, None, None, None, None
+            return d_x, None, None, d_a, d_b, None, None, None, None
 
         compute_dtype = ctx.compute_dtype
         scaling = ctx.scaling
@@ -4067,16 +4019,7 @@ class _FusedLoraLinear(torch.autograd.Function):
 
             d_x: torch.Tensor | None = None
             if needs_x:
-                if fp8_w_col is not None and fp8_scale_col is not None:
-                    d_x_2d = sm90_fp8_frozen_base_mm(
-                        d_out_2d,
-                        fp8_w_col,
-                        fp8_scale_col,
-                        out_dtype=compute_dtype,
-                        use_fast_accum=ctx.fp8_fast_accum,
-                    )
-                else:
-                    d_x_2d = torch.mm(d_out_2d, base_w_c)
+                d_x_2d = torch.mm(d_out_2d, base_w_c)
                 if ctx.tc_regmask_mode:
                     eff_scale = scaling / (1.0 - ctx.dropout_p)
                     _triton_tc_regmask_lora_dx_bwd(
@@ -4115,7 +4058,7 @@ class _FusedLoraLinear(torch.autograd.Function):
                     torch.addmm(d_x_2d, d_h, a_c, beta=1.0, alpha=scaling, out=d_x_2d)
                 d_x = (d_x_2d if d_x_2d.dtype == ctx.x_dtype else d_x_2d.to(ctx.x_dtype)).view(ctx.orig_shape)
 
-        return d_x, None, None, d_a, d_b, None, None, None, None, None
+        return d_x, None, None, d_a, d_b, None, None, None, None
 
 
 def _chunk_indices(indices: list[int], max_group: int = _MAX_DROPOUT_BRANCHES) -> list[list[int]]:
@@ -4131,7 +4074,6 @@ def _fused_packed_lora_no_grad(
     compute_dtype: torch.dtype,
     return_packed: bool,
     lora_weights: tuple[torch.Tensor, ...],
-    fp8_plan: tuple[FrozenFp8Weight, bool, bool] | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
     """Direct no-grad packed forward (skips autograd node creation and allocates zero dropout masks, including during
     Pass 1 of ``use_reentrant=True`` activation checkpointing while matching Pass 2 RNG draws)."""
@@ -4154,23 +4096,11 @@ def _fused_packed_lora_no_grad(
 
     with _no_autocast(x.device.type):
         x_2d = _as_contiguous_2d(x, n_rows, in_features, compute_dtype)
-        if fp8_plan is not None and packed_b is None:
-            frozen, _, use_fast_accum = fp8_plan
-            out_2d = sm90_fp8_frozen_base_mm(
-                x_2d,
-                frozen.w_fp8_row,
-                frozen.scale_row,
-                out_dtype=compute_dtype,
-                use_fast_accum=use_fast_accum,
-            )
-        else:
-            packed_w_c = packed_w if packed_w.dtype == compute_dtype else packed_w.to(compute_dtype)
-            packed_b_c = (
-                None
-                if packed_b is None
-                else (packed_b if packed_b.dtype == compute_dtype else packed_b.to(compute_dtype))
-            )
-            out_2d = F.linear(x_2d, packed_w_c, packed_b_c)
+        packed_w_c = packed_w if packed_w.dtype == compute_dtype else packed_w.to(compute_dtype)
+        packed_b_c = (
+            None if packed_b is None else (packed_b if packed_b.dtype == compute_dtype else packed_b.to(compute_dtype))
+        )
+        out_2d = F.linear(x_2d, packed_w_c, packed_b_c)
 
         if n_lora > 0:
             a_cs = [
@@ -4263,347 +4193,6 @@ def _fused_packed_lora_no_grad(
     return tuple(slices)
 
 
-@dataclass(frozen=True, slots=True)
-class _PackedDropGroupResult:
-    saved_x_drop: torch.Tensor | None
-    saved_mask: torch.Tensor | None
-    saved_a: torch.Tensor | None
-    is_bitmask: bool
-    zero_mode: bool
-    tc_mode: bool
-    tc_salt: int
-    sc_mode: bool
-    sc_seeds: tuple[int, ...]
-    use_fused_dx: bool
-    zero_drop_needs_a: bool
-
-
-def _slice_packed_output(
-    out_nd: torch.Tensor, out_widths: tuple[int, ...], return_packed: bool
-) -> torch.Tensor | tuple[torch.Tensor, ...]:
-    if return_packed:
-        return out_nd
-    slices = []
-    off = 0
-    for width in out_widths:
-        slices.append(out_nd[..., off : off + width])
-        off += width
-    return tuple(slices)
-
-
-def _run_packed_base_projection(
-    x_2d: torch.Tensor,
-    packed_w_c: torch.Tensor,
-    packed_b: torch.Tensor | None,
-    compute_dtype: torch.dtype,
-    fp8_plan: tuple[FrozenFp8Weight, bool, bool] | None,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, bool]:
-    # One fat Hopper WGMMA (or SM90 pre-quantized FP8) base projection across all sibling outputs.
-    if fp8_plan is not None and packed_b is None:
-        frozen, use_fp8_bwd, use_fast_accum = fp8_plan
-        out_2d = sm90_fp8_frozen_base_mm(
-            x_2d,
-            frozen.w_fp8_row,
-            frozen.scale_row,
-            out_dtype=compute_dtype,
-            use_fast_accum=use_fast_accum,
-        )
-        if use_fp8_bwd and frozen.w_fp8_col is not None and frozen.scale_col is not None:
-            return out_2d, frozen.w_fp8_col, frozen.scale_col, use_fast_accum
-        return out_2d, None, None, use_fast_accum
-
-    packed_b_c = (
-        None if packed_b is None else (packed_b if packed_b.dtype == compute_dtype else packed_b.to(compute_dtype))
-    )
-    return F.linear(x_2d, packed_w_c, packed_b_c), None, None, True
-
-
-def _run_packed_nodrop_lora_a(
-    x_2d: torch.Tensor,
-    a_cs: list[torch.Tensor],
-    nodrop_idx: list[int],
-    ranks: tuple[int, ...],
-    h_list: list[torch.Tensor],
-) -> None:
-    # Non-dropout branches share x_2d -> pack low-rank A along rank for one cuBLAS WGMMA GEMM.
-    if len(nodrop_idx) == 1:
-        j = nodrop_idx[0]
-        h_list[j] = torch.mm(x_2d, a_cs[j].t())
-    elif len(nodrop_idx) >= 2:
-        a_cat = torch.cat([a_cs[j] for j in nodrop_idx], dim=0)
-        h_cat = torch.mm(x_2d, a_cat.t())
-        r_off = 0
-        for j in nodrop_idx:
-            rj = ranks[j]
-            h_list[j] = h_cat[:, r_off : r_off + rj].contiguous()
-            r_off += rj
-
-
-def _run_packed_drop_group_tc(
-    x_2d: torch.Tensor,
-    a_cs: list[torch.Tensor],
-    grp: tuple[int, ...],
-    drop_ps_list: list[float],
-    *,
-    needs_x: bool,
-    grp_needs_a: bool,
-    region: Any,
-    h_list: list[torch.Tensor],
-    bundled_in_a_group: list[bool],
-) -> _PackedDropGroupResult:
-    a_b = a_cs[grp[0]].unsqueeze(0) if len(grp) == 1 else torch.stack([a_cs[j] for j in grp], dim=0)
-    h_b, tc_salt, tc_gpu_seed = _triton_tc_regmask_lora_fwd(x_2d, a_b, drop_ps_list)
-    for k, j in enumerate(grp):
-        h_list[j] = h_b[k]
-        if len(grp) >= 2:
-            bundled_in_a_group[j] = True
-    if grp_needs_a and region is not None and region.dry_run and region.is_registered(x_2d):
-        region.record_dry_run_saved(x_2d)
-    return _PackedDropGroupResult(
-        saved_x_drop=None,
-        saved_mask=tc_gpu_seed if (tc_gpu_seed is not None and (needs_x or grp_needs_a)) else None,
-        saved_a=a_b if (needs_x and len(grp) >= 2) else None,
-        is_bitmask=False,
-        zero_mode=False,
-        tc_mode=True,
-        tc_salt=tc_salt,
-        sc_mode=False,
-        sc_seeds=(),
-        use_fused_dx=False,
-        zero_drop_needs_a=grp_needs_a,
-    )
-
-
-def _run_packed_drop_group_sc(
-    x_2d: torch.Tensor,
-    a_cs: list[torch.Tensor],
-    grp: tuple[int, ...],
-    drop_ps_list: list[float],
-    rank: int,
-    *,
-    needs_x: bool,
-    grp_needs_a: bool,
-    region: Any,
-    h_list: list[torch.Tensor],
-    bundled_in_a_group: list[bool],
-) -> _PackedDropGroupResult:
-    a_t_cat = (
-        a_cs[grp[0]].t().contiguous() if len(grp) == 1 else torch.cat([a_cs[j] for j in grp], dim=0).t().contiguous()
-    )
-    h_b, sc_seeds, sc_gpu_seed = _triton_sc_lora_fwd(x_2d, a_t_cat, drop_ps_list, rank=rank)
-    for k, j in enumerate(grp):
-        h_list[j] = h_b[k]
-        bundled_in_a_group[j] = True
-    if grp_needs_a and region is not None and region.dry_run and region.is_registered(x_2d):
-        region.record_dry_run_saved(x_2d)
-    return _PackedDropGroupResult(
-        saved_x_drop=None,
-        saved_mask=sc_gpu_seed if (sc_gpu_seed is not None and (needs_x or grp_needs_a)) else None,
-        saved_a=a_t_cat if needs_x else None,
-        is_bitmask=False,
-        zero_mode=False,
-        tc_mode=False,
-        tc_salt=0,
-        sc_mode=True,
-        sc_seeds=tuple(sc_seeds),
-        use_fused_dx=False,
-        zero_drop_needs_a=grp_needs_a,
-    )
-
-
-def _run_packed_drop_group_zero(
-    x_2d: torch.Tensor,
-    a_cs: list[torch.Tensor],
-    grp: tuple[int, ...],
-    drop_ps_list: list[float],
-    *,
-    needs_x: bool,
-    grp_needs_a: bool,
-    use_fused_dx: bool,
-    region: Any,
-    h_list: list[torch.Tensor],
-    bundled_in_a_group: list[bool],
-) -> _PackedDropGroupResult:
-    need_mask = needs_x or grp_needs_a
-    a_b = a_cs[grp[0]].unsqueeze(0) if len(grp) == 1 else torch.stack([a_cs[j] for j in grp], dim=0)
-    h_b, mask_b = _triton_fused_philox_lora_a_fwd(x_2d, a_b, drop_ps_list, need_mask=need_mask)
-    for k, j in enumerate(grp):
-        h_list[j] = h_b[k]
-        if len(grp) >= 2:
-            bundled_in_a_group[j] = True
-    if grp_needs_a and region is not None and region.dry_run and region.is_registered(x_2d):
-        region.record_dry_run_saved(x_2d)
-    return _PackedDropGroupResult(
-        saved_x_drop=None,
-        saved_mask=mask_b if (mask_b is not None and (needs_x or grp_needs_a)) else None,
-        saved_a=a_b if (needs_x and len(grp) >= 2) else None,
-        is_bitmask=True,
-        zero_mode=True,
-        tc_mode=False,
-        tc_salt=0,
-        sc_mode=False,
-        sc_seeds=(),
-        use_fused_dx=use_fused_dx,
-        zero_drop_needs_a=grp_needs_a,
-    )
-
-
-def _run_packed_drop_group_standard(
-    x_2d: torch.Tensor,
-    a_cs: list[torch.Tensor],
-    grp: tuple[int, ...],
-    drop_ps_list: list[float],
-    *,
-    equal_rank: bool,
-    compute_dtype: torch.dtype,
-    needs_x: bool,
-    grp_needs_a: bool,
-    use_fused_dx: bool,
-    region: Any,
-    x_handle: Any,
-    h_list: list[torch.Tensor],
-    bundled_in_a_group: list[bool],
-) -> _PackedDropGroupResult:
-    can_evict_grp = (
-        region is not None and x_handle is not None and grp_needs_a and (len(grp) >= 2 or x_handle.is_free_to_capture)
-    )
-    need_mask = needs_x or (can_evict_grp and region is not None and region.evict_enabled)
-    x_drop_b, mask_b, is_bitmask = _apply_dropout_group_fwd(x_2d, drop_ps_list, need_mask=need_mask)
-    if can_evict_grp and region is not None and x_handle is not None:
-        if region.dry_run:
-            region.register(x_drop_b, None)
-            region.record_dry_run_saved(x_drop_b)
-        elif mask_b is not None:
-            drop_ps_t = tuple(drop_ps_list)
-            _m = mask_b
-            _bm = is_bitmask
-            _dt = compute_dtype
-            _h = x_handle
-            region.register(
-                x_drop_b,
-                lambda h=_h, m=_m, ps=drop_ps_t, bm=_bm, dt=_dt: _replay_masked_dropout_group(
-                    h.materialize(), m, ps, is_bitmask=bm, compute_dtype=dt
-                ),
-                deps=(x_handle,),
-            )
-
-    saved_a: torch.Tensor | None
-    if len(grp) == 1:
-        j = grp[0]
-        h_list[j] = torch.mm(x_drop_b[0], a_cs[j].t())
-        saved_a = None
-    elif equal_rank:
-        a_b = torch.stack([a_cs[j] for j in grp], dim=0)
-        h_b = torch.bmm(x_drop_b, a_b.transpose(1, 2))
-        for k, j in enumerate(grp):
-            h_list[j] = h_b[k]
-            bundled_in_a_group[j] = True
-        saved_a = a_b if needs_x else None
-    else:
-        for k, j in enumerate(grp):
-            h_list[j] = torch.mm(x_drop_b[k], a_cs[j].t())
-        saved_a = None
-
-    return _PackedDropGroupResult(
-        saved_x_drop=x_drop_b if grp_needs_a else None,
-        saved_mask=mask_b if (mask_b is not None and needs_x) else None,
-        saved_a=saved_a,
-        is_bitmask=is_bitmask,
-        zero_mode=False,
-        tc_mode=False,
-        tc_salt=0,
-        sc_mode=False,
-        sc_seeds=(),
-        use_fused_dx=use_fused_dx and is_bitmask and equal_rank,
-        zero_drop_needs_a=False,
-    )
-
-
-def _run_packed_drop_group(
-    x_2d: torch.Tensor,
-    a_cs: list[torch.Tensor],
-    grp: tuple[int, ...],
-    lora_meta: tuple[tuple[int, int, float, float, bool], ...],
-    ranks: tuple[int, ...],
-    *,
-    compute_dtype: torch.dtype,
-    needs_x: bool,
-    needs_a: list[bool],
-    region: Any,
-    x_handle: Any,
-    h_list: list[torch.Tensor],
-    bundled_in_a_group: list[bool],
-) -> _PackedDropGroupResult:
-    grp_needs_a = any(needs_a[j] for j in grp)
-    drop_ps_list = [lora_meta[j][3] for j in grp]
-    equal_rank = len({ranks[j] for j in grp}) == 1
-    if (
-        equal_rank
-        and _can_use_tc_regmask_lora(x_2d, drop_ps_list, ranks[grp[0]], len(grp))
-        and _select_tc_regmask_lora(x_2d.device, x_2d.dtype, ranks[grp[0]], len(grp))
-    ):
-        return _run_packed_drop_group_tc(
-            x_2d,
-            a_cs,
-            grp,
-            drop_ps_list,
-            needs_x=needs_x,
-            grp_needs_a=grp_needs_a,
-            region=region,
-            h_list=h_list,
-            bundled_in_a_group=bundled_in_a_group,
-        )
-
-    if equal_rank and _can_use_sparse_complement_lora(x_2d, drop_ps_list, ranks[grp[0]], len(grp)):
-        return _run_packed_drop_group_sc(
-            x_2d,
-            a_cs,
-            grp,
-            drop_ps_list,
-            ranks[grp[0]],
-            needs_x=needs_x,
-            grp_needs_a=grp_needs_a,
-            region=region,
-            h_list=h_list,
-            bundled_in_a_group=bundled_in_a_group,
-        )
-
-    use_zero_drop = False
-    use_fused_dx = False
-    if equal_rank and _can_use_fused_zero_drop_lora(x_2d, drop_ps_list, ranks[grp[0]], len(grp)):
-        use_zero_drop, use_fused_dx = _select_lora_dropout_strategy(x_2d, ranks[grp[0]], len(grp))
-
-    if use_zero_drop:
-        return _run_packed_drop_group_zero(
-            x_2d,
-            a_cs,
-            grp,
-            drop_ps_list,
-            needs_x=needs_x,
-            grp_needs_a=grp_needs_a,
-            use_fused_dx=use_fused_dx,
-            region=region,
-            h_list=h_list,
-            bundled_in_a_group=bundled_in_a_group,
-        )
-
-    return _run_packed_drop_group_standard(
-        x_2d,
-        a_cs,
-        grp,
-        drop_ps_list,
-        equal_rank=equal_rank,
-        compute_dtype=compute_dtype,
-        needs_x=needs_x,
-        grp_needs_a=grp_needs_a,
-        use_fused_dx=use_fused_dx,
-        region=region,
-        x_handle=x_handle,
-        h_list=h_list,
-        bundled_in_a_group=bundled_in_a_group,
-    )
-
-
 class _FusedPackedLinearGroup(torch.autograd.Function):
     """Single-base-GEMM packed forward and backward for 2+ sibling projections sharing an input ``x`` (e.g.
     ``gate_proj + up_proj`` or ``q_proj + k_proj + v_proj + gate_proj``), supporting arbitrary subsets of LoRA and
@@ -4619,7 +4208,6 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
         lora_meta: tuple[tuple[int, int, float, float, bool], ...],  # (out_offset, out_width, scaling, drop_p, train)
         compute_dtype: torch.dtype,
         return_packed: bool,
-        fp8_plan: tuple[FrozenFp8Weight, bool, bool] | None,
         *lora_weights: torch.Tensor,  # flat pairs: (a_0, b_0, a_1, b_1, ...)
     ):
         if ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
@@ -4649,24 +4237,34 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
         ctx.drop_sc_mode = ()
         ctx.drop_sc_seeds = ()
         ctx.drop_use_fused_dx = ()
-        ctx.fp8_fast_accum = True
 
         if n_rows == 0:
             empty_out = torch.empty((*orig_shape[:-1], total_out), device=device, dtype=compute_dtype)
             ctx.save_for_backward(packed_w, *lora_weights)
-            return _slice_packed_output(empty_out, out_widths, return_packed)
+            if return_packed:
+                return empty_out
+            slices = []
+            off = 0
+            for width in out_widths:
+                slices.append(empty_out[..., off : off + width])
+                off += width
+            return tuple(slices)
 
         needs_x = ctx.needs_input_grad[0]
-        needs_a = [ctx.needs_input_grad[8 + 2 * j] for j in range(n_lora)]
-        needs_b = [ctx.needs_input_grad[8 + 2 * j + 1] for j in range(n_lora)]
+        needs_a = [ctx.needs_input_grad[7 + 2 * j] for j in range(n_lora)]
+        needs_b = [ctx.needs_input_grad[7 + 2 * j + 1] for j in range(n_lora)]
 
         with _no_autocast(device.type):
             x_2d = _as_contiguous_2d(x, n_rows, in_features, compute_dtype)
             packed_w_c = packed_w if packed_w.dtype == compute_dtype else packed_w.to(compute_dtype)
-            out_2d, fp8_w_col, fp8_scale_col, fp8_fast_accum = _run_packed_base_projection(
-                x_2d, packed_w_c, packed_b, compute_dtype, fp8_plan
+            packed_b_c = (
+                None
+                if packed_b is None
+                else (packed_b if packed_b.dtype == compute_dtype else packed_b.to(compute_dtype))
             )
-            ctx.fp8_fast_accum = fp8_fast_accum
+
+            # One fat Hopper WGMMA base projection across all sibling outputs.
+            out_2d = F.linear(x_2d, packed_w_c, packed_b_c)
 
             a_cs = [
                 lora_weights[2 * j]
@@ -4686,12 +4284,33 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
             drop_groups = tuple(tuple(grp) for grp in _chunk_indices(drop_idx, _MAX_DROPOUT_BRANCHES))
 
             h_list: list[torch.Tensor] = [None] * n_lora  # type: ignore[list-item]
+            saved_x_drop_groups: list[torch.Tensor | None] = []
+            saved_mask_groups: list[torch.Tensor | None] = []
+            saved_a_groups: list[torch.Tensor | None] = []
             bundled_in_a_group = [False] * n_lora
-            group_results: list[_PackedDropGroupResult] = []
+            drop_is_bitmask: list[bool] = []
+            drop_zero_mode: list[bool] = []
+            drop_tc_mode: list[bool] = []
+            drop_tc_salts: list[int] = []
+            drop_sc_mode: list[bool] = []
+            drop_sc_seeds: list[tuple[int, ...]] = []
+            drop_use_fused_dx: list[bool] = []
+            any_zero_drop_needs_a = False
             ranks = tuple(a.shape[0] for a in a_cs)
 
             if n_lora > 0:
-                _run_packed_nodrop_lora_a(x_2d, a_cs, nodrop_idx, ranks, h_list)
+                # Non-dropout branches share x_2d -> pack low-rank A along rank for one cuBLAS WGMMA GEMM.
+                if len(nodrop_idx) == 1:
+                    j = nodrop_idx[0]
+                    h_list[j] = torch.mm(x_2d, a_cs[j].t())
+                elif len(nodrop_idx) >= 2:
+                    a_cat = torch.cat([a_cs[j] for j in nodrop_idx], dim=0)
+                    h_cat = torch.mm(x_2d, a_cat.t())
+                    r_off = 0
+                    for j in nodrop_idx:
+                        rj = ranks[j]
+                        h_list[j] = h_cat[:, r_off : r_off + rj].contiguous()
+                        r_off += rj
 
                 # Dropout branches read x_2d once per group (1..4 branches): zero-HBM-drop fused Philox-LoRA-A when
                 # faster on silicon, else pure-bandwidth 1-bit dropout + batched cuBLAS bmm.
@@ -4705,22 +4324,155 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                     region.record_dry_run_saved(x_2d)
                 x_handle = region.capture(x_2d) if (region is not None and drop_groups) else None
                 for grp in drop_groups:
-                    group_results.append(
-                        _run_packed_drop_group(
-                            x_2d,
-                            a_cs,
-                            grp,
-                            lora_meta,
-                            ranks,
-                            compute_dtype=compute_dtype,
-                            needs_x=needs_x,
-                            needs_a=needs_a,
-                            region=region,
-                            x_handle=x_handle,
-                            h_list=h_list,
-                            bundled_in_a_group=bundled_in_a_group,
-                        )
+                    grp_needs_a = any(needs_a[j] for j in grp)
+                    drop_ps_list = [lora_meta[j][3] for j in grp]
+                    equal_rank = len({ranks[j] for j in grp}) == 1
+                    use_tc = (
+                        equal_rank
+                        and _can_use_tc_regmask_lora(x_2d, drop_ps_list, ranks[grp[0]], len(grp))
+                        and _select_tc_regmask_lora(x_2d.device, x_2d.dtype, ranks[grp[0]], len(grp))
                     )
+                    if use_tc:
+                        a_b = (
+                            a_cs[grp[0]].unsqueeze(0) if len(grp) == 1 else torch.stack([a_cs[j] for j in grp], dim=0)
+                        )
+                        h_b, tc_salt, tc_gpu_seed = _triton_tc_regmask_lora_fwd(x_2d, a_b, drop_ps_list)
+                        for k, j in enumerate(grp):
+                            h_list[j] = h_b[k]
+                            if len(grp) >= 2:
+                                bundled_in_a_group[j] = True
+                        saved_a_groups.append(a_b if (needs_x and len(grp) >= 2) else None)
+                        saved_x_drop_groups.append(None)
+                        saved_mask_groups.append(
+                            tc_gpu_seed if (tc_gpu_seed is not None and (needs_x or grp_needs_a)) else None
+                        )
+                        drop_is_bitmask.append(False)
+                        drop_zero_mode.append(False)
+                        drop_tc_mode.append(True)
+                        drop_tc_salts.append(tc_salt)
+                        drop_sc_mode.append(False)
+                        drop_sc_seeds.append(())
+                        drop_use_fused_dx.append(False)
+                        if grp_needs_a:
+                            any_zero_drop_needs_a = True
+                            if region is not None and region.dry_run and region.is_registered(x_2d):
+                                region.record_dry_run_saved(x_2d)
+                        continue
+
+                    use_sc = equal_rank and _can_use_sparse_complement_lora(
+                        x_2d, drop_ps_list, ranks[grp[0]], len(grp)
+                    )
+                    if use_sc:
+                        a_t_cat = (
+                            a_cs[grp[0]].t().contiguous()
+                            if len(grp) == 1
+                            else torch.cat([a_cs[j] for j in grp], dim=0).t().contiguous()
+                        )
+                        h_b, sc_seeds, sc_gpu_seed = _triton_sc_lora_fwd(
+                            x_2d, a_t_cat, drop_ps_list, rank=ranks[grp[0]]
+                        )
+                        for k, j in enumerate(grp):
+                            h_list[j] = h_b[k]
+                            bundled_in_a_group[j] = True
+                        saved_a_groups.append(a_t_cat if needs_x else None)
+                        saved_x_drop_groups.append(None)
+                        saved_mask_groups.append(
+                            sc_gpu_seed if (sc_gpu_seed is not None and (needs_x or grp_needs_a)) else None
+                        )
+                        drop_is_bitmask.append(False)
+                        drop_zero_mode.append(False)
+                        drop_tc_mode.append(False)
+                        drop_tc_salts.append(0)
+                        drop_sc_mode.append(True)
+                        drop_sc_seeds.append(tuple(sc_seeds))
+                        drop_use_fused_dx.append(False)
+                        if grp_needs_a:
+                            any_zero_drop_needs_a = True
+                            if region is not None and region.dry_run and region.is_registered(x_2d):
+                                region.record_dry_run_saved(x_2d)
+                        continue
+
+                    use_zero_drop = False
+                    use_fused_dx = False
+                    if equal_rank and _can_use_fused_zero_drop_lora(x_2d, drop_ps_list, ranks[grp[0]], len(grp)):
+                        use_zero_drop, use_fused_dx = _select_lora_dropout_strategy(x_2d, ranks[grp[0]], len(grp))
+
+                    if use_zero_drop:
+                        need_mask = needs_x or grp_needs_a
+                        a_b = (
+                            a_cs[grp[0]].unsqueeze(0) if len(grp) == 1 else torch.stack([a_cs[j] for j in grp], dim=0)
+                        )
+                        h_b, mask_b = _triton_fused_philox_lora_a_fwd(x_2d, a_b, drop_ps_list, need_mask=need_mask)
+                        for k, j in enumerate(grp):
+                            h_list[j] = h_b[k]
+                            if len(grp) >= 2:
+                                bundled_in_a_group[j] = True
+                        saved_a_groups.append(a_b if (needs_x and len(grp) >= 2) else None)
+                        saved_x_drop_groups.append(None)
+                        saved_mask_groups.append(mask_b if (mask_b is not None and (needs_x or grp_needs_a)) else None)
+                        drop_is_bitmask.append(True)
+                        drop_zero_mode.append(True)
+                        drop_tc_mode.append(False)
+                        drop_tc_salts.append(0)
+                        drop_sc_mode.append(False)
+                        drop_sc_seeds.append(())
+                        drop_use_fused_dx.append(use_fused_dx)
+                        if grp_needs_a:
+                            any_zero_drop_needs_a = True
+                            if region is not None and region.dry_run and region.is_registered(x_2d):
+                                region.record_dry_run_saved(x_2d)
+                        continue
+
+                    can_evict_grp = (
+                        region is not None
+                        and x_handle is not None
+                        and grp_needs_a
+                        and (len(grp) >= 2 or x_handle.is_free_to_capture)
+                    )
+                    need_mask = needs_x or (can_evict_grp and region is not None and region.evict_enabled)
+                    x_drop_b, mask_b, is_bitmask = _apply_dropout_group_fwd(x_2d, drop_ps_list, need_mask=need_mask)
+                    drop_is_bitmask.append(is_bitmask)
+                    drop_zero_mode.append(False)
+                    drop_tc_mode.append(False)
+                    drop_tc_salts.append(0)
+                    drop_sc_mode.append(False)
+                    drop_sc_seeds.append(())
+                    drop_use_fused_dx.append(use_fused_dx and is_bitmask and equal_rank)
+                    if can_evict_grp and region is not None and x_handle is not None:
+                        if region.dry_run:
+                            region.register(x_drop_b, None)
+                            region.record_dry_run_saved(x_drop_b)
+                        elif mask_b is not None:
+                            drop_ps_t = tuple(drop_ps_list)
+                            _m = mask_b
+                            _bm = is_bitmask
+                            _dt = compute_dtype
+                            _h = x_handle
+                            region.register(
+                                x_drop_b,
+                                lambda h=_h, m=_m, ps=drop_ps_t, bm=_bm, dt=_dt: _replay_masked_dropout_group(
+                                    h.materialize(), m, ps, is_bitmask=bm, compute_dtype=dt
+                                ),
+                                deps=(x_handle,),
+                            )
+                    if len(grp) == 1:
+                        j = grp[0]
+                        h_list[j] = torch.mm(x_drop_b[0], a_cs[j].t())
+                        saved_a_groups.append(None)
+                    elif equal_rank:
+                        a_b = torch.stack([a_cs[j] for j in grp], dim=0)
+                        h_b = torch.bmm(x_drop_b, a_b.transpose(1, 2))
+                        for k, j in enumerate(grp):
+                            h_list[j] = h_b[k]
+                            bundled_in_a_group[j] = True
+                        saved_a_groups.append(a_b if needs_x else None)
+                    else:
+                        for k, j in enumerate(grp):
+                            h_list[j] = torch.mm(x_drop_b[k], a_cs[j].t())
+                        saved_a_groups.append(None)
+
+                    saved_x_drop_groups.append(x_drop_b if grp_needs_a else None)
+                    saved_mask_groups.append(mask_b if (mask_b is not None and needs_x) else None)
 
                 # Fold each branch's LoRA-B update directly into its strided output slice (zero copy).
                 for j, (out_off, out_w, scaling, _, _) in enumerate(lora_meta):
@@ -4728,21 +4480,17 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
                     torch.addmm(out_slice, h_list[j], b_cs[j].t(), beta=1.0, alpha=scaling, out=out_slice)
 
         ctx.drop_groups = drop_groups
-        ctx.drop_is_bitmask = tuple(res.is_bitmask for res in group_results)
-        ctx.drop_zero_mode = tuple(res.zero_mode for res in group_results)
-        ctx.drop_tc_mode = tuple(res.tc_mode for res in group_results)
-        ctx.drop_tc_salts = tuple(res.tc_salt for res in group_results)
-        ctx.drop_sc_mode = tuple(res.sc_mode for res in group_results)
-        ctx.drop_sc_seeds = tuple(res.sc_seeds for res in group_results)
-        ctx.drop_use_fused_dx = tuple(res.use_fused_dx for res in group_results)
+        ctx.drop_is_bitmask = tuple(drop_is_bitmask)
+        ctx.drop_zero_mode = tuple(drop_zero_mode)
+        ctx.drop_tc_mode = tuple(drop_tc_mode)
+        ctx.drop_tc_salts = tuple(drop_tc_salts)
+        ctx.drop_sc_mode = tuple(drop_sc_mode)
+        ctx.drop_sc_seeds = tuple(drop_sc_seeds)
+        ctx.drop_use_fused_dx = tuple(drop_use_fused_dx)
         ctx.nodrop_idx = tuple(nodrop_idx)
         ctx.ranks = ranks
-        any_zero_drop_needs_a = any(res.zero_drop_needs_a for res in group_results)
         save_shared_x = x_2d if (any_zero_drop_needs_a or any(needs_a[j] for j in nodrop_idx)) else None
         saved_h = [h_list[j] if needs_b[j] else None for j in range(n_lora)]
-        saved_x_drop_groups = [res.saved_x_drop for res in group_results]
-        saved_mask_groups = [res.saved_mask for res in group_results]
-        saved_a_groups = [res.saved_a for res in group_results]
         cast_lora_weights: list[torch.Tensor | None] = []
         for j in range(n_lora):
             # Equal-rank dropout groups already save stacked ``a_b`` in ``saved_a_groups`` (zero duplicate VRAM).
@@ -4752,8 +4500,6 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
         ctx.save_for_backward(
             packed_w_c,
             save_shared_x,
-            fp8_w_col,
-            fp8_scale_col,
             *cast_lora_weights,
             *saved_h,
             *saved_x_drop_groups,
@@ -4762,15 +4508,22 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
         )
 
         out_nd = out_2d.view(*orig_shape[:-1], total_out)
-        return _slice_packed_output(out_nd, out_widths, return_packed)
+        if return_packed:
+            return out_nd
+        slices = []
+        off = 0
+        for width in out_widths:
+            slices.append(out_nd[..., off : off + width])
+            off += width
+        return tuple(slices)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, *grad_outs: torch.Tensor | None):
         n_lora = len(ctx.lora_meta)
         needs_x = ctx.needs_input_grad[0]
-        needs_a = [ctx.needs_input_grad[8 + 2 * j] for j in range(n_lora)]
-        needs_b = [ctx.needs_input_grad[8 + 2 * j + 1] for j in range(n_lora)]
+        needs_a = [ctx.needs_input_grad[7 + 2 * j] for j in range(n_lora)]
+        needs_b = [ctx.needs_input_grad[7 + 2 * j + 1] for j in range(n_lora)]
 
         if ctx.empty:
             packed_w = ctx.saved_tensors[0]
@@ -4780,17 +4533,15 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
             for j in range(n_lora):
                 lora_grads.append(torch.zeros_like(lora_weights[2 * j]) if needs_a[j] else None)
                 lora_grads.append(torch.zeros_like(lora_weights[2 * j + 1]) if needs_b[j] else None)
-            return d_x, None, None, None, None, None, None, None, *lora_grads
+            return d_x, None, None, None, None, None, None, *lora_grads
 
         if all(g is None for g in grad_outs):
-            return None, None, None, None, None, None, None, None, *((None,) * (2 * n_lora))
+            return None, None, None, None, None, None, None, *((None,) * (2 * n_lora))
 
         saved = ctx.saved_tensors
         packed_w_c = saved[0]
         shared_x = saved[1]
-        fp8_w_col = saved[2]
-        fp8_scale_col = saved[3]
-        pos = 4
+        pos = 2
         cast_lora_weights = saved[pos : pos + 2 * n_lora]
         pos += 2 * n_lora
         h_list = saved[pos : pos + n_lora]
@@ -5039,16 +4790,7 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
             # One fat bz base backward GEMM + fused or batched LoRA dX masked-scale-add.
             d_x: torch.Tensor | None = None
             if needs_x:
-                if fp8_w_col is not None and fp8_scale_col is not None:
-                    d_x_2d = sm90_fp8_frozen_base_mm(
-                        d_out_2d,
-                        fp8_w_col,
-                        fp8_scale_col,
-                        out_dtype=compute_dtype,
-                        use_fast_accum=ctx.fp8_fast_accum,
-                    )
-                else:
-                    d_x_2d = torch.mm(d_out_2d, packed_w_c)
+                d_x_2d = torch.mm(d_out_2d, packed_w_c)
                 if n_lora > 0:
                     nodrop_idx = ctx.nodrop_idx
                     if len(nodrop_idx) == 1:
@@ -5128,7 +4870,7 @@ class _FusedPackedLinearGroup(torch.autograd.Function):
         for j in range(n_lora):
             lora_grads.append(d_a_list[j])
             lora_grads.append(d_b_list[j])
-        return d_x, None, None, None, None, None, None, None, *lora_grads
+        return d_x, None, None, None, None, None, None, *lora_grads
 
 
 def _pack_or_get_base_cache(
@@ -5258,29 +5000,6 @@ def fused_lora_linear(module: nn.Module, x: torch.Tensor) -> torch.Tensor:
     if resolved is None:
         return module(x)
     base_layer, lora_a, lora_b, scaling, dropout_p, drop_training, compute_dtype = resolved
-    if compute_dtype == torch.bfloat16 and blockwise_fp8_lora_ready(x.device):
-        blockwise = try_blockwise_fp8_lora(
-            module,
-            "_halo_lora",
-            x,
-            (base_layer,),
-            ((0, lora_b.out_features, scaling, dropout_p, drop_training),),
-            (lora_a.weight, lora_b.weight),
-        )
-        if blockwise is not None:
-            assert isinstance(blockwise, torch.Tensor)
-            return blockwise
-    fp8_plan = (
-        resolve_sm90_fp8_frozen_weight(
-            module,
-            base_layer.weight,
-            x,
-            layer_idx=getattr(module, "_halo_layer_idx", None),
-            num_layers=getattr(module, "_halo_num_layers", None),
-        )
-        if base_layer.bias is None and compute_dtype == torch.bfloat16
-        else None
-    )
     if not torch.is_grad_enabled():
         return _fused_lora_linear_no_grad(
             x,
@@ -5292,7 +5011,6 @@ def fused_lora_linear(module: nn.Module, x: torch.Tensor) -> torch.Tensor:
             dropout_p,
             drop_training,
             compute_dtype,
-            fp8_plan,
         )
     return _FusedLoraLinear.apply(
         x,
@@ -5304,7 +5022,6 @@ def fused_lora_linear(module: nn.Module, x: torch.Tensor) -> torch.Tensor:
         dropout_p,
         drop_training,
         compute_dtype,
-        fp8_plan,
     )
 
 
@@ -5359,28 +5076,9 @@ def try_fused_packed_lora_linear(
 
     if not any_lora or compute_dtype is None:
         return None
-    if compute_dtype == torch.bfloat16 and blockwise_fp8_lora_ready(x.device):
-        blockwise = try_blockwise_fp8_lora(
-            owner, cache_key, x, base_layers, lora_meta, lora_weights, return_packed=return_packed
-        )
-        if blockwise is not None:
-            if getattr(owner, cache_key, None) is not None:
-                setattr(owner, cache_key, None)
-            return blockwise
     cache = _pack_or_get_base_cache(owner, cache_key, base_layers, in_features)
     if cache is None:
         return None
-    fp8_plan = (
-        resolve_sm90_fp8_frozen_weight(
-            owner,
-            cache.packed_w,
-            x,
-            layer_idx=getattr(owner, "_halo_layer_idx", None),
-            num_layers=getattr(owner, "_halo_num_layers", None),
-        )
-        if cache.packed_b is None and compute_dtype == torch.bfloat16
-        else None
-    )
     lora_meta_tuple = tuple(lora_meta)
     if not torch.is_grad_enabled():
         return _fused_packed_lora_no_grad(
@@ -5392,7 +5090,6 @@ def try_fused_packed_lora_linear(
             compute_dtype,
             return_packed,
             tuple(lora_weights),
-            fp8_plan,
         )
     return _FusedPackedLinearGroup.apply(
         x,
@@ -5402,7 +5099,6 @@ def try_fused_packed_lora_linear(
         lora_meta_tuple,
         compute_dtype,
         return_packed,
-        fp8_plan,
         *lora_weights,
     )
 
@@ -5508,8 +5204,6 @@ def warm_fused_lora_kernels(
                         gate_pairs.add((r, n_b))
         for r, n_b in sorted(gate_pairs):
             _select_tc_regmask_lora(device, dtype, r, n_b, probe_rows=4096, probe_k=6656)
-
-    warm_sm90_fp8_lora_kernels(device, dtype)
 
 
 def _time_cuda_ms(fn, *, warmup: int, iters: int) -> float:
