@@ -27,7 +27,7 @@ partner_tracks:
 
 title: "Fused GPT-OSS-20B EP2 MoE schedule, packed gate_up experts, tuned Triton memory access, and 16k/32k OOM rescue"
 
-description: "Accelerates GPT-OSS-20B 2-GPU EP2 SFT by fusing RoPE/cross-entropy, packing 24x2 gate_up expert weight/bias tensors with verified gradient/optimizer hook coverage (387 packed tensors vs 435 unpacked, 0 frozen parameters), optimizing SonicMoE dispatch and DeepEP hidden padding, tuning Triton memory access and BF16 AdamW launch plans, and cutting peak VRAM to rescue 16k and 32k contexts on 2x H200."
+description: "Accelerates GPT-OSS-20B 2-GPU EP2 SFT by fusing RoPE/cross-entropy, packing 24x2 gate_up expert weight/bias tensors with verified gradient/optimizer hook coverage (387 packed tensors vs 435 unpacked, 0 frozen packed expert parameters), optimizing SonicMoE dispatch and DeepEP hidden padding, tuning Triton memory access and BF16 AdamW launch plans, and cutting peak VRAM to rescue 16k and 32k contexts on 2x H200."
 
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
@@ -51,7 +51,7 @@ result:
   seed: 42
   baseline: 10952.2
   value: 12511.4
-  conditions: "reference row gpt-oss-20b-sft-ep2 (scripts/benchmarks/reference/rows.yaml), 2x NVIDIA H200 SXM (EP2), 25 steps, one discarded warm-up launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, head 9c825316 (0 env flags, BF16 default; SM90 FP8 MoE and QuACK SwiGLU epilogue kept opt-in), gain 1.1424 (+14.2%) over all 6 shared points (1k x 1, 2k x 1, 2k x 5, 4k x 1, 4k x 2, 8k x 1) with 6/6 points outside noise and 6/6 passing all 7 parity checks (zero parity failures). Rescued 3/3 OOM/boundary points: seq 1k, batch 12 -> 17,928.6 tok/s/GPU (head 3/3 vs base 1/3 at VRAM limit); seq 16k, batch 1 -> 14,836.2 tok/s/GPU (base OOM); seq 32k, batch 1 -> 12,986.1 tok/s/GPU (base OOM). Update record note: 387 vs 435 tensors reflects 24x2 fused gate_up weight/bias tensors with 0 frozen parameters (verified by unit tests in 9cdd8aa2)."
+  conditions: "reference row gpt-oss-20b-sft-ep2 (scripts/benchmarks/reference/rows.yaml), 2x NVIDIA H200 SXM (EP2), 25 steps, one discarded warm-up launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, head 9c825316 (0 env flags, BF16 default; SM90 FP8 MoE and QuACK SwiGLU epilogue kept opt-in), gain 1.1424 (+14.2%) over all 6 shared points (1k x 1, 2k x 1, 2k x 5, 4k x 1, 4k x 2, 8k x 1) with 6/6 points outside noise and 6/6 passing all 7 parity checks (zero parity failures). Rescued 3/3 OOM/boundary points: seq 1k, batch 12 -> 17,928.6 tok/s/GPU (head 3/3 vs base 1/3 at VRAM limit); seq 16k, batch 1 -> 14,836.2 tok/s/GPU (base OOM); seq 32k, batch 1 -> 12,986.1 tok/s/GPU (base OOM). Update record note: 387 vs 435 tensors reflects 24x2 fused gate_up weight/bias tensors with 0 frozen packed expert parameters (verified by unit tests in 9cdd8aa2)."
   points:
   - label: seq 1k, batch 1
     baseline: 4746.9
@@ -117,8 +117,10 @@ builds_on:
   - "SonicMoE / grouped GEMM patterns"
 writeup: "<LOVABLE_URL>"
 artifacts: ["competition/result.json"]
-agents: ["Antigravity", "Codex CLI"]
-notes: "Official 3-repeat sweep on HEAD 9c825316: 1.142x geomean (+14.2%, 6/6 points outside noise, 6/6 ALL 7/7 checks GREEN, zero parity failures), -17.1 to -28.9 GiB VRAM, plus 3/3 OOM rescues (1k x 12, 16k x 1, 32k x 1). Matched upstream BF16 product rounding in half-width fused RoPE (15-digit exact). DeepEP dispatch, routing-descent, and FP8 admission invariants are verified by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
+agents:
+  - {name: "Antigravity", model: "Gemini 3.1 Pro"}
+  - {name: "Codex CLI", model: "GPT-5.4"}
+notes: "Official 3-repeat sweep on HEAD 9c825316: 1.142x geomean (+14.2%, 6/6 points outside noise, 6/6 ALL 7/7 checks GREEN, zero parity failures), -17.1 to -28.9 GiB VRAM, plus 3/3 OOM rescues (1k x 12, 16k x 1, 32k x 1). Matched upstream BF16 product rounding in half-width fused RoPE (15-digit exact). DeepEP dispatch, routing-descent, and FP8 admission invariants are verified by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 matched admission backtest verdicts) verifier (<VERIFIER_REPO_URL>)."
 limitations: "Benchmarked on 2x NVIDIA H200 SXM (EP2, BF16 default, 0 env flags). All 6 shared points pass 7/7 parity checks; at seq 1k batch 12 the baseline sits at the memory limit (1/3 repeats) while head fits 3/3 repeats cleanly (17,928.6 tok/s/GPU). SM90 FP8 MoE and QuACK SwiGLU epilogue remain opt-in and off by default."
 extra:
   model: "openai/gpt-oss-20b"
