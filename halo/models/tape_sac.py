@@ -1246,12 +1246,19 @@ class TapeSACController:
 
         if self._phase == "active" and self._base_tiers is not None:
             busy = self._offload_pool is not None and self._offload_pool._in_flight
+            retained_staging = (
+                int(self._offload_pool._staging_gpu.nbytes)
+                if self._offload_pool is not None and self._offload_pool._staging_gpu is not None
+                else 0
+            )
             if not self._single_rank:
                 bounds = torch.tensor(
-                    [cur_tokens, graph_extra_bytes, self._cal_step_act_bytes, busy], dtype=torch.int64, device=device
+                    [cur_tokens, graph_extra_bytes, self._cal_step_act_bytes, busy, retained_staging],
+                    dtype=torch.int64,
+                    device=device,
                 )
                 _reduce_across_ranks(bounds, "max")
-                cur_tokens, graph_extra_bytes, self._cal_step_act_bytes, busy = bounds.tolist()
+                cur_tokens, graph_extra_bytes, self._cal_step_act_bytes, busy, retained_staging = bounds.tolist()
             step_tiers = self._tiers_for_tokens(cur_tokens, graph_extra_bytes=graph_extra_bytes)
             off_sess = None
             if TIER_OFFLOAD in step_tiers:
@@ -1260,7 +1267,9 @@ class TapeSACController:
                 if off_sess is None:
                     logger.warning("TapeSAC offload unavailable; replanning without host slots.")
                     step_tiers = self._tiers_for_tokens(
-                        cur_tokens, graph_extra_bytes=graph_extra_bytes, allow_offload=False
+                        cur_tokens,
+                        graph_extra_bytes=graph_extra_bytes + retained_staging,
+                        allow_offload=False,
                     )
             return TapeSACStepContext(
                 self,
