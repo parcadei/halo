@@ -39,7 +39,7 @@ run:
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
   gpus: 1
   hardware: "CPU-only (16 pinned x86_64 vCPUs)"
-  minutes: 2
+  minutes: null
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -107,8 +107,10 @@ builds_on:
   - "HuggingFace Datasets & Tokenizers (https://github.com/huggingface/tokenizers)"
 writeup: "<LOVABLE_URL>"
 artifacts: ["competition/result.json", "competition/result_tokenization.json"]
-agents: ["Antigravity", "Codex CLI"]
-notes: "Both receipts measure commit 00fffa52. Primary row mistral-small-4-data-processing-cpu16 achieved 72.2554x (127,713.9 vs 1,767.5 rows/s, all 4 checks GREEN). The same branch also achieved 64.5934x on mistral-small-4-tokenization-cpu16 (125,513,738.4 vs 1,943,134.3 text-tokens/s, all 4 checks GREEN, 73.9s -> 19.7s launch-to-exit). Chunk-equivalence and invariant proofs are checked by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
+agents:
+  - {name: "Antigravity", model: "Gemini 3.1 Pro"}
+  - {name: "Codex CLI", model: "GPT-5.4"}
+notes: "Both receipts measure commit 00fffa52. Primary row mistral-small-4-data-processing-cpu16 achieved 72.2554x (127,713.9 vs 1,767.5 rows/s, all 4 checks GREEN). The same branch also achieved 64.5934x on mistral-small-4-tokenization-cpu16 (125,513,738.4 vs 1,943,134.3 text-tokens/s, all 4 checks GREEN, 73.9s -> 19.7s launch-to-exit). Chunk-equivalence and invariant proofs are checked by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 matched admission backtest verdicts) verifier (<VERIFIER_REPO_URL>)."
 limitations: "CPU-only data preprocessing and tokenization on 16 pinned x86_64 vCPUs. The pretokenizer supports AVX2, SSE2, NEON and scalar C. No GPU performance was measured."
 extra:
   model: "mistralai/Mistral-Small-4-119B-2603"

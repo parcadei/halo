@@ -16,7 +16,7 @@ Halo compiles the embedded C99 in `halo/data/preprocessed/native_text_engine.py`
 
 After the measured commit, we deferred imports for text-only preparation and added optional page overlap. By default, Halo decompresses the projected pages before tokenization. Set `HALO_PARQUET_PAGE_OVERLAP=1` to try bounded decoding alongside tokenization and packing.
 
-Chunk-equivalence and pipeline invariants are formally verified by our clean-room Apache-2.0 Zero-Mathlib Lean 4.34 (`463` live-verified theorems, `7/7` NativeTrust PASS) + Z3 (`21/21` Gate B) verifier (`<VERIFIER_REPO_URL>`) and surfaced in our Lovable Proof Explorer (`<LOVABLE_URL>`).
+Chunk-equivalence and pipeline invariants are formally verified by our standalone Apache-2.0 Zero-Mathlib Lean 4.34 (`463` live-verified theorems, `7/7` NativeTrust PASS) + Z3 (`21/21` matched admission backtest verdicts) verifier (`<VERIFIER_REPO_URL>`) and surfaced in our Lovable Proof Explorer (`<LOVABLE_URL>`).
 
 ## Result
 
