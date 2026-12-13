@@ -240,6 +240,14 @@ class _OffloadHandle:
         self.session.release(self)
 
 
+def _aligned_slot_bytes(nbytes: int) -> int:
+    return ((nbytes + _OFFLOAD_ALIGN - 1) // _OFFLOAD_ALIGN) * _OFFLOAD_ALIGN
+
+
+def _offload_slot_bytes(nbytes: int) -> int:
+    return _aligned_slot_bytes(int(nbytes * FRAGMENTATION_SAFETY_FACTOR))
+
+
 class _PinnedHostOffloadPool:
     """Reusable flat pinned host slab + 2-slot GPU staging ring + dedicated full-duplex D2H/H2D streams."""
 
@@ -261,13 +269,16 @@ class _PinnedHostOffloadPool:
         if self._session_gen == gen:
             self._in_flight = False
 
+    def has_capacity(self, n_slots: int, slot_bytes: int) -> bool:
+        return self._host_slab is not None and n_slots <= self._max_slots and slot_bytes <= self._slot_bytes
+
     def ensure_capacity(self, n_slots: int, slot_bytes: int, host_budget_bytes: int) -> bool:
         if n_slots <= 0 or slot_bytes <= 0:
             return False
-        aligned = ((int(slot_bytes) + _OFFLOAD_ALIGN - 1) // _OFFLOAD_ALIGN) * _OFFLOAD_ALIGN
+        aligned = _aligned_slot_bytes(slot_bytes)
         if n_slots * aligned > host_budget_bytes:
             return False
-        if self._host_slab is not None and n_slots <= self._max_slots and aligned <= self._slot_bytes:
+        if self.has_capacity(n_slots, aligned):
             return True
         if self.is_cuda:
             if self._d2h_stream is not None:
@@ -278,11 +289,10 @@ class _PinnedHostOffloadPool:
                 self._d2h_stream = torch.cuda.Stream(device=self.device)
             if self._h2d_stream is None:
                 self._h2d_stream = torch.cuda.Stream(device=self.device)
-            self._host_slab = torch.empty((n_slots, aligned), dtype=torch.uint8, pin_memory=True)
-            self._staging_gpu = torch.empty((2, aligned), dtype=torch.uint8, device=self.device)
-        else:
-            self._host_slab = torch.empty((n_slots, aligned), dtype=torch.uint8)
-            self._staging_gpu = torch.empty((2, aligned), dtype=torch.uint8)
+        # Publish the pair only after both allocations succeed, so a failed resize leaves a usable pool.
+        host_slab = torch.empty((n_slots, aligned), dtype=torch.uint8, pin_memory=self.is_cuda)
+        self._staging_gpu = torch.empty((2, aligned), dtype=torch.uint8, device=self.device)
+        self._host_slab = host_slab
         self._slot_bytes = aligned
         self._max_slots = n_slots
         self._ring_free_evts = [None, None]
@@ -516,7 +526,7 @@ def _solve_with_offload_plan(
     eligible_sizes = [off_bytes[i] for i in range(n) if can_offload[i] and 0 < off_bytes[i] < costs0[i]]
     if not eligible_sizes or host_budget_bytes <= 0:
         return None
-    aligned_slot = ((max(eligible_sizes) + _OFFLOAD_ALIGN - 1) // _OFFLOAD_ALIGN) * _OFFLOAD_ALIGN
+    aligned_slot = _offload_slot_bytes(max(eligible_sizes))
     staging_cost = 2 * aligned_slot
     if staging_cost >= budget_bytes:
         return None
@@ -1117,49 +1127,49 @@ class TapeSACController:
         device: torch.device,
         cur_tokens: int,
     ) -> _OffloadSession | None:
-        n_offload = sum(1 for t in step_tiers if t == TIER_OFFLOAD)
-        if n_offload == 0:
-            return None
+        n_offload = step_tiers.count(TIER_OFFLOAD)
         if self._offload_pool is None or self._offload_pool.device != device:
             self._offload_pool = _PinnedHostOffloadPool(device)
-        if self._offload_pool._in_flight:
-            return None
         if self._cal_offload_bytes:
-            ratio = max(1.0, cur_tokens / max(self._calib_tokens, 1))
-            max_slot = int(
-                max(
-                    (ob for t, ob in zip(step_tiers, self._cal_offload_bytes, strict=False) if t == TIER_OFFLOAD),
-                    default=0,
-                )
-                * ratio
-                * 1.05
-            )
+            largest = max(ob for t, ob in zip(step_tiers, self._cal_offload_bytes, strict=True) if t == TIER_OFFLOAD)
+            # A reused plan already covers token growth up to the replan threshold.
+            if cur_tokens > int(self._calib_tokens * TOKEN_GROWTH_TOLERANCE):
+                largest = int(largest * (cur_tokens / self._calib_tokens))
+            max_slot = _offload_slot_bytes(largest)
             host_cap = self._cal_host_budget_bytes
         else:
             # Manual TIER_OFFLOAD mode (e.g., unit tests): allocate a bounded pool per device.
             host_cap = _detect_host_offload_budget_bytes(allow_cpu_for_testing=self._allow_cpu_for_testing)
-            max_slot = min(max(1 << 20, cur_tokens * 4096), host_cap // max(n_offload, 1)) if host_cap > 0 else 0
-        if not self._offload_pool.ensure_capacity(n_offload, max_slot, host_cap):
-            return None
-        return _OffloadSession(self._offload_pool)
+            max_slot = min(max(1 << 20, cur_tokens * 4096), host_cap // n_offload)
+        resizing = not self._single_rank and not self._offload_pool.has_capacity(n_offload, max_slot)
+        try:
+            ready = self._offload_pool.ensure_capacity(n_offload, max_slot, host_cap)
+        except torch.OutOfMemoryError:
+            ready = False
+        if resizing:
+            # Agree only on allocation, not every reuse. Keep pool dimensions identical on all ranks.
+            allocated = torch.tensor([ready], dtype=torch.int64, device=device)
+            _reduce_across_ranks(allocated, "min")
+            if not allocated.item():
+                self._offload_pool = None
+                return None
+        return _OffloadSession(self._offload_pool) if ready else None
 
     def _tiers_for_tokens(
         self,
         cur_tokens: int,
-        device: torch.device,
         *,
         graph_extra_bytes: int = 0,
+        allow_offload: bool = True,
     ) -> tuple[int, ...]:
         if self._manual_tiers is not None:
+            if not allow_offload:
+                return tuple(TIER_F if t == TIER_OFFLOAD else t for t in self._manual_tiers)
             return self._manual_tiers
         assert self._base_tiers is not None
-        if is_multi_rank_run():
-            tok_t = torch.tensor([cur_tokens], dtype=torch.int64, device=device)
-            _reduce_across_ranks(tok_t, "max")
-            cur_tokens = int(tok_t.item())
-        if cur_tokens <= int(self._calib_tokens * TOKEN_GROWTH_TOLERANCE):
+        if allow_offload and cur_tokens <= int(self._calib_tokens * TOKEN_GROWTH_TOLERANCE):
             return self._base_tiers
-        ratio = cur_tokens / max(self._calib_tokens, 1)
+        ratio = max(1.0, cur_tokens / max(self._calib_tokens, 1))
         scaled_t0 = [int(c * ratio) for c in self._cal_tier0_bytes]
         scaled_t2 = [int(c * ratio) for c in self._cal_tier2_bytes]
         scaled_off = [int(c * ratio) for c in self._cal_offload_bytes]
@@ -1174,7 +1184,7 @@ class TapeSACController:
             allow_tier2=self._cal_allow_tier2,
             offload_bytes=scaled_off if scaled_off else None,
             allow_offload=self._cal_allow_offload if self._cal_allow_offload else None,
-            host_budget_bytes=self._cal_host_budget_bytes,
+            host_budget_bytes=self._cal_host_budget_bytes if allow_offload else 0,
         )
 
     def begin_forward(
@@ -1196,20 +1206,8 @@ class TapeSACController:
         device = hidden.device
         cur_tokens = int(hidden.shape[0] * hidden.shape[1]) if hidden.ndim >= 2 else int(hidden.numel())
 
-        if self._manual_tiers is not None:
-            off_sess = self._begin_offload_session(self._manual_tiers, device, cur_tokens)
-            return TapeSACStepContext(
-                self,
-                self._manual_tiers,
-                is_calibrating=False,
-                device=device,
-                total_mem=self._total_mem,
-                offload_session=off_sess,
-                graph_captured_bytes=graph_captured_bytes,
-                graph_extra_bytes=graph_extra_bytes,
-            )
-
-        self._poll_optimizer_step(backbone)
+        if self._manual_tiers is None:
+            self._poll_optimizer_step(backbone)
 
         if self._phase == "disabled":
             return None
@@ -1247,8 +1245,23 @@ class TapeSACController:
                 )
 
         if self._phase == "active" and self._base_tiers is not None:
-            step_tiers = self._tiers_for_tokens(cur_tokens, device, graph_extra_bytes=graph_extra_bytes)
-            off_sess = self._begin_offload_session(step_tiers, device, cur_tokens)
+            busy = self._offload_pool is not None and self._offload_pool._in_flight
+            if not self._single_rank:
+                bounds = torch.tensor(
+                    [cur_tokens, graph_extra_bytes, self._cal_step_act_bytes, busy], dtype=torch.int64, device=device
+                )
+                _reduce_across_ranks(bounds, "max")
+                cur_tokens, graph_extra_bytes, self._cal_step_act_bytes, busy = bounds.tolist()
+            step_tiers = self._tiers_for_tokens(cur_tokens, graph_extra_bytes=graph_extra_bytes)
+            off_sess = None
+            if TIER_OFFLOAD in step_tiers:
+                if not busy:
+                    off_sess = self._begin_offload_session(step_tiers, device, cur_tokens)
+                if off_sess is None:
+                    logger.warning("TapeSAC offload unavailable; replanning without host slots.")
+                    step_tiers = self._tiers_for_tokens(
+                        cur_tokens, graph_extra_bytes=graph_extra_bytes, allow_offload=False
+                    )
             return TapeSACStepContext(
                 self,
                 step_tiers,

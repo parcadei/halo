@@ -2041,25 +2041,28 @@ torch.manual_seed(1234)
 # packed doc restarts, padding mask, forced multi-chunking (q_chunk=32 < S), AND distant-prefix hybrid
 # (dense + varlen) exercising _merge_distant_local_fwd_kernel, _scatter_add_unique_kernel, ADD_INTO_DQ, ADD_INTO_DK_DV!
 orig_chunk = ra._q_chunk_size
+ra.is_supported_relative_attn_call = lambda *_: True
 for case_name, window, with_mask, force_chunk in [
     ("sliding_packed", 32, False, False),
     ("full_packed_mask", None, True, False),
     ("full_multichunk", None, False, True),
     ("full_multichunk_single_doc", None, False, True),
+    ("narrow_single_doc", 16, False, True),
 ]:
     if force_chunk:
         ra._q_chunk_size = lambda *_a, **_kw: 32
     else:
         ra._q_chunk_size = orig_chunk
-    B, H_q, H_kv, S, D, E = 1, 2, 1, (105 if case_name == "full_multichunk_single_doc" else 70), 64, 32
+    single_doc = case_name.endswith("single_doc")
+    B, H_q, H_kv, S, D, E = 1, 2, 1, (105 if single_doc else 70), 64, (96 if window == 16 else 32)
     q0 = torch.randn(B, H_q, S, D, dtype=torch.float32) * 0.2
     k0 = torch.randn(B, H_kv, S, D, dtype=torch.float32) * 0.2
     v0 = torch.randn(B, H_kv, S, D, dtype=torch.float32) * 0.2
     r0 = torch.randn(B, S, H_q, 16, dtype=torch.float32) * 0.2
     p0 = torch.randn(16, E, dtype=torch.float32) * 0.2
     s0 = torch.randn(B, H_q, S, 1, dtype=torch.float32) * 0.2
-    if case_name == "full_multichunk_single_doc":
-        pos = torch.arange(S).unsqueeze(0)
+    if single_doc:
+        pos = None
     else:
         pos = torch.cat([torch.arange(20), torch.arange(15), torch.arange(35)]).unsqueeze(0)
     mask = torch.ones(B, S, dtype=torch.long) if with_mask else None
@@ -2076,18 +2079,20 @@ for case_name, window, with_mask, force_chunk in [
     grads_e = torch.autograd.grad((out_e * cot).sum(), (q_e, k_e, v_e, r_e, p_e, s_e))
 
     q_t, k_t, v_t, r_t, p_t, s_t = [t.clone().requires_grad_(True) for t in (q0, k0, v0, r0, p0, s0)]
-    fk, lq = ra._document_bounds(pos, window, B, S)
-    vk = ra._cached_valid_k(mask, q_t.device)
-    has_dist = (window is None or window > E) and (S > E)
-    out_t = ra._Inkling2RelativeAttention.apply(q_t, k_t, v_t, r_t, p_t, s_t, fk, lq, vk, scale, has_dist, False)
+    # Poison uninitialized storage so skipped dBias tiles cannot accidentally read as zeros.
+    torch.use_deterministic_algorithms(window == 16)
+    out_t = ra.inkling2_relative_attention(
+        q_t, k_t, v_t, r_t, p_t, s_t, scale, position_ids=pos, attention_mask=mask, sliding_window=window
+    )
     grads_t = torch.autograd.grad((out_t * cot).sum(), (q_t, k_t, v_t, r_t, p_t, s_t))
+    torch.use_deterministic_algorithms(False)
 
     out_diff = (out_t.detach() - out_e.detach()).abs().max().item()
     if out_diff > 1e-4:
         findings.append(f"{{case_name}} out_diff={{out_diff:.2e}}")
     for gname, gt, ge in zip(("dq", "dk", "dv", "dr", "dp", "ds"), grads_t, grads_e):
         diff = (gt - ge).abs().max().item()
-        if diff > 5e-4:
+        if not diff <= 5e-4:
             findings.append(f"{{case_name}} {{gname}}={{diff:.2e}}")
 
 # Exercise Triton distant-prefix hybrid (dense single-doc, dense multichunk, and varlen packed) under TRITON_INTERPRET=1.
@@ -3151,6 +3156,16 @@ def test_relative_attn_bhsd_bias_rev_and_cached_p_rev_invalidation():
     assert torch.equal(p3, proj.detach().flip(-1).to(torch.bfloat16))
 
 
+@torch.inference_mode()
+def test_grouped_mm_inference_rebuilds_routing_after_mutation():
+    offs = torch.tensor([3, 4], dtype=torch.int32)
+    cu, order = gmm_mod.build_cu_seqlens_and_lpt(offs)
+    assert cu.tolist() == [0, 3, 4] and order.tolist() == [0, 1]
+    offs[0] = 1
+    cu, order = gmm_mod.build_cu_seqlens_and_lpt(offs)
+    assert cu.tolist() == [0, 1, 4] and order.tolist() == [1, 0]
+
+
 def test_grouped_mm_quack_probe_distinct_buffer_empty_expert_and_int32_contract():
     """QuACK SM90 grouped GEMM probe enforces strict ``int32`` offsets/indices, rejects stale TMA buffer reuse across
     distinct call-0/call-1 inputs, detects empty-expert zeroing in ``varlen_k``, and caches ``int32`` LPT schedules."""
@@ -3994,6 +4009,57 @@ def test_short_conv_norm_fused_reference_parity_and_restarts(norm_mode: int, nor
     torch.testing.assert_close(y_got, y_ref, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(gx_got, gx_ref, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(gw_got, gw_ref, rtol=1e-5, atol=1e-5)
+
+
+def test_tape_sac_replans_when_offload_is_refused(monkeypatch):
+    backbone = nn.Module()
+    layer = nn.Linear(1, 1)
+    layer.gradient_checkpointing = True
+    layer._gradient_checkpointing_func = torch.utils.checkpoint.checkpoint
+    backbone.layers = nn.ModuleList([layer])
+    ctrl = TapeSACController(backbone, allow_cpu_for_testing=True)
+    ctrl._phase = "active"
+    ctrl._calib_tokens = 1
+    ctrl._cal_budget_bytes = 60 * 4096
+    ctrl._cal_host_budget_bytes = 96 * 4096
+    ctrl._cal_tier0_bytes = (16 * 4096,) * 8
+    ctrl._cal_tier2_bytes = (0,) * 8
+    ctrl._cal_tier0_gain = (1.0,) * 8
+    ctrl._cal_tier2_gain = (0.0,) * 8
+    ctrl._cal_allow_tier2 = (False,) * 8
+    ctrl._cal_offload_bytes = (12 * 4096,) * 8
+    ctrl._cal_allow_offload = (True,) * 8
+    ctrl._base_tiers = solve_tape_sac_tiers(
+        ctrl._cal_tier0_bytes,
+        ctrl._cal_tier2_bytes,
+        ctrl._cal_tier0_gain,
+        ctrl._cal_tier2_gain,
+        ctrl._cal_budget_bytes,
+        offload_bytes=ctrl._cal_offload_bytes,
+        host_budget_bytes=ctrl._cal_host_budget_bytes,
+    )
+    # Eight raw slots fit, but only seven fit once padded and aligned.
+    assert ctrl.active_tiers.count(TIER_OFFLOAD) == 7
+    hidden = torch.ones(1, 1)
+    expected = (TIER_0,) * 3 + (TIER_F,) * 5
+    with monkeypatch.context() as patch:
+        patch.setattr(_PinnedHostOffloadPool, "ensure_capacity", lambda *_: False)
+        assert ctrl.begin_forward(backbone, hidden).tiers == expected
+
+    # A peer can refuse the allocation even if this rank succeeds.
+    ctrl._single_rank = False
+    operations = []
+
+    def reduce(payload, operation):
+        operations.append(operation)
+        if operation == "min" and len(operations) == 2:
+            payload.zero_()
+
+    monkeypatch.setattr("halo.models.tape_sac._tape_sac_reduction", reduce)
+    assert ctrl.begin_forward(backbone, hidden).tiers == expected
+    assert ctrl.begin_forward(backbone, hidden).tiers == ctrl.active_tiers
+    assert ctrl.begin_forward(backbone, hidden).tiers == ctrl.active_tiers
+    assert operations == ["max", "min", "max", "min", "max"]  # No extra collective on reuse.
 
 
 def test_tape_sac_tier_offload_solver_and_sonic_moe_end_to_end_parity():

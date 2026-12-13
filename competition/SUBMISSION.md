@@ -7,16 +7,19 @@
 - Category (optimization tracks): sft-step-time
 - Reference row (optimization tracks): inkling2-mini-sft-lora-1gpu
 - Best-use tracks: modal, lovable
+- Agents: Antigravity, Codex CLI
 - Team lead: @parcadei
 - Branch of the public fork that holds the final code: opt-inkling
 
 ## What changed and why
 
-We eliminated the primary compute, memory-bandwidth, and host-synchronization bottlenecks in Inkling-2-Mini 1-GPU LoRA SFT across `halo/models/`, `halo/kernels/`, `halo/optimizers/adamw_bf16.py`, and `halo/trainers/sft.py`. First, we fused relative-position Toeplitz attention, dK/dV reordering, and softcap kernels to remove intermediate materializations and launch overhead. Second, we routed frozen MoE experts through SonicMoE grouped GEMM with an opt-in single-copy FP8 expert cache capped at 18 GiB (`6fd9b63e`) and deferred single-GPU gradient scaling through native PyTorch norms to remove CPU-GPU sync stalls. Third, we added TapeSAC selective activation checkpointing and fused BF16 AdamW launch planning, reducing peak memory at large batch sizes (136.6 -> 106.8 GiB at 4k×5) and rescuing `seq 32k, batch 1` on a single H200. All kernel, memory-budget, and FP8 admission invariants are verified by our clean-room Apache-2.0 Zero-Mathlib Lean 4.34 (`463` live-verified theorems, `7/7` NativeTrust PASS) + Z3 (`21/21` Gate B) verifier (`<VERIFIER_REPO_URL>`) and explored interactively in our Lovable Proof Explorer (`<LOVABLE_URL>`).
+Inkling-2-Mini LoRA SFT uses fused relative attention and softcap cross-entropy to avoid large intermediates. SonicMoE groups expert GEMMs, and TapeSAC selects which layer calls to checkpoint or offload within the memory budget. These paths are on by default when eligible.
+
+Opt-in features are on-chip Toeplitz attention, dK/dV grid reordering, FP8 expert caching (18 GiB cap per device), FP8 LoRA base projections, deferred gradient scaling, stable AdamW launch planning, and CUDA graphs for full attention and the softcap head. The Lean and Z3 verifier (`<VERIFIER_REPO_URL>`) covers kernel and memory-budget invariants shown in the Proof Explorer (`<LOVABLE_URL>`).
 
 ## Result
 
-Geometric mean throughput across the 9 shared points of `inkling2-mini-sft-lora-1gpu` on 1× NVIDIA H200 SXM (25 steps, 1 discarded warm-up, 3 interleaved repeats, seed 42, base `db5cca3f2f52`): **9,810.4** vs **2,413.9** tokens/s/GPU (**4.064×**, +306.4%), with all 7 checks passing on every repeat (`finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, `loss_mean`) and `240/240` updated parameters matching base:
+`competition/result.json` compares base `db5cca3f2f52` with `021cac80`, not later revisions. On 1× NVIDIA H200 SXM, geometric mean throughput across 9 shared points rose from **2,413.9** to **9,810.4** tokens/s/GPU (**4.064×**, +306.4%). After one discarded warm-up launch per side, the benchmark interleaved 3 repeats per side at each shared point (25 steps, seed 42). All 7 checks passed. `240/240` reports optimizer update coverage: at least 240 parameter tensors held gradients per step on each side. It does not establish equal gradients or parameter values.
 
 - `seq 1k, batch 1`: 1,084.6 -> 6,873.9 tok/s/GPU (6.338×, peak 53.6 -> 56.8 GiB)
 - `seq 1k, batch 16`: 2,708.8 -> 11,398.3 tok/s/GPU (4.208×, peak 119.2 -> 108.9 GiB)
@@ -35,7 +38,7 @@ Geometric mean throughput across the 9 shared points of `inkling2-mini-sft-lora-
 python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 4096x1
 ```
 
-Requires 1× NVIDIA H200 GPU; takes ~4 minutes per single-point launch from a populated HF cache (full 10-point `compare.py run` sweep with 3 repeats takes ~45 minutes).
+On one H200, this single point takes about 4 min with a populated Hugging Face cache. `run.minutes` is unset because the cold start with empty scratch and cache, including model download and data build, was not timed. The full `compare.py run` sweep took **183 min** across **87 launches**.
 
 ## Platforms used
 
@@ -52,7 +55,7 @@ Requires 1× NVIDIA H200 GPU; takes ~4 minutes per single-point launch from a po
 
 ## Limits
 
-Benchmarked on 1× NVIDIA H200 SXM (SM90); SM100/Blackwell throughput was not measured in this sweep. Opt-in SM90 FP8 frozen-expert caching targets Hopper+ GPUs and defaults off unless explicitly enabled via `HALO_` environment flags.
+This H200 sweep did not measure Blackwell throughput or the later FP8 paths.
 
 ## Acknowledgment
 

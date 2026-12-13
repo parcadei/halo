@@ -176,8 +176,8 @@ def fused_launches(monkeypatch):
     """The fused kernel replaced by a recorder of its arguments, which answers with the eager dequantization."""
     launches = []
 
-    def record(data, scales, global_scale, quant_format):
-        launches.append((data, scales, global_scale, quant_format))
+    def record(data, scales, global_scale, quant_format, *, offs=None):
+        launches.append((data, scales, global_scale, quant_format, offs))
         plain = FrozenExpertBank(quant_format, data.as_subclass(torch.Tensor), scales, global_scale)
         return plain.dequantize_linear()
 
@@ -223,7 +223,8 @@ def test_a_cuda_bank_hands_the_fused_kernel_its_expert_slices(make_bank, fused_l
     plain = make_bank(6, 4, FUSED_DEQUANT_BLOCK)
     bank = _on_fake_cuda(plain)
     out = bank.dequantize_linear(2, 5)
-    ((data, scales, global_scale, quant_format),) = fused_launches
+    ((data, scales, global_scale, quant_format, offs),) = fused_launches
+    assert offs is None
     assert quant_format == plain.quant_format
     for launched, stored in ((data.as_subclass(torch.Tensor), plain.data), (scales, plain.scales)):
         assert torch.equal(launched.view(torch.uint8), stored[2:5].view(torch.uint8))
@@ -259,8 +260,7 @@ def test_a_cpu_bank_takes_the_eager_path_without_a_warning(fused_launches, caplo
 
 
 def test_the_warm_up_launches_one_expert_per_format_and_width(fused_launches):
-    """Two layers' banks of one format and width share a binary, so the second launches nothing; an eager bank (CPU,
-    or off the fused width) launches nothing either."""
+    """Each fused format and width warms the dense and active-expert variants once each."""
     wide, narrow = 2 * FUSED_DEQUANT_BLOCK, FUSED_DEQUANT_BLOCK
     banks = [
         _on_fake_cuda(_random_nvfp4_bank(3, 2, wide)),
@@ -272,10 +272,19 @@ def test_the_warm_up_launches_one_expert_per_format_and_width(fused_launches):
     ]
     warm_fused_dequant_kernels(iter(banks))
     launched = [
-        (quant_format, data.shape[0], data.shape[2] * (2 if quant_format == "nvfp4" else 1))
-        for data, _scales, _global_scale, quant_format in fused_launches
+        (
+            quant_format,
+            data.shape[0],
+            data.shape[2] * (2 if quant_format == "nvfp4" else 1),
+            offs.tolist() if offs is not None else None,
+        )
+        for data, _scales, _global_scale, quant_format, offs in fused_launches
     ]
-    assert launched == [("nvfp4", 1, wide), ("nvfp4", 1, narrow), ("mxfp8", 1, narrow)]
+    assert launched == [
+        (fmt, 1, width, offs)
+        for fmt, width in [("nvfp4", wide), ("nvfp4", narrow), ("mxfp8", narrow)]
+        for offs in (None, [1])
+    ]
 
 
 @pytest.mark.parametrize(

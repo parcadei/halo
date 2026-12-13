@@ -309,9 +309,9 @@ def build_cu_seqlens_and_lpt(
     the ``[E + 1]`` int32 prefix sums and Longest-Processing-Time-First expert order only once (skipping attribute
     caching during CUDA Graph capture so captured graphs recompute fresh device-side routing metadata every replay)."""
     offs_i32 = _ensure_offs_i32(offs)
-    capturing = offs_i32.is_cuda and _is_cuda_graph_capturing()
-    cache_key = (offs_i32.data_ptr(), offs_i32._version, counts is not None)
-    if not capturing:
+    cacheable = not (offs_i32.is_cuda and _is_cuda_graph_capturing()) and not offs_i32.is_inference()
+    if cacheable:
+        cache_key = (offs_i32.data_ptr(), offs_i32._version, counts is not None)
         cached = getattr(offs_i32, _QUACK_OFFS_META_ATTR, None)
         if cached is not None and cached[0] == cache_key:
             return cached[1], cached[2]
@@ -323,7 +323,7 @@ def build_cu_seqlens_and_lpt(
     else:
         seg_counts = cu_seqlens[1:] - cu_seqlens[:-1]
         lpt_perm = torch.argsort(seg_counts, descending=True).to(torch.int32).contiguous()
-    if not capturing:
+    if cacheable:
         with contextlib.suppress(AttributeError, RuntimeError):
             setattr(offs_i32, _QUACK_OFFS_META_ATTR, (cache_key, cu_seqlens, lpt_perm))
     return cu_seqlens, lpt_perm

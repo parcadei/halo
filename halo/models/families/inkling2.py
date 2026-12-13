@@ -1761,9 +1761,7 @@ def _try_run_inkling2_sonic_moe(
     mlp_in: torch.Tensor,
     fp8: tuple[FrozenExpertFp8 | None, FrozenExpertFp8 | None] = (None, None),
 ) -> torch.Tensor | None:
-    """Intercept ``EPInkling2MoELayer`` / ``EPInkling2LoopMoELayer`` through Inkling 2's SonicMoE exact adjoint engine
-    (0 sensitive paths, ~71% lower MoE activation VRAM, SM90+ QuACK persistent WGMMA) when all safety invariants hold;
-    returns ``None`` to fall back to ``mlp(mlp_in)``."""
+    """Run eligible Inkling 2 EP layers through SonicMoE, or return ``None`` to fall back to ``mlp(mlp_in)``."""
     if not (
         inkling2_sonic_moe_enabled()
         and supports_inkling2_sonic_moe()

@@ -1675,17 +1675,6 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         bit for bit and bf16 rounding absorbs the coefficient's last-bit run-to-run noise as the in-place clip does."""
         self._grad_scale = scale.detach().to(dtype=torch.float32).reshape(())
 
-    def defer_grad_divisor(self, params: Iterable[Tensor], divisor: float) -> None:
-        """Divide gradients of ``params`` by ``divisor`` once, inside the next :meth:`step`, folding ``1 / divisor``
-        into the launch's gradient scale (bit-exact for power-of-two divisors in bf16 and fp32)."""
-        if divisor <= 0.0:
-            raise ValueError(f"Invalid deferred grad divisor: {divisor}")
-        if divisor == 1.0:
-            return
-        value = float(divisor)
-        for param in params:
-            self._grad_divisors[id(param)] = value
-
     def zero_grad(self, set_to_none: bool = True) -> None:
         # In-place zeroing (set_to_none=False) would race any in-flight pipelined opt_stream reader; drain first.
         # Under set_to_none=True (default), in-flight stages retain their own grad references + record_stream.

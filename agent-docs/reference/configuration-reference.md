@@ -151,8 +151,8 @@ keys) in [Dev Environment](../contributing/development-environment.md).
 | `HALO_SFT_DEFER_GRAD_SCALE` | off | `1` lets [single-GPU SFT](trainer-architecture.md#single-gpu-gradient-clipping) apply the PyTorch clip coefficient in the AdamWBF16 step. |
 | `HALO_INKLING2_ATTNRES_HISTORY` | on | `0` recomputes completed-block inverse RMS in every Inkling 2 attention residual call. |
 | `HALO_INKLING2_DKV_REORDER_GRID` | off | `1` launches each split-Q dK/dV key tile across all query heads in a row before advancing to the next key tile. It leaves the selected kernel profile and arithmetic unchanged. Set before model load so warm-up and CUDA graph capture use the same launch order. |
-| `HALO_INKLING2_FULL_ATTENTION_GRAPHS` | on | `0` keeps Inkling 2's full-attention calls outside the CUDA graphs and uses the flag-only batch metadata transfer. |
-| `HALO_INKLING2_SOFTCAP_HEAD_GRAPHS` | on | `0` keeps Inkling 2's frozen softcapped head outside the CUDA graphs. |
+| `HALO_INKLING2_FULL_ATTENTION_GRAPHS` | off | `1` stages document descriptors and enables CUDA graph capture for eligible Inkling 2 full-attention calls. |
+| `HALO_INKLING2_SOFTCAP_HEAD_GRAPHS` | off | `1` enables CUDA graph capture for Inkling 2's frozen softcapped head on eligible single-GPU runs. |
 | `HALO_ADAMW_CUDA_GRAPH` | on | Opt out of single-GPU CUDA Graph capture for fused AdamWBF16 updates. |
 | `HALO_STEP_PIPE_EXPERT_ADAMW` | on | Opt out of pipelining local expert AdamW updates across layer boundaries. |
 | `HALO_ATTN_RES_M8_STREAM` | off | Opt in to the streaming M=8 attention residual kernel. |

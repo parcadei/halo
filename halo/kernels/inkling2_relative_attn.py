@@ -8389,7 +8389,8 @@ def inkling2_relative_attention(
         float(scaling),
         has_distant,
         in_recompute,
-        is_single_doc,
+        # Partial dBias initialization assumes every in-range relative offset gets a store.
+        is_single_doc and (sliding_window is None or sliding_window >= extent),
     )
 
 
