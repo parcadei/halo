@@ -512,6 +512,19 @@ def test_compacted_flce_loss_matches_standard_ce_autograd(case, use_num_items):
     torch.testing.assert_close(w.grad, rw.grad, rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize("seq", [0, 1])
+def test_compacted_flce_without_next_token_keeps_both_gradients(seq):
+    hidden = torch.ones(2, seq, 4, requires_grad=True)
+    weight = torch.ones(8, 4, requires_grad=True)
+    loss, accuracy = compute_compacted_flce_loss(
+        hidden, weight, labels=torch.zeros(2, seq, dtype=torch.long), return_token_accuracy=True
+    )
+    loss.backward()
+    assert loss == 0 and accuracy == 0
+    torch.testing.assert_close(hidden.grad, torch.zeros_like(hidden))
+    torch.testing.assert_close(weight.grad, torch.zeros_like(weight))
+
+
 def test_gpt_oss_causal_lm_patch_computes_aux_loss_and_skips_logits(monkeypatch):
     apply_gpt_oss_patches()
     torch.manual_seed(37)
@@ -1222,6 +1235,15 @@ def test_compute_gpt_oss_aux_loss_matches_upstream_loss_and_router_grads(mask_mo
 
     # None falls back to upstream sentinel 0.
     assert compute_gpt_oss_aux_loss(None, num_experts, top_k, None) == 0
+
+
+def test_gpt_oss_aux_loss_fully_masked_has_zero_router_gradients():
+    logits = tuple(torch.ones(6, 4, requires_grad=True) for _ in range(2))
+    loss = compute_gpt_oss_aux_loss(logits, num_experts=4, top_k=2, attention_mask=torch.zeros(2, 3))
+    loss.backward()
+    assert loss == 0
+    for layer in logits:
+        torch.testing.assert_close(layer.grad, torch.zeros_like(layer))
 
 
 def test_zero_transpose_gpt_oss_attention_forward_parity_and_registry_fallback(monkeypatch):

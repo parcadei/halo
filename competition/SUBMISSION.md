@@ -21,7 +21,7 @@ Official 3-repeat `compare.py run gpt-oss-20b-sft-ep2` on 2× NVIDIA H200 SXM (2
 - `seq 1k, batch 1`: 4,746.9 -> **5,530.0** tok/s/GPU (**1.165×**; 7/7 checks ok)
 - `seq 1k, batch 12`: base OOM (fit 1/3 repeats at memory limit) -> **17,928.6** tok/s/GPU (fit 3/3 repeats on head)
 - `seq 2k, batch 1`: 8,590.0 -> **10,350.3** tok/s/GPU (**1.205×**; 7/7 checks ok)
-- `seq 2k, batch 6`: 15,921.8 -> **17,669.2** tok/s/GPU (**1.110×**; 7/7 checks ok)
+- `seq 2k, batch 5`: 15,921.8 -> **17,669.2** tok/s/GPU (**1.110×**; 7/7 checks ok)
 - `seq 4k, batch 1`: 12,300.7 -> **14,245.5** tok/s/GPU (**1.158×**; 7/7 checks ok)
 - `seq 4k, batch 2`: 14,995.6 -> **16,663.3** tok/s/GPU (**1.111×**; 7/7 checks ok)
 - `seq 8k, batch 1`: 14,411.8 -> **15,977.2** tok/s/GPU (**1.109×**; 7/7 checks ok)

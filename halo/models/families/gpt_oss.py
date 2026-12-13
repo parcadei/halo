@@ -160,13 +160,15 @@ def compute_gpt_oss_aux_loss(
         flat_mask = attention_mask.reshape(-1).to(device=device, dtype=torch.float32)
         if flat_mask.numel() != shape0[0]:
             return load_balancing_loss_func(gate_logits, num_experts, top_k, attention_mask)
-        mask_all = flat_mask if num_layers == 1 else flat_mask.repeat(num_layers)
-        mask_topk = mask_all.unsqueeze(-1).expand(-1, top_k).reshape(-1)
+        # Broadcast over layers instead of launching a mask copy, keeping the zero-count guard launch-neutral.
+        mask = flat_mask.unsqueeze(-1)
+        mask_topk = mask.expand(num_layers, -1, top_k).reshape(-1)
         tokens_per_expert_sum = torch.zeros(num_experts, dtype=torch.float32, device=device).scatter_add_(
             0, selected_experts.reshape(-1), mask_topk
         )
-        router_prob_sum = (routing_weights.float() * mask_all.unsqueeze(-1)).sum(dim=0)
-        total_rows = flat_mask.sum() * float(num_layers)
+        weights = routing_weights.float().view(num_layers, -1, num_experts)
+        router_prob_sum = (weights * mask).sum(dim=(0, 1))
+        total_rows = flat_mask.sum().clamp_min_(1) * float(num_layers)
 
     tokens_per_expert = tokens_per_expert_sum / total_rows
     router_prob_per_expert = router_prob_sum / total_rows
@@ -193,7 +195,7 @@ def compute_compacted_flce_loss(
         if labels is None:
             raise ValueError("compute_compacted_flce_loss requires labels or shift_labels")
         if hidden_states.size(1) <= 1 or labels.size(1) <= 1:
-            flat_hidden = hidden_states.new_empty((0, hidden_states.size(-1)))
+            flat_hidden = hidden_states[:, :0, :].flatten(0, 1)
             flat_targets = labels.new_empty((0,), dtype=torch.long)
         else:
             flat_hidden = hidden_states[:, :-1, :].reshape(-1, hidden_states.size(-1))

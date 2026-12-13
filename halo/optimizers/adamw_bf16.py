@@ -85,7 +85,6 @@ _STAGING_POOL_SLOTS = 128
 _PLAIN_TENSOR_TYPES = (Tensor, torch.nn.Parameter)
 _PACK_F32 = struct.Struct("=f").pack
 _inv_divisor_scalars: dict[tuple[torch.device, float], Tensor] = {}
-_sm_count_cache: dict[int, int] = {}
 # Active optimizers carrying in-flight step-boundary pipelined expert updates, plus O(1) lookup by layer key id.
 _active_pipelined_optimizers: weakref.WeakSet["AdamWBF16"] = weakref.WeakSet()
 _layer_key_to_optimizer: dict[int, weakref.ReferenceType["AdamWBF16"]] = {}
@@ -97,17 +96,6 @@ _PIPE_HALF_HEADROOM_BYTES = 12 * (1024**3)
 # Exponentially growing forward-order bucket sizes coalescing 23 pipelined layers (1..23) into 5 launches
 # ([1..2], [3..6], [7..10], [11..16], [17..23]) so each bucket finishes well ahead of its first layer.
 _PIPELINE_BUCKET_SIZES: tuple[int, ...] = (2, 4, 4, 6)
-
-
-def _cached_sm_count(device: torch.device) -> int:
-    if device.type != "cuda" or not torch.cuda.is_available():
-        return 0
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    count = _sm_count_cache.get(idx)
-    if count is None:
-        count = int(torch.cuda.get_device_properties(idx).multi_processor_count)
-        _sm_count_cache[idx] = count
-    return count
 
 
 def _pipe_max_programs(device: torch.device) -> int:
