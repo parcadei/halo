@@ -458,9 +458,8 @@ def flex_sliding_mask(
     kv_length: int,
     **kwargs,
 ) -> torch.Tensor | None:
-    """Return ``None`` on unpadded single-document causal rows (including sliding-window rows, which build their block
-    mask or take FA2 directly without a dense ``[B, 1, S, S]`` mask); packed, padded, bidirectional, chunked or cached
-    decode masks delegate to ``sdpa_mask``."""
+    """Return a cached causal mask for unpadded rows within the sliding window, otherwise skip the mask on
+    simple causal rows. Packed, padded, bidirectional, chunked or cached decode masks delegate to ``sdpa_mask``."""
     attention_mask = kwargs.get("attention_mask")
     local_size = kwargs.get("local_size")
     allow_is_causal_skip = kwargs.get("allow_is_causal_skip", True)
@@ -492,7 +491,7 @@ def flex_sliding_mask(
                 if attention_mask is not None
                 else kwargs.get("cache_position").device
                 if kwargs.get("cache_position") is not None
-                else torch.device("cpu")
+                else torch.device(kwargs.get("device") or "cpu")
             )
             return _cached_causal_bool_mask(q_length, device).expand(batch_size, 1, q_length, q_length)
     return sdpa_mask(batch_size=batch_size, q_length=q_length, kv_length=kv_length, **kwargs)

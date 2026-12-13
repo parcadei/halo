@@ -12,11 +12,15 @@
 
 ## What changed and why
 
-We optimized Gemma-4 26B-A4B 2-GPU EP2 SFT across `halo/models/families/gemma4.py`, `halo/kernels/gemma4_ops.py`, `halo/kernels/gemma4_sonic_moe.py`, `halo/models/attention/sdpa_flex_sliding.py`, `halo/models/tape_sac.py`, and `halo/optimizers/adamw_bf16.py` with **0.0-ULP BF16 parity** (`RC=0` across all 5 shared shapes and all 7 checks). First, we introduced 4/4 Dense-MLP Split-Sandwich DeepEP overlap (overlapping parallel dense MLP compute with EP2 all-to-all dispatch/combine), SonicMoE grouped GEMM with exact FP32 GeGLU intermediate precision, fused QKV projection, and TapeSAC selective activation checkpointing — cutting peak VRAM by `14.2–16.6 GiB` and rescuing `seq 8k`, `16k`, and `32k` on 2× H200 where the baseline OOMs. Second, we parameterized kernel fusion strictly over reduction-free elementwise operations so every `Gemma4RMSNorm` reduction retains PyTorch's exact `aten::mean` reduction tree (avoiding 1-ULP MoE top-8 router tie-break flips): we added a cached lower-triangular bool mask for `q_length <= sliding_window` (`1024`), a fused post-FFN residual-add + `layer_scalar` kernel (`gemma4_res_add_scale`, `0.0` max diff fwd/bwd), and a fused Q+K RoPE + BSHD/BHSD layout kernel (`gemma4_rope_only`) emitting explicit SM90 PTX `mul.rn.bf16` + `add.rn.bf16` instructions (`45b42495`) to prevent NVPTX `fma.rn.bf16` contraction (`0.0` max diff fwd/bwd across `head_dim ∈ {256, 512}`). Routing-descent preservation (`F(ker q) ⊆ ker q`), FMA non-contraction divergence, TMA bounds, and TapeSAC memory invariants are formally proven by our clean-room Apache-2.0 Zero-Mathlib Lean 4.34 (`463` live-verified theorems, `7/7` NativeTrust PASS) + Z3 (`21/21` Gate B) verifier (`<VERIFIER_REPO_URL>`) and surfaced in our Lovable Proof Explorer (`<LOVABLE_URL>`).
+Gemma 4 runs a dense MLP alongside its experts. By default, **full-token Phase-Split** overlaps the gate and up projections with DeepEP dispatch, then GeGLU and the down projection with combine. The backward pass overlaps dense work and expert weight gradients with communication. Token-halved Split-Sandwich is opt-in. We also use SonicMoE grouped GEMMs, fused QKV projection, TapeSAC checkpointing and a cached causal mask for unpadded rows within the sliding window.
+
+Independent BF16 forward and backward checks measured **0.0 ULP** for two kernels: `gemma4_rope_only` (head dimensions 256 and 512) and `gemma4_res_add_scale`. RoPE uses separate SM90 PTX `mul.rn.bf16` and `add.rn.bf16` instructions to prevent FMA contraction. These checks do not establish bitwise parity for a training step.
+
+The Lean 4.34 and Z3 verifier (`<VERIFIER_REPO_URL>`) covers routing, FMA contraction, TMA bounds and TapeSAC memory invariants. The Proof Explorer (`<LOVABLE_URL>`) presents the certificates.
 
 ## Result
 
-Official 3-repeat `compare.py run gemma4-26b-a4b-sft-ep2` on 2× NVIDIA H200 SXM (25 steps, 1 discarded warm-up, 3 interleaved repeats, seed 42, base `db5cca3f2f52`, head `45b42495ae17`, `0` env flags, **`RC=0` PASS**): **6,399.2** vs **5,967.5** tokens/s/GPU geometric mean across the 5 shared points (**1.072×**, +7.2%, **5/5 points outside noise**, **5/5 passing all 7 checks** `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, `loss_mean`), plus 3/3 long-context OOM rescues:
+The three-repeat reference sweep on 2× NVIDIA H200 SXM (25 steps, one discarded warm-up per side, seed 42, no environment overrides) measured **6,399.2 vs 5,967.5 tokens/s/GPU** at `45b42495ae17` vs `db5cca3f2f52`. The geometric mean speedup was **1.072×**. All five shared points were outside noise and passed 7/7 checks. At `4096x1`, Step 1 loss differed by **1 FP32 ULP**. Step 2 passed `loss_band`; the receipt does not give its exact loss.
 
 - `seq 1k, batch 1`: 2,970.1 -> **3,175.5** tok/s/GPU (**1.069×**, peak 101.9 -> 100.9 GiB; 7/7 checks ok)
 - `seq 1k, batch 5`: 7,498.7 -> **8,040.2** tok/s/GPU (**1.072×**, peak 126.0 -> 109.4 GiB, `-16.6 GiB`; 7/7 checks ok)
@@ -33,7 +37,7 @@ Official 3-repeat `compare.py run gemma4-26b-a4b-sft-ep2` on 2× NVIDIA H200 SXM
 python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-sft-ep2 --point 4096x1
 ```
 
-Requires 2× NVIDIA H200 GPUs; takes ~4 minutes per single-point launch from a populated HF cache (full 8-point 3-repeat `compare.py run` sweep takes ~45 minutes).
+On 2× H200, the single-point command takes about 4 min with a populated HF cache. `run.minutes` is unset because a cold start with model download and data preparation was not timed. The full eight-point, three-repeat `compare.py run` sweep took **79.4 min**.
 
 ## Platforms used
 

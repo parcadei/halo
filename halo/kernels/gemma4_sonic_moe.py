@@ -5226,7 +5226,7 @@ def _varlen_k_dw2(
 
 
 # ---------------------------------------------------------------------------
-# Async DeepEP communication helpers (zero edits to sensitive deepep/ files)
+# Async DeepEP communication helpers
 # ---------------------------------------------------------------------------
 
 
@@ -6782,8 +6782,7 @@ class _Gemma4ParallelFFNFunction(torch.autograd.Function):
         d_wu: torch.Tensor | None = None
         d_wd: torch.Tensor | None = None
 
-        # 1. Launch 22-SM DeepEP combine_backward FIRST (async), then immediately overlap with Dense MLP bwd
-        #    (Half 1 [t0:] when split, or FULL unsplit [0:T] when unsplit — 100% hides combine_bwd!).
+        # Launch combine backward before the independent dense MLP backward to overlap them.
         if has_ep:
             g_moe_in = (
                 grad_moe

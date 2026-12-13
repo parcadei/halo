@@ -3519,6 +3519,10 @@ def warm_gemma4_op_kernels(
             gemma4_post_ffn_merge_norm_scale(
                 res2.detach(), h1.detach(), h2.detach(), w2.detach(), w2.detach(), w2.detach(), scalar.detach()
             )
+        # The frozen layer scalar can stay FP32 when the activations are BF16.
+        for scalar_dtype in FUSED_GEMMA4_DTYPES:
+            scale = torch.ones((1,), device=device, dtype=scalar_dtype)
+            gemma4_res_add_scale(res, attn, scale).sum().backward()
 
     if 0 < num_experts <= _MAX_ROUTER_EXPERTS and 0 < top_k <= min(_MAX_ROUTER_TOP_K, num_experts):
         scores = torch.zeros((8, num_experts), device=device, dtype=dtype, requires_grad=True)
@@ -3540,6 +3544,9 @@ def warm_gemma4_op_kernels(
                 for bshd_output in (False, True):
                     q = torch.zeros((warm_batch, 4, 4, head_dim), device=device, dtype=dtype, requires_grad=True)
                     k = torch.zeros((warm_batch, 4, 2, head_dim), device=device, dtype=dtype, requires_grad=True)
+                    if not k_eq_v:
+                        qo, ko = gemma4_rope_only(q, k, cos, sin, bshd_output=bshd_output)
+                        (qo.sum() + ko.sum()).backward()
                     v = (
                         None
                         if k_eq_v

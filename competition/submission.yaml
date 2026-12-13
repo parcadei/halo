@@ -25,9 +25,9 @@ partner_tracks:
   - modal
   - lovable
 
-title: "Gemma-4 26B-A4B EP2 0-ULP PTX RoPE/residual fusion, Split-Sandwich DeepEP overlap, and 8k/16k/32k OOM rescue"
+title: "Gemma-4 26B-A4B EP2: full-token Phase-Split overlap, fused RoPE and residual scaling, and 8k–32k OOM rescues"
 
-description: "Optimizes Gemma-4 26B-A4B 2-GPU EP2 SFT with 4/4 Dense-MLP Split-Sandwich DeepEP overlap, SonicMoE grouped GEMM, TapeSAC activation checkpointing, cached 1k causal mask, and reduction-free 0-ULP Triton kernels (explicit PTX mul.rn.bf16/add.rn.bf16 fused Q+K RoPE and fused residual-add + layer_scalar), delivering 1.072x official 3-repeat geomean at RC=0 (5/5 ALL 7/7 checks GREEN, -16.6 GiB peak VRAM) while rescuing 8k, 16k, and 32k contexts on 2x H200."
+description: "Overlaps dense MLP work with DeepEP dispatch and combine using full-token Phase-Split. SonicMoE grouped GEMMs, fused QKV, TapeSAC checkpointing, a cached causal mask and two elementwise kernels accelerate BF16 SFT on 2x H200. At 45b42495, throughput rose 1.072x across five shared points and 8k, 16k and 32k fit where the base ran out of memory."
 
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
@@ -39,7 +39,7 @@ run:
   config: "scripts/benchmarks/reference/configs/gemma4-26b-a4b-sft-ep2.yaml"
   gpus: 2
   hardware: "H200"
-  minutes: 4
+  minutes: null  # Cold start including download and data build not measured; ~4 min with a populated HF cache.
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -146,9 +146,9 @@ builds_on:
   - "QuACK / SonicMoE grouped GEMM patterns"
 writeup: "<LOVABLE_URL>"
 artifacts: ["competition/result.json"]
-agents: []
-notes: "Official 3-repeat RC=0 PASS on HEAD 45b42495: 1.072x geomean (+7.2%, 5/5 outside noise, 5/5 ALL 7/7 checks GREEN), -16.6 GiB peak VRAM, plus 3/3 OOM rescues at 8k/16k/32k (9,880 / 9,330 / 7,873 tok/s/GPU). Explicit SM90 PTX mul.rn.bf16/add.rn.bf16 in gemma4_rope_only prevents NVPTX fma.rn.bf16 contraction (0.0 ULP fwd/bwd). Routing-descent preservation, FMA non-contraction divergence, TMA bounds, and VRAM invariants are verified by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
-limitations: "Benchmarked on 2x NVIDIA H200 SXM (EP2, BF16 default, 0 env flags). Fused Triton RMSNorm kernels (HALO_GEMMA4_FUSED_MERGE_BF16) remain opt-in and off by default to preserve PyTorch aten::mean reduction-tree order and exact MoE top-8 routing."
+agents: ["Antigravity", "Codex CLI"]
+notes: "The three-repeat sweep at 45b42495 took 79.4 min. All five shared points passed 7/7 checks. At 4096x1, Step 1 loss differed by 1 FP32 ULP; Step 2 passed loss_band. Independent BF16 forward/backward checks measured 0.0 ULP only for gemma4_rope_only (head dimensions 256 and 512) and gemma4_res_add_scale, not the full step. Routing-descent preservation, FMA non-contraction divergence, TMA bounds, and VRAM invariants are verified by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
+limitations: "Measured on 2x NVIDIA H200 SXM (EP2, BF16, no environment overrides). Fused Triton RMSNorm (HALO_GEMMA4_FUSED_MERGE_BF16) defaults off to retain PyTorch's aten::mean reduction order. The receipt does not report individual Step 2 losses."
 extra:
   model: "google/gemma-4-26B-A4B-it"
   reference_row: "gemma4-26b-a4b-sft-ep2"

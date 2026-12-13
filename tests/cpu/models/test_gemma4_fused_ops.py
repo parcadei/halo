@@ -251,6 +251,15 @@ def test_sdpa_flex_sliding_routes_short_sliding_to_fa2_and_long_to_flex():
     assert flex_calls == [1]
 
 
+def test_flex_sliding_mask_uses_requested_device_without_mask_or_cache_position():
+    config = types.SimpleNamespace(sliding_window=4)
+    for device in (torch.device("cpu"), torch.device("meta")):
+        mask = flex_sliding_mask(2, 4, 4, local_size=4, config=config, device=device)
+        assert mask.device == device and mask.shape == (2, 1, 4, 4)
+        if device.type == "cpu":
+            assert torch.equal(mask, torch.ones_like(mask).tril())
+
+
 def test_flex_sliding_mask_skips_unpadded_single_doc_and_preserves_packed_and_padded():
     """Custom mask skips dense [B, 1, S, S] on unpadded single-doc causal/sliding rows, preserving packed/padded."""
     sliding_cfg = types.SimpleNamespace(sliding_window=128, attention_chunk_size=None)
@@ -801,6 +810,34 @@ def test_softcap_ce_empty_rows_backward_and_retain_graph_guard(monkeypatch):
     loss2.backward(retain_graph=True)
     with pytest.raises(RuntimeError, match="retain_graph=True"):
         loss2.backward()
+
+
+def test_gemma4_op_warmup_backpropagates_through_rope_and_residual(monkeypatch):
+    """Exercise warm-up on CPU and check each layout and frozen scalar dtype reaches backward."""
+
+    class CpuDevice(str):
+        type = "cuda"
+
+    warmed = set()
+    rope = gemma4_ops_mod.gemma4_rope_only
+    residual = gemma4_ops_mod.gemma4_res_add_scale
+
+    def track_rope(q, k, cos, sin, *, bshd_output):
+        qo, ko = rope(q, k, cos, sin, bshd_output=bshd_output)
+        qo.register_hook(lambda grad: warmed.add((q.shape[-1], bshd_output)))
+        return qo, ko
+
+    def track_residual(res, h, scalar):
+        assert not scalar.requires_grad
+        out = residual(res, h, scalar)
+        out.register_hook(lambda grad: warmed.add(scalar.dtype))
+        return out
+
+    monkeypatch.setattr(gemma4_ops_mod, "triton", object())
+    monkeypatch.setattr(gemma4_ops_mod, "gemma4_rope_only", track_rope)
+    monkeypatch.setattr(gemma4_ops_mod, "gemma4_res_add_scale", track_residual)
+    gemma4_ops_mod.warm_gemma4_op_kernels(CpuDevice("cpu"), torch.bfloat16, hidden_size=16, num_experts=0)
+    assert warmed == {torch.bfloat16, torch.float32, (256, False), (256, True), (512, False), (512, True)}
 
 
 def test_warm_gemma4_kernels_warms_cuda_bf16_even_for_cpu_fp32_weights(monkeypatch):

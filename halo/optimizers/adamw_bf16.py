@@ -100,7 +100,6 @@ _PIPELINE_MIN_FREE_BYTES = 24 * (1024**3)
 # launches ([1..2], [3..6], [7..12], [13..20], [21..29]) while every bucket finishes well ahead of its first layer.
 _PIPELINE_BUCKET_SIZES: tuple[int, ...] = (2, 4, 6, 8)
 _total_device_mem_cache: dict[int, int] = {}
-_sm_count_cache: dict[int, int] = {}
 
 
 def step_pipelined_expert_opt_enabled() -> bool:
@@ -122,17 +121,6 @@ def _cached_total_device_memory(device: torch.device) -> int:
         total = int(torch.cuda.get_device_properties(idx).total_memory)
         _total_device_mem_cache[idx] = total
     return total
-
-
-def _cached_sm_count(device: torch.device) -> int:
-    if device.type != "cuda" or not torch.cuda.is_available():
-        return 0
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    count = _sm_count_cache.get(idx)
-    if count is None:
-        count = int(torch.cuda.get_device_properties(idx).multi_processor_count)
-        _sm_count_cache[idx] = count
-    return count
 
 
 def _pipe_max_programs(device: torch.device) -> int:

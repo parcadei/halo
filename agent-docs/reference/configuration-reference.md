@@ -160,7 +160,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_GEMMA4_QUACK_EPILOGUE` | off | `1`, `true`, `yes`, or `on` opts eligible Hopper runs into fused QuACK GeGLU epilogues. Unset/off preserves exact BF16 gate rounding and unlocks zero-sync device recv counts. |
 | `HALO_GEMMA4_SPLIT_SANDWICH` | off | Uses token-halved dense-MLP overlap instead of full-token phase splitting when at least two tokens are present. Any nonblank value other than `0`, `false`, `no`, or `off` requests it. |
 | `HALO_TRITON_PDL` | on | `0` disables programmatic dependent launch for Gemma 4 SonicMoE Triton kernels. On SM90 and newer, kernel warm-up probes support before capture. |
-| `HALO_SM90_FP8_MOE` | on | `0` disables [FP8 grouped projections](../models/gemma4.md#hopper-fp8-expert-projections) for Gemma 4 on Hopper. Read during kernel warm-up. |
+| `HALO_SM90_FP8_MOE` | off | `1` enables [FP8 grouped projections](../models/gemma4.md#hopper-fp8-expert-projections) for eligible Gemma 4 runs on Hopper. Read during kernel warm-up. |
 | `HALO_SM90_ROWWISE_FP8` | off | `1` tries rowwise FP8 GEMMs for eligible dense MLPs with BF16 inputs on SM90 or newer. |
 | `HALO_SM90_ROWWISE_FP8_BWD` | `fp8` | Dense MLP backward precision: `fp8` for input and weight gradients, `dgrad` for input gradients only, or `bf16` for both. An unrecognized value uses `fp8`. |
 | `HALO_SM90_ROWWISE_FP8_FAST_ACCUM` | on | `0` disables fast accumulation in rowwise FP8 GEMMs. |
