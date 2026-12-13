@@ -157,8 +157,10 @@ builds_on:
   - "Liger-Kernel (https://github.com/linkedin/Liger-Kernel)"
 writeup: "<LOVABLE_URL>"
 artifacts: ["competition/result.json"]
-agents: ["Antigravity", "Codex CLI"]
-notes: "At 59f6afa9, compare.py passed 7/7 checks at all 9 shared points within tolerance (1.1578x geomean). Mean loss was higher at every shared point. The 398/398 record counts parameters with gradients covered by optimizer steps on base/head, not identical updates. At 32k, batch 1, only the head fit (11,051.6 tok/s at 127.4 GiB allocated). Our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier checks FP8 admission and scratch-slot safety (<VERIFIER_REPO_URL>)."
+agents:
+  - {name: "Antigravity", model: "Gemini 3.1 Pro"}
+  - {name: "Codex CLI", model: "GPT-5.4"}
+notes: "At 59f6afa9, compare.py passed 7/7 checks at all 9 shared points within tolerance (1.1578x geomean). Mean loss was higher at every shared point. The 398/398 record counts parameters with gradients covered by optimizer steps on base/head, not identical updates. At 32k, batch 1, only the head fit (11,051.6 tok/s at 127.4 GiB allocated). Our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 matched admission backtest verdicts) verifier checks FP8 admission and scratch-slot safety (<VERIFIER_REPO_URL>)."
 limitations: "Measured on one H200 SXM. On SM90+, rowwise FP8 defaults on for eligible interior MLPs at 4096 or more flattened tokens, including evaluation forwards and training dX and dW. This is not BF16-equivalent. Set HALO_SM90_ROWWISE_FP8=0 to disable it. Cold-cache run.minutes includes model download and data preparation and remains unmeasured."
 extra:
   model: "Qwen/Qwen3-4B-Instruct-2507"
