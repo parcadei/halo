@@ -23,10 +23,10 @@ The Lean 4.34 and Z3 verifier (`<VERIFIER_REPO_URL>`) covers routing, FMA contra
 The three-repeat reference sweep on 2× NVIDIA H200 SXM (25 steps, one discarded warm-up per side, seed 42, no environment overrides) measured **6,399.2 vs 5,967.5 tokens/s/GPU** at `45b42495ae17` vs `db5cca3f2f52`. The geometric mean speedup was **1.072×**. All five shared points were outside noise and passed 7/7 checks. At `4096x1`, Step 1 loss differed by **1 FP32 ULP**. Step 2 passed `loss_band`; the receipt does not give its exact loss.
 
 - `seq 1k, batch 1`: 2,970.1 -> **3,175.5** tok/s/GPU (**1.069×**, peak 101.9 -> 100.9 GiB; 7/7 checks ok)
-- `seq 1k, batch 5`: 7,498.7 -> **8,040.2** tok/s/GPU (**1.072×**, peak 126.0 -> 109.4 GiB, `-16.6 GiB`; 7/7 checks ok)
+- `seq 1k, batch 5`: 7,498.7 -> **8,040.2** tok/s/GPU (**1.072×**, peak 126.0 -> 109.4 GiB, `-16.5 GiB`; 7/7 checks ok)
 - `seq 2k, batch 1`: 5,469.7 -> **5,738.4** tok/s/GPU (**1.049×**, peak 101.9 -> 101.0 GiB; 7/7 checks ok)
 - `seq 2k, batch 2`: 8,024.1 -> **8,866.1** tok/s/GPU (**1.105×**, peak 118.1 -> 103.1 GiB, `-15.0 GiB`; 7/7 checks ok)
-- `seq 4k, batch 1`: 7,741.9 -> **8,260.8** tok/s/GPU (**1.067×**, peak 122.0 -> 107.8 GiB, `-14.2 GiB`; 7/7 checks ok)
+- `seq 4k, batch 1`: 7,741.9 -> **8,260.8** tok/s/GPU (**1.067×**, peak 122.0 -> 107.8 GiB, `-14.1 GiB`; 7/7 checks ok)
 - `seq 8k, batch 1`: base OOM -> **9,880.1** tok/s/GPU (rescued 3/3, peak 106.8 GiB)
 - `seq 16k, batch 1`: base OOM -> **9,330.0** tok/s/GPU (rescued 3/3, peak 109.7 GiB)
 - `seq 32k, batch 1`: base OOM -> **7,873.3** tok/s/GPU (rescued 3/3, peak 116.5 GiB)

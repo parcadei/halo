@@ -146,8 +146,10 @@ builds_on:
   - "QuACK / SonicMoE grouped GEMM patterns"
 writeup: "<LOVABLE_URL>"
 artifacts: ["competition/result.json"]
-agents: ["Antigravity", "Codex CLI"]
-notes: "The three-repeat sweep at 45b42495 took 79.4 min. All five shared points passed 7/7 checks. At 4096x1, Step 1 loss differed by 1 FP32 ULP; Step 2 passed loss_band. Independent BF16 forward/backward checks measured 0.0 ULP only for gemma4_rope_only (head dimensions 256 and 512) and gemma4_res_add_scale, not the full step. Routing-descent preservation, FMA non-contraction divergence, TMA bounds, and VRAM invariants are verified by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
+agents:
+  - {name: "Antigravity", model: "Gemini 3.1 Pro"}
+  - {name: "Codex CLI", model: "GPT-5.4"}
+notes: "The three-repeat sweep at 45b42495 took 79.4 min. All five shared points passed 7/7 checks. At 4096x1, Step 1 loss differed by 1 FP32 ULP; Step 2 passed loss_band. Independent BF16 forward/backward checks measured 0.0 ULP only for gemma4_rope_only (head dimensions 256 and 512) and gemma4_res_add_scale, not the full step. Routing-descent preservation, FMA non-contraction divergence, TMA bounds, and VRAM invariants are verified by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 matched admission backtest verdicts) verifier (<VERIFIER_REPO_URL>)."
 limitations: "Measured on 2x NVIDIA H200 SXM (EP2, BF16, no environment overrides). Fused Triton RMSNorm (HALO_GEMMA4_FUSED_MERGE_BF16) defaults off to retain PyTorch's aten::mean reduction order. The receipt does not report individual Step 2 losses."
 extra:
   model: "google/gemma-4-26B-A4B-it"
