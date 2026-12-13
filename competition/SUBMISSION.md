@@ -8,15 +8,20 @@
 - Reference row (optimization tracks): qwen3-4b-sft-1gpu
 - Best-use tracks: modal, lovable
 - Team lead: @parcadei
+- Agents: Antigravity, Codex CLI
 - Branch of the public fork that holds the final code: opt-hf
 
 ## What changed and why
 
-We optimized Qwen3-4B single-GPU SFT across `halo/kernels/`, `halo/models/`, and `halo/optimizers/adamw_bf16.py` for Hopper throughput and VRAM headroom. First, we enabled rowwise FP8 dense linear projections starting at 4,096 tokens (`59f6afa9`) with thread-local quantization scratch reuse (`a5317bc3`, `f10bb37d`) so FP8 GEMMs avoid per-call allocation and overhead on small batches. Second, we added streaming cache eviction hints to compacted cross-entropy and fused RMSNorm (`71da8ed8`) and accelerated BF16 AdamW staging/launch planning. Third, we integrated TapeSAC activation checkpointing, cutting peak allocated VRAM by 24–25% on large-batch points (134.2 -> 101.3 GiB) and rescuing `seq 32k, batch 1` on a single H200. All FP8 admission thresholds and memory-budget invariants are formally verified by our clean-room Apache-2.0 Zero-Mathlib Lean 4.34 (`463` live-verified theorems, `7/7` NativeTrust PASS) + Z3 (`21/21` Gate B) verifier (`<VERIFIER_REPO_URL>`) and surfaced in our Lovable Proof Explorer (`<LOVABLE_URL>`).
+The 32k batch fits on one H200 with compacted, chunked cross-entropy, fused QKV/RoPE and SwiGLU kernels, reusable FP8 scratch and BF16 AdamW weights and moments. Cross-entropy projects only supervised rows and bounds temporary logits by processing those rows in chunks. The reference config sets `gradient_checkpointing: false`, so TapeSAC is inactive. The sweep measures the combined changes, not each kernel separately.
+
+On SM90+, rowwise FP8 is **on by default** for eligible interior MLPs from 4,096 flattened tokens. It covers training and evaluation forwards and both input and weight gradients (dX and dW). Set `HALO_SM90_ROWWISE_FP8=0` to disable it. Our Lean 4.34 and Z3 verifier (`<VERIFIER_REPO_URL>`) checks FP8 admission and scratch reuse.
 
 ## Result
 
-Geometric mean throughput across the 9 shared points of `qwen3-4b-sft-1gpu` on 1× NVIDIA H200 SXM (100 steps, 1 discarded warm-up, 3 interleaved repeats, seed 42, base `db5cca3f2f52`, head `59f6afa9`): **18,577.4** vs **16,045.1** tokens/s/GPU (**1.158×**, +15.78%), with all 7 checks passing on every repeat (`finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, `loss_mean`) and `398/398` updated parameters matching base:
+On one H200 SXM, geometric mean throughput rose from **16,045.1 to 18,577.4 tokens/s/GPU** (1.1578×, +15.78%) across the 9 shared points. The receipt compares `db5cca3f2f52` with `59f6afa9` (100 steps, one discarded warm-up launch and 3 interleaved repeats per side, seed 42).
+
+All 9 shared points passed 7/7 checks (`finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, `loss_mean`). Mean loss rose at each point but stayed within tolerance. FP8 is not numerically equivalent to BF16. The `398/398` record counts parameters with gradients covered by each optimizer step on base and head. It does not compare update values.
 
 - `seq 1k, batch 1`: 7,815.6 -> 12,563.1 tok/s/GPU (1.607×, peak 31.5 -> 31.6 GiB)
 - `seq 1k, batch 16`: 21,687.4 -> 24,714.6 tok/s/GPU (1.140×, peak 97.0 -> 75.1 GiB)
@@ -35,7 +40,7 @@ Geometric mean throughput across the 9 shared points of `qwen3-4b-sft-1gpu` on 1
 python scripts/benchmarks/reference/compare.py measure qwen3-4b-sft-1gpu --point 4096x1
 ```
 
-Requires 1× NVIDIA H200 GPU; takes ~3 minutes per single-point launch from a populated HF cache.
+The single-point estimate of ~3 minutes on one H200 used a populated Hugging Face cache. `run.minutes` is null because we have no timing from empty scratch and HF caches, including the model download and data build.
 
 ## Platforms used
 
@@ -51,7 +56,7 @@ Requires 1× NVIDIA H200 GPU; takes ~3 minutes per single-point launch from a po
 
 ## Limits
 
-Benchmarked on 1× NVIDIA H200 SXM (SM90). Rowwise FP8 dense linear acceleration targets Hopper+ GPUs; earlier architectures fall back cleanly to BF16.
+Only the head fit at 32k, so that point has no base comparison and does not enter the geometric mean.
 
 ## Acknowledgment
 

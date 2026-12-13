@@ -534,9 +534,10 @@ def test_compacted_flce_matches_full_cross_entropy_exactly_and_skips_masked_rows
     assert dft_calls == [True]
 
 
-def test_compacted_flce_handles_all_ignored_labels_cleanly():
-    hidden = torch.randn(2, 4, 16, dtype=torch.bfloat16, requires_grad=True)
-    lm_w = torch.randn(32, 16, dtype=torch.bfloat16, requires_grad=True)
+@pytest.mark.parametrize("value", [1.0, torch.finfo(torch.bfloat16).max, float("inf")])
+def test_compacted_flce_handles_all_ignored_labels_cleanly(value):
+    hidden = torch.full((2, 4, 16), value, dtype=torch.bfloat16, requires_grad=True)
+    lm_w = torch.full((32, 16), value, dtype=torch.float32, requires_grad=True)
     labels = torch.full((2, 4), -100, dtype=torch.long)
     _, valid_idx, valid_targets = _prepare_compacted_targets(labels, None, -100)
     assert valid_idx.numel() == 0

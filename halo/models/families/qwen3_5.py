@@ -228,10 +228,8 @@ def _compute_compacted_flce(
     hidden_flat = hidden_states.reshape(-1, hidden_states.shape[-1])
 
     if valid_idx.numel() == 0:
-        lm_weight = (
-            lm_head_weight if lm_head_weight.dtype == hidden_flat.dtype else lm_head_weight.to(hidden_flat.dtype)
-        )
-        zero_loss = (hidden_flat[:1] @ lm_weight[:1].t()).sum().float() * 0.0
+        # Empty reductions keep both gradients connected without reading non-finite values.
+        zero_loss = hidden_flat[:0].sum(dtype=torch.float32) + lm_head_weight[:0].sum(dtype=torch.float32)
         zero_acc = torch.zeros((), device=hidden_flat.device, dtype=torch.float32) if return_token_accuracy else None
         return zero_loss, zero_acc
 

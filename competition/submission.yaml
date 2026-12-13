@@ -25,9 +25,9 @@ partner_tracks:
   - modal
   - lovable
 
-title: "Hopper dense rowwise FP8 (>=4096 tokens), streaming cache-evicting fused kernels, and TapeSAC 32k rescue"
+title: "Qwen3-4B SFT at 32k on one H200 with compacted cross-entropy, fused kernels and rowwise FP8"
 
-description: "Accelerates Qwen3-4B single-GPU SFT on Hopper by enabling rowwise FP8 dense linear projections from 4096 tokens with reused quantization scratch, adding streaming cache eviction to compacted cross-entropy and fused RMSNorm, fusing BF16 AdamW launch staging, and using TapeSAC activation checkpointing to cut peak memory by ~25% and rescue 32k context."
+description: "The 32k batch fits with compacted, chunked cross-entropy, fused QKV/RoPE and SwiGLU kernels, reusable FP8 scratch and BF16 AdamW weights and moments. The reference row disables gradient checkpointing, so TapeSAC is inactive."
 
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
@@ -39,7 +39,7 @@ run:
   config: "scripts/benchmarks/reference/configs/qwen3-4b-sft-1gpu.yaml"
   gpus: 1
   hardware: "H200"
-  minutes: 3
+  minutes: null  # Cold start not measured. The ~3 min estimate used a populated HF cache.
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -157,9 +157,9 @@ builds_on:
   - "Liger-Kernel (https://github.com/linkedin/Liger-Kernel)"
 writeup: "<LOVABLE_URL>"
 artifacts: ["competition/result.json"]
-agents: []
-notes: "Official compare.py run on HEAD 59f6afa9 passed all 7 checks on all 9 shared points (1.1578x geomean, 398/398 updated parameters matching base) and rescued 32k (11,051.6 tok/s at 127.4 GiB). Hopper dense FP8 admission, scratch-slot safety, and TapeSAC memory bounds are machine-checked by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier (<VERIFIER_REPO_URL>)."
-limitations: "Measured on 1x NVIDIA H200 SXM (SM90). Rowwise FP8 dense linear acceleration targets Hopper+ GPUs; non-Hopper GPUs fall back to BF16."
+agents: ["Antigravity", "Codex CLI"]
+notes: "At 59f6afa9, compare.py passed 7/7 checks at all 9 shared points within tolerance (1.1578x geomean). Mean loss was higher at every shared point. The 398/398 record counts parameters with gradients covered by optimizer steps on base/head, not identical updates. At 32k, batch 1, only the head fit (11,051.6 tok/s at 127.4 GiB allocated). Our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 Gate B) verifier checks FP8 admission and scratch-slot safety (<VERIFIER_REPO_URL>)."
+limitations: "Measured on one H200 SXM. On SM90+, rowwise FP8 defaults on for eligible interior MLPs at 4096 or more flattened tokens, including evaluation forwards and training dX and dW. This is not BF16-equivalent. Set HALO_SM90_ROWWISE_FP8=0 to disable it. Cold-cache run.minutes includes model download and data preparation and remains unmeasured."
 extra:
   model: "Qwen/Qwen3-4B-Instruct-2507"
   reference_row: "qwen3-4b-sft-1gpu"
