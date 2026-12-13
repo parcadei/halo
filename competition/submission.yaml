@@ -157,7 +157,9 @@ builds_on:
   - "PEFT (https://github.com/huggingface/peft)"
 writeup: "<LOVABLE_URL>"
 artifacts: ["competition/result.json"]
-agents: ["Antigravity", "Codex CLI"]
+agents:
+  - {name: "Antigravity", model: "Gemini 3.1 Pro"}
+  - {name: "Codex CLI", model: "GPT-5.4"}
 notes: >-
   The reference run at 30e54fd6 passed all 7 checks across 9 shared points (1.7833x geometric mean speedup).
   The 728/728 count records the minimum number of parameter tensors with gradients per optimizer step

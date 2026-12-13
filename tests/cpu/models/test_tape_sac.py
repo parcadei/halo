@@ -16,7 +16,6 @@ import torch.utils.checkpoint
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.kernels import fused_lora
-from halo.kernels.checkpoint_regions import active_tape_sac_region
 from halo.kernels.fused_lora import (
     _apply_dropout_group_fwd,
     _replay_masked_dropout_group,
@@ -46,8 +45,8 @@ from halo.models.tape_sac import (
     TapeSACRegion,
     active_calibration_probe,
     active_tape_sac_controller,
+    active_tape_sac_region,
     can_checkpoint_subblock,
-    configure_tape_sac_rank_max,
     layer_tape_sac_tier,
     rescale_reading_for_step,
     resolve_tape_sac_plan,
@@ -300,7 +299,7 @@ def test_dynamic_rescaling_handles_delayed_optimizer_state_allocation():
     assert plan_after.extra_bytes == 0
 
 
-def test_world_reduce_calibration_takes_conservative_extrema():
+def test_world_reduce_calibration_takes_conservative_extrema(monkeypatch):
     r0 = _make_glimmer_reading(peak_gib=58.0, reserved_gib=60.0, non_torch_gib=2.0, total_gib=141.0)
     r1 = _make_glimmer_reading(peak_gib=64.0, reserved_gib=70.0, non_torch_gib=4.0, total_gib=140.0)
     r0 = CalibrationReading(
@@ -331,7 +330,8 @@ def test_world_reduce_calibration_takes_conservative_extrema():
         ]
         return [max(a, b) for a, b in zip(values, r1_vec, strict=True)]
 
-    reduced = world_reduce_calibration(r0, _fake_rank_max)
+    monkeypatch.setattr(tape_sac, "rank_max", _fake_rank_max)
+    reduced = world_reduce_calibration(r0)
     assert reduced.peak == r1.peak
     assert reduced.non_torch_bytes == r1.non_torch_bytes
     assert reduced.total_device_bytes == r1.total_device_bytes
@@ -1105,11 +1105,7 @@ def test_controller_multi_rank_multimodal_consensus_and_step_memory_probe_opt_ou
         return out
 
     monkeypatch.setattr(tape_sac, "is_multi_rank_run", lambda: True)
-    with pytest.raises(RuntimeError, match="configure_tape_sac_rank_max"):
-        with ctrl.step_context(tokens=4096):
-            pass
-    model.config.model_type = "muse_glimmer"
-    configure_tape_sac_rank_max(model, _fake_rank_max)
+    monkeypatch.setattr(tape_sac, "rank_max", _fake_rank_max)
 
     with ctrl.step_context(tokens=4096, is_multimodal=False) as plan:
         assert plan is None
@@ -1722,7 +1718,3 @@ def test_host_offload_budget_respects_cgroup_v2_and_v1_container_limits(tmp_path
         tape_sac._default_host_offload_budget_bytes(cgroup_root=str(cg_v1), meminfo_path=str(meminfo))
         == tape_sac.MAX_HOST_OFFLOAD_BYTES_PER_RANK
     )
-
-
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
