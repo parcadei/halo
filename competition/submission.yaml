@@ -38,7 +38,7 @@ run:
   command: "python scripts/benchmarks/reference/compare.py measure mistral-small-4-data-processing-cpu16"
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
   gpus: 1
-  hardware: "CPU-only (16 pinned x86_64 vCPUs)"
+  hardware: ""
   minutes: null
 
 # ------------------------------------------------------------------------------------------------------------
@@ -94,23 +94,24 @@ finetune:
 # ------------------------------------------------------------------------------------------------------------
 partner:
   used: "Modal for isolated 16-CPU container benchmark sweeps; Lovable for the interactive Proof Explorer and benchmark telemetry writeup."
-  url: "<LOVABLE_URL>"
+  url: "https://learnwithdei.lovable.app"
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
 # 7. Which submission is judged, and the rest                                                   (every track)
 # ------------------------------------------------------------------------------------------------------------
-final_review: false
-trajectories: []
+final_review: true
+trajectories:
+  - "https://huggingface.co/datasets/parcadei/halo-competition-trajectories"
 builds_on:
   - "PyArrow (https://github.com/apache/arrow)"
   - "HuggingFace Datasets & Tokenizers (https://github.com/huggingface/tokenizers)"
-writeup: "<LOVABLE_URL>"
+writeup: "https://learnwithdei.lovable.app/watch/opt-mistral"
 artifacts: ["competition/result.json", "competition/result_tokenization.json"]
 agents:
   - {name: "Antigravity", model: "Gemini 3.1 Pro"}
   - {name: "Codex CLI", model: "GPT-5.4"}
-notes: "Both receipts measure commit 00fffa52. Primary row mistral-small-4-data-processing-cpu16 achieved 72.2554x (127,713.9 vs 1,767.5 rows/s, all 4 checks GREEN). The same branch also achieved 64.5934x on mistral-small-4-tokenization-cpu16 (125,513,738.4 vs 1,943,134.3 text-tokens/s, all 4 checks GREEN, 73.9s -> 19.7s launch-to-exit). Chunk-equivalence and invariant proofs are checked by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 matched admission backtest verdicts) verifier (<VERIFIER_REPO_URL>)."
+notes: "Both receipts measure commit 00fffa52. Primary row mistral-small-4-data-processing-cpu16 achieved 72.2554x (127,713.9 vs 1,767.5 rows/s, all 4 checks GREEN). The same branch also achieved 64.5934x on mistral-small-4-tokenization-cpu16 (125,513,738.4 vs 1,943,134.3 text-tokens/s, all 4 checks GREEN, 73.9s -> 19.7s launch-to-exit). Chunk-equivalence and invariant proofs are checked by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 matched admission backtest verdicts) verifier (https://github.com/parcadei/halo-ptx-verifier)."
 limitations: "CPU-only data preprocessing and tokenization on 16 pinned x86_64 vCPUs. The pretokenizer supports AVX2, SSE2, NEON and scalar C. No GPU performance was measured."
 extra:
   model: "mistralai/Mistral-Small-4-119B-2603"
