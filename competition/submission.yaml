@@ -142,20 +142,21 @@ finetune:
 # ------------------------------------------------------------------------------------------------------------
 partner:
   used: "Modal for isolated H200 verification and full reference-row sweeps; Lovable for the interactive Proof Explorer and benchmark telemetry writeup."
-  url: "<LOVABLE_URL>"
+  url: "https://learnwithdei.lovable.app"
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
 # 7. Which submission is judged, and the rest                                                   (every track)
 # ------------------------------------------------------------------------------------------------------------
-final_review: false
-trajectories: []
+final_review: true
+trajectories:
+  - "https://huggingface.co/datasets/parcadei/halo-competition-trajectories"
 builds_on:
   - "PyTorch (https://github.com/pytorch/pytorch)"
   - "Triton (https://github.com/triton-lang/triton)"
   - "FlashAttention (https://github.com/Dao-AILab/flash-attention)"
   - "PEFT (https://github.com/huggingface/peft)"
-writeup: "<LOVABLE_URL>"
+writeup: "https://learnwithdei.lovable.app/watch/opt-meta"
 artifacts: ["competition/result.json"]
 agents:
   - {name: "Antigravity", model: "Gemini 3.1 Pro"}
@@ -165,7 +166,7 @@ notes: >-
   The 728/728 count records the minimum number of parameter tensors with gradients per optimizer step
   (base/head). It does not establish identical gradients or parameter updates.
   At 32k, batch 1, the base ran out of memory and the measured implementation reached 3,340.4 tokens/s/GPU
-  at 101.8 GiB. This point is outside the geometric mean. Verifier: <VERIFIER_REPO_URL>.
+  at 101.8 GiB. This point is outside the geometric mean. Verifier: https://github.com/parcadei/halo-ptx-verifier.
 limitations: >-
   Measured only for dense Muse-Glimmer-30B LoRA SFT on one NVIDIA H200 SXM.
   The roughly 4-minute estimate for 4096x1 assumes a populated HF cache. Cold-cache runtime was not measured.

@@ -44,7 +44,7 @@ This command measures one point on one H200. The estimate of about 4 minutes ass
 ## Platforms used
 
 - **Modal**: Ran isolated H200 verification and full reference-row benchmark sweeps against `db5cca3f2f52`.
-- **Lovable**: Interactive Proof Explorer and benchmark writeup (`<LOVABLE_URL>`). Verifier: `<VERIFIER_REPO_URL>`.
+- **Lovable**: Interactive Proof Explorer and benchmark writeup (`https://learnwithdei.lovable.app/watch/opt-meta`). Verifier: `https://github.com/parcadei/halo-ptx-verifier`.
 
 ## What it builds on
 
