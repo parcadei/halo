@@ -142,26 +142,27 @@ finetune:
 # ------------------------------------------------------------------------------------------------------------
 partner:
   used: "Modal for isolated H200 verification and sweep runs; Lovable for the interactive Proof Explorer and benchmark telemetry writeup."
-  url: "<LOVABLE_URL>"
+  url: "https://learnwithdei.lovable.app"
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
 # 7. Which submission is judged, and the rest                                                   (every track)
 # ------------------------------------------------------------------------------------------------------------
-final_review: false
-trajectories: []
+final_review: true
+trajectories:
+  - "https://huggingface.co/datasets/parcadei/halo-competition-trajectories"
 builds_on:
   - "PyTorch (https://github.com/pytorch/pytorch)"
   - "Triton (https://github.com/triton-lang/triton)"
   - "FlashAttention (https://github.com/Dao-AILab/flash-attention)"
   - "SonicMoE / grouped GEMM patterns"
   - "PEFT (https://github.com/huggingface/peft)"
-writeup: "<LOVABLE_URL>"
+writeup: "https://learnwithdei.lovable.app/watch/opt-inkling"
 artifacts: ["competition/result.json"]
 agents:
   - {name: "Antigravity", model: "Gemini 3.1 Pro"}
   - {name: "Codex CLI", model: "GPT-5.4"}
-notes: "The H200 receipt compares db5cca3f with 021cac80, not later revisions. The full sweep took 183 min (87 launches). All 7 checks passed at all 9 shared points (4.064x geomean). 240/240 records optimizer update coverage (minimum parameter tensors with gradients per step, base/head), not equal parameter values or gradients. Only 021cac80 fit 32k in this comparison (8,234.8 tok/s at 106.1 GiB). Verifier: Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) and Z3 (21/21 matched admission backtest verdicts) (<VERIFIER_REPO_URL>)."
+notes: "The H200 receipt compares db5cca3f with 021cac80, not later revisions. The full sweep took 183 min (87 launches). All 7 checks passed at all 9 shared points (4.064x geomean). 240/240 records optimizer update coverage (minimum parameter tensors with gradients per step, base/head), not equal parameter values or gradients. Only 021cac80 fit 32k in this comparison (8,234.8 tok/s at 106.1 GiB). Verifier: Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) and Z3 (21/21 matched admission backtest verdicts) (https://github.com/parcadei/halo-ptx-verifier)."
 limitations: "The single-point command takes about 4 min with a populated HF cache. Cold-cache duration is unknown. This sweep did not measure Blackwell throughput or the later opt-in FP8 paths (18 GiB expert cache cap per device)."
 extra:
   model: "thinkingmachines/Inkling-2-Mini"

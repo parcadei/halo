@@ -15,7 +15,7 @@
 
 Inkling-2-Mini LoRA SFT uses fused relative attention and softcap cross-entropy to avoid large intermediates. SonicMoE groups expert GEMMs, and TapeSAC selects which layer calls to checkpoint or offload within the memory budget. These paths are on by default when eligible.
 
-Opt-in features are on-chip Toeplitz attention, dK/dV grid reordering, FP8 expert caching (18 GiB cap per device), FP8 LoRA base projections, deferred gradient scaling, stable AdamW launch planning, and CUDA graphs for full attention and the softcap head. The Lean and Z3 verifier (`<VERIFIER_REPO_URL>`) covers kernel and memory-budget invariants shown in the Proof Explorer (`<LOVABLE_URL>`).
+Opt-in features are on-chip Toeplitz attention, dK/dV grid reordering, FP8 expert caching (18 GiB cap per device), FP8 LoRA base projections, deferred gradient scaling, stable AdamW launch planning, and CUDA graphs for full attention and the softcap head. The Lean and Z3 verifier (`https://github.com/parcadei/halo-ptx-verifier`) covers kernel and memory-budget invariants shown in the Proof Explorer (`https://learnwithdei.lovable.app/watch/opt-inkling`).
 
 ## Result
 
@@ -43,7 +43,7 @@ On one H200, this single point takes about 4 min with a populated Hugging Face c
 ## Platforms used
 
 - **Modal**: Ran isolated H200 verification and full reference-row benchmark sweeps against `db5cca3f2f52`.
-- **Lovable**: Hosts the interactive Proof Explorer & benchmark telemetry writeup (`<LOVABLE_URL>`), linking official receipts with tamper-evident Lean 4.34 + Z3 verifier certificates.
+- **Lovable**: Hosts the interactive Proof Explorer & benchmark telemetry writeup (`https://learnwithdei.lovable.app/watch/opt-inkling`), linking official receipts with tamper-evident Lean 4.34 + Z3 verifier certificates.
 
 ## What it builds on
 
