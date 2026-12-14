@@ -16,7 +16,7 @@ Gemma 4 runs a dense MLP alongside its experts. By default, **full-token Phase-S
 
 Independent BF16 forward and backward checks measured **0.0 ULP** for two kernels: `gemma4_rope_only` (head dimensions 256 and 512) and `gemma4_res_add_scale`. RoPE uses separate SM90 PTX `mul.rn.bf16` and `add.rn.bf16` instructions to prevent FMA contraction. These checks do not establish bitwise parity for a training step.
 
-The Lean 4.34 and Z3 verifier (`<VERIFIER_REPO_URL>`) covers routing, FMA contraction, TMA bounds and TapeSAC memory invariants. The Proof Explorer (`<LOVABLE_URL>`) presents the certificates.
+The Lean 4.34 and Z3 verifier (`https://github.com/parcadei/halo-ptx-verifier`) covers routing, FMA contraction, TMA bounds and TapeSAC memory invariants. The Proof Explorer (`https://learnwithdei.lovable.app/watch/opt-gemma`) presents the certificates.
 
 ## Result
 
@@ -42,7 +42,7 @@ On 2× H200, the single-point command takes about 4 min with a populated HF cach
 ## Platforms used
 
 - **Modal**: Ran isolated 2× H200 EP2 verification and reference-row sweeps against `db5cca3f2f52`.
-- **Lovable**: Hosts the interactive Proof Explorer & benchmark telemetry writeup (`<LOVABLE_URL>`), linking official benchmark receipts with tamper-evident Lean 4.34 + Z3 verifier certificates.
+- **Lovable**: Hosts the interactive Proof Explorer & benchmark telemetry writeup (`https://learnwithdei.lovable.app/watch/opt-gemma`), linking official benchmark receipts with tamper-evident Lean 4.34 + Z3 verifier certificates.
 
 ## What it builds on
 
