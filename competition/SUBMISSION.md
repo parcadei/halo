@@ -15,7 +15,7 @@
 
 The 32k batch fits on one H200 with compacted, chunked cross-entropy, fused QKV/RoPE and SwiGLU kernels, reusable FP8 scratch and BF16 AdamW weights and moments. Cross-entropy projects only supervised rows and bounds temporary logits by processing those rows in chunks. The reference config sets `gradient_checkpointing: false`, so TapeSAC is inactive. The sweep measures the combined changes, not each kernel separately.
 
-On SM90+, rowwise FP8 is **on by default** for eligible interior MLPs from 4,096 flattened tokens. It covers training and evaluation forwards and both input and weight gradients (dX and dW). Set `HALO_SM90_ROWWISE_FP8=0` to disable it. Our Lean 4.34 and Z3 verifier (`<VERIFIER_REPO_URL>`) checks FP8 admission and scratch reuse.
+On SM90+, rowwise FP8 is **on by default** for eligible interior MLPs from 4,096 flattened tokens. It covers training and evaluation forwards and both input and weight gradients (dX and dW). Set `HALO_SM90_ROWWISE_FP8=0` to disable it. Our Lean 4.34 and Z3 verifier (`https://github.com/parcadei/halo-ptx-verifier`) checks FP8 admission and scratch reuse.
 
 ## Result
 
@@ -45,7 +45,7 @@ The single-point estimate of ~3 minutes on one H200 used a populated Hugging Fac
 ## Platforms used
 
 - **Modal**: Ran isolated H200 verification and full reference-row benchmark sweeps against `db5cca3f2f52`.
-- **Lovable**: Hosts the interactive Proof Explorer & benchmark telemetry writeup (`<LOVABLE_URL>`), linking official receipts with tamper-evident Lean 4.34 + Z3 verifier certificates.
+- **Lovable**: Hosts the interactive Proof Explorer & benchmark telemetry writeup (`https://learnwithdei.lovable.app/watch/opt-hf`), linking official receipts with tamper-evident Lean 4.34 + Z3 verifier certificates.
 
 ## What it builds on
 
