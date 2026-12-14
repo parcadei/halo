@@ -86,26 +86,27 @@ finetune:
 # ------------------------------------------------------------------------------------------------------------
 partner:
   used: "Modal for isolated 8x H200 EP8 verification and compare.py measure runs; Lovable for the interactive Proof Explorer and benchmark telemetry writeup."
-  url: "<LOVABLE_URL>"
+  url: "https://learnwithdei.lovable.app"
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
 # 7. Which submission is judged, and the rest                                                   (every track)
 # ------------------------------------------------------------------------------------------------------------
-final_review: false
-trajectories: []
+final_review: true
+trajectories:
+  - "https://huggingface.co/datasets/parcadei/halo-competition-trajectories"
 builds_on:
   - "PyTorch (https://github.com/pytorch/pytorch)"
   - "Triton (https://github.com/triton-lang/triton)"
   - "DeepEP (https://github.com/deepseek-ai/DeepEP)"
   - "QuACK / SonicMoE grouped GEMM patterns"
   - "Mamba-2 SSD (https://github.com/state-spaces/mamba)"
-writeup: "<LOVABLE_URL>"
+writeup: "https://learnwithdei.lovable.app/watch/opt-nemotron"
 artifacts: []
 agents:
   - {name: "Antigravity", model: "Gemini 3.1 Pro"}
   - {name: "Codex CLI", model: "GPT-5.4"}
-notes: "Earlier measurements, separate from the live comparison: pre-FP8 SFT at 4096x1 reached 13,394.4 and 13,381.9 tokens/s/GPU (45.5 GiB); SFT at 16384x1 reached 13,671.5 (49.1 GiB); LoRA at 4096x1 reached 15,399.2 vs 6,800.2 (40.4 GiB). DeepEP token-dispatch, EP8 memory, and FP8 admission invariants are formally proven by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 matched admission backtest verdicts) verifier (<VERIFIER_REPO_URL>)."
+notes: "Earlier measurements, separate from the live comparison: pre-FP8 SFT at 4096x1 reached 13,394.4 and 13,381.9 tokens/s/GPU (45.5 GiB); SFT at 16384x1 reached 13,671.5 (49.1 GiB); LoRA at 4096x1 reached 15,399.2 vs 6,800.2 (40.4 GiB). DeepEP token-dispatch, EP8 memory, and FP8 admission invariants are formally proven by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 matched admission backtest verdicts) verifier (https://github.com/parcadei/halo-ptx-verifier)."
 limitations: "Following the Discord FAQ, we report a single live point, not a sweep score. No full 12-point compare.py run or three-repeat-per-side report was collected. The receipt predates the collective fixes."
 extra:
   model: "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"
