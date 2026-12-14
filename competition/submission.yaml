@@ -101,26 +101,27 @@ finetune:
 # ------------------------------------------------------------------------------------------------------------
 partner:
   used: "Modal for isolated 2x H200 EP2 verification and full reference-row sweeps; Lovable for the interactive Proof Explorer and benchmark telemetry writeup."
-  url: "<LOVABLE_URL>"
+  url: "https://learnwithdei.lovable.app"
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
 # 7. Which submission is judged, and the rest                                                   (every track)
 # ------------------------------------------------------------------------------------------------------------
-final_review: false
-trajectories: []
+final_review: true
+trajectories:
+  - "https://huggingface.co/datasets/parcadei/halo-competition-trajectories"
 builds_on:
   - "PyTorch (https://github.com/pytorch/pytorch)"
   - "Triton (https://github.com/triton-lang/triton)"
   - "FlashAttention (https://github.com/Dao-AILab/flash-attention)"
   - "DeepEP (https://github.com/deepseek-ai/DeepEP)"
   - "SonicMoE / grouped GEMM patterns"
-writeup: "<LOVABLE_URL>"
+writeup: "https://learnwithdei.lovable.app/watch/opt-gpt-oss"
 artifacts: ["competition/result.json"]
 agents:
   - {name: "Antigravity", model: "Gemini 3.1 Pro"}
   - {name: "Codex CLI", model: "GPT-5.4"}
-notes: "Official 3-repeat sweep on HEAD 9c825316: 1.142x geomean (+14.2%, 6/6 points outside noise, 6/6 ALL 7/7 checks GREEN, zero parity failures), -17.1 to -28.9 GiB VRAM, plus 3/3 OOM rescues (1k x 12, 16k x 1, 32k x 1). Matched upstream BF16 product rounding in half-width fused RoPE (15-digit exact). DeepEP dispatch, routing-descent, and FP8 admission invariants are verified by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 matched admission backtest verdicts) verifier (<VERIFIER_REPO_URL>)."
+notes: "Official 3-repeat sweep on HEAD 9c825316: 1.142x geomean (+14.2%, 6/6 points outside noise, 6/6 ALL 7/7 checks GREEN, zero parity failures), -17.1 to -28.9 GiB VRAM, plus 3/3 OOM rescues (1k x 12, 16k x 1, 32k x 1). Matched upstream BF16 product rounding in half-width fused RoPE (15-digit exact). DeepEP dispatch, routing-descent, and FP8 admission invariants are verified by our Apache-2.0 Zero-Mathlib Lean 4.34 (463 theorems, 7/7 NativeTrust PASS) + Z3 (21/21 matched admission backtest verdicts) verifier (https://github.com/parcadei/halo-ptx-verifier)."
 limitations: "Benchmarked on 2x NVIDIA H200 SXM (EP2, BF16 default, 0 env flags). All 6 shared points pass 7/7 parity checks; at seq 1k batch 12 the baseline sits at the memory limit (1/3 repeats) while head fits 3/3 repeats cleanly (17,928.6 tok/s/GPU). SM90 FP8 MoE and QuACK SwiGLU epilogue remain opt-in and off by default."
 extra:
   model: "openai/gpt-oss-20b"
